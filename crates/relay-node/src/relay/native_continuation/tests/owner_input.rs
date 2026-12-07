@@ -1536,7 +1536,7 @@ async fn stale_managed_descriptor_preserves_enabled_mobile_owner_queue() {
 
 #[tokio::test]
 async fn mobile_opt_out_and_retirement_before_commit_leave_no_queue_or_route_claim() {
-    for retire in [false, true] {
+    for (retire, after_claim) in [(false, false), (true, false), (true, true)] {
         let (_home, _server, core, _native, registration, delivery, _cloud, world) =
             managed_core_fixture().await;
         core.mobile_claude_plugins
@@ -1550,7 +1550,12 @@ async fn mobile_opt_out_and_retirement_before_commit_leave_no_queue_or_route_cla
         assert!(core.pin_native_input(&registration, &delivery));
         let updating = core.clone();
         let (held, pending) = (registration.clone(), delivery.clone());
-        *core.owner_input_before_mobile_journal.lock().unwrap() = Some(Box::new(move || {
+        let hook = if after_claim {
+            &core.owner_input_after_mobile_claim
+        } else {
+            &core.owner_input_before_mobile_journal
+        };
+        *hook.lock().unwrap() = Some(Box::new(move || {
             if retire {
                 let (other, _) = Core::with_plugins(updating.config.clone(), Plugins::default());
                 other

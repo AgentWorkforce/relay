@@ -529,18 +529,18 @@ impl Core {
         } else {
             None
         };
+        let retired =
+            || InjectOutcome::Refused("This native delivery or recipient has been retired.".into());
+        let unreadable =
+            || InjectOutcome::Waiting("Waiting to read the current native input state.".into());
         let admit = || {
             if let Some(authority) = &authority {
-                self.store.reload().map_err(|_| {
-                    InjectOutcome::Waiting("Waiting to read the current native input state.".into())
-                })?;
+                self.store.reload().map_err(|_| unreadable())?;
                 authority
                     .check(self, registration)
                     .map_err(|failure| failure.outcome())?;
                 if self.native_input_retired(registration, delivery) {
-                    return Err(InjectOutcome::Refused(
-                        "This native delivery or recipient has been retired.".into(),
-                    ));
+                    return Err(retired());
                 }
                 if !self.store.read(|store| store.mobile_claude_handoff_on()) {
                     return Err(InjectOutcome::Refused(
@@ -556,7 +556,7 @@ impl Core {
             self.hand_over_held(registration, delivery)
                 .map_or(Ok(()), Err)
         };
-        let result = journal::edit_before_save(
+        let result = journal::edit_with_commit(
             &self.config.app_data_dir,
             |queue| {
                 let key = binding.scope.clone();
@@ -568,17 +568,44 @@ impl Core {
                 let changed = before != (queue.status(&key), queue.notice(&key));
                 Ok((outcome, changed, new))
             },
-            |&(_, _, new)| {
-                admit()?;
+            |&(_, _, _new), commit| {
+                if let Err(outcome) = admit() {
+                    return Ok(Err(outcome));
+                }
                 #[cfg(unix)]
-                if let Some(route) = managed_route.as_ref().filter(|_| new) {
-                    route.claim()?;
+                let route = managed_route.as_ref().filter(|_| _new);
+                #[cfg(unix)]
+                if let Some(route) = route {
+                    if let Err(outcome) = route.claim() {
+                        return Ok(Err(outcome));
+                    }
+                    #[cfg(test)]
+                    if let Some(after) = self.owner_input_after_mobile_claim.lock().unwrap().take()
+                    {
+                        after();
+                    }
                     if let Err(outcome) = admit() {
                         route.release_unsubmitted();
-                        return Err(outcome);
+                        return Ok(Err(outcome));
                     }
                 }
-                Ok(())
+                let saved = if owner_only {
+                    self.store
+                        .with_latest_locked(|store| {
+                            if store.native_input_retired(registration, delivery) {
+                                return Ok(Err(retired()));
+                            }
+                            commit.write().map(Ok)
+                        })
+                        .unwrap_or_else(|_| Ok(Err(unreadable())))
+                } else {
+                    commit.write().map(Ok)
+                };
+                #[cfg(unix)]
+                if let Some(route) = route.filter(|_| matches!(&saved, Ok(Err(_)))) {
+                    route.release_unsubmitted();
+                }
+                saved
             },
         );
         #[cfg(unix)]

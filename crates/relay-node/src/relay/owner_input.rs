@@ -250,6 +250,14 @@ pub(crate) fn preserve_legacy_alias_retirements(
 }
 
 impl crate::relay::store::Store {
+    pub(crate) fn native_input_retired(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> bool {
+        Intent::new(registration, delivery).retired(self.retired_owner_inputs.as_ref())
+    }
+
     pub(crate) fn retire_owner_inputs(&mut self, intents: &[Intent]) {
         if intents.is_empty() {
             return;
@@ -764,9 +772,8 @@ impl Core {
         registration: &Registration,
         delivery: &Delivery,
     ) -> bool {
-        self.store.read(|store| {
-            Intent::new(registration, delivery).retired(store.retired_owner_inputs.as_ref())
-        })
+        self.store
+            .read(|store| store.native_input_retired(registration, delivery))
     }
 }
 
