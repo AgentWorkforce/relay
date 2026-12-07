@@ -157,6 +157,14 @@ pub trait ProcessTable: Send + Sync {
     fn is_trusted_antigravity_bundle(&self, _bundle: &Path) -> bool {
         false
     }
+    /// Google's `agy` CLI, the running image of `pid`: on macOS validly
+    /// signed by Google (team `EQHXZ8M8AV`, identifier `cli`), on the file
+    /// and on the live process; on Linux where Google's installer puts it
+    /// (`process::linux::in_agy_install`), owned by root or this user and
+    /// writable by no one else; on Windows Authenticode-signed by Google LLC.
+    fn is_trusted_antigravity_cli(&self, _pid: i32, _executable: &Path) -> bool {
+        false
+    }
     /// The managed Antigravity hook helper, the running image of `pid`.
     /// macOS proves it with the helper's signature and Windows as this
     /// program's own file or an identical copy (`is_trusted_relay_helper`);
@@ -985,6 +993,8 @@ pub struct SystemProcesses {
     copilot_signatures: macos_signing::SignatureCache,
     #[cfg(target_os = "macos")]
     antigravity_signatures: macos_signing::SignatureCache,
+    #[cfg(target_os = "macos")]
+    antigravity_cli_signatures: macos_signing::SignatureCache,
     #[cfg(windows)]
     windows: windows::Cache,
     #[cfg(windows)]
@@ -1238,6 +1248,11 @@ mod macos {
         }
         fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
             macos_signing::trusted_antigravity_bundle(bundle)
+        }
+        fn is_trusted_antigravity_cli(&self, pid: i32, executable: &Path) -> bool {
+            self.antigravity_cli_signatures
+                .trusted_antigravity_cli(executable)
+                && macos_signing::trusted_antigravity_cli_process(pid)
         }
         fn is_trusted_copilot_bundle(&self, bundle: &Path) -> bool {
             macos_signing::trusted_copilot_bundle(bundle)

@@ -1,5 +1,6 @@
-//! Antigravity's bundled `language_server` runtime and the open conversation
-//! databases (`conversations/<uuid>.db`) it holds in the kernel.
+//! Antigravity's runtimes, the desktop app's bundled `language_server` and
+//! the `agy` CLI, and the open conversation databases
+//! (`conversations/<uuid>.db`) they hold in the kernel.
 //!
 //! Where Google's own packages put a genuine install (Antigravity 2.38, read
 //! from its update feed's `.zip`, `.deb` and NSIS installer):
@@ -12,10 +13,18 @@
 //!   at `resources\bin\language_server.exe`, both Authenticode-signed by
 //!   Google LLC.
 //!
-//! How `language_server` runs a `hooks.json` command (its `hookexec`
-//! package): `sh -c <command>` on macOS and Linux, and on Windows `cmd` with
-//! the raw command line `cmd /s /c "<command>"`, in the folder that holds
-//! `hooks.json`.
+//! Where Google's CLI installer (`antigravity.google/cli/install.sh` and
+//! `install.ps1`, 1.5.25) puts `agy`: `~/.local/bin/agy` on macOS and Linux
+//! (from Google's update feed, checked against its SHA-512), and
+//! `%LOCALAPPDATA%\agy\bin\agy.exe` on Windows; `--dir` moves it. It is a
+//! single Go binary that is its own language server: it holds its
+//! conversations' databases itself, in `~/.gemini/antigravity-cli`, and runs
+//! `hooks.json` commands itself.
+//!
+//! How `language_server` and `agy` run a `hooks.json` command (their shared
+//! `hookexec` package): `sh -c <command>` on macOS and Linux, and on Windows
+//! `cmd` with the raw command line `cmd /s /c "<command>"`, in the folder
+//! that holds `hooks.json`.
 use super::AntigravityConfig;
 use crate::relay::process::{file_birth_ns, ProcessInfo, ProcessTable};
 use crate::relay::store::is_uuid;
@@ -32,8 +41,10 @@ pub enum Platform {
 
 pub const PLATFORM: Platform = if cfg!(target_os = "macos") {
     Platform::MacOs
-} else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-    // Google publishes Antigravity for Linux on x64 only.
+} else if cfg!(target_os = "linux") {
+    // Google publishes the desktop app for Linux on x64 only, and the CLI
+    // on x64 and arm64. An arm64 desktop install is never found: no
+    // package puts one at the layout the proof wants.
     Platform::Linux
 } else if cfg!(windows) {
     Platform::Windows
@@ -41,19 +52,39 @@ pub const PLATFORM: Platform = if cfg!(target_os = "macos") {
     Platform::Unsupported
 };
 
-/// Each of macOS, Linux x64 and Windows has an installed-origin proof:
-/// Google's code signature on macOS, root-owned package folders on Linux, Google's
-/// Authenticode signature in its install folder on Windows.
+/// Each of macOS, Linux and Windows has an installed-origin proof:
+/// Google's code signature on macOS, root-owned package folders (and, for the
+/// CLI, its installer's folders) on Linux, Google's Authenticode signature
+/// in its install folder on Windows.
 pub const SUPPORTED: bool = !matches!(PLATFORM, Platform::Unsupported);
 
 /// What a person is told where no proof exists.
 pub const UNSUPPORTED: &str =
-    "Antigravity hook delivery is available only on macOS, Linux (x64) and Windows.";
+    "Antigravity hook delivery is available only on macOS, Linux and Windows.";
 
 /// The Windows environment variable `run_command` passes a tool command in
 /// (`cmd /d /v:off /c %_AGY_CMD%`). A hook launch never carries it, so a
 /// shell that does is a tool's, not the hook's.
 const TOOL_COMMAND_VAR: &str = "_AGY_CMD";
+
+/// Which Antigravity runs a conversation: the desktop app's bundled
+/// `language_server`, or the `agy` CLI. Each keeps its conversations in its
+/// own data folder (`AntigravityConfig::data_dir_of`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Host {
+    Desktop,
+    Cli,
+}
+
+impl Host {
+    /// How a session row names the app hosting the conversation.
+    pub fn label(self) -> &'static str {
+        match self {
+            Host::Desktop => "Antigravity",
+            Host::Cli => "Antigravity CLI",
+        }
+    }
+}
 
 /// An install's root folder (`Antigravity.app`, `/opt/Antigravity` or
 /// `…\Programs\antigravity`) and its main executable.
@@ -133,6 +164,22 @@ pub(crate) fn windows_in_install(executable: &Path, roots: &[PathBuf]) -> bool {
         })
 }
 
+/// Whether the Windows path `executable` is where Google's installer
+/// (`install.ps1`) puts the CLI: `<local_app_data>\agy\bin\agy.exe`,
+/// compared as Windows compares paths. A `..` step never counts. Google
+/// signs other programs too, so the signature alone could be met by one of
+/// them renamed `agy.exe`; like the desktop app's install folder, the
+/// location narrows that to a program already running as this user, which
+/// Windows does not isolate from the user's other programs anyway.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_agy_install(executable: &Path, local_app_data: &Path) -> bool {
+    let key = windows_key(executable);
+    let root = windows_key(local_app_data);
+    !root.is_empty()
+        && !key.split('\\').any(|part| part == "..")
+        && key == format!("{root}\\agy\\bin\\agy.exe")
+}
+
 /// Whether two paths name the same place on `platform`: case and separators
 /// do not count on Windows.
 pub(crate) fn same_path(platform: Platform, left: &Path, right: &Path) -> bool {
@@ -142,13 +189,80 @@ pub(crate) fn same_path(platform: Platform, left: &Path, right: &Path) -> bool {
     }
 }
 
-/// Whether `pid` is a trusted Antigravity `language_server` running under
-/// Antigravity's own installed desktop app.
+/// Whether `pid` is a trusted Antigravity runtime: a `language_server`
+/// running under Antigravity's own installed desktop app, or Google's `agy`
+/// CLI.
 pub fn runtime(table: &dyn ProcessTable, pid: i32, uid: u32) -> Option<ProcessInfo> {
     runtime_on(PLATFORM, table, pid, uid)
 }
 
 pub(crate) fn runtime_on(
+    platform: Platform,
+    table: &dyn ProcessTable,
+    pid: i32,
+    uid: u32,
+) -> Option<ProcessInfo> {
+    host_on(platform, table, pid, uid).map(|(process, _)| process)
+}
+
+/// `runtime`, with which host it is.
+pub fn host(table: &dyn ProcessTable, pid: i32, uid: u32) -> Option<(ProcessInfo, Host)> {
+    host_on(PLATFORM, table, pid, uid)
+}
+
+pub(crate) fn host_on(
+    platform: Platform,
+    table: &dyn ProcessTable,
+    pid: i32,
+    uid: u32,
+) -> Option<(ProcessInfo, Host)> {
+    if let Some(process) = desktop_runtime_on(platform, table, pid, uid) {
+        return Some((process, Host::Desktop));
+    }
+    cli_runtime_on(platform, table, pid, uid).map(|process| (process, Host::Cli))
+}
+
+/// The CLI's executable name: `agy`, or `agy.exe` in any case on Windows.
+pub(crate) fn cli_named(platform: Platform, executable: &Path) -> bool {
+    match platform {
+        Platform::MacOs | Platform::Linux => executable.file_name().is_some_and(|n| n == "agy"),
+        Platform::Windows => executable
+            .to_string_lossy()
+            .rsplit(['\\', '/'])
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("agy.exe")),
+        Platform::Unsupported => false,
+    }
+}
+
+/// Whether `pid` is Google's `agy` CLI running as this user.
+///
+/// `agy` is a single binary that serves its own conversations, so unlike the
+/// desktop app there is no outer app to vouch for it: the binary's own origin
+/// is the proof (`ProcessTable::is_trusted_antigravity_cli`). On macOS that is
+/// Google's Developer ID signature (team `EQHXZ8M8AV`, identifier `cli`),
+/// checked on the file and on the running code; the binary has the hardened
+/// runtime and no entitlements, so no other process of this user can load
+/// code into it or debug it. On Linux it is the installer's folders, and on
+/// Windows Google's Authenticode signature.
+fn cli_runtime_on(
+    platform: Platform,
+    table: &dyn ProcessTable,
+    pid: i32,
+    uid: u32,
+) -> Option<ProcessInfo> {
+    let process = table.process(pid)?;
+    if process.uid != uid || table.zombie(pid) {
+        return None;
+    }
+    let exe = table.executable(pid)?;
+    if !cli_named(platform, &exe) || !table.is_trusted_antigravity_cli(pid, &exe) {
+        return None;
+    }
+    (table.process(pid) == Some(process)).then_some(process)
+}
+
+fn desktop_runtime_on(
     platform: Platform,
     table: &dyn ProcessTable,
     pid: i32,
@@ -209,39 +323,73 @@ pub fn is_antigravity_process(table: &dyn ProcessTable, pid: i32, uid: u32) -> b
     runtime(table, pid, uid).is_some()
 }
 
-/// Conversation UUIDs whose `<conversations>/<uuid>.db` file `pid` holds open,
-/// verified against the current directory entry's inode birth time.
+/// Conversation UUIDs the runtime `pid` holds open, verified against the
+/// current directory entry's inode birth time: its
+/// `<conversations>/<uuid>.db` files in its host's data folder, and for the
+/// CLI also its `presence/<uuid>.lock` files. The CLI closes a conversation's
+/// database after a while idle but holds its presence lock until the
+/// conversation is closed or the CLI exits.
 pub fn held(
     config: &AntigravityConfig,
     table: &dyn ProcessTable,
     pid: i32,
     uid: u32,
 ) -> Vec<String> {
-    let Some(_) = runtime(table, pid, uid) else {
-        return Vec::new();
-    };
-    let conv_dir = config.conversations();
-    let roots = [
-        conv_dir.clone(),
-        std::fs::canonicalize(&conv_dir).unwrap_or(conv_dir),
-    ];
+    host(table, pid, uid)
+        .map(|(runtime, kind)| held_by(config, table, runtime, kind, uid))
+        .unwrap_or_default()
+}
+
+/// The conversations `runtime`, identified as `kind`, holds, read from that
+/// host's folders. Empty unless its pid is still that same runtime of that
+/// same kind after its open files are read: the same pid and start time then
+/// mean the same process throughout, so a pid reused since `runtime` was
+/// identified cannot pair one host with another process's conversations.
+///
+/// The open files and that re-identification are read from the kernel, past
+/// any `ProcessSnapshot`: a cached answer would repeat what was read before
+/// the pid could have been reused, and so prove nothing about it.
+pub fn held_by(
+    config: &AntigravityConfig,
+    table: &dyn ProcessTable,
+    runtime: ProcessInfo,
+    kind: Host,
+    uid: u32,
+) -> Vec<String> {
+    let table = table.uncached().unwrap_or(table);
+    let same = || host(table, runtime.pid, uid) == Some((runtime, kind));
+    let host = kind;
+    let pid = runtime.pid;
+    let folders: Vec<([PathBuf; 2], &str)> =
+        std::iter::once((config.conversations_of(host), ".db"))
+            .chain(config.presence_of(host).map(|dir| (dir, ".lock")))
+            .map(|(dir, suffix)| {
+                let canonical = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+                ([dir, canonical], suffix)
+            })
+            .collect();
     let mut sessions = Vec::new();
     for file in table.opened_files(pid) {
         let Some(name) = file.path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let Some(sid) = name.strip_suffix(".db").filter(|s| is_uuid(s)) else {
-            continue;
-        };
         let Some(parent) = file.path.parent() else {
             continue;
         };
-        if !roots.iter().any(|root| same_path(PLATFORM, parent, root)) {
+        let Some(sid) = folders
+            .iter()
+            .filter(|(roots, _)| roots.iter().any(|root| same_path(PLATFORM, parent, root)))
+            .find_map(|(_, suffix)| name.strip_suffix(suffix))
+            .filter(|s| is_uuid(s))
+        else {
             continue;
-        }
+        };
         if file.birth_ns.is_some() && file.birth_ns == file_birth_ns(&file.path) {
             sessions.push(sid.to_owned());
         }
+    }
+    if !same() {
+        return Vec::new();
     }
     sessions.sort();
     sessions.dedup();

@@ -1,5 +1,12 @@
-//! Antigravity desktop: kernel-held conversations, transcript-witnessed caller
+//! Antigravity: kernel-held conversations, transcript-witnessed caller
 //! identification, and lifecycle-hook delivery (`~/.gemini/config/hooks.json`).
+//!
+//! Two hosts run Antigravity conversations, and both read that hooks file:
+//! - the desktop app, whose bundled `language_server` keeps its conversations
+//!   in `~/.gemini/antigravity`;
+//! - the `agy` CLI, which is its own language server and keeps its
+//!   conversations in `~/.gemini/antigravity-cli`.
+//!
 //! Passive history acquisition remains in RelayHistory's `antigravity` provider.
 use crate::relay::codex::turn_hook::TurnInbox;
 use std::path::{Path, PathBuf};
@@ -8,6 +15,8 @@ use std::time::Duration;
 
 pub mod caller;
 mod delivery;
+#[cfg(all(test, target_os = "macos"))]
+mod live_tests;
 pub mod proof;
 mod receipts;
 mod sessions;
@@ -16,6 +25,7 @@ mod settings;
 mod tests;
 
 pub use delivery::send;
+pub use proof::Host;
 pub use receipts::final_answer;
 pub use sessions::{discover, hook_answer, session};
 pub use settings::{AntigravitySettings, SETTING as DIRECT_DELIVERY_SETTING};
@@ -24,6 +34,8 @@ pub use settings::{AntigravitySettings, SETTING as DIRECT_DELIVERY_SETTING};
 pub struct AntigravityConfig {
     pub home: PathBuf,
     pub data_dir: PathBuf,
+    /// The `agy` CLI's own data folder (`~/.gemini/antigravity-cli`).
+    pub cli_data_dir: PathBuf,
     pub config_dir: PathBuf,
     inbox: Arc<TurnInbox>,
     helper: Arc<RwLock<PathBuf>>,
@@ -34,6 +46,7 @@ impl std::fmt::Debug for AntigravityConfig {
         f.debug_struct("AntigravityConfig")
             .field("home", &self.home)
             .field("data_dir", &self.data_dir)
+            .field("cli_data_dir", &self.cli_data_dir)
             .field("config_dir", &self.config_dir)
             .finish()
     }
@@ -46,6 +59,7 @@ impl AntigravityConfig {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join(".gemini").join("antigravity"));
+        let cli_data_dir = home.join(".gemini").join("antigravity-cli");
         let config_dir = home.join(".gemini").join("config");
         let state = home
             .join(".agentworkforce")
@@ -54,6 +68,7 @@ impl AntigravityConfig {
         Self {
             home: home.into(),
             data_dir,
+            cli_data_dir,
             config_dir,
             inbox: Arc::new(TurnInbox::open(state.join("claims.json")).retain_claims()),
             helper: Arc::new(RwLock::new(
@@ -62,16 +77,81 @@ impl AntigravityConfig {
         }
     }
 
+    /// The desktop app's conversations folder.
     pub fn conversations(&self) -> PathBuf {
-        self.data_dir.join("conversations")
+        self.conversations_of(Host::Desktop)
     }
 
+    /// The desktop app's brain folder.
     pub fn brain(&self) -> PathBuf {
-        self.data_dir.join("brain")
+        self.brain_of(Host::Desktop)
     }
 
+    /// The desktop app's conversation summaries.
     pub fn summaries_db(&self) -> PathBuf {
-        self.data_dir.join("conversation_summaries.db")
+        self.summaries_db_of(Host::Desktop)
+    }
+
+    /// The data folder `host` keeps its conversations in.
+    pub fn data_dir_of(&self, host: Host) -> &Path {
+        match host {
+            Host::Desktop => &self.data_dir,
+            Host::Cli => &self.cli_data_dir,
+        }
+    }
+
+    pub fn conversations_of(&self, host: Host) -> PathBuf {
+        self.data_dir_of(host).join("conversations")
+    }
+
+    pub fn brain_of(&self, host: Host) -> PathBuf {
+        self.data_dir_of(host).join("brain")
+    }
+
+    pub fn summaries_db_of(&self, host: Host) -> PathBuf {
+        self.data_dir_of(host).join("conversation_summaries.db")
+    }
+
+    /// The folder of per-conversation presence locks: the CLI holds
+    /// `presence/<uuid>.lock` open for as long as a conversation is open in
+    /// it, idle or not. The desktop app keeps none.
+    pub fn presence_of(&self, host: Host) -> Option<PathBuf> {
+        match host {
+            Host::Desktop => None,
+            Host::Cli => Some(self.cli_data_dir.join("presence")),
+        }
+    }
+
+    /// Which host's folder holds the conversation `sid`, for reads that have
+    /// no live runtime to ask (receipts, final answers). The CLI's folder
+    /// holds it when it has the conversation's database or its presence lock
+    /// (a CLI chat can be open with only its lock). A conversation in neither
+    /// folder is read as the desktop's, as before the CLI was known. One in
+    /// both is ambiguous, and a folder whose files cannot be inspected
+    /// (other than by being absent) fails closed: both are `None`.
+    pub fn host_of_conversation(&self, sid: &str) -> Option<Host> {
+        if !crate::relay::store::is_uuid(sid) {
+            return None;
+        }
+        let exists = |path: PathBuf| match std::fs::metadata(path) {
+            Ok(meta) => Some(meta.is_file()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+            Err(_) => None,
+        };
+        let desktop = exists(
+            self.conversations_of(Host::Desktop)
+                .join(format!("{sid}.db")),
+        )?;
+        let cli = exists(self.conversations_of(Host::Cli).join(format!("{sid}.db")))?
+            || match self.presence_of(Host::Cli) {
+                Some(dir) => exists(dir.join(format!("{sid}.lock")))?,
+                None => false,
+            };
+        match (desktop, cli) {
+            (true, true) => None,
+            (false, true) => Some(Host::Cli),
+            _ => Some(Host::Desktop),
+        }
     }
 
     pub fn hooks_file(&self) -> PathBuf {
