@@ -6,7 +6,7 @@
   },
   "status": "completed",
   "startedAt": "2026-12-07T07:28:54.339Z",
-  "completedAt": "2026-12-07T07:36:32.789Z",
+  "completedAt": "2026-12-07T07:56:10.716Z",
   "agents": [
     {
       "name": "default",
@@ -45,17 +45,68 @@
             "reasoning": "A failed lookup, a reused name, or a disabled requester approval setting must not turn an agent permission prompt into an owner DM. The pending request can expire to the harness denial."
           },
           "significance": "high"
+        },
+        {
+          "ts": 1796630015971,
+          "type": "decision",
+          "content": "Reapply the recorded launch policy on cold resume: Reapply the recorded launch policy on cold resume",
+          "raw": {
+            "question": "Reapply the recorded launch policy on cold resume",
+            "chosen": "Reapply the recorded launch policy on cold resume",
+            "alternatives": [],
+            "reasoning": "Codex restores its approval policy from thread history but reloads runtime tool defaults. Save the effective launch access with the spawn and read tool configuration again when the thread is unloaded."
+          },
+          "significance": "high"
         }
       ]
     }
   ],
   "retrospective": {
-    "summary": "Set thread-scoped Codex approval defaults for full-access starts and forks. Route permission prompts to verified requesters and send user-input notices through the owner route.",
-    "approach": "Compare Codex source and installed app-server behavior, then cover start, fork, requester lookup failures, and owner-only choices in Relay tests.",
+    "summary": "Implement full-access Codex starts, forks and cold resumes, and deliver spawned permission prompts to their verified requester.",
+    "approach": "Verify Codex config semantics against the installed app server and cover the access policy, requester routing, and launch recovery in Relay tests.",
     "confidence": 0.8
   },
-  "commits": [],
-  "filesChanged": [],
+  "commits": [
+    "b9b64020e",
+    "8df948194",
+    "03338f484",
+    "bd4b7b4aa"
+  ],
+  "filesChanged": [
+    ".agentworkforce/trajectories/completed/2026-12/traj_67jwlmf5cw9p/summary.md",
+    ".agentworkforce/trajectories/completed/2026-12/traj_67jwlmf5cw9p/trajectory.json",
+    "CHANGELOG.md",
+    "crates/relay-node/src/relay/codex/app_server.rs",
+    "crates/relay-node/src/relay/codex/app_server/delivery.rs",
+    "crates/relay-node/src/relay/codex/app_server/tests/spawned.rs",
+    "crates/relay-node/src/relay/delivery/session_text/source_tests.rs",
+    "crates/relay-node/src/relay/harness.rs",
+    "crates/relay-node/src/relay/harness/claude/channel/tests.rs",
+    "crates/relay-node/src/relay/harness/codex.rs",
+    "crates/relay-node/src/relay/harness/codex/tests.rs",
+    "crates/relay-node/src/relay/harness/devin/tests.rs",
+    "crates/relay-node/src/relay/harness/droid/tests.rs",
+    "crates/relay-node/src/relay/harness/grok/tests.rs",
+    "crates/relay-node/src/relay/harness/muse/tests.rs",
+    "crates/relay-node/src/relay/harness/opencode/tests.rs",
+    "crates/relay-node/src/relay/spawn.rs",
+    "crates/relay-node/src/relay/spawn/drive.rs",
+    "crates/relay-node/src/relay/spawn/drive/claude.rs",
+    "crates/relay-node/src/relay/spawn/drive/claude/tests.rs",
+    "crates/relay-node/src/relay/spawn/handover/tests.rs",
+    "crates/relay-node/src/relay/spawn/intents.rs",
+    "crates/relay-node/src/relay/spawn/invoke.rs",
+    "crates/relay-node/src/relay/spawn/launch.rs",
+    "crates/relay-node/src/relay/spawn/restore_origin.rs",
+    "crates/relay-node/src/relay/spawn/tests/leader_approvals.rs",
+    "crates/relay-node/src/relay/spawn/tests/requester_approvals.rs",
+    "crates/relay-node/src/relay/store/spawn.rs"
+  ],
   "projectId": "AgentWorkforce/relay",
-  "tags": []
+  "tags": [],
+  "_trace": {
+    "startRef": "54d83f124a4645c319dd6cb93d2cfcec403ddeeb",
+    "endRef": "b9b64020e6544e1708dd570b4746aa57e0066869",
+    "traceId": "17552f81-d3c8-46be-8e85-88d41493f694"
+  }
 }
