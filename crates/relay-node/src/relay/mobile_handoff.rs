@@ -531,9 +531,17 @@ impl Core {
         };
         let admit = || {
             if let Some(authority) = &authority {
+                self.store.reload().map_err(|_| {
+                    InjectOutcome::Waiting("Waiting to read the current native input state.".into())
+                })?;
                 authority
                     .check(self, registration)
                     .map_err(|failure| failure.outcome())?;
+                if self.native_input_retired(registration, delivery) {
+                    return Err(InjectOutcome::Refused(
+                        "This native delivery or recipient has been retired.".into(),
+                    ));
+                }
                 if !self.store.read(|store| store.mobile_claude_handoff_on()) {
                     return Err(InjectOutcome::Refused(
                         "The native mobile route was turned off before submission.".into(),

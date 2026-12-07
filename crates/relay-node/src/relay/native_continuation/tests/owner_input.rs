@@ -1535,40 +1535,55 @@ async fn stale_managed_descriptor_preserves_enabled_mobile_owner_queue() {
 }
 
 #[tokio::test]
-async fn mobile_opt_out_before_commit_leaves_no_queue_or_route_claim() {
-    let (_home, _server, core, _native, registration, delivery, _cloud, world) =
-        managed_core_fixture().await;
-    core.mobile_claude_plugins
-        .fixture_target(registration.target.clone());
-    core.mobile_claude_plugins.note_poll(&registration.target);
-    let _doorbell = core
-        .mobile_claude_plugins
-        .listen(&registration.target)
-        .unwrap();
-    assert!(core.mobile_handoff_enabled(&registration));
-    let disabling = core.clone();
-    *core.owner_input_before_mobile_journal.lock().unwrap() = Some(Box::new(move || {
-        disabling
-            .store
-            .update(|store| store.mobile_claude_handoff = Some(false))
+async fn mobile_opt_out_and_retirement_before_commit_leave_no_queue_or_route_claim() {
+    for retire in [false, true] {
+        let (_home, _server, core, _native, registration, delivery, _cloud, world) =
+            managed_core_fixture().await;
+        core.mobile_claude_plugins
+            .fixture_target(registration.target.clone());
+        core.mobile_claude_plugins.note_poll(&registration.target);
+        let _doorbell = core
+            .mobile_claude_plugins
+            .listen(&registration.target)
             .unwrap();
-        disabling.mobile_handoff_disabled().unwrap();
-    }));
-    assert!(matches!(
-        core.deliver_mobile_turn(&registration, &delivery, "pending owner input", true)
-            .await,
-        InjectOutcome::Refused(_)
-    ));
-    assert!(core
-        .previous_mobile_delivery(&registration, &delivery, true)
-        .await
-        .is_none());
-    assert!(matches!(
-        core.observe_managed_headless(&registration, &delivery, "", false)
-            .await,
-        crate::relay::managed_native::Observation::Absent
-    ));
-    assert!(world.frames.lock().unwrap().is_empty());
+        assert!(core.mobile_handoff_enabled(&registration));
+        assert!(core.pin_native_input(&registration, &delivery));
+        let updating = core.clone();
+        let (held, pending) = (registration.clone(), delivery.clone());
+        *core.owner_input_before_mobile_journal.lock().unwrap() = Some(Box::new(move || {
+            if retire {
+                let (other, _) = Core::with_plugins(updating.config.clone(), Plugins::default());
+                other
+                    .store
+                    .update(|store| {
+                        store.acknowledge_owner_input(&held.base_url, &held.agent_id, &pending.id)
+                    })
+                    .unwrap();
+                assert!(!updating.native_input_retired(&held, &pending));
+            } else {
+                updating
+                    .store
+                    .update(|store| store.mobile_claude_handoff = Some(false))
+                    .unwrap();
+                updating.mobile_handoff_disabled().unwrap();
+            }
+        }));
+        let outcome = core
+            .deliver_mobile_turn(&registration, &delivery, "pending owner input", true)
+            .await;
+        assert!(matches!(outcome, InjectOutcome::Refused(_)), "{outcome:?}");
+        assert_eq!(core.native_input_retired(&registration, &delivery), retire);
+        assert!(core
+            .previous_mobile_delivery(&registration, &delivery, true)
+            .await
+            .is_none());
+        assert!(matches!(
+            core.observe_managed_headless(&registration, &delivery, "", false)
+                .await,
+            crate::relay::managed_native::Observation::Absent
+        ));
+        assert!(world.frames.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
