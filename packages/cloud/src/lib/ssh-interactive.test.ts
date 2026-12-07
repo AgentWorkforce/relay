@@ -111,8 +111,8 @@ describe('wrapWithLaunchCheckpoint', () => {
 
   it('prints the recognition marker on stdout and keeps the visible line on stderr', () => {
     const wrapped = wrapWithLaunchCheckpoint('true');
-    expect(wrapped.indexOf("'ay] provider cli ready'")).toBeLessThan(wrapped.indexOf('>&2'));
-    expect(wrapped).toMatch(/>&2\s*;/);
+    expect(wrapped).toMatch(/^printf '%s%s\\n' '\[agent-rel' 'ay\] provider cli ready'; /);
+    expect(wrapped.indexOf('>&2')).toBeGreaterThan(wrapped.indexOf(';'));
   });
 
   it('preserves env-var prefixes in the wrapped command', () => {
@@ -691,7 +691,12 @@ describe('runInteractiveSession — system OpenSSH', () => {
       },
       kill,
     }));
-    const { opts } = createSession();
+    const holds: Array<() => void> = [];
+    const setTimeoutFn = ((fn: () => void, ms?: number) => {
+      if (ms === 100) holds.push(fn);
+      return holds.length as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    const { opts } = createSession({ setTimeout: setTimeoutFn });
     opts.runtime = { ...opts.runtime, spawnLoginPty };
     const stdoutWrite = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
     try {
@@ -702,7 +707,25 @@ describe('runInteractiveSession — system OpenSSH', () => {
       expect(writes).toContain('\u001b[A');
       expect(kill).not.toHaveBeenCalled();
       process.stdin.emit('data', '\u001b');
+      expect(kill).not.toHaveBeenCalled();
+      process.stdin.emit('data', '[');
+      expect(kill).not.toHaveBeenCalled();
+      process.stdin.emit('data', 'A');
+      expect(writes).toContain('\u001b[A');
+      expect(writes).not.toContain('\u001b');
+      expect(kill).not.toHaveBeenCalled();
+      process.stdin.emit('data', '\u001b');
+      process.stdin.emit('data', '[A');
+      expect(writes).toContain('\u001b[A');
+      expect(writes).not.toContain('\u001b');
+      expect(kill).not.toHaveBeenCalled();
+      holds.at(-1)?.();
+      expect(kill).not.toHaveBeenCalled();
+      process.stdin.emit('data', '\u001b');
+      expect(kill).not.toHaveBeenCalled();
+      holds.at(-1)?.();
       expect(kill).toHaveBeenCalledWith('SIGTERM');
+      expect(writes).not.toContain('\u001b');
       onExit?.({ exitCode: 0, signal: null });
       await expect(pending).resolves.toMatchObject({ authDetected: true, exitCode: 0 });
     } finally {
@@ -724,12 +747,48 @@ describe('runInteractiveSession — system OpenSSH', () => {
     try {
       const pending = runInteractiveSession(opts);
       await Promise.resolve();
-      process.stdin.emit('data', '\u001b');
-      expect(stdin.write).toHaveBeenCalledWith('\u001b');
+      const write = stdin.write as ReturnType<typeof vi.fn>;
+      process.stdin.emit('data', '\u0003');
+      expect(write).toHaveBeenCalledWith('\u0003');
+      const writesAfterPreLogin = write.mock.calls.length;
       stdout.emit('data', Buffer.from(`${LAUNCH_CHECKPOINT_MARKER}\nYou are authenticated\n`));
       process.stdin.emit('data', '\u0003');
-      expect(stdin.write).not.toHaveBeenCalledWith('\u0003');
+      expect(write.mock.calls.length).toBe(writesAfterPreLogin);
       expect(child.kill).toHaveBeenCalledWith('SIGTERM');
+      child.emit('close', 0, null);
+      await expect(pending).resolves.toMatchObject({ authDetected: true, exitCode: 0 });
+    } finally {
+      stdoutWrite.mockRestore();
+    }
+  });
+
+  it('forwards a pipe-mode arrow key that arrives as Escape and then the rest', async () => {
+    const stdout = new EventEmitter();
+    const child = new EventEmitter() as ChildProcess;
+    const stdin = fakeStdin();
+    child.stdin = stdin;
+    child.stdout = stdout as ChildProcess['stdout'];
+    child.stderr = new EventEmitter() as ChildProcess['stderr'];
+    child.kill = vi.fn(() => true);
+    const holds: Array<() => void> = [];
+    const setTimeoutFn = ((fn: () => void, ms?: number) => {
+      if (ms === 100) holds.push(fn);
+      return holds.length as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    const spawn = vi.fn(() => child);
+    const { opts } = createSession({ spawn, timeoutMs: 60_000, setTimeout: setTimeoutFn });
+    const stdoutWrite = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      const pending = runInteractiveSession(opts);
+      await Promise.resolve();
+      stdout.emit('data', Buffer.from(`${LAUNCH_CHECKPOINT_MARKER}\nYou are authenticated\n`));
+      process.stdin.emit('data', '\u001b');
+      expect(child.kill).not.toHaveBeenCalled();
+      process.stdin.emit('data', '[A');
+      expect(stdin.write).toHaveBeenCalledWith('\u001b[A');
+      expect(stdin.write).not.toHaveBeenCalledWith('\u001b');
+      holds.at(-1)?.();
+      expect(child.kill).not.toHaveBeenCalled();
       child.emit('close', 0, null);
       await expect(pending).resolves.toMatchObject({ authDetected: true, exitCode: 0 });
     } finally {

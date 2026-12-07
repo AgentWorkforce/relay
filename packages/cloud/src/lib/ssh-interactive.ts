@@ -152,9 +152,58 @@ export function wrapWithLaunchCheckpoint(command: string): string {
   return `${marker}; ${visible}; ${command}`;
 }
 
-/** A lone Escape or Ctrl+C. An arrow key is Escape followed by more bytes. */
-function isPostLoginExit(data: string): boolean {
-  return data === '\u0003' || data === '\u001b';
+/**
+ * How long a trailing Escape is held before it is the exit key.
+ * An arrow can arrive as Escape in one stdin event and the rest in the next.
+ * Those events are far closer than this hold. A lone Escape still ends the session.
+ */
+const LONE_ESCAPE_HOLD_MS = 100;
+
+function isArrowParam(char: string): boolean {
+  return (char >= '0' && char <= '9') || char === ';';
+}
+
+/**
+ * Read an Escape sequence that starts at `start`.
+ * A CSI or SS3 sequence that is still short one or more bytes is incomplete.
+ * Anything else, including a finished arrow, is ordinary input.
+ */
+function classifyFromEscape(
+  input: string,
+  start: number
+): { kind: 'incomplete' } | { kind: 'done'; end: number } {
+  const second = start + 1;
+  if (second >= input.length) return { kind: 'incomplete' };
+  const intro = input[second];
+  if (intro === '[') {
+    let cursor = second + 1;
+    while (cursor < input.length && isArrowParam(input[cursor] ?? '')) cursor += 1;
+    if (cursor >= input.length) return { kind: 'incomplete' };
+    return { kind: 'done', end: cursor + 1 };
+  }
+  if (intro === 'O') {
+    if (second + 1 >= input.length) return { kind: 'incomplete' };
+    return { kind: 'done', end: second + 2 };
+  }
+  return { kind: 'done', end: second + 1 };
+}
+
+/**
+ * Separate bytes that are safe to forward from a trailing Escape that might
+ * still be the start of an arrow. Ctrl+C is handled by the caller.
+ */
+function consumePostLoginKeys(input: string): { forward: string; pending: string } {
+  let index = 0;
+  while (index < input.length) {
+    const escapeAt = input.indexOf('\u001b', index);
+    if (escapeAt < 0) return { forward: input, pending: '' };
+    const parsed = classifyFromEscape(input, escapeAt);
+    if (parsed.kind === 'incomplete') {
+      return { forward: input.slice(0, escapeAt), pending: input.slice(escapeAt) };
+    }
+    index = parsed.end;
+  }
+  return { forward: input, pending: '' };
 }
 
 function terminalSize(): { columns: number; rows: number } {
@@ -205,6 +254,82 @@ function bindLocalStdin(write: (data: string) => void, onError: (error: Error) =
     throw err;
   }
   return release;
+}
+
+/**
+ * Copy local input to `write`. Before login every byte is forwarded, including
+ * Ctrl+C. After login, Ctrl+C ends the session immediately. A lone Escape ends
+ * it only after {@link LONE_ESCAPE_HOLD_MS}, so an arrow that starts with
+ * Escape in one event and finishes in the next is typed through instead.
+ */
+function bindPostLoginInput(
+  write: (data: string) => void,
+  onError: (error: Error) => void,
+  isAuthenticated: () => boolean,
+  onExit: () => void,
+  schedule: typeof setTimeout
+): () => void {
+  let pending = '';
+  let hold: ReturnType<typeof setTimeout> | undefined;
+  let released = false;
+
+  const clearHold = () => {
+    if (hold === undefined) return;
+    clearTimeout(hold);
+    hold = undefined;
+  };
+
+  const armHold = () => {
+    clearHold();
+    hold = schedule(() => {
+      hold = undefined;
+      if (released) return;
+      const held = pending;
+      pending = '';
+      if (held === '\u001b') {
+        onExit();
+        return;
+      }
+      if (!held) return;
+      try {
+        write(held);
+      } catch (error) {
+        onError(asError(error));
+      }
+    }, LONE_ESCAPE_HOLD_MS);
+  };
+
+  const push = (data: string) => {
+    if (!isAuthenticated()) {
+      clearHold();
+      const text = pending + data;
+      pending = '';
+      write(text);
+      return;
+    }
+    if (data === '\u0003') {
+      clearHold();
+      pending = '';
+      onExit();
+      return;
+    }
+    clearHold();
+    const decision = consumePostLoginKeys(pending + data);
+    pending = '';
+    if (decision.forward) write(decision.forward);
+    if (decision.pending) {
+      pending = decision.pending;
+      armHold();
+    }
+  };
+
+  const releaseStdin = bindLocalStdin(push, onError);
+  return () => {
+    released = true;
+    clearHold();
+    pending = '';
+    releaseStdin();
+  };
 }
 
 function asError(error: unknown): Error {
@@ -510,17 +635,21 @@ async function runLoginPty(
       state.seenLaunch = false;
       state.armed = true;
 
-      const releaseStdin = bindLocalStdin((data) => {
-        if (state.authDetected && isPostLoginExit(data)) {
+      const releaseStdin = bindPostLoginInput(
+        (data) => {
+          pty.write(data);
+        },
+        onIoError,
+        () => state.authDetected,
+        () => {
           try {
             pty.kill('SIGTERM');
           } catch {
             // already exited
           }
-          return;
-        }
-        pty.write(data);
-      }, onIoError);
+        },
+        watch.setTimeout
+      );
       release = () => {
         releaseStdin();
         process.stdout.off('resize', onResize);
@@ -629,17 +758,21 @@ async function runLoginPipe(
       state.buffer = '';
       state.seenLaunch = false;
       state.armed = true;
-      release = bindLocalStdin((data) => {
-        if (state.authDetected && isPostLoginExit(data)) {
+      release = bindPostLoginInput(
+        (data) => {
+          child.stdin?.write(data);
+        },
+        onIoError,
+        () => state.authDetected,
+        () => {
           try {
             child.kill('SIGTERM');
           } catch {
             // already exited
           }
-          return;
-        }
-        child.stdin?.write(data);
-      }, onIoError);
+        },
+        watch.setTimeout
+      );
 
       timer = watch.setTimeout(() => {
         if (state.authDetected) return;

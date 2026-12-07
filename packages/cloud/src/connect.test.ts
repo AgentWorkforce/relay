@@ -139,25 +139,40 @@ describe('connectProvider OpenSSH probe', () => {
       auth: { token: 't' },
     });
 
-    await expect(
-      connectProvider({
-        provider: 'claude',
-        io: { log: vi.fn(), error: vi.fn() },
-        runtime: {
-          probeSystemOpenSsh: async () => ({
-            executable: '/opt/openssh/bin/ssh',
-            offersMlkem768x25519: true,
-          }),
-          spawnLoginPty,
-          createAskpassScript: () => '/tmp/ar-askpass-missing-connect',
-        },
-      })
-    ).rejects.toThrow(/did not complete/);
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    try {
+      await expect(
+        connectProvider({
+          provider: 'claude',
+          io: { log: vi.fn(), error: vi.fn() },
+          runtime: {
+            probeSystemOpenSsh: async () => ({
+              executable: '/opt/openssh/bin/ssh',
+              offersMlkem768x25519: true,
+            }),
+            spawnLoginPty,
+            createAskpassScript: () => '/tmp/ar-askpass-missing-connect',
+          },
+        })
+      ).rejects.toThrow(/did not complete/);
+      expect(timeout).toHaveBeenCalledWith(DEFAULT_REFRESH_TIMEOUT_MS);
+    } finally {
+      timeout.mockRestore();
+    }
 
     expect(spawnLoginPty.mock.calls[0]?.[0]).toBe('/opt/openssh/bin/ssh');
     const args = spawnLoginPty.mock.calls[0]?.[1] as string[];
     expect(args).toContain('ControlPath=none');
     expect(args.join(' ')).not.toContain('claude');
+    expect(mocks.authorizedApiFetch).toHaveBeenCalledWith(
+      expect.anything(),
+      '/api/v1/cli/auth/complete',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ sessionId: 'sess-1', success: false }),
+        signal: expect.any(AbortSignal),
+      })
+    );
   });
 
   it('marks the cloud session failed when the ssh session throws, and keeps that error', async () => {

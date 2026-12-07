@@ -247,6 +247,9 @@ export async function connectProvider(options: ConnectProviderOptions): Promise<
   const { response: completeResponse } = await authorizedApiFetch(auth, '/api/v1/cli/auth/complete', {
     method: 'POST',
     body: JSON.stringify({ sessionId: start.sessionId, success: authSuccess }),
+    // Same budget as the failure report. This POST has no other deadline, and
+    // the signal also bounds a refresh that reuses this init.
+    signal: AbortSignal.timeout(DEFAULT_REFRESH_TIMEOUT_MS),
   });
 
   if (!completeResponse.ok) {
