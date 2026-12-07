@@ -645,6 +645,20 @@ sessions (`harness_setup::local_socket_instructions`, `harness-setup.md`), and
 the description of the `send_relay_message` tool Devin and Muse sessions get
 (`harness::relay_mcp`).
 
+A session that has the hosted MCP's tools is also told how to get its
+owner's decision (`hosted_mcp::OWNER_RULE`): only through the owner's Agent
+Relay inbox, with `ask_owner_question` for a question or
+`request_owner_approval` for one exact action, at `blocking` severity when
+work waits on it; it keeps the returned request ID and polls it
+(`get_owner_question`, `get_owner_approval_request`), sends no DM repeating
+the request, and, if those tools are unavailable, reports that blocker
+instead of asking by DM. The Claude SessionStart preamble states it for
+`McpAccess::Declared` and, worded "if they are available"
+(`OWNER_RULE_IF_AVAILABLE`), for `McpAccess::Unknown`; Copilot's identity
+context states it too. A socket-only session (`McpAccess::SocketOnly`, Codex's
+preamble, the spawned-session socket instructions) has no owner inbox on the
+socket and is not told it, and no per-message reply hint carries it.
+
 When Relaycast finds no agent for a direct send's recipient (`agent_not_found`
 or `address_not_found`), the core reads the workspace roster, idle agents
 included (the socket's cached `GET /agents?include_idle=1` read for a session;

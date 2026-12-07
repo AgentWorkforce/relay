@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `agent-relay-node`: a Claude Code or Copilot session with the agent-relay MCP tools is now told at start to ask its owner for a decision only through the owner's Agent Relay inbox (`ask_owner_question` or `request_owner_approval`, blocking when work waits on it), to keep and poll the returned request ID, and never to repeat the request by DM; without those tools it reports the blocker instead of asking by DM. Socket-only sessions and reply hints are unchanged.
+
 ### Fixed
 
 - `agent-relay-node`: relayed messages now wake an Antigravity desktop chat (2.38 or later) that sits open after its turn, instead of waiting for your next prompt in it.
