@@ -369,9 +369,14 @@ fn two_independent_core_calls_serialize_and_submit_the_same_uuid_once() {
     std::thread::scope(|s| {
         let a = s.spawn(|| outcome(w.outcome(&input, Some(&|| true))));
         let b = s.spawn(|| outcome(w.outcome(&input, Some(&|| true))));
-        assert_eq!(a.join().unwrap(), InjectOutcome::Delivered);
-        assert_eq!(b.join().unwrap(), InjectOutcome::Delivered);
+        for result in [a.join().unwrap(), b.join().unwrap()] {
+            assert!(matches!(
+                result,
+                InjectOutcome::Delivered | InjectOutcome::Waiting(_)
+            ));
+        }
     });
+    assert_eq!(outcome(w.outcome(&input, None)), InjectOutcome::Delivered);
     assert_eq!(w.frames.lock().unwrap().len(), 1);
 }
 
@@ -839,16 +844,58 @@ fn independent_process_offer_helper() {
         registry: PathBuf::from(request["registry"].as_str().unwrap()),
         journal: PathBuf::from(request["journal"].as_str().unwrap()),
     };
-    assert_eq!(
-        outcome(offer(
+    let deadline = Instant::now() + RECEIPT_WAIT;
+    loop {
+        let result = outcome(offer(
             &paths,
             &input,
             &SystemProcesses::default(),
             Some(&|| true),
-            RECEIPT_WAIT
-        )),
+            RECEIPT_WAIT,
+        ));
+        if result == InjectOutcome::Delivered {
+            break;
+        }
+        assert!(matches!(result, InjectOutcome::Waiting(_)), "{result:?}");
+        assert!(Instant::now() < deadline, "active attempt did not settle");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn an_active_writer_marker_waits_until_its_zero_byte_rollback_is_known() {
+    let w = World::new(true);
+    let input = w.input("active-writer", "must not be failed before submission");
+    let held = channel::hold_writer_for_test();
+    let valid = AtomicBool::new(true);
+    let guard = CheckedAdmission(|| {
+        if valid.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(waiting())
+        }
+    });
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| outcome(w.outcome(&input, Some(&guard))));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !w.paths.record(&input).exists() {
+            assert!(Instant::now() < deadline, "writer did not persist attempt");
+            std::thread::yield_now();
+        }
+        assert!(matches!(
+            outcome(w.outcome(&input, None)),
+            InjectOutcome::Waiting(_)
+        ));
+        assert!(w.frames.lock().unwrap().is_empty());
+        valid.store(false, Ordering::SeqCst);
+        drop(held);
+        assert!(matches!(writer.join().unwrap(), InjectOutcome::Waiting(_)));
+    });
+    assert_eq!(
+        outcome(w.outcome(&input, Some(&|| true))),
         InjectOutcome::Delivered
     );
+    assert_eq!(w.frames.lock().unwrap().len(), 1);
 }
 
 #[test]

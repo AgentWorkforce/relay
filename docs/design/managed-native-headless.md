@@ -84,9 +84,14 @@ provider output or credentials.
 ## Serialization and recovery
 
 Read-only discovery checks existing records without creating directories or
-acquiring the write lock. With no record, ordinary delivery and enabled mobile
-routes do not depend on writable managed state. Unknown authority retains its
-retryable wait when a prior unattempted channel has changed.
+waiting for the write lock. A known attempted record with no accepted receipt
+uses a nonblocking read-only lock check to distinguish an active writer from
+an abandoned attempt. With no record, ordinary delivery and enabled mobile
+routes do not depend on writable managed state. When an existing record has `attempted: false`, descriptor/log/FIFO changes
+are not checked by observation: an `OwnerWaiting` caller keeps Waiting. An
+attempted record with an active writer also returns Waiting, because that
+writer can still finish acceptance or roll back a zero-byte failure. Once the
+writer releases its lock, a missing or in-doubt receipt returns InDoubt.
 
 Core uses an advisory per-session lock and shared write-ahead journal under
 `native-headless/.core-input/<sha256-session-id>/` in the registry. This path

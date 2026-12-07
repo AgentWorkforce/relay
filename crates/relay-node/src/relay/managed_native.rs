@@ -370,7 +370,7 @@ fn prior_record(paths: &Paths, input: &Input) -> Result<Option<Record>, InjectOu
     }
     Ok(prior)
 }
-fn observe_record(record: &Record, input: &Input) -> Offer {
+fn settled_record(record: &Record, input: &Input) -> Offer {
     if record.attempted {
         Offer::Outcome(
             receipt(&record.descriptor, input, &record.digest)
@@ -382,8 +382,52 @@ fn observe_record(record: &Record, input: &Input) -> Offer {
         Offer::Ready
     }
 }
+fn observation_lock(paths: &Paths, input: &Input) -> io::Result<Option<std::fs::File>> {
+    let path = paths.shared(input).join(".lock");
+    let before = private(&path, false)?;
+    if !before.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let after = file.metadata()?;
+    if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    match fs2::FileExt::try_lock_shared(&file) {
+        Ok(()) => Ok(Some(file)),
+        Err(error) if fs::lock_held(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+fn observe_record(paths: &Paths, record: &Record, input: &Input) -> Offer {
+    if !record.attempted {
+        return Offer::Ready;
+    }
+    if let Ok(Some(outcome @ (InjectOutcome::Delivered | InjectOutcome::Refused(_)))) =
+        receipt(&record.descriptor, input, &record.digest)
+    {
+        return Offer::Outcome(outcome);
+    }
+    // A write-ahead marker is not yet evidence of a completed/abandoned
+    // attempt. Never terminally fail it while its writer can roll back a
+    // proven zero-byte denial. This never creates a lock file or waits.
+    let _lock = match observation_lock(paths, input) {
+        Ok(None) => return Offer::Outcome(waiting()),
+        Ok(Some(lock)) => lock,
+        Err(_) => return Offer::Outcome(uncertain()),
+    };
+    match prior_record(paths, input) {
+        Ok(Some(current)) => settled_record(&current, input),
+        Ok(None) => Offer::Outcome(uncertain()),
+        Err(outcome) => Offer::Outcome(outcome),
+    }
+}
 /// New submission serializes on registry/.core-input/<session-hash>/.lock.
-/// Prior receipt observation is read-only and does not acquire that lock.
+/// Prior receipt observation tries that lock read-only only for a known
+/// attempted message, without waiting or gating unrelated peer deliveries.
 fn offer_route(
     paths: &Paths,
     input: &Input,
@@ -397,7 +441,7 @@ fn offer_route(
         Err(outcome) => return Offer::Outcome(outcome),
     };
     if let Some(record) = initial.as_ref().filter(|record| record.attempted) {
-        return observe_record(record, input);
+        return observe_record(paths, record, input);
     }
     if initial.is_none() && prefer_existing {
         return Offer::Absent;
@@ -432,7 +476,7 @@ fn offer_route(
         Err(outcome) => return Offer::Outcome(outcome),
     };
     if let Some(record) = prior.as_ref().filter(|record| record.attempted) {
-        return observe_record(record, input);
+        return settled_record(record, input);
     }
     if prior.is_none() && prefer_existing {
         return Offer::Absent;
@@ -581,7 +625,7 @@ impl Core {
         match tokio::task::spawn_blocking(move || {
             let paths = Paths::from_config(&config);
             match prior_record(&paths, &input) {
-                Ok(Some(record)) => observe_record(&record, &input),
+                Ok(Some(record)) => observe_record(&paths, &record, &input),
                 Ok(None) => Offer::Absent,
                 Err(outcome) => Offer::Outcome(outcome),
             }

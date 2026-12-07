@@ -1619,12 +1619,12 @@ async fn existing_mobile_route_needs_no_writable_managed_state() {
             managed_core_fixture().await;
         let state = world.root.join("unused-state");
         std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o500)).unwrap();
         let selected = if symlink {
             let link = world.root.join("state-link");
             std::os::unix::fs::symlink(&state, &link).unwrap();
             link
         } else {
-            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o500)).unwrap();
             state.clone()
         };
         let mut config = old.config.clone();

@@ -52,3 +52,10 @@ runs on a blocking worker. Added Core regressions cover read-only/symlinked
 unused XDG state, an unrelated peer during a held managed lock, and a stale
 unattempted receiver while authority is unknown. The revoked-acceptance
 regression explicitly asserts no extra provider frame.
+
+Final active-writer review repair: a pending write-ahead record waits while its
+writer holds the session lock. The observer opens the existing lock read-only
+and never blocks or creates it. After writer completion it rereads both
+markers and the exact receipt under a shared lock. The regression blocks the
+real writer, observes Waiting, forces zero-byte denial, then retries once.
+Both unused-state variants are now explicitly read-only.
