@@ -132,7 +132,9 @@ describe('isolated worker authored runtime', () => {
         expect(fs.realpathSync(target)).toBe(fs.realpathSync(SURFACE_ROOT));
         // Causal negative: exactly the materialized flow fails with the former
         // missing-dependency layout; do not substitute a classifier-only test.
-        fs.rmSync(target);
+        // 24.5.0 fs.rmSync throws ERR_FS_EISDIR on a directory symlink. Unlink
+        // removes the link and leaves the real Surface package in place.
+        fs.unlinkSync(target);
         const refused = spawnSync(process.execPath, [entry, 'flows', 'run', f.workflow, '--input', '{}'], {
           cwd: f.runDir,
           env: childEnv,

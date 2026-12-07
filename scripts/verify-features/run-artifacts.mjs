@@ -7,6 +7,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
@@ -61,9 +62,20 @@ function ensureRealDirectory(directory, label, { recursive = false } = {}) {
   }
 }
 
+// Node.js 24.5.0 fs.rmSync treats a symlink to a directory as a directory and
+// throws ERR_FS_EISDIR unless recursive is set. Recursive removal would follow
+// that link. Unlink removes only the symlink.
+function removeExistingLink(linkPath) {
+  try {
+    unlinkSync(linkPath);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+}
+
 function replaceWithSymlink(linkPath, target, nonce, type, platform = process.platform) {
   const temporaryLink = `${linkPath}.${nonce}.tmp`;
-  rmSync(temporaryLink, { force: true });
+  removeExistingLink(temporaryLink);
   try {
     symlinkSync(target, temporaryLink, type);
     // Windows cannot atomically replace an existing symlink with rename.
@@ -72,7 +84,7 @@ function replaceWithSymlink(linkPath, target, nonce, type, platform = process.pl
     if (platform === 'win32') {
       let lastError;
       for (let attempt = 0; attempt < 8; attempt += 1) {
-        rmSync(linkPath, { force: true });
+        removeExistingLink(linkPath);
         try {
           renameSync(temporaryLink, linkPath);
           return;
@@ -85,7 +97,7 @@ function replaceWithSymlink(linkPath, target, nonce, type, platform = process.pl
     }
     renameSync(temporaryLink, linkPath);
   } finally {
-    rmSync(temporaryLink, { force: true });
+    removeExistingLink(temporaryLink);
   }
 }
 

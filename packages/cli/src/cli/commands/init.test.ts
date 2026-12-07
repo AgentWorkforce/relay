@@ -3461,7 +3461,7 @@ describe('relay init outside a project', () => {
       expect(errors.join('\n')).toContain('Relay home');
       expect(fs.readdirSync(relayHome)).toEqual(['cloud-auth.json']);
     } finally {
-      fs.rmSync(link, { force: true });
+      fs.unlinkSync(link);
       fs.rmSync(userHome, { recursive: true, force: true });
     }
   });
