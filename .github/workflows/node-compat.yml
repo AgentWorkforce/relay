@@ -48,6 +48,13 @@ jobs:
           node --version
           npm --version
 
+      - name: Upgrade npm before install
+        # Node 24.5.0 ships npm 11.5.1. `npm install --no-save rollup` on that
+        # npm drops optional platform packages, including @esbuild/linux-x64,
+        # and the build then fails. Pin the same npm as the fresh-install job
+        # so this floor leg is not confounded by the image's bundled npm.
+        run: npm install -g npm@11.19.1
+
       - name: Install native process identity test tools
         run: |
           apt-get update
