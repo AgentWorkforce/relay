@@ -33,7 +33,10 @@ impl AntigravitySettings {
     }
 
     pub fn installed(&self) -> bool {
-        proof::SUPPORTED && (self.config.data_dir.is_dir() || self.enabled())
+        proof::SUPPORTED
+            && (self.config.data_dir.is_dir()
+                || self.config.cli_data_dir.is_dir()
+                || self.enabled())
     }
 
     pub fn enabled(&self) -> bool {

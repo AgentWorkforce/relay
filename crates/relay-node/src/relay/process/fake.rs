@@ -44,6 +44,8 @@ pub struct FakeProcesses {
     pub trusted_copilot_bundles: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_antigravity: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_antigravity_bundles: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    /// Executables that count as Google's `agy` CLI.
+    pub trusted_antigravity_cli: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_cursor: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     /// Executables that count as a trusted Grok CLI whatever their name.
     pub trusted_grok: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
@@ -61,6 +63,11 @@ pub struct FakeProcesses {
 impl FakeProcesses {
     pub fn insert(&self, pid: i32, process: FakeProcess) {
         self.processes.lock().unwrap().insert(pid, process);
+    }
+
+    /// A copy of the fake process `pid`, to change and insert again.
+    pub fn process_record(&self, pid: i32) -> Option<FakeProcess> {
+        self.processes.lock().unwrap().get(&pid).cloned()
     }
 
     pub fn remove(&self, pid: i32) {
@@ -138,6 +145,12 @@ impl ProcessTable for FakeProcesses {
     }
     fn is_trusted_antigravity(&self, _pid: i32, executable: &Path) -> bool {
         self.trusted_antigravity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(executable)
+    }
+    fn is_trusted_antigravity_cli(&self, _pid: i32, executable: &Path) -> bool {
+        self.trusted_antigravity_cli
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(executable)
