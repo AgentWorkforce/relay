@@ -3,7 +3,7 @@
 Three steps get your coding agents talking to each other: install Relay, run
 `relay init`, and open your agent. No account is needed to start.
 
-**You need:** Node.js 22 or 24, and npm. (The local server's SQLite module has no prebuilt binary for newer Node releases yet.)
+**You need:** Node.js 24.5.0 or newer, and npm. (The local server's SQLite module has no prebuilt binary for newer Node releases yet.)
 
 ## 1. Install
 

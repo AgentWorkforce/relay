@@ -2,7 +2,7 @@
   "name": "@agent-relay/cli-surface",
   "version": "18.21.0",
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=24.5.0"
   },
   "description": "Contract for mounting a Relay product CLI (relayfile, relayflows, relayhistory) into the agent-relay CLI",
   "type": "module",

@@ -5,7 +5,15 @@ All notable changes to Agent Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased - Minor]
+## [Unreleased - Major]
+
+### Breaking Changes
+
+- Agent Relay requires Node.js 24.5.0 or newer. That is the first Node.js 24 release that links OpenSSL 3.5, so the default TLS group list includes X25519MLKEM768. Classical groups and TLS 1.2 stay available.
+
+### Migration Guidance
+
+- Install Node.js 24.5.0 or newer before installing or running Agent Relay.
 
 ### Added
 

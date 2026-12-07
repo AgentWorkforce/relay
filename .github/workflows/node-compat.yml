@@ -29,9 +29,10 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
+        # Node 22.14.0 links OpenSSL 3.0, so the default-group test fails there.
         # Node 25 excluded - better-sqlite3 doesn't have prebuilt binaries yet
-        # and fails to compile with Node 25's V8 API changes
-        node-version: ['22.14.0', '24']
+        # and fails to compile with Node 25's V8 API changes.
+        node-version: ['24.23.0', '24']
       fail-fast: false
 
     container:

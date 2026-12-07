@@ -5,7 +5,7 @@ newline-delimited JSON, on a Unix socket (macOS, Linux) or a named pipe
 (Windows). It is the client the `agent-relay` CLI uses to find, greet and drive
 the core that the Agent Relay desktop app or `agent-relay init` started.
 
-ESM only, Node 22 or later, no runtime dependencies.
+ESM only, Node.js 24.5.0 or later, no runtime dependencies.
 
 ```ts
 import { connectCore, spawnTargets } from '@agent-relay/core-bridge';
