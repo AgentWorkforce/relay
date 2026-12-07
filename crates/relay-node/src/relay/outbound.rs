@@ -479,6 +479,7 @@ impl Outbound {
     async fn route(&self, pid: i32, uid: u32, request: &Request) -> Result<Value, OutboundError> {
         match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/connect/ready") => Ok(json!({"ready": true})),
+            ("GET", "/connect/local-state") => self.connect_local_state(pid, uid).await,
             ("POST", "/connect/join") => {
                 let fields = payload(request, Purpose::Json)?;
                 self.connect_join(pid, uid, &fields).await
@@ -1010,6 +1011,18 @@ impl Outbound {
             status["delivery"] = delivery;
         }
         Ok(status)
+    }
+
+    async fn connect_local_state(&self, pid: i32, uid: u32) -> Result<Value, OutboundError> {
+        let session = self.identify(pid, uid).await?;
+        let active = self.core.connect_for(&session.target).is_some()
+            || self
+                .core
+                .connect
+                .lock()
+                .unwrap()
+                .has_join_attempt(&session.target);
+        Ok(json!({"active": active}))
     }
 
     async fn connect_leave(&self, pid: i32, uid: u32) -> Result<Value, OutboundError> {

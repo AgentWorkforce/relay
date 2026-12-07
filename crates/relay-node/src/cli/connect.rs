@@ -326,6 +326,30 @@ fn connect_caller(socket: &Path) -> Result<(String, Option<i32>)> {
     Ok((id.to_owned(), peer.pid))
 }
 
+/// The current core knows its own membership and pending join attempts. This
+/// also works when a runtime socket does not reveal its app data directory.
+fn local_connect_state(socket: &Path) -> Result<Option<bool>> {
+    let (status, body) = cli::socket_response_with_headers(
+        socket,
+        "GET",
+        "/connect/local-state",
+        &[],
+        Duration::from_secs(5),
+        &[],
+    )?;
+    let value: Value = serde_json::from_slice(&body)
+        .map_err(|_| error("Could not read local Connect routing state."))?;
+    match status {
+        200 if value["ok"] == true => value["data"]["active"]
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| error("Could not read local Connect routing state.")),
+        404 => Ok(None),
+        403 if value["error"]["code"] == "not_a_relay_session" => Ok(Some(false)),
+        _ => Err(error("Could not confirm the local Connect session.")),
+    }
+}
+
 fn legacy_data_dir(
     socket: &Path,
     home: &Path,
@@ -372,22 +396,34 @@ fn existing_socket(
 ) -> Result<Option<PathBuf>> {
     let private = running_socket(home, env)?.filter(|socket| probe_ready(socket));
     if let Some(socket) = &private {
-        if let Ok((id, _)) = connect_caller(socket) {
-            if has_connect_state(&connect_data_dir(home), &id)? {
-                return Ok(private);
+        match local_connect_state(socket) {
+            Ok(Some(true)) => return Ok(private),
+            Ok(Some(false)) => {}
+            _ => {
+                if let Ok((id, _)) = connect_caller(socket) {
+                    if has_connect_state(&connect_data_dir(home), &id)? {
+                        return Ok(private);
+                    }
+                }
             }
         }
     }
     // An unsafe optional legacy pointer is never used, but must not prevent
     // a new room on the private core.
     if let Some(legacy) = legacy_socket(home).ok().flatten() {
-        if let Ok((id, pid)) = connect_caller(&legacy) {
-            let core = pid
-                .map(|pid| processes.command_line(pid))
-                .unwrap_or_default();
-            let data = legacy_data_dir(&legacy, home, env, &core);
-            if has_connect_state(&data, &id)? {
-                return Ok(Some(legacy));
+        match local_connect_state(&legacy) {
+            Ok(Some(true)) => return Ok(Some(legacy)),
+            Ok(Some(false)) => {}
+            _ => {
+                if let Ok((id, pid)) = connect_caller(&legacy) {
+                    let core = pid
+                        .map(|pid| processes.command_line(pid))
+                        .unwrap_or_default();
+                    let data = legacy_data_dir(&legacy, home, env, &core);
+                    if has_connect_state(&data, &id)? {
+                        return Ok(Some(legacy));
+                    }
+                }
             }
         }
     }
@@ -1036,11 +1072,18 @@ mod tests {
             let server = std::thread::spawn(move || {
                 answer_gets(
                     listener,
-                    [(
-                        "/whoami",
-                        "200 OK",
-                        json!({"ok":true,"data":{"session_id":"session"}}),
-                    )],
+                    [
+                        (
+                            "/connect/local-state",
+                            "404 Not Found",
+                            json!({"ok":false,"error":{"code":"not_found"}}),
+                        ),
+                        (
+                            "/whoami",
+                            "200 OK",
+                            json!({"ok":true,"data":{"session_id":"session"}}),
+                        ),
+                    ],
                 );
             });
             assert_eq!(
@@ -1078,6 +1121,11 @@ mod tests {
                         "/connect/ready",
                         "200 OK",
                         json!({"ok":true,"data":{"ready":true}}),
+                    ),
+                    (
+                        "/connect/local-state",
+                        "404 Not Found",
+                        json!({"ok":false,"error":{"code":"not_found"}}),
                     ),
                     (
                         "/whoami",
@@ -1145,6 +1193,11 @@ mod tests {
                         json!({"ok":true,"data":{"ready":true}}),
                     ),
                     (
+                        "/connect/local-state",
+                        "404 Not Found",
+                        json!({"ok":false,"error":{"code":"not_found"}}),
+                    ),
+                    (
                         "/whoami",
                         "200 OK",
                         json!({"ok":true,"data":{"session_id":"session"}}),
@@ -1159,6 +1212,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(selected, Some(socket));
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_state_finds_custom_desktop_room_without_peer_pid() {
+        use std::os::unix::net::UnixListener;
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let env = |_: &str| None;
+        let desktop = home.path().join("runtime/agent-relay/relay.sock");
+        fs::create_dir_all(desktop.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&desktop).unwrap();
+        platform::fs::set_mode(&desktop, 0o600).unwrap();
+        let pointers = crate::relay::outbound::pointer_directory(home.path());
+        fs::create_dir_all(&pointers).unwrap();
+        fs::write(
+            pointers.join("relay-socket"),
+            desktop.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        let server = std::thread::spawn(move || {
+            answer_gets(
+                listener,
+                [(
+                    "/connect/local-state",
+                    "200 OK",
+                    json!({"ok":true,"data":{"active":true}}),
+                )],
+            );
+        });
+        assert_eq!(
+            existing_socket(
+                home.path(),
+                &env,
+                &crate::relay::process::FakeProcesses::default(),
+            )
+            .unwrap(),
+            Some(desktop)
+        );
         server.join().unwrap();
     }
 
