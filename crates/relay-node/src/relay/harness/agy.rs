@@ -679,11 +679,22 @@ fn submitted() -> std::sync::MutexGuard<'static, HashMap<PathBuf, (u64, Instant)
 /// nothing can finish that line, and any later line would join it. Its
 /// messages go through agy's hooks instead, as while a turn runs.
 fn unfinished(log: &Path) -> bool {
-    log.with_extension("unfinished").exists()
+    marked_unfinished().contains(log) || log.with_extension("unfinished").exists()
 }
 
+/// Marks `log`'s spawn in this core too, so the mark holds even when its
+/// file cannot be saved.
 fn mark_unfinished(log: &Path) {
+    marked_unfinished().insert(log.to_path_buf());
     let _ = std::fs::write(log.with_extension("unfinished"), b"");
+}
+
+fn marked_unfinished() -> std::sync::MutexGuard<'static, std::collections::HashSet<PathBuf>> {
+    static MARKED: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+    MARKED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Whether a turn written to `name`'s input has not shown up in its output
