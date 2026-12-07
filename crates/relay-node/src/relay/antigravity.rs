@@ -122,20 +122,32 @@ impl AntigravityConfig {
         }
     }
 
-    /// Which host's folder holds the conversation `sid`'s database, for
-    /// reads that have no live runtime to ask (receipts, final answers).
-    /// A conversation in neither folder is read as the desktop's, as before
-    /// the CLI was known; one in both is ambiguous and `None`.
+    /// Which host's folder holds the conversation `sid`, for reads that have
+    /// no live runtime to ask (receipts, final answers). The CLI's folder
+    /// holds it when it has the conversation's database or its presence lock
+    /// (a CLI chat can be open with only its lock). A conversation in neither
+    /// folder is read as the desktop's, as before the CLI was known. One in
+    /// both is ambiguous, and a folder whose files cannot be inspected
+    /// (other than by being absent) fails closed: both are `None`.
     pub fn host_of_conversation(&self, sid: &str) -> Option<Host> {
         if !crate::relay::store::is_uuid(sid) {
             return None;
         }
-        let on_disk = |host| {
-            self.conversations_of(host)
-                .join(format!("{sid}.db"))
-                .is_file()
+        let exists = |path: PathBuf| match std::fs::metadata(path) {
+            Ok(meta) => Some(meta.is_file()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+            Err(_) => None,
         };
-        match (on_disk(Host::Desktop), on_disk(Host::Cli)) {
+        let desktop = exists(
+            self.conversations_of(Host::Desktop)
+                .join(format!("{sid}.db")),
+        )?;
+        let cli = exists(self.conversations_of(Host::Cli).join(format!("{sid}.db")))?
+            || match self.presence_of(Host::Cli) {
+                Some(dir) => exists(dir.join(format!("{sid}.lock")))?,
+                None => false,
+            };
+        match (desktop, cli) {
             (true, true) => None,
             (false, true) => Some(Host::Cli),
             _ => Some(Host::Desktop),

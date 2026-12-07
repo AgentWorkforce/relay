@@ -312,13 +312,31 @@ pub fn in_agy_install(executable: &Path, home: Option<&Path>) -> bool {
         || home.is_some_and(|home| executable == home.join(".local/bin/agy"))
 }
 
-/// [`in_agy_install`] with `home` as written and canonicalised, as the
-/// running image's path always is.
+/// [`in_agy_install`], or one of its approved files named through its
+/// folder resolved: the running image's path is always fully resolved, so
+/// when `~/.local/bin` (or the home folder, or a system bin folder) is a
+/// symlink, the installed `agy` runs under the folder's target. Only the
+/// approved folders are resolved, never the file, so a symlinked `agy`
+/// pointing elsewhere still does not count.
 fn agy_location_trusted(executable: &Path, home: Option<PathBuf>) -> bool {
-    let canonical = home
-        .as_ref()
-        .map(|home| fs::canonicalize(home).unwrap_or_else(|_| home.clone()));
-    in_agy_install(executable, home.as_deref()) || in_agy_install(executable, canonical.as_deref())
+    if in_agy_install(executable, home.as_deref()) {
+        return true;
+    }
+    if executable
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    [
+        Some(PathBuf::from("/usr/bin")),
+        Some(PathBuf::from("/usr/local/bin")),
+        home.map(|home| home.join(".local/bin")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|folder| fs::canonicalize(folder).ok())
+    .any(|folder| executable == folder.join("agy"))
 }
 
 pub fn in_antigravity_install(executable: &Path) -> bool {
@@ -520,6 +538,22 @@ mod tests {
             &real.join(".local/bin/agy"),
             Some(link)
         ));
+
+        // `~/.local/bin` itself linked elsewhere: the installed `agy` runs
+        // under the link's target.
+        let home = fs::canonicalize(root.path()).unwrap().join("linked-bin");
+        let tools = home.join("tools/bin");
+        fs::create_dir_all(&tools).unwrap();
+        fs::create_dir_all(home.join(".local")).unwrap();
+        std::os::unix::fs::symlink(&tools, home.join(".local/bin")).unwrap();
+        assert!(agy_location_trusted(&tools.join("agy"), Some(home.clone())));
+        // Only the approved folder is resolved: any other file in the
+        // target, or a path with `..`, still does not count.
+        assert!(!agy_location_trusted(
+            &tools.join("agy-copy"),
+            Some(home.clone())
+        ));
+        assert!(!agy_location_trusted(&tools.join("../bin/agy"), Some(home)));
     }
 
     #[test]

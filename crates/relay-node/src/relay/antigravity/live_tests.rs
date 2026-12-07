@@ -3,8 +3,13 @@
 //! on purpose:
 //!
 //! ```sh
-//! AGY_LIVE=1 cargo test --lib antigravity::live_tests -- --ignored --nocapture --test-threads=1
+//! AGY_LIVE=1 cargo test --manifest-path crates/relay-node/Cargo.toml --lib \
+//!   antigravity::live_tests -- --ignored --nocapture --test-threads=1
 //! ```
+//!
+//! (from the repository root; drop `--manifest-path` in `crates/relay-node`).
+//! `AGY_BIN` names another `agy` than `~/.local/bin/agy`. Once `AGY_LIVE=1`
+//! opts in, a missing `agy` fails the tests rather than skipping them.
 //!
 //! Each test runs `agy` in a scratch workspace whose `.agents/hooks.json`
 //! holds the managed Agent Relay entry, pointing at a small compiled stand-in
@@ -135,17 +140,51 @@ struct Live {
     uid: u32,
 }
 
+/// The `agy` to run, or `None` (skip) unless `AGY_LIVE=1` opts in. Once it
+/// does, a missing `agy` fails the test.
 fn agy() -> Option<PathBuf> {
     if std::env::var("AGY_LIVE").ok().as_deref() != Some("1") {
         eprintln!("skipped: set AGY_LIVE=1 to run against a real agy");
         return None;
     }
-    let path = std::env::var_os("AGY_BIN").map(PathBuf::from).or_else(|| {
-        crate::relay::paths::home()
-            .ok()
-            .map(|h| h.join(".local/bin/agy"))
-    })?;
-    path.is_file().then_some(path)
+    let path = std::env::var_os("AGY_BIN")
+        .map(PathBuf::from)
+        .or_else(|| {
+            crate::relay::paths::home()
+                .ok()
+                .map(|h| h.join(".local/bin/agy"))
+        })
+        .expect("AGY_LIVE=1 but no AGY_BIN and no home folder to find agy in");
+    assert!(
+        path.is_file(),
+        "AGY_LIVE=1 but there is no agy at {}",
+        path.display()
+    );
+    Some(path)
+}
+
+/// A running `agy`, killed and reaped when dropped, so a failed assertion
+/// does not leave it running (spending quota, holding its chat open).
+struct Agy(Child);
+
+impl std::ops::Deref for Agy {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Agy {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for Agy {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 fn live() -> Live {
@@ -279,6 +318,7 @@ fn a_print_mode_agy_turn_receives_a_relay_message_through_its_stop_hook() {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
+        .map(Agy)
         .unwrap();
     let mut seen = Vec::new();
     let (hook, input) = live
@@ -415,6 +455,7 @@ fn a_long_lived_headless_agy_chat_takes_a_message_while_idle_and_goes_offline_on
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
+        .map(Agy)
         .unwrap();
     let agy_pid = child.id() as i32;
     let stdout = child.stdout.take().unwrap();
@@ -495,19 +536,25 @@ fn a_long_lived_headless_agy_chat_takes_a_message_while_idle_and_goes_offline_on
     let mut database_closed = false;
     std::thread::sleep(Duration::from_secs(5));
     while Instant::now() < until {
-        assert!(live.live_ids().contains(&sid), "the idle chat stays live");
         let files = live.table.opened_files(agy_pid);
         assert!(
             files.iter().any(|f| f.path == lock),
             "agy holds the presence lock"
         );
-        if !files.iter().any(|f| f.path == db) {
+        let lock_only = !files.iter().any(|f| f.path == db);
+        assert!(live.live_ids().contains(&sid), "the idle chat stays live");
+        if lock_only {
             database_closed = true;
             break;
         }
         std::thread::sleep(Duration::from_secs(5));
     }
-    eprintln!("database closed while idle: {database_closed}");
+    // The lock-only hold is the state this test is for: without it, the
+    // database alone could have kept the chat live.
+    assert!(
+        database_closed,
+        "agy closed the conversation database while idle, keeping only the presence lock"
+    );
     assert!(session(&live.config, &live.table, live.uid, &sid).is_some());
     assert!(matches!(
         send(

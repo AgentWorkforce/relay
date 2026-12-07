@@ -164,6 +164,22 @@ pub(crate) fn windows_in_install(executable: &Path, roots: &[PathBuf]) -> bool {
         })
 }
 
+/// Whether the Windows path `executable` is where Google's installer
+/// (`install.ps1`) puts the CLI: `<local_app_data>\agy\bin\agy.exe`,
+/// compared as Windows compares paths. A `..` step never counts. Google
+/// signs other programs too, so the signature alone could be met by one of
+/// them renamed `agy.exe`; like the desktop app's install folder, the
+/// location narrows that to a program already running as this user, which
+/// Windows does not isolate from the user's other programs anyway.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_agy_install(executable: &Path, local_app_data: &Path) -> bool {
+    let key = windows_key(executable);
+    let root = windows_key(local_app_data);
+    !root.is_empty()
+        && !key.split('\\').any(|part| part == "..")
+        && key == format!("{root}\\agy\\bin\\agy.exe")
+}
+
 /// Whether two paths name the same place on `platform`: case and separators
 /// do not count on Windows.
 pub(crate) fn same_path(platform: Platform, left: &Path, right: &Path) -> bool {
@@ -319,9 +335,26 @@ pub fn held(
     pid: i32,
     uid: u32,
 ) -> Vec<String> {
-    let Some((_, host)) = host(table, pid, uid) else {
-        return Vec::new();
-    };
+    host(table, pid, uid)
+        .map(|(runtime, kind)| held_by(config, table, runtime, kind, uid))
+        .unwrap_or_default()
+}
+
+/// The conversations `runtime`, identified as `kind`, holds, read from that
+/// host's folders. Empty unless its pid is still that same runtime of that
+/// same kind after its open files are read: the same pid and start time then
+/// mean the same process throughout, so a pid reused since `runtime` was
+/// identified cannot pair one host with another process's conversations.
+pub fn held_by(
+    config: &AntigravityConfig,
+    table: &dyn ProcessTable,
+    runtime: ProcessInfo,
+    kind: Host,
+    uid: u32,
+) -> Vec<String> {
+    let same = || host(table, runtime.pid, uid) == Some((runtime, kind));
+    let host = kind;
+    let pid = runtime.pid;
     let folders: Vec<([PathBuf; 2], &str)> =
         std::iter::once((config.conversations_of(host), ".db"))
             .chain(config.presence_of(host).map(|dir| (dir, ".lock")))
@@ -349,6 +382,9 @@ pub fn held(
         if file.birth_ns.is_some() && file.birth_ns == file_birth_ns(&file.path) {
             sessions.push(sid.to_owned());
         }
+    }
+    if !same() {
+        return Vec::new();
     }
     sessions.sort();
     sessions.dedup();

@@ -143,19 +143,25 @@ fn read_summary(config: &AntigravityConfig, host: Host, sid: &str) -> Option<Opt
     ))
 }
 
-/// Collect child subagent conversation IDs recorded under any live parent's
-/// `<brain>/<sid>/.system_generated/subagents/*.json` directory, in the brain
-/// folder of the parent's host.
+/// Collect child subagent conversation IDs recorded under any of `host`'s
+/// live parents' `<brain>/<sid>/.system_generated/subagents/*.json`
+/// directories, in that host's brain folder. A subagent runs in its parent's
+/// host, so the IDs classify only that host's conversations.
 /// Returns `None` if an existing subagents directory or entry cannot be read,
-/// so discovery fails closed rather than exposing an unclassified subagent.
-fn subagent_ids(config: &AntigravityConfig, live: &[(Host, String)]) -> Option<HashSet<String>> {
+/// so that host's discovery fails closed rather than exposing an
+/// unclassified subagent.
+fn subagent_ids<'a>(
+    config: &AntigravityConfig,
+    host: Host,
+    parents: impl IntoIterator<Item = &'a str>,
+) -> Option<HashSet<String>> {
     let mut children = HashSet::new();
-    for (host, sid) in live {
+    for sid in parents {
         if !is_uuid(sid) {
             continue;
         }
         let dir = config
-            .brain_of(*host)
+            .brain_of(host)
             .join(sid)
             .join(".system_generated/subagents");
         let entries = match std::fs::read_dir(&dir) {
@@ -332,6 +338,11 @@ fn recorded_sids(config: &AntigravityConfig) -> Option<Vec<String>> {
 /// conversation is live exactly while its `agy` holds it and goes offline
 /// when `agy` exits or leaves it.
 ///
+/// A conversation is withheld when its UUID does not resolve to the host
+/// that holds it (`AntigravityConfig::host_of_conversation`): one whose
+/// database is in both hosts' folders, or whose folders cannot be read,
+/// could not have its transcript read for receipts and final answers.
+///
 /// `None` when the hook records or a conversation database cannot be read,
 /// so callers fail closed and keep what they had.
 fn live_entries(
@@ -349,7 +360,10 @@ fn live_entries(
         if host == Host::Desktop {
             desktops.push(runtime);
         }
-        for sid in proof::held(config, table, runtime.pid, uid) {
+        for sid in proof::held_by(config, table, runtime, host, uid) {
+            if config.host_of_conversation(&sid) != Some(host) {
+                continue;
+            }
             if seen.insert(sid.clone()) {
                 entries.push((runtime, host, sid));
             }
@@ -369,6 +383,9 @@ fn live_entries(
             Err(error) if error.kind() == io::ErrorKind::InvalidData => continue,
             Err(_) => return None,
         };
+        if config.host_of_conversation(&sid) != Some(Host::Desktop) {
+            continue;
+        }
         if let Some(runtime) = desktops
             .iter()
             .find(|rt| rt.pid == record.pid && rt.start == record.start)
@@ -382,6 +399,14 @@ fn live_entries(
 
 /// Discover every live non-subagent Antigravity conversation of `uid` (see
 /// `live_entries`).
+///
+/// Each host is classified on its own, and only a host with a live chat has
+/// its summaries read. When a host's summaries database or a subagent
+/// sidecar of one of its chats cannot be read, that host's chats are left
+/// out (fail closed, so no unclassified subagent shows) while the other
+/// host's chats are still returned. When no host with a live chat can be
+/// classified, the whole pass is `None`, so the caller keeps what it had
+/// rather than dropping every chat over a read that may only be locked.
 pub fn discover(
     config: &AntigravityConfig,
     table: &dyn ProcessTable,
@@ -391,23 +416,36 @@ pub fn discover(
         return Some(Vec::new());
     }
     let entries = live_entries(config, table, uid)?;
-    let mut summaries = HashMap::new();
+    let mut classified = HashMap::new();
+    let mut failed = false;
     for host in [Host::Desktop, Host::Cli] {
-        if host == Host::Desktop || entries.iter().any(|(_, h, _)| *h == host) {
-            summaries.insert(host, read_summaries(config, host)?);
+        let parents: Vec<&str> = entries
+            .iter()
+            .filter(|(_, h, _)| *h == host)
+            .map(|(_, _, sid)| sid.as_str())
+            .collect();
+        if parents.is_empty() {
+            continue;
+        }
+        match read_summaries(config, host).zip(subagent_ids(config, host, parents)) {
+            Some(classes) => {
+                classified.insert(host, classes);
+            }
+            None => failed = true,
         }
     }
-    let live: Vec<(Host, String)> = entries
-        .iter()
-        .map(|(_, host, sid)| (*host, sid.clone()))
-        .collect();
-    let children = subagent_ids(config, &live)?;
+    if failed && classified.is_empty() {
+        return None;
+    }
     let mut sessions = Vec::new();
     for (runtime, host, sid) in entries {
+        let Some((summaries, children)) = classified.get(&host) else {
+            continue;
+        };
         if children.contains(&sid) {
             continue;
         }
-        let summary = summaries.get(&host).and_then(|rows| rows.get(&sid));
+        let summary = summaries.get(&sid);
         if summary.is_some_and(|s| s.is_subagent) {
             continue;
         }
@@ -433,11 +471,11 @@ pub fn session(
         .iter()
         .find(|(_, _, id)| id == sid)
         .map(|(runtime, host, _)| (*runtime, *host))?;
-    let live: Vec<(Host, String)> = entries
-        .into_iter()
-        .map(|(_, host, sid)| (host, sid))
-        .collect();
-    if subagent_ids(config, &live)?.contains(sid) {
+    let parents = entries
+        .iter()
+        .filter(|(_, h, _)| *h == host)
+        .map(|(_, _, id)| id.as_str());
+    if subagent_ids(config, host, parents)?.contains(sid) {
         return None;
     }
     let summary = read_summary(config, host, sid)?;

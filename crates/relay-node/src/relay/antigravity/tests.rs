@@ -2244,38 +2244,197 @@ fn cli_and_desktop_chats_are_discovered_side_by_side_with_their_own_summaries() 
         .unwrap()
         .insert(agy_path());
     table.insert(300, cli_table.process_record(300).unwrap());
-    let summaries = |host: Host, sid: &str, title: &str| {
-        let conn = Connection::open(config.summaries_db_of(host)).unwrap();
-        conn.execute_batch(&format!(
-            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', workspace_uris TEXT NOT NULL DEFAULT '[]', parent_conversation_id TEXT NOT NULL DEFAULT '');
-             INSERT INTO conversation_summaries VALUES ('{sid}', '{title}', '[\"file:///work/{title}\"]', '');"
-        ))
-        .unwrap();
-    };
-    summaries(Host::Desktop, SID_A, "desktop");
-    summaries(Host::Cli, SID_B, "cli");
+    write_summaries(&config, Host::Desktop, SID_A, "desktop");
+    write_summaries(&config, Host::Cli, SID_B, "cli");
     let rows = discover(&config, &table, 501).unwrap();
     let row = |sid: &str| rows.iter().find(|row| row.target.id == sid).unwrap();
     assert_eq!(row(SID_A).host.as_deref(), Some("Antigravity"));
     assert_eq!(row(SID_A).title, "desktop");
     assert_eq!(row(SID_B).host.as_deref(), Some("Antigravity CLI"));
     assert_eq!(row(SID_B).title, "cli");
-    assert_eq!(row(SID_B).directory.as_deref(), Some("/work/cli"));
+    let (_, directory) = workspace_fixture("cli");
+    assert_eq!(row(SID_B).directory, Some(directory));
     assert_eq!(session(&config, &table, 501, SID_B).unwrap().title, "cli");
-    // A CLI parent's sidecar hides its subagent from the CLI's brain folder.
+}
+
+/// A `conversation_summaries` database for `host` with one top-level row.
+fn write_summaries(config: &AntigravityConfig, host: Host, sid: &str, title: &str) {
+    let (uri, _) = workspace_fixture(title);
+    let conn = Connection::open(config.summaries_db_of(host)).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', workspace_uris TEXT NOT NULL DEFAULT '[]', parent_conversation_id TEXT NOT NULL DEFAULT '');
+         INSERT INTO conversation_summaries VALUES ('{sid}', '{title}', '[\"{uri}\"]', '');"
+    ))
+    .unwrap();
+}
+
+/// A workspace URI for the folder `work/<name>` and the directory discovery
+/// decodes it to, in this build's platform form.
+fn workspace_fixture(name: &str) -> (String, String) {
+    if proof::PLATFORM == proof::Platform::Windows {
+        (
+            format!("file:///C:/work/{name}"),
+            format!(r"C:\work\{name}"),
+        )
+    } else {
+        (format!("file:///work/{name}"), format!("/work/{name}"))
+    }
+}
+
+/// The desktop app holding SID_A and a trusted `agy` (pid 300) holding the
+/// CLI conversations `cli_sids`, in one table.
+fn setup_desktop_and_cli(home: &Path, cli_sids: &[&str]) -> (AntigravityConfig, FakeProcesses) {
+    let (config, table, _ls) = setup_fake_antigravity(home, &[SID_A]);
+    let (_, cli_table, _) = setup_fake_cli(home, &[], cli_sids);
+    table
+        .trusted_antigravity_cli
+        .lock()
+        .unwrap()
+        .insert(agy_path());
+    table.insert(300, cli_table.process_record(300).unwrap());
+    (config, table)
+}
+
+fn write_sidecar(config: &AntigravityConfig, host: Host, parent: &str, child: &[u8]) {
     let sidecars = config
-        .brain_of(Host::Cli)
-        .join(SID_B)
+        .brain_of(host)
+        .join(parent)
         .join(".system_generated/subagents");
     std::fs::create_dir_all(&sidecars).unwrap();
-    std::fs::write(
-        sidecars.join("child.json"),
-        serde_json::to_vec(&json!({"conversationId": SID_A})).unwrap(),
-    )
-    .unwrap();
-    let rows = discover(&config, &table, 501).unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].target.id, SID_B);
+    std::fs::write(sidecars.join("child.json"), child).unwrap();
+}
+
+#[test]
+fn a_subagent_sidecar_hides_only_its_own_hosts_chats() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    const SID_C: &str = "0b9c6a52-31d4-4c3e-9a57-5e0c1d2e3f40";
+    let home = tempfile::tempdir().unwrap();
+    let (config, table) = setup_desktop_and_cli(home.path(), &[SID_B, SID_C]);
+    // A CLI parent's sidecar naming the desktop chat SID_A leaves it alone:
+    // a subagent runs in its parent's host.
+    let child = |sid: &str| serde_json::to_vec(&json!({ "conversationId": sid })).unwrap();
+    write_sidecar(&config, Host::Cli, SID_B, &child(SID_A));
+    assert_eq!(live_ids(&config, &table), sorted(&[SID_A, SID_B, SID_C]));
+    assert!(session(&config, &table, 501, SID_A).is_some());
+    // One naming a chat the same `agy` holds hides it.
+    write_sidecar(&config, Host::Cli, SID_B, &child(SID_C));
+    assert_eq!(live_ids(&config, &table), sorted(&[SID_A, SID_B]));
+    assert!(session(&config, &table, 501, SID_C).is_none());
+}
+
+#[test]
+fn one_hosts_unreadable_metadata_leaves_the_other_hosts_chats_discoverable() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (config, table) = setup_desktop_and_cli(home.path(), &[SID_B]);
+    // A CLI summaries database that cannot be read hides the CLI's chats
+    // (they cannot be classified) but not the desktop's.
+    std::fs::create_dir_all(config.summaries_db_of(Host::Cli)).unwrap();
+    assert_eq!(live_ids(&config, &table), vec![SID_A.to_string()]);
+    std::fs::remove_dir(config.summaries_db_of(Host::Cli)).unwrap();
+    assert_eq!(live_ids(&config, &table), sorted(&[SID_A, SID_B]));
+    // Likewise a malformed CLI sidecar, and a targeted desktop lookup does
+    // not read the CLI's sidecars at all.
+    write_sidecar(&config, Host::Cli, SID_B, b"not json");
+    assert_eq!(live_ids(&config, &table), vec![SID_A.to_string()]);
+    assert!(session(&config, &table, 501, SID_A).is_some());
+    assert!(session(&config, &table, 501, SID_B).is_none());
+    // And the other way round: a desktop summaries database that cannot be
+    // read hides the desktop's chats, not the CLI's.
+    std::fs::remove_dir_all(config.brain_of(Host::Cli)).unwrap();
+    std::fs::create_dir_all(config.summaries_db()).unwrap();
+    assert_eq!(live_ids(&config, &table), vec![SID_B.to_string()]);
+    // With both unreadable nothing can be classified: the pass fails, so the
+    // caller keeps the rows it had.
+    std::fs::create_dir_all(config.summaries_db_of(Host::Cli)).unwrap();
+    assert!(discover(&config, &table, 501).is_none());
+}
+
+#[test]
+fn the_desktop_summaries_are_not_read_while_only_cli_chats_are_live() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, _) = setup_fake_cli(home.path(), &[], &[SID_B]);
+    std::fs::create_dir_all(config.summaries_db()).unwrap();
+    assert_eq!(live_ids(&config, &table), vec![SID_B.to_string()]);
+}
+
+#[test]
+fn a_cli_chat_whose_uuid_is_also_a_desktop_conversation_is_withheld() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, _) = setup_fake_cli(home.path(), &[], &[SID_B]);
+    std::fs::create_dir_all(config.conversations()).unwrap();
+    std::fs::write(config.conversations().join(format!("{SID_B}.db")), b"").unwrap();
+    // Its transcript could not be told from the desktop's, so it is not
+    // offered as a target at all.
+    assert!(live_ids(&config, &table).is_empty());
+    assert!(session(&config, &table, 501, SID_B).is_none());
+}
+
+#[test]
+fn held_conversations_are_read_only_for_the_runtime_that_was_identified() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, agy) = setup_fake_cli(home.path(), &[], &[SID_B]);
+    let (runtime, host) = proof::host(&table, agy, 501).unwrap();
+    assert_eq!(host, Host::Cli);
+    assert_eq!(
+        proof::held_by(&config, &table, runtime, host, 501),
+        vec![SID_B.to_string()]
+    );
+    // The pid now belongs to another process (another start time), or the
+    // runtime was identified as the other host: nothing is held.
+    let earlier = crate::relay::process::ProcessInfo {
+        start: runtime.start - 1,
+        ..runtime
+    };
+    assert!(proof::held_by(&config, &table, earlier, host, 501).is_empty());
+    assert!(proof::held_by(&config, &table, runtime, Host::Desktop, 501).is_empty());
+}
+
+#[test]
+fn agy_exe_counts_on_windows_only_where_its_installer_puts_it() {
+    let local = Path::new(r"C:\Users\me\AppData\Local");
+    for path in [
+        r"C:\Users\me\AppData\Local\agy\bin\agy.exe",
+        r"c:\users\ME\appdata\local\AGY\BIN\AGY.EXE",
+        r"\\?\C:\Users\me\AppData\Local\agy\bin\agy.exe",
+    ] {
+        assert!(proof::windows_agy_install(Path::new(path), local), "{path}");
+    }
+    for path in [
+        r"C:\Users\me\Downloads\agy.exe",
+        r"C:\Program Files\Google\Chrome\Application\agy.exe",
+        r"C:\Users\me\AppData\Local\agy\bin\..\bin\agy.exe",
+        r"C:\Users\me\AppData\Local\agy\agy.exe",
+        r"C:\Users\other\AppData\Local\agy\bin\agy.exe",
+    ] {
+        assert!(
+            !proof::windows_agy_install(Path::new(path), local),
+            "{path}"
+        );
+    }
+    assert!(!proof::windows_agy_install(
+        Path::new(r"\agy\bin\agy.exe"),
+        Path::new("")
+    ));
+}
+
+fn sorted(ids: &[&str]) -> Vec<String> {
+    let mut ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+    ids.sort();
+    ids
 }
 
 #[test]
@@ -2544,4 +2703,21 @@ fn a_conversation_is_read_from_the_folder_that_holds_it() {
     std::fs::write(config.conversations().join(format!("{SID_A}.db")), b"").unwrap();
     assert_eq!(config.host_of_conversation(SID_A), None);
     assert!(caller::transcript_path(&config, SID_A).is_none());
+
+    // A CLI chat open with only its presence lock is the CLI's.
+    let presence = config.presence_of(Host::Cli).unwrap();
+    std::fs::create_dir_all(&presence).unwrap();
+    std::fs::write(presence.join(format!("{SID_B}.lock")), b"").unwrap();
+    assert_eq!(config.host_of_conversation(SID_B), Some(Host::Cli));
+
+    // A folder whose files cannot be inspected fails closed rather than
+    // falling back to the desktop.
+    #[cfg(unix)]
+    {
+        let home = tempfile::tempdir().unwrap();
+        let config = AntigravityConfig::from_env(&|_| None, home.path());
+        std::fs::create_dir_all(&config.cli_data_dir).unwrap();
+        std::fs::write(config.conversations_of(Host::Cli), b"not a folder").unwrap();
+        assert_eq!(config.host_of_conversation(SID_A), None);
+    }
 }
