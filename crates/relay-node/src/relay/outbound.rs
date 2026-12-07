@@ -1018,7 +1018,10 @@ impl Outbound {
         let connect = self.core.connect.lock().unwrap();
         let active = connect.sessions.contains_key(&session.target.key())
             || connect.has_join_attempt(&session.target);
-        Ok(json!({"active": active}))
+        // An Antigravity conversation takes Connect messages only through the
+        // hooks that call this core, so `connect join` keeps it here.
+        let hooks = session.target.kind == SessionKind::Antigravity;
+        Ok(json!({"active": active, "antigravity_hooks": hooks}))
     }
 
     async fn connect_leave(&self, pid: i32, uid: u32) -> Result<Value, OutboundError> {

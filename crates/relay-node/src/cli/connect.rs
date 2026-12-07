@@ -326,9 +326,21 @@ fn connect_caller(socket: &Path) -> Result<(String, Option<i32>)> {
     Ok((id.to_owned(), peer.pid))
 }
 
+/// What a core says about the caller (`GET /connect/local-state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LocalState {
+    /// The caller has a room, or a pending join, on that core.
+    active: bool,
+    /// The caller is an Antigravity conversation this core hands Relay
+    /// Connect messages to through its hooks. Antigravity's hooks call
+    /// Desktop's core, never the private Connect core. Older cores leave it
+    /// out.
+    antigravity_hooks: bool,
+}
+
 /// The current core knows its own membership and pending join attempts. This
 /// also works when a runtime socket does not reveal its app data directory.
-fn local_connect_state(socket: &Path) -> Result<Option<bool>> {
+fn local_connect_state(socket: &Path) -> Result<Option<LocalState>> {
     let (status, body) = cli::socket_response_with_headers(
         socket,
         "GET",
@@ -340,12 +352,20 @@ fn local_connect_state(socket: &Path) -> Result<Option<bool>> {
     let value: Value = serde_json::from_slice(&body)
         .map_err(|_| error("Could not read local Connect routing state."))?;
     match status {
-        200 if value["ok"] == true => value["data"]["active"]
-            .as_bool()
-            .map(Some)
-            .ok_or_else(|| error("Could not read local Connect routing state.")),
+        200 if value["ok"] == true => {
+            let active = value["data"]["active"]
+                .as_bool()
+                .ok_or_else(|| error("Could not read local Connect routing state."))?;
+            Ok(Some(LocalState {
+                active,
+                antigravity_hooks: value["data"]["antigravity_hooks"] == true,
+            }))
+        }
         404 => Ok(None),
-        403 if value["error"]["code"] == "not_a_relay_session" => Ok(Some(false)),
+        403 if value["error"]["code"] == "not_a_relay_session" => Ok(Some(LocalState {
+            active: false,
+            antigravity_hooks: false,
+        })),
         _ => Err(error("Could not confirm the local Connect session.")),
     }
 }
@@ -399,16 +419,21 @@ fn legacy_data_dir(
     Some(app_store::resolve_data_dir(explicit, &core_env, home))
 }
 
+/// The core that holds the caller's room or pending join. With `joining`
+/// (`connect join` or `connect create`), where the caller's new room goes: the private Connect core, except that an
+/// Antigravity conversation joins through Desktop's core when that core
+/// hands it Connect messages.
 fn existing_socket(
     home: &Path,
     env: &dyn Fn(&str) -> Option<String>,
     processes: &dyn ProcessTable,
+    joining: bool,
 ) -> Result<Option<PathBuf>> {
     let private = running_socket(home, env)?.filter(|socket| probe_ready(socket));
     if let Some(socket) = &private {
         match local_connect_state(socket) {
-            Ok(Some(true)) => return Ok(private),
-            Ok(Some(false)) => {}
+            Ok(Some(LocalState { active: true, .. })) => return Ok(private),
+            Ok(Some(_)) => {}
             _ => {
                 if let Ok((id, _)) = connect_caller(socket) {
                     if has_connect_state(&connect_data_dir(home), &id)? {
@@ -422,8 +447,12 @@ fn existing_socket(
     // a new room on the private core.
     if let Some(legacy) = legacy_socket(home).ok().flatten() {
         match local_connect_state(&legacy) {
-            Ok(Some(true)) => return Ok(Some(legacy)),
-            Ok(Some(false)) => {}
+            Ok(Some(LocalState { active: true, .. })) => return Ok(Some(legacy)),
+            Ok(Some(LocalState {
+                antigravity_hooks: true,
+                ..
+            })) if joining => return Ok(Some(legacy)),
+            Ok(Some(_)) => {}
             _ => {
                 if let Ok((id, pid)) = connect_caller(&legacy) {
                     let core = pid
@@ -492,9 +521,9 @@ fn probe_ready(socket: &Path) -> bool {
                 .is_ok_and(|value| value["ok"] == true && value["data"]["ready"] == true)
     })
 }
-fn ensure_probe(home: &Path, start: bool) -> Result<PathBuf> {
+fn ensure_probe(home: &Path, start: bool, joining: bool) -> Result<PathBuf> {
     let env = |key: &str| std::env::var(key).ok();
-    if let Some(socket) = existing_socket(home, &env, &SystemProcesses::default())? {
+    if let Some(socket) = existing_socket(home, &env, &SystemProcesses::default(), joining)? {
         return Ok(socket);
     }
     ensure!(
@@ -852,7 +881,9 @@ fn run_inner(command: Command) -> Result<()> {
         &command,
         Command::Create { .. } | Command::Join { .. } | Command::End | Command::Extend { .. }
     );
-    let socket = ensure_probe(&home, start)?;
+    // Creating a room also puts the caller in it, as its host.
+    let joining = matches!(&command, Command::Join { .. } | Command::Create { .. });
+    let socket = ensure_probe(&home, start, joining)?;
     let result = match command {
         Command::Join { link, name } => join(&socket, &link, name.as_deref(), None)?,
         Command::Status => socket_call(&socket, "GET", "/connect/status", &[])?,
@@ -1099,10 +1130,59 @@ mod tests {
                 );
             });
             assert_eq!(
-                existing_socket(home.path(), &env, &processes).unwrap(),
+                existing_socket(home.path(), &env, &processes, false).unwrap(),
                 Some(desktop)
             );
             server.join().unwrap();
+        }
+    }
+
+    /// An Antigravity conversation takes Connect messages only through the
+    /// hooks that call Desktop's core, so a new join from one goes there when
+    /// Desktop's core can hand them over; anything else, or an older Desktop
+    /// that does not say so, gets the private Connect core as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_antigravity_join_goes_to_desktop_when_its_core_takes_antigravity_hooks() {
+        use std::os::unix::net::UnixListener;
+        for (hooks, joining, expected_desktop) in [
+            (Some(true), true, true),
+            (Some(true), false, false),
+            (Some(false), true, false),
+            (None, true, false),
+        ] {
+            let home = tempfile::tempdir_in("/tmp").unwrap();
+            let env = |_: &str| None;
+            let desktop = home.path().join("desktop.sock");
+            let listener = UnixListener::bind(&desktop).unwrap();
+            platform::fs::set_mode(&desktop, 0o600).unwrap();
+            let pointers = crate::relay::outbound::pointer_directory(home.path());
+            fs::create_dir_all(&pointers).unwrap();
+            fs::write(
+                pointers.join("relay-socket"),
+                desktop.to_string_lossy().as_bytes(),
+            )
+            .unwrap();
+            let state = match hooks {
+                Some(hooks) => json!({"ok":true,"data":{"active":false,"antigravity_hooks":hooks}}),
+                None => json!({"ok":true,"data":{"active":false}}),
+            };
+            let server = std::thread::spawn(move || {
+                answer_gets(listener, [("/connect/local-state", "200 OK", state)]);
+            });
+            let selected = existing_socket(
+                home.path(),
+                &env,
+                &crate::relay::process::FakeProcesses::default(),
+                joining,
+            )
+            .unwrap();
+            server.join().unwrap();
+            assert_eq!(
+                selected,
+                expected_desktop.then(|| desktop.clone()),
+                "{hooks:?} joining={joining}"
+            );
         }
     }
 
@@ -1156,6 +1236,7 @@ mod tests {
             home.path(),
             &env,
             &crate::relay::process::FakeProcesses::default(),
+            false,
         )
         .unwrap()
         .unwrap();
@@ -1221,6 +1302,7 @@ mod tests {
             home.path(),
             &env,
             &crate::relay::process::FakeProcesses::default(),
+            false,
         )
         .unwrap();
         assert_eq!(selected, Some(socket));
@@ -1259,6 +1341,7 @@ mod tests {
                 home.path(),
                 &env,
                 &crate::relay::process::FakeProcesses::default(),
+                false,
             )
             .unwrap(),
             Some(desktop)
@@ -1311,7 +1394,7 @@ mod tests {
             },
         );
         processes.unreadable_environment.lock().unwrap().insert(pid);
-        let failure = existing_socket(home.path(), &env, &processes).unwrap_err();
+        let failure = existing_socket(home.path(), &env, &processes, false).unwrap_err();
         assert!(failure.to_string().contains("unknown data path"));
         server.join().unwrap();
     }

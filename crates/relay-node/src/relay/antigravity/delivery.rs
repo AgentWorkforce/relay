@@ -6,6 +6,12 @@ use crate::relay::inject::InjectOutcome;
 use crate::relay::process::ProcessTable;
 use std::time::Duration;
 
+/// The hook-inbox binding of messages from a Relay Connect room. One per
+/// conversation: a conversation's Connect deliveries share its
+/// `<sid>:connect` thread, which the hook drains after its relay
+/// registration's.
+pub const CONNECT_BINDING: &str = "connect";
+
 pub fn send(
     config: &AntigravityConfig,
     table: &dyn ProcessTable,
@@ -14,6 +20,45 @@ pub fn send(
     binding: &str,
     message_id: &str,
     text: &str,
+) -> InjectOutcome {
+    offer(config, table, uid, sid, binding, message_id, text, false)
+}
+
+/// A Relay Connect message for `sid`: offered to its hooks on the
+/// conversation's Connect thread and observed until the handover is recorded.
+pub fn send_connect(
+    config: &AntigravityConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+    sid: &str,
+    message_id: &str,
+    text: &str,
+) -> InjectOutcome {
+    offer(
+        config,
+        table,
+        uid,
+        sid,
+        CONNECT_BINDING,
+        message_id,
+        text,
+        true,
+    )
+}
+
+/// Observes an existing claim or offers the message to the next hook. With
+/// `first_text`, retries keep the initial text until the claim expires or
+/// the hook takes it.
+#[allow(clippy::too_many_arguments)]
+fn offer(
+    config: &AntigravityConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+    sid: &str,
+    binding: &str,
+    message_id: &str,
+    text: &str,
+    first_text: bool,
 ) -> InjectOutcome {
     if !super::proof::SUPPORTED {
         return InjectOutcome::Refused(super::proof::UNSUPPORTED.into());
@@ -28,9 +73,8 @@ pub fn send(
             "Could not open the Antigravity delivery state directory.".into(),
         );
     }
-    // An input claim (`claim_input`) whose release was not recorded is
-    // finished first, so a message never written to agy's input is not
-    // taken for one that may have been.
+    // Finish a pending input release before interpreting its claim. The
+    // previous attempt may have proved it never wrote to agy's input.
     if finish_input_release(config, &claim_id).is_err() {
         return InjectOutcome::Retry("Could not record the Antigravity delivery claim.".into());
     }
@@ -48,7 +92,12 @@ pub fn send(
             "That Antigravity conversation is not open in a live Antigravity runtime.".into(),
         );
     }
-    if config.inbox.offer(&thread, &claim_id, text).is_err() {
+    let offered = if first_text {
+        config.inbox.offer_kept(&thread, &claim_id, text)
+    } else {
+        config.inbox.offer(&thread, &claim_id, text)
+    };
+    if offered.is_err() {
         return InjectOutcome::Retry("Could not record the Antigravity delivery offer.".into());
     }
     InjectOutcome::WaitingForTurn(
@@ -198,6 +247,29 @@ mod tests {
 
     fn open(home: &std::path::Path) -> AntigravityConfig {
         AntigravityConfig::from_env(&|_| None, home)
+    }
+
+    #[test]
+    fn withdrawing_a_registered_message_preserves_the_connect_offer() {
+        let home = tempfile::tempdir().unwrap();
+        let config = open(home.path());
+        config.prepare().unwrap();
+        let registered_thread = format!("{SID}:agent-1:100");
+        let connect_thread = format!("{SID}:{CONNECT_BINDING}");
+        config
+            .inbox
+            .offer(&registered_thread, &format!("{SID}:registered"), "Relay")
+            .unwrap();
+        config
+            .inbox
+            .offer_kept(&connect_thread, &format!("{SID}:room"), "Connect")
+            .unwrap();
+        assert!(matches!(
+            withdraw(&config, SID, "registered"),
+            InjectOutcome::Refused(_)
+        ));
+        assert!(!config.inbox.has_offered(&registered_thread));
+        assert!(config.inbox.has_offered(&connect_thread));
     }
 
     #[test]
