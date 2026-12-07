@@ -1342,7 +1342,8 @@ describe('authorizedApiFetch re-login', () => {
         accessTokenExpiresAt: '2999-01-01T00:00:00.000Z',
       },
       '/api/v1/cli/auth/complete',
-      { method: 'POST', signal: caller.signal }
+      { method: 'POST', signal: caller.signal },
+      { retryAfterLoginTimeoutMs: 10_000 }
     );
 
     expect(response.status).toBe(200);
@@ -1390,6 +1391,62 @@ describe('authorizedApiFetch re-login', () => {
     expect(response.status).toBe(200);
     expect(protectedSignals).toEqual([caller.signal, caller.signal]);
     expect(caller.signal.aborted).toBe(false);
+  });
+
+  it('leaves a request with no deadline unbounded after interactive login', async () => {
+    vi.stubEnv('SSH_CONNECTION', '10.0.0.2 54321 10.0.0.1 22');
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    let protectedCalls = 0;
+    const protectedSignals: Array<AbortSignal | null | undefined> = [];
+    const fetchSpy = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/api/v1/auth/token/refresh')) return new Response('{}', { status: 401 });
+      if (url.includes('/api/v1/auth/device/start')) {
+        return new Response(
+          JSON.stringify({
+            device_code: 'cld_dc_no_deadline',
+            user_code: 'ABCD-EFGH',
+            verification_uri: 'https://api.example.test/cloud/device',
+            expires_in: 600,
+            interval: 1,
+          }),
+          { status: 201, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/v1/auth/device/token')) {
+        return new Response(
+          JSON.stringify({
+            access_token: 'reauth-access',
+            refresh_token: 'reauth-refresh',
+            access_token_expires_at: '2999-01-01T00:00:00.000Z',
+            api_url: 'https://api.example.test',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/v1/auth/whoami')) return new Response('{}', { status: 500 });
+      protectedCalls += 1;
+      protectedSignals.push(init?.signal);
+      return protectedCalls === 1
+        ? new Response('{}', { status: 401 })
+        : new Response(JSON.stringify({ sessionId: 'sess-sandbox' }), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const { response } = await authorizedApiFetch(
+      {
+        apiUrl: 'https://api.example.test',
+        accessToken: 'stale-access',
+        refreshToken: 'stale-refresh',
+        accessTokenExpiresAt: '2999-01-01T00:00:00.000Z',
+      },
+      '/api/v1/cli/auth',
+      { method: 'POST' }
+    );
+
+    expect(response.status).toBe(200);
+    expect(protectedSignals).toEqual([undefined, undefined]);
+    logSpy.mockRestore();
   });
 
   it('rejects an unsafe host returned by request reauthentication before persistence or whoami', async () => {

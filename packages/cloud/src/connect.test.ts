@@ -164,6 +164,9 @@ describe('connectProvider OpenSSH probe', () => {
     const args = spawnLoginPty.mock.calls[0]?.[1] as string[];
     expect(args).toContain('ControlPath=none');
     expect(args.join(' ')).not.toContain('claude');
+    const createCall = mocks.authorizedApiFetch.mock.calls.find((call) => call[1] === '/api/v1/cli/auth');
+    expect(createCall?.[2]).not.toHaveProperty('signal');
+    expect(createCall?.[3]).toBeUndefined();
     expect(mocks.authorizedApiFetch).toHaveBeenCalledWith(
       expect.anything(),
       '/api/v1/cli/auth/complete',
@@ -171,7 +174,8 @@ describe('connectProvider OpenSSH probe', () => {
         method: 'POST',
         body: JSON.stringify({ sessionId: 'sess-1', success: false }),
         signal: expect.any(AbortSignal),
-      })
+      }),
+      { retryAfterLoginTimeoutMs: DEFAULT_REFRESH_TIMEOUT_MS }
     );
   });
 

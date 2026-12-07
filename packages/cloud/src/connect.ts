@@ -244,13 +244,18 @@ export async function connectProvider(options: ConnectProviderOptions): Promise<
   const authSuccess = sessionResult.authDetected;
 
   io.log('Finalizing authentication with cloud...');
-  const { response: completeResponse } = await authorizedApiFetch(auth, '/api/v1/cli/auth/complete', {
-    method: 'POST',
-    body: JSON.stringify({ sessionId: start.sessionId, success: authSuccess }),
-    // Same budget as the failure report. This POST and its token refresh use
-    // it. A retry after interactive login gets a new budget of the same length.
-    signal: AbortSignal.timeout(DEFAULT_REFRESH_TIMEOUT_MS),
-  });
+  const { response: completeResponse } = await authorizedApiFetch(
+    auth,
+    '/api/v1/cli/auth/complete',
+    {
+      method: 'POST',
+      body: JSON.stringify({ sessionId: start.sessionId, success: authSuccess }),
+      // Same budget as the failure report. This POST and its token refresh use it.
+      signal: AbortSignal.timeout(DEFAULT_REFRESH_TIMEOUT_MS),
+    },
+    // Login can outlast that signal. Only this completion retry gets a new one.
+    { retryAfterLoginTimeoutMs: DEFAULT_REFRESH_TIMEOUT_MS }
+  );
 
   if (!completeResponse.ok) {
     throw new Error(await getErrorDetails(completeResponse));
