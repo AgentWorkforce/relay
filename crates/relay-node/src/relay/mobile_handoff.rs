@@ -533,6 +533,11 @@ impl Core {
             || InjectOutcome::Refused("This native delivery or recipient has been retired.".into());
         let unreadable =
             || InjectOutcome::Waiting("Waiting to read the current native input state.".into());
+        let disabled = || {
+            InjectOutcome::Refused(
+                "The native mobile route was turned off before submission.".into(),
+            )
+        };
         let admit = || {
             if let Some(authority) = &authority {
                 self.store.reload().map_err(|_| unreadable())?;
@@ -543,9 +548,7 @@ impl Core {
                     return Err(retired());
                 }
                 if !self.store.read(|store| store.mobile_claude_handoff_on()) {
-                    return Err(InjectOutcome::Refused(
-                        "The native mobile route was turned off before submission.".into(),
-                    ));
+                    return Err(disabled());
                 }
                 if !self.mobile_handoff_enabled(registration) {
                     return Err(InjectOutcome::Waiting(
@@ -589,11 +592,19 @@ impl Core {
                         return Ok(Err(outcome));
                     }
                 }
-                let saved = if owner_only {
+                let saved = if let Some(authority) = &authority {
                     self.store
                         .with_latest_locked(|store| {
+                            if let Err(failure) =
+                                authority.check_persisted(store, self.owner_input_now_ms())
+                            {
+                                return Ok(Err(failure.outcome()));
+                            }
                             if store.native_input_retired(registration, delivery) {
                                 return Ok(Err(retired()));
+                            }
+                            if !store.mobile_claude_handoff_on() {
+                                return Ok(Err(disabled()));
                             }
                             commit.write().map(Ok)
                         })
