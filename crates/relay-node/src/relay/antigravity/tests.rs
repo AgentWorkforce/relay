@@ -396,17 +396,13 @@ fn ambiguous_caller_fails_closed_even_when_env_var_is_set() {
     assert!(caller::identify(&config, &table, 501, 103, host, child).is_none());
 }
 
-/// Antigravity 2.38's `language_server` closes an idle conversation's
-/// database a few seconds after its turn but holds its presence lock while
-/// the chat is open. The waiting stop hook polls the core every second, so
-/// the lock alone must keep proving the chat: otherwise the poll fails once
-/// the database closes, the hook stops waiting, and later messages wait for
-/// the user's next prompt.
+/// A desktop chat that runs a turn has its database open; an idle chat
+/// beside it holds only its presence lock. The idle chat is live and
+/// wakeable, but the running chat's command is still its own: on Windows a
+/// second candidate would refuse it, and on Unix a finished call of the same
+/// command in the idle chat would make it ambiguous.
 #[test]
 fn an_idle_desktop_chat_beside_a_running_one_leaves_its_commands_unambiguous() {
-    // A desktop chat that runs a turn has its database open; an idle chat
-    // beside it holds only its presence lock. The idle chat is live and
-    // wakeable, but the running chat's command is still its own.
     let home = tempfile::tempdir().unwrap();
     let (config, table, ls_pid) = setup_fake_antigravity(home.path(), &[SID_A]);
     let presence = config.presence_of(Host::Desktop).unwrap();
@@ -460,6 +456,12 @@ fn an_idle_desktop_chat_beside_a_running_one_leaves_its_commands_unambiguous() {
     }
 }
 
+/// Antigravity 2.38's `language_server` closes an idle conversation's
+/// database a few seconds after its turn but holds its presence lock while
+/// the chat is open. The waiting stop hook polls the core every second, so
+/// the lock alone must keep proving the chat: otherwise the poll fails once
+/// the database closes, the hook stops waiting, and later messages wait for
+/// the user's next prompt.
 #[test]
 fn an_idle_desktop_chat_held_only_by_its_presence_lock_still_takes_stop_messages() {
     if !proof::SUPPORTED {
