@@ -38,6 +38,7 @@ fn eligible(r: &Registration) -> bool {
 
 #[derive(Clone)]
 struct Paths {
+    home: PathBuf,
     registry: PathBuf,
     journal: PathBuf,
 }
@@ -47,17 +48,15 @@ impl Paths {
         Self::from_config(&core.config)
     }
     fn from_config(config: &Config) -> Self {
+        let home = std::fs::canonicalize(&config.home).unwrap_or_else(|_| config.home.clone());
         let state = config
             .env
             .get("XDG_STATE_HOME")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                std::fs::canonicalize(&config.home)
-                    .unwrap_or_else(|_| config.home.clone())
-                    .join(".local/state")
-            });
+            .unwrap_or_else(|| home.join(".local/state"));
         Self {
+            home,
             registry: state.join("agent-relay/native-headless"),
             journal: config.app_data_dir.join("managed-native-claude"),
         }
@@ -72,9 +71,13 @@ impl Paths {
             .join(format!("{}.json", input.uuid))
     }
     fn shared(&self, input: &Input) -> PathBuf {
-        self.registry
-            .join(".core-input")
+        self.home
+            .join(".agentworkforce/managed-claude-input")
             .join(hash(&input.binding.session_id))
+    }
+    fn mobile(&self, input: &Input) -> PathBuf {
+        self.shared(input)
+            .join(format!("{}.mobile.json", input.uuid))
     }
 }
 
@@ -169,6 +172,43 @@ impl Record {
             && self.descriptor.valid_for(&input.binding.session_id)
     }
 }
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MobileClaim {
+    binding: Binding,
+    journal: PathBuf,
+}
+
+pub(crate) struct MobileRoute {
+    _lock: RouteLock,
+    paths: Paths,
+    input: Input,
+}
+
+struct RouteLock(std::fs::File);
+
+impl Drop for RouteLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the descriptor briefly before exec.
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+impl MobileRoute {
+    pub(crate) fn claim(&self) -> Result<(), InjectOutcome> {
+        // Repeat the durability barrier even if a failed save left the
+        // claim's rename visible.
+        save(
+            &self.paths,
+            &self.paths.mobile(&self.input),
+            &MobileClaim {
+                binding: self.input.binding.clone(),
+                journal: self.paths.journal.clone(),
+            },
+        )
+        .map_err(|_| waiting())
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt {
@@ -183,6 +223,11 @@ struct Receipt {
 enum Offer {
     Absent,
     Ready,
+    Outcome(InjectOutcome),
+}
+pub(crate) enum Observation {
+    Absent,
+    MobileClaimed,
     Outcome(InjectOutcome),
 }
 fn waiting() -> InjectOutcome {
@@ -309,31 +354,43 @@ fn receipt(d: &Descriptor, input: &Input, digest: &str) -> Result<Option<InjectO
         _ => uncertain(),
     }))
 }
-fn durable_dirs(path: &Path) -> io::Result<()> {
-    durable_dirs_with(path, fs::sync_dir)
+fn durable_dirs(path: &Path, home: &Path) -> io::Result<()> {
+    durable_dirs_with(path, home, fs::sync_dir)
 }
-fn durable_dirs_with(path: &Path, sync: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+fn durable_dirs_with(
+    path: &Path,
+    home: &Path,
+    sync: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     fs::create_private_dir_all(path)?;
     private(path, true)?;
-    // Persist every newly created link, including links above the record's
-    // immediate parent. write_atomic alone only syncs that final parent.
-    // Include existing links too: another creator or an earlier failed sync
-    // can leave them visible without having made them durable yet.
+    // Sync the homes of all links Core can create, up to the configured
+    // home or a system-owned boundary Core cannot write. Include existing
+    // links left visible by an earlier failed sync or a concurrent writer.
+    let uid = crate::relay::peer::current_uid();
     for directory in path.ancestors().skip(1) {
+        let metadata = std::fs::symlink_metadata(directory)?;
+        if metadata.uid() != uid && metadata.mode() & 0o022 == 0 {
+            break;
+        }
         sync(directory)?;
+        if directory == home {
+            break;
+        }
     }
     Ok(())
 }
-fn save(path: &Path, record: &Record) -> io::Result<()> {
+fn save(paths: &Paths, path: &Path, record: &impl Serialize) -> io::Result<()> {
     #[cfg(test)]
     tests::save_fault(path)?;
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    durable_dirs(parent)?;
+    durable_dirs(parent, &paths.home)?;
     fs::write_atomic(
         path,
         &serde_json::to_vec(record).map_err(|_| io::ErrorKind::InvalidData)?,
     )
 }
+#[cfg(test)]
 fn offer(
     paths: &Paths,
     input: &Input,
@@ -341,7 +398,59 @@ fn offer(
     admit: Option<&(dyn NativeAdmission + Send + Sync)>,
     timeout: Duration,
 ) -> Offer {
-    offer_route(paths, input, table, admit, timeout, false)
+    offer_route(paths, input, table, admit, timeout, || false)
+}
+
+fn mobile_claim(paths: &Paths, input: &Input) -> Result<Option<MobileClaim>, InjectOutcome> {
+    let claim: Option<MobileClaim> = optional(&paths.mobile(input)).map_err(|_| waiting())?;
+    if claim
+        .as_ref()
+        .is_some_and(|claim| claim.binding != input.binding)
+    {
+        return Err(refused());
+    }
+    Ok(claim)
+}
+
+fn other_route(paths: &Paths, input: &Input, prefer_existing: bool) -> Option<Offer> {
+    match mobile_claim(paths, input) {
+        Ok(Some(claim)) if claim.journal != paths.journal || !prefer_existing => {
+            Some(Offer::Outcome(waiting()))
+        }
+        Err(outcome) => Some(Offer::Outcome(outcome)),
+        _ if prefer_existing => Some(Offer::Absent),
+        _ => None,
+    }
+}
+
+fn lock_route(paths: &Paths, input: &Input) -> Result<RouteLock, InjectOutcome> {
+    let directory = paths.shared(input);
+    durable_dirs(&directory, &paths.home).map_err(|_| waiting())?;
+    fs::lock_exclusive_bounded(&directory.join(".lock"), LOCK_WAIT)
+        .map(RouteLock)
+        .map_err(|_| waiting())
+}
+
+fn lock_mobile_route(paths: Paths, input: Input) -> Result<MobileRoute, InjectOutcome> {
+    let lock = lock_route(&paths, &input)?;
+    if let Some(record) = prior_record(&paths, &input)? {
+        return Err(match settled_record(&record, &input) {
+            Offer::Outcome(outcome) => outcome,
+            _ => waiting(),
+        });
+    }
+    let claim = mobile_claim(&paths, &input)?;
+    if claim
+        .as_ref()
+        .is_some_and(|claim| claim.journal != paths.journal)
+    {
+        return Err(waiting());
+    }
+    Ok(MobileRoute {
+        _lock: lock,
+        paths,
+        input,
+    })
 }
 /// Read-only discovery must not make ordinary routes depend on writable
 /// managed storage, a descriptor, or another delivery's session lock.
@@ -351,7 +460,7 @@ fn prior_record(paths: &Paths, input: &Input) -> Result<Option<Record>, InjectOu
         paths.record(input),
         paths.shared(input).join(format!("{}.json", input.uuid)),
     ] {
-        if let Some(record) = optional::<Record>(&path).map_err(|_| uncertain())? {
+        if let Some(record) = optional::<Record>(&path).map_err(|_| waiting())? {
             if !record.matches(input) {
                 return Err(refused());
             }
@@ -372,15 +481,20 @@ fn prior_record(paths: &Paths, input: &Input) -> Result<Option<Record>, InjectOu
 }
 fn settled_record(record: &Record, input: &Input) -> Offer {
     if record.attempted {
-        Offer::Outcome(
-            receipt(&record.descriptor, input, &record.digest)
-                .ok()
-                .flatten()
-                .unwrap_or_else(uncertain),
-        )
+        Offer::Outcome(if accepted(record, input) {
+            InjectOutcome::Delivered
+        } else {
+            uncertain()
+        })
     } else {
         Offer::Ready
     }
+}
+fn accepted(record: &Record, input: &Input) -> bool {
+    matches!(
+        receipt(&record.descriptor, input, &record.digest),
+        Ok(Some(InjectOutcome::Delivered))
+    )
 }
 fn observation_lock(paths: &Paths, input: &Input) -> io::Result<Option<std::fs::File>> {
     let path = paths.shared(input).join(".lock");
@@ -406,10 +520,8 @@ fn observe_record(paths: &Paths, record: &Record, input: &Input) -> Offer {
     if !record.attempted {
         return Offer::Ready;
     }
-    if let Ok(Some(outcome @ (InjectOutcome::Delivered | InjectOutcome::Refused(_)))) =
-        receipt(&record.descriptor, input, &record.digest)
-    {
-        return Offer::Outcome(outcome);
+    if accepted(record, input) {
+        return Offer::Outcome(InjectOutcome::Delivered);
     }
     // A write-ahead marker is not yet evidence of a completed/abandoned
     // attempt. Never terminally fail it while its writer can roll back a
@@ -425,7 +537,8 @@ fn observe_record(paths: &Paths, record: &Record, input: &Input) -> Offer {
         Err(outcome) => Offer::Outcome(outcome),
     }
 }
-/// New submission serializes on registry/.core-input/<session-hash>/.lock.
+/// New submissions serialize in per-user Core state, independently of the
+/// receiver registry and the Core instance's app-data directory.
 /// Prior receipt observation tries that lock read-only only for a known
 /// attempted message, without waiting or gating unrelated peer deliveries.
 fn offer_route(
@@ -434,7 +547,7 @@ fn offer_route(
     table: &dyn ProcessTable,
     admit: Option<&(dyn NativeAdmission + Send + Sync)>,
     timeout: Duration,
-    prefer_existing: bool,
+    prefer_existing: impl Fn() -> bool,
 ) -> Offer {
     let initial = match prior_record(paths, input) {
         Ok(record) => record,
@@ -443,11 +556,13 @@ fn offer_route(
     if let Some(record) = initial.as_ref().filter(|record| record.attempted) {
         return observe_record(paths, record, input);
     }
-    if initial.is_none() && prefer_existing {
-        return Offer::Absent;
+    if initial.is_none() {
+        if let Some(other) = other_route(paths, input, prefer_existing()) {
+            return other;
+        }
     }
-    // No receiver and no selection: existing native delivery needs no managed
-    // directory creation, permission changes, fsync or advisory lock.
+    // A read-only probe with no receiver or selection leaves ordinary
+    // delivery available without creating managed state.
     match descriptor(paths, &input.binding.session_id) {
         Ok(None) if initial.is_none() => {
             return if admit.is_some() {
@@ -461,16 +576,12 @@ fn offer_route(
     }
     // This location and lock survive descriptor removal and are common to
     // every app-data directory. Observe them before considering another route.
-    let shared_dir = paths.shared(input);
-    if durable_dirs(&shared_dir).is_err() {
-        return Offer::Outcome(waiting());
-    }
-    let _lock = match fs::lock_exclusive_bounded(&shared_dir.join(".lock"), LOCK_WAIT) {
+    let _lock = match lock_route(paths, input) {
         Ok(lock) => lock,
-        Err(_) => return Offer::Outcome(waiting()),
+        Err(outcome) => return Offer::Outcome(outcome),
     };
     let record_path = paths.record(input);
-    let shared_path = shared_dir.join(format!("{}.json", input.uuid));
+    let shared_path = paths.shared(input).join(format!("{}.json", input.uuid));
     let prior = match prior_record(paths, input) {
         Ok(record) => record,
         Err(outcome) => return Offer::Outcome(outcome),
@@ -478,13 +589,13 @@ fn offer_route(
     if let Some(record) = prior.as_ref().filter(|record| record.attempted) {
         return settled_record(record, input);
     }
-    if prior.is_none() && prefer_existing {
-        return Offer::Absent;
+    if prior.is_none() {
+        if let Some(other) = other_route(paths, input, prefer_existing()) {
+            return other;
+        }
     }
     let current = match descriptor(paths, &input.binding.session_id) {
         Ok(d) => d,
-        // Already attempted input can still observe its original private receipt.
-        Err(_) if prior.as_ref().is_some_and(|r| r.attempted) => None,
         Err(o) => return Offer::Outcome(o),
     };
     let Some(held) = prior
@@ -500,11 +611,7 @@ fn offer_route(
         };
     };
     if private(&held.receipts, true).is_err() {
-        return Offer::Outcome(if prior.as_ref().is_some_and(|r| r.attempted) {
-            uncertain()
-        } else {
-            refused()
-        });
+        return Offer::Outcome(refused());
     }
     if admit.is_none() {
         return Offer::Ready;
@@ -559,15 +666,15 @@ fn offer_route(
         descriptor: d.clone(),
         attempted: true,
     };
-    if save(&record_path, &record)
-        .and_then(|_| save(&shared_path, &record))
+    if save(paths, &record_path, &record)
+        .and_then(|_| save(paths, &shared_path, &record))
         .is_err()
     {
         // No writer was called. Correct every persisted marker while holding
         // the shared lock; otherwise conservatively preserve uncertainty.
         record.attempted = false;
-        let local = save(&record_path, &record);
-        let shared = save(&shared_path, &record);
+        let local = save(paths, &record_path, &record);
+        let shared = save(paths, &shared_path, &record);
         return Offer::Outcome(if local.is_ok() && shared.is_ok() {
             waiting()
         } else {
@@ -580,8 +687,8 @@ fn offer_route(
         Err(SendError::Partial(_)) => return Offer::Outcome(uncertain()),
         Err(error) => {
             record.attempted = false;
-            if save(&shared_path, &record)
-                .and_then(|_| save(&record_path, &record))
+            if save(paths, &shared_path, &record)
+                .and_then(|_| save(paths, &record_path, &record))
                 .is_err()
             {
                 return Offer::Outcome(uncertain());
@@ -594,11 +701,8 @@ fn offer_route(
     }
     let deadline = Instant::now() + timeout;
     loop {
-        match receipt(&d, input, &input.digest) {
-            Ok(Some(o @ InjectOutcome::Delivered)) | Ok(Some(o @ InjectOutcome::Refused(_))) => {
-                return Offer::Outcome(o)
-            }
-            _ => {}
+        if accepted(&record, input) {
+            return Offer::Outcome(InjectOutcome::Delivered);
         }
         if Instant::now() >= deadline || live(&d, table) != Some(processes) {
             return Offer::Outcome(uncertain());
@@ -608,6 +712,22 @@ fn offer_route(
 }
 
 impl Core {
+    pub(crate) async fn lock_managed_mobile(
+        &self,
+        r: &Registration,
+        d: &Delivery,
+    ) -> Result<Option<MobileRoute>, InjectOutcome> {
+        if r.target.kind != SessionKind::ClaudeTerminal || !canonical_uuid(&r.target.id) {
+            return Ok(None);
+        }
+        let config = self.config.clone();
+        let input = Input::new(r, d, "");
+        tokio::task::spawn_blocking(move || lock_mobile_route(Paths::from_config(&config), input))
+            .await
+            .map_err(|_| waiting())?
+            .map(Some)
+    }
+
     /// Prior provider acceptance is an observation, even if fresh authority
     /// was revoked. This path never selects or submits a new managed turn.
     pub(crate) async fn observe_managed_headless(
@@ -616,26 +736,33 @@ impl Core {
         d: &Delivery,
         text: &str,
         hold_unattempted: bool,
-    ) -> Option<InjectOutcome> {
+    ) -> Observation {
         if r.target.kind != SessionKind::ClaudeTerminal || !canonical_uuid(&r.target.id) {
-            return None;
+            return Observation::Absent;
         }
         let config = self.config.clone();
         let input = Input::new(r, d, text);
         match tokio::task::spawn_blocking(move || {
             let paths = Paths::from_config(&config);
             match prior_record(&paths, &input) {
-                Ok(Some(record)) => observe_record(&paths, &record, &input),
-                Ok(None) => Offer::Absent,
-                Err(outcome) => Offer::Outcome(outcome),
+                Ok(Some(record)) => match observe_record(&paths, &record, &input) {
+                    Offer::Outcome(outcome) => Observation::Outcome(outcome),
+                    Offer::Ready if hold_unattempted => Observation::Outcome(waiting()),
+                    _ => Observation::Absent,
+                },
+                Ok(None) => match mobile_claim(&paths, &input) {
+                    Ok(Some(claim)) if claim.journal == paths.journal => Observation::MobileClaimed,
+                    Ok(Some(_)) => Observation::Outcome(waiting()),
+                    Ok(None) => Observation::Absent,
+                    Err(outcome) => Observation::Outcome(outcome),
+                },
+                Err(outcome) => Observation::Outcome(outcome),
             }
         })
         .await
         {
-            Ok(Offer::Outcome(outcome)) => Some(outcome),
-            Ok(Offer::Ready) if hold_unattempted => Some(waiting()),
-            Ok(Offer::Absent | Offer::Ready) => None,
-            Err(_) => Some(uncertain()),
+            Ok(observation) => observation,
+            Err(_) => Observation::Outcome(waiting()),
         }
     }
     /// None preserves all existing routes when no managed transport exists.
@@ -657,7 +784,11 @@ impl Core {
         let input = Input::new(r, d, text);
         let check_paths = paths.clone();
         let check_input = input.clone();
-        let prefer_existing = !eligible(r) || self.mobile_handoff_enabled(r);
+        let Some(core) = self.arc() else {
+            return Some(waiting());
+        };
+        let check_core = core.clone();
+        let check_registration = r.clone();
         let observed = tokio::task::spawn_blocking(move || {
             offer_route(
                 &check_paths,
@@ -665,14 +796,17 @@ impl Core {
                 &SystemProcesses::default(),
                 None,
                 RECEIPT_WAIT,
-                prefer_existing,
+                || {
+                    !eligible(&check_registration)
+                        || check_core.mobile_handoff_enabled(&check_registration)
+                },
             )
         })
         .await;
         match observed {
             Ok(Offer::Absent) => return None,
             Ok(Offer::Outcome(o)) => return Some(o),
-            Err(_) => return Some(uncertain()),
+            Err(_) => return Some(waiting()),
             Ok(Offer::Ready) => {}
         }
         if self.native_input_retired(r, d) {
@@ -698,41 +832,39 @@ impl Core {
             }
             return Some(waiting());
         }
-        let Some(core) = self.arc() else {
-            return Some(waiting());
-        };
         let r = r.clone();
         let d = d.clone();
-        Some(
-            tokio::task::spawn_blocking(move || {
-                let guard = CheckedAdmission(|| {
-                    core.store.reload().map_err(|_| waiting())?;
-                    authority.check(&core, &r).map_err(|e| e.outcome())?;
-                    if core.native_input_retired(&r, &d) {
-                        return Err(refused());
-                    }
-                    if core.store.read(|s| s.was_handled(&d.id)) {
-                        return Err(waiting());
-                    }
-                    if let Some(o) = core.hand_over_held(&r, &d) {
-                        return Err(o);
-                    }
-                    Ok(())
-                });
-                match offer(
-                    &paths,
-                    &input,
-                    &SystemProcesses::default(),
-                    Some(&guard),
-                    RECEIPT_WAIT,
-                ) {
-                    Offer::Outcome(o) => o,
-                    _ => waiting(),
+        match tokio::task::spawn_blocking(move || {
+            let guard = CheckedAdmission(|| {
+                core.store.reload().map_err(|_| waiting())?;
+                authority.check(&core, &r).map_err(|e| e.outcome())?;
+                if core.native_input_retired(&r, &d) {
+                    return Err(refused());
                 }
-            })
-            .await
-            .unwrap_or_else(|_| uncertain()),
-        )
+                if core.store.read(|s| s.was_handled(&d.id)) {
+                    return Err(waiting());
+                }
+                if let Some(o) = core.hand_over_held(&r, &d) {
+                    return Err(o);
+                }
+                Ok(())
+            });
+            offer_route(
+                &paths,
+                &input,
+                &SystemProcesses::default(),
+                Some(&guard),
+                RECEIPT_WAIT,
+                || !eligible(&r) || core.mobile_handoff_enabled(&r),
+            )
+        })
+        .await
+        {
+            Ok(Offer::Outcome(o)) => Some(o),
+            Ok(Offer::Absent) => None,
+            Ok(Offer::Ready) => Some(waiting()),
+            Err(_) => Some(uncertain()),
+        }
     }
 }
 

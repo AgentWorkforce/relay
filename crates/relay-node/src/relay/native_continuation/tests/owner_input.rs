@@ -1664,8 +1664,22 @@ async fn existing_mobile_route_needs_no_writable_managed_state() {
             .is_some());
         assert!(
             !state.join("agent-relay").exists(),
-            "discovery must not create managed state"
+            "mobile routing must leave the receiver registry untouched"
         );
+        let mut config = core.config.clone();
+        config.app_data_dir = config.home.join("independent-app-data");
+        let (other, _) = Core::with_plugins(config, Plugins::default());
+        assert!(matches!(
+            other
+                .deliver_session_text(
+                    &registration,
+                    &delivery,
+                    "owner input already claimed by mobile".into(),
+                    InputSource::Owner
+                )
+                .await,
+            InjectOutcome::Waiting(_)
+        ));
         assert!(world.frames.lock().unwrap().is_empty());
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
     }

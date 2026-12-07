@@ -78,28 +78,35 @@ result changes it to completed or failed; either proves input acceptance, not
 successful task execution. Core reports Delivered only for accepted, completed
 or failed with the exact session, UUID, captured runtime instance and digest. It polls for up to five
 seconds after writing; absent, unreadable, unknown or in_doubt receipts remain
-InDoubt. A content/session/UUID conflict refuses. No error includes message,
-provider output or credentials.
+InDoubt. A conflicting receipt refuses a fresh write and leaves an attempted
+write unconfirmed. Errors omit messages, provider output and credentials.
 
 ## Serialization and recovery
 
 Read-only discovery checks existing records without creating directories or
-waiting for the write lock. A known attempted record with no accepted receipt
-uses a nonblocking read-only lock check to distinguish an active writer from
-an abandoned attempt. With no record, ordinary delivery and enabled mobile
-routes do not depend on writable managed state. When an existing record has `attempted: false`, descriptor/log/FIFO changes
-are not checked by observation: an `OwnerWaiting` caller keeps Waiting. An
-attempted record with an active writer also returns Waiting, because that
+waiting for the write lock. An unreadable journal leaves the delivery waiting
+until Core can establish whether it was selected. For an attempted record
+without an accepted receipt, Core uses a nonblocking read-only lock check.
+Ordinary delivery reads coordination state without creating it.
+Mobile delivery keeps its priority for fresh turns, including when the receiver
+registry is unavailable. When an existing record has `attempted: false`,
+an `OwnerWaiting` caller keeps Waiting regardless of descriptor, log or FIFO
+changes. An attempted record with an active writer also returns Waiting, because that
 writer can still finish acceptance or roll back a zero-byte failure. Once the
 writer releases its lock, a missing or in-doubt receipt returns InDoubt.
 
 Core uses an advisory per-session lock and shared write-ahead journal under
-`native-headless/.core-input/<sha256-session-id>/` in the registry. This path
-remains discoverable after the receiver removes its descriptor, including from
-another Core app-data directory and after spawn takeover. The local app-data
-copy is additional recovery evidence. Core syncs journal ancestor directories
-before persisting a record, including links left by an earlier failed sync. Each record binds recipient generation, workspace URL, session, message, delivery,
-sender, a fingerprint of stored message text/attachment metadata, the submitted
+`$HOME/.agentworkforce/managed-claude-input/<sha256-session-id>/`. Separate
+Core app-data directories share this state independently of the receiver
+registry. Before enqueueing a fresh mobile owner turn, Core checks for a
+managed record and commits a mobile claim under the same lock. The claim
+identifies the selected mobile journal and prevents a later managed write,
+even after the enqueue releases the lock. The local managed app-data copy is
+additional recovery evidence. Core syncs journal directory links up to the
+configured home or a system-owned boundary it cannot write. This includes
+links left by an earlier failed sync. Each record binds recipient generation,
+workspace URL, session, message, delivery, sender, a fingerprint of stored
+message text and attachment metadata, the submitted
 rendering digest and descriptor; it stores no message body. Recovery validates
 the immutable message first and reads receipts against the original submitted
 digest even if local attachment download results changed. An attempted marker

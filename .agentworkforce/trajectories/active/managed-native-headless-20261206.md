@@ -59,3 +59,13 @@ and never blocks or creates it. After writer completion it rereads both
 markers and the exact receipt under a shared lock. The regression blocks the
 real writer, observes Waiting, forces zero-byte denial, then retries once.
 Both unused-state variants are now explicitly read-only.
+
+Follow-up review repair moves cross-Core coordination to per-user Core state
+outside the receiver registry. The mobile journal takes the same route lock,
+observes existing managed attempts, and persists its own claim before enqueue.
+Managed selection rereads mobile preference after taking the lock. Foreign
+receipts keep attempted delivery uncertain, and discovery failures leave fresh
+deliveries retryable. The directory barrier stops at the home or an unwritable
+system boundary and syncs the same journal links on retry. Route writers
+explicitly unlock so an inherited descriptor cannot extend the exclusive lock
+after the writer returns.

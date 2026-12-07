@@ -192,7 +192,7 @@ impl Core {
             }
         }
         #[cfg(unix)]
-        if let Some(outcome) = self
+        let mobile_claimed = match self
             .observe_managed_headless(
                 registration,
                 delivery,
@@ -204,10 +204,10 @@ impl Core {
             )
             .await
         {
-            // The shared attempt can belong to another Core app-data dir;
-            // fresh classification here cannot turn it into peer input.
-            return outcome;
-        }
+            crate::relay::managed_native::Observation::Outcome(outcome) => return outcome,
+            crate::relay::managed_native::Observation::MobileClaimed => true,
+            crate::relay::managed_native::Observation::Absent => false,
+        };
         if let Some(reason) = blocked {
             let revoke = matches!(reason, InjectOutcome::Refused(_));
             return self
@@ -224,6 +224,12 @@ impl Core {
                 let _ = self.native_turn_text(registration, delivery, text).await;
             }
             return outcome;
+        }
+        #[cfg(unix)]
+        if mobile_claimed
+            && (source != InputSource::Owner || !self.mobile_handoff_enabled(registration))
+        {
+            return InjectOutcome::Waiting("Waiting for the pinned Claude mobile route.".into());
         }
         #[cfg(unix)]
         if source == InputSource::Owner {

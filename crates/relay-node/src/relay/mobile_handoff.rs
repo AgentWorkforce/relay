@@ -520,6 +520,15 @@ impl Core {
         {
             before();
         }
+        #[cfg(unix)]
+        let managed_route = if owner_only {
+            match self.lock_managed_mobile(registration, delivery).await {
+                Ok(route) => route,
+                Err(outcome) => return outcome,
+            }
+        } else {
+            None
+        };
         let result = journal::edit(&self.config.app_data_dir, |queue| {
             let key = binding.scope.clone();
             let before = (queue.status(&key), queue.notice(&key));
@@ -529,12 +538,28 @@ impl Core {
                     return Ok(Err(failure.outcome()));
                 }
             }
+            #[cfg(unix)]
+            if let Some(route) = &managed_route {
+                if let Err(outcome) = route.claim() {
+                    return Ok(Err(outcome));
+                }
+                if let Some(authority) = &authority {
+                    if let Err(failure) = authority.check(self, registration) {
+                        return Ok(Err(failure.outcome()));
+                    }
+                }
+            }
+            if let Some(waiting) = self.hand_over_held(registration, delivery) {
+                return Ok(Err(waiting));
+            }
             queue.prune(|id| self.store.read(|store| store.was_handled(id)));
             let new = !queue.contains_delivery(&delivery.id);
             let outcome = queue.enqueue_from(binding, &delivery.id, text, !owner_only, now)?;
             let changed = before != (queue.status(&key), queue.notice(&key));
             Ok(Ok((outcome, changed, new)))
         });
+        #[cfg(unix)]
+        drop(managed_route);
         let result = match result {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(outcome)) => return outcome,
