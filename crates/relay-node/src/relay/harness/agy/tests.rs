@@ -30,6 +30,37 @@ fn adapter(home: &Path, table: Arc<dyn ProcessTable>) -> AgyAdapter {
     }
 }
 
+fn intent(target: Option<&str>, process: Option<SpawnedProcess>) -> Intent {
+    Intent {
+        invocation_id: "inv-1".into(),
+        gate_launch: false,
+        name: "a1".into(),
+        harness: ID,
+        approval_profile: None,
+        node_id: "node-1".into(),
+        node_name: "mac-desktop".into(),
+        title: "the task".into(),
+        base_url: "https://relay.example".into(),
+        workspace_key: crate::relay::workspace::Secret::new("rk_live_x"),
+        workspace_id: None,
+        machine_prefix: "mac".into(),
+        message_id: "m1".into(),
+        session_id: LAUNCH.into(),
+        created_ms: 0,
+        worker_cwd: None,
+        ended: false,
+        launch_failed: false,
+        register_sent: false,
+        agent_id: Some("agent-1".into()),
+        token: None,
+        requester: None,
+        launcher: None,
+        target: target.map(|id| Target::new(SessionKind::Antigravity, id)),
+        process,
+        control_url: None,
+    }
+}
+
 fn write_log(agy: &AgyAdapter, launch: &str, lines: &str) {
     std::fs::create_dir_all(&agy.logs).unwrap();
     std::fs::write(agy.logs.join(format!("agy-{launch}.jsonl")), lines).unwrap();
@@ -168,10 +199,12 @@ fn it_is_offered_where_agy_is_installed() {
     let env = BTreeMap::new();
     // No system `agy`, whatever this computer has.
     assert_eq!(find_executable_in(&env, home.path(), &[]), None);
+    // It is installed exactly when it has an `agy` to run.
     let table: Arc<dyn ProcessTable> = Arc::new(FakeProcesses::default());
-    if find_executable(&env, home.path()).is_none() {
-        assert_eq!(adapter(home.path(), table.clone()).detect(), Installed::No);
-    }
+    let mut agy = adapter(home.path(), table);
+    assert_eq!(agy.detect(), Installed::No);
+    agy.executable = Some(home.path().join("agy"));
+    assert_eq!(agy.detect(), Installed::Yes);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -202,9 +235,44 @@ fn it_is_offered_where_agy_is_installed() {
             assert_eq!(find_executable_in(&env, other.path(), &[&linked]), None);
             let copy = system.path().join("agy-copy");
             std::fs::copy(&agy, &copy).unwrap();
-            assert_eq!(find_executable_in(&env, other.path(), &[&copy]), Some(copy));
+            assert_eq!(
+                find_executable_in(&env, other.path(), &[&copy]),
+                Some(copy.clone())
+            );
+            // One that other users could change is never run.
+            std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o775)).unwrap();
+            assert_eq!(find_executable_in(&env, other.path(), &[&copy]), None);
         }
+        // Nor in `~/.local/bin`, on any Unix.
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o757)).unwrap();
+        assert_eq!(find_executable_in(&BTreeMap::new(), home.path(), &[]), None);
     }
+}
+
+/// A restart finds a spawn by the conversation agy named, never by the
+/// launch's placeholder, which is not the chat's and would never reach it.
+#[test]
+fn a_restart_finds_the_conversation_agy_named_never_its_placeholder() {
+    let home = tempfile::tempdir().unwrap();
+    let agy = adapter(home.path(), Arc::new(FakeProcesses::default()));
+    let conversation = Target::new(SessionKind::Antigravity, SID);
+    // Caught before agy named one, and no longer running: not found.
+    assert_eq!(agy.find(&intent(Some(LAUNCH), None)), None);
+    assert_eq!(agy.find(&intent(None, None)), None);
+    // Named in its output, though the intent kept the placeholder.
+    write_log(&agy, LAUNCH, ONE_TURN);
+    assert_eq!(
+        agy.find(&intent(Some(LAUNCH), None)),
+        Some((conversation.clone(), None))
+    );
+    assert_eq!(agy.channel(SID).unwrap(), format!("agy-{LAUNCH}"));
+    // The intent already names the conversation.
+    let other = tempfile::tempdir().unwrap();
+    let agy = adapter(other.path(), Arc::new(FakeProcesses::default()));
+    assert_eq!(
+        agy.find(&intent(Some(SID), None)),
+        Some((conversation, None))
+    );
 }
 
 #[test]
@@ -258,6 +326,14 @@ fn an_ended_agy_is_completed_after_a_result_and_unfinished_mid_turn() {
     let observed = agy.observe(&[watched(false)]);
     assert_eq!(observed[0].process, ProcessLiveness::Exited);
     assert_eq!(observed[0].work, WorkState::Completed);
+    // Ended after the next turn was written and before agy began it: that
+    // turn is unfinished, whatever the last `result` says.
+    let log = channel::log_path(&agy.logs, &format!("agy-{LAUNCH}"));
+    submitted().insert(log.clone(), (length(&log), Instant::now()));
+    let observed = agy.observe(&[watched(false)]);
+    assert!(observed[0].turn_in_progress);
+    assert_ne!(observed[0].work, WorkState::Completed);
+    submitted().remove(&log);
     let mid = ONE_TURN.lines().take(2).collect::<Vec<_>>().join("\n");
     write_log(&agy, LAUNCH, &mid);
     let observed = agy.observe(&[watched(false)]);
@@ -342,7 +418,7 @@ while IFS= read -r line; do
   printf '%s\n' "$line" >> input
   [ "$n" = 1 ] && printf '{"event":"init","conversation_id":"%s","init":{"cwd":"%s"}}\n' "$sid" "$PWD"
   printf '{"event":"step_update","step_update":{"conversation_id":"%s","step_index":0,"state":"DONE","step_type":"user_input"}}\n' "$sid"
-  case "$line" in *hold*) sleep 3 ;; esac
+  case "$line" in *hold*) while [ ! -e release ]; do sleep 0.05; done ;; esac
   printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"turn %s"}}\n' "$sid" "$n"
 done
 "#;
@@ -471,6 +547,7 @@ done
         ));
         // While that turn runs, its hooks are the route.
         assert_eq!(spawned.agy.deliver(&target, &message("m3", "later")), None);
+        std::fs::write(spawned.workspace.join("release"), "").unwrap();
         wait_for("the second turn's result", || {
             spawned.agy.observe(&[Watched {
                 name: "a1".into(),
@@ -504,6 +581,89 @@ done
             spawned.agy.deliver(&target, &message("m4", "gone")),
             Some(InjectOutcome::Waiting(_))
         ));
+    }
+
+    /// The verified owner's message takes the guarded route
+    /// (`deliver_checked`): written as the next turn while agy is idle,
+    /// never written once its admission is withdrawn, and left waiting for
+    /// agy's input while a turn runs.
+    #[test]
+    fn the_owners_message_is_the_next_turn_only_while_admitted() {
+        let spawned = spawn("the task");
+        let target = Target::new(SessionKind::Antigravity, SID);
+        let process = spawned.launched.process.expect("its process");
+        let owner = |id, text| Message {
+            native: true,
+            ..message(id, text)
+        };
+        wait_for("the first turn's result", || {
+            spawned.agy.idle(&format!("agy-{LAUNCH}"))
+        });
+        // Admission withdrawn: refused, nothing written, nothing claimed.
+        assert!(matches!(
+            spawned
+                .agy
+                .deliver_checked(&target, &owner("m2", "hold on"), &|| false),
+            Some(InjectOutcome::Refused(_))
+        ));
+        assert_eq!(inputs(&spawned.workspace).len(), 1);
+        // Admitted: the same message is its next turn.
+        assert_eq!(
+            spawned
+                .agy
+                .deliver_checked(&target, &owner("m2", "hold on"), &|| true),
+            Some(InjectOutcome::Delivered)
+        );
+        // While that turn runs, it waits for agy's input (`None` under a
+        // native-only route) instead of being written mid-turn.
+        assert_eq!(
+            spawned
+                .agy
+                .deliver_checked(&target, &owner("m3", "later"), &|| true),
+            None
+        );
+        std::fs::write(spawned.workspace.join("release"), "").unwrap();
+        wait_for("the second input line", || {
+            inputs(&spawned.workspace).len() == 2
+        });
+        assert_eq!(
+            inputs(&spawned.workspace)[1],
+            serde_json::json!({"event": "user", "message": {"content": "hold on"}})
+        );
+        // A line a write could not finish is in its input: nothing more is
+        // written there, so no message joins it.
+        let name = format!("agy-{LAUNCH}");
+        wait_for("the second turn's result", || spawned.agy.idle(&name));
+        let log = channel::log_path(&spawned.agy.logs, &name);
+        unfinished().insert(log.clone());
+        assert_eq!(
+            spawned
+                .agy
+                .deliver_checked(&target, &owner("m3", "later"), &|| true),
+            None
+        );
+        unfinished().remove(&log);
+        assert_eq!(inputs(&spawned.workspace).len(), 2);
+        spawned.agy.stop(&target, Some(&process));
+        wait_for("agy to end", || !spawned.agy.alive(&target, Some(&process)));
+    }
+
+    /// A spawn the restart caught before agy named its conversation, and
+    /// that never names one by the launch deadline, is stopped, not kept.
+    #[test]
+    fn a_restart_stops_an_agy_that_never_names_its_conversation() {
+        let home = tempfile::tempdir().unwrap();
+        let table = Arc::new(SystemProcesses::default());
+        let mut agy = adapter(home.path(), table.clone());
+        agy.ready_timeout = Duration::from_millis(300);
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let process = SpawnedProcess::of(table.process(pid).expect("its process"));
+        assert_eq!(agy.find(&intent(Some(LAUNCH), Some(process))), None);
+        wait_for("it to be stopped", || child.try_wait().unwrap().is_some());
     }
 
     #[test]

@@ -28,6 +28,12 @@ pub fn send(
             "Could not open the Antigravity delivery state directory.".into(),
         );
     }
+    // An input claim (`claim_input`) whose release was not recorded is
+    // finished first, so a message never written to agy's input is not
+    // taken for one that may have been.
+    if finish_input_release(config, &claim_id).is_err() {
+        return InjectOutcome::Retry("Could not record the Antigravity delivery claim.".into());
+    }
     match config.inbox.claimed(&claim_id) {
         Claimed::Hook { at_ms } => {
             if recorded(config, sid, message_id) {
@@ -109,29 +115,31 @@ pub fn claim_input(
     let claim_id = format!("{sid}:{message_id}");
     // An earlier attempt's release that could not be recorded is finished
     // first: claiming again would make its token stale.
-    {
-        let mut pending = config
-            .input_releases
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(probe) = pending.get(&claim_id) {
-            config
-                .inbox
-                .release_probe(&claim_id, probe)
-                .map_err(|_| InputTaken::Unrecorded)?;
-        }
-        config
-            .inbox
-            .retry_probe_release(&claim_id)
-            .map_err(|_| InputTaken::Unrecorded)?;
-        pending.remove(&claim_id);
-    }
-    match config.inbox.claim_elsewhere(&claim_id) {
+    finish_input_release(config, &claim_id).map_err(|_| InputTaken::Unrecorded)?;
+    // An existing claim is only observed: replacing its token would keep
+    // the attempt holding it from releasing it.
+    match config.inbox.claim_new_elsewhere(&claim_id) {
         Ok(probe) if probe.fresh() => Ok(InputClaim { claim_id, probe }),
         Ok(_) => Err(InputTaken::Claimed),
         Err(Taken::Hook { .. }) => Err(InputTaken::Hook),
         Err(Taken::Unrecorded) => Err(InputTaken::Unrecorded),
     }
+}
+
+/// Finishes the release of `claim_id`'s input claim that an earlier attempt
+/// could not record, if there is one: both the one kept in memory
+/// (`release_input`) and one whose receipt is on disk.
+fn finish_input_release(config: &AntigravityConfig, claim_id: &str) -> std::io::Result<()> {
+    let mut pending = config
+        .input_releases
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(probe) = pending.get(claim_id) {
+        config.inbox.release_probe(claim_id, probe)?;
+    }
+    config.inbox.retry_probe_release(claim_id)?;
+    pending.remove(claim_id);
+    Ok(())
 }
 
 /// Gives back a claim whose message was never written, so a later attempt
@@ -178,6 +186,44 @@ mod tests {
             claim_input(&restarted, SID, "m1").err(),
             Some(InputTaken::Claimed)
         );
+    }
+
+    /// A second attempt that finds the message claimed leaves the claim
+    /// as it is, so the attempt holding it can still give it back.
+    #[test]
+    fn an_attempt_that_finds_a_claim_keeps_its_holder_able_to_release_it() {
+        let home = tempfile::tempdir().unwrap();
+        let config = open(home.path());
+        let first = claim_input(&config, SID, "m1").expect("a new claim");
+        assert_eq!(
+            claim_input(&config, SID, "m1").err(),
+            Some(InputTaken::Claimed)
+        );
+        // The first was never written: its release still counts.
+        release_input(&config, first);
+        assert!(claim_input(&config, SID, "m1").is_ok());
+    }
+
+    /// The hook route finishes an input release left unrecorded, so a
+    /// message never written to agy's input is not left in doubt.
+    #[test]
+    fn the_hook_route_finishes_an_input_release_left_unrecorded() {
+        if !super::super::proof::SUPPORTED {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let config = open(home.path());
+        let claim = claim_input(&config, SID, "m1").unwrap();
+        config.inbox.fail_journal_writes(true);
+        release_input(&config, claim);
+        config.inbox.fail_journal_writes(false);
+        let table = crate::relay::process::FakeProcesses::default();
+        let outcome = send(&config, &table, 0, SID, "b", "m1", "hello");
+        assert!(!matches!(outcome, InjectOutcome::InDoubt(_)), "{outcome:?}");
+        assert!(matches!(
+            config.inbox.claimed(&format!("{SID}:m1")),
+            Claimed::Free
+        ));
     }
 
     #[test]

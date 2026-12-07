@@ -34,7 +34,7 @@ use super::{
 };
 use crate::relay::antigravity::AntigravityConfig;
 use crate::relay::claude::AgentEnvironment;
-use crate::relay::inject::InjectOutcome;
+use crate::relay::inject::{InjectOutcome, NativeAdmission};
 use crate::relay::process::ProcessTable;
 use crate::relay::spawn::intents::Intent;
 use crate::relay::spawn::launch::{
@@ -46,7 +46,7 @@ use crate::relay::spawn::observe::{read_tail, Watched};
 use crate::relay::state::{ProcessLiveness, WorkState};
 use crate::relay::store::{is_uuid, SessionKind, Target};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -201,8 +201,19 @@ impl AgyAdapter {
     }
 
     /// The next turn into `sid`'s idle chat, claimed from its hooks first.
-    fn submit(&self, sid: &str, name: &str, message: &Message) -> Option<InjectOutcome> {
+    /// `admit` is asked before the claim and again at the write; a refusal
+    /// leaves nothing written and the claim released.
+    fn submit(
+        &self,
+        sid: &str,
+        name: &str,
+        message: &Message,
+        admit: &(dyn NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
         use crate::relay::antigravity::InputTaken;
+        if let Err(outcome) = admit.check() {
+            return Some(outcome);
+        }
         let claim = match &self.antigravity {
             Some(config) => {
                 match crate::relay::antigravity::claim_input(config, sid, message.message_id) {
@@ -230,9 +241,10 @@ impl AgyAdapter {
         };
         let log = channel::log_path(&self.logs, name);
         let at = length(&log);
-        match channel::send(
+        match channel::send_checked(
             &channel::input_path(&self.logs, name),
             &user_turn(message.text),
+            admit,
         ) {
             Ok(()) => {
                 submitted().insert(log, (at, Instant::now()));
@@ -246,9 +258,13 @@ impl AgyAdapter {
                 release();
                 Some(InjectOutcome::Retry(reason))
             }
-            Err(SendError::Partial(reason)) => Some(InjectOutcome::InDoubt(reason)),
-            // `send` admits every line, so this is refused before any of it
-            // is written; nothing reached agy.
+            Err(SendError::Partial(reason)) => {
+                // Part of the line is in agy's input, unfinished: a later
+                // line would join it, so nothing more is written there.
+                unfinished().insert(log);
+                Some(InjectOutcome::InDoubt(reason))
+            }
+            // Refused before any of the line was written: nothing reached agy.
             Err(SendError::Admission(outcome)) => {
                 release();
                 Some(outcome)
@@ -274,7 +290,9 @@ impl AgyAdapter {
         let state = self.log_state(&name);
         if !agent.alive {
             // Ended: cleanly after a turn's result, or with one running.
-            let turn_in_progress = state != Some(WorkState::Idle);
+            // A turn written and not yet begun counts too: the last
+            // `result` is the turn before it.
+            let turn_in_progress = starting || state != Some(WorkState::Idle);
             return Observation {
                 process: ProcessLiveness::Exited,
                 work: lifecycle::ended_work(turn_in_progress),
@@ -402,17 +420,45 @@ impl SpawnFacet for AgyAdapter {
         })
     }
 
-    /// By the conversation its output names, once it named one.
+    /// By the conversation its output names. A launch the restart caught
+    /// before agy named one is given until the launch's own deadline to name
+    /// it; one that never does is stopped and not found, since its
+    /// placeholder target (`Antigravity/<launch>`) is never the chat's and
+    /// would keep messages from ever reaching it.
     fn find(&self, intent: &Intent) -> Option<(Target, Option<SpawnedProcess>)> {
-        let name = format!("agy-{}", intent.session_id);
-        let sid = read_head(&channel::log_path(&self.logs, &name), LOG_HEAD)
-            .and_then(|head| conversation_id(&head));
-        match sid {
-            Some(sid) if self.bind(&sid, &intent.session_id).is_ok() => {
-                Some((Target::new(SessionKind::Antigravity, sid), intent.process))
+        let log = channel::log_path(&self.logs, &format!("agy-{}", intent.session_id));
+        let running = || {
+            intent.process.is_some_and(|process| {
+                process.is(self.table.process(process.pid)) && !self.table.zombie(process.pid)
+            })
+        };
+        let deadline = Instant::now() + self.ready_timeout;
+        let sid = loop {
+            // Whether it runs is asked before the log is read, so what it
+            // wrote before ending still counts.
+            let live = running();
+            let sid = read_head(&log, LOG_HEAD).and_then(|head| conversation_id(&head));
+            if sid.is_some() || !live || Instant::now() >= deadline {
+                break sid;
             }
-            _ => intent.target.clone().map(|target| (target, intent.process)),
+            std::thread::sleep(Duration::from_millis(250));
+        };
+        if let Some(sid) = sid {
+            if self.bind(&sid, &intent.session_id).is_ok() {
+                return Some((Target::new(SessionKind::Antigravity, sid), intent.process));
+            }
         }
+        if let Some(target) = intent
+            .target
+            .clone()
+            .filter(|target| target.id != intent.session_id)
+        {
+            return Some((target, intent.process));
+        }
+        if let Some(process) = intent.process.filter(|_| running()) {
+            stop_process(self.table.as_ref(), process.pid, Some(process.start));
+        }
+        None
     }
 
     fn alive(&self, _: &Target, process: Option<&SpawnedProcess>) -> bool {
@@ -441,6 +487,30 @@ impl SpawnFacet for AgyAdapter {
     /// Every message, native or not, as the chat's next turn while it is
     /// idle; while a turn runs, through its hooks (`None`).
     fn deliver(&self, target: &Target, message: &Message) -> Option<InjectOutcome> {
+        self.deliver_admitted(target, message, &|| true)
+    }
+
+    /// The verified owner's message, as `deliver`, with its admission
+    /// checked again at the write. While a turn runs it is `None`, which
+    /// leaves an owner's message waiting for agy's input rather than
+    /// handing it to the hooks (`Injector::inject_spawned_checked`).
+    fn deliver_checked(
+        &self,
+        target: &Target,
+        message: &Message,
+        admit: &(dyn NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        self.deliver_admitted(target, message, admit)
+    }
+}
+
+impl AgyAdapter {
+    fn deliver_admitted(
+        &self,
+        target: &Target,
+        message: &Message,
+        admit: &(dyn NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
         if target.kind != SessionKind::Antigravity || !is_uuid(&target.id) {
             return None;
         }
@@ -448,10 +518,11 @@ impl SpawnFacet for AgyAdapter {
         if !channel::reading(&self.logs, &name) {
             return Some(InjectOutcome::Waiting("agy is not running".into()));
         }
-        if !self.idle(&name) {
+        // An unfinished line is in its input: messages take the hooks.
+        if !self.idle(&name) || unfinished().contains(&channel::log_path(&self.logs, &name)) {
             return None;
         }
-        self.submit(&target.id, &name, message)
+        self.submit(&target.id, &name, message, admit)
     }
 }
 
@@ -583,18 +654,35 @@ fn submitted() -> std::sync::MutexGuard<'static, HashMap<PathBuf, (u64, Instant)
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Per spawn's output log, the spawns whose input holds part of a line a
+/// write could not finish (`SendError::Partial`).
+fn unfinished() -> std::sync::MutexGuard<'static, HashSet<PathBuf>> {
+    static UNFINISHED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    UNFINISHED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Whether a turn written to `name`'s input has not shown up in its output
 /// yet: until agy writes an event after it, the chat is not idle.
 fn starting(logs: &Path, name: &str) -> bool {
     let log = channel::log_path(logs, name);
-    let Some((at, when)) = submitted().get(&log).copied() else {
+    let Some(marker) = submitted().get(&log).copied() else {
         return false;
     };
+    let (at, when) = marker;
     let started = length(&log) > at
         && read_from(&log, at).is_some_and(|output| events(&output).next().is_some());
     if started || when.elapsed() >= START_WAIT {
-        submitted().remove(&log);
-        return false;
+        // Only this turn's marker is cleared: a turn written since is
+        // still starting.
+        let mut markers = submitted();
+        if markers.get(&log) == Some(&marker) {
+            markers.remove(&log);
+            return false;
+        }
+        return markers.contains_key(&log);
     }
     true
 }
@@ -658,19 +746,45 @@ fn find_executable_in(
     use crate::platform::exe::runnable;
     if cfg!(windows) {
         let local = env.get("LOCALAPPDATA").filter(|value| !value.is_empty())?;
-        return runnable(&Path::new(local).join("agy").join("bin").join("agy"));
+        // Exactly the installer's `agy.exe`: `runnable` would also take an
+        // `agy.com` or script beside it, which the caller proof never trusts.
+        let exe = Path::new(local).join("agy").join("bin").join("agy.exe");
+        return exe.is_file().then_some(exe);
     }
     let installed = home.join(".local").join("bin").join("agy");
     if cfg!(target_os = "macos") {
-        return runnable(&installed).or_else(|| {
-            let path = env.get("PATH")?;
-            crate::platform::exe::find_on(std::ffi::OsStr::new(path), "agy")
-        });
+        return runnable(&installed)
+            .filter(|path| owned_safely(path))
+            .or_else(|| {
+                let path = env.get("PATH")?;
+                crate::platform::exe::find_on(std::ffi::OsStr::new(path), "agy")
+                    .filter(|path| owned_safely(path))
+            });
     }
     std::iter::once(installed.as_path())
         .chain(system.iter().copied())
-        .filter(|path| runs_as_itself(path))
+        .filter(|path| runs_as_itself(path) && owned_safely(path))
         .find_map(runnable)
+}
+
+/// Whether `path` is a file only root or this user can change, as the
+/// caller proof requires on Linux: the core runs it as this user before
+/// any proof is asked, so an `agy` another user could replace is never
+/// offered.
+#[cfg(unix)]
+fn owned_safely(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let uid = crate::relay::peer::current_uid();
+    std::fs::metadata(path).is_ok_and(|meta| {
+        meta.is_file() && (meta.uid() == 0 || meta.uid() == uid) && meta.mode() & 0o022 == 0
+    })
+}
+
+/// Windows offers only the installer's folder, under this user's
+/// `%LOCALAPPDATA%`, and its signature is the proof.
+#[cfg(not(unix))]
+fn owned_safely(_path: &Path) -> bool {
+    true
 }
 
 /// Whether `path` is not itself a symlink: Linux names a running program

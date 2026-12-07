@@ -317,12 +317,37 @@ impl TurnInbox {
     }
 
     pub(crate) fn claim_elsewhere(&self, message_id: &str) -> Result<ProbeClaim, Taken> {
+        self.claim_elsewhere_keeping(message_id, false)
+    }
+
+    /// As `claim_elsewhere`, but a claim another route already holds is
+    /// only observed (a non-`fresh` answer) and left as it is, so its
+    /// holder's token still releases it.
+    pub(crate) fn claim_new_elsewhere(&self, message_id: &str) -> Result<ProbeClaim, Taken> {
+        self.claim_elsewhere_keeping(message_id, true)
+    }
+
+    fn claim_elsewhere_keeping(
+        &self,
+        message_id: &str,
+        keep_existing: bool,
+    ) -> Result<ProbeClaim, Taken> {
         let left = self.edit(|journal, now| {
             let before = journal.claims.get(message_id).cloned();
             match before.as_ref().map(|claim| claim.route) {
                 Some(Route::Hook) => {
                     let at_ms = before.map_or(0, |claim| claim.at_ms);
                     return (Err(Taken::Hook { at_ms }), false);
+                }
+                Some(Route::Elsewhere) if keep_existing => {
+                    let order = before.map_or(0, |claim| claim.order);
+                    return (
+                        Ok(ProbeClaim {
+                            order,
+                            releasable: false,
+                        }),
+                        false,
+                    );
                 }
                 Some(Route::Elsewhere | Route::Offered) | None => {}
             }

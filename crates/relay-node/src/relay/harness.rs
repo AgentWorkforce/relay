@@ -13,7 +13,9 @@
 //! behind `messaging::MessagingHarness`.
 //!
 //! Adding a harness is one module here and one line in `BUILTINS`; nothing
-//! else names harnesses. The apps render the per-harness settings from the
+//! else names harnesses. The one exception is `HarnessContext::antigravity`:
+//! a spawned `agy` shares the core's Antigravity hook inbox with the
+//! Antigravity hooks, so the core hands it to the context. The apps render the per-harness settings from the
 //! descriptors the core publishes (`SpawnStatus::harness_descriptors`).
 
 pub mod agy;

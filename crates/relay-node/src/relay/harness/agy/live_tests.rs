@@ -14,12 +14,40 @@ fn agy() -> Option<PathBuf> {
         eprintln!("skipped: set AGY_LIVE=1 to run against a real agy");
         return None;
     }
-    let path = std::env::var_os("AGY_BIN").map(PathBuf::from).or_else(|| {
-        crate::relay::paths::home()
-            .ok()
-            .map(|home| home.join(".local/bin/agy"))
-    })?;
-    path.is_file().then_some(path)
+    let path = std::env::var_os("AGY_BIN")
+        .map(PathBuf::from)
+        .or_else(|| {
+            crate::relay::paths::home()
+                .ok()
+                .map(|home| home.join(".local/bin/agy"))
+        })
+        .expect("AGY_LIVE=1 needs AGY_BIN or a home folder");
+    // Asked for: a missing agy fails the run rather than passing it.
+    assert!(
+        path.is_file(),
+        "AGY_LIVE=1 but no agy at {}",
+        path.display()
+    );
+    Some(path)
+}
+
+/// The last turn agy finished in `output`: its `result` event's body.
+fn last_result(output: &str) -> Option<Value> {
+    output
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["event"] == "result")
+        .last()
+        .map(|event| event["result"].clone())
+}
+
+/// Whether `output` ends a successful turn of `sid` whose answer is `answer`.
+fn answered(output: &str, sid: &str, answer: &str) -> bool {
+    last_result(output).is_some_and(|result| {
+        result["conversation_id"] == sid
+            && result["status"] == "SUCCESS"
+            && result["response"].as_str().map(str::trim) == Some(answer)
+    })
 }
 
 /// Stops the spawned agy when dropped, so a failed assertion does not
@@ -120,7 +148,7 @@ fn a_spawned_agy_is_its_discovered_conversation_and_answers_a_second_turn() {
     wait_for("the first turn's result", Duration::from_secs(150), || {
         agy.idle(&name)
     });
-    assert!(output().contains("HI"), "{}", output());
+    assert!(answered(&output(), &target.id, "HI"), "{}", output());
 
     // The next message is its next turn.
     let message = Message {
@@ -129,6 +157,7 @@ fn a_spawned_agy_is_its_discovered_conversation_and_answers_a_second_turn() {
         text: "Reply with exactly: PONG. Do not use any tools.",
         native: false,
     };
+    let before = output().len();
     assert_eq!(
         agy.deliver(&target, &message),
         Some(InjectOutcome::Delivered)
@@ -138,7 +167,11 @@ fn a_spawned_agy_is_its_discovered_conversation_and_answers_a_second_turn() {
     });
     let printed = output();
     eprintln!("agy output:\n{printed}");
-    assert!(printed.contains("PONG"), "agy answered the second turn");
+    // The second turn's own result, written after it was sent.
+    assert!(
+        answered(&printed[before..], &target.id, "PONG"),
+        "agy answered the second turn"
+    );
     assert_eq!(
         conversation_id(printed.as_bytes()).as_deref(),
         Some(target.id.as_str())
