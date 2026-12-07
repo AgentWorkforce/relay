@@ -228,7 +228,7 @@ async fn failed_ack_persists_reason_revokes_provisional_control_and_never_falls_
 }
 
 #[tokio::test]
-async fn sdk_messages_reach_the_inbox_with_mobile_continuation_on_or_off() {
+async fn sdk_owners_wait_for_native_input_while_peers_keep_the_inbox() {
     let f = fixture(true).await;
     for (round, enabled) in [true, false, true].into_iter().enumerate() {
         f.core
@@ -243,15 +243,20 @@ async fn sdk_messages_reach_the_inbox_with_mobile_continuation_on_or_off() {
         {
             let mut delivery = f.delivery.clone();
             delivery.id = format!("sdk-{round}-{index}");
-            assert_eq!(
-                f.core
-                    .deliver_session_text(&f.registration, &delivery, "SDK inbox".into(), source)
-                    .await,
-                InjectOutcome::Delivered
-            );
+            let outcome = f
+                .core
+                .deliver_session_text(&f.registration, &delivery, "SDK inbox".into(), source)
+                .await;
+            if source == InputSource::Owner {
+                assert!(
+                    matches!(outcome, InjectOutcome::Refused(reason) if reason.contains("unsupported"))
+                );
+            } else {
+                assert_eq!(outcome, InjectOutcome::Delivered);
+            }
         }
     }
-    assert_eq!(f.inbox.0.lock().unwrap().len(), 9);
+    assert_eq!(f.inbox.0.lock().unwrap().len(), 6);
     assert!(
         !f.core
             .config
@@ -260,4 +265,64 @@ async fn sdk_messages_reach_the_inbox_with_mobile_continuation_on_or_off() {
             .exists()
             || !f.core.mobile_handoff_pending(&f.registration).unwrap()
     );
+}
+
+#[tokio::test]
+async fn mobile_owner_lookup_failure_waits_without_enqueuing_or_permanent_refusal() {
+    let f = fixture(false).await;
+    let (_, _, source) = f
+        .core
+        .session_text(&f.registration, (&f.delivery, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Owner);
+    f._server.set_failing(&["GET /v1/agents/owner"]);
+    assert!(matches!(
+        f.core
+            .deliver_mobile_owner(&f.registration, &f.delivery, "continue")
+            .await,
+        InjectOutcome::Waiting(_)
+    ));
+    assert!(!f.core.mobile_handoff_pending(&f.registration).unwrap());
+    assert!(!f.core.store.read(|s| s.was_refused(&f.delivery.id)));
+    assert!(f.inbox.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unsupported_owner_does_not_hold_a_later_peer_in_the_delivery_loop() {
+    let f = fixture(true).await;
+    let peer = f._server.seed_agent("teammate", "agent", json!({}));
+    let (id, message) = f._server.queue(
+        &f.registration.name,
+        "dm",
+        None,
+        "owner",
+        "owner unavailable",
+    );
+    let mut owner = f.delivery.clone();
+    owner.id = id.clone();
+    owner.message_id = message;
+    owner.text = Some("owner unavailable".into());
+    owner.created_at_ms = Some(1);
+    let (peer_id, peer_message) = f._server.queue(
+        &f.registration.name,
+        "dm",
+        None,
+        "teammate",
+        "peer still works",
+    );
+    let mut later = owner.clone();
+    later.id = peer_id.clone();
+    later.message_id = peer_message;
+    later.sender_id = Some(peer.id);
+    later.sender = Some(peer.name);
+    later.text = Some("peer still works".into());
+    later.created_at_ms = Some(2);
+    f.core.handle_native_fixture(&owner, &f.registration).await;
+    f.core.handle_native_fixture(&later, &f.registration).await;
+    assert_eq!(f._server.delivery_state(&id).unwrap().state, "failed");
+    assert_eq!(f._server.delivery_state(&peer_id).unwrap().state, "acked");
+    let inbox = f.inbox.0.lock().unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert!(inbox[0].contains("peer still works"));
+    assert!(!inbox[0].contains("owner unavailable"));
 }

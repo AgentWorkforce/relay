@@ -1364,11 +1364,41 @@ impl Core {
             return None;
         }
         let held_before_read = self.claude_delivery.held_ids_for_agent(name);
+        let native_before_read = self.store.read(|store| {
+            store
+                .owner_input_intents
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .filter(|pin| {
+                    pin.recipient_id == registration.agent_id
+                        && pin.base_url == registration.base_url
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        let unsaved_before_read: Vec<_> = self
+            .owner_input_unsaved
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(base, recipient, _)| {
+                base == &registration.base_url && recipient == &registration.agent_id
+            })
+            .cloned()
+            .collect();
+        let native_fences_before_read = self.native_fence_snapshot(&registration);
         let started = Instant::now();
-        let result = client::deliveries(&registration.base_url, &token).await;
+        let result =
+            client::deliveries_up_to(&registration.base_url, &token, client::QUEUE_PAGE).await;
         self.observe_relaycast_result(&workspace, &result);
         match result {
-            Ok(deliveries) => {
+            Ok(page) => {
+                let complete_ids = page.complete_ids(client::QUEUE_PAGE);
+                let complete_order = page.complete_order(client::QUEUE_PAGE);
+                let full = !complete_order;
+                let raw_ids = page.raw_ids;
+                let deliveries = page.items;
                 self.credit_queue_read_if_current(
                     &registration,
                     &token,
@@ -1378,11 +1408,13 @@ impl Core {
                 );
                 self.set_queue_error(name, None);
                 // What left the queue (settled, expired) is not tried again.
-                let queued: HashSet<&str> = deliveries.iter().map(|d| d.id.as_str()).collect();
-                match self
-                    .claude_delivery
-                    .reconcile_queue(&held_before_read, &queued)
-                {
+                let queued: HashSet<&str> = raw_ids.iter().map(String::as_str).collect();
+                match if complete_ids {
+                    self.claude_delivery
+                        .reconcile_queue(&held_before_read, &queued)
+                } else {
+                    Ok(false)
+                } {
                     Ok(true) => self.hub.invalidated(Listing::Activity),
                     Ok(false) => {}
                     Err(error) => self.set_queue_error(
@@ -1392,13 +1424,33 @@ impl Core {
                         )),
                     ),
                 }
-                let full = deliveries.len() >= client::QUEUE_PAGE as usize;
-                self.keep_queued(name, &queued, !full);
-                self.handle_pending(&deliveries, &registration).await;
-                return Some(QueueRead {
-                    ids: deliveries.into_iter().map(|d| d.id).collect(),
-                    full,
-                });
+                if complete_ids {
+                    self.reconcile_native_fences(&native_fences_before_read, &queued);
+                    // Release failed-save retry fences only for pre-read
+                    // selections confirmed absent by this complete snapshot.
+                    let mut unsaved = self.owner_input_unsaved.lock().unwrap();
+                    for key in unsaved_before_read {
+                        if !queued.contains(key.2.as_str()) {
+                            unsaved.remove(&key);
+                        }
+                    }
+                    drop(unsaved);
+                    // A complete authenticated snapshot confirms these
+                    // pre-existing pending deliveries have settled/expired.
+                    // Never infer retirement from a truncated queue page or
+                    // a pin created while this read was in flight.
+                    let retired: Vec<_> = native_before_read
+                        .into_iter()
+                        .filter(|pin| !queued.contains(pin.delivery_id.as_str()))
+                        .collect();
+                    let _ = self
+                        .store
+                        .update(|store| store.retire_owner_inputs(&retired));
+                }
+                self.keep_queued(name, &queued, complete_ids);
+                self.handle_pending(&deliveries, &registration, complete_order)
+                    .await;
+                return Some(QueueRead { ids: raw_ids, full });
             }
             // A gate agent's token expired or was revoked: it registers
             // again, once, and its queue is read with the new token.
@@ -1814,6 +1866,12 @@ impl Core {
                 );
             }
             InjectOutcome::Refused(reason) => {
+                if self
+                    .native_settlement_reservation(registration, &delivery.id)
+                    .is_some_and(|attempt| !attempt.ready_to_submit)
+                {
+                    return;
+                }
                 self.revoke_reply_parent(registration, &delivery.message_id);
                 self.settled(&delivery.id);
                 // A terminal event is not disposable even when its text cannot
@@ -2126,6 +2184,11 @@ impl Core {
     ) {
         self.handle(delivery, registration, true).await;
         self.retry_native_settlements().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn drain_native_fixture(self: &Arc<Self>, registration: &Registration) {
+        self.drain(&registration.name).await;
     }
 
     /// Retry terminal refusals even for absent/archived registrations. Never

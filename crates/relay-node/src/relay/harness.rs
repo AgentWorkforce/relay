@@ -292,10 +292,29 @@ pub trait SpawnFacet: Send + Sync {
     fn deliver(&self, _target: &Target, _message: &Message) -> Option<InjectOutcome> {
         None
     }
+    fn observe_native_receipt(&self, _target: &Target, _message_id: &str) -> Option<InjectOutcome> {
+        None
+    }
+    /// Carry the owner's last-admission verdict through harness preflight.
+    /// Facets that wait on a writer override this and check after that wait.
+    fn deliver_checked(
+        &self,
+        target: &Target,
+        message: &Message,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        let _ = (target, message, admit);
+        Some(InjectOutcome::Refused(
+            "This harness has no guarded native owner route.".into(),
+        ))
+    }
     /// Whether a message may reach `target`'s agent as its own user turn,
     /// over a channel of its harness (`Message::native`).
     fn native_input(&self, _target: &Target) -> bool {
         false
+    }
+    fn owner_native_supported(&self, target: &Target) -> bool {
+        self.native_input(target)
     }
     /// Takes up `target`'s pending permission requests and writes the
     /// answers due, where its harness's channel carries them: `Some(false)`

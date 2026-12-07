@@ -199,6 +199,24 @@ impl Journal {
         Some(outcome(entry))
     }
 
+    pub(super) fn observe_previous(
+        &mut self,
+        scope: &str,
+        id: &str,
+        revoke: bool,
+        now: i64,
+    ) -> Option<Outcome> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.binding.scope == scope && entry.delivery_id == id)?;
+        if revoke && matches!(entry.state, State::Queued { .. }) {
+            cancel(entry);
+        }
+        expire(entry, now);
+        Some(outcome(entry))
+    }
+
     pub fn pending_binding(&self, scope: &str, delivery_id: &str) -> Option<Binding> {
         self.entries
             .iter()

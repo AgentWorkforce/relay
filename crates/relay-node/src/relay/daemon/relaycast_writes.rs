@@ -40,6 +40,18 @@ impl Core {
         }
         let result = client::ack(base, token, id).await;
         self.observe_relaycast_write_result(workspace, &result);
+        if result.is_ok() {
+            let _ = self.store.update(|store| {
+                if let Some(recipient) = store
+                    .credentials()
+                    .into_iter()
+                    .find(|(r, saved)| r.base_url == base && saved == token)
+                    .map(|(r, _)| r.agent_id)
+                {
+                    store.acknowledge_owner_input(base, &recipient, id);
+                }
+            });
+        }
         result.is_ok()
     }
 

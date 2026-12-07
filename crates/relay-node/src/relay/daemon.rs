@@ -156,6 +156,13 @@ pub struct Core {
     pub store: StoreHandle,
     #[doc(hidden)]
     pub plugins: Plugins,
+    /// Retry fences for native selections whose durable save failed.
+    /// Separate from the store so a failed pin cannot poison later writes.
+    pub(crate) owner_input_unsaved: Mutex<std::collections::BTreeSet<(String, String, String)>>,
+    #[cfg(test)]
+    pub(crate) owner_input_clock: std::sync::atomic::AtomicI64,
+    #[cfg(test)]
+    pub(crate) owner_input_before_mobile_journal: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Project metadata shared by local discovery and upload history.
     #[doc(hidden)]
     pub project_names: crate::relay::project::Names,
@@ -328,6 +335,11 @@ impl Core {
             session_snapshot: Default::default(),
             runtime_presence: Default::default(),
             roster_revision: std::sync::atomic::AtomicU64::new(0),
+            owner_input_unsaved: Mutex::default(),
+            #[cfg(test)]
+            owner_input_clock: std::sync::atomic::AtomicI64::new(0),
+            #[cfg(test)]
+            owner_input_before_mobile_journal: Mutex::new(None),
             codex_discovery_refresh: std::sync::atomic::AtomicBool::new(false),
             target_locks: KeyedLocks::default(),
             agent_locks: KeyedLocks::default(),
@@ -1182,6 +1194,7 @@ mod key_migration_tests {
 
     fn registration(name: &str, key: &str) -> Registration {
         Registration {
+            owner_input_generation: None,
             name: name.into(),
             agent_id: format!("agent-{name}"),
             // Distinct session per registration: a merge keeps only one

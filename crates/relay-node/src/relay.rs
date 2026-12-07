@@ -127,6 +127,7 @@ pub mod opencode;
 pub mod opencode_existing;
 pub mod opencode_serve;
 pub mod outbound;
+pub(crate) mod owner_input;
 pub mod paseo;
 pub mod paths;
 pub mod peer;

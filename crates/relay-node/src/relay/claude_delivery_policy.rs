@@ -621,6 +621,7 @@ mod tests {
 
     fn registration(id: &str) -> Registration {
         Registration {
+            owner_input_generation: None,
             name: "claude-review".into(),
             agent_id: "agent-1".into(),
             target: Target::new(SessionKind::ClaudeTerminal, id),

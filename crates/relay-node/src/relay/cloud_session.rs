@@ -24,6 +24,45 @@ pub struct CloudAccount {
     pub user_id: Option<String>,
 }
 
+/// Exact message/session binding for a server-verified owner-operated bot.
+/// This is an internal account-adapter seam, never a wire input accepted
+/// from an agent. The adapter must obtain it from authenticated platform
+/// state, not names, provider metadata, roster descriptions or message text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerInputBinding {
+    pub workspace_id: String,
+    pub owner_user_id: String,
+    pub sender_agent_id: String,
+    pub recipient_agent_id: String,
+    pub session_id: String,
+    pub message_id: String,
+}
+
+/// A short-lived positive platform verdict for exactly `binding`.
+/// No approval, permission answer or publishing entitlement is granted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerInputAttestation {
+    pub binding: OwnerInputBinding,
+    pub expires_at_ms: i64,
+}
+
+/// An authenticated platform verdict for one exact owner-input binding.
+/// Transport, decoding and validation failures are never a negative verdict.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnerInputVerdict {
+    Verified(OwnerInputAttestation),
+    /// The platform proved there is no current or historical owner-bot root.
+    NotOwner,
+    /// The platform rejected this message/binding or its owner-root eligibility.
+    Refused,
+    /// A verdict could not be established. Retry without submitting input.
+    Unavailable,
+    /// This account adapter deliberately implements no bot classification.
+    /// Fresh messages retain legacy peer handling; a prior native selection
+    /// still waits. Never use this for a failed or malformed lookup.
+    Unsupported,
+}
+
 /// The attached install's person and workspace, whom session agents are
 /// registered for. Relaycast credits an agent's messages to
 /// `cloud_user_id`; `owner_hash` groups agents under people on the roster.
@@ -118,6 +157,19 @@ pub trait CloudAccess: Send + Sync + 'static {
     /// Whom session agents are registered for: the attached install's
     /// person, or `None` while no install is attached.
     fn agent_owner(&self) -> Option<AgentOwner>;
+
+    /// Attests that the stored message's immutable sender is an active
+    /// owner-operated bot subscribed by this exact owner in this workspace.
+    /// Implementations must verify the stored message and recipient/session
+    /// against the platform binding. Errors, timeout and malformed responses
+    /// are Unavailable, never NotOwner or Unsupported. Only an authenticated
+    /// negative verdict is NotOwner; an exact denial is Refused. Older account
+    /// adapters explicitly return Unsupported, preserving fresh peer handling
+    /// but never downgrading an existing native selection. No verdict grants
+    /// approval, and sender labels or caller-supplied assertions are not proof.
+    fn attest_owner_input(&self, _binding: OwnerInputBinding) -> BoxFuture<'_, OwnerInputVerdict> {
+        Box::pin(async { OwnerInputVerdict::Unsupported })
+    }
 
     /// Whether the desktop identity sync may hand this computer's agent
     /// tokens to Cloud with the session `request` would use now: not when

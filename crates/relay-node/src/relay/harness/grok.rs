@@ -343,6 +343,14 @@ impl GrokAdapter {
     /// journal: a receipt is never sent twice, and a send that may have
     /// reached Grok stays in doubt.
     fn deliver_to(&self, record: &SpawnedGrok, message: &Message) -> InjectOutcome {
+        self.deliver_to_checked(record, message, None)
+    }
+    fn deliver_to_checked(
+        &self,
+        record: &SpawnedGrok,
+        message: &Message,
+        admit: Option<&(dyn crate::relay::inject::NativeAdmission + Send + Sync)>,
+    ) -> InjectOutcome {
         let binding = &record.binding;
         let route = Arc::new(GrokRoute::new(
             binding.workspace_id.clone(),
@@ -368,7 +376,10 @@ impl GrokAdapter {
             text: message.text,
             timeout: DELIVERY_TIMEOUT,
         };
-        match coordinator.inject(&request) {
+        match match admit {
+            Some(admit) => coordinator.inject_checked(&request, admit),
+            None => coordinator.inject(&request),
+        } {
             Outcome::Delivered { .. } => InjectOutcome::Delivered,
             Outcome::Retry(_) => {
                 InjectOutcome::Retry("The spawned Grok leader is unavailable.".into())
@@ -634,6 +645,17 @@ impl SpawnFacet for GrokAdapter {
         agents.iter().map(|agent| self.observe_one(agent)).collect()
     }
 
+    fn deliver_checked(
+        &self,
+        target: &Target,
+        message: &Message,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        Some(match record::read(&self.folder, &target.id) {
+            Some(record) => self.deliver_to_checked(&record, message, Some(admit)),
+            None => InjectOutcome::Waiting("The spawned Grok leader is unavailable.".into()),
+        })
+    }
     fn deliver(&self, target: &Target, message: &Message) -> Option<InjectOutcome> {
         Some(match record::read(&self.folder, &target.id) {
             Some(record) => self.deliver_to(&record, message),

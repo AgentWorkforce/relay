@@ -304,7 +304,10 @@ async fn mobile_owner_roundtrip_preserves_authority_and_idle_poll_is_local() {
     core.refresh_mobile_claude_plugin();
     assert!(!core.mobile_handoff_enabled(&registration));
     let native = core.owner_native_turn(&registration, &delivery).await;
-    assert!(!native, "temporary missing proof cannot authorize input");
+    assert!(
+        native,
+        "temporary missing runtime proof must not turn a verified owner into a peer"
+    );
     for _ in 0..2 {
         assert!(matches!(core.previous_mobile_delivery(&registration, &delivery, native).await,
             Some(InjectOutcome::Waiting(_))),
@@ -330,7 +333,7 @@ async fn mobile_owner_roundtrip_preserves_authority_and_idle_poll_is_local() {
     assert!(core.owner_native_turn(&registration, &delivery).await);
     assert!(
         matches!(
-            core.previous_mobile_delivery(&registration, &delivery, native)
+            core.previous_mobile_delivery(&registration, &delivery, false)
                 .await,
             Some(InjectOutcome::Waiting(_))
         ),
@@ -358,7 +361,10 @@ async fn mobile_owner_roundtrip_preserves_authority_and_idle_poll_is_local() {
         core.refresh_mobile_claude_plugin();
         assert!(!core.mobile_handoff_enabled(&registration));
         let native = core.owner_native_turn(&registration, &delivery).await;
-        assert!(!native);
+        assert!(
+            native,
+            "uncertain plugin settings do not change sender classification"
+        );
         assert!(
             matches!(
                 core.previous_mobile_delivery(&registration, &delivery, native)
@@ -421,6 +427,7 @@ async fn mobile_owner_roundtrip_preserves_authority_and_idle_poll_is_local() {
     let alias = server.seed_agent("renamed-claude", "agent", json!({}));
     let mut renamed = registration.clone();
     renamed.alias = Some(crate::relay::store::AgentAlias {
+        owner_input_generation: None,
         name: alias.name.clone(),
         agent_id: alias.id.clone(),
         token: Secret::new(alias.token.clone()),
@@ -806,6 +813,7 @@ async fn renamed_disabled_registration_preserves_native_receipts_and_never_falls
     })
     .unwrap();
     registration.alias = Some(crate::relay::store::AgentAlias {
+        owner_input_generation: None,
         name: "renamed".into(),
         agent_id: "alias-agent".into(),
         token: Secret::new("at_alias"),

@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `agent-relay-node`: verified owner messages keep their native user-input route across restarts. They wait when that route is temporarily unavailable and report a refusal when the session cannot accept native input.
+- `agent-relay-node`: new native turns are refused when the owner or session binding has changed. A previously accepted turn can still settle from its recorded receipt.
+- `agent-relay-node`: native owner input keeps reaching incumbent managed OpenCode spawns with mobile continuation off and reaches Devin through its verified ACP host. Spawned Grok keeps its threaded reply command without peer framing. Unsupported owner input no longer holds later peer messages behind it, and expired or removed native recipients cannot exhaust the pending native journal.
 - `agent-relay-node`: an open Antigravity chat stays online between turns, instead of going offline shortly after a turn ends and coming back only at its next turn. It stays online while the Antigravity that last ran its Agent Relay hooks is still running, and goes offline when Antigravity quits or the chat is deleted.
 - `agent-relay-node`: on a gate-only install, the settings values leave out `spawn_node_name`, and `GET /settings` lists it with a `null` value, unavailable, and the reason.
 - `agent-relay-node`: on a gate-only install, setting a name through `settings.set`, `PATCH /settings` or `agent-relay-probe settings spawn_node_name=<name>` is refused with that reason, instead of being saved without effect. Clearing it (`""`) is still accepted. A value that is not a string, such as `spawn_node_name=123` (which the probe reads as a number), gets the usual invalid-name refusal.

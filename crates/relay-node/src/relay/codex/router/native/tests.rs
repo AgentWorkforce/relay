@@ -199,6 +199,7 @@ struct Fake {
     queued: Mutex<Option<bool>>,
     result: Mutex<Result<bool, TurnError>>,
     native: Mutex<Vec<(String, String, String)>>,
+    before_native: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     fast_native: Mutex<Vec<(String, String, String)>>,
     fast_deadlines: Mutex<Vec<std::time::Instant>>,
     peer: AtomicUsize,
@@ -222,6 +223,7 @@ impl Fake {
             queued: Mutex::new(Some(false)),
             result: Mutex::new(Ok(true)),
             native: Mutex::new(Vec::new()),
+            before_native: Mutex::new(None),
             fast_native: Mutex::new(Vec::new()),
             fast_deadlines: Mutex::new(Vec::new()),
             peer: AtomicUsize::new(0),
@@ -265,9 +267,12 @@ impl CodexRoutes for Fake {
         text: &str,
         id: &str,
         owner: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> Result<bool, TurnError> {
-        if !admit() {
+        if let Some(before) = self.before_native.lock().unwrap().take() {
+            before();
+        }
+        if !admit.check().is_ok() {
             return Ok(false);
         }
         self.native
@@ -282,7 +287,7 @@ impl CodexRoutes for Fake {
         text: &str,
         id: &str,
         owner: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
         accepted: &(dyn Fn(super::super::super::TurnReceipt) + Send + Sync),
     ) -> Result<bool, TurnError> {
         let result = self.native_window(thread, text, id, owner, admit);
@@ -297,9 +302,12 @@ impl CodexRoutes for Fake {
         text: &str,
         id: &str,
         owner: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> Result<bool, TurnError> {
-        if !admit() {
+        if let Some(before) = self.before_native.lock().unwrap().take() {
+            before();
+        }
+        if !admit.check().is_ok() {
             return Ok(false);
         }
         self.fast_native
@@ -314,7 +322,7 @@ impl CodexRoutes for Fake {
         text: &str,
         id: &str,
         owner: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
         deadline: std::time::Instant,
     ) -> Result<bool, TurnError> {
         self.fast_deadlines.lock().unwrap().push(deadline);
@@ -326,7 +334,7 @@ impl CodexRoutes for Fake {
         text: &str,
         id: &str,
         owner: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
         deadline: std::time::Instant,
         accepted: &(dyn Fn(super::super::super::TurnReceipt) + Send + Sync),
     ) -> Result<bool, TurnError> {
@@ -339,7 +347,7 @@ impl CodexRoutes for Fake {
         text: &str,
         id: &str,
         owner: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
         accepted: &(dyn Fn(super::super::super::TurnReceipt) + Send + Sync),
     ) -> Result<bool, TurnError> {
         let result = self.native_window_fast(thread, text, id, owner, admit);
@@ -1212,4 +1220,136 @@ fn native_peer_unreadable_queue_preserves_recording_deadline() {
     assert_eq!(std::fs::read(path).unwrap(), receipt);
     assert!(fake.native.lock().unwrap().is_empty());
     assert_eq!(fake.peer.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn expired_admission_at_the_window_boundary_stays_unsent_and_can_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let fake = Fake::new(temp.path());
+    let router = CodexRouter::new(fake.clone());
+    let expired = Arc::new(AtomicBool::new(false));
+    let expire = expired.clone();
+    *fake.before_native.lock().unwrap() =
+        Some(Box::new(move || expire.store(true, Ordering::SeqCst)));
+    let guard = crate::relay::inject::CheckedAdmission(|| {
+        if expired.load(Ordering::SeqCst) {
+            Err(InjectOutcome::Waiting("proof expired".into()))
+        } else {
+            Ok(())
+        }
+    });
+    assert!(matches!(
+        router.inject_native_existing_guarded(
+            THREAD,
+            "expires-at-window",
+            "raw owner input",
+            &guard
+        ),
+        InjectOutcome::Waiting(_)
+    ));
+    assert!(fake.native.lock().unwrap().is_empty());
+    let restarted = CodexRouter::new(fake.clone());
+    assert_eq!(
+        restarted.inject_native_existing_guarded(
+            THREAD,
+            "expires-at-window",
+            "raw owner input",
+            &|| true
+        ),
+        InjectOutcome::Delivered
+    );
+    assert_eq!(fake.native.lock().unwrap().len(), 1);
+    assert_eq!(
+        restarted.inject_native_existing_guarded(
+            THREAD,
+            "expires-at-window",
+            "raw owner input",
+            &|| false
+        ),
+        InjectOutcome::Delivered
+    );
+}
+
+#[test]
+fn observed_start_wins_when_admission_expires_at_the_window_boundary() {
+    let temp = tempfile::tempdir().unwrap();
+    let fake = Fake::new(temp.path());
+    let router = CodexRouter::new(fake.clone());
+    let expired = Arc::new(AtomicBool::new(false));
+    let expire = expired.clone();
+    let path = receipt_path(&fake.path, THREAD, "started-while-expiring");
+    *fake.before_native.lock().unwrap() = Some(Box::new(move || {
+        journal::edit(&path, |store| {
+            store.entry(THREAD, "started-while-expiring").unwrap().state = State::Started;
+            Ok(())
+        })
+        .unwrap();
+        expire.store(true, Ordering::SeqCst);
+    }));
+    let guard = crate::relay::inject::CheckedAdmission(|| {
+        if expired.load(Ordering::SeqCst) {
+            Err(InjectOutcome::Waiting("proof expired".into()))
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(
+        router.inject_native_existing_guarded(
+            THREAD,
+            "started-while-expiring",
+            "raw owner input",
+            &guard
+        ),
+        InjectOutcome::Delivered
+    );
+    assert_eq!(
+        CodexRouter::new(fake.clone()).inject_native_existing_guarded(
+            THREAD,
+            "started-while-expiring",
+            "raw owner input",
+            &|| false
+        ),
+        InjectOutcome::Delivered
+    );
+    assert!(fake.native.lock().unwrap().is_empty());
+}
+
+#[test]
+fn initial_submit_admission_wait_observes_a_concurrent_terminal_receipt() {
+    for state in [State::Started, State::InDoubt, State::Refused] {
+        let temp = tempfile::tempdir().unwrap();
+        let fake = Fake::new(temp.path());
+        let router = CodexRouter::new(fake.clone());
+        let path = receipt_path(&fake.path, THREAD, "terminal-during-admit");
+        let changed = AtomicBool::new(false);
+        let guard = crate::relay::inject::CheckedAdmission(|| {
+            if path.exists() && !changed.swap(true, Ordering::SeqCst) {
+                journal::edit(&path, |store| {
+                    store.entry(THREAD, "terminal-during-admit").unwrap().state = state.clone();
+                    Ok(())
+                })
+                .unwrap();
+                Err(InjectOutcome::Waiting("proof expired".into()))
+            } else {
+                Ok(())
+            }
+        });
+        let result = router.inject_native_existing_guarded(
+            THREAD,
+            "terminal-during-admit",
+            "plain input",
+            &guard,
+        );
+        assert_eq!(result, outcome(&state).unwrap());
+        assert_eq!(
+            CodexRouter::new(fake.clone()).inject_native_existing_guarded(
+                THREAD,
+                "terminal-during-admit",
+                "plain input",
+                &|| false
+            ),
+            outcome(&state).unwrap()
+        );
+        assert!(fake.native.lock().unwrap().is_empty());
+    }
 }

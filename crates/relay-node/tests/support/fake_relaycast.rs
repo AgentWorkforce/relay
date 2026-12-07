@@ -666,6 +666,19 @@ impl FakeRelaycast {
         delivery.item["message"]["channel_id"] = Value::Null;
     }
 
+    /// Keep the raw queue row but make it undecodable as a delivery.
+    pub fn clear_delivery_message_id(&self, id: &str) {
+        let mut shared = self.shared.lock().unwrap();
+        let delivery = shared
+            .world
+            .deliveries
+            .values_mut()
+            .flatten()
+            .find(|delivery| delivery.item["id"] == id)
+            .expect("delivery exists");
+        delivery.item["message_id"] = Value::Null;
+    }
+
     /// Removes Relaycast's authenticated sender attribution from a queued
     /// item, for malformed-delivery coverage.
     pub fn clear_delivery_sender(&self, id: &str) {

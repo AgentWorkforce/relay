@@ -147,6 +147,7 @@ impl Intent {
             && target.kind == crate::relay::store::SessionKind::MuseOpen)
             .then(|| crate::relay::existing_session::muse_open::courier_reference(&target.id));
         Registration {
+            owner_input_generation: None,
             name: self.name.clone(),
             agent_id: agent_id.to_string(),
             target,
