@@ -42,6 +42,7 @@ const LIFETIME_MS: i64 = 24 * 60 * 60 * 1_000;
 /// How long an offer stays takeable without delivery offering it again:
 /// delivery looks at a waiting message every few seconds, so one it no
 /// longer offers (expired, its agent gone) soon has nothing to hand over.
+/// A kept offer (`TurnInbox::offer_kept`) stays for its claim's lifetime.
 const FRESH_MS: i64 = 60 * 1_000;
 
 /// Which route a message is claimed by.
@@ -74,7 +75,8 @@ struct Journal {
 
 /// An offered message's text, kept in memory only: after a restart, or
 /// once delivery stops offering it (it expired, or its agent left the
-/// relay), the hook has nothing to hand over.
+/// relay), the hook has nothing to hand over. A kept offer stays takeable
+/// until its claim's lifetime ends.
 struct Offer {
     text: String,
     /// When the router last offered it.
@@ -191,8 +193,9 @@ impl TurnInbox {
         std::time::Duration::from_millis(elapsed as u64)
     }
 
-    /// The offers delivery still makes; stale ones are dropped, texts and
-    /// all, so an abandoned message is not kept in memory.
+    /// The offers delivery still makes, and kept offers within their claim's
+    /// lifetime; stale ones are dropped, texts and all, so an abandoned
+    /// message is not kept in memory.
     fn offers(&self) -> std::sync::MutexGuard<'_, HashMap<String, Offer>> {
         let now = (self.now_ms)();
         let mut offers = self
