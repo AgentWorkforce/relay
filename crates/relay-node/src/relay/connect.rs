@@ -1080,6 +1080,12 @@ impl ConnectState {
         Ok(Some(idempotency_key))
     }
 
+    pub(crate) fn has_join_attempt(&self, target: &Target) -> bool {
+        self.join_attempts
+            .get(&target.key())
+            .is_some_and(|attempt| attempt.expires_at_ms > Utc::now().timestamp_millis())
+    }
+
     pub(crate) fn clear_join_attempt(&mut self, target: &Target, idempotency_key: &str) {
         let key = target.key();
         if self
