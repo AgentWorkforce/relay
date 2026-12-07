@@ -21,7 +21,7 @@ pub fn send(
     message_id: &str,
     text: &str,
 ) -> InjectOutcome {
-    offer(config, table, uid, sid, binding, message_id, text).unwrap_or_else(|| {
+    offer(config, table, uid, sid, binding, message_id, text, false).unwrap_or_else(|| {
         InjectOutcome::Waiting(
             "Waiting for this Antigravity conversation's next invocation or waiting stop hook."
                 .into(),
@@ -41,7 +41,17 @@ pub fn send_connect(
     message_id: &str,
     text: &str,
 ) -> InjectOutcome {
-    offer(config, table, uid, sid, CONNECT_BINDING, message_id, text).unwrap_or_else(|| {
+    offer(
+        config,
+        table,
+        uid,
+        sid,
+        CONNECT_BINDING,
+        message_id,
+        text,
+        true,
+    )
+    .unwrap_or_else(|| {
         InjectOutcome::WaitingForTurn(
             "Waiting for this Antigravity conversation's next invocation or waiting stop hook."
                 .into(),
@@ -50,7 +60,9 @@ pub fn send_connect(
 }
 
 /// The outcome of offering `message_id` to `sid`'s hooks on `binding`'s
-/// thread, or `None` once it is offered and waits for a hook.
+/// thread, or `None` once it is offered and waits for a hook. With
+/// `first_text`, an offer already waiting keeps the text it was made with.
+#[allow(clippy::too_many_arguments)]
 fn offer(
     config: &AntigravityConfig,
     table: &dyn ProcessTable,
@@ -59,6 +71,7 @@ fn offer(
     binding: &str,
     message_id: &str,
     text: &str,
+    first_text: bool,
 ) -> Option<InjectOutcome> {
     if !super::proof::SUPPORTED {
         return Some(InjectOutcome::Refused(super::proof::UNSUPPORTED.into()));
@@ -113,7 +126,13 @@ fn offer(
     }
     if config
         .prepare()
-        .and_then(|()| config.inbox.offer(&thread, &claim_id, text))
+        .and_then(|()| {
+            if first_text {
+                config.inbox.offer_first_text(&thread, &claim_id, text)
+            } else {
+                config.inbox.offer(&thread, &claim_id, text)
+            }
+        })
         .is_err()
     {
         return Some(InjectOutcome::Retry(

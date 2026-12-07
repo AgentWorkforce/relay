@@ -544,9 +544,11 @@ fn an_idle_desktop_chat_held_only_by_its_presence_lock_still_takes_stop_messages
 }
 
 /// A Relay Connect message for an Antigravity conversation is offered on the
-/// conversation's Connect thread and accepted while it waits for a hook. The
-/// waiting stop hook of a conversation in a Connect room drains that thread
-/// after its relay registration's, even with no registration at all.
+/// conversation's Connect thread, keeping the text it was first offered with
+/// (later passes leave out the reply line), and accepted while it waits for
+/// a hook. Any hook of the conversation hands it over, with or without a
+/// relay registration, and even after the room was left: Connect keeps a
+/// handoff it accepted. Only a conversation in a room waits for more.
 #[test]
 fn a_connect_message_reaches_the_waiting_stop_hook_of_a_conversation_in_the_room() {
     use crate::relay::inject::InjectOutcome;
@@ -582,64 +584,77 @@ fn a_connect_message_reaches_the_waiting_stop_hook_of_a_conversation_in_the_room
             ..Default::default()
         },
     );
-    let stop = |registration: Option<&str>, connect: Option<&str>| {
+    let stop = |registration: Option<&str>, member: bool| {
         json!({
             "conversationId": SID_A,
             "relayEvent": "stop",
             "terminationReason": "NO_TOOL_CALL",
             "relayBinding": registration,
-            "relayConnectBinding": connect,
+            "relayConnectBinding": CONNECT_BINDING,
+            "relayConnectMember": member,
             "cwd": "/work/relay",
         })
     };
-    let text = "[Relay Connect]\nHello from the room";
+    let first = "[Relay Connect]\nHello from the room\nReply: agent-relay-probe connect send";
     assert!(matches!(
-        send_connect(&config, &table, 501, SID_A, "connect-msg-1", text),
+        send_connect(&config, &table, 501, SID_A, "connect-msg-1", first),
         InjectOutcome::WaitingForTurn(_)
     ));
-    // Offering again while it waits changes nothing.
+    // A later pass offers it again without the reply line; the hook still
+    // gets the text it was first offered with.
     assert!(matches!(
-        send_connect(&config, &table, 501, SID_A, "connect-msg-1", text),
+        send_connect(
+            &config,
+            &table,
+            501,
+            SID_A,
+            "connect-msg-1",
+            "[Relay Connect]\nHello from the room"
+        ),
         InjectOutcome::WaitingForTurn(_)
     ));
-    // Not in the room on this core: the hook neither waits nor takes it.
+    // In the room, with no relay registration: the Connect thread's message
+    // continues the conversation.
+    let answer = hook_answer(&config, &table, 501, 200, &stop(None, true), &|| true).unwrap();
+    assert_eq!(answer["decision"], "continue");
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(reason.contains("Hello from the room"));
+    assert!(reason.contains("connect send"));
+    // Handed over once: a member waits on, empty; anyone else stops waiting.
     assert_eq!(
-        hook_answer(&config, &table, 501, 200, &stop(None, None), &|| true),
+        hook_answer(&config, &table, 501, 200, &stop(None, true), &|| true),
+        Some(json!({}))
+    );
+    assert_eq!(
+        hook_answer(&config, &table, 501, 200, &stop(None, false), &|| true),
         Some(json!({"relayWait": false}))
     );
-    // In the room, with a registration whose thread is empty: the Connect
-    // thread's message continues the conversation.
+    // A later pass observes the claim instead of offering it again.
+    assert!(matches!(
+        send_connect(&config, &table, 501, SID_A, "connect-msg-1", first),
+        InjectOutcome::Accepted(_) | InjectOutcome::Delivered
+    ));
+    // A message accepted before the conversation left its room still
+    // reaches it, registered or not.
+    send_connect(
+        &config,
+        &table,
+        501,
+        SID_A,
+        "connect-msg-2",
+        "[Relay Connect]\nRoom closed",
+    );
     let answer = hook_answer(
         &config,
         &table,
         501,
         200,
-        &stop(Some("agent-1:100"), Some(CONNECT_BINDING)),
+        &stop(Some("agent-1:100"), false),
         &|| true,
     )
     .unwrap();
     assert_eq!(answer["decision"], "continue");
-    assert!(answer["reason"]
-        .as_str()
-        .unwrap()
-        .contains("Hello from the room"));
-    // Handed over once: the next poll waits on, empty.
-    assert_eq!(
-        hook_answer(
-            &config,
-            &table,
-            501,
-            200,
-            &stop(None, Some(CONNECT_BINDING)),
-            &|| true
-        ),
-        Some(json!({}))
-    );
-    // A later pass observes the claim instead of offering it again.
-    assert!(!matches!(
-        send_connect(&config, &table, 501, SID_A, "connect-msg-1", text),
-        InjectOutcome::WaitingForTurn(_) | InjectOutcome::Waiting(_)
-    ));
+    assert!(answer["reason"].as_str().unwrap().contains("Room closed"));
 }
 
 /// The registration's thread is drained before the Connect room's.
@@ -683,6 +698,7 @@ fn a_relay_message_goes_before_a_connect_message_at_the_same_hook() {
         "terminationReason": "NO_TOOL_CALL",
         "relayBinding": "agent-1:100",
         "relayConnectBinding": CONNECT_BINDING,
+        "relayConnectMember": true,
         "cwd": "/work/relay",
     });
     send_connect(&config, &table, 501, SID_A, "connect-msg", "from the room");

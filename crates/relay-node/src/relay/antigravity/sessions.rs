@@ -649,17 +649,23 @@ fn take_answer(
         return Some(json!({"relayWait": false}));
     }
     // The relay registration's thread first, then the Relay Connect room's.
-    let bindings: Vec<&str> = ["relayBinding", "relayConnectBinding"]
-        .iter()
-        .filter_map(|field| payload[*field].as_str())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if bindings.is_empty() {
-        return Some(if event == "stop" {
+    let registration = payload["relayBinding"].as_str().filter(|s| !s.is_empty());
+    let connect = payload["relayConnectBinding"]
+        .as_str()
+        .filter(|s| !s.is_empty());
+    // Only a registered conversation, or one in a Connect room, waits for
+    // messages; any other only takes what is already waiting.
+    let waits = registration.is_some() || payload["relayConnectMember"] == true;
+    let idle = || {
+        if event == "stop" && !waits {
             json!({"relayWait": false})
         } else {
             json!({})
-        });
+        }
+    };
+    let bindings: Vec<&str> = registration.into_iter().chain(connect).collect();
+    if bindings.is_empty() {
+        return Some(idle());
     }
     let kind = if event == "stop" {
         crate::relay::codex::turn_hook::HookEvent::Stop
@@ -671,11 +677,13 @@ fn take_answer(
     if !still_current() {
         return None;
     }
-    let answer = bindings
+    let Some(answer) = bindings
         .iter()
         .map(|binding| config.inbox.answer(&format!("{sid}:{binding}"), kind))
         .find(|answer| answer.as_object().is_some_and(|o| !o.is_empty()))
-        .unwrap_or_else(|| json!({}));
+    else {
+        return Some(idle());
+    };
     if event == "stop" {
         let Some(reason) = answer["reason"].as_str().filter(|s| !s.is_empty()) else {
             return Some(json!({}));

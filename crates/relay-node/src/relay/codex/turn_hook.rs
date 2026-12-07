@@ -258,6 +258,23 @@ impl TurnInbox {
         }
     }
 
+    /// Offers `text` to `thread`'s hook, or keeps the offer fresh with the
+    /// text it was first offered with. For routes whose later passes rebuild
+    /// a shorter text (Relay Connect leaves out the reply line once a message
+    /// is accepted), so the hook still hands over the whole message.
+    pub fn offer_first_text(
+        &self,
+        thread: &str,
+        message_id: &str,
+        text: &str,
+    ) -> std::io::Result<()> {
+        let kept = self
+            .offers()
+            .get(message_id)
+            .map(|offer| offer.text.clone());
+        self.offer(thread, message_id, kept.as_deref().unwrap_or(text))
+    }
+
     /// Offers `text` to `thread`'s hook, or keeps the offer with its current
     /// text. Only a message no route has claimed, or one already offered.
     pub fn offer(&self, thread: &str, message_id: &str, text: &str) -> std::io::Result<()> {
