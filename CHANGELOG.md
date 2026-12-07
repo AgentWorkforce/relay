@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `agent-relay-node`: relayed messages now wake an Antigravity desktop chat (2.38 or later) that sits open after its turn, instead of waiting for your next prompt in it.
+
 ## [18.21.0] - 2026-12-07
 
 ### Added

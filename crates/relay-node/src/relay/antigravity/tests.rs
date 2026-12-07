@@ -396,6 +396,153 @@ fn ambiguous_caller_fails_closed_even_when_env_var_is_set() {
     assert!(caller::identify(&config, &table, 501, 103, host, child).is_none());
 }
 
+/// A desktop chat that runs a turn has its database open; an idle chat
+/// beside it holds only its presence lock. The idle chat is live and
+/// wakeable, but the running chat's command is still its own: on Windows a
+/// second candidate would refuse it, and on Unix a finished call of the same
+/// command in the idle chat would make it ambiguous.
+#[test]
+fn an_idle_desktop_chat_beside_a_running_one_leaves_its_commands_unambiguous() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, ls_pid) = setup_fake_antigravity(home.path(), &[SID_A]);
+    let presence = config.presence_of(Host::Desktop).unwrap();
+    std::fs::create_dir_all(&presence).unwrap();
+    let lock = presence.join(format!("{SID_B}.lock"));
+    std::fs::write(&lock, b"").unwrap();
+    let mut ls = table.process_record(ls_pid).unwrap();
+    ls.opened_files.as_mut().unwrap().push(OpenedFile {
+        birth_ns: crate::relay::process::file_birth_ns(&lock),
+        path: lock,
+    });
+    table.insert(ls_pid, ls);
+    if proof::SUPPORTED {
+        let mut held = proof::held(&config, &table, ls_pid, 501);
+        held.sort();
+        let mut both = vec![SID_A.to_string(), SID_B.to_string()];
+        both.sort();
+        assert_eq!(held, both);
+    }
+    assert_eq!(
+        proof::attributable(&config, &table, ls_pid, 501),
+        vec![SID_A.to_string()]
+    );
+    table.insert(
+        102,
+        FakeProcess {
+            parent: ls_pid,
+            uid: 501,
+            start: 30,
+            executable: Some(PathBuf::from("/bin/zsh")),
+            arguments: vec!["zsh".into(), "-c".into(), "agent-relay-probe whoami".into()],
+            ..Default::default()
+        },
+    );
+    let host = table.process(ls_pid).unwrap();
+    for platform in [proof::Platform::Windows, proof::Platform::MacOs] {
+        assert_eq!(
+            caller::identify_on(
+                platform,
+                &config,
+                &table,
+                501,
+                102,
+                host.clone(),
+                table.process(102),
+            )
+            .as_deref(),
+            Some(SID_A),
+            "{platform:?}"
+        );
+    }
+}
+
+/// Antigravity 2.38's `language_server` closes an idle conversation's
+/// database a few seconds after its turn but holds its presence lock while
+/// the chat is open. The waiting stop hook polls the core every second, so
+/// the lock alone must keep proving the chat: otherwise the poll fails once
+/// the database closes, the hook stops waiting, and later messages wait for
+/// the user's next prompt.
+#[test]
+fn an_idle_desktop_chat_held_only_by_its_presence_lock_still_takes_stop_messages() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, ls_pid) = setup_fake_antigravity(home.path(), &[]);
+    std::fs::write(
+        config.conversations().join(format!("{SID_A}.db")),
+        b"sqlite",
+    )
+    .unwrap();
+    let presence = config.presence_of(Host::Desktop).unwrap();
+    std::fs::create_dir_all(&presence).unwrap();
+    let lock = presence.join(format!("{SID_A}.lock"));
+    std::fs::write(&lock, b"").unwrap();
+    let mut ls = table.process_record(ls_pid).unwrap();
+    ls.opened_files = Some(vec![OpenedFile {
+        birth_ns: crate::relay::process::file_birth_ns(&lock),
+        path: lock,
+    }]);
+    table.insert(ls_pid, ls);
+    assert_eq!(
+        proof::held(&config, &table, ls_pid, 501),
+        vec![SID_A.to_string()]
+    );
+    assert!(session(&config, &table, 501, SID_A).is_some_and(|row| row.live));
+
+    let helper = home.path().join("agent-relay-probe");
+    std::fs::write(&helper, b"bin").unwrap();
+    AntigravitySettings::new(&config, helper.clone())
+        .set_enabled(true)
+        .unwrap();
+    table
+        .trusted_relay_helpers
+        .lock()
+        .unwrap()
+        .insert(helper.clone());
+    table.insert(
+        200,
+        FakeProcess {
+            parent: hook_launcher(proof::PLATFORM, &config, &table, ls_pid, "stop"),
+            uid: 501,
+            start: 40,
+            executable: Some(helper),
+            arguments: vec![
+                "agent-relay-probe".into(),
+                "antigravity-hook".into(),
+                "--event".into(),
+                "stop".into(),
+            ],
+            cwd: Some(config.config_dir.clone()),
+            ..Default::default()
+        },
+    );
+    let binding = "agent-1:100";
+    let payload = json!({
+        "conversationId": SID_A,
+        "relayEvent": "stop",
+        "terminationReason": "NO_TOOL_CALL",
+        "relayBinding": binding,
+        "cwd": "/work/relay",
+    });
+    // Nothing yet: the poll succeeds empty, so the hook keeps waiting.
+    assert_eq!(
+        hook_answer(&config, &table, 501, 200, &payload, &|| true),
+        Some(json!({}))
+    );
+    let text = "[via Agent Relay ref r1]\nHello while idle";
+    assert!(matches!(
+        send(&config, &table, 501, SID_A, binding, "msg-idle", text),
+        crate::relay::inject::InjectOutcome::Waiting(_)
+    ));
+    let answer = hook_answer(&config, &table, 501, 200, &payload, &|| true).unwrap();
+    assert_eq!(answer["decision"], "continue");
+    assert!(answer["reason"]
+        .as_str()
+        .unwrap()
+        .contains("Hello while idle"));
+}
+
 #[test]
 fn hook_rejects_shell_parent_tool_env_wrong_cwd_and_sibling_hook_command() {
     if !proof::SUPPORTED {
