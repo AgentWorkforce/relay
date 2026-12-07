@@ -23,6 +23,20 @@ worktree-local T7 Cargo target and one build job. Root completed npm ci in
 this worktree. Trail is unavailable in this checkout; this tracked trajectory
 records the implementation and evidence without changing tooling.
 
-Validation and final local commit are recorded in
-/Volumes/T7/agent-handoffs/managed-native-core-result.md. A reviewed release
-pair and live human/bot acceptance remain integration gates owned by Root.
+Validation on original companion 63d7d48c5 and integrated 521041f70:
+136 focused tests passed (54 native/admission, 16 transport, 28 dispatch,
+38 Claude). No-default all-target compilation and default all-target checking
+passed. Commands, with CARGO_BUILD_JOBS=1 and worktree-local CARGO_TARGET_DIR,
+run under the shared aw-heavy queue:
+
+- cargo test --offline --manifest-path crates/relay-node/Cargo.toml --no-default-features --lib relay::native_continuation::tests -- --test-threads=1
+- Same command with relay::managed_native::tests, relay::delivery::session_text,
+  and relay::harness::claude:: filters.
+- cargo test --offline --manifest-path crates/relay-node/Cargo.toml --no-default-features --all-targets --no-run
+- cargo check --offline --manifest-path crates/relay-node/Cargo.toml --all-targets
+
+PR2366 review repair adds deterministic preparation-failure, descriptor-removal
+across app directories, changed attachment rendering, runtime-instance receipt,
+first-byte admission, retirement, full-journal and directory-sync regressions.
+The repair results will be recorded before publication. A reviewed release
+pair and live human/bot acceptance remain integration work owned by Root.

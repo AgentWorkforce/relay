@@ -1370,7 +1370,7 @@ async fn forged_and_platform_refused_bots_never_reach_managed_fifo() {
 
 #[tokio::test]
 async fn managed_fifo_rechecks_account_expiry_and_latest_registration_after_writer_lock() {
-    for change in ["expiry", "account", "registration"] {
+    for change in ["expiry", "account", "registration", "retired"] {
         let (_home, server, core, _native, registration, mut delivery, cloud, world) =
             managed_core_fixture().await;
         delivery.sender_id = Some(
@@ -1409,6 +1409,19 @@ async fn managed_fifo_rechecks_account_expiry_and_latest_registration_after_writ
         match change {
             "expiry" => core.owner_input_clock.store(102_000, Ordering::SeqCst),
             "account" => *cloud.user.lock().unwrap() = None,
+            "retired" => {
+                let (other, _) = Core::with_plugins(core.config.clone(), Plugins::default());
+                other
+                    .store
+                    .update(|s| {
+                        s.acknowledge_owner_input(
+                            &registration.base_url,
+                            &registration.agent_id,
+                            &delivery.id,
+                        )
+                    })
+                    .unwrap();
+            }
             _ => {
                 let (other, _) = Core::with_plugins(core.config.clone(), Plugins::default());
                 other
@@ -1430,4 +1443,47 @@ async fn managed_fifo_rechecks_account_expiry_and_latest_registration_after_writ
         }
         assert!(world.frames.lock().unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn managed_route_refuses_full_selection_journal_before_any_provider_write() {
+    let (_home, _server, core, _native, registration, delivery, _cloud, world) =
+        managed_core_fixture().await;
+    core.store
+        .update(|store| {
+            store.owner_input_intents = Some(
+                (0..crate::relay::store::REMEMBERED_DELIVERIES)
+                    .map(|i| crate::relay::owner_input::Intent {
+                        delivery_id: format!("filled-{i}"),
+                        message_id: format!("message-{i}"),
+                        recipient_id: registration.agent_id.clone(),
+                        base_url: registration.base_url.clone(),
+                        target: registration.target.clone(),
+                        sender_id: Some("owner".into()),
+                        owner_input_generation: None,
+                        terminal: None,
+                    })
+                    .collect(),
+            );
+        })
+        .unwrap();
+    assert!(
+        matches!(core.deliver_session_text(&registration, &delivery, "full".into(), InputSource::Owner).await,
+        InjectOutcome::Refused(reason) if reason.contains("journal is full"))
+    );
+    assert!(world.frames.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn managed_registry_uses_home_when_xdg_state_home_is_empty() {
+    let (_home, _server, core, _native, _registration, _delivery, _cloud) =
+        fixture_kind("claude-terminal").await;
+    let mut config = core.config.clone();
+    config.env.insert("XDG_STATE_HOME".into(), "".into());
+    let expected = config.home.join(".local/state/agent-relay/native-headless");
+    let (core, _) = Core::with_plugins(config, Plugins::default());
+    assert_eq!(
+        crate::relay::managed_native::tests::registry_path(&core),
+        expected
+    );
 }

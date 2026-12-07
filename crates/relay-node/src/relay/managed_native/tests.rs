@@ -12,6 +12,21 @@ use std::{
 };
 
 pub(crate) const SID: &str = "c0a1b2c3-0000-4000-8000-012345678901";
+thread_local! {
+    static FAIL_SAVE: std::cell::RefCell<Option<(PathBuf, usize)>> = const { std::cell::RefCell::new(None) };
+}
+pub(super) fn save_fault(path: &Path) -> io::Result<()> {
+    FAIL_SAVE.with(|fault| {
+        let mut fault = fault.borrow_mut();
+        if let Some((target, left)) = fault.as_mut() {
+            if target == path && *left > 0 {
+                *left -= 1;
+                return Err(io::ErrorKind::Other.into());
+            }
+        }
+        Ok(())
+    })
+}
 /// A real FIFO and an echo-only child, never a model or live account.
 pub(crate) struct World {
     _home: tempfile::TempDir,
@@ -175,6 +190,7 @@ impl World {
             id: id.into(),
             message_id: format!("message-{id}"),
             sender_id: Some("owner".into()),
+            text: Some(text.into()),
             ..Default::default()
         };
         Input::new(&r, &d, text)
@@ -315,7 +331,9 @@ fn two_independent_core_calls_serialize_and_submit_the_same_uuid_once() {
 fn admission_after_route_lock_wait_and_at_first_byte_preserves_retryable_denial() {
     let w = World::new(true);
     let input = w.input("held", "must wait");
-    let lock = fs::lock_exclusive(&w.descriptor.receipts.join(".core-input.lock")).unwrap();
+    let shared = w.paths.shared(&input);
+    durable_dirs(&shared).unwrap();
+    let lock = fs::lock_exclusive(&shared.join(".lock")).unwrap();
     let valid = AtomicBool::new(true);
     let guard = CheckedAdmission(|| {
         if valid.load(Ordering::SeqCst) {
@@ -331,19 +349,24 @@ fn admission_after_route_lock_wait_and_at_first_byte_preserves_retryable_denial(
         assert!(matches!(work.join().unwrap(), InjectOutcome::Waiting(_)));
     });
     assert!(w.frames.lock().unwrap().is_empty());
-    let checks = AtomicUsize::new(0);
-    let guard = CheckedAdmission(|| {
-        if checks.fetch_add(1, Ordering::SeqCst) == 0 {
-            Ok(())
-        } else {
-            Err(waiting())
-        }
-    });
-    assert!(matches!(
-        outcome(w.outcome(&input, Some(&guard))),
-        InjectOutcome::Waiting(_)
-    ));
-    assert!(w.frames.lock().unwrap().is_empty());
+    // Check 1 precedes preparation, 2 follows the writer lock, 3 is after
+    // open/inode validation immediately before the first provider byte.
+    for denied in [1, 2] {
+        let checks = AtomicUsize::new(0);
+        let guard = CheckedAdmission(|| {
+            if checks.fetch_add(1, Ordering::SeqCst) == denied {
+                Err(waiting())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(
+            outcome(w.outcome(&input, Some(&guard))),
+            InjectOutcome::Waiting(_)
+        ));
+        assert_eq!(checks.load(Ordering::SeqCst), denied + 1);
+        assert!(w.frames.lock().unwrap().is_empty());
+    }
     assert_eq!(
         outcome(w.outcome(&input, Some(&|| true))),
         InjectOutcome::Delivered
@@ -483,6 +506,9 @@ fn dead_receiver_waits_before_write_and_malformed_postwrite_receipt_is_in_doubt(
 pub(crate) fn record_path(core: &Core, r: &Registration, d: &Delivery, text: &str) -> PathBuf {
     Paths::new(core).record(&Input::new(r, d, text))
 }
+pub(crate) fn registry_path(core: &Core) -> PathBuf {
+    Paths::new(core).registry
+}
 
 #[test]
 fn replaced_fifo_inode_is_refused_before_the_first_byte() {
@@ -589,19 +615,138 @@ fn uncertain_send_is_fenced_across_independent_core_app_journals() {
     // Even when no provider receipt can be observed, another app must see
     // the shared attempted marker instead of sending the same frame again.
     std::fs::remove_file(w.descriptor.receipts.join(format!("{}.json", input.uuid))).unwrap();
+    std::fs::remove_file(w.paths.descriptor(SID)).unwrap();
     let mut other = w.paths.clone();
     other.journal = w.root.join("independent-app");
     assert!(matches!(
-        outcome(offer(
+        outcome(offer_route(
             &other,
             &input,
             &*w.table,
             Some(&|| true),
-            Duration::from_millis(50)
+            Duration::from_millis(50),
+            true,
         )),
         InjectOutcome::InDoubt(_)
     ));
     assert_eq!(w.frames.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn journal_preparation_failure_retries_only_after_both_markers_are_cleared() {
+    for failures in [1, 2] {
+        let w = World::new(true);
+        let input = w.input("prepare", "never sent during preparation");
+        let shared = w.paths.shared(&input).join(format!("{}.json", input.uuid));
+        FAIL_SAVE.with(|fault| *fault.borrow_mut() = Some((shared, failures)));
+        let result = outcome(w.outcome(&input, Some(&|| true)));
+        assert!(w.frames.lock().unwrap().is_empty());
+        if failures == 1 {
+            assert!(matches!(result, InjectOutcome::Waiting(_)));
+            assert_eq!(
+                outcome(w.outcome(&input, Some(&|| true))),
+                InjectOutcome::Delivered
+            );
+            assert_eq!(w.frames.lock().unwrap().len(), 1);
+        } else {
+            assert!(matches!(result, InjectOutcome::InDoubt(_)));
+        }
+    }
+}
+
+#[test]
+fn accepted_rendering_changes_use_the_original_digest_but_message_changes_refuse() {
+    let w = World::new(true);
+    let input = w.input("attachment", "stored message");
+    let mut rendered = input.clone();
+    rendered.text = "stored message; attachment download timed out".into();
+    rendered.digest = hash(format!("{SID}\0{}\0{}", rendered.uuid, rendered.text));
+    assert_eq!(
+        outcome(w.outcome(&rendered, Some(&|| true))),
+        InjectOutcome::Delivered
+    );
+    let mut retry = input.clone();
+    retry.text = "stored message; attachment saved at local path".into();
+    retry.digest = hash(format!("{SID}\0{}\0{}", retry.uuid, retry.text));
+    assert_eq!(outcome(w.outcome(&retry, None)), InjectOutcome::Delivered);
+    assert!(matches!(
+        outcome(w.outcome(&w.input("attachment", "mutated stored message"), None)),
+        InjectOutcome::Refused(_)
+    ));
+    assert_eq!(w.frames.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_receipt_from_a_different_instance_cannot_settle_the_attempt() {
+    let w = World::new(true);
+    let input = w.input("instance", "original input");
+    assert_eq!(
+        outcome(w.outcome(&input, Some(&|| true))),
+        InjectOutcome::Delivered
+    );
+    let path = w.descriptor.receipts.join(format!("{}.json", input.uuid));
+    let mut receipt: Value = read_json(&path).unwrap();
+    receipt["instance_id"] = json!(crate::relay::store::random_uuid());
+    fs::write_atomic(&path, &serde_json::to_vec(&receipt).unwrap()).unwrap();
+    assert!(matches!(
+        outcome(w.outcome(&input, None)),
+        InjectOutcome::Refused(_)
+    ));
+    assert_eq!(w.frames.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn new_journal_links_are_synced_before_records_can_be_written() {
+    let w = World::new(true);
+    let path = w.root.join("new/parents/records");
+    let synced = Mutex::new(Vec::new());
+    durable_dirs_with(&path, |parent| {
+        synced.lock().unwrap().push(parent.to_path_buf());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        &synced.lock().unwrap()[..3],
+        &[
+            w.root.join("new/parents"),
+            w.root.join("new"),
+            w.root.clone()
+        ]
+    );
+    synced.lock().unwrap().clear();
+    durable_dirs_with(&path, |parent| {
+        synced.lock().unwrap().push(parent.to_path_buf());
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        !synced.lock().unwrap().is_empty(),
+        "retry also persists links left by an earlier failed sync"
+    );
+    assert!(
+        durable_dirs_with(&w.root.join("sync-failure/records"), |_| Err(
+            io::ErrorKind::Other.into()
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn fresh_stale_descriptor_does_not_override_an_existing_native_route() {
+    let w = World::new(true);
+    let input = w.input("mobile", "mobile input");
+    let mut stale = w.descriptor.clone();
+    stale.directory = w.root.join("gone");
+    fs::write_atomic(
+        &w.paths.descriptor(SID),
+        &serde_json::to_vec(&stale).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        offer_route(&w.paths, &input, &*w.table, None, RECEIPT_WAIT, true),
+        Offer::Absent
+    ));
+    assert!(w.frames.lock().unwrap().is_empty());
 }
 
 // Re-enter only this test in a child test process to exercise the OS file

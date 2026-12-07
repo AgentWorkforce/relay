@@ -47,6 +47,7 @@ impl Paths {
             .config
             .env
             .get("XDG_STATE_HOME")
+            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| core.config.home.join(".local/state"));
         Self {
@@ -62,6 +63,11 @@ impl Paths {
         self.journal
             .join(hash(&input.binding.session_id))
             .join(format!("{}.json", input.uuid))
+    }
+    fn shared(&self, input: &Input) -> PathBuf {
+        self.registry
+            .join(".core-input")
+            .join(hash(&input.binding.session_id))
     }
 }
 
@@ -98,6 +104,7 @@ struct Binding {
     delivery_id: String,
     message_id: String,
     sender_id: Option<String>,
+    content_digest: String,
 }
 #[derive(Clone)]
 struct Input {
@@ -121,6 +128,18 @@ impl Input {
                 delivery_id: d.id.clone(),
                 message_id: d.message_id.clone(),
                 sender_id: d.sender_id.clone(),
+                // Download results and local fetch hints may change on retry.
+                // Bind the stored message, independently of rendered input.
+                content_digest: hash(
+                    serde_json::to_vec(&serde_json::json!([
+                        d.text,
+                        d.attachments
+                            .iter()
+                            .map(|a| (&a.file_id, &a.filename, &a.content_type, a.size_bytes))
+                            .collect::<Vec<_>>()
+                    ]))
+                    .expect("message metadata is serializable"),
+                ),
             },
         }
     }
@@ -140,7 +159,6 @@ impl Record {
         self.version == 1
             && self.binding == input.binding
             && self.uuid == input.uuid
-            && self.digest == input.digest
             && self.descriptor.valid_for(&input.binding.session_id)
     }
 }
@@ -266,7 +284,7 @@ fn live(d: &Descriptor, table: &dyn ProcessTable) -> Option<(ProcessInfo, Proces
         && !table.zombie(child.pid))
     .then_some((runtime, child))
 }
-fn receipt(d: &Descriptor, input: &Input) -> Result<Option<InjectOutcome>, ()> {
+fn receipt(d: &Descriptor, input: &Input, digest: &str) -> Result<Option<InjectOutcome>, ()> {
     let path = d.receipts.join(format!("{}.json", input.uuid));
     let Some(r): Option<Receipt> = optional(&path).map_err(|_| ())? else {
         return Ok(None);
@@ -274,8 +292,8 @@ fn receipt(d: &Descriptor, input: &Input) -> Result<Option<InjectOutcome>, ()> {
     if r.version != 1
         || r.session_id != input.binding.session_id
         || r.uuid != input.uuid
-        || r.digest != input.digest
-        || !canonical_uuid(&r.instance_id)
+        || r.digest != digest
+        || r.instance_id != d.instance_id
     {
         return Ok(Some(refused()));
     }
@@ -284,10 +302,26 @@ fn receipt(d: &Descriptor, input: &Input) -> Result<Option<InjectOutcome>, ()> {
         _ => uncertain(),
     }))
 }
+fn durable_dirs(path: &Path) -> io::Result<()> {
+    durable_dirs_with(path, fs::sync_dir)
+}
+fn durable_dirs_with(path: &Path, sync: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+    fs::create_private_dir_all(path)?;
+    private(path, true)?;
+    // Persist every newly created link, including links above the record's
+    // immediate parent. write_atomic alone only syncs that final parent.
+    // Include existing links too: another creator or an earlier failed sync
+    // can leave them visible without having made them durable yet.
+    for directory in path.ancestors().skip(1) {
+        sync(directory)?;
+    }
+    Ok(())
+}
 fn save(path: &Path, record: &Record) -> io::Result<()> {
+    #[cfg(test)]
+    tests::save_fault(path)?;
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    fs::create_private_dir_all(parent)?;
-    private(parent, true)?;
+    durable_dirs(parent)?;
     fs::write_atomic(
         path,
         &serde_json::to_vec(record).map_err(|_| io::ErrorKind::InvalidData)?,
@@ -302,13 +336,51 @@ fn offer(
     admit: Option<&(dyn NativeAdmission + Send + Sync)>,
     timeout: Duration,
 ) -> Offer {
-    let record_path = paths.record(input);
-    let prior: Option<Record> = match optional(&record_path) {
-        Ok(p) => p,
-        Err(_) => return Offer::Outcome(uncertain()),
+    offer_route(paths, input, table, admit, timeout, false)
+}
+fn offer_route(
+    paths: &Paths,
+    input: &Input,
+    table: &dyn ProcessTable,
+    admit: Option<&(dyn NativeAdmission + Send + Sync)>,
+    timeout: Duration,
+    prefer_existing: bool,
+) -> Offer {
+    // This location and lock survive descriptor removal and are common to
+    // every app-data directory. Observe them before considering another route.
+    let shared_dir = paths.shared(input);
+    if durable_dirs(&shared_dir).is_err() {
+        return Offer::Outcome(waiting());
+    }
+    let _lock = match fs::lock_exclusive_bounded(&shared_dir.join(".lock"), LOCK_WAIT) {
+        Ok(lock) => lock,
+        Err(_) => return Offer::Outcome(waiting()),
     };
-    if prior.as_ref().is_some_and(|r| !r.matches(input)) {
-        return Offer::Outcome(refused());
+    let record_path = paths.record(input);
+    let shared_path = shared_dir.join(format!("{}.json", input.uuid));
+    let mut prior: Option<Record> = None;
+    for path in [&record_path, &shared_path] {
+        let record: Option<Record> = match optional(path) {
+            Ok(record) => record,
+            Err(_) => return Offer::Outcome(uncertain()),
+        };
+        if let Some(record) = record {
+            if !record.matches(input) {
+                return Offer::Outcome(refused());
+            }
+            if record.attempted {
+                return Offer::Outcome(
+                    receipt(&record.descriptor, input, &record.digest)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(uncertain),
+                );
+            }
+            prior = Some(record);
+        }
+    }
+    if prior.is_none() && prefer_existing {
+        return Offer::Absent;
     }
     let current = match descriptor(paths, &input.binding.session_id) {
         Ok(d) => d,
@@ -335,43 +407,6 @@ fn offer(
             refused()
         });
     }
-    let _lock = match fs::lock_exclusive_bounded(&held.receipts.join(".core-input.lock"), LOCK_WAIT)
-    {
-        Ok(l) => l,
-        Err(_) => {
-            return Offer::Outcome(if prior.as_ref().is_some_and(|r| r.attempted) {
-                uncertain()
-            } else {
-                waiting()
-            })
-        }
-    };
-    // The shared journal fences separate Core app-data directories as well
-    // as separate processes. The local copy locates old receipts after the
-    // runtime removes or rotates its registry descriptor.
-    let shared_path = held
-        .receipts
-        .join(".core-input")
-        .join(format!("{}.json", input.uuid));
-    for path in [&record_path, &shared_path] {
-        let prior: Option<Record> = match optional(path) {
-            Ok(p) => p,
-            Err(_) => return Offer::Outcome(uncertain()),
-        };
-        if let Some(r) = prior {
-            if !r.matches(input) || r.descriptor.receipts != held.receipts {
-                return Offer::Outcome(refused());
-            }
-            if r.attempted {
-                return Offer::Outcome(
-                    receipt(&r.descriptor, input)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(uncertain),
-                );
-            }
-        }
-    }
     if admit.is_none() {
         return Offer::Ready;
     }
@@ -383,7 +418,7 @@ fn offer(
     if d.receipts != held.receipts {
         return Offer::Outcome(refused());
     }
-    match receipt(&d, input) {
+    match receipt(&d, input, &input.digest) {
         Ok(Some(o)) => return Offer::Outcome(o),
         Err(_) => return Offer::Outcome(refused()),
         Ok(None) => {}
@@ -429,7 +464,16 @@ fn offer(
         .and_then(|_| save(&shared_path, &record))
         .is_err()
     {
-        return Offer::Outcome(waiting());
+        // No writer was called. Correct every persisted marker while holding
+        // the shared lock; otherwise conservatively preserve uncertainty.
+        record.attempted = false;
+        let local = save(&record_path, &record);
+        let shared = save(&shared_path, &record);
+        return Offer::Outcome(if local.is_ok() && shared.is_ok() {
+            waiting()
+        } else {
+            uncertain()
+        });
     }
     let sent = channel::send_checked_bound(&fifo, &frame, &guard, (meta.dev(), meta.ino()));
     match sent {
@@ -451,7 +495,7 @@ fn offer(
     }
     let deadline = Instant::now() + timeout;
     loop {
-        match receipt(&d, input) {
+        match receipt(&d, input, &input.digest) {
             Ok(Some(o @ InjectOutcome::Delivered)) | Ok(Some(o @ InjectOutcome::Refused(_))) => {
                 return Offer::Outcome(o)
             }
@@ -473,20 +517,22 @@ impl Core {
         d: &Delivery,
         text: &str,
     ) -> Option<InjectOutcome> {
-        if !eligible(r) {
+        if r.target.kind != SessionKind::ClaudeTerminal || !canonical_uuid(&r.target.id) {
             return None;
         }
         let paths = Paths::new(self);
         let input = Input::new(r, d, text);
         let check_paths = paths.clone();
         let check_input = input.clone();
+        let prefer_existing = !eligible(r) || self.mobile_handoff_enabled(r);
         let observed = tokio::task::spawn_blocking(move || {
-            offer(
+            offer_route(
                 &check_paths,
                 &check_input,
                 &SystemProcesses::default(),
                 None,
                 RECEIPT_WAIT,
+                prefer_existing,
             )
         })
         .await;
@@ -507,6 +553,16 @@ impl Core {
             Err(e) => return Some(e.outcome()),
         };
         if !self.pin_native_input(r, d) {
+            if self.store.read(|s| {
+                s.owner_input_intents
+                    .as_ref()
+                    .is_some_and(|pins| pins.len() >= crate::relay::store::REMEMBERED_DELIVERIES)
+            }) {
+                return Some(InjectOutcome::Refused(
+                    "The unresolved native input journal is full; no peer fallback is permitted."
+                        .into(),
+                ));
+            }
             return Some(waiting());
         }
         let Some(core) = self.arc() else {
@@ -519,6 +575,9 @@ impl Core {
                 let guard = CheckedAdmission(|| {
                     core.store.reload().map_err(|_| waiting())?;
                     authority.check(&core, &r).map_err(|e| e.outcome())?;
+                    if core.native_input_retired(&r, &d) {
+                        return Err(refused());
+                    }
                     if core.store.read(|s| s.was_handled(&d.id)) {
                         return Err(waiting());
                     }

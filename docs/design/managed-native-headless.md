@@ -47,8 +47,10 @@ proof. Once bytes may have entered the pipe, uncertainty cannot be retried.
 
 The input is `directory/<session-id>.input`, a private FIFO. Core prefixes each
 standard channel::user_turn frame with a newline and terminates it with a
-newline. The prefix discards an incomplete line from a previous writer without
-replaying its uncertain command. The frame contains only type, stable UUID and
+newline. The prefix separates truncated JSON left by a previous writer. A
+complete JSON object missing only its newline can be parsed when this prefix
+terminates it; the receiver's durable UUID deduplication, not the newline,
+prevents a second provider submission. Uncertain input is never resent. The frame contains only type, stable UUID and
 message with role user and original content. Sender/audit identity remains in
 Core's structured delivery rather than being embedded in provider text.
 
@@ -70,28 +72,36 @@ SHA256 of UTF-8 `<session-id>\0<uuid>\0<original text>`, without JSON framing.
 An exact provider user ACK changes the state to accepted. A UUID-correlated
 result changes it to completed or failed; either proves input acceptance, not
 successful task execution. Core reports Delivered only for accepted, completed
-or failed with the exact session, UUID and digest. It polls for up to five
+or failed with the exact session, UUID, captured runtime instance and digest. It polls for up to five
 seconds after writing; absent, unreadable, unknown or in_doubt receipts remain
 InDoubt. A content/session/UUID conflict refuses. No error includes message,
 provider output or credentials.
 
 ## Serialization and recovery
 
-Core uses an advisory per-session lock in the shared private receipts directory
-and a shared private write-ahead journal under receipts/.core-input. A local
-application-data copy locates original receipts after registry removal. The
-shared journal prevents an app with a separate data directory from replaying
-an uncertain attempt by another app. Each record binds recipient generation, workspace URL, session, message, delivery,
-sender, digest and descriptor; it stores no message body. An attempted marker
+Core uses an advisory per-session lock and shared write-ahead journal under
+`native-headless/.core-input/<sha256-session-id>/` in the registry. This path
+remains discoverable after the receiver removes its descriptor, including from
+another Core app-data directory and after spawn takeover. The local app-data
+copy is additional recovery evidence. Core syncs journal ancestor directories
+before persisting a record, including links left by an earlier failed sync. Each record binds recipient generation, workspace URL, session, message, delivery,
+sender, a fingerprint of stored message text/attachment metadata, the submitted
+rendering digest and descriptor; it stores no message body. Recovery validates
+the immutable message first and reads receipts against the original submitted
+digest even if local attachment download results changed. An attempted marker
 is saved before the first possible byte. The opened FIFO must still match the
 captured device/inode and private ownership. Only proven zero-byte failures can
-reset the attempted marker. A partial write or failed marker reset is InDoubt.
+reset the attempted marker. A partial write or failed marker reset is InDoubt. Failed pre-write journal
+preparation clears both markers under the shared lock before reporting Waiting;
+if the correction cannot persist, it reports InDoubt.
 
 The receiver independently deduplicates UUIDs across its restarts. Repeated
 attempted input only observes its original receipt, even after descriptor
 removal or instance rotation. It never resends. A prior accepted receipt can
 settle without new authority or a live process because no new input is written.
-Missing routes before any attempt may wait. Core does not convert selected
+An enabled mobile route retains priority before managed hand-over selection,
+even when a stale managed descriptor remains. Prior managed attempts stay on
+their original receipt path. Missing routes before any attempt may wait. Core does not convert selected
 managed input into peer or task-socket delivery.
 
 The lifecycle log contains controlled metadata only; Core does not parse or

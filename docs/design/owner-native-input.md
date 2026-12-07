@@ -144,8 +144,10 @@ their existing route.
 Core rechecks admission after the writer lock and before any byte. A matching
 provider receipt proves acceptance; FIFO acceptance alone does not. Missing
 or uncertain receipts after a possible write never replay through another
-route. Without a managed descriptor, external sessions keep their existing
-unsupported native-input outcome. The task socket's sender label is not
+route. Without a selected managed hand-over, existing native routing remains
+available: a listening Claude mobile plugin with handoff enabled can still
+enqueue the owner turn. Unsupported is returned only when no other native
+route is available. Prior or uncertain managed attempts never fall through. The task socket's sender label is not
 authentication. Receiver installation, reviewed release pins and a live
 operator round trip remain integration requirements; this source change
 publishes or deploys none of them.
