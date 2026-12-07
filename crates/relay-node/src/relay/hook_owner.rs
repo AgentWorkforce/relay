@@ -65,7 +65,7 @@ fn parse(command: &str) -> (Owner, Option<&str>, &str) {
     if let Some(body) = command.strip_suffix(" --dev") {
         return (Owner::Development, None, body.trim_end());
     }
-    if let Some((body, socket)) = command.rsplit_once(" --socket ") {
+    if let Some((body, socket)) = split_at_flag(command, " --socket ") {
         let socket = socket.trim();
         if !socket.is_empty() {
             let body = body.trim_end();
@@ -82,6 +82,45 @@ fn parse(command: &str) -> (Owner, Option<&str>, &str) {
         }
     }
     (Owner::Production, None, command)
+}
+
+/// `command` split around the last `flag` (spaces included) that stands
+/// outside quoted text, so a quoted socket path that itself contains the
+/// flag is kept whole as the flag's argument rather than split inside.
+fn split_at_flag<'a>(command: &'a str, flag: &str) -> Option<(&'a str, &'a str)> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut found = None;
+    for (at, c) in command.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            None => {
+                if command[at..].starts_with(flag) {
+                    found = Some(at);
+                }
+                match c {
+                    '\\' if cfg!(not(windows)) => escaped = true,
+                    '\'' if cfg!(not(windows)) => quote = Some(c),
+                    '"' => quote = Some(c),
+                    _ => {}
+                }
+            }
+            Some('"') => match c {
+                '\\' if cfg!(not(windows)) => escaped = true,
+                '"' => quote = None,
+                _ => {}
+            },
+            Some(_) => {
+                if c == '\'' {
+                    quote = None;
+                }
+            }
+        }
+    }
+    found.map(|at| (&command[..at], &command[at + flag.len()..]))
 }
 
 /// `command`'s owner and the command without its marker, so the caller can
@@ -333,6 +372,32 @@ mod tests {
         ] {
             assert_eq!(unquoted(word), path, "{word}");
         }
+    }
+
+    // Review on #2382: a quoted socket path that itself contains ` --socket `
+    // is that hook's whole argument. Split inside it, the tail could match
+    // another profile's socket, and refresh would take out a hook that is
+    // not that profile's.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_socket_path_containing_the_flag_is_not_split() {
+        let tail = Path::new("/tmp/b/agent-relay-acme/relay.sock");
+        let legacy =
+            format!("/p {SUB} --socket '/tmp/a --socket /tmp/b/agent-relay-acme/relay.sock'");
+        assert_eq!(
+            owner(&legacy).0,
+            Owner::Socket("'/tmp/a --socket /tmp/b/agent-relay-acme/relay.sock'".into())
+        );
+        let ours = command("/p", SUB, &Build::Profile("acme".into()), tail);
+        assert!(!same_build(&legacy, &ours, ends));
+        let whole = command(
+            "/p",
+            SUB,
+            &Build::Profile("acme".into()),
+            Path::new("/tmp/a --socket /tmp/b/agent-relay-acme/relay.sock"),
+        );
+        assert!(same_build(&legacy, &whole, ends));
+        assert_eq!(owner(&whole).0, Owner::Profile("acme".into()));
     }
 
     #[test]
