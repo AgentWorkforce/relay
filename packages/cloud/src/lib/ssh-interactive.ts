@@ -586,7 +586,10 @@ async function runLoginPipe(
         finish({ exitCode: null, exitSignal: 'SIGTERM', authDetected: false });
       }, watch.timeoutMs);
 
-      child.on('exit', (code, signal) => {
+      // `exit` can run before stdout is drained. A success line printed as ssh
+      // exits would be missed, and Cloud would be told the login failed.
+      // `close` runs after stdio has finished.
+      child.on('close', (code, signal) => {
         finish({
           exitCode: code,
           exitSignal: signal ? String(signal) : null,

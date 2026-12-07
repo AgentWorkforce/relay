@@ -19,7 +19,10 @@ function exitingChild(code: number | null, signal: NodeJS.Signals | null = null)
   const child = new EventEmitter() as ChildProcess;
   child.stdin = fakeStdin();
   child.kill = () => true;
-  queueMicrotask(() => child.emit('exit', code, signal));
+  queueMicrotask(() => {
+    child.emit('exit', code, signal);
+    child.emit('close', code, signal);
+  });
   return child;
 }
 
@@ -395,6 +398,7 @@ describe('runInteractiveSession — system OpenSSH', () => {
         stdout.emit('data', Buffer.from('Last successful login: Mon Dec 7 from 10.0.0.1\n'));
         stdout.emit('data', Buffer.from('Login successful\n'));
         child.emit('exit', 0, null);
+        child.emit('close', 0, null);
       });
       return true;
     }) as ChildProcess['stdin'] extends { write: infer W } ? W : never;
@@ -428,6 +432,7 @@ describe('runInteractiveSession — system OpenSSH', () => {
       queueMicrotask(() => {
         stdout.emit('data', Buffer.from('Login successful\n'));
         child.emit('exit', 0, null);
+        child.emit('close', 0, null);
       });
       return true;
     }) as ChildProcess['stdin'] extends { write: infer W } ? W : never;
@@ -450,6 +455,38 @@ describe('runInteractiveSession — system OpenSSH', () => {
       expect(spawn).toHaveBeenCalledOnce();
       expect(result.authDetected).toBe(true);
       expect(opts.io.log).toHaveBeenCalledWith(expect.stringContaining('window size will not be forwarded'));
+    } finally {
+      stdoutWrite.mockRestore();
+    }
+  });
+
+  it('reads a success line written in the same turn that ssh exits', async () => {
+    const stdout = new EventEmitter();
+    const child = new EventEmitter() as ChildProcess;
+    child.stdin = fakeStdin();
+    child.stdout = stdout as ChildProcess['stdout'];
+    child.stderr = new EventEmitter() as ChildProcess['stderr'];
+    child.kill = vi.fn(() => true);
+    const spawn = vi.fn(() => child);
+    const { opts } = createSession({ spawn, timeoutMs: 60_000 });
+    opts.successPatterns = CLI_AUTH_CONFIG.anthropic.successPatterns;
+    const stdoutWrite = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      let settled = false;
+      const pending = runInteractiveSession(opts).then((result) => {
+        settled = true;
+        return result;
+      });
+      await Promise.resolve();
+
+      child.emit('exit', 0, null);
+      stdout.emit('data', Buffer.from('Login successful\n'));
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      expect(stdoutWrite.mock.calls.some((call) => String(call[0]).includes('Login successful'))).toBe(true);
+
+      child.emit('close', 0, null);
+      await expect(pending).resolves.toMatchObject({ authDetected: true, exitCode: 0 });
     } finally {
       stdoutWrite.mockRestore();
     }

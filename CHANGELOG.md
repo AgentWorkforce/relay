@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `agent-relay cloud connect`: an SSH banner such as "Last successful login" is not treated as the provider signing in. "Login was successful" still is.
 - `agent-relay cloud connect`: the sandbox password helper is readable only by its owner on Windows.
 - `agent-relay cloud connect`: provider login still recognizes the provider's success text when this build cannot open a local terminal. The window size is not forwarded in that case.
+- `agent-relay cloud connect`: a provider success line printed as ssh exits is still recognized.
 
 ### Fixed
 
