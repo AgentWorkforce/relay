@@ -882,42 +882,37 @@ impl Core {
             gate,
             control_url: workspace.control_url.clone(),
         };
-        let mut spawned = false;
         let saved = self.store.update_latest(|store| {
-            // A spawn saved its registration for this session meanwhile:
-            // the session is that agent, so this one is never added.
-            if store
-                .registration_for(&registration.target)
-                .is_some_and(|existing| existing.spawn.is_some())
-            {
-                spawned = true;
-                return None;
+            // Another process may have registered the target during the
+            // network request. Keep its registration and clean up ours.
+            if let Some(existing) = store.registration_for(&registration.target) {
+                return Err(if existing.spawn.is_some() { spawned_session() } else { busy() });
             }
-            let added = store.add(registration.clone(), agent.token.clone());
-            if added {
-                if let Some(owner) = owner.as_ref().filter(|owner| owner.workspace_id.is_some()) {
-                    store
-                        .agent_owners
-                        .insert(registration.agent_id.clone(), owner.clone());
-                }
-                if let Some(repository) = &repository {
-                    store
-                        .agent_repositories
-                        .insert(registration.agent_id.clone(), repository.clone());
-                }
+            if !store.add(registration.clone(), agent.token.clone()) {
+                return Err(RpcError::new(
+                    ErrorKind::Conflict,
+                    format!("@{} is already used by another session here. Turn that one off first, or choose another name.", agent.name),
+                ));
             }
-            added.then(|| {
-                store
-                    .registration_named(&registration.name)
-                    .expect("Store::add inserted the registration")
-                    .clone()
-            })
+            if let Some(owner) = owner.as_ref().filter(|owner| owner.workspace_id.is_some()) {
+                store.agent_owners.insert(registration.agent_id.clone(), owner.clone());
+            }
+            if let Some(repository) = &repository {
+                store.agent_repositories.insert(registration.agent_id.clone(), repository.clone());
+            }
+            Ok(store.registration_named(&registration.name)
+                .expect("Store::add inserted the registration").clone())
         });
         let undo = || async {
             if self.store.read(|store| {
                 store
                     .credential_for_agent_id(&agent.id)
                     .is_some_and(|(current, _)| current.base_url == registration.base_url)
+                    || (registration.gate.is_none()
+                        && store.registrations.iter().any(|current| {
+                            current.base_url == registration.base_url
+                                && current.answers_to(&agent.name)
+                        }))
             }) {
                 return;
             }
@@ -930,7 +925,7 @@ impl Core {
             }
         };
         match saved {
-            Ok(Some(registration)) => {
+            Ok(Ok(registration)) => {
                 if registration.gate.is_some() {
                     self.forget_gate_renewal(&registration.name);
                     // relaygate's register takes no metadata: it follows.
@@ -939,16 +934,9 @@ impl Core {
                 }
                 Ok(registration)
             }
-            Ok(None) if spawned => {
+            Ok(Err(error)) => {
                 undo().await;
-                Err(spawned_session())
-            }
-            Ok(None) => {
-                undo().await;
-                Err(RpcError::new(
-                    ErrorKind::Conflict,
-                    format!("@{} is already used by another session here. Turn that one off first, or choose another name.", agent.name),
-                ))
+                Err(error)
             }
             Err(error) => {
                 // Without its token on disk the agent would outlive this

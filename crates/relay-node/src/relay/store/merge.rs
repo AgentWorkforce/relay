@@ -659,6 +659,13 @@ fn merge_agents(
         ) else {
             return selected;
         };
+        let scope_retired = |origin: &str, recipient: &str, generation: Option<&str>| {
+            retired_owner_inputs.is_some_and(|keys| {
+                keys.contains(&crate::relay::owner_input::Intent::recipient_key(
+                    origin, recipient, generation,
+                ))
+            })
+        };
         let retired = |r: &Registration| {
             // Older clients can omit the generation on a metadata edit.
             // The baseline supplies it only for the same enrollment.
@@ -667,13 +674,7 @@ fn merge_agents(
                     .then_some(base.0.owner_input_generation.as_deref())
                     .flatten()
             });
-            retired_owner_inputs.is_some_and(|keys| {
-                keys.contains(&crate::relay::owner_input::Intent::recipient_key(
-                    &r.base_url,
-                    &r.agent_id,
-                    generation,
-                ))
-            })
+            scope_retired(&r.base_url, &r.agent_id, generation)
         };
         match (retired(&ours.0), retired(&theirs.0)) {
             (true, false) => return (**theirs).clone(),
@@ -687,10 +688,41 @@ fn merge_agents(
             !same_scope(&base.0, &ours.0),
             !same_scope(&base.0, &theirs.0),
         ) {
-            (true, false) => (**ours).clone(),
-            (false, true) => (**theirs).clone(),
-            _ => selected,
+            (true, false) => return (**ours).clone(),
+            (false, true) => return (**theirs).clone(),
+            _ => {}
         }
+        if !same_scope(&ours.0, &theirs.0) || ours.0.registered_at != theirs.0.registered_at {
+            return selected;
+        }
+        let retired_alias = |r: &Registration| {
+            r.alias.iter().chain(r.retired()).any(|alias| {
+                let generation = alias.owner_input_generation.as_deref().or_else(|| {
+                    if !same_scope(r, &base.0) || r.registered_at != base.0.registered_at {
+                        return None;
+                    }
+                    base.0
+                        .alias
+                        .iter()
+                        .chain(base.0.retired())
+                        .find(|old| {
+                            old.agent_id == alias.agent_id
+                                && old.registered_at == alias.registered_at
+                        })
+                        .and_then(|old| old.owner_input_generation.as_deref())
+                });
+                scope_retired(&r.base_url, &alias.agent_id, generation)
+            })
+        };
+        let aliases = match (retired_alias(&ours.0), retired_alias(&theirs.0)) {
+            (true, false) => &theirs.0,
+            (false, true) => &ours.0,
+            _ => return selected,
+        };
+        let mut selected = selected;
+        selected.0.alias = aliases.alias.clone();
+        selected.0.retired_aliases = aliases.retired_aliases.clone();
+        selected
     })
     .filter(|(registration, _)| {
         let name = &registration.name;

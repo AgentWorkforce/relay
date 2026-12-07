@@ -312,6 +312,10 @@ pub trait Injector: Send + Sync + 'static {
                 };
                 match recovered {
                     None | Some(InjectOutcome::Waiting(_)) => outcome,
+                    Some(refused @ InjectOutcome::Refused(_)) => {
+                        self.forget_codex_wait(&registration.target, route.message_id);
+                        refused
+                    }
                     Some(recovered) => recovered,
                 }
             }

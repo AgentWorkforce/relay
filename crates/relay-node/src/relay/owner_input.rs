@@ -404,6 +404,28 @@ impl crate::relay::store::Store {
     }
 
     pub(crate) fn retire_displaced_owner_inputs(&mut self, sources: &[&Self]) {
+        // Concurrent writers may each remove a different alias. Even if
+        // both versions still carry a stale alias, neither may revive it.
+        if let Some(keys) = self.retired_owner_inputs.as_ref() {
+            for r in &mut self.registrations {
+                let retired = |alias: &crate::relay::store::AgentAlias| {
+                    keys.contains(&Intent::recipient_key(
+                        &r.base_url,
+                        &alias.agent_id,
+                        alias.owner_input_generation.as_deref(),
+                    ))
+                };
+                if r.alias.as_ref().is_some_and(retired) {
+                    r.alias = None;
+                }
+                if let Some(aliases) = r.retired_aliases.as_mut() {
+                    aliases.retain(|alias| !retired(&alias.alias));
+                    if aliases.is_empty() {
+                        r.retired_aliases = None;
+                    }
+                }
+            }
+        }
         let old: Vec<_> = sources
             .iter()
             .flat_map(|s| s.registrations.iter().cloned())
@@ -1030,6 +1052,35 @@ mod tests {
                 assert!(merged.owner_input_intents.as_ref().unwrap().is_empty());
                 assert!(pending.retired(merged.retired_owner_inputs.as_ref()));
             }
+        }
+    }
+
+    #[test]
+    fn concurrent_alias_releases_do_not_restore_either_recipient() {
+        use crate::relay::store::RetiredAlias;
+        use crate::relay::workspace::Secret;
+        let mut row = registration();
+        let active = row.alias.clone().unwrap();
+        let mut forwarding = active.clone();
+        forwarding.agent_id = "old-alias".into();
+        forwarding.name = "old-alias".into();
+        row.retired_aliases = Some(vec![RetiredAlias {
+            alias: forwarding.clone(),
+            retired_at: row.registered_at.clone(),
+        }]);
+        let mut base = Store::default();
+        assert!(base.add(row.clone(), Secret::new("token")));
+        let mut ours = base.clone();
+        ours.retire_owner_input_recipient(&row.base_url, &active.agent_id);
+        ours.registrations[0].alias = None;
+        let mut theirs = base.clone();
+        theirs.retire_owner_input_recipient(&row.base_url, &forwarding.agent_id);
+        theirs.registrations[0].retired_aliases = None;
+        for (ours, theirs) in [(&ours, &theirs), (&theirs, &ours)] {
+            let merged = Store::merged(&base, ours, theirs);
+            assert!(merged.registrations[0].alias.is_none());
+            assert!(merged.registrations[0].retired_aliases.is_none());
+            assert_eq!(merged.registrations[0].agent_id, row.agent_id);
         }
     }
 

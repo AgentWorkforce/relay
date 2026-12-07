@@ -348,10 +348,24 @@ impl Core {
         posts: &[Delivery],
     ) {
         let injector = self.plugins.injector.clone();
-        let Some(registered) = self.store.read(|store| {
-            crate::relay::copilot::delivery_registration(store, registration)
-                .and_then(|r| crate::relay::antigravity::delivery_registration(store, &r))
-        }) else {
+        let refreshed = self.store.reload().ok().and_then(|()| {
+            self.store.read(|store| {
+                let (current, credential) =
+                    store.credential_for_agent_id(&registration.agent_id)?;
+                if current.target != registration.target
+                    || current.base_url != registration.base_url
+                    || current.workspace_key != registration.workspace_key
+                    || current.owner_input_generation != registration.owner_input_generation
+                    || current.missing_since.is_some()
+                    || &credential != token
+                {
+                    return None;
+                }
+                crate::relay::copilot::delivery_registration(store, &current)
+                    .and_then(|r| crate::relay::antigravity::delivery_registration(store, &r))
+            })
+        });
+        let Some(registered) = refreshed else {
             let workspace = self.relaycast_registration_scope(registration, token);
             let settle = Settle {
                 routes: &pin.routes,
@@ -361,12 +375,11 @@ impl Core {
             };
             self.posts_failed(
                 &settle,
-                "The Copilot registration changed before delivery.".into(),
+                "Waiting to verify the channel batch's current registration.".into(),
             );
             return;
         };
         let (delivery_id, key, text) = (pin.delivery_id.clone(), pin.key.clone(), pin.text.clone());
-        let current = self.store.reload();
         let native_member = || {
             pin.members.iter().any(|id| {
                 self.native_input_selected(
@@ -378,14 +391,7 @@ impl Core {
                 )
             })
         };
-        let (reply_post, outcome) = if current.is_err() {
-            (
-                None,
-                InjectOutcome::Retry(
-                    "Waiting to verify the channel batch's current routes.".into(),
-                ),
-            )
-        } else if native_member() {
+        let (reply_post, outcome) = if native_member() {
             // A previously frozen batch may already have been accepted. Its
             // prompt cannot be changed or replayed with a native member.
             (
