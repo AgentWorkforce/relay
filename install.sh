@@ -852,7 +852,13 @@ install_acp_bridge() {
     fi
 
     # @agent-relay/acp-bridge declares engines.node >=18. Its npm fallback
-    # does not use the CLI's Node.js 24.5 floor.
+    # does not use the CLI's Node.js 24.5 floor. Telemetry still records
+    # whether the installed Node meets that CLI floor.
+    if node_version_at_least 24 5; then
+        HAS_NODE=true
+    elif command -v node &> /dev/null; then
+        HAS_NODE=false
+    fi
     if node_version_at_least 18 0; then
         info "Installing ACP bridge via npm..."
         if npm install -g @agent-relay/acp-bridge@"$VERSION" 2>/dev/null || npm install -g @agent-relay/acp-bridge 2>/dev/null; then
