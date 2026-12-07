@@ -178,10 +178,18 @@ fn it_is_offered_where_agy_is_installed() {
         std::fs::write(&agy, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(find_executable(&env, home.path()), Some(agy.clone()));
-        // Elsewhere, by PATH.
+        // Elsewhere on PATH: offered on macOS, where Google's signature
+        // proves it wherever it is, but not on Linux, where only the
+        // installer's folders do, so its chats could not reply.
         let other = tempfile::tempdir().unwrap();
         let env = BTreeMap::from([("PATH".to_string(), bin.display().to_string())]);
-        assert_eq!(find_executable(&env, other.path()), Some(agy));
+        let expected = cfg!(target_os = "macos").then_some(agy);
+        let system_agy = ["/usr/local/bin/agy", "/usr/bin/agy"]
+            .iter()
+            .any(|p| Path::new(p).exists());
+        if cfg!(target_os = "macos") || !system_agy {
+            assert_eq!(find_executable(&env, other.path()), expected);
+        }
     }
 }
 

@@ -623,23 +623,32 @@ fn safe_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-/// `agy` on this computer: where its installer puts it
-/// (`~/.local/bin/agy`; `%LOCALAPPDATA%\agy\bin\agy.exe` on Windows),
-/// else the first on `PATH`.
+/// `agy` on this computer, only where Antigravity's caller proof
+/// (`antigravity::proof`) trusts it, so a spawned `agy` can always be told
+/// apart as the registered conversation and reply:
+/// - macOS: its installer's `~/.local/bin/agy`, else the first on `PATH`
+///   (Google's signature is the proof, wherever the file is);
+/// - Linux: `~/.local/bin/agy`, `/usr/local/bin/agy` or `/usr/bin/agy`
+///   (the folders are the proof; a `--dir` install elsewhere is not offered);
+/// - Windows: `%LOCALAPPDATA%\agy\bin\agy.exe` only.
 pub fn find_executable(env: &BTreeMap<String, String>, home: &Path) -> Option<PathBuf> {
-    let installed = if cfg!(windows) {
-        env.get("LOCALAPPDATA")
-            .filter(|value| !value.is_empty())
-            .map(|local| Path::new(local).join("agy").join("bin").join("agy"))
-    } else {
-        Some(home.join(".local").join("bin").join("agy"))
-    };
-    installed
-        .and_then(|path| crate::platform::exe::runnable(&path))
-        .or_else(|| {
+    use crate::platform::exe::runnable;
+    if cfg!(windows) {
+        let local = env.get("LOCALAPPDATA").filter(|value| !value.is_empty())?;
+        return runnable(&Path::new(local).join("agy").join("bin").join("agy"));
+    }
+    let installed = runnable(&home.join(".local").join("bin").join("agy"));
+    if cfg!(target_os = "macos") {
+        return installed.or_else(|| {
             let path = env.get("PATH")?;
             crate::platform::exe::find_on(std::ffi::OsStr::new(path), "agy")
-        })
+        });
+    }
+    installed.or_else(|| {
+        ["/usr/local/bin/agy", "/usr/bin/agy"]
+            .into_iter()
+            .find_map(|path| runnable(Path::new(path)))
+    })
 }
 
 #[cfg(all(test, target_os = "macos"))]
