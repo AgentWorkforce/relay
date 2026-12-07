@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     process::{Command as Process, Stdio},
@@ -232,26 +233,26 @@ fn connect_directory(home: &Path) -> PathBuf {
     home.join(".agentworkforce/connect-cli")
 }
 
-fn connect_socket(home: &Path) -> PathBuf {
+fn connect_socket(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
     // Keep the core beside its HTTP socket. Its socket resolver already
     // selects a bounded runtime or temporary directory for long home paths.
-    connect_session_socket(home).with_file_name("core.sock")
+    connect_session_socket(home, env).with_file_name("core.sock")
 }
 
 fn connect_data_dir(home: &Path) -> PathBuf {
     connect_directory(home).join("com.agentrelay.desktop.connect")
 }
 
-fn connect_session_socket(home: &Path) -> PathBuf {
+fn connect_session_socket(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
     crate::relay::outbound::default_socket(
-        &|key| std::env::var(key).ok(),
+        env,
         &connect_data_dir(home),
         crate::relay::peer::current_uid(),
     )
 }
 
-fn running_socket(home: &Path) -> Result<Option<PathBuf>> {
-    trusted_socket(&connect_session_socket(home))
+fn running_socket(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Option<PathBuf>> {
+    trusted_socket(&connect_session_socket(home, env))
 }
 
 fn legacy_socket(home: &Path) -> Result<Option<PathBuf>> {
@@ -270,31 +271,86 @@ fn legacy_socket(home: &Path) -> Result<Option<PathBuf>> {
     trusted_socket(&cli::pointed_socket(home, &build)?)
 }
 
-fn has_room(socket: &Path) -> bool {
-    cli::socket_response_with_headers(
+/// Read only the routing fields of the local Connect store. Status is a
+/// Cloud operation and can consume the terminal outcome of an expired room.
+/// A pending join stays with the core that durably saved its idempotency key.
+fn has_connect_state(socket: &Path, data: &Path) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct Discovery {
+        version: u8,
+        sessions: Vec<Membership>,
+        #[serde(default)]
+        join_attempts: HashMap<String, Attempt>,
+    }
+    #[derive(Deserialize)]
+    struct Membership {
+        target: crate::relay::store::Target,
+    }
+    #[derive(Deserialize)]
+    struct Attempt {
+        expires_at_ms: i64,
+    }
+
+    let path = data.join(crate::relay::connect::CONNECT_STORE_FILE);
+    if !path.try_exists()? {
+        return Ok(false);
+    }
+    private_file(&path)?;
+    let file = private_options(fs::OpenOptions::new().read(true)).open(path)?;
+    let state: Discovery = serde_json::from_reader(file)
+        .map_err(|_| error("Could not read local Connect routing state."))?;
+    ensure!(
+        state.version == 1,
+        SafeError("Unsupported Connect routing state.".into())
+    );
+    let now = chrono::Utc::now().timestamp_millis();
+    if state.sessions.is_empty()
+        && state
+            .join_attempts
+            .values()
+            .all(|attempt| attempt.expires_at_ms <= now)
+    {
+        return Ok(false);
+    }
+    let (status, reply) = cli::socket_response_with_headers(
         socket,
         "GET",
-        "/connect/status",
+        "/whoami",
         &[],
         Duration::from_secs(5),
         &[],
-    )
-    .ok()
-    .is_some_and(|(status, body)| {
-        status == 200
-            && serde_json::from_slice::<Value>(&body).is_ok_and(|value| value["ok"] == true)
-    })
+    )?;
+    let identity = decode_socket_reply(status, &reply)?;
+    let id = identity["session_id"]
+        .as_str()
+        .ok_or_else(|| error("Could not identify the local Connect session."))?;
+    Ok(state.sessions.iter().any(|session| session.target.id == id)
+        || state.join_attempts.iter().any(|(key, attempt)| {
+            attempt.expires_at_ms > now
+                && key.split_once(':').is_some_and(|(_, target)| target == id)
+        }))
 }
 
-fn existing_socket(home: &Path) -> Result<Option<PathBuf>> {
-    let private = running_socket(home)?.filter(|socket| probe_ready(socket));
-    if private.as_deref().is_some_and(has_room) {
-        return Ok(private);
+fn existing_socket(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Option<PathBuf>> {
+    let private = running_socket(home, env)?.filter(|socket| probe_ready(socket));
+    if let Some(socket) = &private {
+        if has_connect_state(socket, &connect_data_dir(home))? {
+            return Ok(private);
+        }
     }
     // An unsafe optional legacy pointer is never used, but must not prevent
     // a new room on the private core.
     if let Some(legacy) = legacy_socket(home).ok().flatten() {
-        if has_room(&legacy) {
+        // The production socket normally lives under the app data directory,
+        // with a bounded runtime or temporary location on some platforms.
+        let data = legacy
+            .parent()
+            .filter(|dir| dir.ends_with("run"))
+            .and_then(Path::parent)
+            .filter(|dir| dir.ends_with(crate::relay::app_store::APP_ID))
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| crate::relay::app_store::default_data_dir(env, home));
+        if has_connect_state(&legacy, &data)? {
             return Ok(Some(legacy));
         }
     }
@@ -312,8 +368,11 @@ fn socket_call_with_headers(
 ) -> Result<Value> {
     let (status, bytes) =
         cli::socket_response_with_headers(socket, method, path, body, TIMEOUT, headers)?;
+    decode_socket_reply(status, &bytes)
+}
+fn decode_socket_reply(status: u16, bytes: &[u8]) -> Result<Value> {
     let value: Value =
-        serde_json::from_slice(&bytes).map_err(|_| error("Unreadable Connect response."))?;
+        serde_json::from_slice(bytes).map_err(|_| error("Unreadable Connect response."))?;
     if !(200..300).contains(&status) || value["ok"] != true {
         let code = value["error"]["code"]
             .as_str()
@@ -349,12 +408,9 @@ fn probe_ready(socket: &Path) -> bool {
     })
 }
 fn ensure_probe(home: &Path, start: bool) -> Result<PathBuf> {
-    if let Some(socket) = existing_socket(home)? {
+    let env = |key: &str| std::env::var(key).ok();
+    if let Some(socket) = existing_socket(home, &env)? {
         return Ok(socket);
-    }
-    if running_socket(home)?.is_some() {
-        // Never kill an existing daemon or delete its socket. Its instance lock
-        // arbitrates a stale socket against a concurrently starting core.
     }
     ensure!(
         start,
@@ -368,7 +424,7 @@ fn ensure_probe(home: &Path, start: bool) -> Result<PathBuf> {
     command
         .args(["serve", "--headless", "--connect-ephemeral"])
         .arg("--socket")
-        .arg(connect_socket(home))
+        .arg(connect_socket(home, &env))
         .arg("--app-data-dir")
         .arg(connect_data_dir(home))
         .stdin(Stdio::null())
@@ -377,8 +433,10 @@ fn ensure_probe(home: &Path, start: bool) -> Result<PathBuf> {
     // This child owns only its new session; existing cores are never signalled.
     platform::process::new_session(&mut command);
     let mut child = command.spawn()?;
+    // Never kill an existing daemon or delete its socket. Its instance lock
+    // arbitrates a stale socket against a concurrently starting core.
     for _ in 0..100 {
-        if let Some(socket) = running_socket(home)? {
+        if let Some(socket) = running_socket(home, &env)? {
             if probe_ready(&socket) {
                 return Ok(socket);
             }
@@ -805,6 +863,32 @@ fn run_inner(command: Command) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    fn answer_gets(
+        listener: std::os::unix::net::UnixListener,
+        replies: impl IntoIterator<Item = (&'static str, &'static str, Value)>,
+    ) {
+        use std::io::{BufRead, BufReader, Write};
+        for (path, status, value) in replies {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
+            while line != "\r\n" {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            }
+            let body = value.to_string();
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    }
+
     #[test]
     fn connect_core_is_separate_from_desktop() {
         let base = if cfg!(unix) {
@@ -813,12 +897,13 @@ mod tests {
             std::env::temp_dir()
         };
         let home = tempfile::tempdir_in(base).unwrap();
+        let env = |_: &str| None;
         let connect =
-            crate::relay::paths::CorePaths::for_socket(connect_socket(home.path())).unwrap();
+            crate::relay::paths::CorePaths::for_socket(connect_socket(home.path(), &env)).unwrap();
         let desktop = crate::relay::paths::CorePaths::resolve(None, |_| None, home.path()).unwrap();
         assert_ne!(connect.socket, desktop.socket);
         assert_ne!(connect.lock, desktop.lock);
-        assert_ne!(connect_session_socket(home.path()), desktop.socket);
+        assert_ne!(connect_session_socket(home.path(), &env), desktop.socket);
         assert_ne!(
             connect_data_dir(home.path()),
             crate::relay::app_store::default_data_dir(&|_| None, home.path())
@@ -835,9 +920,13 @@ mod tests {
     #[test]
     fn long_home_uses_a_bounded_connect_socket() {
         let home = PathBuf::from("/tmp").join("x".repeat(160));
-        let socket = connect_socket(&home);
+        let env = |_: &str| None;
+        let socket = connect_socket(&home, &env);
         assert!(crate::relay::paths::CorePaths::for_socket(socket.clone()).is_ok());
-        assert_eq!(socket.parent(), connect_session_socket(&home).parent());
+        assert_eq!(
+            socket.parent(),
+            connect_session_socket(&home, &env).parent()
+        );
         assert!(!socket.starts_with(&home));
     }
 
@@ -845,7 +934,7 @@ mod tests {
     #[test]
     fn desktop_pointer_does_not_make_connect_look_ready() {
         use std::os::unix::net::UnixListener;
-        let home = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir_in("/tmp").unwrap();
         let desktop = home.path().join("desktop.sock");
         let _listener = UnixListener::bind(&desktop).unwrap();
         let pointers = crate::relay::outbound::pointer_directory(home.path());
@@ -855,64 +944,121 @@ mod tests {
             desktop.to_string_lossy().as_bytes(),
         )
         .unwrap();
-        assert!(running_socket(home.path()).unwrap().is_none());
+        assert!(running_socket(home.path(), &|_| None).unwrap().is_none());
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_room_joined_on_desktop_remains_reachable() {
-        use std::io::{BufRead, BufReader, Write};
-        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    fn a_room_or_pending_join_on_desktop_remains_reachable() {
+        use std::os::unix::net::UnixListener;
+        for pending in [false, true] {
+            let home = tempfile::tempdir_in("/tmp").unwrap();
+            let env = |_: &str| None;
+            let desktop = home.path().join("desktop.sock");
+            let listener = UnixListener::bind(&desktop).unwrap();
+            platform::fs::set_mode(&desktop, 0o600).unwrap();
+            let pointers = crate::relay::outbound::pointer_directory(home.path());
+            fs::create_dir_all(&pointers).unwrap();
+            fs::write(
+                pointers.join("relay-socket"),
+                desktop.to_string_lossy().as_bytes(),
+            )
+            .unwrap();
+            let now = chrono::Utc::now().timestamp_millis();
+            let state = if pending {
+                json!({"version":1,"sessions":[],"join_attempts":{"claude-terminal:session":{"expires_at_ms":now+60_000}}})
+            } else {
+                json!({"version":1,"sessions":[{"target":{"kind":"claude-terminal","id":"session"}}]})
+            };
+            let data = crate::relay::app_store::default_data_dir(&env, home.path());
+            fs::create_dir_all(&data).unwrap();
+            platform::fs::write_atomic(
+                &data.join(crate::relay::connect::CONNECT_STORE_FILE),
+                state.to_string().as_bytes(),
+            )
+            .unwrap();
+            let server = std::thread::spawn(move || {
+                answer_gets(
+                    listener,
+                    [(
+                        "/whoami",
+                        "200 OK",
+                        json!({"ok":true,"data":{"session_id":"session"}}),
+                    )],
+                );
+            });
+            assert_eq!(existing_socket(home.path(), &env).unwrap(), Some(desktop));
+            server.join().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_leaves_an_expired_private_room_for_the_command() {
+        use std::os::unix::net::UnixListener;
         let home = tempfile::tempdir_in("/tmp").unwrap();
-        let desktop = home.path().join("desktop.sock");
-        let listener = UnixListener::bind(&desktop).unwrap();
-        fs::set_permissions(&desktop, fs::Permissions::from_mode(0o600)).unwrap();
-        let pointers = crate::relay::outbound::pointer_directory(home.path());
-        fs::create_dir_all(&pointers).unwrap();
-        fs::write(
-            pointers.join("relay-socket"),
-            desktop.to_string_lossy().as_bytes(),
+        let env = |_: &str| None;
+        let socket = connect_session_socket(home.path(), &env);
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        platform::fs::set_mode(&socket, 0o600).unwrap();
+        let state = json!({"version":1,"sessions":[{
+            "target":{"kind":"claude-terminal","id":"session"},
+            "expires_at":"2000-01-01T00:00:00Z"
+        }]});
+        platform::fs::write_atomic(
+            &connect_data_dir(home.path()).join(crate::relay::connect::CONNECT_STORE_FILE),
+            state.to_string().as_bytes(),
         )
         .unwrap();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            assert_eq!(line, "GET /connect/status HTTP/1.1\r\n");
-            let body = json!({"ok":true,"data":{"connect_id":"existing"}}).to_string();
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
+            answer_gets(
+                listener,
+                [
+                    (
+                        "/connect/ready",
+                        "200 OK",
+                        json!({"ok":true,"data":{"ready":true}}),
+                    ),
+                    (
+                        "/whoami",
+                        "200 OK",
+                        json!({"ok":true,"data":{"session_id":"session"}}),
+                    ),
+                    (
+                        "/connect/status",
+                        "410 Gone",
+                        json!({"ok":false,"error":{"code":"connect_expired"}}),
+                    ),
+                ],
+            );
         });
-        assert_eq!(existing_socket(home.path()).unwrap(), Some(desktop));
+        let selected = existing_socket(home.path(), &env).unwrap().unwrap();
+        assert_eq!(selected, socket);
+        let failure = socket_call(&selected, "GET", "/connect/status", &[]).unwrap_err();
+        assert_eq!(
+            failure.downcast_ref::<SocketError>().unwrap().0,
+            "connect_expired"
+        );
         server.join().unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn readiness_uses_the_http_socket_without_a_session() {
-        use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixListener;
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let socket = dir.path().join("core.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            assert_eq!(line, "GET /connect/ready HTTP/1.1\r\n");
-            let body = json!({"ok":true,"data":{"ready":true}}).to_string();
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
+            answer_gets(
+                listener,
+                [(
+                    "/connect/ready",
+                    "200 OK",
+                    json!({"ok":true,"data":{"ready":true}}),
+                )],
+            );
         });
         assert!(probe_ready(&socket));
         server.join().unwrap();
