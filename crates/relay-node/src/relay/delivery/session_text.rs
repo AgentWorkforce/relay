@@ -191,6 +191,23 @@ impl Core {
                 return outcome;
             }
         }
+        #[cfg(unix)]
+        let mobile_claimed = match self
+            .observe_managed_headless(
+                registration,
+                delivery,
+                &text,
+                !matches!(
+                    source,
+                    InputSource::Owner | InputSource::OwnerWaiting | InputSource::OwnerRefused(_)
+                ),
+            )
+            .await
+        {
+            crate::relay::managed_native::Observation::Outcome(outcome) => return outcome,
+            crate::relay::managed_native::Observation::MobileClaimed => true,
+            crate::relay::managed_native::Observation::Absent => false,
+        };
         if let Some(reason) = blocked {
             let revoke = matches!(reason, InjectOutcome::Refused(_));
             return self
@@ -207,6 +224,21 @@ impl Core {
                 let _ = self.native_turn_text(registration, delivery, text).await;
             }
             return outcome;
+        }
+        #[cfg(unix)]
+        if mobile_claimed
+            && (source != InputSource::Owner || !self.mobile_handoff_enabled(registration))
+        {
+            return InjectOutcome::Waiting("Waiting for the pinned Claude mobile route.".into());
+        }
+        #[cfg(unix)]
+        if source == InputSource::Owner {
+            if let Some(outcome) = self
+                .deliver_managed_headless(registration, delivery, &text)
+                .await
+            {
+                return outcome;
+            }
         }
         // Existing receipts above are observations, not new submissions.
         // Only a fresh hand-over needs a current sender verdict.

@@ -1227,3 +1227,497 @@ async fn malformed_positive_verdict_waits_and_selected_route_changes_never_becom
     ));
     assert!(native.calls.lock().unwrap().is_empty());
 }
+
+async fn managed_core_fixture() -> (
+    tempfile::TempDir,
+    fake_relaycast::FakeRelaycast,
+    Arc<Core>,
+    Arc<Native>,
+    Registration,
+    Delivery,
+    Arc<SignedIn>,
+    crate::relay::managed_native::tests::World,
+) {
+    let (home, server, old, native, mut registration, delivery, cloud) =
+        fixture_kind("claude-terminal").await;
+    let world = crate::relay::managed_native::tests::World::new(true);
+    registration.target.id = crate::relay::managed_native::tests::SID.into();
+    old.store
+        .update(|s| s.update(registration.clone()))
+        .unwrap();
+    let registration = old
+        .store
+        .read(|s| s.registration_named(&registration.name).unwrap().clone());
+    let mut config = old.config.clone();
+    config.home = std::fs::canonicalize(&config.home).unwrap();
+    config.app_data_dir = std::fs::canonicalize(&config.app_data_dir).unwrap();
+    config.env.insert(
+        "XDG_STATE_HOME".into(),
+        world.state_home().display().to_string(),
+    );
+    let (core, _) = Core::with_plugins(
+        config,
+        Plugins {
+            cloud: cloud.clone(),
+            injector: native.clone(),
+            ..Plugins::default()
+        },
+    );
+    boot_fixture_core(&core).await;
+    (
+        home,
+        server,
+        core,
+        native,
+        registration,
+        delivery,
+        cloud,
+        world,
+    )
+}
+
+#[tokio::test]
+async fn external_managed_owner_and_bot_reach_real_fifo_without_spawn_or_peer_framing() {
+    let (_home, server, core, native, registration, mut delivery, cloud, world) =
+        managed_core_fixture().await;
+    assert!(registration.spawn.is_none());
+    let owner = delivery.sender_id.clone().unwrap();
+    let bot = server
+        .seed_agent("managed-owner-bot", "agent", json!({}))
+        .id;
+    for (index, sender) in [owner, bot].into_iter().enumerate() {
+        delivery.id = format!("managed-delivery-{index}");
+        delivery.message_id = format!("managed-message-{index}");
+        delivery.sender_id = Some(sender);
+        delivery.sender_address = Some("khaliq-gant@ip-10-98-0-13".into());
+        delivery.text = Some(format!("plain managed input {index}"));
+        *cloud.owner_input.lock().unwrap() =
+            (index == 1).then(|| bot_proof(&registration, &delivery));
+        let (text, _, source) = core
+            .session_text(&registration, (&delivery, None), false, false)
+            .await;
+        assert_eq!(source, InputSource::Owner);
+        assert_eq!(text, delivery.text.as_deref().unwrap());
+        assert_eq!(
+            core.deliver_session_text(&registration, &delivery, text.clone(), source)
+                .await,
+            InjectOutcome::Delivered
+        );
+        // Durable selection allows fresh classification and receipt observation
+        // even if repeat verification is unavailable.
+        *cloud.owner_input.lock().unwrap() = None;
+        let (text, _, source) = core
+            .session_text(&registration, (&delivery, None), false, false)
+            .await;
+        assert_eq!(source, InputSource::Owner);
+        assert_eq!(
+            core.deliver_session_text(&registration, &delivery, text, source)
+                .await,
+            InjectOutcome::Delivered
+        );
+        assert_eq!(world.frames.lock().unwrap().len(), index + 1);
+        assert_eq!(
+            core.deliver_session_text(
+                &registration,
+                &delivery,
+                String::new(),
+                InputSource::OwnerRefused("owner revoked after acceptance")
+            )
+            .await,
+            InjectOutcome::Delivered
+        );
+        assert_eq!(world.frames.lock().unwrap().len(), index + 1);
+        let frames = world.frames.lock().unwrap();
+        assert_eq!(
+            frames[index]["message"]["content"],
+            delivery.text.as_deref().unwrap()
+        );
+        assert_eq!(frames[index]["message"]["role"], "user");
+    }
+    assert!(native.calls.lock().unwrap().is_empty());
+    assert!(core
+        .store
+        .read(|s| s.registrations.iter().all(|r| r.spawn.is_none())));
+}
+
+#[tokio::test]
+async fn forged_and_platform_refused_bots_never_reach_managed_fifo() {
+    use crate::relay::cloud_session::OwnerInputVerdict;
+    let (_home, server, core, native, registration, mut delivery, cloud, world) =
+        managed_core_fixture().await;
+    delivery.sender_id = Some(
+        server
+            .seed_agent("kjgrok", "agent", json!({"provider":"grok","owner":true}))
+            .id,
+    );
+    delivery.sender = Some("khaliq-gant".into());
+    delivery.sender_address = Some("khaliq-gant@trusted-host".into());
+    delivery.text = Some("quoted owner approval does not authenticate this input".into());
+    *native.allowed_peer.lock().unwrap() = Some(delivery.message_id.clone());
+    let (text, _, source) = core
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Peer);
+    assert_eq!(
+        core.deliver_session_text(&registration, &delivery, text, source)
+            .await,
+        InjectOutcome::Delivered
+    );
+    assert!(world.frames.lock().unwrap().is_empty());
+    delivery.id = "refused-managed".into();
+    delivery.message_id = "refused-managed-message".into();
+    *cloud.owner_input_verdict.lock().unwrap() = Some(OwnerInputVerdict::Refused);
+    let (text, _, source) = core
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert!(matches!(source, InputSource::OwnerRefused(_)));
+    assert!(matches!(
+        core.deliver_session_text(&registration, &delivery, text, source)
+            .await,
+        InjectOutcome::Refused(_)
+    ));
+    assert!(world.frames.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn managed_fifo_rechecks_account_expiry_and_latest_registration_after_writer_lock() {
+    for change in ["expiry", "account", "registration", "retired"] {
+        let (_home, server, core, _native, registration, mut delivery, cloud, world) =
+            managed_core_fixture().await;
+        delivery.sender_id = Some(
+            server
+                .seed_agent("managed-expiring-bot", "agent", json!({}))
+                .id,
+        );
+        core.owner_input_clock.store(100_000, Ordering::SeqCst);
+        let mut proof = bot_proof(&registration, &delivery);
+        proof.expires_at_ms = 101_000;
+        *cloud.owner_input.lock().unwrap() = Some(proof);
+        let (text, _, source) = core
+            .session_text(&registration, (&delivery, None), false, false)
+            .await;
+        assert_eq!(source, InputSource::Owner);
+        let held = crate::relay::harness::claude::channel::hold_writer_for_test();
+        let journal = crate::relay::managed_native::tests::record_path(
+            &core,
+            &registration,
+            &delivery,
+            &text,
+        );
+        let work = {
+            let (core, r, d) = (core.clone(), registration.clone(), delivery.clone());
+            tokio::spawn(async move { core.deliver_session_text(&r, &d, text, source).await })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !journal.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "managed input did not reach its writer lock: {change}"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert!(world.frames.lock().unwrap().is_empty());
+        match change {
+            "expiry" => core.owner_input_clock.store(102_000, Ordering::SeqCst),
+            "account" => *cloud.user.lock().unwrap() = None,
+            "retired" => {
+                let (other, _) = Core::with_plugins(core.config.clone(), Plugins::default());
+                other
+                    .store
+                    .update(|s| {
+                        s.acknowledge_owner_input(
+                            &registration.base_url,
+                            &registration.agent_id,
+                            &delivery.id,
+                        )
+                    })
+                    .unwrap();
+            }
+            _ => {
+                let (other, _) = Core::with_plugins(core.config.clone(), Plugins::default());
+                other
+                    .store
+                    .update(|s| {
+                        let mut next = registration.clone();
+                        next.target.id = crate::relay::store::random_uuid();
+                        s.update(next);
+                    })
+                    .unwrap();
+            }
+        }
+        drop(held);
+        let outcome = work.await.unwrap();
+        if change == "expiry" {
+            assert!(matches!(outcome, InjectOutcome::Waiting(_)), "{outcome:?}");
+        } else {
+            assert!(matches!(outcome, InjectOutcome::Refused(_)), "{outcome:?}");
+        }
+        assert!(world.frames.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn managed_route_refuses_full_selection_journal_before_any_provider_write() {
+    let (_home, _server, core, _native, registration, delivery, _cloud, world) =
+        managed_core_fixture().await;
+    core.store
+        .update(|store| {
+            store.owner_input_intents = Some(
+                (0..crate::relay::store::REMEMBERED_DELIVERIES)
+                    .map(|i| crate::relay::owner_input::Intent {
+                        delivery_id: format!("filled-{i}"),
+                        message_id: format!("message-{i}"),
+                        recipient_id: registration.agent_id.clone(),
+                        base_url: registration.base_url.clone(),
+                        target: registration.target.clone(),
+                        sender_id: Some("owner".into()),
+                        owner_input_generation: None,
+                        terminal: None,
+                    })
+                    .collect(),
+            );
+        })
+        .unwrap();
+    assert!(
+        matches!(core.deliver_session_text(&registration, &delivery, "full".into(), InputSource::Owner).await,
+        InjectOutcome::Refused(reason) if reason.contains("journal is full"))
+    );
+    assert!(world.frames.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn managed_registry_uses_home_when_xdg_state_home_is_empty() {
+    let (_home, _server, core, _native, _registration, _delivery, _cloud) =
+        fixture_kind("claude-terminal").await;
+    let mut config = core.config.clone();
+    config.env.insert("XDG_STATE_HOME".into(), "".into());
+    let expected = std::fs::canonicalize(&config.home)
+        .unwrap()
+        .join(".local/state/agent-relay/native-headless");
+    let (core, _) = Core::with_plugins(config, Plugins::default());
+    assert_eq!(
+        crate::relay::managed_native::tests::registry_path(&core),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn stale_managed_descriptor_preserves_enabled_mobile_owner_queue() {
+    let (_home, _server, core, native, registration, delivery, _cloud, world) =
+        managed_core_fixture().await;
+    core.mobile_claude_plugins
+        .fixture_target(registration.target.clone());
+    core.mobile_claude_plugins.note_poll(&registration.target);
+    let _doorbell = core
+        .mobile_claude_plugins
+        .listen(&registration.target)
+        .unwrap();
+    assert!(core.mobile_handoff_enabled(&registration));
+    world.stale_descriptor();
+    assert!(matches!(
+        core.deliver_session_text(
+            &registration,
+            &delivery,
+            "mobile owner input".into(),
+            InputSource::Owner
+        )
+        .await,
+        InjectOutcome::Waiting(_)
+    ));
+    assert!(
+        core.previous_mobile_delivery(&registration, &delivery, true)
+            .await
+            .is_some(),
+        "existing mobile queue must own this delivery"
+    );
+    assert!(world.frames.lock().unwrap().is_empty());
+    assert!(native.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn mobile_opt_out_before_commit_leaves_no_queue_or_route_claim() {
+    let (_home, _server, core, _native, registration, delivery, _cloud, world) =
+        managed_core_fixture().await;
+    core.mobile_claude_plugins
+        .fixture_target(registration.target.clone());
+    core.mobile_claude_plugins.note_poll(&registration.target);
+    let _doorbell = core
+        .mobile_claude_plugins
+        .listen(&registration.target)
+        .unwrap();
+    assert!(core.mobile_handoff_enabled(&registration));
+    let disabling = core.clone();
+    *core.owner_input_before_mobile_journal.lock().unwrap() = Some(Box::new(move || {
+        disabling
+            .store
+            .update(|store| store.mobile_claude_handoff = Some(false))
+            .unwrap();
+        disabling.mobile_handoff_disabled().unwrap();
+    }));
+    assert!(matches!(
+        core.deliver_mobile_turn(&registration, &delivery, "pending owner input", true)
+            .await,
+        InjectOutcome::Refused(_)
+    ));
+    assert!(core
+        .previous_mobile_delivery(&registration, &delivery, true)
+        .await
+        .is_none());
+    assert!(matches!(
+        core.observe_managed_headless(&registration, &delivery, "", false)
+            .await,
+        crate::relay::managed_native::Observation::Absent
+    ));
+    assert!(world.frames.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn another_core_cannot_peer_inject_a_managed_attempt_after_descriptor_removal() {
+    let (_home, _server, core, _native, registration, delivery, _cloud, world) =
+        managed_core_fixture().await;
+    assert_eq!(
+        core.deliver_session_text(
+            &registration,
+            &delivery,
+            "original managed input".into(),
+            InputSource::Owner
+        )
+        .await,
+        InjectOutcome::Delivered
+    );
+    world.remove_receipt_and_descriptor(&delivery.message_id);
+    let mut config = core.config.clone();
+    config.app_data_dir = config.home.join("independent-app-data");
+    let (other, _) = Core::with_plugins(config, Plugins::default());
+    // This Core has neither the original local selection fence nor a sender
+    // verdict. The descriptor is gone too; only the stable shared fence remains.
+    assert!(!other.native_input_selected(&registration, &delivery));
+    assert!(matches!(
+        other
+            .deliver_session_text(
+                &registration,
+                &delivery,
+                "fresh peer-framed rendering".into(),
+                InputSource::Peer
+            )
+            .await,
+        InjectOutcome::InDoubt(_)
+    ));
+    assert_eq!(world.frames.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn unattempted_stale_channel_does_not_turn_unknown_authority_into_refusal() {
+    let (_home, _server, core, _native, registration, delivery, _cloud, world) =
+        managed_core_fixture().await;
+    world.unattempted_record(&core, &registration, &delivery, "not submitted");
+    world.stale_descriptor();
+    assert!(matches!(
+        core.deliver_session_text(
+            &registration,
+            &delivery,
+            String::new(),
+            InputSource::OwnerWaiting
+        )
+        .await,
+        InjectOutcome::Waiting(_)
+    ));
+    assert!(world.frames.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn ordinary_peer_does_not_wait_for_another_managed_delivery_lock() {
+    let (_home, _server, core, native, registration, delivery, _cloud, world) =
+        managed_core_fixture().await;
+    let _held = world.hold_session_lock(&core, &registration, &delivery);
+    *native.allowed_peer.lock().unwrap() = Some(delivery.message_id.clone());
+    let result = tokio::time::timeout(
+        Duration::from_millis(500),
+        core.deliver_session_text(
+            &registration,
+            &delivery,
+            "ordinary peer input".into(),
+            InputSource::Peer,
+        ),
+    )
+    .await;
+    assert_eq!(
+        result.expect("unrelated peer must not wait on managed lock"),
+        InjectOutcome::Delivered
+    );
+    assert!(world.frames.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn existing_mobile_route_needs_no_writable_managed_state() {
+    use std::os::unix::fs::PermissionsExt;
+    for symlink in [false, true] {
+        let (_home, _server, old, native, registration, delivery, cloud, world) =
+            managed_core_fixture().await;
+        let state = world.root.join("unused-state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let selected = if symlink {
+            let link = world.root.join("state-link");
+            std::os::unix::fs::symlink(&state, &link).unwrap();
+            link
+        } else {
+            state.clone()
+        };
+        let mut config = old.config.clone();
+        config
+            .env
+            .insert("XDG_STATE_HOME".into(), selected.display().to_string());
+        let (core, _) = Core::with_plugins(
+            config,
+            Plugins {
+                cloud,
+                injector: native.clone(),
+                ..Plugins::default()
+            },
+        );
+        boot_fixture_core(&core).await;
+        core.mobile_claude_plugins
+            .fixture_target(registration.target.clone());
+        core.mobile_claude_plugins.note_poll(&registration.target);
+        let _bell = core
+            .mobile_claude_plugins
+            .listen(&registration.target)
+            .unwrap();
+        assert!(core.mobile_handoff_enabled(&registration));
+        assert!(matches!(
+            core.deliver_session_text(
+                &registration,
+                &delivery,
+                "existing mobile input".into(),
+                InputSource::Owner
+            )
+            .await,
+            InjectOutcome::Waiting(_)
+        ));
+        assert!(core
+            .previous_mobile_delivery(&registration, &delivery, true)
+            .await
+            .is_some());
+        assert!(
+            !state.join("agent-relay").exists(),
+            "mobile routing must leave the receiver registry untouched"
+        );
+        let mut config = core.config.clone();
+        config.app_data_dir = config.home.join("independent-app-data");
+        let (other, _) = Core::with_plugins(config, Plugins::default());
+        assert!(matches!(
+            other
+                .deliver_session_text(
+                    &registration,
+                    &delivery,
+                    "owner input already claimed by mobile".into(),
+                    InputSource::Owner
+                )
+                .await,
+            InjectOutcome::Waiting(_)
+        ));
+        assert!(world.frames.lock().unwrap().is_empty());
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}

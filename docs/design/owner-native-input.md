@@ -133,14 +133,26 @@ unsupported owner route refuses promptly, allowing later peer DMs to proceed.
 
 ## External headless receivers
 
-An external `layered-agents/kit/headless.py` registration currently has no
-native adapter in Core. It reports unsupported native owner input. Its private task
-socket's `sender` label is not authentication, and Core must not submit an
-owner message through that delegated-task operation. The receiving
-maintainer must add an authenticated, exact-session admission route that
-retains its durable queue, serialized stdin writes and in-doubt handling.
-That companion work and a live operator round trip remain integration
-requirements; this Core change does not publish or deploy them.
+An external managed Claude registration can expose the private, exact-session
+FIFO and durable provider receipts described in
+[Managed native headless input](managed-native-headless.md). Core discovers
+that channel independently of spawn enablement, without fabricating a spawn
+record. The descriptor identifies a local transport; authenticated owner or
+owner-bot verification still decides whether input may enter it. Peers keep
+their existing route.
+
+Core rechecks admission after the writer lock and before any byte. A matching
+provider receipt proves acceptance; FIFO acceptance alone does not. Missing
+or uncertain receipts after a possible write never replay through another
+route. Without a selected managed hand-over, existing native routing remains
+available: a listening Claude mobile plugin with handoff enabled can still
+enqueue the owner turn. The native-route refusal
+(`InjectOutcome::Refused` with an unsupported-session reason) is returned only
+when no other native route is available; it is distinct from the adapter's
+`OwnerInputVerdict::Unsupported`. Prior or uncertain managed attempts never fall through. The task socket's sender label is not
+authentication. Receiver installation, reviewed release pins and a live
+operator round trip remain integration requirements; this source change
+publishes or deploys none of them.
 
 Regression fixtures distinguish synthetic platform verdicts from live
 evidence. They cover EC2 and desktop addresses, trusted and forged bots,

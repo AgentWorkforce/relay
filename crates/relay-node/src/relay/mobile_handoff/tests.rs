@@ -549,6 +549,7 @@ async fn mobile_owner_roundtrip_preserves_authority_and_idle_poll_is_local() {
     );
     let mut stale_owner = delivery.clone();
     stale_owner.id = "queued-before-owner-mismatch".into();
+    stale_owner.message_id = "message-before-owner-mismatch".into();
     assert!(matches!(
         core.deliver_mobile_owner(&registration, &stale_owner, "Original owner request")
             .await,
@@ -568,6 +569,7 @@ async fn mobile_owner_roundtrip_preserves_authority_and_idle_poll_is_local() {
 
     let mut alias_delivery = delivery.clone();
     alias_delivery.id = "new-alias-delivery".into();
+    alias_delivery.message_id = "new-alias-message".into();
     assert!(core.owner_native_turn(&alias_view, &alias_delivery).await);
     assert!(matches!(
         core.deliver_mobile_owner(&alias_view, &alias_delivery, "Continue through alias")
@@ -713,6 +715,7 @@ async fn mobile_owner_roundtrip_preserves_authority_and_idle_poll_is_local() {
     );
     let mut fresh_delivery = delivery.clone();
     fresh_delivery.id = "after-login-reshared".into();
+    fresh_delivery.message_id = "message-after-login-reshared".into();
     assert!(matches!(
         core.deliver_mobile_owner(&alias_view, &fresh_delivery, "A newly authorized turn")
             .await,
@@ -733,6 +736,7 @@ async fn mobile_owner_roundtrip_preserves_authority_and_idle_poll_is_local() {
         .starts_with("mobile-answer-"));
     let mut opt_out_delivery = delivery.clone();
     opt_out_delivery.id = "opt-out-while-suspended".into();
+    opt_out_delivery.message_id = "message-before-opt-out".into();
     assert!(matches!(
         core.deliver_mobile_owner(&alias_view, &opt_out_delivery, "Queued before opt-out")
             .await,
