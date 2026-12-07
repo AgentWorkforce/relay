@@ -73,3 +73,128 @@ pub fn send(
         "Waiting for this Antigravity conversation's next invocation or waiting stop hook.".into(),
     )
 }
+
+/// A message of a conversation claimed for the conversation's own input (a
+/// spawned `agy`'s stream-json stdin, `harness::agy`) before it is written
+/// there, so no hook of that conversation hands it over as well.
+pub struct InputClaim {
+    claim_id: String,
+    probe: crate::relay::codex::turn_hook::ProbeClaim,
+}
+
+/// Why a message may not be written to its conversation's input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputTaken {
+    /// A hook took it; that route (`send`) answers for it.
+    Hook,
+    /// It was claimed for the input before, by an attempt that may have
+    /// written it (a core that stopped before recording the outcome).
+    Claimed,
+    /// The claim could not be written, so nothing may hand it over yet.
+    Unrecorded,
+}
+
+/// Claims `message_id` of conversation `sid` for its own input, as `send`
+/// keys it. Only a new claim may be written: one an earlier attempt left
+/// may already be on the input, and writing it again would repeat the turn.
+pub fn claim_input(
+    config: &AntigravityConfig,
+    sid: &str,
+    message_id: &str,
+) -> Result<InputClaim, InputTaken> {
+    use crate::relay::codex::turn_hook::Taken;
+    if config.prepare().is_err() {
+        return Err(InputTaken::Unrecorded);
+    }
+    let claim_id = format!("{sid}:{message_id}");
+    // An earlier attempt's release that could not be recorded is finished
+    // first: claiming again would make its token stale.
+    {
+        let mut pending = config
+            .input_releases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(probe) = pending.get(&claim_id) {
+            config
+                .inbox
+                .release_probe(&claim_id, probe)
+                .map_err(|_| InputTaken::Unrecorded)?;
+        }
+        config
+            .inbox
+            .retry_probe_release(&claim_id)
+            .map_err(|_| InputTaken::Unrecorded)?;
+        pending.remove(&claim_id);
+    }
+    match config.inbox.claim_elsewhere(&claim_id) {
+        Ok(probe) if probe.fresh() => Ok(InputClaim { claim_id, probe }),
+        Ok(_) => Err(InputTaken::Claimed),
+        Err(Taken::Hook { .. }) => Err(InputTaken::Hook),
+        Err(Taken::Unrecorded) => Err(InputTaken::Unrecorded),
+    }
+}
+
+/// Gives back a claim whose message was never written, so a later attempt
+/// may take any route again. A release that cannot be recorded now is
+/// kept and finished before the message is next claimed.
+pub fn release_input(config: &AntigravityConfig, claim: InputClaim) {
+    if config
+        .inbox
+        .release_probe(&claim.claim_id, &claim.probe)
+        .is_err()
+    {
+        config
+            .input_releases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(claim.claim_id, claim.probe);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SID: &str = "15c782ea-728f-47c9-be33-722f414b9f5b";
+
+    fn open(home: &std::path::Path) -> AntigravityConfig {
+        AntigravityConfig::from_env(&|_| None, home)
+    }
+
+    #[test]
+    fn a_message_claimed_for_the_input_before_is_never_written_again() {
+        let home = tempfile::tempdir().unwrap();
+        let config = open(home.path());
+        let claim = claim_input(&config, SID, "m1").expect("a new claim");
+        // Written, and the core stopped before recording it: a retry, here
+        // or in a new core, must not repeat the turn.
+        drop(claim);
+        assert_eq!(
+            claim_input(&config, SID, "m1").err(),
+            Some(InputTaken::Claimed)
+        );
+        let restarted = open(home.path());
+        assert_eq!(
+            claim_input(&restarted, SID, "m1").err(),
+            Some(InputTaken::Claimed)
+        );
+    }
+
+    #[test]
+    fn a_released_claim_may_be_taken_again_even_once_its_release_failed() {
+        let home = tempfile::tempdir().unwrap();
+        let config = open(home.path());
+        let claim = claim_input(&config, SID, "m1").unwrap();
+        release_input(&config, claim);
+        let claim = claim_input(&config, SID, "m1").expect("released, so new");
+        // A release that cannot be written is kept and finished first.
+        config.inbox.fail_journal_writes(true);
+        release_input(&config, claim);
+        assert_eq!(
+            claim_input(&config, SID, "m1").err(),
+            Some(InputTaken::Unrecorded)
+        );
+        config.inbox.fail_journal_writes(false);
+        assert!(claim_input(&config, SID, "m1").is_ok());
+    }
+}
