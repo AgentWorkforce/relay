@@ -269,6 +269,15 @@ impl Core {
         if let Some(hook) = self.delivery_state().before_pin.take() {
             hook();
         }
+        // Queue-read credit acquires the store before delivery state. Keep
+        // the native lookup outside the pin lock. Hand-over checks it again
+        // after reloading the store, before submitting the saved prompt.
+        if original
+            .iter()
+            .any(|post| self.native_input_selected(registration, post))
+        {
+            return original;
+        }
         #[cfg(test)]
         let between = self.delivery_state().between_check_and_pin.take();
         // The pin is the hand-over: once saved, every retry hands this batch
@@ -278,11 +287,7 @@ impl Core {
         // now covers a post, nothing is pinned and the batch goes back to be
         // handled post by post.
         let saved = self.with_pins(|pins| {
-            if self.batch_held(registration, &original)
-                || original
-                    .iter()
-                    .any(|post| self.native_input_selected(registration, post))
-            {
+            if self.batch_held(registration, &original) {
                 return Ok(false);
             }
             #[cfg(test)]
