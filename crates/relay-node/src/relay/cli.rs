@@ -983,6 +983,19 @@ fn socket_response_with(
     timeout: Duration,
     headers: &[(&str, &str)],
 ) -> Result<(u16, Vec<u8>)> {
+    socket_response_with_peer(socket, method, path, body, timeout, headers)
+        .map(|(status, body, _)| (status, body))
+}
+
+/// Returns the peer verified on this exchange for callers that need its PID.
+pub(crate) fn socket_response_with_peer(
+    socket: &Path,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    timeout: Duration,
+    headers: &[(&str, &str)],
+) -> Result<(u16, Vec<u8>, crate::relay::peer::PeerCredentials)> {
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| timeout_error(method, path, timeout))?;
@@ -1000,12 +1013,13 @@ fn socket_response_with(
             SafeError("Agent Relay's session socket is unavailable.".into())
         }
     })?;
-    if stream.peer_credentials().map(|peer| peer.uid).ok() != Some(current_uid()) {
-        return Err(SafeError(
-            "The session socket is not served by your own Agent Relay core.".into(),
-        )
-        .into());
-    }
+    let peer = stream
+        .peer_credentials()
+        .ok()
+        .filter(|peer| peer.uid == current_uid())
+        .ok_or_else(|| {
+            SafeError("The session socket is not served by your own Agent Relay core.".into())
+        })?;
     let content_type = if matches!(
         path,
         "/register"
@@ -1053,7 +1067,7 @@ fn socket_response_with(
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|status| status.parse::<u16>().ok())
         .ok_or_else(|| SafeError("The session socket returned an unreadable status.".into()))?;
-    Ok((status, response[split + 4..].to_vec()))
+    Ok((status, response[split + 4..].to_vec(), peer))
 }
 
 #[cfg(test)]
