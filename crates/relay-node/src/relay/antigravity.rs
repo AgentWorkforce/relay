@@ -8,9 +8,10 @@
 //!   conversations in `~/.gemini/antigravity-cli`.
 //!
 //! Passive history acquisition remains in RelayHistory's `antigravity` provider.
-use crate::relay::codex::turn_hook::TurnInbox;
+use crate::relay::codex::turn_hook::{ProbeClaim, TurnInbox};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 pub mod caller;
@@ -24,7 +25,7 @@ mod settings;
 #[cfg(test)]
 mod tests;
 
-pub use delivery::send;
+pub use delivery::{claim_input, release_input, send, InputClaim, InputTaken};
 pub use proof::Host;
 pub use receipts::final_answer;
 pub use sessions::{discover, hook_answer, session};
@@ -38,6 +39,9 @@ pub struct AntigravityConfig {
     pub cli_data_dir: PathBuf,
     pub config_dir: PathBuf,
     inbox: Arc<TurnInbox>,
+    /// Input claims (`claim_input`) whose release could not be recorded,
+    /// by claim id, retried before that message is claimed again.
+    input_releases: Arc<Mutex<HashMap<String, ProbeClaim>>>,
     helper: Arc<RwLock<PathBuf>>,
 }
 
@@ -71,6 +75,7 @@ impl AntigravityConfig {
             cli_data_dir,
             config_dir,
             inbox: Arc::new(TurnInbox::open(state.join("claims.json")).retain_claims()),
+            input_releases: Arc::default(),
             helper: Arc::new(RwLock::new(
                 std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-relay-node")),
             )),
