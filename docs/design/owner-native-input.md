@@ -32,6 +32,7 @@ native route. A bot verdict does not let a bot answer permission prompts
 as the person or redeem approval, deployment or release gates.
 
 The method returns the internal typed OwnerInputVerdict:
+
 - Verified(OwnerInputAttestation) requires the exact binding and valid expiry.
 - NotOwner means the authenticated platform proved no current or historical
   owner-bot root; a fresh message may use ordinary peer handling.
