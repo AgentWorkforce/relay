@@ -654,8 +654,9 @@ work waits on it; it keeps the returned request ID and polls it
 the request, and, if those tools are unavailable, reports that blocker
 instead of asking by DM. The Claude SessionStart preamble states it for
 `McpAccess::Declared` and, worded "if they are available"
-(`OWNER_RULE_IF_AVAILABLE`), for `McpAccess::Unknown`; Copilot's identity
-context states it too. A socket-only session (`McpAccess::SocketOnly`, Codex's
+(`OWNER_RULE_IF_AVAILABLE`), for `McpAccess::Unknown`. Claude chats waiting to
+join also get conditional guidance for use once they are on Relay. Copilot's
+identity context uses its current MCP access. A socket-only session (`McpAccess::SocketOnly`, Codex's
 preamble, the spawned-session socket instructions) has no owner inbox on the
 socket and is not told it, and no per-message reply hint carries it.
 

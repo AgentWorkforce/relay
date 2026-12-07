@@ -6103,6 +6103,8 @@ async fn setup_status_answers_with_no_account() {
 
 #[tokio::test]
 async fn copilot_verified_hook_gets_late_identity_once_and_only_core_registration_binding() {
+    use agent_relay_node::relay::hosted_mcp;
+
     let h = Harness::start().await;
     h.core.rediscover_workspace();
     let sid = "1069773c-0824-4fad-b7f9-d3dc3c4ed148";
@@ -6150,6 +6152,7 @@ async fn copilot_verified_hook_gets_late_identity_once_and_only_core_registratio
     let context = answer["additionalContext"].as_str().unwrap();
     assert!(context.contains("copilot-proof@"));
     assert!(context.contains("join_relay"));
+    assert!(context.contains(hosted_mcp::OWNER_RULE_IF_AVAILABLE));
     let expected = h.core.store.read(|s| {
         let r = s.registration_for(&chat.target).unwrap();
         format!("{}:{}", r.agent_id, r.registered_at)
@@ -6181,6 +6184,41 @@ async fn copilot_verified_hook_gets_late_identity_once_and_only_core_registratio
             .unwrap(),
         json!({})
     );
+    for (declared_mcp, owner_rule) in [
+        (hosted_mcp::SERVER_NAME, Some(hosted_mcp::OWNER_RULE)),
+        (hosted_mcp::NO_SERVER, None),
+    ] {
+        h.core
+            .store
+            .update(|store| {
+                let mut registration = store.registration_for(&chat.target).unwrap().clone();
+                registration.mcp = Some(declared_mcp.into());
+                store.update(registration);
+            })
+            .unwrap();
+        let answer = h
+            .call(4500, "POST", "/copilot/hook", body.clone())
+            .await
+            .unwrap();
+        let context = answer["additionalContext"].as_str().unwrap();
+        assert!(!context.contains(hosted_mcp::OWNER_RULE_IF_AVAILABLE));
+        if let Some(owner_rule) = owner_rule {
+            assert!(context.contains(owner_rule));
+        } else {
+            assert!(!context.contains("ask_owner_question"));
+        }
+        h.sessions
+            .10
+            .lock()
+            .unwrap()
+            .insert((sid.into(), context.trim_end().to_owned()));
+        assert_eq!(
+            h.call(4500, "POST", "/copilot/hook", body.clone())
+                .await
+                .unwrap(),
+            json!({})
+        );
+    }
     // A newly verified start must re-send identity for a resumed chat/runtime.
     h.sessions.10.lock().unwrap().clear();
     body["relayEvent"] = json!("start");

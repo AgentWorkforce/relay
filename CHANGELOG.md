@@ -5,11 +5,11 @@ All notable changes to Agent Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased - Minor]
 
 ### Changed
 
-- `agent-relay-node`: a Claude Code or Copilot session with the agent-relay MCP tools is now told at start to ask its owner for a decision only through the owner's Agent Relay inbox (`ask_owner_question` or `request_owner_approval`, blocking when work waits on it), to keep and poll the returned request ID, and never to repeat the request by DM; without those tools it reports the blocker instead of asking by DM. Socket-only sessions and reply hints are unchanged.
+- `agent-relay-node`: Claude Code and Copilot agents with Agent Relay MCP ask for decisions in the owner's inbox. They keep the request ID and poll for the result, avoiding duplicate DMs. Agents mark requests as blocking when work depends on the decision and report a blocker if the tools are unavailable.
 
 ### Fixed
 
