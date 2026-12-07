@@ -1,9 +1,7 @@
-//! Relay transport for a spawned Claude's own channel: the verified machine
-//! owner's native turns (`Core::owner_sent` admits a driven Claude), its
-//! permission requests relayed to that owner (and to the spawning agent when
-//! it may answer, `Core::approving_requester`, and to workspace leaders when
-//! they may, `Core::notify_leaders`), their replies, and what a
-//! message to a Claude that has ended comes to.
+//! Relay transport for a spawned Claude's own channel: native owner turns,
+//! approval and input requests, replies, and messages to a session that
+//! has ended. Permission requests use the shared requester and owner routing
+//! in `Core::send_approval`.
 
 use super::{direct_from, watching, who_may_answer_with, Leaders, OwnerReply, ReplyDecision};
 use crate::relay::client;

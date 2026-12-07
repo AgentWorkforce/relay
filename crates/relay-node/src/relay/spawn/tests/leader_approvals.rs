@@ -514,7 +514,10 @@ async fn a_leaders_standing_is_the_owners_within_the_machine_owners_limits() {
         .enumerate()
     {
         registration.spawn.as_mut().unwrap().approval_profile = Some(profile);
-        assert!(f.core.approving_requester(&registration).is_none());
+        assert_eq!(
+            f.core.approving_requester(&registration).is_some(),
+            profile == ApprovalProfile::FullAccess
+        );
         let notice = codex_request(THREAD, 332 + index as u64);
         let text = format!("deny {}", notice.reference);
         assert!(settled(
@@ -1210,7 +1213,8 @@ async fn the_owners_copy_keeps_its_text_when_the_setting_changes_between_tries()
     f.server
         .set_api_error("POST /v1/dm to=owner", Some((500, "unavailable")));
     const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd022";
-    let registration = f.spawned("codex", THREAD);
+    let mut registration = f.spawned("codex", THREAD);
+    registration.spawn.as_mut().unwrap().approval_profile = Some(ApprovalProfile::Interactive);
     let notice = codex_request(THREAD, 521);
     f.core
         .forward_to_owner(&registration, &f.token(), &notice)
@@ -1235,7 +1239,8 @@ async fn the_owners_copy_is_never_held_by_a_slow_or_failing_leader_lookup() {
     let f = fixture().await;
     f.set(Some(true), Some(false), None);
     const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd023";
-    let registration = f.spawned("codex", THREAD);
+    let mut registration = f.spawned("codex", THREAD);
+    registration.spawn.as_mut().unwrap().approval_profile = Some(ApprovalProfile::Interactive);
 
     // The list read held.
     f.core.leaders.age(crate::relay::leaders::REFRESH_AFTER);
