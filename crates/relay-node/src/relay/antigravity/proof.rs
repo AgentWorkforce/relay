@@ -325,10 +325,10 @@ pub fn is_antigravity_process(table: &dyn ProcessTable, pid: i32, uid: u32) -> b
 
 /// Conversation UUIDs the runtime `pid` holds open, verified against the
 /// current directory entry's inode birth time: its
-/// `<conversations>/<uuid>.db` files in its host's data folder, and for the
-/// CLI also its `presence/<uuid>.lock` files. The CLI closes a conversation's
-/// database after a while idle but holds its presence lock until the
-/// conversation is closed or the CLI exits.
+/// `<conversations>/<uuid>.db` files in its host's data folder, and its
+/// `presence/<uuid>.lock` files there. Both the CLI and the desktop app
+/// (2.38 on) close a conversation's database after a while idle but hold its
+/// presence lock until the conversation is closed or the runtime exits.
 pub fn held(
     config: &AntigravityConfig,
     table: &dyn ProcessTable,

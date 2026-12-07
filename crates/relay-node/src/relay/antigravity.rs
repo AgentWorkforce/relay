@@ -112,14 +112,12 @@ impl AntigravityConfig {
         self.data_dir_of(host).join("conversation_summaries.db")
     }
 
-    /// The folder of per-conversation presence locks: the CLI holds
+    /// The folder of per-conversation presence locks: a runtime holds
     /// `presence/<uuid>.lock` open for as long as a conversation is open in
-    /// it, idle or not. The desktop app keeps none.
+    /// it, idle or not. The CLI always has; the desktop app does from 2.38,
+    /// whose `language_server` also closes an idle conversation's database.
     pub fn presence_of(&self, host: Host) -> Option<PathBuf> {
-        match host {
-            Host::Desktop => None,
-            Host::Cli => Some(self.cli_data_dir.join("presence")),
-        }
+        Some(self.data_dir_of(host).join("presence"))
     }
 
     /// Which host's folder holds the conversation `sid`, for reads that have
