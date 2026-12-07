@@ -259,9 +259,14 @@ impl AgyAdapter {
                 Some(InjectOutcome::Retry(reason))
             }
             Err(SendError::Partial(reason)) => {
-                // Part of the line is in agy's input, unfinished: a later
-                // line would join it, so nothing more is written there.
-                mark_unfinished(&log);
+                // Unix: part of the line is in agy's input, unfinished, and
+                // a later line would join it, so nothing more is written
+                // there. Windows keeps the whole line with its writer, which
+                // finishes it before any later line or fails as the input
+                // closes (`platform::pipe::DeadlineWriter`): lines never mix.
+                if cfg!(unix) {
+                    mark_unfinished(&log);
+                }
                 Some(InjectOutcome::InDoubt(reason))
             }
             // Refused before any of the line was written: nothing reached agy.
