@@ -192,16 +192,13 @@ impl Core {
             }
         }
         #[cfg(unix)]
-        if matches!(
-            source,
-            InputSource::Owner | InputSource::OwnerWaiting | InputSource::OwnerRefused(_)
-        ) {
-            if let Some(outcome) = self
-                .observe_managed_headless(registration, delivery, &text)
-                .await
-            {
-                return outcome;
-            }
+        if let Some(outcome) = self
+            .observe_managed_headless(registration, delivery, &text)
+            .await
+        {
+            // The shared attempt can belong to another Core app-data dir;
+            // fresh classification here cannot turn it into peer input.
+            return outcome;
         }
         if let Some(reason) = blocked {
             let revoke = matches!(reason, InjectOutcome::Refused(_));

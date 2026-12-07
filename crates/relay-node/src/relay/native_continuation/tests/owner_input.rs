@@ -1532,3 +1532,38 @@ async fn stale_managed_descriptor_preserves_enabled_mobile_owner_queue() {
     assert!(world.frames.lock().unwrap().is_empty());
     assert!(native.calls.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn another_core_cannot_peer_inject_a_managed_attempt_after_descriptor_removal() {
+    let (_home, _server, core, _native, registration, delivery, _cloud, world) =
+        managed_core_fixture().await;
+    assert_eq!(
+        core.deliver_session_text(
+            &registration,
+            &delivery,
+            "original managed input".into(),
+            InputSource::Owner
+        )
+        .await,
+        InjectOutcome::Delivered
+    );
+    world.remove_receipt_and_descriptor(&delivery.message_id);
+    let mut config = core.config.clone();
+    config.app_data_dir = config.home.join("independent-app-data");
+    let (other, _) = Core::with_plugins(config, Plugins::default());
+    // This Core has neither the original local selection fence nor a sender
+    // verdict. The descriptor is gone too; only the stable shared fence remains.
+    assert!(!other.native_input_selected(&registration, &delivery));
+    assert!(matches!(
+        other
+            .deliver_session_text(
+                &registration,
+                &delivery,
+                "fresh peer-framed rendering".into(),
+                InputSource::Peer
+            )
+            .await,
+        InjectOutcome::InDoubt(_)
+    ));
+    assert_eq!(world.frames.lock().unwrap().len(), 1);
+}

@@ -38,5 +38,9 @@ run under the shared aw-heavy queue:
 PR2366 review repair adds deterministic preparation-failure, descriptor-removal
 across app directories, changed attachment rendering, runtime-instance receipt,
 first-byte admission, retirement, full-journal and directory-sync regressions.
-The repair results will be recorded before publication. A reviewed release
+Review repair 867ac54c4 passed 146 focused tests (59 native/admission, 21
+transport, 28 delivery, 38 Claude) and both all-target compile checks. A final
+regression additionally checks a fresh peer classification in another Core
+after descriptor/receipt removal; the stable shared attempt must prevent a
+second injection. Final results are attached to PR2366. A reviewed release
 pair and live human/bot acceptance remain integration work owned by Root.

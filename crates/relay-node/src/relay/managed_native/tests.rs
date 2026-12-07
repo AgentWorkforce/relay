@@ -190,6 +190,11 @@ impl World {
         )
         .unwrap();
     }
+    pub(crate) fn remove_receipt_and_descriptor(&self, message_id: &str) {
+        let uuid = MessageRef::native_uuid(&MessageRef::of(message_id));
+        std::fs::remove_file(self.descriptor.receipts.join(format!("{uuid}.json"))).unwrap();
+        std::fs::remove_file(self.paths.descriptor(SID)).unwrap();
+    }
     fn input(&self, id: &str, text: &str) -> Input {
         let r: Registration = serde_json::from_value(json!({"name":"worker","agentID":"recipient",
             "target":{"kind":"claude-terminal","id":SID},"baseURL":"https://relay.test",
