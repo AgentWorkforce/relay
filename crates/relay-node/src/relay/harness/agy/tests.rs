@@ -418,7 +418,7 @@ while IFS= read -r line; do
   printf '%s\n' "$line" >> input
   [ "$n" = 1 ] && printf '{"event":"init","conversation_id":"%s","init":{"cwd":"%s"}}\n' "$sid" "$PWD"
   printf '{"event":"step_update","step_update":{"conversation_id":"%s","step_index":0,"state":"DONE","step_type":"user_input"}}\n' "$sid"
-  case "$line" in *hold*) while [ ! -e release ]; do sleep 0.05; done ;; esac
+  case "$line" in *hold*) i=0; while [ ! -e release ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i+1)); done ;; esac
   printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"turn %s"}}\n' "$sid" "$n"
 done
 "#;
@@ -634,15 +634,13 @@ done
         // written there, so no message joins it.
         let name = format!("agy-{LAUNCH}");
         wait_for("the second turn's result", || spawned.agy.idle(&name));
-        let log = channel::log_path(&spawned.agy.logs, &name);
-        unfinished().insert(log.clone());
+        mark_unfinished(&channel::log_path(&spawned.agy.logs, &name));
         assert_eq!(
             spawned
                 .agy
                 .deliver_checked(&target, &owner("m3", "later"), &|| true),
             None
         );
-        unfinished().remove(&log);
         assert_eq!(inputs(&spawned.workspace).len(), 2);
         spawned.agy.stop(&target, Some(&process));
         wait_for("agy to end", || !spawned.agy.alive(&target, Some(&process)));
@@ -662,7 +660,14 @@ done
             .unwrap();
         let pid = child.id() as i32;
         let process = SpawnedProcess::of(table.process(pid).expect("its process"));
-        assert_eq!(agy.find(&intent(Some(LAUNCH), Some(process))), None);
+        // Begun just now: it is given the rest of its launch deadline.
+        let begun = Intent {
+            created_ms: crate::relay::state::now_ms(),
+            ..intent(Some(LAUNCH), Some(process))
+        };
+        let asked = Instant::now();
+        assert_eq!(agy.find(&begun), None);
+        assert!(asked.elapsed() >= Duration::from_millis(200));
         wait_for("it to be stopped", || child.try_wait().unwrap().is_some());
     }
 

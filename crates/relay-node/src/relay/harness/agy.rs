@@ -46,7 +46,7 @@ use crate::relay::spawn::observe::{read_tail, Watched};
 use crate::relay::state::{ProcessLiveness, WorkState};
 use crate::relay::store::{is_uuid, SessionKind, Target};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -261,7 +261,7 @@ impl AgyAdapter {
             Err(SendError::Partial(reason)) => {
                 // Part of the line is in agy's input, unfinished: a later
                 // line would join it, so nothing more is written there.
-                unfinished().insert(log);
+                mark_unfinished(&log);
                 Some(InjectOutcome::InDoubt(reason))
             }
             // Refused before any of the line was written: nothing reached agy.
@@ -342,6 +342,13 @@ impl SpawnFacet for AgyAdapter {
                 "the Antigravity CLI (agy) is not installed on this computer".into(),
             ));
         };
+        // Checked again as it is run: the file found at start may have
+        // changed since.
+        if !owned_safely(&executable) {
+            return Err(LaunchError::Unavailable(
+                "the Antigravity CLI (agy) can be changed by another user, so it is not run".into(),
+            ));
+        }
         if !safe_id(&launch.session_id) {
             return Err(LaunchError::Failed(
                 "the spawn's session id is not usable".into(),
@@ -421,8 +428,9 @@ impl SpawnFacet for AgyAdapter {
     }
 
     /// By the conversation its output names. A launch the restart caught
-    /// before agy named one is given until the launch's own deadline to name
-    /// it; one that never does is stopped and not found, since its
+    /// before agy named one is given what is left of its own deadline
+    /// (`ready_timeout` from when the spawn began, `Intent::created_ms`) to
+    /// name it; one that never does is stopped and not found, since its
     /// placeholder target (`Antigravity/<launch>`) is never the chat's and
     /// would keep messages from ever reaching it.
     fn find(&self, intent: &Intent) -> Option<(Target, Option<SpawnedProcess>)> {
@@ -432,7 +440,13 @@ impl SpawnFacet for AgyAdapter {
                 process.is(self.table.process(process.pid)) && !self.table.zombie(process.pid)
             })
         };
-        let deadline = Instant::now() + self.ready_timeout;
+        let spent = crate::relay::state::now_ms().saturating_sub(intent.created_ms);
+        let left = self
+            .ready_timeout
+            .saturating_sub(Duration::from_millis(u64::try_from(spent).unwrap_or(0)));
+        // A start time in the future is not trusted to extend the wait.
+        let left = if spent < 0 { Duration::ZERO } else { left };
+        let deadline = Instant::now() + left;
         let sid = loop {
             // Whether it runs is asked before the log is read, so what it
             // wrote before ending still counts.
@@ -519,7 +533,7 @@ impl AgyAdapter {
             return Some(InjectOutcome::Waiting("agy is not running".into()));
         }
         // An unfinished line is in its input: messages take the hooks.
-        if !self.idle(&name) || unfinished().contains(&channel::log_path(&self.logs, &name)) {
+        if !self.idle(&name) || unfinished(&channel::log_path(&self.logs, &name)) {
             return None;
         }
         self.submit(&target.id, &name, message, admit)
@@ -654,14 +668,17 @@ fn submitted() -> std::sync::MutexGuard<'static, HashMap<PathBuf, (u64, Instant)
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Per spawn's output log, the spawns whose input holds part of a line a
-/// write could not finish (`SendError::Partial`).
-fn unfinished() -> std::sync::MutexGuard<'static, HashSet<PathBuf>> {
-    static UNFINISHED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    UNFINISHED
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+/// Whether the spawn writing `log` has part of a line in its input that a
+/// write could not finish (`SendError::Partial`). Kept beside the log, so a
+/// restarted core that recovers the spawn knows it too, and never cleared:
+/// nothing can finish that line, and any later line would join it. Its
+/// messages go through agy's hooks instead, as while a turn runs.
+fn unfinished(log: &Path) -> bool {
+    log.with_extension("unfinished").exists()
+}
+
+fn mark_unfinished(log: &Path) {
+    let _ = std::fs::write(log.with_extension("unfinished"), b"");
 }
 
 /// Whether a turn written to `name`'s input has not shown up in its output
