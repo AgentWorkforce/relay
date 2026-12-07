@@ -1015,13 +1015,9 @@ impl Outbound {
 
     async fn connect_local_state(&self, pid: i32, uid: u32) -> Result<Value, OutboundError> {
         let session = self.identify(pid, uid).await?;
-        let active = self.core.connect_for(&session.target).is_some()
-            || self
-                .core
-                .connect
-                .lock()
-                .unwrap()
-                .has_join_attempt(&session.target);
+        let connect = self.core.connect.lock().unwrap();
+        let active = connect.sessions.contains_key(&session.target.key())
+            || connect.has_join_attempt(&session.target);
         Ok(json!({"active": active}))
     }
 

@@ -355,7 +355,7 @@ fn legacy_data_dir(
     home: &Path,
     env: &dyn Fn(&str) -> Option<String>,
     core: &crate::relay::process::CommandLine,
-) -> PathBuf {
+) -> Option<PathBuf> {
     use crate::relay::app_store;
     let core_env = |key: &str| {
         if core.environment.is_some() {
@@ -377,16 +377,26 @@ fn legacy_data_dir(
                 argument.strip_prefix("--app-data-dir=")
             }
         });
-    if let Some(dir) = explicit {
-        return app_store::resolve_data_dir(Some(Path::new(dir)), &core_env, home);
+    let explicit = explicit.map(Path::new);
+    if let Some(dir) = explicit.filter(|dir| dir.is_absolute()) {
+        return Some(dir.to_path_buf());
     }
-    socket
+    if let Some(dir) = socket
         .parent()
         .filter(|dir| dir.ends_with("run"))
         .and_then(Path::parent)
         .filter(|dir| dir.ends_with(app_store::APP_ID))
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| app_store::default_data_dir(&core_env, home))
+    {
+        return Some(dir.to_path_buf());
+    }
+    let opaque_runtime = socket
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name.to_string_lossy().starts_with("agent-relay"));
+    if opaque_runtime && (core.arguments.is_empty() || core.environment.is_none()) {
+        return None;
+    }
+    Some(app_store::resolve_data_dir(explicit, &core_env, home))
 }
 
 fn existing_socket(
@@ -419,18 +429,9 @@ fn existing_socket(
                     let core = pid
                         .map(|pid| processes.command_line(pid))
                         .unwrap_or_default();
-                    // An older core has no local-state route. If its runtime
-                    // socket hides the data path and the peer command line is
-                    // unavailable, do not allocate a second guest by guessing.
-                    let opaque_runtime = legacy
-                        .parent()
-                        .and_then(Path::file_name)
-                        .is_some_and(|name| name.to_string_lossy().starts_with("agent-relay"));
-                    ensure!(
-                        !opaque_runtime || !core.arguments.is_empty(),
-                        SafeError("Agent Relay Desktop has a Connect session at an unknown data path. Update Desktop or retry from its session; no new join was started.".into())
-                    );
-                    let data = legacy_data_dir(&legacy, home, env, &core);
+                    let data = legacy_data_dir(&legacy, home, env, &core).ok_or_else(|| {
+                        error("Agent Relay Desktop has a Connect session at an unknown data path. Update Desktop or retry from its session; no new join was started.")
+                    })?;
                     if has_connect_state(&data, &id)? {
                         return Ok(Some(legacy));
                     }
@@ -1268,6 +1269,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn old_desktop_with_unknown_runtime_data_path_does_not_allocate_a_guest() {
+        use crate::relay::process::{FakeProcess, FakeProcesses};
         use std::os::unix::net::UnixListener;
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let env = |_: &str| None;
@@ -1299,12 +1301,17 @@ mod tests {
                 ],
             );
         });
-        let failure = existing_socket(
-            home.path(),
-            &env,
-            &crate::relay::process::FakeProcesses::default(),
-        )
-        .unwrap_err();
+        let processes = FakeProcesses::default();
+        let pid = std::process::id() as i32;
+        processes.insert(
+            pid,
+            FakeProcess {
+                arguments: vec!["agent-relay-node".into(), "serve".into()],
+                ..FakeProcess::default()
+            },
+        );
+        processes.unreadable_environment.lock().unwrap().insert(pid);
+        let failure = existing_socket(home.path(), &env, &processes).unwrap_err();
         assert!(failure.to_string().contains("unknown data path"));
         server.join().unwrap();
     }
