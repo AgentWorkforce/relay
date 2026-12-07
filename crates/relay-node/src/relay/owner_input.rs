@@ -1017,15 +1017,19 @@ mod tests {
         assert!(live.add(registration, Secret::new("current")));
         let generation = &live.registrations[0].owner_input_generation;
         assert_ne!(generation, &pending.owner_input_generation);
-        for (ours, theirs) in [(&stale, &live), (&live, &stale)] {
-            let merged = Store::merged(&base, ours, theirs);
-            assert_eq!(&merged.registrations[0].owner_input_generation, generation);
-            assert_eq!(
-                merged.tokens[&live.registrations[0].name].expose(),
-                "current"
-            );
-            assert!(merged.owner_input_intents.as_ref().unwrap().is_empty());
-            assert!(pending.retired(merged.retired_owner_inputs.as_ref()));
+        let mut legacy = stale.clone();
+        legacy.registrations[0].owner_input_generation = None;
+        for stale in [&stale, &legacy] {
+            for (ours, theirs) in [(stale, &live), (&live, stale)] {
+                let merged = Store::merged(&base, ours, theirs);
+                assert_eq!(&merged.registrations[0].owner_input_generation, generation);
+                assert_eq!(
+                    merged.tokens[&live.registrations[0].name].expose(),
+                    "current"
+                );
+                assert!(merged.owner_input_intents.as_ref().unwrap().is_empty());
+                assert!(pending.retired(merged.retired_owner_inputs.as_ref()));
+            }
         }
     }
 

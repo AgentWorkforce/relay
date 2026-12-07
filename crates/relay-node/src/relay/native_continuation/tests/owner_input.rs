@@ -3,6 +3,40 @@ use super::*;
 use crate::relay::cloud_session::{OwnerInputAttestation, OwnerInputBinding};
 use crate::relay::delivery::session_text::InputSource;
 
+#[tokio::test]
+async fn existing_native_settlement_keeps_ownership_after_sender_denial() {
+    let (_home, _server, core, native, registration, delivery, _cloud) =
+        fixture_kind("codex").await;
+    let attempt = crate::relay::store::PendingNativeSettlement {
+        delivery_id: delivery.id.clone(),
+        recipient_id: registration.agent_id.clone(),
+        base_url: registration.base_url.clone(),
+        session_id: registration.target.id.clone(),
+        message_id: delivery.message_id.clone(),
+        acceptance: None,
+        confirmed: false,
+        ready_to_submit: false,
+    };
+    assert!(core
+        .store
+        .update(|store| store.record_native_settlement(attempt.clone()))
+        .unwrap());
+    let outcome = core
+        .deliver_session_text(
+            &registration,
+            &delivery,
+            String::new(),
+            InputSource::OwnerRefused("The owner binding changed."),
+        )
+        .await;
+    assert!(matches!(outcome, InjectOutcome::Waiting(_)));
+    assert_eq!(
+        core.native_settlement_reservation(&registration, &delivery.id),
+        Some(attempt)
+    );
+    assert!(native.calls.lock().unwrap().is_empty());
+}
+
 async fn boot_fixture_core(core: &Arc<Core>) {
     std::thread::scope(|scope| scope.spawn(|| core.rediscover_workspace()).join().unwrap());
     core.hub.update(|status| status.spawn = None);

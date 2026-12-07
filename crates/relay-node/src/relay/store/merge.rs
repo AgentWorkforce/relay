@@ -660,11 +660,18 @@ fn merge_agents(
             return selected;
         };
         let retired = |r: &Registration| {
+            // Older clients can omit the generation on a metadata edit.
+            // The baseline supplies it only for the same enrollment.
+            let generation = r.owner_input_generation.as_deref().or_else(|| {
+                (same_scope(r, &base.0) && r.registered_at == base.0.registered_at)
+                    .then_some(base.0.owner_input_generation.as_deref())
+                    .flatten()
+            });
             retired_owner_inputs.is_some_and(|keys| {
                 keys.contains(&crate::relay::owner_input::Intent::recipient_key(
                     &r.base_url,
                     &r.agent_id,
-                    r.owner_input_generation.as_deref(),
+                    generation,
                 ))
             })
         };
