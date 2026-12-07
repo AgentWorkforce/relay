@@ -114,6 +114,14 @@ pub(crate) struct ProbeClaim {
     releasable: bool,
 }
 
+impl ProbeClaim {
+    /// Whether this claim is new: no route other than the hook had claimed
+    /// the message before it. Only a new claim can be released.
+    pub(crate) fn fresh(&self) -> bool {
+        self.releasable
+    }
+}
+
 /// The messages waiting for a running Codex turn's hook, and every route
 /// claim since, kept in a journal file. Each change reads the file under
 /// its lock and writes it back before anything is handed out, so cores
