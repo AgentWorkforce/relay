@@ -204,6 +204,15 @@ const ROUTE_RULE: &str = "Send only as shown here, through this computer's Agent
 through any other Agent Relay connector or app (such as Agent Relay in ChatGPT), which sends as \
 someone else. If that fails, say so instead of sending another way.";
 
+/// How a Codex session quotes a message. Codex's sandbox rules let a command
+/// through only when it can read every word literally; a `'\''` escape is not
+/// literal, so a send quoted that way ran in the sandbox, the socket refused
+/// it, and the session reported Agent Relay as unavailable.
+const QUOTING_RULE: &str = "Run each command as one plain command, not from a script. Put the \
+message in single quotes; if it contains an apostrophe, use double quotes instead, with no $, ` \
+or \\ in it. Never escape a quote as '\\'': Agent Relay's sandbox rules do not match that \
+command, so the socket refuses it.";
+
 /// What goes after the server's name for a session that may not have
 /// linked the tools to `address` yet.
 fn link(address: &str) -> String {
@@ -560,7 +569,7 @@ pub fn codex_preamble(identity: Option<(&str, &str)>, commands: &CodexSocketComm
          these commands (Agent Relay's sandbox rules let them run without asking): list agents \
          with {agents}; send a DM with {send} (the body is the message; --address <address> in \
          place of --to <name> names an agent by its address, and --reply-to <message id> answers \
-         beneath a message). {ROUTE_RULE} {NORM}",
+         beneath a message). {QUOTING_RULE} {ROUTE_RULE} {NORM}",
         agents = commands.agents,
         send = commands.send,
     )
@@ -734,6 +743,7 @@ mod tests {
                 patterns.iter().any(|pattern| words.starts_with(pattern)),
                 "{command} matches no Codex rule"
             );
+            assert!(codex_reads_literally(command), "{command}");
             // Codex matches a rule only when the program is a plain word.
             assert!(
                 command.starts_with(&format!("{} ", probe.display())),
@@ -769,6 +779,42 @@ mod tests {
             patterns.iter().any(|p| shell_words(&reply).starts_with(p)),
             "{reply}"
         );
+    }
+
+    // A Codex worker's send quoted with `'\''` ran inside Codex's sandbox:
+    // Codex cannot read that escape literally, so no Agent Relay rule
+    // matched, the socket refused the command and the worker reported Agent
+    // Relay as unavailable. A home folder with an apostrophe in it put the
+    // same escape into every command the hints gave.
+    #[test]
+    fn codex_commands_stay_inside_the_rules_when_a_path_has_an_apostrophe() {
+        let probe = Path::new("/Users/o'brien/.agentworkforce/desktop/bin/agent-relay-probe");
+        let socket = Path::new("/Users/o'brien/Library/Application Support/x/run/relay.sock");
+        let patterns = crate::relay::codex::stop_hook::SandboxRules {
+            probe: probe.to_path_buf(),
+            socket: socket.to_path_buf(),
+        }
+        .patterns();
+        let commands = CodexSocketCommands::for_probe(probe, socket).unwrap();
+        for command in commands.all() {
+            assert!(codex_reads_literally(command), "{command}");
+            assert!(
+                patterns
+                    .iter()
+                    .any(|pattern| shell_words(command).starts_with(pattern)),
+                "{command} matches no Codex rule"
+            );
+        }
+        assert!(!codex_reads_literally("p send --body 'it'\\''s'"));
+        assert!(codex_reads_literally("p send --body \"it's\""));
+    }
+
+    #[test]
+    fn a_codex_session_is_told_how_to_quote_a_message() {
+        let text = codex_preamble(Some(("codex-api", "codex-api@mac")), &codex_commands());
+        assert!(text.contains(QUOTING_RULE), "{text}");
+        assert!(QUOTING_RULE.contains("use double quotes instead"));
+        assert!(QUOTING_RULE.contains("Never escape a quote as '\\''"));
     }
 
     // A fresh Codex asked to DM an agent used the "Agent Relay in ChatGPT"
@@ -1218,25 +1264,27 @@ mod tests {
     }
 
     /// The words a shell reads from `command`, as the hints quote them:
-    /// plain words and single-quoted strings (`'\''` for a quote).
+    /// plain words, single-quoted strings (`'\''` for a quote) and
+    /// double-quoted strings without escapes.
     fn shell_words(command: &str) -> Vec<String> {
         let mut words = Vec::new();
         let mut word = String::new();
-        let mut quoted = false;
+        let mut quote: Option<char> = None;
         let mut started = false;
         for c in command.chars() {
-            match (quoted, c) {
-                (false, ' ') => {
+            match (quote, c) {
+                (None, ' ') => {
                     if started {
                         words.push(std::mem::take(&mut word));
                         started = false;
                     }
                 }
-                (false, '\'') | (true, '\'') => {
-                    quoted = !quoted;
+                (None, '\'' | '"') => {
+                    quote = Some(c);
                     started = true;
                 }
-                (false, '\\') => started = true,
+                (Some(open), c) if c == open => quote = None,
+                (None, '\\') => started = true,
                 (_, c) => {
                     word.push(c);
                     started = true;
@@ -1247,5 +1295,23 @@ mod tests {
             words.push(word);
         }
         words
+    }
+
+    /// Whether Codex reads `command` literally, as its sandbox rules need
+    /// (`codex-rs/shell-command/src/bash.rs`, `is_literal_word_or_number`
+    /// and `parse_double_quoted_string`): no unquoted escape or expansion
+    /// character, and no `$`, backquote or backslash in double quotes.
+    fn codex_reads_literally(command: &str) -> bool {
+        let mut quote: Option<char> = None;
+        for c in command.chars() {
+            match (quote, c) {
+                (None, '\'' | '"') => quote = Some(c),
+                (Some(open), c) if c == open => quote = None,
+                (None, c) if "\\{}*?[]~^#$`".contains(c) => return false,
+                (Some('"'), '$' | '`' | '\\') => return false,
+                _ => {}
+            }
+        }
+        quote.is_none()
     }
 }
