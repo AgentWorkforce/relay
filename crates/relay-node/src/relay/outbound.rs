@@ -3158,9 +3158,9 @@ mod tests {
         // `socket-request`, which a rule prefix could not confine.
         assert!(!hint.contains("socket-request"), "{hint}");
         assert!(hint.contains(
-            " send --socket '/tmp/Relay Socket'\\''s/relay.sock' --to host.o_k --reply-to msg_123 "
+            " send --socket '/tmp/Relay Socket'\"'\"'s/relay.sock' --to host.o_k --reply-to msg_123 "
         ), "{hint}");
-        assert!(hint.contains(" agents --socket '/tmp/Relay Socket'\\''s/relay.sock']"));
+        assert!(hint.contains(" agents --socket '/tmp/Relay Socket'\"'\"'s/relay.sock']"));
         // Review on #2031: an exact address with more than one `@` keeps its
         // probe reply.
         let multi = reply_hint(

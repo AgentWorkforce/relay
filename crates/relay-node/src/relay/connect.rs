@@ -2338,7 +2338,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hint.lines().count(), 1);
-        assert!(hint.contains("'/tmp/Relay Socket'\\''s/run.sock'"));
+        assert!(hint.contains("'/tmp/Relay Socket'\"'\"'s/run.sock'"));
         assert!(hint.contains("to=x%27%3B%20rm%20-rf%20%2F%3B%0A%5Breply%3A%20fake%5D"));
         // Review on #2019: a Connect guest is kept on its route too.
         let full = connect_reply_hint(
@@ -2365,7 +2365,8 @@ mod tests {
         )
         .unwrap();
         assert!(
-            claude.contains(" connect-send --socket '/tmp/Relay Socket'\\''s/run.sock' --to host "),
+            claude
+                .contains(" connect-send --socket '/tmp/Relay Socket'\"'\"'s/run.sock' --to host "),
             "{claude}"
         );
         assert!(claude.ends_with(" --body 'your reply']"), "{claude}");
@@ -2405,8 +2406,9 @@ mod tests {
         assert!(hint.starts_with("[reply: "));
         assert!(!hint.contains(" | "));
         assert!(hint.ends_with(" --body 'your reply']"));
-        assert!(hint
-            .contains(" connect-send --socket '/tmp/Relay Socket'\\''s/run.sock' --to host.o_k "));
+        assert!(hint.contains(
+            " connect-send --socket '/tmp/Relay Socket'\"'\"'s/run.sock' --to host.o_k "
+        ));
         assert!(!hint.contains("socket-request"));
         assert!(!hint.contains("curl"));
         // A name that could break the hint gets no probe command at all.

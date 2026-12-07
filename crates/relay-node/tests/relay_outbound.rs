@@ -139,7 +139,7 @@ async fn connect_deliveries_are_injected_once_with_a_shell_safe_reply_command() 
     {
         let reply = format!(
             "curl -s --unix-socket '{}' 'http://relay/connect/send?to=connect-host' --data-binary @-",
-            h.relay_socket.to_string_lossy().replace('\'', "'\\''")
+            h.relay_socket.to_string_lossy().replace('\'', "'\"'\"'")
         );
         #[cfg(target_os = "linux")]
         let reply = format!(
