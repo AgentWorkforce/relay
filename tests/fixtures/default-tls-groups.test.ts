@@ -121,9 +121,12 @@ function captureDefaultClientHello(): Promise<Buffer> {
         return;
       }
       // Host, port, and certificate checking only. No cipher list and no group list.
+      // The peer is a loopback TCP listener with no certificate. This flag only
+      // lets the client finish writing a ClientHello; the handshake never completes.
       client = tls.connect({
         host: '127.0.0.1',
         port: address.port,
+        // codeql[js/disabling-certificate-validation]
         rejectUnauthorized: false,
       });
       client.on('error', () => {});
