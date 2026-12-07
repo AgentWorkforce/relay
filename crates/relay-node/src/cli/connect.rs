@@ -228,20 +228,23 @@ fn save(path: &Path, state: &HostState) -> Result<()> {
     Ok(())
 }
 
-fn pointed(home: &Path) -> Result<Option<PathBuf>> {
-    // Connect hosts belong to Agent Relay itself: a profile or Dev build's
-    // pointer is never read here.
-    let build = crate::relay::outbound::Build::Production;
-    let pointer = crate::relay::outbound::pointer_directory(home).join(build.pointer_name());
-    if !pointer.try_exists()? {
-        return Ok(None);
-    }
-    let m = fs::symlink_metadata(&pointer)?;
-    ensure!(
-        m.is_file() && owned_and_private(&m, 0o022),
-        SafeError("Unsafe Agent Relay socket pointer.".into())
-    );
-    trusted_socket(&cli::pointed_socket(home, &build)?)
+fn connect_directory(home: &Path) -> PathBuf {
+    home.join(".agentworkforce/connect-cli")
+}
+
+fn connect_socket(home: &Path) -> PathBuf {
+    connect_directory(home).join("core.sock")
+}
+
+fn connect_data_dir(home: &Path) -> PathBuf {
+    connect_directory(home).join("com.agentrelay.desktop.connect")
+}
+
+fn running_socket(home: &Path) -> Result<Option<PathBuf>> {
+    // The Connect core has its own socket, lock and data directory. The
+    // production pointer belongs to Desktop's session socket and must never
+    // be used to decide whether this temporary core is ready.
+    trusted_socket(&connect_socket(home))
 }
 fn socket_call(socket: &Path, method: &str, path: &str, body: &[u8]) -> Result<Value> {
     socket_call_with_headers(socket, method, path, body, &[])
@@ -272,9 +275,21 @@ fn socket_call_with_headers(
     }
     Ok(value["data"].clone())
 }
+fn probe_ready(socket: &Path) -> bool {
+    // A session route such as /setup/status is not a readiness probe: it
+    // requires an identified coding session and can refuse a healthy core.
+    // The bridge handshake verifies the local core without that requirement.
+    cli::call(
+        Some(socket),
+        "status.get",
+        json!({}),
+        Duration::from_secs(2),
+    )
+    .is_ok()
+}
 fn ensure_probe(home: &Path, start: bool) -> Result<PathBuf> {
-    if let Some(socket) = pointed(home)? {
-        if socket_call(&socket, "GET", "/setup/status", &[]).is_ok() {
+    if let Some(socket) = running_socket(home)? {
+        if probe_ready(&socket) {
             return Ok(socket);
         }
         // Never kill an existing daemon or delete its socket. Its instance lock
@@ -284,13 +299,17 @@ fn ensure_probe(home: &Path, start: bool) -> Result<PathBuf> {
         start,
         SafeError("No running relay. Use connect create or connect join first.".into())
     );
-    let dir = home.join(".agentworkforce/connect-cli");
+    let dir = connect_directory(home);
     private_directory(&dir)?;
     let log = private_options(fs::OpenOptions::new().append(true).create(true))
         .open(dir.join("probe.log"))?;
     let mut command = Process::new(std::env::current_exe()?);
     command
         .args(["serve", "--headless", "--connect-ephemeral"])
+        .arg("--socket")
+        .arg(connect_socket(home))
+        .arg("--app-data-dir")
+        .arg(connect_data_dir(home))
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
@@ -298,8 +317,8 @@ fn ensure_probe(home: &Path, start: bool) -> Result<PathBuf> {
     platform::process::new_session(&mut command);
     let mut child = command.spawn()?;
     for _ in 0..100 {
-        if let Some(socket) = pointed(home)? {
-            if socket_call(&socket, "GET", "/setup/status", &[]).is_ok() {
+        if let Some(socket) = running_socket(home)? {
+            if probe_ready(&socket) {
                 return Ok(socket);
             }
         }
@@ -643,7 +662,7 @@ fn run_inner(command: Command) -> Result<()> {
             let target = who["session_id"]
                 .as_str()
                 .ok_or_else(|| error("Run Connect from your coding agent's own terminal."))?;
-            let dir = home.join(".agentworkforce/connect-cli");
+            let dir = connect_directory(&home);
             private_directory(&dir)?;
             let key = format!("{:x}", Sha256::digest(target.as_bytes()));
             let path = dir.join(format!("{key}.json"));
@@ -724,6 +743,73 @@ fn run_inner(command: Command) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connect_core_is_separate_from_desktop() {
+        let base = if cfg!(unix) {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let home = tempfile::tempdir_in(base).unwrap();
+        let connect =
+            crate::relay::paths::CorePaths::for_socket(connect_socket(home.path())).unwrap();
+        let desktop = crate::relay::paths::CorePaths::resolve(None, |_| None, home.path()).unwrap();
+        assert_ne!(connect.socket, desktop.socket);
+        assert_ne!(connect.lock, desktop.lock);
+        assert_ne!(
+            connect_data_dir(home.path()),
+            crate::relay::app_store::default_data_dir(&|_| None, home.path())
+        );
+        assert_eq!(
+            crate::relay::outbound::Build::of(&connect_data_dir(home.path())).pointer_name(),
+            "relay-socket.connect"
+        );
+        let _desktop_lock = crate::relay::daemon::InstanceLock::acquire(&desktop).unwrap();
+        let _connect_lock = crate::relay::daemon::InstanceLock::acquire(&connect).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_pointer_does_not_make_connect_look_ready() {
+        use std::os::unix::net::UnixListener;
+        let home = tempfile::tempdir().unwrap();
+        let desktop = home.path().join("desktop.sock");
+        let _listener = UnixListener::bind(&desktop).unwrap();
+        let pointers = crate::relay::outbound::pointer_directory(home.path());
+        fs::create_dir_all(&pointers).unwrap();
+        fs::write(
+            pointers.join("relay-socket"),
+            desktop.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        assert!(running_socket(home.path()).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readiness_uses_the_core_bridge_without_a_session() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("core.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for (id, method) in [(1, "hello"), (2, "status.get")] {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&line).unwrap()["method"],
+                    method
+                );
+                writeln!(stream, "{}", json!({"jsonrpc":"2.0","id":id,"result":{}})).unwrap();
+            }
+        });
+        assert!(probe_ready(&socket));
+        server.join().unwrap();
+    }
 
     #[test]
     fn ambiguous_send_failures_warn_before_a_resend() {
