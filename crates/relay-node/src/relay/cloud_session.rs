@@ -46,6 +46,23 @@ pub struct OwnerInputAttestation {
     pub expires_at_ms: i64,
 }
 
+/// An authenticated platform verdict for one exact owner-input binding.
+/// Transport, decoding and validation failures are never a negative verdict.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnerInputVerdict {
+    Verified(OwnerInputAttestation),
+    /// The platform proved there is no current or historical owner-bot root.
+    NotOwner,
+    /// The platform rejected this message/binding or its owner-root eligibility.
+    Refused,
+    /// A verdict could not be established. Retry without submitting input.
+    Unavailable,
+    /// This account adapter deliberately implements no bot classification.
+    /// Fresh messages retain legacy peer handling; a prior native selection
+    /// still waits. Never use this for a failed or malformed lookup.
+    Unsupported,
+}
+
 /// The attached install's person and workspace, whom session agents are
 /// registered for. Relaycast credits an agent's messages to
 /// `cloud_user_id`; `owner_hash` groups agents under people on the roster.
@@ -144,14 +161,14 @@ pub trait CloudAccess: Send + Sync + 'static {
     /// Attests that the stored message's immutable sender is an active
     /// owner-operated bot subscribed by this exact owner in this workspace.
     /// Implementations must verify the stored message and recipient/session
-    /// against the platform binding. `None` grants nothing. Older accounts
-    /// deliberately support no bot elevation. Never implement this by
-    /// accepting a sender label or a caller-supplied attestation.
-    fn attest_owner_input(
-        &self,
-        _binding: OwnerInputBinding,
-    ) -> BoxFuture<'_, Option<OwnerInputAttestation>> {
-        Box::pin(async { None })
+    /// against the platform binding. Errors, timeout and malformed responses
+    /// are Unavailable, never NotOwner or Unsupported. Only an authenticated
+    /// negative verdict is NotOwner; an exact denial is Refused. Older account
+    /// adapters explicitly return Unsupported, preserving fresh peer handling
+    /// but never downgrading an existing native selection. No verdict grants
+    /// approval, and sender labels or caller-supplied assertions are not proof.
+    fn attest_owner_input(&self, _binding: OwnerInputBinding) -> BoxFuture<'_, OwnerInputVerdict> {
+        Box::pin(async { OwnerInputVerdict::Unsupported })
     }
 
     /// Whether the desktop identity sync may hand this computer's agent

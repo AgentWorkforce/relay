@@ -1108,11 +1108,11 @@ impl Core {
     ) -> Result<crate::relay::owner_input::NativeSelection, crate::relay::owner_input::Failure>
     {
         use crate::relay::owner_input::{Failure, NativeSelection};
-        if !direct_from(delivery, delivery.sender_id.as_deref()) {
-            return Ok(NativeSelection::Peer);
-        }
         if self.native_input_selected(registration, delivery) {
             return Ok(NativeSelection::Required);
+        }
+        if !direct_from(delivery, delivery.sender_id.as_deref()) {
+            return Ok(NativeSelection::Peer);
         }
         let pending = self.begin_native_verification(registration, delivery)?;
         let result = self
@@ -1124,7 +1124,10 @@ impl Core {
                 self.abandon_native_verification(&pending)?;
                 Err(Failure::Waiting(reason))
             }
-            Err(Failure::Refused(_)) => {
+            // A definitive denial is not an ordinary-peer verdict. Keep
+            // the write-ahead selection until settlement confirms absence.
+            Err(Failure::Refused(reason)) => Err(Failure::Refused(reason)),
+            Err(Failure::NotOwner(_)) => {
                 self.abandon_native_verification(&pending)?;
                 self.store
                     .reload()
@@ -1193,22 +1196,31 @@ impl Core {
         delivery: &Delivery,
         selected: bool,
     ) -> Result<crate::relay::owner_input::Authority, crate::relay::owner_input::Failure> {
-        use crate::relay::owner_input::Failure::{Refused, Waiting};
+        use crate::relay::owner_input::Failure::{NotOwner, Refused, Waiting};
+        // A fresh sender with no applicable signed-in owner may remain a
+        // peer. A previously selected delivery must never take that branch.
+        let unselected = |reason| {
+            if selected {
+                Refused(reason)
+            } else {
+                NotOwner(reason)
+            }
+        };
         if !direct_from(delivery, delivery.sender_id.as_deref()) {
-            return Err(Refused("Native input requires an exact direct sender."));
+            return Err(unselected("Native input requires an exact direct sender."));
         }
         let account = self
             .plugins
             .cloud
             .account()
             .filter(|account| account.user_id.as_ref().is_some_and(|id| !id.is_empty()))
-            .ok_or(Refused("Native input requires a signed-in owner."))?;
+            .ok_or_else(|| unselected("Native input requires a signed-in owner."))?;
         let generation = self.plugins.cloud.identity_sync_generation();
         let workspace = self
             .workspace()
             .ok_or(Waiting("Waiting for the native workspace."))?;
         if !self.owned_in(&workspace, registration) {
-            return Err(Refused("Native input ownership or workspace changed."));
+            return Err(unselected("Native input ownership or workspace changed."));
         }
         let owner = self
             .person_identity(false)
@@ -1223,7 +1235,9 @@ impl Core {
         if owner.base_url != registration.base_url
             || record["id"].as_str() != Some(owner.agent_id.as_str())
         {
-            return Err(Refused("The owner's immutable identity binding changed."));
+            return Err(unselected(
+                "The owner's immutable identity binding changed.",
+            ));
         }
         let owner_id = owner.agent_id;
         let expires_at_ms = if direct_from(delivery, Some(&owner_id)) {
@@ -1238,23 +1252,42 @@ impl Core {
                 session_id: registration.target.id.clone(),
                 message_id: delivery.message_id.clone(),
             };
-            let proof = tokio::time::timeout(
+            let verdict = tokio::time::timeout(
                 super::report_back::REQUESTER_WAIT,
                 self.plugins.cloud.attest_owner_input(binding.clone()),
             )
             .await
-            .map_err(|_| Waiting("Waiting for the owner-bot input verdict."))?
-            .ok_or_else(|| {
-                if selected {
-                    Waiting("Waiting to reverify the selected owner-bot input.")
-                } else {
-                    Refused("This sender has no verified owner-bot binding.")
+            .map_err(|_| Waiting("Waiting for the owner-bot input verdict."))?;
+            use crate::relay::cloud_session::OwnerInputVerdict;
+            let proof = match verdict {
+                OwnerInputVerdict::Verified(proof) => proof,
+                OwnerInputVerdict::NotOwner => {
+                    return Err(if selected {
+                        Waiting("Waiting to reverify the selected owner-bot input.")
+                    } else {
+                        NotOwner("The platform verified this is an ordinary peer.")
+                    });
                 }
-            })?;
+                OwnerInputVerdict::Unsupported => {
+                    return Err(if selected {
+                        Waiting("The selected owner-bot input needs a supported account adapter.")
+                    } else {
+                        NotOwner("This account adapter supports only ordinary peer input.")
+                    });
+                }
+                OwnerInputVerdict::Refused => {
+                    return Err(Refused(
+                        "The platform refused this exact owner-input binding.",
+                    ));
+                }
+                OwnerInputVerdict::Unavailable => {
+                    return Err(Waiting("Waiting for the owner-bot input verdict."));
+                }
+            };
             let now = self.owner_input_now_ms();
             if proof.binding != binding || proof.expires_at_ms > now.saturating_add(60_000) {
-                return Err(Refused(
-                    "The owner-bot proof names a different binding or invalid expiry.",
+                return Err(Waiting(
+                    "The owner-bot proof could not be validated; waiting to reverify.",
                 ));
             }
             if proof.expires_at_ms <= now {

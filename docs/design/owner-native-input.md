@@ -31,9 +31,32 @@ address and delivery/message IDs remain on the structured delivery and
 native route. A bot verdict does not let a bot answer permission prompts
 as the person or redeem approval, deployment or release gates.
 
+The method returns the internal typed OwnerInputVerdict:
+- Verified(OwnerInputAttestation) requires the exact binding and valid expiry.
+- NotOwner means the authenticated platform proved no current or historical
+  owner-bot root; a fresh message may use ordinary peer handling.
+- Refused means the platform rejected the exact binding or owner-root
+  eligibility. Fresh input refuses without peer framing, and a durable
+  selection prevents a later missing/negative verdict from downgrading it.
+- Unavailable means a network, timeout, decoding, validation or dependency
+  failure. Verification waits; no input is submitted as owner or peer.
+- Unsupported is an explicit legacy account-adapter policy, and the default
+  trait result. It preserves fresh peer behavior when that adapter implements
+  no bot classification; previously selected native input still waits.
+  An adapter must never use Unsupported or NotOwner for a failed lookup.
+
+Core also waits on a malformed positive binding or invalid expiry. A selected
+delivery remains native-required even if its direct-message routing fields
+change; admission refuses that changed route instead of becoming peer input.
+
 No production implementation of this account method is included here.
-Platform and Desktop maintainers must wire their existing attestation
-contract into it; until then bot messages retain peer classification.
+Platform and Desktop maintainers must wire the authenticated owner-input
+attestation contract into it. The Cloud endpoint's owner_bot, not_owner_bot
+and refused responses map to Verified, NotOwner and Refused. Authentication
+or membership rejection maps to Refused; transport/server/parse failures map
+to Unavailable. Adapter errors carry no provider response or credential text.
+Until that adapter is installed, explicit Unsupported retains the fresh
+legacy peer policy above. This is not a claim that live bot input is fixed.
 
 ## Retry and session guarantees
 

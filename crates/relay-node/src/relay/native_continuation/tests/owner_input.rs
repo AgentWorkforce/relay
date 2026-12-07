@@ -952,3 +952,213 @@ async fn a_short_undecodable_queue_cannot_be_reported_empty_for_handover() {
     server.expire_delivery(&id);
     assert_eq!(core.waiting_deliveries(&registration).await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn typed_first_owner_input_verdict_never_turns_an_outage_or_refusal_into_peer_input() {
+    use crate::relay::cloud_session::OwnerInputVerdict;
+    for case in [
+        "verified",
+        "not_owner",
+        "refused",
+        "unavailable",
+        "unsupported",
+    ] {
+        let (_home, server, core, native, registration, mut delivery, cloud) =
+            fixture_kind("codex").await;
+        delivery.sender_id = Some(server.seed_agent("verdict-sender", "agent", json!({})).id);
+        *native.allowed_peer.lock().unwrap() = Some(delivery.message_id.clone());
+        *cloud.owner_input_verdict.lock().unwrap() = Some(match case {
+            "verified" => OwnerInputVerdict::Verified(bot_proof(&registration, &delivery)),
+            "not_owner" => OwnerInputVerdict::NotOwner,
+            "refused" => OwnerInputVerdict::Refused,
+            "unavailable" => OwnerInputVerdict::Unavailable,
+            _ => OwnerInputVerdict::Unsupported,
+        });
+        let (text, _, source) = core
+            .session_text(&registration, (&delivery, None), false, false)
+            .await;
+        let outcome = core
+            .deliver_session_text(&registration, &delivery, text.clone(), source)
+            .await;
+        match case {
+            "verified" => {
+                assert_eq!(source, InputSource::Owner);
+                assert_eq!(text, delivery.text.as_deref().unwrap());
+                assert_eq!(outcome, InjectOutcome::Delivered);
+                assert_eq!(native.calls.lock().unwrap().len(), 1);
+            }
+            "not_owner" | "unsupported" => {
+                assert_eq!(source, InputSource::Peer, "{case}");
+                assert!(text.starts_with("[via Agent Relay"), "{case}: {text}");
+                assert_eq!(outcome, InjectOutcome::Delivered);
+                assert!(!core.native_input_selected(&registration, &delivery));
+                assert!(native.calls.lock().unwrap().is_empty());
+            }
+            "refused" => {
+                assert!(matches!(source, InputSource::OwnerRefused(_)));
+                assert!(text.is_empty());
+                assert!(matches!(outcome, InjectOutcome::Refused(_)));
+                assert!(core.native_input_selected(&registration, &delivery));
+                assert!(native.calls.lock().unwrap().is_empty());
+            }
+            _ => {
+                assert_eq!(source, InputSource::OwnerWaiting);
+                assert!(text.is_empty());
+                assert!(matches!(outcome, InjectOutcome::Waiting(_)));
+                assert!(native.calls.lock().unwrap().is_empty());
+                // A later exact positive verdict is independently checked.
+                *cloud.owner_input_verdict.lock().unwrap() = Some(OwnerInputVerdict::Verified(
+                    bot_proof(&registration, &delivery),
+                ));
+                let (text, _, source) = core
+                    .session_text(&registration, (&delivery, None), false, false)
+                    .await;
+                assert_eq!(source, InputSource::Owner);
+                assert_eq!(
+                    core.deliver_session_text(&registration, &delivery, text, source)
+                        .await,
+                    InjectOutcome::Delivered
+                );
+                assert_eq!(native.calls.lock().unwrap().len(), 1);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn typed_repeat_verdict_preserves_selected_native_mode_for_every_nonpositive_result() {
+    use crate::relay::cloud_session::OwnerInputVerdict;
+    for verdict in [
+        OwnerInputVerdict::NotOwner,
+        OwnerInputVerdict::Unsupported,
+        OwnerInputVerdict::Unavailable,
+        OwnerInputVerdict::Refused,
+    ] {
+        let (_home, server, core, native, registration, mut delivery, cloud) =
+            fixture_kind("codex").await;
+        delivery.sender_id = Some(
+            server
+                .seed_agent("selected-verdict-bot", "agent", json!({}))
+                .id,
+        );
+        *cloud.owner_input.lock().unwrap() = Some(bot_proof(&registration, &delivery));
+        let (_, _, source) = core
+            .session_text(&registration, (&delivery, None), false, false)
+            .await;
+        assert_eq!(source, InputSource::Owner);
+        assert!(core.native_input_pinned(&registration, &delivery));
+        *cloud.owner_input_verdict.lock().unwrap() = Some(verdict.clone());
+        let (text, _, source) = core
+            .session_text(&registration, (&delivery, None), false, false)
+            .await;
+        assert_eq!(source, InputSource::Owner);
+        let outcome = core
+            .deliver_session_text(&registration, &delivery, text, source)
+            .await;
+        if verdict == OwnerInputVerdict::Refused {
+            assert!(matches!(outcome, InjectOutcome::Refused(_)));
+        } else {
+            assert!(
+                matches!(outcome, InjectOutcome::Waiting(_)),
+                "{verdict:?}: {outcome:?}"
+            );
+        }
+        assert!(native.calls.lock().unwrap().is_empty());
+        assert!(core.native_input_selected(&registration, &delivery));
+    }
+}
+
+#[tokio::test]
+async fn a_definitive_first_refusal_survives_restart_and_cannot_fall_back_to_peer() {
+    use crate::relay::cloud_session::OwnerInputVerdict;
+    let (_home, server, core, native, registration, mut delivery, cloud) =
+        fixture_kind("codex").await;
+    delivery.sender_id = Some(
+        server
+            .seed_agent("refused-owner-root", "agent", json!({}))
+            .id,
+    );
+    *cloud.owner_input_verdict.lock().unwrap() = Some(OwnerInputVerdict::Refused);
+    let (text, _, source) = core
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert!(matches!(source, InputSource::OwnerRefused(_)));
+    assert!(matches!(
+        core.deliver_session_text(&registration, &delivery, text, source)
+            .await,
+        InjectOutcome::Refused(_)
+    ));
+    assert!(!core.native_input_pinned(&registration, &delivery));
+    let (restarted, _) = Core::with_plugins(
+        core.config.clone(),
+        Plugins {
+            cloud: cloud.clone(),
+            injector: native.clone(),
+            ..Plugins::default()
+        },
+    );
+    boot_fixture_core(&restarted).await;
+    // Even an inconsistent later negative cannot erase historical selection.
+    *cloud.owner_input_verdict.lock().unwrap() = Some(OwnerInputVerdict::NotOwner);
+    let (text, _, source) = restarted
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Owner);
+    assert!(matches!(
+        restarted
+            .deliver_session_text(&registration, &delivery, text, source)
+            .await,
+        InjectOutcome::Waiting(_)
+    ));
+    assert!(native.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn malformed_positive_verdict_waits_and_selected_route_changes_never_become_peer() {
+    use crate::relay::cloud_session::OwnerInputVerdict;
+    let (_home, server, core, native, registration, mut delivery, cloud) =
+        fixture_kind("codex").await;
+    delivery.sender_id = Some(
+        server
+            .seed_agent("malformed-positive-bot", "agent", json!({}))
+            .id,
+    );
+    for changed in ["binding", "expiry"] {
+        let mut proof = bot_proof(&registration, &delivery);
+        if changed == "binding" {
+            proof.binding.workspace_id = "other-workspace".into();
+        } else {
+            proof.expires_at_ms = core.owner_input_now_ms() + 120_000;
+        }
+        *cloud.owner_input_verdict.lock().unwrap() = Some(OwnerInputVerdict::Verified(proof));
+        let (text, _, source) = core
+            .session_text(&registration, (&delivery, None), false, false)
+            .await;
+        assert_eq!(source, InputSource::OwnerWaiting);
+        assert!(matches!(
+            core.deliver_session_text(&registration, &delivery, text, source)
+                .await,
+            InjectOutcome::Waiting(_)
+        ));
+        assert!(native.calls.lock().unwrap().is_empty());
+    }
+    *cloud.owner_input_verdict.lock().unwrap() = Some(OwnerInputVerdict::Verified(bot_proof(
+        &registration,
+        &delivery,
+    )));
+    let (_, _, source) = core
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Owner);
+    delivery.reason = Some("mention".into());
+    let (text, _, source) = core
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Owner);
+    assert!(matches!(
+        core.deliver_session_text(&registration, &delivery, text, source)
+            .await,
+        InjectOutcome::Refused(_)
+    ));
+    assert!(native.calls.lock().unwrap().is_empty());
+}

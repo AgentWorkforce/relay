@@ -26,17 +26,27 @@ struct SignedIn {
     user: Mutex<Option<String>>,
     owner_input: Mutex<Option<crate::relay::cloud_session::OwnerInputAttestation>>,
     owner_input_pending: AtomicBool,
+    owner_input_verdict: Mutex<Option<crate::relay::cloud_session::OwnerInputVerdict>>,
 }
 impl CloudAccess for SignedIn {
     fn attest_owner_input(
         &self,
         _: crate::relay::cloud_session::OwnerInputBinding,
-    ) -> BoxFuture<'_, Option<crate::relay::cloud_session::OwnerInputAttestation>> {
+    ) -> BoxFuture<'_, crate::relay::cloud_session::OwnerInputVerdict> {
         Box::pin(async {
             if self.owner_input_pending.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }
-            self.owner_input.lock().unwrap().clone()
+            if let Some(verdict) = self.owner_input_verdict.lock().unwrap().clone() {
+                return verdict;
+            }
+            use crate::relay::cloud_session::OwnerInputVerdict;
+            self.owner_input
+                .lock()
+                .unwrap()
+                .clone()
+                .map(OwnerInputVerdict::Verified)
+                .unwrap_or(OwnerInputVerdict::NotOwner)
         })
     }
     fn agent_owner(&self) -> Option<crate::relay::cloud_session::AgentOwner> {
@@ -262,6 +272,7 @@ async fn fixture_with_poll(kind: &str, cadence: Option<Duration>) -> Fixture {
         user: Mutex::new(Some("person".into())),
         owner_input: Mutex::new(None),
         owner_input_pending: AtomicBool::new(false),
+        owner_input_verdict: Mutex::new(None),
     });
     let mut config = config(home.path());
     if let Some(cadence) = cadence {

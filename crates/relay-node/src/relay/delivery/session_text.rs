@@ -29,6 +29,8 @@ pub(crate) enum InputSource {
     Owner,
     /// Verification is incomplete; nothing may be submitted or peer-framed.
     OwnerWaiting,
+    /// A definitive authenticated owner-input denial; never a peer verdict.
+    OwnerRefused(&'static str),
     Requester,
     /// A teammate's direct message, started as a user turn by the
     /// session's own Claude plugin under the owner's binding
@@ -136,6 +138,9 @@ impl Core {
         }
         if source == InputSource::OwnerWaiting {
             return InjectOutcome::Waiting("Waiting to verify native input authority.".into());
+        }
+        if let InputSource::OwnerRefused(reason) = source {
+            return InjectOutcome::Refused(reason.into());
         }
         if let Some(reservation) = self.native_settlement_reservation(registration, &delivery.id) {
             let opted_out = !self
@@ -495,6 +500,9 @@ impl Core {
         let message = saved.unwrap_or(delivery);
         let owner = match self.owner_native_selection(registration, delivery).await {
             Ok(owner) => owner,
+            Err(crate::relay::owner_input::Failure::Refused(reason)) => {
+                return (String::new(), None, InputSource::OwnerRefused(reason));
+            }
             Err(_) => return (String::new(), None, InputSource::OwnerWaiting),
         };
         if owner != crate::relay::owner_input::NativeSelection::Peer {

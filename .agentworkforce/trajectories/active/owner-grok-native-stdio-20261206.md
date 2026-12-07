@@ -211,3 +211,27 @@ The final queued default all-target recheck passed after the last source edit.
 All required local validation is complete. The successor remains for Root's
 review and publication, with current-head hosted CI, independent signoff,
 production attestation and external headless receiver integration still open.
+
+2026-12-06 follow-up under the same sole source lease: Root requests the typed
+Cloud account-adapter contract after reviewing/publishing 18e3996d2. Core now
+uses OwnerInputVerdict with Verified, NotOwner, Refused, Unavailable and explicit
+Unsupported. Only a genuine negative or the documented fresh legacy
+Unsupported policy permits ordinary peer handling. A definitive platform
+refusal keeps a durable selection and returns a terminal refusal; lookup and
+validation failures wait. Any prior selection prevents later negative,
+unsupported or unavailable results from downgrading it to peer input.
+
+Rust names were sent directly to layered-relay-app on Relay (message
+255492437622079488); Root received the explicit Unsupported policy (message
+255492490975387648). Desktop owns the account adapter, Root owns Cloud and
+Python receiver work, and no external managed receiver is enabled here.
+Focused typed-verdict matrix, restart and changed-route tests are being
+validated through the machine-wide queue. No new agent or worktree was made.
+
+Typed Cloud validation passed: owner-input 26, remaining native continuation
+25, source/dispatch 28, account session 5 and mobile handoff 13 tests (97
+total). No-default targets/examples compile, default all-target checking,
+changed-file formatting and whitespace checks pass. All heavy work used
+aw-heavy and the existing T7 target. Existing provider/store passing evidence
+from 18e3996d2 is reused for untouched code. Root retains successor publication
+and hosted CI; account-adapter and managed-receiver integration remain open.

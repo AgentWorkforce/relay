@@ -50,6 +50,8 @@ pub(crate) struct Authority {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Failure {
+    /// No owner route was selected and this sender may retain peer handling.
+    NotOwner(&'static str),
     Waiting(&'static str),
     Refused(&'static str),
 }
@@ -59,7 +61,7 @@ impl Failure {
         use crate::relay::inject::InjectOutcome;
         match self {
             Self::Waiting(reason) => InjectOutcome::Waiting(reason.into()),
-            Self::Refused(reason) => InjectOutcome::Refused(reason.into()),
+            Self::Refused(reason) | Self::NotOwner(reason) => InjectOutcome::Refused(reason.into()),
         }
     }
 }
