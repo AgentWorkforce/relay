@@ -1574,10 +1574,8 @@ fn an_idle_recorded_parent_still_hides_its_held_subagent() {
     assert!(session(&config, &table, 501, SID_B).is_none());
 }
 
-#[cfg(unix)]
 #[test]
 fn an_unreadable_record_folder_fails_discovery_closed() {
-    use std::os::unix::fs::PermissionsExt;
     if !proof::SUPPORTED {
         return;
     }
@@ -1587,17 +1585,52 @@ fn an_unreadable_record_folder_fails_discovery_closed() {
     assert!(!config.state().exists());
     assert_eq!(discover(&config, &table, 501).unwrap().len(), 1);
 
-    config.prepare().unwrap();
-    std::fs::set_permissions(config.state(), std::fs::Permissions::from_mode(0o000)).unwrap();
-    let unreadable = std::fs::read_dir(config.state()).is_err();
-    let found = discover(&config, &table, 501);
-    let one = session(&config, &table, 501, SID_A);
-    std::fs::set_permissions(config.state(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    if unreadable {
-        // Not an empty success that would drop idle conversations.
-        assert!(found.is_none());
-        assert!(one.is_none());
+    // A file where the folder belongs cannot be listed, whatever the
+    // privileges of the user running the test.
+    std::fs::create_dir_all(config.state().parent().unwrap()).unwrap();
+    std::fs::write(config.state(), b"").unwrap();
+    assert!(std::fs::read_dir(config.state()).is_err());
+    // Not an empty success that would drop idle conversations.
+    assert!(discover(&config, &table, 501).is_none());
+    assert!(session(&config, &table, 501, SID_A).is_none());
+}
+
+#[test]
+fn a_malformed_record_is_skipped_but_an_unreadable_one_fails_closed() {
+    if !proof::SUPPORTED {
+        return;
     }
+    let home = tempfile::tempdir().unwrap();
+    // SID_A is running (held); SID_B is between turns, so discovery reads
+    // its hook record.
+    let (config, table, _ls_pid) = setup_fake_antigravity(home.path(), &[SID_A]);
+    std::fs::write(
+        config.conversations().join(format!("{SID_B}.db")),
+        b"sqlite",
+    )
+    .unwrap();
+    config.prepare().unwrap();
+    let record = config.state().join(format!("{SID_B}.json"));
+
+    // Not JSON: skipped, so it does not hide the other conversations.
+    std::fs::write(&record, b"not json").unwrap();
+    let found = discover(&config, &table, 501).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].target.id, SID_A);
+
+    // A record that cannot be read fails closed, like an unreadable folder.
+    std::fs::remove_file(&record).unwrap();
+    std::fs::create_dir(&record).unwrap();
+    assert!(discover(&config, &table, 501).is_none());
+
+    // Only a JSON error counts as malformed, not every InvalidData error.
+    let parse = serde_json::from_slice::<serde_json::Value>(b"not json").unwrap_err();
+    assert!(super::sessions::malformed(&std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        parse
+    )));
+    let read_error = std::io::Error::new(std::io::ErrorKind::InvalidData, "read failed");
+    assert!(!super::sessions::malformed(&read_error));
 }
 
 #[test]
