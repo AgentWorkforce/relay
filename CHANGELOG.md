@@ -5,10 +5,16 @@ All notable changes to Agent Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased - Minor]
+
+### Added
+
+- `agent-relay-node`: the relay can spawn `agy` on a computer where it is installed (`spawn:agy`, settings key `spawn_harnesses.agy`, shown as Antigravity CLI). A spawned `agy` is one headless chat that stays open between turns, `agy --input-format stream-json --output-format stream-json -p=` in the workspace. It is the same agent as the chat discovery finds, not a second one. Full access, on by default, runs it with `--dangerously-skip-permissions`; off uses its accept-edits mode. While the chat is idle, each later relay message is its next turn on its input. While a turn runs, messages go through its Agent Relay hooks, as for any `agy` chat, and the hooks never hand over a message already written to its input.
 
 ### Fixed
 
+- `agent-relay-node`: on Windows, Claude Code's identity hook and the local `whoami` command can identify callers while Desktop is scanning for sessions.
+- `agent-relay-node`: on Windows, Relay can identify the Claude Code chat behind a Git Bash tool call when the exited shell's process object is still held open.
 - `agent-relay-node connect`: guest join works while Agent Relay Desktop is running; `connect status` finds the temporary Connect core, and Desktop starting does not close an active room. The temporary core uses private socket and state paths.
 - `agent-relay-node`: relayed messages now wake an Antigravity desktop chat (2.38 or later) that sits open after its turn, instead of waiting for your next prompt in it.
 - `agent-relay-node connect`: an Antigravity chat that joins a Relay Connect room now receives the room's messages at its next turn or while it waits after one, instead of having each one refused.

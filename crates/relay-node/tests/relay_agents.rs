@@ -3169,6 +3169,7 @@ async fn settings_round_trip_and_refuse_unknown_keys() {
                 "muse": {"full_access": false, "billing": "unspecified"},
                 "devin": {"full_access": false, "billing": "unspecified"},
                 "droid": {"billing": "unspecified"},
+                "agy": {"full_access": true, "billing": "unspecified"},
             },
         })
     );

@@ -345,7 +345,10 @@ fn recorded_start(value: &Value) -> Option<String> {
 /// start is taken on its pid (and can never be replied from; see
 /// `TerminalSession::can_reply`).
 pub fn is_alive(table: &dyn ProcessTable, session: &TerminalSession) -> bool {
-    let Some(process) = table.process(session.pid) else {
+    let Some(process) = table
+        .process(session.pid)
+        .filter(|_| !table.zombie(session.pid))
+    else {
         return false;
     };
     match &session.proc_start {
