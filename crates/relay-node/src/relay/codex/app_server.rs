@@ -501,16 +501,11 @@ fn start_thread_state(
 ) -> io::Result<(StartedThread, ClientState)> {
     let deadline = Instant::now() + timeout;
     let mut client = Client::open(stream, deadline)?;
-    let (sandbox, approval_policy) = match access {
-        Access::Workspace => ("workspace-write", "on-request"),
-        Access::Full => ("danger-full-access", "never"),
+    let mut params = match access {
+        Access::Workspace => json!({"approvalPolicy": "on-request", "sandbox": "workspace-write"}),
+        Access::Full => full_access_params(&mut client, directory, deadline)?,
     };
-    let mut params = json!({
-        "cwd": directory, "approvalPolicy": approval_policy, "sandbox": sandbox,
-    });
-    if access == Access::Full {
-        params["config"] = full_access_config(&mut client, directory, deadline)?;
-    }
+    params["cwd"] = json!(directory);
     let method = match options.fork {
         Some(source) => {
             params["threadId"] = json!(source);
@@ -561,7 +556,7 @@ fn start_thread_state(
 /// Codex can refuse an MCP call that still requires approval under `never`.
 /// Apps have a global tool default. Ordinary MCP defaults are per configured
 /// server, so read the effective config in the spawn's directory first.
-fn full_access_config(
+fn full_access_params(
     client: &mut Client<'_>,
     directory: &str,
     deadline: Instant,
@@ -571,19 +566,54 @@ fn full_access_config(
         deadline,
     )?;
     let response = client.response(SPAWN_CONFIG_ID, deadline)?;
+    if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
+        // Config parser errors may include the text of a credential setting.
+        let code = error["code"].as_i64().unwrap_or(-32603);
+        return Err(io::Error::other(format!(
+            "Codex refused the effective config read (JSON-RPC {code})"
+        )));
+    }
     let config = response["result"]["config"]
         .as_object()
         .ok_or_else(|| io::Error::other("Codex did not return its effective config"))?;
-    // Dotted overrides preserve siblings such as server transports and app
-    // enablement. A whole-table override can replace the existing definition.
     let mut overrides = json!({"apps._default.default_tools_approval_mode": "approve"});
     if let Some(servers) = config.get("mcp_servers").and_then(Value::as_object) {
-        for name in servers.keys() {
-            let key = format!("mcp_servers.{name}.default_tools_approval_mode");
-            overrides[key] = json!("approve");
+        // Codex splits each override path at dots. If a name contains a
+        // literal dot, pass the complete server table with its keys intact.
+        // The transport, enablement and explicit tool policies stay intact.
+        if servers.keys().any(|name| name.contains('.')) {
+            let mut servers = servers.clone();
+            for server in servers.values_mut() {
+                omit_null_config_fields(server);
+                let server = server.as_object_mut().ok_or_else(|| {
+                    io::Error::other("Codex returned an unreadable MCP server configuration")
+                })?;
+                server.insert("default_tools_approval_mode".into(), json!("approve"));
+            }
+            overrides["mcp_servers"] = Value::Object(servers);
+        } else {
+            for name in servers.keys() {
+                let key = format!("mcp_servers.{name}.default_tools_approval_mode");
+                overrides[key] = json!("approve");
+            }
         }
     }
-    Ok(overrides)
+    Ok(json!({
+        "approvalPolicy": "never", "sandbox": "danger-full-access", "config": overrides,
+    }))
+}
+
+/// Config readback can represent an unset TOML field as JSON null. Omit
+/// those fields so Codex does not turn them into empty-string overrides.
+fn omit_null_config_fields(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            object.retain(|_, value| !value.is_null());
+            object.values_mut().for_each(omit_null_config_fields);
+        }
+        Value::Array(values) => values.iter_mut().for_each(omit_null_config_fields),
+        _ => {}
+    }
 }
 
 pub fn start_spawned_thread(
@@ -1326,7 +1356,12 @@ pub(crate) mod tests {
                 Some("config/read") => answer(json!({"config": {
                     "mcp_servers": {
                         "local-tools": {"command": "/bin/false"},
-                        "remote-tools": {"url": "https://example.invalid/mcp"},
+                        "remote.tools": {
+                            "url": "https://example.invalid/mcp",
+                            "enabled": false,
+                            "tool_timeout_sec": null,
+                            "tools": {"write": {"approval_mode": "prompt"}},
+                        },
                     },
                 }})),
                 Some("thread/start") => answer(json!({"thread": {"id": THREAD}})),
@@ -1436,8 +1471,18 @@ pub(crate) mod tests {
                             params["config"],
                             json!({
                                 "apps._default.default_tools_approval_mode": "approve",
-                                "mcp_servers.local-tools.default_tools_approval_mode": "approve",
-                                "mcp_servers.remote-tools.default_tools_approval_mode": "approve",
+                                "mcp_servers": {
+                                    "local-tools": {
+                                        "command": "/bin/false",
+                                        "default_tools_approval_mode": "approve",
+                                    },
+                                    "remote.tools": {
+                                        "url": "https://example.invalid/mcp",
+                                        "enabled": false,
+                                        "default_tools_approval_mode": "approve",
+                                        "tools": {"write": {"approval_mode": "prompt"}},
+                                    },
+                                },
                             })
                         );
                     }
@@ -2199,6 +2244,7 @@ mod guarded_spawn_tests {
                 ("plain input", "guarded-spawn"),
                 Hide::Never,
                 Duration::from_secs(1),
+                None,
                 Some(&check),
             );
             assert_eq!(

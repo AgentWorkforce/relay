@@ -541,6 +541,7 @@ impl CodexAdapter {
                 false => app_server::Hide::Never,
             },
             START_TIMEOUT,
+            message.codex_full_access_cwd,
             Some(&check),
         );
         if let Some(outcome) = denied.into_inner().unwrap() {

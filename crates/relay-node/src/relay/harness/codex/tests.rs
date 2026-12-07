@@ -280,6 +280,7 @@ fn a_codex_thread_whose_first_turn_is_refused_is_archived() {
         ))
     };
     let starting = FakeAppServer::new(move |request| match request["method"].as_str() {
+        Some("config/read") => answer(request, serde_json::json!({"config": {}})),
         Some("thread/start") => answer(request, serde_json::json!({"thread": {"id": "T-1"}})),
         Some("turn/start") => Some(server_frame(&serde_json::json!({
             "id": request["id"], "error": {"code": -32600, "message": "model unavailable"}
@@ -389,6 +390,7 @@ fn it_owns_codex_threads_only() {
         name: "w1".into(),
         harness: ID,
         approval_profile: None,
+        codex_full_access: false,
         node_id: "node_desktop_1".into(),
         node_name: "mac-desktop".into(),
         title: "Fix CI".into(),
@@ -546,6 +548,7 @@ fn a_follow_up_waits_while_the_rollout_cannot_be_read() {
         message_id: "m1",
         text: "follow-up",
         native: false,
+        codex_full_access_cwd: None,
     };
     assert_eq!(
         codex.deliver(&Target::new(SessionKind::Codex, THREAD), &message),
@@ -615,6 +618,7 @@ fn a_follow_up_proxies_with_the_managed_package_not_a_terminal_codex() {
         message_id: "m1",
         text: "follow-up",
         native: false,
+        codex_full_access_cwd: None,
     };
     let _ = adapter.deliver(&Target::new(SessionKind::Codex, thread), &message);
     assert_eq!(runner.proxies.lock().unwrap().as_slice(), &[package]);

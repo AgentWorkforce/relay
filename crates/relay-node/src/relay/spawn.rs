@@ -1270,6 +1270,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_effective_codex_full_access_setting_is_saved_with_the_spawn() {
+        let home = tempfile::tempdir().unwrap();
+        let spawner = Arc::new(FakeSpawner::default());
+        let core = core(home.path(), spawner);
+        core.store
+            .update(|store| store.spawn_full_access_codex = Some(true))
+            .unwrap();
+        let (link, sent) = NodeLink::detached(node());
+        let frames = relaycast(link.clone(), sent);
+        let request = request("worker");
+        assert_eq!(request.approval_profile, None);
+        assert_eq!(
+            core.clone().answer_spawn(link, request).await["output"]["ready"],
+            true
+        );
+        let _ = frames.await.unwrap();
+        core.store
+            .update(|store| store.spawn_full_access_codex = Some(false))
+            .unwrap();
+        assert!(core.store.read(|store| store.registrations[0]
+            .spawn
+            .as_ref()
+            .is_some_and(|spawn| spawn.codex_full_access)));
+    }
+
+    #[tokio::test]
     async fn a_spawn_is_refused_when_turned_off_taken_or_failed_to_launch() {
         let home = tempfile::tempdir().unwrap();
         let spawner = Arc::new(FakeSpawner {
@@ -1860,6 +1886,7 @@ mod tests {
             name: name.into(),
             harness: codex::ID,
             approval_profile: None,
+            codex_full_access: false,
             node_id: node().node_id,
             node_name: node().node_name,
             title: "Fix CI".into(),

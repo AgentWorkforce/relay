@@ -38,6 +38,14 @@ pub struct Intent {
         skip_serializing_if = "Option::is_none"
     )]
     pub approval_profile: Option<super::wire::ApprovalProfile>,
+    /// The launch enabled Codex full access for this spawn. A cold resume
+    /// reapplies that policy using this saved value and the worker's folder.
+    #[serde(
+        rename = "codexFullAccess",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub codex_full_access: bool,
     #[serde(rename = "nodeID")]
     pub node_id: String,
     #[serde(rename = "nodeName")]
@@ -177,6 +185,7 @@ impl Intent {
                 invocation_id: self.invocation_id.clone(),
                 harness: self.harness.name().to_string(),
                 approval_profile: self.approval_profile,
+                codex_full_access: self.codex_full_access,
                 requester: self.requester.clone(),
                 launcher: self.launcher.clone(),
                 process,
@@ -501,6 +510,7 @@ pub(super) mod tests {
             name: name.into(),
             harness: claude::ID,
             approval_profile: None,
+            codex_full_access: false,
             node_id: "node_desktop_1".into(),
             node_name: "test-desk-desktop".into(),
             title: "Fix CI".into(),

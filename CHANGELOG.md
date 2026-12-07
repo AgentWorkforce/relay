@@ -9,7 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `agent-relay-node`: Codex spawns with full access run without permission prompts and can use MCP tools. Permission prompts for agent-requested spawns no longer fall back to the machine owner when the requester cannot be reached. Requests for user input stay with the machine owner or the configured question inbox.
+- `agent-relay-node`: Codex spawns with full access run without permission prompts and default to allowing MCP tools, including after a managed thread resumes. Explicit app and tool approval rules still apply.
+- `agent-relay-node`: when a non-interactive spawn has a known requester, permission notices that Relay cannot deliver to it stay pending for retry until they expire, after 15 minutes for Codex or five minutes for Claude.
+- `agent-relay-node`: choices, forms and input notices go to the machine owner, with question escalation using the configured inbox.
 - `agent-relay-node`: relayed messages now wake an Antigravity desktop chat (2.38 or later) that sits open after its turn, instead of waiting for your next prompt in it.
 
 ## [18.21.0] - 2026-12-07

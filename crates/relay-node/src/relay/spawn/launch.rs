@@ -214,6 +214,11 @@ pub trait Spawner: Send + Sync {
             message_id: route.message_id,
             text,
             native: route.native,
+            codex_full_access_cwd: registration
+                .spawn
+                .as_ref()
+                .filter(|spawn| spawn.codex_full_access && spawn.taken_over_at.is_none())
+                .and_then(|spawn| spawn.worker_cwd.as_deref()),
         };
         injector.inject_spawned(registration, route, text, &|| {
             self.deliver(&registration.target, &message)
@@ -232,6 +237,11 @@ pub trait Spawner: Send + Sync {
             message_id: route.message_id,
             text,
             native: route.native,
+            codex_full_access_cwd: registration
+                .spawn
+                .as_ref()
+                .filter(|spawn| spawn.codex_full_access && spawn.taken_over_at.is_none())
+                .and_then(|spawn| spawn.worker_cwd.as_deref()),
         };
         injector.inject_spawned_checked(
             registration,
@@ -266,6 +276,8 @@ pub struct Message<'a> {
     /// From the machine's verified owner, by a direct message: plain text,
     /// for the agent's own user turn.
     pub native: bool,
+    /// Saved launch policy and directory for a managed Codex cold resume.
+    pub codex_full_access_cwd: Option<&'a str>,
 }
 
 type TranscriptCursor = crate::relay::contract::transcript::LocalTranscriptCursor;

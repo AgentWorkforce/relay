@@ -18,6 +18,7 @@ fn descriptor_is_shared_and_unknown_or_other_sessions_are_not_owned() {
         message_id: "m",
         text: "owner text",
         native: true,
+        codex_full_access_cwd: None,
     };
     assert!(matches!(
         adapter.deliver(&target, &message),
@@ -145,6 +146,7 @@ fn restart_finds_only_its_live_host_and_never_adopts_a_reused_pid() {
         name: "worker".into(),
         harness: ID,
         approval_profile: None,
+        codex_full_access: false,
         node_id: "test-node".into(),
         node_name: "test-desktop".into(),
         title: "Test".into(),
@@ -507,6 +509,7 @@ fn dev_upgrade_recovers_delivers_and_stops_legacy_spawned_dev_worker() {
         name: "worker".into(),
         harness: ID,
         approval_profile: None,
+        codex_full_access: false,
         node_id: "test-node".into(),
         node_name: "test-desktop".into(),
         title: "Test".into(),
@@ -586,6 +589,7 @@ fn dev_upgrade_recovers_delivers_and_stops_legacy_spawned_dev_worker() {
                 message_id: "m1",
                 text: "hello",
                 native: true,
+                codex_full_access_cwd: None,
             }
         ),
         Some(InjectOutcome::Delivered)

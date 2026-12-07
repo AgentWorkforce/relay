@@ -89,6 +89,7 @@ pub(super) fn restorable(
         invocation_id: invocation.to_owned(),
         harness: codex::ID.name().into(),
         approval_profile: None,
+        codex_full_access: false,
         requester: None,
         launcher: None,
         process: None,

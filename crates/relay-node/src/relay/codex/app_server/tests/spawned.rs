@@ -33,6 +33,56 @@ fn spawned_resume_must_confirm_the_exact_thread_before_starting_a_turn() {
     }
 }
 
+#[test]
+fn a_cold_full_access_spawn_reapplies_approval_settings_before_its_follow_up() {
+    const THREAD: &str = "01a0f207-6743-7f12-ac70-f791c2c01c65";
+    let server = FakeAppServer::new(|request| {
+        let result = match request["method"].as_str()? {
+            "thread/loaded/list" => json!({"data": []}),
+            "config/read" => {
+                json!({"config": {"mcp_servers": {"local": {"command": "/bin/false"}}}})
+            }
+            "thread/resume" => json!({"thread": {"id": THREAD}}),
+            "turn/start" => json!({"turn": {"id": "t"}}),
+            _ => return None,
+        };
+        Some(server_frame(
+            &json!({"id": request["id"], "result": result}),
+        ))
+    });
+    let seen = server.seen.clone();
+    assert_eq!(
+        delivery::send_spawned_checked(
+            Box::new(server),
+            (drive::claim(THREAD).unwrap(), drive::never()),
+            ("follow up", "m"),
+            Hide::Never,
+            SEND_TIMEOUT,
+            Some("/tmp/worker"),
+            None,
+        ),
+        Ok(true)
+    );
+    let seen = seen.lock().unwrap();
+    let config = seen.iter().find(|r| r["method"] == "config/read").unwrap();
+    assert_eq!(config["params"]["cwd"], "/tmp/worker");
+    let resume = seen
+        .iter()
+        .find(|r| r["method"] == "thread/resume")
+        .unwrap();
+    assert_eq!(
+        resume["params"],
+        json!({
+            "threadId": THREAD, "excludeTurns": true,
+            "approvalPolicy": "never", "sandbox": "danger-full-access",
+            "config": {
+                "apps._default.default_tools_approval_mode": "approve",
+                "mcp_servers.local.default_tools_approval_mode": "approve",
+            },
+        })
+    );
+}
+
 // The Codex hidden turn: a follow-up from the agent that started the spawn
 // goes into the history under the owner's note, anyone else's under the
 // peer's.
