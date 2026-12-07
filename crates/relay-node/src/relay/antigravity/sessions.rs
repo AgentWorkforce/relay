@@ -648,14 +648,29 @@ fn take_answer(
     if event == "stop" && payload["terminationReason"].as_str() != Some("NO_TOOL_CALL") {
         return Some(json!({"relayWait": false}));
     }
-    let Some(binding) = payload["relayBinding"].as_str().filter(|s| !s.is_empty()) else {
-        return Some(if event == "stop" {
+    // The relay registration's thread first, then the Relay Connect room's.
+    let registration = payload["relayBinding"].as_str().filter(|s| !s.is_empty());
+    // Only a registered conversation, or one in a Connect room, waits for
+    // messages; any other only takes what is already waiting.
+    let member = payload["relayConnectMember"] == true;
+    let waits = registration.is_some() || member;
+    // Outside a room the Connect thread is read only when something waits
+    // on it, so other hooks never touch the claims journal for it.
+    let connect = payload["relayConnectBinding"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .filter(|binding| member || config.inbox.has_offered(&format!("{sid}:{binding}")));
+    let idle = || {
+        if event == "stop" && !waits {
             json!({"relayWait": false})
         } else {
             json!({})
-        });
+        }
     };
-    let thread = format!("{sid}:{binding}");
+    let bindings: Vec<&str> = registration.into_iter().chain(connect).collect();
+    if bindings.is_empty() {
+        return Some(idle());
+    }
     let kind = if event == "stop" {
         crate::relay::codex::turn_hook::HookEvent::Stop
     } else {
@@ -666,7 +681,13 @@ fn take_answer(
     if !still_current() {
         return None;
     }
-    let answer = config.inbox.answer(&thread, kind);
+    let Some(answer) = bindings
+        .iter()
+        .map(|binding| config.inbox.answer(&format!("{sid}:{binding}"), kind))
+        .find(|answer| answer.as_object().is_some_and(|o| !o.is_empty()))
+    else {
+        return Some(idle());
+    };
     if event == "stop" {
         let Some(reason) = answer["reason"].as_str().filter(|s| !s.is_empty()) else {
             return Some(json!({}));
