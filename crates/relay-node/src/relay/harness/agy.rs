@@ -260,6 +260,11 @@ impl AgyAdapter {
             };
         }
         let name = name.unwrap_or_default();
+        // Whether a written turn has yet to start is asked before the output
+        // is read: `starting` stops counting a turn once agy wrote for it, so
+        // output read before that answer could still end with the previous
+        // turn's `result` and report a running turn as idle.
+        let starting = starting(&self.logs, &name);
         let state = self.log_state(&name);
         if !agent.alive {
             // Ended: cleanly after a turn's result, or with one running.
@@ -270,7 +275,7 @@ impl AgyAdapter {
                 turn_in_progress,
             };
         }
-        let work = if starting(&self.logs, &name) {
+        let work = if starting {
             WorkState::Working
         } else {
             state.unwrap_or(WorkState::Unknown)
@@ -623,6 +628,9 @@ fn safe_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
+/// The system folders' `agy` on Linux, after the user's `~/.local/bin`.
+const SYSTEM_AGY: [&str; 2] = ["/usr/local/bin/agy", "/usr/bin/agy"];
+
 /// `agy` on this computer, only where Antigravity's caller proof
 /// (`antigravity::proof`) trusts it, so a spawned `agy` can always be told
 /// apart as the registered conversation and reply:
@@ -632,23 +640,39 @@ fn safe_id(id: &str) -> bool {
 ///   (the folders are the proof; a `--dir` install elsewhere is not offered);
 /// - Windows: `%LOCALAPPDATA%\agy\bin\agy.exe` only.
 pub fn find_executable(env: &BTreeMap<String, String>, home: &Path) -> Option<PathBuf> {
+    find_executable_in(env, home, &SYSTEM_AGY.map(Path::new))
+}
+
+/// [`find_executable`], with Linux's system `agy` files given.
+fn find_executable_in(
+    env: &BTreeMap<String, String>,
+    home: &Path,
+    system: &[&Path],
+) -> Option<PathBuf> {
     use crate::platform::exe::runnable;
     if cfg!(windows) {
         let local = env.get("LOCALAPPDATA").filter(|value| !value.is_empty())?;
         return runnable(&Path::new(local).join("agy").join("bin").join("agy"));
     }
-    let installed = runnable(&home.join(".local").join("bin").join("agy"));
+    let installed = home.join(".local").join("bin").join("agy");
     if cfg!(target_os = "macos") {
-        return installed.or_else(|| {
+        return runnable(&installed).or_else(|| {
             let path = env.get("PATH")?;
             crate::platform::exe::find_on(std::ffi::OsStr::new(path), "agy")
         });
     }
-    installed.or_else(|| {
-        ["/usr/local/bin/agy", "/usr/bin/agy"]
-            .into_iter()
-            .find_map(|path| runnable(Path::new(path)))
-    })
+    std::iter::once(installed.as_path())
+        .chain(system.iter().copied())
+        .filter(|path| runs_as_itself(path))
+        .find_map(runnable)
+}
+
+/// Whether `path` is not itself a symlink: Linux names a running program
+/// by its resolved file, and the caller proof trusts the approved folders'
+/// `agy`, never a file a link there points to elsewhere. The folder may
+/// still be a link (the proof resolves it).
+fn runs_as_itself(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink())
 }
 
 #[cfg(all(test, target_os = "macos"))]

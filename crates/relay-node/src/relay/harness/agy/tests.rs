@@ -166,9 +166,12 @@ fn a_result_longer_than_the_tail_still_ends_the_turn() {
 fn it_is_offered_where_agy_is_installed() {
     let home = tempfile::tempdir().unwrap();
     let env = BTreeMap::new();
-    assert_eq!(find_executable(&env, home.path()), None);
+    // No system `agy`, whatever this computer has.
+    assert_eq!(find_executable_in(&env, home.path(), &[]), None);
     let table: Arc<dyn ProcessTable> = Arc::new(FakeProcesses::default());
-    assert_eq!(adapter(home.path(), table.clone()).detect(), Installed::No);
+    if find_executable(&env, home.path()).is_none() {
+        assert_eq!(adapter(home.path(), table.clone()).detect(), Installed::No);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -177,18 +180,29 @@ fn it_is_offered_where_agy_is_installed() {
         let agy = bin.join("agy");
         std::fs::write(&agy, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(find_executable(&env, home.path()), Some(agy.clone()));
+        assert_eq!(
+            find_executable_in(&env, home.path(), &[]),
+            Some(agy.clone())
+        );
         // Elsewhere on PATH: offered on macOS, where Google's signature
         // proves it wherever it is, but not on Linux, where only the
         // installer's folders do, so its chats could not reply.
         let other = tempfile::tempdir().unwrap();
         let env = BTreeMap::from([("PATH".to_string(), bin.display().to_string())]);
-        let expected = cfg!(target_os = "macos").then_some(agy);
-        let system_agy = ["/usr/local/bin/agy", "/usr/bin/agy"]
-            .iter()
-            .any(|p| Path::new(p).exists());
-        if cfg!(target_os = "macos") || !system_agy {
-            assert_eq!(find_executable(&env, other.path()), expected);
+        assert_eq!(
+            find_executable_in(&env, other.path(), &[]),
+            cfg!(target_os = "macos").then(|| agy.clone())
+        );
+        if !cfg!(target_os = "macos") {
+            // A system folder's `agy` is offered, but not one that is a
+            // link to a file elsewhere.
+            let system = tempfile::tempdir().unwrap();
+            let linked = system.path().join("agy");
+            std::os::unix::fs::symlink(&agy, &linked).unwrap();
+            assert_eq!(find_executable_in(&env, other.path(), &[&linked]), None);
+            let copy = system.path().join("agy-copy");
+            std::fs::copy(&agy, &copy).unwrap();
+            assert_eq!(find_executable_in(&env, other.path(), &[&copy]), Some(copy));
         }
     }
 }
