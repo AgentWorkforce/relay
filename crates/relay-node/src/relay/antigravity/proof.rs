@@ -345,6 +345,10 @@ pub fn held(
 /// same kind after its open files are read: the same pid and start time then
 /// mean the same process throughout, so a pid reused since `runtime` was
 /// identified cannot pair one host with another process's conversations.
+///
+/// The open files and that re-identification are read from the kernel, past
+/// any `ProcessSnapshot`: a cached answer would repeat what was read before
+/// the pid could have been reused, and so prove nothing about it.
 pub fn held_by(
     config: &AntigravityConfig,
     table: &dyn ProcessTable,
@@ -352,6 +356,7 @@ pub fn held_by(
     kind: Host,
     uid: u32,
 ) -> Vec<String> {
+    let table = table.uncached().unwrap_or(table);
     let same = || host(table, runtime.pid, uid) == Some((runtime, kind));
     let host = kind;
     let pid = runtime.pid;

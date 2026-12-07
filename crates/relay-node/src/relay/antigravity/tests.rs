@@ -1993,6 +1993,9 @@ fn setup_fake_cli(
     std::fs::create_dir_all(&conversations).unwrap();
     std::fs::create_dir_all(&presence).unwrap();
     let mut open_files = Vec::new();
+    // Every conversation has its database on disk, as with the real `agy`:
+    // one it holds by its presence lock alone has closed that database, not
+    // removed it. Only `dbs` are held open.
     for sid in dbs.iter().chain(locks.iter()) {
         let db = conversations.join(format!("{sid}.db"));
         if !db.exists() {
@@ -2378,6 +2381,26 @@ fn a_cli_chat_whose_uuid_is_also_a_desktop_conversation_is_withheld() {
     // offered as a target at all.
     assert!(live_ids(&config, &table).is_empty());
     assert!(session(&config, &table, 501, SID_B).is_none());
+}
+
+#[test]
+fn a_withheld_parents_sidecar_still_hides_its_subagent() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    const SID_C: &str = "0b9c6a52-31d4-4c3e-9a57-5e0c1d2e3f40";
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, _) = setup_fake_cli(home.path(), &[], &[SID_B, SID_C]);
+    // SID_B is withheld (its UUID is also a desktop conversation), and SID_C
+    // has no summary row: only SID_B's sidecar says SID_C is its subagent.
+    std::fs::create_dir_all(config.conversations()).unwrap();
+    std::fs::write(config.conversations().join(format!("{SID_B}.db")), b"").unwrap();
+    assert_eq!(live_ids(&config, &table), vec![SID_C.to_string()]);
+    let child = serde_json::to_vec(&json!({ "conversationId": SID_C })).unwrap();
+    write_sidecar(&config, Host::Cli, SID_B, &child);
+    assert!(live_ids(&config, &table).is_empty());
+    assert!(session(&config, &table, 501, SID_B).is_none());
+    assert!(session(&config, &table, 501, SID_C).is_none());
 }
 
 #[test]

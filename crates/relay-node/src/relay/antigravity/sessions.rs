@@ -341,17 +341,17 @@ fn recorded_sids(config: &AntigravityConfig) -> Option<Vec<String>> {
 /// A conversation is withheld when its UUID does not resolve to the host
 /// that holds it (`AntigravityConfig::host_of_conversation`): one whose
 /// database is in both hosts' folders, or whose folders cannot be read,
-/// could not have its transcript read for receipts and final answers.
+/// could not have its transcript read for receipts and final answers. A
+/// withheld conversation is not offered, but it is still a parent whose
+/// subagent sidecars classify its children (`Live::parents`), so a child
+/// named only there is not offered as a chat of its own.
 ///
 /// `None` when the hook records or a conversation database cannot be read,
 /// so callers fail closed and keep what they had.
-fn live_entries(
-    config: &AntigravityConfig,
-    table: &dyn ProcessTable,
-    uid: u32,
-) -> Option<Vec<(ProcessInfo, Host, String)>> {
+fn live_entries(config: &AntigravityConfig, table: &dyn ProcessTable, uid: u32) -> Option<Live> {
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
+    let mut withheld = Vec::new();
     let mut desktops = Vec::new();
     for pid in table.all_pids() {
         let Some((runtime, host)) = proof::host(table, pid, uid) else {
@@ -362,6 +362,7 @@ fn live_entries(
         }
         for sid in proof::held_by(config, table, runtime, host, uid) {
             if config.host_of_conversation(&sid) != Some(host) {
+                withheld.push((host, sid));
                 continue;
             }
             if seen.insert(sid.clone()) {
@@ -370,7 +371,7 @@ fn live_entries(
         }
     }
     if desktops.is_empty() {
-        return Some(entries);
+        return Some(Live { entries, withheld });
     }
     for sid in recorded_sids(config)? {
         if seen.contains(&sid) || !conversation_on_disk(config, &sid)? {
@@ -383,18 +384,40 @@ fn live_entries(
             Err(error) if error.kind() == io::ErrorKind::InvalidData => continue,
             Err(_) => return None,
         };
-        if config.host_of_conversation(&sid) != Some(Host::Desktop) {
-            continue;
-        }
-        if let Some(runtime) = desktops
+        let Some(runtime) = desktops
             .iter()
             .find(|rt| rt.pid == record.pid && rt.start == record.start)
-        {
-            seen.insert(sid.clone());
-            entries.push((*runtime, Host::Desktop, sid));
+        else {
+            continue;
+        };
+        if config.host_of_conversation(&sid) != Some(Host::Desktop) {
+            withheld.push((Host::Desktop, sid));
+            continue;
         }
+        seen.insert(sid.clone());
+        entries.push((*runtime, Host::Desktop, sid));
     }
-    Some(entries)
+    Some(Live { entries, withheld })
+}
+
+/// What `live_entries` found: the conversations that can be offered, and
+/// the live ones withheld from that.
+struct Live {
+    entries: Vec<(ProcessInfo, Host, String)>,
+    withheld: Vec<(Host, String)>,
+}
+
+impl Live {
+    /// Every live conversation of `host`, withheld ones included: the
+    /// parents whose subagent sidecars classify that host's children.
+    fn parents(&self, host: Host) -> impl Iterator<Item = &str> {
+        let offered = self.entries.iter().map(|(_, h, sid)| (*h, sid));
+        let withheld = self.withheld.iter().map(|(h, sid)| (*h, sid));
+        offered
+            .chain(withheld)
+            .filter(move |(h, _)| *h == host)
+            .map(|(_, sid)| sid.as_str())
+    }
 }
 
 /// Discover every live non-subagent Antigravity conversation of `uid` (see
@@ -415,19 +438,14 @@ pub fn discover(
     if !proof::SUPPORTED {
         return Some(Vec::new());
     }
-    let entries = live_entries(config, table, uid)?;
+    let live = live_entries(config, table, uid)?;
     let mut classified = HashMap::new();
     let mut failed = false;
     for host in [Host::Desktop, Host::Cli] {
-        let parents: Vec<&str> = entries
-            .iter()
-            .filter(|(_, h, _)| *h == host)
-            .map(|(_, _, sid)| sid.as_str())
-            .collect();
-        if parents.is_empty() {
+        if !live.entries.iter().any(|(_, h, _)| *h == host) {
             continue;
         }
-        match read_summaries(config, host).zip(subagent_ids(config, host, parents)) {
+        match read_summaries(config, host).zip(subagent_ids(config, host, live.parents(host))) {
             Some(classes) => {
                 classified.insert(host, classes);
             }
@@ -438,7 +456,7 @@ pub fn discover(
         return None;
     }
     let mut sessions = Vec::new();
-    for (runtime, host, sid) in entries {
+    for (runtime, host, sid) in live.entries {
         let Some((summaries, children)) = classified.get(&host) else {
             continue;
         };
@@ -466,16 +484,13 @@ pub fn session(
     if !proof::SUPPORTED || !is_uuid(sid) {
         return None;
     }
-    let entries = live_entries(config, table, uid)?;
-    let (runtime, host) = entries
+    let live = live_entries(config, table, uid)?;
+    let (runtime, host) = live
+        .entries
         .iter()
         .find(|(_, _, id)| id == sid)
         .map(|(runtime, host, _)| (*runtime, *host))?;
-    let parents = entries
-        .iter()
-        .filter(|(_, h, _)| *h == host)
-        .map(|(_, _, id)| id.as_str());
-    if subagent_ids(config, host, parents)?.contains(sid) {
+    if subagent_ids(config, host, live.parents(host))?.contains(sid) {
         return None;
     }
     let summary = read_summary(config, host, sid)?;
