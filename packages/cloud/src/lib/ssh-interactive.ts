@@ -11,10 +11,13 @@
 
 import { spawn as spawnProcess } from 'node:child_process';
 import type { ErrorPattern } from '@agent-relay/config/cli-auth-config';
+import type { ChildProcess } from 'node:child_process';
 import {
+  cleanupAskpassScript,
   createAskpassScript,
   buildSystemSshArgs,
   systemOpenSshOffersMlkem768x25519,
+  OPENSSH_MLKEM_KEX_REQUIRED,
   type AuthSshRuntime,
 } from './ssh-runtime.js';
 
@@ -66,6 +69,21 @@ const color = {
 
 // ── Main function ────────────────────────────────────────────────────────────
 
+/** Node's setTimeout delay is a signed 32-bit integer. Larger values fire in about 1ms. */
+const MAX_TIMER_MS = 2_147_483_647;
+const DEFAULT_SESSION_TIMEOUT_MS = 300_000;
+
+/**
+ * Turn a caller-supplied timeout into a delay Node will actually wait for.
+ *
+ * @param value - Requested timeout in milliseconds
+ * @returns A positive integer no larger than {@link MAX_TIMER_MS}
+ */
+function normalizeSessionTimeoutMs(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return DEFAULT_SESSION_TIMEOUT_MS;
+  return Math.min(MAX_TIMER_MS, Math.max(1, Math.floor(value)));
+}
+
 const DEFAULT_RUNTIME: Pick<
   AuthSshRuntime,
   | 'createAskpassScript'
@@ -82,7 +100,7 @@ const DEFAULT_RUNTIME: Pick<
 };
 
 /**
- * Format a remote command for execution inside an ssh2 shell() PTY.
+ * Format a remote command for a login shell's stdin.
  *
  * Wraps the command in `exec sh -c '…'` so the PTY closes cleanly when the
  * target CLI exits (no shell-teardown race with a TUI's alt-screen flush)
@@ -91,11 +109,11 @@ const DEFAULT_RUNTIME: Pick<
  * because zsh's exec builtin treats `PATH=…` as the command name instead of
  * a prefix assignment.
  *
- * We intentionally use `shell()` rather than `exec(cmd, { pty })` because
- * Daytona's sandbox sshd only populates the full login-shell environment
- * (including nvm-managed PATH entries where `claude` / `codex` actually live)
- * for interactive shell sessions. An `exec` channel with a PTY gets a
- * stripped-down environment and the target CLI fails to start silently.
+ * The line is written to an interactive login shell, not passed as an ssh
+ * remote command. Daytona's sandbox only fills in the nvm-managed PATH
+ * (`/usr/local/share/nvm/current/bin`, where `claude` and `codex` live) for
+ * a shell session that sources its login files. An ssh exec request, even
+ * with `-tt`, skips that setup and the CLI is not found.
  */
 export function formatShellInvocation(command: string): string {
   const escaped = command.replace(/'/g, `'\\''`);
@@ -119,6 +137,47 @@ export function wrapWithLaunchCheckpoint(command: string): string {
 }
 
 /**
+ * Write the provider invocation into the remote login shell, then copy the
+ * local terminal's keystrokes after it. ssh owns the output side of the TTY.
+ */
+function forwardTerminalToLoginShell(child: ChildProcess, invocation: string): () => void {
+  if (!child.stdin) {
+    throw new Error(
+      'System ssh was started without a stdin pipe, so the login shell cannot receive the provider command.'
+    );
+  }
+  const stdin = process.stdin;
+  const wasRaw = (stdin as { isRaw?: boolean }).isRaw ?? false;
+  const wasPaused = stdin.isPaused();
+  const onData = (data: Buffer | string) => {
+    child.stdin?.write(data);
+  };
+  const release = () => {
+    stdin.off('data', onData);
+    try {
+      stdin.setRawMode?.(wasRaw);
+    } catch {
+      // ignore
+    }
+    if (wasPaused) stdin.pause();
+  };
+  try {
+    child.stdin.write(invocation);
+    stdin.on('data', onData);
+    try {
+      stdin.setRawMode?.(true);
+    } catch {
+      // stdin is not a TTY in tests and some CI jobs
+    }
+    stdin.resume();
+  } catch (err) {
+    release();
+    throw err;
+  }
+  return release;
+}
+
+/**
  * Run an interactive SSH session with a PTY via the system OpenSSH client.
  *
  * Requires OpenSSH 9.9 or newer, the first release that offers
@@ -137,20 +196,18 @@ export function wrapWithLaunchCheckpoint(command: string): string {
 export async function runInteractiveSession(
   options: InteractiveSessionOptions
 ): Promise<InteractiveSessionResult> {
-  const { ssh, timeoutMs, io, tunnelPort = 1455 } = options;
+  const { ssh, timeoutMs: requestedTimeoutMs, io, tunnelPort = 1455 } = options;
+  const timeoutMs = normalizeSessionTimeoutMs(requestedTimeoutMs);
   const runtime = { ...DEFAULT_RUNTIME, ...options.runtime };
 
   const offersMlkem = await runtime.systemOpenSshOffersMlkem768x25519();
   if (!offersMlkem) {
-    throw new Error(
-      'System OpenSSH does not offer mlkem768x25519-sha256. ' +
-        'Install OpenSSH 9.9 or newer, the first release that offers it, ' +
-        'and confirm `ssh -Q kex` lists mlkem768x25519-sha256.'
-    );
+    throw new Error(OPENSSH_MLKEM_KEX_REQUIRED);
   }
 
-  // Visible checkpoint before the provider CLI takes the terminal.
+  // Visible checkpoint, then the provider CLI, delivered to the login shell.
   const remoteCommand = wrapWithLaunchCheckpoint(options.remoteCommand);
+  const shellInvocation = formatShellInvocation(remoteCommand);
 
   io.log(color.yellow('Starting interactive authentication...'));
   io.log(color.dim('Transport: system ssh'));
@@ -175,12 +232,13 @@ export async function runInteractiveSession(
     });
     sshArgs.push('-tt');
     sshArgs.push(`${ssh.user}@${ssh.host}`);
-    sshArgs.push(remoteCommand);
 
     dbg('system-ssh-spawn', { host: ssh.host, port: ssh.port });
 
+    // No remote command: ssh requests a login shell. The provider command is
+    // written to that shell so profile scripts run before exec.
     const child = runtime.spawnProcess('ssh', sshArgs, {
-      stdio: 'inherit',
+      stdio: ['pipe', 'inherit', 'inherit'],
       env: {
         ...process.env,
         SSH_ASKPASS: askpassPath,
@@ -188,8 +246,9 @@ export async function runInteractiveSession(
         DISPLAY: process.env.DISPLAY || ':0',
       },
     });
+    const releaseTerminal = forwardTerminalToLoginShell(child, shellInvocation);
 
-    execResult = await new Promise((resolve) => {
+    execResult = await new Promise<InteractiveSessionResult>((resolve) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const finish = (result: InteractiveSessionResult) => {
@@ -220,18 +279,13 @@ export async function runInteractiveSession(
         io.error(color.red(`Failed to launch ssh: ${err.message}`));
         finish({ exitCode: 1, exitSignal: null, authDetected: false });
       });
-    });
+    }).finally(releaseTerminal);
   } catch (err) {
     execError = err instanceof Error ? err : new Error(String(err));
     io.log('');
     io.error(color.red(`SSH error: ${execError.message}`));
   } finally {
-    try {
-      const fs = await import('node:fs');
-      fs.unlinkSync(askpassPath);
-    } catch {
-      // ignore
-    }
+    cleanupAskpassScript(askpassPath);
   }
 
   return {

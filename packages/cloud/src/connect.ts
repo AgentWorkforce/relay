@@ -13,7 +13,11 @@ import { CLI_AUTH_CONFIG } from '@agent-relay/config/cli-auth-config';
 import { ensureAuthenticated, authorizedApiFetch } from './auth.js';
 import { defaultApiUrl, type AuthSessionResponse } from './types.js';
 import { runInteractiveSession } from './lib/ssh-interactive.js';
-import type { AuthSshRuntime } from './lib/ssh-runtime.js';
+import {
+  OPENSSH_MLKEM_KEX_REQUIRED,
+  systemOpenSshOffersMlkem768x25519,
+  type AuthSshRuntime,
+} from './lib/ssh-runtime.js';
 
 const PROVIDER_ALIASES: Record<string, string> = {
   claude: 'anthropic',
@@ -135,6 +139,16 @@ export async function connectProvider(options: ConnectProviderOptions): Promise<
   io.log(`Language: ${color.dim(language)}`);
   io.log(color.dim(`Cloud: ${apiUrl}`));
   io.log('');
+
+  // Reject an old OpenSSH before Cloud provisions a sandbox. A throw from
+  // the session would skip the auth completion call and leave that sandbox up.
+  const offersMlkem = await (
+    options.runtime?.systemOpenSshOffersMlkem768x25519 ?? (() => systemOpenSshOffersMlkem768x25519())
+  )();
+  if (!offersMlkem) {
+    throw new Error(OPENSSH_MLKEM_KEX_REQUIRED);
+  }
+
   io.log('Requesting sandbox from cloud...');
 
   let auth = await ensureAuthenticated(apiUrl);
@@ -186,7 +200,10 @@ export async function connectProvider(options: ConnectProviderOptions): Promise<
       errorPatterns: providerConfig.errorPatterns || [],
       timeoutMs,
       io,
-      runtime: options.runtime,
+      runtime: {
+        ...options.runtime,
+        systemOpenSshOffersMlkem768x25519: async () => true,
+      },
     });
   } catch (error) {
     throw new Error(`Failed to connect via SSH: ${error instanceof Error ? error.message : String(error)}`);

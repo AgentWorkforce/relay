@@ -1,5 +1,7 @@
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
 
 import { formatShellInvocation, runInteractiveSession, wrapWithLaunchCheckpoint } from './ssh-interactive.js';
@@ -7,36 +9,50 @@ import { MLKEM768X25519_SHA256 } from './ssh-runtime.js';
 
 function exitingChild(code: number | null, signal: NodeJS.Signals | null = null): ChildProcess {
   const child = new EventEmitter() as ChildProcess;
+  child.stdin = { write: vi.fn(() => true) } as unknown as ChildProcess['stdin'];
   child.kill = () => true;
   queueMicrotask(() => child.emit('exit', code, signal));
   return child;
 }
 
+function missingAskpassPath(): string {
+  return path.join(
+    tmpdir(),
+    `ar-askpass-missing-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`
+  );
+}
+
 function createSession(options?: {
   offersMlkem?: boolean;
   exitCode?: number | null;
+  exitSignal?: NodeJS.Signals | null;
+  timeoutMs?: number;
   spawn?: ReturnType<typeof vi.fn>;
+  setTimeout?: typeof setTimeout;
 }) {
   const loadSSH2 = vi.fn(async () => {
     throw new Error('ssh2 must not be loaded for this session');
   });
-  const spawnProcess = options?.spawn ?? vi.fn(() => exitingChild(options?.exitCode ?? 0));
-  const createAskpassScript = vi.fn(() => '/tmp/ar-askpass-test');
+  const exitCode = options?.exitCode === undefined ? 0 : options.exitCode;
+  const spawnProcess = options?.spawn ?? vi.fn(() => exitingChild(exitCode, options?.exitSignal ?? null));
+  const askpassPath = missingAskpassPath();
+  const createAskpassScript = vi.fn(() => askpassPath);
   const opts = {
     ssh: { host: 'sandbox.example', port: 2222, user: 'daytona', password: 'secret' },
     remoteCommand: 'claude',
     successPatterns: [/authenticated/i],
     errorPatterns: [],
-    timeoutMs: 5000,
+    timeoutMs: options?.timeoutMs ?? 5000,
     io: { log: vi.fn(), error: vi.fn() },
     runtime: {
       loadSSH2,
       createAskpassScript,
       systemOpenSshOffersMlkem768x25519: async () => options?.offersMlkem ?? true,
       spawnProcess,
+      ...(options?.setTimeout ? { setTimeout: options.setTimeout } : {}),
     },
   };
-  return { opts, loadSSH2, spawnProcess, createAskpassScript };
+  return { opts, loadSSH2, spawnProcess, createAskpassScript, askpassPath };
 }
 
 describe('formatShellInvocation', () => {
@@ -96,7 +112,15 @@ describe('runInteractiveSession — system OpenSSH', () => {
     expect(kex).toBe(`KexAlgorithms=^${MLKEM768X25519_SHA256}`);
     expect(args).toContain('1455:127.0.0.1:1455');
     expect(args).toContain('StrictHostKeyChecking=no');
-    expect(args.join(' ')).toContain('launching provider CLI');
+    expect(args).toContain('ForwardAgent=no');
+    expect(args).toContain('-tt');
+    expect(args.at(-1)).toBe('daytona@sandbox.example');
+    expect(args.join(' ')).not.toContain('claude');
+    expect(args.join(' ')).not.toContain('launching provider CLI');
+    const child = spawnProcess.mock.results[0]?.value as ChildProcess;
+    expect(child.stdin?.write).toHaveBeenCalledWith(
+      formatShellInvocation(wrapWithLaunchCheckpoint('claude'))
+    );
     expect(result.authDetected).toBe(true);
     expect(result.exitCode).toBe(0);
   });
@@ -115,5 +139,51 @@ describe('runInteractiveSession — system OpenSSH', () => {
     const result = await runInteractiveSession(opts);
     expect(result.authDetected).toBe(false);
     expect(result.exitCode).toBe(1);
+  });
+
+  it('keeps a null exit code when ssh is killed by a signal', async () => {
+    const { opts } = createSession({ exitCode: null, exitSignal: 'SIGTERM' });
+    const result = await runInteractiveSession(opts);
+    expect(result.exitCode).toBeNull();
+    expect(result.exitSignal).toBe('SIGTERM');
+    expect(result.authDetected).toBe(false);
+  });
+
+  it('clamps the timeout to Node’s timer limit and reports that delay', async () => {
+    const child = new EventEmitter() as ChildProcess;
+    child.stdin = { write: vi.fn(() => true) } as unknown as ChildProcess['stdin'];
+    child.kill = vi.fn(() => true);
+    const spawn = vi.fn(() => child);
+    let scheduled: (() => void) | undefined;
+    let delay = 0;
+    const setTimeoutFn = ((fn: () => void, ms?: number) => {
+      scheduled = fn;
+      delay = ms ?? 0;
+      return 0 as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    const { opts } = createSession({ timeoutMs: 2_147_483_648, spawn, setTimeout: setTimeoutFn });
+
+    const pending = runInteractiveSession(opts);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(delay).toBe(2_147_483_647);
+    scheduled?.();
+    const result = await pending;
+
+    expect(result.authDetected).toBe(false);
+    expect(opts.io.error).toHaveBeenCalledWith(expect.stringContaining('2147483s'));
+  });
+
+  it('uses the default timeout when the requested value is not a positive finite number', async () => {
+    let delay = 0;
+    const setTimeoutFn = ((_: () => void, ms?: number) => {
+      delay = ms ?? 0;
+      return 0 as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    const { opts } = createSession({ timeoutMs: Number.NaN, setTimeout: setTimeoutFn });
+
+    await runInteractiveSession(opts);
+
+    expect(delay).toBe(300_000);
   });
 });

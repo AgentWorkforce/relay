@@ -1,11 +1,16 @@
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import type { spawn as Spawn } from 'node:child_process';
+import fs from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import {
   MLKEM768X25519_SHA256,
   buildSystemSshArgs,
+  cleanupAskpassScript,
+  createAskpassScript,
   opensshOffersMlkem768x25519,
+  renderAskpassProgram,
   systemOpenSshOffersMlkem768x25519,
 } from './ssh-runtime.js';
 
@@ -50,6 +55,7 @@ describe('buildSystemSshArgs', () => {
 
     expect(args).toContain('StrictHostKeyChecking=no');
     expect(args).toContain('UserKnownHostsFile=/dev/null');
+    expect(args).toContain('ForwardAgent=no');
     expect(args.some((arg) => arg.startsWith('HostKeyAlgorithms'))).toBe(false);
     expect(args).toContain('1455:127.0.0.1:1455');
   });
@@ -88,10 +94,20 @@ describe('opensshOffersMlkem768x25519', () => {
   it('rejects a version string that is not OpenSSH', () => {
     expect(opensshOffersMlkem768x25519('Dropbear_2024.85', withAlgorithm)).toBe(false);
   });
+
+  it('accepts the native Windows banner when the kex list has the algorithm', () => {
+    expect(opensshOffersMlkem768x25519('OpenSSH_for_Windows_9.9p2, LibreSSL 3.8.2', withAlgorithm)).toBe(
+      true
+    );
+  });
+
+  it('rejects a Windows build older than 9.9 before trusting its kex list', () => {
+    expect(opensshOffersMlkem768x25519('OpenSSH_for_Windows_9.8p1', withAlgorithm)).toBe(false);
+  });
 });
 
 function fakeSshSpawn(
-  scripts: Record<string, { stdout?: string; stderr?: string; error?: Error }>
+  scripts: Record<string, { stdout?: string; stderr?: string; error?: Error; code?: number | null }>
 ): typeof Spawn {
   return ((command: string, args: readonly string[]) => {
     expect(command).toBe('ssh');
@@ -107,7 +123,7 @@ function fakeSshSpawn(
       }
       if (script.stdout) stdout.emit('data', script.stdout);
       if (script.stderr) stderr.emit('data', script.stderr);
-      child.emit('close', 0);
+      child.emit('close', script.code === undefined ? 0 : script.code);
     });
     return child;
   }) as typeof Spawn;
@@ -127,5 +143,48 @@ describe('systemOpenSshOffersMlkem768x25519', () => {
       '-V': { error: Object.assign(new Error('spawn ssh ENOENT'), { code: 'ENOENT' }) },
     });
     await expect(systemOpenSshOffersMlkem768x25519(spawn)).resolves.toBe(false);
+  });
+
+  it('rejects a nonzero version exit before accepting the banner', async () => {
+    const spawn = fakeSshSpawn({
+      '-V': { stderr: 'OpenSSH_9.9p1\n', code: 1 },
+      '-Q kex': { stdout: `${MLKEM768X25519_SHA256}\n` },
+    });
+    await expect(systemOpenSshOffersMlkem768x25519(spawn)).resolves.toBe(false);
+  });
+
+  it('rejects a nonzero kex-query exit before accepting the algorithm list', async () => {
+    const spawn = fakeSshSpawn({
+      '-V': { stderr: 'OpenSSH_9.9p1\n' },
+      '-Q kex': { stdout: `${MLKEM768X25519_SHA256}\n`, code: 2 },
+    });
+    await expect(systemOpenSshOffersMlkem768x25519(spawn)).resolves.toBe(false);
+  });
+});
+
+describe('createAskpassScript', () => {
+  it('prints a password that contains shell quotes', () => {
+    const password = `a'b`;
+    const program = createAskpassScript(password);
+    try {
+      expect(execFileSync(program, { encoding: 'utf8' })).toBe(`${password}\n`);
+    } finally {
+      cleanupAskpassScript(program);
+      expect(fs.existsSync(program)).toBe(false);
+    }
+  });
+
+  it('gives Windows a cmd launcher that does not put the password on the command line', () => {
+    const password = `p&ass% "word`;
+    const program = renderAskpassProgram('win32', password, 'C:\\Program Files\\nodejs\\node.exe');
+    const cmd = program.files.find((file) => file.name === 'askpass.cmd');
+    const js = program.files.find((file) => file.name === 'askpass.js');
+
+    expect(program.entryName).toBe('askpass.cmd');
+    expect(cmd?.contents).toContain('"C:\\Program Files\\nodejs\\node.exe"');
+    expect(cmd?.contents).toContain('"%~dp0askpass.js"');
+    expect(cmd?.contents).not.toContain(password);
+    expect(js).toBeDefined();
+    expect(execFileSync(process.execPath, ['-e', js!.contents], { encoding: 'utf8' })).toBe(`${password}\n`);
   });
 });
