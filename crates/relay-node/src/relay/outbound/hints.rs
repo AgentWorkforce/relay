@@ -286,18 +286,18 @@ pub(crate) fn query_encode(value: &str) -> String {
     encoded
 }
 
+/// Quotes `value` as one shell word. An apostrophe is written `'"'"'`
+/// (close, a double-quoted apostrophe, reopen), never `'\''`: Codex's sandbox
+/// rules match a command only when Codex can read every word literally, and
+/// it cannot read the `\'` word, so a hint quoted that way ran inside the
+/// sandbox, which refuses the session socket. The `'"'"'` form keeps every
+/// other character, double quotes included, exactly as it is.
 pub fn shell_quote(value: &str) -> String {
     let safe = |c: char| c.is_ascii_alphanumeric() || "%+,-./:=@_".contains(c);
     if !value.is_empty() && value.chars().all(safe) {
         value.to_string()
-    } else if value.contains('\'') && !value.contains(['"', '$', '`', '\\', '!']) {
-        // Codex's sandbox rules match a command only when it can read every
-        // word literally, and the `\'` in a `'\''` escape is not literal: a
-        // hint quoted that way runs inside the sandbox, which refuses the
-        // session socket. Double quotes keep such a value one literal word.
-        format!("\"{value}\"")
     } else {
-        format!("'{}'", value.replace('\'', "'\\''"))
+        format!("'{}'", value.replace('\'', "'\"'\"'"))
     }
 }
 
@@ -306,21 +306,20 @@ mod tests {
     use super::shell_quote;
 
     #[test]
-    fn a_value_with_an_apostrophe_stays_one_literal_word() {
+    fn an_apostrophe_is_quoted_without_a_backslash() {
         assert_eq!(shell_quote("/tmp/relay.sock"), "/tmp/relay.sock");
         assert_eq!(shell_quote("a b"), "'a b'");
         assert_eq!(
             shell_quote("/Users/o'brien/run.sock"),
-            "\"/Users/o'brien/run.sock\""
+            r#"'/Users/o'"'"'brien/run.sock'"#
         );
-        // Double quotes would expand or unescape these, so the value keeps
-        // the single-quote escape.
-        for value in ["it's $HOME", "it's `x`", "it's \\", "it's \"x\"", "it's!"] {
-            assert_eq!(
-                shell_quote(value),
-                format!("'{}'", value.replace('\'', "'\\''")),
-                "{value}"
-            );
+        // Both quote kinds and shell specials survive unchanged.
+        assert_eq!(
+            shell_quote(r#"It's marked "ready" for $HOME `now`!"#),
+            r#"'It'"'"'s marked "ready" for $HOME `now`!'"#
+        );
+        for value in ["it's", r#"it's "x""#, "a'b'c", "'"] {
+            assert!(!shell_quote(value).contains('\\'), "{value}");
         }
     }
 }

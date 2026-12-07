@@ -207,11 +207,12 @@ someone else. If that fails, say so instead of sending another way.";
 /// How a Codex session quotes a message. Codex's sandbox rules let a command
 /// through only when it can read every word literally; a `'\''` escape is not
 /// literal, so a send quoted that way ran in the sandbox, the socket refused
-/// it, and the session reported Agent Relay as unavailable.
-const QUOTING_RULE: &str = "Run each command as one plain command, not from a script. Put the \
-message in single quotes; if it contains an apostrophe, use double quotes instead, with no $, ` \
-or \\ in it. Never escape a quote as '\\'': Agent Relay's sandbox rules do not match that \
-command, so the socket refuses it.";
+/// it, and the session reported Agent Relay as unavailable. `'"'"'` is read
+/// literally and keeps every message exactly, whatever quotes it holds.
+pub(crate) const QUOTING_RULE: &str = "Run each command as one plain command, not from a \
+script. Put the message in single quotes and write each apostrophe in it as '\"'\"' (for \
+example 'it'\"'\"'s \"ready\"'), never as '\\'': Agent Relay's sandbox rules do not match a \
+command with '\\'' in it, so the socket refuses it.";
 
 /// What goes after the server's name for a session that may not have
 /// linked the tools to `address` yet.
@@ -781,15 +782,15 @@ mod tests {
         );
     }
 
-    // A Codex worker's send quoted with `'\''` ran inside Codex's sandbox:
+    // A Codex worker's send quoted with `'\\''` ran inside Codex's sandbox:
     // Codex cannot read that escape literally, so no Agent Relay rule
     // matched, the socket refused the command and the worker reported Agent
-    // Relay as unavailable. A home folder with an apostrophe in it put the
+    // Relay as unavailable. A socket path with an apostrophe in it put the
     // same escape into every command the hints gave.
     #[test]
-    fn codex_commands_stay_inside_the_rules_when_a_path_has_an_apostrophe() {
-        let probe = Path::new("/Users/o'brien/.agentworkforce/desktop/bin/agent-relay-probe");
-        let socket = Path::new("/Users/o'brien/Library/Application Support/x/run/relay.sock");
+    fn codex_commands_stay_inside_the_rules_when_the_socket_path_has_an_apostrophe() {
+        let probe = Path::new("/Users/me/.agentworkforce/desktop/bin/agent-relay-probe");
+        let socket = Path::new("/Users/me/Library/Application Support/o'brien/run/relay.sock");
         let patterns = crate::relay::codex::stop_hook::SandboxRules {
             probe: probe.to_path_buf(),
             socket: socket.to_path_buf(),
@@ -806,15 +807,26 @@ mod tests {
             );
         }
         assert!(!codex_reads_literally("p send --body 'it'\\''s'"));
-        assert!(codex_reads_literally("p send --body \"it's\""));
+        assert!(codex_reads_literally(r#"p send --body 'it'"'"'s "ready"'"#));
+        assert_eq!(
+            shell_words(r#"p send --body 'it'"'"'s "ready"'"#),
+            ["p", "send", "--body", r#"it's "ready""#]
+        );
+        // Codex matches a rule only when the program is a plain word.
+        assert!(!codex_reads_literally("'/a b/p' send --body 'x'"));
     }
 
     #[test]
     fn a_codex_session_is_told_how_to_quote_a_message() {
         let text = codex_preamble(Some(("codex-api", "codex-api@mac")), &codex_commands());
         assert!(text.contains(QUOTING_RULE), "{text}");
-        assert!(QUOTING_RULE.contains("use double quotes instead"));
-        assert!(QUOTING_RULE.contains("Never escape a quote as '\\''"));
+        // The rule's own example is a body Codex reads literally, and the
+        // message it carries keeps both quote kinds.
+        let example = r#"'it'"'"'s "ready"'"#;
+        assert!(QUOTING_RULE.contains(example), "{QUOTING_RULE}");
+        assert!(codex_reads_literally(&format!("p send --body {example}")));
+        assert_eq!(shell_words(example), [r#"it's "ready""#]);
+        assert!(!QUOTING_RULE.contains("double quotes instead"));
     }
 
     // A fresh Codex asked to DM an agent used the "Agent Relay in ChatGPT"
@@ -1299,9 +1311,13 @@ mod tests {
 
     /// Whether Codex reads `command` literally, as its sandbox rules need
     /// (`codex-rs/shell-command/src/bash.rs`, `is_literal_word_or_number`
-    /// and `parse_double_quoted_string`): no unquoted escape or expansion
-    /// character, and no `$`, backquote or backslash in double quotes.
+    /// and `parse_double_quoted_string`): a plain program word, no unquoted
+    /// escape or expansion character, and no `$`, backquote or backslash in
+    /// double quotes.
     fn codex_reads_literally(command: &str) -> bool {
+        if command.starts_with(['\'', '"']) {
+            return false;
+        }
         let mut quote: Option<char> = None;
         for c in command.chars() {
             match (quote, c) {

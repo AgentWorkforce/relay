@@ -224,13 +224,11 @@ fn connect_error(error: &std::io::Error, method: &str, path: &str, timeout: Dura
     if timed_out(error) {
         timeout_error(method, path, timeout)
     } else if error.kind() == std::io::ErrorKind::PermissionDenied {
-        SafeError(
+        SafeError(format!(
             "Access to Agent Relay's session socket was refused; the core may still be running. \
-An agent's sandbox refuses it this way: run the command as one plain command, the way the \
-hint gives it. In Codex, a message containing an apostrophe goes in double quotes (with \
-no $, ` or \\ in it), never escaped as '\\''."
-                .into(),
-        )
+An agent's sandbox refuses it this way. {}",
+            crate::relay::hosted_mcp::QUOTING_RULE
+        ))
     } else {
         SafeError("Agent Relay's session socket is unavailable.".into())
     }
@@ -1099,7 +1097,7 @@ mod tests {
         let text = connect_error(&refused, "POST", "/send?to=a", wait).0;
         assert!(text.starts_with("Access to Agent Relay's session socket was refused"));
         assert!(text.contains("the core may still be running"));
-        assert!(text.contains("double quotes"));
+        assert!(text.contains(crate::relay::hosted_mcp::QUOTING_RULE));
         assert!(!text.contains("unavailable"));
 
         for kind in [
