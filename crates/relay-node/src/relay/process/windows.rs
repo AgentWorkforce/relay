@@ -33,7 +33,7 @@ use windows_sys::Wdk::System::Threading::{
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, LocalFree, DUPLICATE_SAME_ACCESS, FILETIME, HANDLE,
-    UNICODE_STRING,
+    UNICODE_STRING, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
@@ -41,21 +41,17 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileTime, GetFileType, GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, FILE_TYPE_DISK,
-    VOLUME_NAME_DOS,
+    SYNCHRONIZE, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::ProcessStatus::K32EnumProcesses;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess,
-    QueryFullProcessImageNameW, PROCESS_DUP_HANDLE, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+    WaitForSingleObject, PROCESS_DUP_HANDLE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
 /// How long one walk of a process's open handles may take.
 const OPEN_FILES_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// `GetExitCodeProcess`'s answer for a process that has not exited.
-const STILL_ACTIVE: u32 = windows_sys::Win32::Foundation::STILL_ACTIVE as u32;
 
 /// `OpenProcess`'s error for a pid no process has.
 const ERROR_INVALID_PARAMETER: i32 = windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER as i32;
@@ -556,13 +552,11 @@ impl ProcessTable for SystemProcesses {
         let Some(raw) = u32::try_from(pid).ok().filter(|pid| *pid > 0) else {
             return false;
         };
-        let Some(process) = Owned::process(raw, PROCESS_QUERY_LIMITED_INFORMATION) else {
+        let Some(process) = Owned::process(raw, SYNCHRONIZE) else {
             return false;
         };
-        let mut code = 0u32;
-        // SAFETY: a live process handle and a valid out pointer.
-        let read = unsafe { GetExitCodeProcess(process.0, &mut code) };
-        read != 0 && code != STILL_ACTIVE
+        // SAFETY: the handle grants SYNCHRONIZE. A zero timeout never blocks.
+        unsafe { WaitForSingleObject(process.0, 0) == WAIT_OBJECT_0 }
     }
 
     fn all_pids(&self) -> Vec<i32> {
@@ -847,11 +841,12 @@ mod tests {
         // Child retains a handle after waiting. MSYS2 can likewise leave an
         // exited shell in the process chain between Claude and its hook.
         let mut shell = std::process::Command::new("cmd.exe")
-            .args(["/d", "/c", "exit", "0"])
+            .args(["/d", "/c", "exit", "259"])
             .spawn()
             .unwrap();
         let pid = shell.id() as i32;
-        assert!(shell.wait().unwrap().success());
+        // 259 is also the code Windows reports for an active process.
+        assert_eq!(shell.wait().unwrap().code(), Some(259));
 
         let table = SystemProcesses::default();
         assert!(table.zombie(pid));

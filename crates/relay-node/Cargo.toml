@@ -117,7 +117,7 @@ windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Securit
 # process's command line, folder and environment from its PEB, which
 # windows-sys alone would need hand-kept structure offsets for. The
 # windows-sys features these need (Storage_FileSystem, IpHelper,
-# ProcessStatus, Wdk SystemInformation) are on the entry above.
+# ProcessStatus, Wdk SystemInformation, Wdk Threading) are on the entry above.
 [target.'cfg(target_os = "windows")'.dependencies]
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 # End of the core's Windows platform shims.
