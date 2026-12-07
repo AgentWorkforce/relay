@@ -1286,6 +1286,112 @@ describe('authorizedApiFetch re-login', () => {
     logSpy.mockRestore();
   });
 
+  it('retries after interactive login on a fresh budget when the caller signal expired', async () => {
+    vi.stubEnv('SSH_CONNECTION', '10.0.0.2 54321 10.0.0.1 22');
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const caller = new AbortController();
+    let protectedCalls = 0;
+    const protectedSignals: Array<AbortSignal | null | undefined> = [];
+    let refreshSawCallerAbort = false;
+    const fetchSpy = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/api/v1/auth/token/refresh')) {
+        refreshSawCallerAbort = caller.signal.aborted;
+        return new Response('{}', { status: 401 });
+      }
+      if (url.includes('/api/v1/auth/device/start')) {
+        return new Response(
+          JSON.stringify({
+            device_code: 'cld_dc_retry_budget',
+            user_code: 'WXYZ-ABCD',
+            verification_uri: 'https://api.example.test/cloud/device',
+            expires_in: 600,
+            interval: 1,
+          }),
+          { status: 201, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/v1/auth/device/token')) {
+        caller.abort();
+        return new Response(
+          JSON.stringify({
+            access_token: 'reauth-access',
+            refresh_token: 'reauth-refresh',
+            access_token_expires_at: '2999-01-01T00:00:00.000Z',
+            api_url: 'https://api.example.test',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.includes('/api/v1/auth/whoami')) {
+        return new Response('{}', { status: 500 });
+      }
+      protectedCalls += 1;
+      protectedSignals.push(init?.signal);
+      return protectedCalls === 1
+        ? new Response('{}', { status: 401 })
+        : new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const { response } = await authorizedApiFetch(
+      {
+        apiUrl: 'https://api.example.test',
+        accessToken: 'stale-access',
+        refreshToken: 'stale-refresh',
+        accessTokenExpiresAt: '2999-01-01T00:00:00.000Z',
+      },
+      '/api/v1/cli/auth/complete',
+      { method: 'POST', signal: caller.signal }
+    );
+
+    expect(response.status).toBe(200);
+    expect(caller.signal.aborted).toBe(true);
+    expect(refreshSawCallerAbort).toBe(false);
+    expect(protectedSignals[0]).toBe(caller.signal);
+    const retrySignal = protectedSignals[1];
+    expect(retrySignal).toBeInstanceOf(AbortSignal);
+    expect(retrySignal).not.toBe(caller.signal);
+    expect(retrySignal?.aborted).toBe(false);
+    logSpy.mockRestore();
+  });
+
+  it('keeps the caller signal on the first POST and the refresh retry', async () => {
+    const caller = new AbortController();
+    let protectedCalls = 0;
+    const protectedSignals: Array<AbortSignal | null | undefined> = [];
+    const fetchSpy = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/api/v1/auth/token/refresh')) {
+        return Response.json({
+          accessToken: 'refreshed-access',
+          refreshToken: 'refreshed-token',
+          accessTokenExpiresAt: '2999-01-01T00:00:00.000Z',
+          apiUrl: 'https://api.example.test',
+        });
+      }
+      protectedCalls += 1;
+      protectedSignals.push(init?.signal);
+      return new Response('{}', { status: protectedCalls === 1 ? 401 : 200 });
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const { response } = await authorizedApiFetch(
+      {
+        apiUrl: 'https://api.example.test',
+        accessToken: 'stale-access',
+        refreshToken: 'stale-refresh',
+        accessTokenExpiresAt: '2999-01-01T00:00:00.000Z',
+      },
+      '/api/v1/cli/auth/complete',
+      { method: 'POST', signal: caller.signal }
+    );
+
+    expect(response.status).toBe(200);
+    expect(protectedSignals).toEqual([caller.signal, caller.signal]);
+    expect(caller.signal.aborted).toBe(false);
+  });
+
   it('rejects an unsafe host returned by request reauthentication before persistence or whoami', async () => {
     vi.stubEnv('SSH_CONNECTION', '10.0.0.2 54321 10.0.0.1 22');
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);

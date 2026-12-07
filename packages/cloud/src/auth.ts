@@ -930,6 +930,7 @@ export async function authorizedApiFetch(
   }
 
   let refreshableAuth: StoredAuth = activeAuth;
+  let signedInInteractively = false;
   try {
     refreshableAuth = await refreshStoredAuth(refreshableAuth, {
       force: true,
@@ -964,9 +965,19 @@ export async function authorizedApiFetch(
       env: options.env,
       validateApiUrl: options.validateApiUrl,
     });
+    signedInInteractively = true;
   }
 
   options.validateApiUrl?.(activeAuth.apiUrl);
-  response = await apiFetch(activeAuth.apiUrl, activeAuth.accessToken, requestPath, policyInit);
+  // Login can outlast the caller's budget. The first POST and the refresh keep
+  // that signal. The retry gets a new one, so an expired deadline cannot abort
+  // the request the person just signed in to finish.
+  const retryInit: RequestInit = signedInInteractively
+    ? {
+        ...policyInit,
+        signal: AbortSignal.timeout(options.refreshTimeoutMs ?? DEFAULT_REFRESH_TIMEOUT_MS),
+      }
+    : policyInit;
+  response = await apiFetch(activeAuth.apiUrl, activeAuth.accessToken, requestPath, retryInit);
   return { response, auth: activeAuth };
 }
