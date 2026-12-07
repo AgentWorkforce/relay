@@ -9,11 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking Changes
 
-- The `agent-relay` CLI offers X25519MLKEM768 in its default TLS group list and requires Node.js 24.5.0 or newer. Classical groups and TLS 1.2 stay available.
+- The `agent-relay` CLI offers X25519MLKEM768 in its default TLS group list. Node.js 24.5.0 or newer is required for npm and source installs and for Node-based execution. Standalone binaries do not need Node.js. Classical groups and TLS 1.2 stay available.
 
 ### Migration Guidance
 
-- Install Node.js 24.5.0 or newer before installing or running Agent Relay.
+- For an npm or source install, or to run Agent Relay on Node.js, install Node.js 24.5.0 or newer. Standalone binaries do not need Node.js.
 
 ### Added
 

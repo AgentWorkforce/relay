@@ -7,7 +7,7 @@ export const MINIMUM_NODE_VERSION = '24.5.0';
  */
 export function assertSupportedNodeVersion(
   version = process.versions.node,
-  runtime: { bun?: string } = process.versions
+  runtime: { node?: string; bun?: string } = process.versions
 ): void {
   if (runtime.bun) return;
   if (isBelowMinimum(version)) {

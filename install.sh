@@ -300,19 +300,31 @@ get_latest_version() {
     info "Installing version: $VERSION"
 }
 
-# Check if Node.js is available
+# True when `node` is on PATH at major.minor or newer. Patch is ignored.
+# Does not change HAS_NODE.
+node_version_at_least() {
+    local required_major="$1"
+    local required_minor="$2"
+    if ! command -v node &> /dev/null; then
+        return 1
+    fi
+    local version major minor
+    version=$(node -v | sed 's/^v//')
+    major=$(printf '%s' "$version" | cut -d. -f1)
+    minor=$(printf '%s' "$version" | cut -d. -f2)
+    if [ "$major" -gt "$required_major" ] || { [ "$major" -eq "$required_major" ] && [ "${minor:-0}" -ge "$required_minor" ]; }; then
+        return 0
+    fi
+    return 1
+}
+
+# CLI npm and source installs need Node.js 24.5.0, the first Node.js 24
+# release that links OpenSSL 3.5.
 check_node() {
-    if command -v node &> /dev/null; then
-        # 24.5.0 is the first Node.js 24 release that links OpenSSL 3.5.
-        local version major minor
-        version=$(node -v | sed 's/^v//')
-        major=$(printf '%s' "$version" | cut -d. -f1)
-        minor=$(printf '%s' "$version" | cut -d. -f2)
-        if [ "$major" -gt 24 ] || { [ "$major" -eq 24 ] && [ "${minor:-0}" -ge 5 ]; }; then
-            HAS_NODE=true
-            info "Node.js $(node -v) detected"
-            return 0
-        fi
+    if node_version_at_least 24 5; then
+        HAS_NODE=true
+        info "Node.js $(node -v) detected"
+        return 0
     fi
     HAS_NODE=false
     return 1
@@ -839,8 +851,9 @@ install_acp_bridge() {
         return 0
     fi
 
-    # Fall back to npm if Node.js is available
-    if check_node; then
+    # @agent-relay/acp-bridge declares engines.node >=18. Its npm fallback
+    # does not use the CLI's Node.js 24.5 floor.
+    if node_version_at_least 18 0; then
         info "Installing ACP bridge via npm..."
         if npm install -g @agent-relay/acp-bridge@"$VERSION" 2>/dev/null || npm install -g @agent-relay/acp-bridge 2>/dev/null; then
             success "Installed relay-acp via npm (Zed ACP bridge)"
