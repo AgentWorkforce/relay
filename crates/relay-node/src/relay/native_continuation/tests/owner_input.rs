@@ -1549,6 +1549,14 @@ async fn mobile_opt_out_and_retirement_before_commit_leave_no_queue_or_route_cla
         assert!(core.mobile_handoff_enabled(&registration));
         assert!(core.pin_native_input(&registration, &delivery));
         let updating = core.clone();
+        let writer = retire.then(|| {
+            crate::relay::store::StoreHandle::open_agent_store(
+                core.config
+                    .app_data_dir
+                    .join(crate::relay::app_store::STORE_FILE),
+                &crate::relay::machine::machine_prefix(&core.config.host_name),
+            )
+        });
         let (held, pending) = (registration.clone(), delivery.clone());
         let hook = if after_claim {
             &core.owner_input_after_mobile_claim
@@ -1556,10 +1564,8 @@ async fn mobile_opt_out_and_retirement_before_commit_leave_no_queue_or_route_cla
             &core.owner_input_before_mobile_journal
         };
         *hook.lock().unwrap() = Some(Box::new(move || {
-            if retire {
-                let (other, _) = Core::with_plugins(updating.config.clone(), Plugins::default());
-                other
-                    .store
+            if let Some(writer) = writer {
+                writer
                     .update(|store| {
                         store.acknowledge_owner_input(&held.base_url, &held.agent_id, &pending.id)
                     })
