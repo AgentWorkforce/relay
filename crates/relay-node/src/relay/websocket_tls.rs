@@ -123,6 +123,21 @@ struct Roots {
     complete: bool,
 }
 
+/// Selects the aws-lc-rs provider as rustls's process default, once.
+///
+/// `ClientConfig::builder()` uses that default and only installs one itself
+/// when exactly one of `aws-lc-rs` and `ring` is enabled. Call this before
+/// any `builder()` in this crate.
+pub(crate) fn install_aws_lc_provider() {
+    use std::sync::Once;
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        let _ = rustls::crypto::CryptoProvider::install_default(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        );
+    });
+}
+
 /// One configuration, built by the first connect while later ones wait for
 /// it, and read again once it is `REFRESH_AFTER` old (`PARTIAL_REFRESH_AFTER`
 /// for a read that reported errors). A platform that offered no roots is
@@ -152,6 +167,11 @@ impl Shared {
         } else {
             PARTIAL_REFRESH_AFTER
         };
+        // ureq and reqwest still enable rustls's ring feature, so both
+        // providers are compiled and builder() will not pick one. Install
+        // the aws-lc-rs default (X25519MLKEM768 first, classical groups
+        // still offered) and leave the builder call on that default list.
+        install_aws_lc_provider();
         let config = Arc::new(
             rustls::ClientConfig::builder()
                 .with_root_certificates(store)
@@ -188,6 +208,30 @@ mod tests {
             store: rustls::RootCertStore::empty(),
             complete: true,
         }
+    }
+
+    #[test]
+    fn the_advertised_groups_start_with_x25519mlkem768() {
+        let config = client_config();
+        let groups: Vec<rustls::NamedGroup> = config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(
+            groups.first().copied(),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        // Preferred, not required: current peers still negotiate these.
+        assert!(groups.contains(&rustls::NamedGroup::X25519));
+        assert!(groups.contains(&rustls::NamedGroup::secp256r1));
+        assert!(groups.contains(&rustls::NamedGroup::secp384r1));
+        assert!(config
+            .crypto_provider()
+            .cipher_suites
+            .iter()
+            .any(|suite| { suite.version().version == rustls::ProtocolVersion::TLSv1_2 }));
     }
 
     #[test]

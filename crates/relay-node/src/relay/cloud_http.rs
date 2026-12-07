@@ -266,6 +266,7 @@ mod tests {
     use std::thread;
 
     fn test_tls() -> std::sync::Arc<rustls::ClientConfig> {
+        crate::relay::websocket_tls::install_aws_lc_provider();
         let mut roots = rustls::RootCertStore::empty();
         roots
             .add(rustls::pki_types::CertificateDer::from(
@@ -319,6 +320,7 @@ mod tests {
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(
             include_bytes!("../../tests/fixtures/platform-tls/localhost-key.der").to_vec(),
         );
+        crate::relay::websocket_tls::install_aws_lc_provider();
         let config = std::sync::Arc::new(
             rustls::ServerConfig::builder()
                 .with_no_client_auth()
