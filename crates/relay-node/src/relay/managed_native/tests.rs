@@ -195,6 +195,40 @@ impl World {
         std::fs::remove_file(self.descriptor.receipts.join(format!("{uuid}.json"))).unwrap();
         std::fs::remove_file(self.paths.descriptor(SID)).unwrap();
     }
+    pub(crate) fn unattempted_record(
+        &self,
+        core: &Core,
+        r: &Registration,
+        d: &Delivery,
+        text: &str,
+    ) {
+        let input = Input::new(r, d, text);
+        let paths = Paths::new(core);
+        let record = Record {
+            version: 1,
+            binding: input.binding.clone(),
+            uuid: input.uuid.clone(),
+            digest: input.digest.clone(),
+            descriptor: self.descriptor.clone(),
+            attempted: false,
+        };
+        save(
+            &paths.shared(&input).join(format!("{}.json", input.uuid)),
+            &record,
+        )
+        .unwrap();
+    }
+    pub(crate) fn hold_session_lock(
+        &self,
+        core: &Core,
+        r: &Registration,
+        d: &Delivery,
+    ) -> std::fs::File {
+        let input = Input::new(r, d, "unused");
+        let directory = Paths::new(core).shared(&input);
+        durable_dirs(&directory).unwrap();
+        fs::lock_exclusive(&directory.join(".lock")).unwrap()
+    }
     fn input(&self, id: &str, text: &str) -> Input {
         let r: Registration = serde_json::from_value(json!({"name":"worker","agentID":"recipient",
             "target":{"kind":"claude-terminal","id":SID},"baseURL":"https://relay.test",

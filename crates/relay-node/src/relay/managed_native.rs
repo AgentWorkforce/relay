@@ -2,7 +2,7 @@
 //! A descriptor proves only a local transport, never sender authority.
 use crate::platform::fs;
 use crate::relay::{
-    daemon::Core,
+    daemon::{Config, Core},
     delivery::policy::{Delivery, MessageRef},
     harness::claude::channel::{self, SendError},
     inject::{CheckedAdmission, InjectOutcome, NativeAdmission},
@@ -42,21 +42,24 @@ struct Paths {
     journal: PathBuf,
 }
 impl Paths {
+    #[cfg(test)]
     fn new(core: &Core) -> Self {
-        let state = core
-            .config
+        Self::from_config(&core.config)
+    }
+    fn from_config(config: &Config) -> Self {
+        let state = config
             .env
             .get("XDG_STATE_HOME")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                std::fs::canonicalize(&core.config.home)
-                    .unwrap_or_else(|_| core.config.home.clone())
+                std::fs::canonicalize(&config.home)
+                    .unwrap_or_else(|_| config.home.clone())
                     .join(".local/state")
             });
         Self {
             registry: state.join("agent-relay/native-headless"),
-            journal: core.config.app_data_dir.join("managed-native-claude"),
+            journal: config.app_data_dir.join("managed-native-claude"),
         }
     }
     fn descriptor(&self, sid: &str) -> PathBuf {
@@ -331,8 +334,6 @@ fn save(path: &Path, record: &Record) -> io::Result<()> {
         &serde_json::to_vec(record).map_err(|_| io::ErrorKind::InvalidData)?,
     )
 }
-/// Both observation and submission serialize with every Core writing this
-/// provider's shared session-receipts directory, including other app builds.
 fn offer(
     paths: &Paths,
     input: &Input,
@@ -342,6 +343,47 @@ fn offer(
 ) -> Offer {
     offer_route(paths, input, table, admit, timeout, false)
 }
+/// Read-only discovery must not make ordinary routes depend on writable
+/// managed storage, a descriptor, or another delivery's session lock.
+fn prior_record(paths: &Paths, input: &Input) -> Result<Option<Record>, InjectOutcome> {
+    let mut prior: Option<Record> = None;
+    for path in [
+        paths.record(input),
+        paths.shared(input).join(format!("{}.json", input.uuid)),
+    ] {
+        if let Some(record) = optional::<Record>(&path).map_err(|_| uncertain())? {
+            if !record.matches(input) {
+                return Err(refused());
+            }
+            if let Some(old) = prior
+                .as_ref()
+                .filter(|old| old.attempted && record.attempted)
+            {
+                if old.digest != record.digest || old.descriptor != record.descriptor {
+                    return Err(uncertain());
+                }
+            }
+            if prior.as_ref().is_none_or(|old| !old.attempted) {
+                prior = Some(record);
+            }
+        }
+    }
+    Ok(prior)
+}
+fn observe_record(record: &Record, input: &Input) -> Offer {
+    if record.attempted {
+        Offer::Outcome(
+            receipt(&record.descriptor, input, &record.digest)
+                .ok()
+                .flatten()
+                .unwrap_or_else(uncertain),
+        )
+    } else {
+        Offer::Ready
+    }
+}
+/// New submission serializes on registry/.core-input/<session-hash>/.lock.
+/// Prior receipt observation is read-only and does not acquire that lock.
 fn offer_route(
     paths: &Paths,
     input: &Input,
@@ -350,6 +392,29 @@ fn offer_route(
     timeout: Duration,
     prefer_existing: bool,
 ) -> Offer {
+    let initial = match prior_record(paths, input) {
+        Ok(record) => record,
+        Err(outcome) => return Offer::Outcome(outcome),
+    };
+    if let Some(record) = initial.as_ref().filter(|record| record.attempted) {
+        return observe_record(record, input);
+    }
+    if initial.is_none() && prefer_existing {
+        return Offer::Absent;
+    }
+    // No receiver and no selection: existing native delivery needs no managed
+    // directory creation, permission changes, fsync or advisory lock.
+    match descriptor(paths, &input.binding.session_id) {
+        Ok(None) if initial.is_none() => {
+            return if admit.is_some() {
+                Offer::Outcome(waiting())
+            } else {
+                Offer::Absent
+            }
+        }
+        Err(outcome) => return Offer::Outcome(outcome),
+        _ => {}
+    }
     // This location and lock survive descriptor removal and are common to
     // every app-data directory. Observe them before considering another route.
     let shared_dir = paths.shared(input);
@@ -362,26 +427,12 @@ fn offer_route(
     };
     let record_path = paths.record(input);
     let shared_path = shared_dir.join(format!("{}.json", input.uuid));
-    let mut prior: Option<Record> = None;
-    for path in [&record_path, &shared_path] {
-        let record: Option<Record> = match optional(path) {
-            Ok(record) => record,
-            Err(_) => return Offer::Outcome(uncertain()),
-        };
-        if let Some(record) = record {
-            if !record.matches(input) {
-                return Offer::Outcome(refused());
-            }
-            if record.attempted {
-                return Offer::Outcome(
-                    receipt(&record.descriptor, input, &record.digest)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(uncertain),
-                );
-            }
-            prior = Some(record);
-        }
+    let prior = match prior_record(paths, input) {
+        Ok(record) => record,
+        Err(outcome) => return Offer::Outcome(outcome),
+    };
+    if let Some(record) = prior.as_ref().filter(|record| record.attempted) {
+        return observe_record(record, input);
     }
     if prior.is_none() && prefer_existing {
         return Offer::Absent;
@@ -520,25 +571,25 @@ impl Core {
         r: &Registration,
         d: &Delivery,
         text: &str,
+        hold_unattempted: bool,
     ) -> Option<InjectOutcome> {
         if r.target.kind != SessionKind::ClaudeTerminal || !canonical_uuid(&r.target.id) {
             return None;
         }
-        let paths = Paths::new(self);
+        let config = self.config.clone();
         let input = Input::new(r, d, text);
         match tokio::task::spawn_blocking(move || {
-            offer_route(
-                &paths,
-                &input,
-                &SystemProcesses::default(),
-                None,
-                RECEIPT_WAIT,
-                true,
-            )
+            let paths = Paths::from_config(&config);
+            match prior_record(&paths, &input) {
+                Ok(Some(record)) => observe_record(&record, &input),
+                Ok(None) => Offer::Absent,
+                Err(outcome) => Offer::Outcome(outcome),
+            }
         })
         .await
         {
             Ok(Offer::Outcome(outcome)) => Some(outcome),
+            Ok(Offer::Ready) if hold_unattempted => Some(waiting()),
             Ok(Offer::Absent | Offer::Ready) => None,
             Err(_) => Some(uncertain()),
         }
@@ -554,7 +605,11 @@ impl Core {
         if r.target.kind != SessionKind::ClaudeTerminal || !canonical_uuid(&r.target.id) {
             return None;
         }
-        let paths = Paths::new(self);
+        let config = self.config.clone();
+        let paths = match tokio::task::spawn_blocking(move || Paths::from_config(&config)).await {
+            Ok(paths) => paths,
+            Err(_) => return Some(waiting()),
+        };
         let input = Input::new(r, d, text);
         let check_paths = paths.clone();
         let check_input = input.clone();

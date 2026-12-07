@@ -193,7 +193,15 @@ impl Core {
         }
         #[cfg(unix)]
         if let Some(outcome) = self
-            .observe_managed_headless(registration, delivery, &text)
+            .observe_managed_headless(
+                registration,
+                delivery,
+                &text,
+                !matches!(
+                    source,
+                    InputSource::Owner | InputSource::OwnerWaiting | InputSource::OwnerRefused(_)
+                ),
+            )
             .await
         {
             // The shared attempt can belong to another Core app-data dir;

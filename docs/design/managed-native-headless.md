@@ -50,7 +50,11 @@ standard channel::user_turn frame with a newline and terminates it with a
 newline. The prefix separates truncated JSON left by a previous writer. A
 complete JSON object missing only its newline can be parsed when this prefix
 terminates it; the receiver's durable UUID deduplication, not the newline,
-prevents a second provider submission. Uncertain input is never resent. The frame contains only type, stable UUID and
+prevents a second provider submission. `InDoubt` is not cancellation: bytes
+already buffered in the pipe can produce their first provider submission
+later. Core initially reports uncertainty, never Delivered; a later observation
+requires the exact acceptance receipt. Core never resends that uncertain UUID
+and cannot retract bytes already written. The frame contains only type, stable UUID and
 message with role user and original content. Sender/audit identity remains in
 Core's structured delivery rather than being embedded in provider text.
 
@@ -78,6 +82,11 @@ InDoubt. A content/session/UUID conflict refuses. No error includes message,
 provider output or credentials.
 
 ## Serialization and recovery
+
+Read-only discovery checks existing records without creating directories or
+acquiring the write lock. With no record, ordinary delivery and enabled mobile
+routes do not depend on writable managed state. Unknown authority retains its
+retryable wait when a prior unattempted channel has changed.
 
 Core uses an advisory per-session lock and shared write-ahead journal under
 `native-headless/.core-input/<sha256-session-id>/` in the registry. This path

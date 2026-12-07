@@ -1326,6 +1326,7 @@ async fn external_managed_owner_and_bot_reach_real_fifo_without_spawn_or_peer_fr
             .await,
             InjectOutcome::Delivered
         );
+        assert_eq!(world.frames.lock().unwrap().len(), index + 1);
         let frames = world.frames.lock().unwrap();
         assert_eq!(
             frames[index]["message"]["content"],
@@ -1566,4 +1567,106 @@ async fn another_core_cannot_peer_inject_a_managed_attempt_after_descriptor_remo
         InjectOutcome::InDoubt(_)
     ));
     assert_eq!(world.frames.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn unattempted_stale_channel_does_not_turn_unknown_authority_into_refusal() {
+    let (_home, _server, core, _native, registration, delivery, _cloud, world) =
+        managed_core_fixture().await;
+    world.unattempted_record(&core, &registration, &delivery, "not submitted");
+    world.stale_descriptor();
+    assert!(matches!(
+        core.deliver_session_text(
+            &registration,
+            &delivery,
+            String::new(),
+            InputSource::OwnerWaiting
+        )
+        .await,
+        InjectOutcome::Waiting(_)
+    ));
+    assert!(world.frames.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn ordinary_peer_does_not_wait_for_another_managed_delivery_lock() {
+    let (_home, _server, core, native, registration, delivery, _cloud, world) =
+        managed_core_fixture().await;
+    let _held = world.hold_session_lock(&core, &registration, &delivery);
+    *native.allowed_peer.lock().unwrap() = Some(delivery.message_id.clone());
+    let result = tokio::time::timeout(
+        Duration::from_millis(500),
+        core.deliver_session_text(
+            &registration,
+            &delivery,
+            "ordinary peer input".into(),
+            InputSource::Peer,
+        ),
+    )
+    .await;
+    assert_eq!(
+        result.expect("unrelated peer must not wait on managed lock"),
+        InjectOutcome::Delivered
+    );
+    assert!(world.frames.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn existing_mobile_route_needs_no_writable_managed_state() {
+    use std::os::unix::fs::PermissionsExt;
+    for symlink in [false, true] {
+        let (_home, _server, old, native, registration, delivery, cloud, world) =
+            managed_core_fixture().await;
+        let state = world.root.join("unused-state");
+        std::fs::create_dir(&state).unwrap();
+        let selected = if symlink {
+            let link = world.root.join("state-link");
+            std::os::unix::fs::symlink(&state, &link).unwrap();
+            link
+        } else {
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o500)).unwrap();
+            state.clone()
+        };
+        let mut config = old.config.clone();
+        config
+            .env
+            .insert("XDG_STATE_HOME".into(), selected.display().to_string());
+        let (core, _) = Core::with_plugins(
+            config,
+            Plugins {
+                cloud,
+                injector: native.clone(),
+                ..Plugins::default()
+            },
+        );
+        boot_fixture_core(&core).await;
+        core.mobile_claude_plugins
+            .fixture_target(registration.target.clone());
+        core.mobile_claude_plugins.note_poll(&registration.target);
+        let _bell = core
+            .mobile_claude_plugins
+            .listen(&registration.target)
+            .unwrap();
+        assert!(core.mobile_handoff_enabled(&registration));
+        assert!(matches!(
+            core.deliver_session_text(
+                &registration,
+                &delivery,
+                "existing mobile input".into(),
+                InputSource::Owner
+            )
+            .await,
+            InjectOutcome::Waiting(_)
+        ));
+        assert!(core
+            .previous_mobile_delivery(&registration, &delivery, true)
+            .await
+            .is_some());
+        assert!(
+            !state.join("agent-relay").exists(),
+            "discovery must not create managed state"
+        );
+        assert!(world.frames.lock().unwrap().is_empty());
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
 }

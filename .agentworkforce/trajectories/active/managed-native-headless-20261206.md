@@ -44,3 +44,11 @@ regression additionally checks a fresh peer classification in another Core
 after descriptor/receipt removal; the stable shared attempt must prevent a
 second injection. Final results are attached to PR2366. A reviewed release
 pair and live human/bot acceptance remain integration work owned by Root.
+
+Fresh review repair: discovery is read-only until a managed route is selected,
+ordinary peers do not wait on the managed writer lock, unattempted channel
+changes cannot override an authority wait, and filesystem canonicalization
+runs on a blocking worker. Added Core regressions cover read-only/symlinked
+unused XDG state, an unrelated peer during a held managed lock, and a stale
+unattempted receiver while authority is unknown. The revoked-acceptance
+regression explicitly asserts no extra provider frame.
