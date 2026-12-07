@@ -81,7 +81,10 @@ function readClientHello(record: Buffer): DefaultClientHello {
 
 function captureDefaultClientHello(): Promise<Buffer> {
   return new Promise((resolve, reject) => {
+    let client: tls.TLSSocket | undefined;
+    let accepted: net.Socket | undefined;
     const server = net.createServer((socket) => {
+      accepted = socket;
       const chunks: Buffer[] = [];
       socket.on('error', () => {});
       socket.on('data', (chunk: Buffer) => {
@@ -92,6 +95,7 @@ function captureDefaultClientHello(): Promise<Buffer> {
         if (buf.length < 5 + recordLength) return;
         clearTimeout(timer);
         socket.destroy();
+        client?.destroy();
         server.close();
         resolve(buf.subarray(0, 5 + recordLength));
       });
@@ -99,6 +103,8 @@ function captureDefaultClientHello(): Promise<Buffer> {
 
     const fail = (error: Error) => {
       clearTimeout(timer);
+      accepted?.destroy();
+      client?.destroy();
       server.close();
       reject(error);
     };
@@ -115,12 +121,12 @@ function captureDefaultClientHello(): Promise<Buffer> {
         return;
       }
       // Host, port, and certificate checking only. No cipher list and no group list.
-      const socket = tls.connect({
+      client = tls.connect({
         host: '127.0.0.1',
         port: address.port,
         rejectUnauthorized: false,
       });
-      socket.on('error', () => {});
+      client.on('error', () => {});
     });
   });
 }

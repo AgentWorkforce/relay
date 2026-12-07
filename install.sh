@@ -303,8 +303,12 @@ get_latest_version() {
 # Check if Node.js is available
 check_node() {
     if command -v node &> /dev/null; then
-        NODE_VERSION=$(node -v | cut -d'v' -f2 | cut -d'.' -f1)
-        if [ "$NODE_VERSION" -ge 22 ]; then
+        # 24.5.0 is the first Node.js 24 release that links OpenSSL 3.5.
+        local version major minor
+        version=$(node -v | sed 's/^v//')
+        major=$(printf '%s' "$version" | cut -d. -f1)
+        minor=$(printf '%s' "$version" | cut -d. -f2)
+        if [ "$major" -gt 24 ] || { [ "$major" -eq 24 ] && [ "${minor:-0}" -ge 5 ]; }; then
             HAS_NODE=true
             info "Node.js $(node -v) detected"
             return 0
@@ -1041,10 +1045,10 @@ install_via_npm() {
     step "Installing via npm..."
 
     if ! check_node; then
-        error "Node.js 22+ is required for npm installation. Please install Node.js first:
+        error "Node.js 24.5+ is required for npm installation. Please install Node.js first:
 
   macOS:   brew install node
-  Linux:   curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt-get install -y nodejs
+  Linux:   curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash - && sudo apt-get install -y nodejs
 
 Or use nvm: curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.0/install.sh | bash"
     fi
@@ -1145,7 +1149,7 @@ install_from_source() {
     step "Installing from source..."
 
     if ! check_node; then
-        error "Node.js 22+ is required for source installation"
+        error "Node.js 24.5+ is required for source installation"
     fi
 
     # The checkout lives in its own directory, never the install root itself:
@@ -1407,7 +1411,7 @@ main() {
         if [ -n "$STANDALONE_FAILURE_REASON" ]; then
             warn "Standalone install was rejected after verification failed (any previous install was left untouched)."
             echo "  $STANDALONE_FAILURE_REASON"
-            echo "  Install Node.js 22+ to use the npm fallback, then rerun this installer."
+            echo "  Install Node.js 24.5+ to use the npm fallback, then rerun this installer."
             echo ""
         fi
         warn "No standalone binary available and Node.js not found."
@@ -1416,12 +1420,12 @@ main() {
         echo ""
         echo "  1. Wait for standalone binaries (coming soon for your platform)"
         echo ""
-        echo "  2. Install Node.js 22+ using one of these methods:"
+        echo "  2. Install Node.js 24.5+ using one of these methods:"
         echo ""
         echo "     # Using nvm (recommended - works on macOS and Linux)"
         echo "     curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.0/install.sh | bash"
         echo "     source ~/.bashrc  # or ~/.zshrc"
-        echo "     nvm install 22"
+        echo "     nvm install 24"
         echo ""
 
         if [ "$OS" = "darwin" ]; then
@@ -1434,7 +1438,7 @@ main() {
             # Detect package manager
             if command -v apt-get &> /dev/null; then
                 echo "     # Ubuntu/Debian"
-                echo "     curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -"
+                echo "     curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -"
                 echo "     sudo apt-get install -y nodejs"
             elif command -v dnf &> /dev/null; then
                 echo "     # Fedora/RHEL"

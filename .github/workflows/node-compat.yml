@@ -29,10 +29,11 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        # Node 22.14.0 links OpenSSL 3.0, so the default-group test fails there.
+        # 24.5.0 is the engines floor: the first Node.js 24 release that links OpenSSL 3.5.
+        # The floating 24 leg tracks the current Node.js 24 release.
         # Node 25 excluded - better-sqlite3 doesn't have prebuilt binaries yet
         # and fails to compile with Node 25's V8 API changes.
-        node-version: ['24.23.0', '24']
+        node-version: ['24.5.0', '24']
       fail-fast: false
 
     container:
@@ -93,8 +94,8 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        # Node 25 excluded - better-sqlite3 doesn't support it yet
-        node-version: ['22.14.0', '24']
+        # Same floor as install-test. Node 25 excluded - better-sqlite3 doesn't support it yet.
+        node-version: ['24.5.0', '24']
       fail-fast: false
 
     container:

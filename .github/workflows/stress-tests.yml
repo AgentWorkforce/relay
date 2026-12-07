@@ -31,7 +31,7 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
-        node-version: [22.14.0]
+        node-version: ['24.23.0']
       fail-fast: false
 
     steps:

@@ -1,6 +1,6 @@
 # Post-publish verification - Multi-Node.js version testing
 #
-# Tests agent-relay npm package installation across Node.js 22 and 24
+# Tests agent-relay npm package installation on Node.js 24.5.0 and the current 24 release.
 #
 # Usage:
 #   # Test latest published version across all Node versions
@@ -10,22 +10,22 @@
 #   PACKAGE_VERSION=2.0.25 docker compose -f scripts/post-publish-verify/docker-compose.yml up --build
 #
 #   # Test single Node version
-#   docker compose -f scripts/post-publish-verify/docker-compose.yml up --build node22
+#   docker compose -f scripts/post-publish-verify/docker-compose.yml up --build node245
 #
 #   # Cleanup
 #   docker compose -f scripts/post-publish-verify/docker-compose.yml down --rmi local
 
 services:
-  # Node.js 22 (minimum supported version)
-  node22:
+  # Node.js 24.5.0 (engines floor: first 24.x release that links OpenSSL 3.5)
+  node245:
     build:
       context: .
       dockerfile: Dockerfile
       args:
-        NODE_VERSION: '22'
+        NODE_VERSION: '24.5.0'
         PACKAGE_VERSION: '${PACKAGE_VERSION:-latest}'
     environment:
-      NODE_VERSION: '22'
+      NODE_VERSION: '24.5.0'
       PACKAGE_VERSION: '${PACKAGE_VERSION:-latest}'
 
   # Node.js 24 (current)
