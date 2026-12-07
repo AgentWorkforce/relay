@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `agent-relay cloud connect`: the local SSH agent is not forwarded into the sandbox.
 - `agent-relay cloud connect`: host-key checking stays disabled for ephemeral sandbox hosts (`StrictHostKeyChecking=no`).
 - `agent-relay cloud connect`: login still completes when a Daytona sandbox resolves `localhost` to `::1`, because the OAuth callback is forwarded to `127.0.0.1`.
+- `agent-relay cloud connect`: an SSH banner such as "Last successful login" is not treated as the provider signing in.
 
 ### Fixed
 

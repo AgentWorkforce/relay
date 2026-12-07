@@ -150,9 +150,15 @@ export function createAskpassScript(password: string): string {
   );
   fs.mkdirSync(dir, { mode: 0o700 });
   try {
+    // mkdir honors umask. chmod makes the directory owner-only even when umask is 0.
+    fs.chmodSync(dir, 0o700);
     const program = renderAskpassProgram(process.platform, password, process.execPath);
     for (const file of program.files) {
-      fs.writeFileSync(path.join(dir, file.name), file.contents, { mode: 0o700 });
+      const filePath = path.join(dir, file.name);
+      // 'wx' fails if the name already exists, so a replacement cannot receive the password.
+      fs.writeFileSync(filePath, file.contents, { mode: 0o600, flag: 'wx' });
+      // The Unix helper is executed. The Node script is only read. Neither is group- or world-readable.
+      fs.chmodSync(filePath, file.name.endsWith('.js') ? 0o600 : 0o700);
     }
     helperAskpassDirs.add(dir);
     return path.join(dir, program.entryName);

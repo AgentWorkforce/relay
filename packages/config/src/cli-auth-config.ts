@@ -83,6 +83,13 @@ export interface CLIAuthConfig {
 export const CODEX_PINNED_VERSION = '0.138.0';
 
 /**
+ * A provider's own success line, such as "Login successful".
+ * An SSH banner such as "Last successful login" is the words in the other
+ * order and does not match.
+ */
+const PROVIDER_LOGIN_SUCCEEDED = /(?:login|authentication)\s+successful\b/i;
+
+/**
  * CLI commands and URL patterns for each provider
  *
  * Each CLI tool outputs an OAuth URL when run without credentials.
@@ -171,7 +178,12 @@ export const CLI_AUTH_CONFIG: Record<string, CLIAuthConfig> = {
         description: 'Generic enter prompt',
       },
     ],
-    successPatterns: [/success/i, /authenticated/i, /logged\s*in/i, /you.*(?:are|now).*logged/i],
+    successPatterns: [
+      PROVIDER_LOGIN_SUCCEEDED,
+      /authenticated/i,
+      /logged\s*in/i,
+      /you.*(?:are|now).*logged/i,
+    ],
     errorPatterns: [
       {
         pattern: /oauth\s*error.*(?:status\s*code\s*)?400/i,
@@ -223,7 +235,7 @@ export const CLI_AUTH_CONFIG: Record<string, CLIAuthConfig> = {
         description: 'Trust directory prompt',
       },
     ],
-    successPatterns: [/success/i, /authenticated/i, /logged\s*in/i],
+    successPatterns: [PROVIDER_LOGIN_SUCCEEDED, /authenticated/i, /logged\s*in/i],
   },
   google: {
     command: 'gemini',
@@ -263,7 +275,7 @@ export const CLI_AUTH_CONFIG: Record<string, CLIAuthConfig> = {
         description: 'Terms acceptance',
       },
     ],
-    successPatterns: [/success/i, /authenticated/i, /logged\s*in/i, /ready/i],
+    successPatterns: [PROVIDER_LOGIN_SUCCEEDED, /authenticated/i, /logged\s*in/i, /ready/i],
   },
   opencode: {
     command: 'opencode',
@@ -290,7 +302,7 @@ export const CLI_AUTH_CONFIG: Record<string, CLIAuthConfig> = {
     // Success patterns include credential added, existing credentials list,
     // and OpenCode's API-key flow terminal "Done" line.
     successPatterns: [
-      /success/i,
+      PROVIDER_LOGIN_SUCCEEDED,
       /authenticated/i,
       /logged\s*in/i,
       /credential\s*added/i,
@@ -312,7 +324,7 @@ export const CLI_AUTH_CONFIG: Record<string, CLIAuthConfig> = {
         description: 'Login prompt',
       },
     ],
-    successPatterns: [/success/i, /authenticated/i, /logged\s*in/i],
+    successPatterns: [PROVIDER_LOGIN_SUCCEEDED, /authenticated/i, /logged\s*in/i],
   },
   cursor: {
     command: 'agent', // Cursor CLI installs as 'agent'
@@ -364,7 +376,12 @@ export const CLI_AUTH_CONFIG: Record<string, CLIAuthConfig> = {
         description: 'Generic enter prompt',
       },
     ],
-    successPatterns: [/success/i, /authenticated/i, /logged\s*in/i, /you.*(?:are|now).*logged/i],
+    successPatterns: [
+      PROVIDER_LOGIN_SUCCEEDED,
+      /authenticated/i,
+      /logged\s*in/i,
+      /you.*(?:are|now).*logged/i,
+    ],
     errorPatterns: [
       {
         pattern: /oauth\s*error|auth.*failed|authentication\s*error/i,
@@ -422,7 +439,7 @@ export const CLI_AUTH_CONFIG: Record<string, CLIAuthConfig> = {
       },
     ],
     successPatterns: [
-      /success/i,
+      PROVIDER_LOGIN_SUCCEEDED,
       /authenticated/i,
       /logged\s*in/i,
       /you.*(?:are|now).*logged/i,
@@ -474,7 +491,7 @@ export const CLI_AUTH_CONFIG: Record<string, CLIAuthConfig> = {
       },
     ],
     successPatterns: [
-      /success/i,
+      PROVIDER_LOGIN_SUCCEEDED,
       /authenticated/i,
       /logged\s*in/i,
       /signed\s*in/i,
@@ -533,7 +550,13 @@ export const CLI_AUTH_CONFIG: Record<string, CLIAuthConfig> = {
         description: 'Login success prompt',
       },
     ],
-    successPatterns: [/success/i, /authenticated/i, /logged\s*in/i, /logged\s*in\s*as/i, /welcome/i],
+    successPatterns: [
+      PROVIDER_LOGIN_SUCCEEDED,
+      /authenticated/i,
+      /logged\s*in/i,
+      /logged\s*in\s*as/i,
+      /welcome/i,
+    ],
     errorPatterns: [
       {
         pattern: /access_denied|invalid_grant|unauthorized/i,

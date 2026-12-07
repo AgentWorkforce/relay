@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 
+import { CLI_AUTH_CONFIG } from '@agent-relay/config/cli-auth-config';
+
 import { formatShellInvocation, runInteractiveSession, wrapWithLaunchCheckpoint } from './ssh-interactive.js';
 import { MLKEM768X25519_SHA256 } from './ssh-runtime.js';
 
@@ -320,5 +322,42 @@ describe('runInteractiveSession — system OpenSSH', () => {
     else delete (process.stdout as { columns?: number }).columns;
     if (rows) Object.defineProperty(process.stdout, 'rows', rows);
     else delete (process.stdout as { rows?: number }).rows;
+  });
+
+  it('ignores a last-login banner and output that arrives before the command is written', async () => {
+    Object.defineProperty(process.stdin, 'isTTY', { configurable: true, value: true });
+    Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true });
+    const stdoutWrite = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    let onData: ((data: string) => void) | undefined;
+    let onExit: ((status: { exitCode: number | null; signal: string | null }) => void) | undefined;
+    const spawnLoginPty = vi.fn(() => ({
+      write: () => {
+        // Still before pattern matching is enabled.
+        onData?.('Login successful\r\n');
+      },
+      resize: () => {},
+      onData: (listener: (data: string) => void) => {
+        onData = listener;
+      },
+      onExit: (listener: (status: { exitCode: number | null; signal: string | null }) => void) => {
+        onExit = listener;
+      },
+      kill: vi.fn(),
+    }));
+    const { opts } = createSession();
+    opts.successPatterns = CLI_AUTH_CONFIG.anthropic.successPatterns;
+    opts.runtime = { ...opts.runtime, spawnLoginPty };
+
+    const pending = runInteractiveSession(opts);
+    await Promise.resolve();
+    const sawSuccess = () =>
+      stdoutWrite.mock.calls.some((call) => String(call[0]).includes('Authentication successful'));
+    onData?.('Last successful login: Mon Dec 7 from 10.0.0.1\r\n');
+    expect(sawSuccess()).toBe(false);
+    onData?.('Login successful\r\n');
+    expect(sawSuccess()).toBe(true);
+    onExit?.({ exitCode: 0, signal: null });
+    await expect(pending).resolves.toMatchObject({ authDetected: true, exitCode: 0 });
+    stdoutWrite.mockRestore();
   });
 });

@@ -192,9 +192,12 @@ describe('systemOpenSshOffersMlkem768x25519', () => {
 });
 
 function runAskpass(program: string): string {
-  if (process.platform === 'win32') {
-    const shell = process.env.ComSpec ?? 'cmd.exe';
-    return execFileSync(shell, ['/d', '/s', '/c', program], { encoding: 'utf8' });
+  // execFile, not a shell. A Windows .cmd entry would need cmd.exe /c, which
+  // would hand the helper path to a shell. Run the Node script instead.
+  if (program.endsWith('.cmd')) {
+    return execFileSync(process.execPath, [path.join(path.dirname(program), 'askpass.js')], {
+      encoding: 'utf8',
+    });
   }
   return execFileSync(program, { encoding: 'utf8' });
 }
@@ -204,6 +207,8 @@ describe('createAskpassScript', () => {
     const password = `a'b`;
     const program = createAskpassScript(password);
     try {
+      expect(fs.statSync(program).mode & 0o077).toBe(0);
+      expect(fs.statSync(path.dirname(program)).mode & 0o077).toBe(0);
       expect(runAskpass(program)).toBe(`${password}\n`);
     } finally {
       try {
@@ -228,13 +233,10 @@ describe('createAskpassScript', () => {
       const shell = process.env.ComSpec ?? 'cmd.exe';
       const args = ['/d', '/s', '/c', entry];
       expect(path.basename(shell).toLowerCase()).toMatch(/^cmd(\.exe)?$/);
-      if (process.platform === 'win32') {
-        expect(execFileSync(shell, args, { encoding: 'utf8' })).toBe(`${password}\n`);
-      } else {
-        expect(execFileSync(process.execPath, [path.join(dir, 'askpass.js')], { encoding: 'utf8' })).toBe(
-          `${password}\n`
-        );
-      }
+      expect(args).toEqual(['/d', '/s', '/c', entry]);
+      expect(execFileSync(process.execPath, [path.join(dir, 'askpass.js')], { encoding: 'utf8' })).toBe(
+        `${password}\n`
+      );
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -258,9 +260,10 @@ describe('createAskpassScript', () => {
 
   it('does not recursively remove an unrelated ar-askpass directory', () => {
     const dir = path.join(tmpdir(), `ar-askpass-unrelated-${process.pid}-${Date.now()}`);
-    fs.mkdirSync(dir);
-    fs.writeFileSync(path.join(dir, 'keep.txt'), 'keep');
-    fs.writeFileSync(path.join(dir, 'askpass'), 'not-ours');
+    fs.mkdirSync(dir, { mode: 0o700 });
+    fs.chmodSync(dir, 0o700);
+    fs.writeFileSync(path.join(dir, 'keep.txt'), 'keep', { mode: 0o600, flag: 'wx' });
+    fs.writeFileSync(path.join(dir, 'askpass'), 'not-ours', { mode: 0o600, flag: 'wx' });
     try {
       expect(() => cleanupAskpassScript(path.join(dir, 'askpass'))).not.toThrow();
       expect(fs.existsSync(dir)).toBe(true);

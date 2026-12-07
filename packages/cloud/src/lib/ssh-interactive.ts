@@ -423,6 +423,11 @@ async function runLoginPty(
       };
       process.stdout.on('resize', onResize);
 
+      // Match successPatterns only on output that arrives after this write.
+      // The ssh2 shell() path did the same: it wrote the provider command,
+      // discarded the buffer, and then enabled matching, so a MOTD already
+      // received could not count. Output delivered by this write is still
+      // before that point.
       try {
         pty.write(shellInvocation);
       } catch (error) {
