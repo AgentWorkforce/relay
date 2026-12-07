@@ -54,8 +54,9 @@ fn parse_summary_timestamp_ms(raw: &str) -> Option<i64> {
         .map(|dt| dt.timestamp_millis())
 }
 
-/// Whether `read_record` failed because the record is not valid JSON, as
-/// opposed to the file not being readable (which can also be `InvalidData`).
+/// Whether `read_record` failed because the record could not be parsed as a
+/// record (not JSON, or JSON of another shape), as opposed to the file not
+/// being readable (which can also be `InvalidData`).
 pub(super) fn malformed(error: &io::Error) -> bool {
     error
         .get_ref()
