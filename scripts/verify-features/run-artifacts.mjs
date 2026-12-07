@@ -62,9 +62,8 @@ function ensureRealDirectory(directory, label, { recursive = false } = {}) {
   }
 }
 
-// Node.js 24.5.0 fs.rmSync treats a symlink to a directory as a directory and
-// throws ERR_FS_EISDIR unless recursive is set. Recursive removal would follow
-// that link. Unlink removes only the symlink.
+// Node.js 24.5.0 fs.rmSync throws ERR_FS_EISDIR on a symlink to a directory.
+// unlinkSync removes the link entry and avoids that error.
 function removeExistingLink(linkPath) {
   try {
     unlinkSync(linkPath);
