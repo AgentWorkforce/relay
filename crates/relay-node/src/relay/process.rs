@@ -996,8 +996,6 @@ pub struct SystemProcesses {
     #[cfg(target_os = "macos")]
     antigravity_cli_signatures: macos_signing::SignatureCache,
     #[cfg(windows)]
-    windows: windows::Cache,
-    #[cfg(windows)]
     windows_signatures: windows_signing::SignatureCache,
 }
 
