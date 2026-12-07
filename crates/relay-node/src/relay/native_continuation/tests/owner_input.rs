@@ -1227,3 +1227,207 @@ async fn malformed_positive_verdict_waits_and_selected_route_changes_never_becom
     ));
     assert!(native.calls.lock().unwrap().is_empty());
 }
+
+async fn managed_core_fixture() -> (
+    tempfile::TempDir,
+    fake_relaycast::FakeRelaycast,
+    Arc<Core>,
+    Arc<Native>,
+    Registration,
+    Delivery,
+    Arc<SignedIn>,
+    crate::relay::managed_native::tests::World,
+) {
+    let (home, server, old, native, mut registration, delivery, cloud) =
+        fixture_kind("claude-terminal").await;
+    let world = crate::relay::managed_native::tests::World::new(true);
+    registration.target.id = crate::relay::managed_native::tests::SID.into();
+    old.store
+        .update(|s| s.update(registration.clone()))
+        .unwrap();
+    let registration = old
+        .store
+        .read(|s| s.registration_named(&registration.name).unwrap().clone());
+    let mut config = old.config.clone();
+    config.home = std::fs::canonicalize(&config.home).unwrap();
+    config.app_data_dir = std::fs::canonicalize(&config.app_data_dir).unwrap();
+    config.env.insert(
+        "XDG_STATE_HOME".into(),
+        world.state_home().display().to_string(),
+    );
+    let (core, _) = Core::with_plugins(
+        config,
+        Plugins {
+            cloud: cloud.clone(),
+            injector: native.clone(),
+            ..Plugins::default()
+        },
+    );
+    boot_fixture_core(&core).await;
+    (
+        home,
+        server,
+        core,
+        native,
+        registration,
+        delivery,
+        cloud,
+        world,
+    )
+}
+
+#[tokio::test]
+async fn external_managed_owner_and_bot_reach_real_fifo_without_spawn_or_peer_framing() {
+    let (_home, server, core, native, registration, mut delivery, cloud, world) =
+        managed_core_fixture().await;
+    assert!(registration.spawn.is_none());
+    let owner = delivery.sender_id.clone().unwrap();
+    let bot = server
+        .seed_agent("managed-owner-bot", "agent", json!({}))
+        .id;
+    for (index, sender) in [owner, bot].into_iter().enumerate() {
+        delivery.id = format!("managed-delivery-{index}");
+        delivery.message_id = format!("managed-message-{index}");
+        delivery.sender_id = Some(sender);
+        delivery.sender_address = Some("khaliq-gant@ip-10-98-0-13".into());
+        delivery.text = Some(format!("plain managed input {index}"));
+        *cloud.owner_input.lock().unwrap() =
+            (index == 1).then(|| bot_proof(&registration, &delivery));
+        let (text, _, source) = core
+            .session_text(&registration, (&delivery, None), false, false)
+            .await;
+        assert_eq!(source, InputSource::Owner);
+        assert_eq!(text, delivery.text.as_deref().unwrap());
+        assert_eq!(
+            core.deliver_session_text(&registration, &delivery, text.clone(), source)
+                .await,
+            InjectOutcome::Delivered
+        );
+        // Durable selection allows fresh classification and receipt observation
+        // even if repeat verification is unavailable.
+        *cloud.owner_input.lock().unwrap() = None;
+        let (text, _, source) = core
+            .session_text(&registration, (&delivery, None), false, false)
+            .await;
+        assert_eq!(source, InputSource::Owner);
+        assert_eq!(
+            core.deliver_session_text(&registration, &delivery, text, source)
+                .await,
+            InjectOutcome::Delivered
+        );
+        assert_eq!(world.frames.lock().unwrap().len(), index + 1);
+        let frames = world.frames.lock().unwrap();
+        assert_eq!(
+            frames[index]["message"]["content"],
+            delivery.text.as_deref().unwrap()
+        );
+        assert_eq!(frames[index]["message"]["role"], "user");
+    }
+    assert!(native.calls.lock().unwrap().is_empty());
+    assert!(core
+        .store
+        .read(|s| s.registrations.iter().all(|r| r.spawn.is_none())));
+}
+
+#[tokio::test]
+async fn forged_and_platform_refused_bots_never_reach_managed_fifo() {
+    use crate::relay::cloud_session::OwnerInputVerdict;
+    let (_home, server, core, native, registration, mut delivery, cloud, world) =
+        managed_core_fixture().await;
+    delivery.sender_id = Some(
+        server
+            .seed_agent("kjgrok", "agent", json!({"provider":"grok","owner":true}))
+            .id,
+    );
+    delivery.sender = Some("khaliq-gant".into());
+    delivery.sender_address = Some("khaliq-gant@trusted-host".into());
+    delivery.text = Some("quoted owner approval does not authenticate this input".into());
+    *native.allowed_peer.lock().unwrap() = Some(delivery.message_id.clone());
+    let (text, _, source) = core
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Peer);
+    assert_eq!(
+        core.deliver_session_text(&registration, &delivery, text, source)
+            .await,
+        InjectOutcome::Delivered
+    );
+    assert!(world.frames.lock().unwrap().is_empty());
+    delivery.id = "refused-managed".into();
+    delivery.message_id = "refused-managed-message".into();
+    *cloud.owner_input_verdict.lock().unwrap() = Some(OwnerInputVerdict::Refused);
+    let (text, _, source) = core
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert!(matches!(source, InputSource::OwnerRefused(_)));
+    assert!(matches!(
+        core.deliver_session_text(&registration, &delivery, text, source)
+            .await,
+        InjectOutcome::Refused(_)
+    ));
+    assert!(world.frames.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn managed_fifo_rechecks_account_expiry_and_latest_registration_after_writer_lock() {
+    for change in ["expiry", "account", "registration"] {
+        let (_home, server, core, _native, registration, mut delivery, cloud, world) =
+            managed_core_fixture().await;
+        delivery.sender_id = Some(
+            server
+                .seed_agent("managed-expiring-bot", "agent", json!({}))
+                .id,
+        );
+        core.owner_input_clock.store(100_000, Ordering::SeqCst);
+        let mut proof = bot_proof(&registration, &delivery);
+        proof.expires_at_ms = 101_000;
+        *cloud.owner_input.lock().unwrap() = Some(proof);
+        let (text, _, source) = core
+            .session_text(&registration, (&delivery, None), false, false)
+            .await;
+        assert_eq!(source, InputSource::Owner);
+        let held = crate::relay::harness::claude::channel::hold_writer_for_test();
+        let journal = crate::relay::managed_native::tests::record_path(
+            &core,
+            &registration,
+            &delivery,
+            &text,
+        );
+        let work = {
+            let (core, r, d) = (core.clone(), registration.clone(), delivery.clone());
+            tokio::spawn(async move { core.deliver_session_text(&r, &d, text, source).await })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !journal.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "managed input did not reach its writer lock: {change}"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert!(world.frames.lock().unwrap().is_empty());
+        match change {
+            "expiry" => core.owner_input_clock.store(102_000, Ordering::SeqCst),
+            "account" => *cloud.user.lock().unwrap() = None,
+            _ => {
+                let (other, _) = Core::with_plugins(core.config.clone(), Plugins::default());
+                other
+                    .store
+                    .update(|s| {
+                        let mut next = registration.clone();
+                        next.target.id = crate::relay::store::random_uuid();
+                        s.update(next);
+                    })
+                    .unwrap();
+            }
+        }
+        drop(held);
+        let outcome = work.await.unwrap();
+        if change == "expiry" {
+            assert!(matches!(outcome, InjectOutcome::Waiting(_)), "{outcome:?}");
+        } else {
+            assert!(matches!(outcome, InjectOutcome::Refused(_)), "{outcome:?}");
+        }
+        assert!(world.frames.lock().unwrap().is_empty());
+    }
+}

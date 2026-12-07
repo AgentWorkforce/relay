@@ -208,6 +208,15 @@ impl Core {
             }
             return outcome;
         }
+        #[cfg(unix)]
+        if source == InputSource::Owner {
+            if let Some(outcome) = self
+                .deliver_managed_headless(registration, delivery, &text)
+                .await
+            {
+                return outcome;
+            }
+        }
         // Existing receipts above are observations, not new submissions.
         // Only a fresh hand-over needs a current sender verdict.
         if self.native_input_retired(registration, delivery) {

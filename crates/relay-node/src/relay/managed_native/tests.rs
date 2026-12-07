@@ -1,0 +1,686 @@
+use super::*;
+use crate::relay::process::{FakeProcess, FakeProcesses};
+use serde_json::{json, Value};
+use std::{
+    io::{BufRead, BufReader, Write},
+    os::unix::fs::PermissionsExt,
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+};
+
+pub(crate) const SID: &str = "c0a1b2c3-0000-4000-8000-012345678901";
+/// A real FIFO and an echo-only child, never a model or live account.
+pub(crate) struct World {
+    _home: tempfile::TempDir,
+    pub(crate) root: PathBuf,
+    paths: Paths,
+    descriptor: Descriptor,
+    pub(crate) frames: Arc<Mutex<Vec<Value>>>,
+    invalid: Arc<AtomicUsize>,
+    table: Arc<FakeProcesses>,
+    stop: Arc<AtomicBool>,
+    child: Child,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl World {
+    pub(crate) fn new(ack: bool) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(home.path()).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let paths = Paths {
+            registry: root.join("state/agent-relay/native-headless"),
+            journal: root.join("core-journal"),
+        };
+        fs::create_private_dir_all(&paths.registry).unwrap();
+        let instance_id = crate::relay::store::random_uuid();
+        let directory = root.join("runtime").join(&instance_id);
+        let receipts = root.join("receipts");
+        fs::create_private_dir_all(&directory).unwrap();
+        fs::create_private_dir_all(&receipts).unwrap();
+        let fifo = channel::input_path(&directory, SID);
+        let cpath = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        fs::write_atomic(
+            &channel::log_path(&directory, SID),
+            format!("{}\n", json!({"type":"result","session_id":SID})).as_bytes(),
+        )
+        .unwrap();
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let descriptor = Descriptor {
+            version: 1,
+            kind: "claude".into(),
+            session_id: SID.into(),
+            instance_id,
+            runtime_pid: std::process::id() as i32,
+            child_pid: child.id() as i32,
+            directory,
+            receipts,
+        };
+        fs::write_atomic(
+            &paths.descriptor(SID),
+            &serde_json::to_vec(&descriptor).unwrap(),
+        )
+        .unwrap();
+        let table = Arc::new(FakeProcesses::default());
+        let system = SystemProcesses::default();
+        for pid in [descriptor.runtime_pid, descriptor.child_pid] {
+            let p = system.process(pid).unwrap();
+            table.insert(
+                pid,
+                FakeProcess {
+                    parent: p.parent,
+                    uid: p.uid,
+                    start: p.start,
+                    ..Default::default()
+                },
+            );
+        }
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let invalid = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut reader = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(&fifo)
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let (saved, finished, bad, d) = (
+            frames.clone(),
+            stop.clone(),
+            invalid.clone(),
+            descriptor.clone(),
+        );
+        let thread = std::thread::spawn(move || {
+            let mut pending = Vec::new();
+            let mut buffer = [0u8; 4096];
+            while !finished.load(Ordering::SeqCst) {
+                match reader.read(&mut buffer) {
+                    Ok(n) if n > 0 => {
+                        pending.extend_from_slice(&buffer[..n]);
+                        while let Some(end) = pending.iter().position(|b| *b == b'\n') {
+                            let line: Vec<_> = pending.drain(..=end).collect();
+                            let Ok(frame) = serde_json::from_slice::<Value>(&line) else {
+                                if line.iter().any(|b| !b.is_ascii_whitespace()) {
+                                    bad.fetch_add(1, Ordering::SeqCst);
+                                }
+                                continue;
+                            };
+                            let Some(uuid) = frame["uuid"].as_str() else {
+                                continue;
+                            };
+                            let Some(text) = frame["message"]["content"].as_str() else {
+                                continue;
+                            };
+                            let digest = hash(format!("{SID}\0{uuid}\0{text}"));
+                            let path = d.receipts.join(format!("{uuid}.json"));
+                            let mut receipt = json!({"version":1,"session_id":SID,"uuid":uuid,"digest":digest,
+                                "instance_id":d.instance_id,"state":"in_doubt"});
+                            fs::write_atomic(&path, &serde_json::to_vec(&receipt).unwrap())
+                                .unwrap();
+                            stdin.write_all(&line).unwrap();
+                            stdin.flush().unwrap();
+                            let mut echoed = String::new();
+                            if stdout.read_line(&mut echoed).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            saved
+                                .lock()
+                                .unwrap()
+                                .push(serde_json::from_str(&echoed).unwrap());
+                            if ack {
+                                receipt["state"] = json!("accepted");
+                                fs::write_atomic(&path, &serde_json::to_vec(&receipt).unwrap())
+                                    .unwrap();
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    _ => {}
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        Self {
+            _home: home,
+            root,
+            paths,
+            descriptor,
+            frames,
+            invalid,
+            table,
+            stop,
+            child,
+            thread: Some(thread),
+        }
+    }
+    pub(crate) fn state_home(&self) -> PathBuf {
+        self.root.join("state")
+    }
+    fn input(&self, id: &str, text: &str) -> Input {
+        let r: Registration = serde_json::from_value(json!({"name":"worker","agentID":"recipient",
+            "target":{"kind":"claude-terminal","id":SID},"baseURL":"https://relay.test",
+            "registeredAt":"2026-12-06T00:00:00Z"}))
+        .unwrap();
+        let d = Delivery {
+            id: id.into(),
+            message_id: format!("message-{id}"),
+            sender_id: Some("owner".into()),
+            ..Default::default()
+        };
+        Input::new(&r, &d, text)
+    }
+    fn outcome(&self, input: &Input, admit: Option<&(dyn NativeAdmission + Send + Sync)>) -> Offer {
+        offer(
+            &self.paths,
+            input,
+            &*self.table,
+            admit,
+            Duration::from_millis(100),
+        )
+    }
+}
+impl Drop for World {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+fn outcome(offer: Offer) -> InjectOutcome {
+    match offer {
+        Offer::Outcome(o) => o,
+        o => panic!("{o:?}"),
+    }
+}
+
+#[test]
+fn exact_user_body_reaches_real_child_once_and_prior_receipt_needs_no_new_admission() {
+    let w = World::new(true);
+    let input = w.input("one", "plain owner input λ\nwith attachments");
+    assert_eq!(
+        outcome(w.outcome(&input, Some(&|| true))),
+        InjectOutcome::Delivered
+    );
+    assert_eq!(
+        outcome(w.outcome(&input, Some(&|| false))),
+        InjectOutcome::Delivered
+    );
+    assert_eq!(outcome(w.outcome(&input, None)), InjectOutcome::Delivered);
+    let frames = w.frames.lock().unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["type"], "user");
+    assert_eq!(frames[0]["message"]["role"], "user");
+    assert_eq!(frames[0]["message"]["content"], input.text);
+    assert_eq!(frames[0]["uuid"], input.uuid);
+    assert_eq!(frames[0].as_object().unwrap().len(), 3);
+}
+
+#[test]
+fn interrupted_frame_is_discarded_by_newline_and_uncertain_command_is_not_replayed() {
+    let w = World::new(true);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(channel::input_path(&w.descriptor.directory, SID))
+        .unwrap();
+    file.write_all(br#"{"type":"user","uuid":"interrupted"#)
+        .unwrap();
+    let input = w.input("fresh", "fresh input");
+    assert_eq!(
+        outcome(w.outcome(&input, Some(&|| true))),
+        InjectOutcome::Delivered
+    );
+    assert_eq!(w.invalid.load(Ordering::SeqCst), 1);
+    assert_eq!(w.frames.lock().unwrap().len(), 1);
+    assert_eq!(
+        w.frames.lock().unwrap()[0]["message"]["content"],
+        "fresh input"
+    );
+}
+
+#[test]
+fn timeout_is_nonreplayable_across_journal_reload_and_runtime_rotation() {
+    let w = World::new(false);
+    let input = w.input("uncertain", "may arrive late");
+    assert!(matches!(
+        outcome(w.outcome(&input, Some(&|| true))),
+        InjectOutcome::InDoubt(_)
+    ));
+    let mut d = w.descriptor.clone();
+    d.instance_id = crate::relay::store::random_uuid();
+    fs::write_atomic(&w.paths.descriptor(SID), &serde_json::to_vec(&d).unwrap()).unwrap();
+    assert!(matches!(
+        outcome(w.outcome(&input, Some(&|| true))),
+        InjectOutcome::InDoubt(_)
+    ));
+    std::fs::remove_file(w.paths.descriptor(SID)).unwrap();
+    assert!(matches!(
+        outcome(w.outcome(&input, None)),
+        InjectOutcome::InDoubt(_)
+    ));
+    assert_eq!(w.frames.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn receiver_acceptance_survives_rotation_and_removal_but_content_and_binding_conflicts_refuse() {
+    let w = World::new(true);
+    let input = w.input("accepted", "owner text");
+    assert_eq!(
+        outcome(w.outcome(&input, Some(&|| true))),
+        InjectOutcome::Delivered
+    );
+    std::fs::remove_file(w.paths.descriptor(SID)).unwrap();
+    assert_eq!(outcome(w.outcome(&input, None)), InjectOutcome::Delivered);
+    let changed = w.input("accepted", "different text");
+    assert!(matches!(
+        outcome(w.outcome(&changed, Some(&|| true))),
+        InjectOutcome::Refused(_)
+    ));
+    let mut moved = input.clone();
+    moved.binding.recipient_id = "another-recipient".into();
+    assert!(matches!(
+        outcome(w.outcome(&moved, None)),
+        InjectOutcome::Refused(_)
+    ));
+    assert_eq!(w.frames.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn two_independent_core_calls_serialize_and_submit_the_same_uuid_once() {
+    let w = World::new(true);
+    let input = w.input("concurrent", "one exact input");
+    std::thread::scope(|s| {
+        let a = s.spawn(|| outcome(w.outcome(&input, Some(&|| true))));
+        let b = s.spawn(|| outcome(w.outcome(&input, Some(&|| true))));
+        assert_eq!(a.join().unwrap(), InjectOutcome::Delivered);
+        assert_eq!(b.join().unwrap(), InjectOutcome::Delivered);
+    });
+    assert_eq!(w.frames.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn admission_after_route_lock_wait_and_at_first_byte_preserves_retryable_denial() {
+    let w = World::new(true);
+    let input = w.input("held", "must wait");
+    let lock = fs::lock_exclusive(&w.descriptor.receipts.join(".core-input.lock")).unwrap();
+    let valid = AtomicBool::new(true);
+    let guard = CheckedAdmission(|| {
+        if valid.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(waiting())
+        }
+    });
+    std::thread::scope(|scope| {
+        let work = scope.spawn(|| outcome(w.outcome(&input, Some(&guard))));
+        valid.store(false, Ordering::SeqCst);
+        drop(lock);
+        assert!(matches!(work.join().unwrap(), InjectOutcome::Waiting(_)));
+    });
+    assert!(w.frames.lock().unwrap().is_empty());
+    let checks = AtomicUsize::new(0);
+    let guard = CheckedAdmission(|| {
+        if checks.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok(())
+        } else {
+            Err(waiting())
+        }
+    });
+    assert!(matches!(
+        outcome(w.outcome(&input, Some(&guard))),
+        InjectOutcome::Waiting(_)
+    ));
+    assert!(w.frames.lock().unwrap().is_empty());
+    assert_eq!(
+        outcome(w.outcome(&input, Some(&|| true))),
+        InjectOutcome::Delivered
+    );
+    assert_eq!(w.frames.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn descriptor_rotation_and_pid_reuse_are_rechecked_after_preparation() {
+    for rotate in [true, false] {
+        let w = World::new(true);
+        let input = w.input("changed", "must not arrive");
+        let checks = AtomicUsize::new(0);
+        let guard = CheckedAdmission(|| {
+            if checks.fetch_add(1, Ordering::SeqCst) == 1 {
+                if rotate {
+                    let mut d = w.descriptor.clone();
+                    d.instance_id = crate::relay::store::random_uuid();
+                    fs::write_atomic(&w.paths.descriptor(SID), &serde_json::to_vec(&d).unwrap())
+                        .unwrap();
+                } else {
+                    w.table
+                        .processes
+                        .lock()
+                        .unwrap()
+                        .get_mut(&w.descriptor.child_pid)
+                        .unwrap()
+                        .start += 1;
+                }
+            }
+            Ok(())
+        });
+        assert!(matches!(
+            outcome(w.outcome(&input, Some(&guard))),
+            InjectOutcome::Refused(_)
+        ));
+        assert!(w.frames.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn malformed_unsafe_and_wrong_session_descriptors_never_reach_pipe() {
+    for case in [
+        "version",
+        "session",
+        "uuid",
+        "directory",
+        "fifo",
+        "writable",
+        "pid",
+        "foreign",
+        "log",
+    ] {
+        let w = World::new(true);
+        let mut d = w.descriptor.clone();
+        match case {
+            "version" => d.version = 2,
+            "session" => d.session_id = crate::relay::store::random_uuid(),
+            "uuid" => d.instance_id = "spoof".into(),
+            "directory" => {
+                let original = d.directory.clone();
+                d.directory = w.root.join("symlink");
+                std::os::unix::fs::symlink(original, &d.directory).unwrap();
+            }
+            "fifo" => {
+                let pipe = channel::input_path(&d.directory, SID);
+                std::fs::remove_file(&pipe).unwrap();
+                std::os::unix::fs::symlink(w.root.join("elsewhere"), pipe).unwrap();
+            }
+            "writable" => {
+                std::fs::set_permissions(&d.receipts, std::fs::Permissions::from_mode(0o777))
+                    .unwrap()
+            }
+            "pid" => d.child_pid = 0,
+            "foreign" => d.directory = PathBuf::from("/"),
+            "log" => std::fs::set_permissions(
+                channel::log_path(&d.directory, SID),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap(),
+            _ => unreachable!(),
+        }
+        fs::write_atomic(&w.paths.descriptor(SID), &serde_json::to_vec(&d).unwrap()).unwrap();
+        assert!(
+            matches!(
+                outcome(w.outcome(&w.input(case, "blocked"), Some(&|| true))),
+                InjectOutcome::Refused(_)
+            ),
+            "{case}"
+        );
+        assert!(w.frames.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn dead_receiver_waits_before_write_and_malformed_postwrite_receipt_is_in_doubt() {
+    let w = World::new(false);
+    let input = w.input("death", "uncertain");
+    w.table
+        .processes
+        .lock()
+        .unwrap()
+        .remove(&w.descriptor.child_pid);
+    assert!(matches!(
+        outcome(w.outcome(&input, Some(&|| true))),
+        InjectOutcome::Waiting(_)
+    ));
+    assert!(w.frames.lock().unwrap().is_empty());
+    let real = SystemProcesses::default()
+        .process(w.descriptor.child_pid)
+        .unwrap();
+    w.table.insert(
+        real.pid,
+        FakeProcess {
+            parent: real.parent,
+            uid: real.uid,
+            start: real.start,
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        outcome(w.outcome(&input, Some(&|| true))),
+        InjectOutcome::InDoubt(_)
+    ));
+    fs::write_atomic(
+        &w.descriptor.receipts.join(format!("{}.json", input.uuid)),
+        b"{bad",
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome(w.outcome(&input, None)),
+        InjectOutcome::InDoubt(_)
+    ));
+    assert_eq!(w.frames.lock().unwrap().len(), 1);
+}
+
+pub(crate) fn record_path(core: &Core, r: &Registration, d: &Delivery, text: &str) -> PathBuf {
+    Paths::new(core).record(&Input::new(r, d, text))
+}
+
+#[test]
+fn replaced_fifo_inode_is_refused_before_the_first_byte() {
+    let w = World::new(true);
+    let input = w.input("inode", "must not reach a replacement file");
+    let decoy = Mutex::new(None);
+    let changed = AtomicBool::new(false);
+    let guard = CheckedAdmission(|| {
+        if !changed.swap(true, Ordering::SeqCst) {
+            let fifo = channel::input_path(&w.descriptor.directory, SID);
+            std::fs::remove_file(&fifo).unwrap();
+            let cpath = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+            *decoy.lock().unwrap() = Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                    .open(fifo)
+                    .unwrap(),
+            );
+        }
+        Ok(())
+    });
+    assert!(matches!(
+        outcome(w.outcome(&input, Some(&guard))),
+        InjectOutcome::Refused(_)
+    ));
+    assert!(w.frames.lock().unwrap().is_empty());
+    let mut bytes = [0; 4096];
+    assert_eq!(
+        decoy
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .read(&mut bytes)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn completed_and_failed_receipts_prove_input_acceptance_without_replay() {
+    let w = World::new(true);
+    let input = w.input("terminal", "original input");
+    assert_eq!(
+        outcome(w.outcome(&input, Some(&|| true))),
+        InjectOutcome::Delivered
+    );
+    let path = w.descriptor.receipts.join(format!("{}.json", input.uuid));
+    let mut r: Value = read_json(&path).unwrap();
+    for state in ["completed", "failed"] {
+        r["state"] = json!(state);
+        fs::write_atomic(&path, &serde_json::to_vec(&r).unwrap()).unwrap();
+        assert_eq!(
+            outcome(w.outcome(&input, Some(&|| false))),
+            InjectOutcome::Delivered
+        );
+    }
+    assert_eq!(w.frames.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn unrecognized_or_queued_receipt_never_claims_provider_acceptance() {
+    let w = World::new(true);
+    let input = w.input("queued", "not yet accepted");
+    let r = json!({"version":1,"session_id":SID,"uuid":input.uuid,"digest":input.digest,
+        "instance_id":w.descriptor.instance_id,"state":"queued"});
+    fs::write_atomic(
+        &w.descriptor.receipts.join(format!("{}.json", input.uuid)),
+        &serde_json::to_vec(&r).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome(w.outcome(&input, Some(&|| true))),
+        InjectOutcome::InDoubt(_)
+    ));
+    assert!(w.frames.lock().unwrap().is_empty());
+}
+
+#[test]
+fn receipt_digest_matches_the_python_protocol_vector() {
+    // Independently computed using Python hashlib.sha256 over UTF-8 with
+    // NUL separators, not JSON encoding or the FIFO newline prefix.
+    let sid = SID;
+    let uuid = "a9e7f00d-0000-4000-8000-f5e2fef766f1";
+    let digest = hash(format!("{sid}\0{uuid}\0plain λ\ninput"));
+    assert_eq!(
+        digest,
+        "6ec4fead0a8659c872f71e25668f8fb20487866f04d2de35c2bc131a7988e637"
+    );
+}
+
+#[test]
+fn uncertain_send_is_fenced_across_independent_core_app_journals() {
+    let w = World::new(false);
+    let input = w.input("shared-fence", "never replay from another app");
+    assert!(matches!(
+        outcome(w.outcome(&input, Some(&|| true))),
+        InjectOutcome::InDoubt(_)
+    ));
+    // Even when no provider receipt can be observed, another app must see
+    // the shared attempted marker instead of sending the same frame again.
+    std::fs::remove_file(w.descriptor.receipts.join(format!("{}.json", input.uuid))).unwrap();
+    let mut other = w.paths.clone();
+    other.journal = w.root.join("independent-app");
+    assert!(matches!(
+        outcome(offer(
+            &other,
+            &input,
+            &*w.table,
+            Some(&|| true),
+            Duration::from_millis(50)
+        )),
+        InjectOutcome::InDoubt(_)
+    ));
+    assert_eq!(w.frames.lock().unwrap().len(), 1);
+}
+
+// Re-enter only this test in a child test process to exercise the OS file
+// lock and independent app-data journal without starting another agent.
+#[test]
+fn independent_process_offer_helper() {
+    let Some(path) = std::env::var_os("RELAY_MANAGED_NATIVE_TEST_REQUEST") else {
+        return;
+    };
+    let request: Value = read_json(Path::new(&path)).unwrap();
+    let record: Record = serde_json::from_value(request["record"].clone()).unwrap();
+    let input = Input {
+        binding: record.binding,
+        uuid: record.uuid,
+        digest: record.digest,
+        text: request["text"].as_str().unwrap().into(),
+    };
+    let paths = Paths {
+        registry: PathBuf::from(request["registry"].as_str().unwrap()),
+        journal: PathBuf::from(request["journal"].as_str().unwrap()),
+    };
+    assert_eq!(
+        outcome(offer(
+            &paths,
+            &input,
+            &SystemProcesses::default(),
+            Some(&|| true),
+            RECEIPT_WAIT
+        )),
+        InjectOutcome::Delivered
+    );
+}
+
+#[test]
+fn independent_core_processes_with_separate_app_journals_submit_once() {
+    let w = World::new(true);
+    let input = w.input("process-lock", "one provider input across processes");
+    let record = Record {
+        version: 1,
+        binding: input.binding.clone(),
+        uuid: input.uuid.clone(),
+        digest: input.digest.clone(),
+        descriptor: w.descriptor.clone(),
+        attempted: false,
+    };
+    let mut children = Vec::new();
+    for app in ["app-a", "app-b"] {
+        let request = w.root.join(format!("{app}.json"));
+        fs::write_atomic(
+            &request,
+            &serde_json::to_vec(&json!({
+                "record":record,"text":input.text,"registry":w.paths.registry,
+                "journal":w.root.join(app)
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        children.push(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "relay::managed_native::tests::independent_process_offer_helper",
+                    "--test-threads=1",
+                ])
+                .env("RELAY_MANAGED_NATIVE_TEST_REQUEST", request)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+    }
+    for child in children {
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(w.frames.lock().unwrap().len(), 1);
+}

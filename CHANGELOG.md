@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `agent-relay-node`: authenticated owner and owner-operated bot messages can reach an external managed Claude session through its private native-input FIFO, without peer framing or a fabricated spawn. Exact provider receipts prevent uncertain input from being replayed. Requires the matching managed receiver; sessions without it keep their existing route.
 - `agent-relay-node`: when several builds of one app run on a computer (a desktop and its site profile builds), only one of them puts each chat on the relay by itself, so the workspace sees one agent per chat instead of one per build. This applies when the account names a shared folder with the new `AccountPlugin::auto_activation_claims_dir`. A core whose account names none, such as the CLI's, is unchanged.
 - `agent-relay-node`: the first build that is ready to activate a chat claims it, for that workspace only. If its activation fails or Relaycast writes are paused, it lets the claim go, and a claim its build stops refreshing for 5 minutes passes to another build. A build does not list a chat another build holds among its blocked sessions (`blocked_sessions`), even after its own attempt failed.
 - `agent-relay-node`: an automatic agent whose chat another build holds leaves after the usual grace. Agents a person added, and agents with a webhook or integration subscriptions, stay.

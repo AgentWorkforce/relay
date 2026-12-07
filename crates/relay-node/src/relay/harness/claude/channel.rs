@@ -81,7 +81,7 @@ fn open(fifo: &Path) -> Result<std::fs::File, SendError> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .write(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(fifo)
         .map_err(|error| match error.raw_os_error() {
             Some(libc::ENXIO | libc::ENOENT) => SendError::Closed,
@@ -194,9 +194,44 @@ pub fn send_checked(
     line: &str,
     admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
 ) -> Result<(), SendError> {
+    send_checked_inner(fifo, line, admit, None)
+}
+
+#[cfg(unix)]
+pub(crate) fn send_checked_bound(
+    fifo: &Path,
+    line: &str,
+    admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    identity: (u64, u64),
+) -> Result<(), SendError> {
+    send_checked_inner(fifo, line, admit, Some(identity))
+}
+
+#[cfg(unix)]
+fn send_checked_inner(
+    fifo: &Path,
+    line: &str,
+    admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    identity: Option<(u64, u64)>,
+) -> Result<(), SendError> {
     let _one = lock(&WRITING);
     admit.check().map_err(SendError::Admission)?;
     let mut file = open(fifo)?;
+    if let Some(identity) = identity {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().map_err(|_| SendError::Closed)?;
+        if (meta.dev(), meta.ino()) != identity
+            || !crate::platform::fs::is_fifo(&meta.file_type())
+            || meta.uid() != crate::relay::peer::current_uid()
+            || meta.mode() & 0o077 != 0
+        {
+            return Err(SendError::Admission(
+                crate::relay::inject::InjectOutcome::Refused(
+                    "The native input pipe changed before submission.".into(),
+                ),
+            ));
+        }
+    }
     let bytes = format!("{line}\n").into_bytes();
     let (mut written, deadline) = (0, Instant::now() + WRITE_WAIT);
     while written < bytes.len() {
@@ -437,3 +472,8 @@ mod tests;
 #[cfg(test)]
 #[cfg(windows)]
 mod windows_tests;
+
+#[cfg(all(test, unix))]
+pub(crate) fn hold_writer_for_test() -> MutexGuard<'static, ()> {
+    lock(&WRITING)
+}
