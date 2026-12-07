@@ -478,6 +478,7 @@ impl Outbound {
 
     async fn route(&self, pid: i32, uid: u32, request: &Request) -> Result<Value, OutboundError> {
         match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/connect/ready") => Ok(json!({"ready": true})),
             ("POST", "/connect/join") => {
                 let fields = payload(request, Purpose::Json)?;
                 self.connect_join(pid, uid, &fields).await

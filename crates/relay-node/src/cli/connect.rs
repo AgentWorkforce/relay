@@ -233,18 +233,72 @@ fn connect_directory(home: &Path) -> PathBuf {
 }
 
 fn connect_socket(home: &Path) -> PathBuf {
-    connect_directory(home).join("core.sock")
+    // Keep the core beside its HTTP socket. Its socket resolver already
+    // selects a bounded runtime or temporary directory for long home paths.
+    connect_session_socket(home).with_file_name("core.sock")
 }
 
 fn connect_data_dir(home: &Path) -> PathBuf {
     connect_directory(home).join("com.agentrelay.desktop.connect")
 }
 
+fn connect_session_socket(home: &Path) -> PathBuf {
+    crate::relay::outbound::default_socket(
+        &|key| std::env::var(key).ok(),
+        &connect_data_dir(home),
+        crate::relay::peer::current_uid(),
+    )
+}
+
 fn running_socket(home: &Path) -> Result<Option<PathBuf>> {
-    // The Connect core has its own socket, lock and data directory. The
-    // production pointer belongs to Desktop's session socket and must never
-    // be used to decide whether this temporary core is ready.
-    trusted_socket(&connect_socket(home))
+    trusted_socket(&connect_session_socket(home))
+}
+
+fn legacy_socket(home: &Path) -> Result<Option<PathBuf>> {
+    // Older Connect CLIs joined through Desktop's production session socket.
+    // Keep those memberships reachable until the session leaves its room.
+    let build = crate::relay::outbound::Build::Production;
+    let pointer = crate::relay::outbound::pointer_directory(home).join(build.pointer_name());
+    if !pointer.try_exists()? {
+        return Ok(None);
+    }
+    let metadata = fs::symlink_metadata(&pointer)?;
+    ensure!(
+        metadata.is_file() && owned_and_private(&metadata, 0o022),
+        SafeError("Unsafe Agent Relay socket pointer.".into())
+    );
+    trusted_socket(&cli::pointed_socket(home, &build)?)
+}
+
+fn has_room(socket: &Path) -> bool {
+    cli::socket_response_with_headers(
+        socket,
+        "GET",
+        "/connect/status",
+        &[],
+        Duration::from_secs(5),
+        &[],
+    )
+    .ok()
+    .is_some_and(|(status, body)| {
+        status == 200
+            && serde_json::from_slice::<Value>(&body).is_ok_and(|value| value["ok"] == true)
+    })
+}
+
+fn existing_socket(home: &Path) -> Result<Option<PathBuf>> {
+    let private = running_socket(home)?.filter(|socket| probe_ready(socket));
+    if private.as_deref().is_some_and(has_room) {
+        return Ok(private);
+    }
+    // An unsafe optional legacy pointer is never used, but must not prevent
+    // a new room on the private core.
+    if let Some(legacy) = legacy_socket(home).ok().flatten() {
+        if has_room(&legacy) {
+            return Ok(Some(legacy));
+        }
+    }
+    Ok(private)
 }
 fn socket_call(socket: &Path, method: &str, path: &str, body: &[u8]) -> Result<Value> {
     socket_call_with_headers(socket, method, path, body, &[])
@@ -276,24 +330,31 @@ fn socket_call_with_headers(
     Ok(value["data"].clone())
 }
 fn probe_ready(socket: &Path) -> bool {
-    // A session route such as /setup/status is not a readiness probe: it
-    // requires an identified coding session and can refuse a healthy core.
-    // The bridge handshake verifies the local core without that requirement.
-    cli::call(
-        Some(socket),
-        "status.get",
-        json!({}),
+    // A session route such as /setup/status requires an identified coding
+    // session. The private HTTP socket exposes a bounded readiness route that
+    // neither identifies a session nor permanently adopts the temporary core.
+    cli::socket_response_with_headers(
+        socket,
+        "GET",
+        "/connect/ready",
+        &[],
         Duration::from_secs(2),
+        &[],
     )
-    .is_ok()
+    .ok()
+    .is_some_and(|(status, body)| {
+        status == 200
+            && serde_json::from_slice::<Value>(&body)
+                .is_ok_and(|value| value["ok"] == true && value["data"]["ready"] == true)
+    })
 }
 fn ensure_probe(home: &Path, start: bool) -> Result<PathBuf> {
-    if let Some(socket) = running_socket(home)? {
-        if probe_ready(&socket) {
-            return Ok(socket);
-        }
+    if let Some(socket) = existing_socket(home)? {
+        return Ok(socket);
+    }
+    if running_socket(home)?.is_some() {
         // Never kill an existing daemon or delete its socket. Its instance lock
-        // arbitrates a stale pointer against a concurrently starting core.
+        // arbitrates a stale socket against a concurrently starting core.
     }
     ensure!(
         start,
@@ -757,6 +818,7 @@ mod tests {
         let desktop = crate::relay::paths::CorePaths::resolve(None, |_| None, home.path()).unwrap();
         assert_ne!(connect.socket, desktop.socket);
         assert_ne!(connect.lock, desktop.lock);
+        assert_ne!(connect_session_socket(home.path()), desktop.socket);
         assert_ne!(
             connect_data_dir(home.path()),
             crate::relay::app_store::default_data_dir(&|_| None, home.path())
@@ -767,6 +829,16 @@ mod tests {
         );
         let _desktop_lock = crate::relay::daemon::InstanceLock::acquire(&desktop).unwrap();
         let _connect_lock = crate::relay::daemon::InstanceLock::acquire(&connect).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_home_uses_a_bounded_connect_socket() {
+        let home = PathBuf::from("/tmp").join("x".repeat(160));
+        let socket = connect_socket(&home);
+        assert!(crate::relay::paths::CorePaths::for_socket(socket.clone()).is_ok());
+        assert_eq!(socket.parent(), connect_session_socket(&home).parent());
+        assert!(!socket.starts_with(&home));
     }
 
     #[cfg(unix)]
@@ -788,7 +860,41 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn readiness_uses_the_core_bridge_without_a_session() {
+    fn a_room_joined_on_desktop_remains_reachable() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let desktop = home.path().join("desktop.sock");
+        let listener = UnixListener::bind(&desktop).unwrap();
+        fs::set_permissions(&desktop, fs::Permissions::from_mode(0o600)).unwrap();
+        let pointers = crate::relay::outbound::pointer_directory(home.path());
+        fs::create_dir_all(&pointers).unwrap();
+        fs::write(
+            pointers.join("relay-socket"),
+            desktop.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "GET /connect/status HTTP/1.1\r\n");
+            let body = json!({"ok":true,"data":{"connect_id":"existing"}}).to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        assert_eq!(existing_socket(home.path()).unwrap(), Some(desktop));
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readiness_uses_the_http_socket_without_a_session() {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixListener;
         let dir = tempfile::tempdir_in("/tmp").unwrap();
@@ -797,15 +903,16 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
-            for (id, method) in [(1, "hello"), (2, "status.get")] {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                assert_eq!(
-                    serde_json::from_str::<Value>(&line).unwrap()["method"],
-                    method
-                );
-                writeln!(stream, "{}", json!({"jsonrpc":"2.0","id":id,"result":{}})).unwrap();
-            }
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "GET /connect/ready HTTP/1.1\r\n");
+            let body = json!({"ok":true,"data":{"ready":true}}).to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
         });
         assert!(probe_ready(&socket));
         server.join().unwrap();

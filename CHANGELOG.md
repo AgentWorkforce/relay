@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `agent-relay-node`: Relay Connect's temporary headless core now uses its own socket and data directory instead of contending with Agent Relay Desktop's core. Connect status checks that private core, and Desktop starting does not stop an active Connect room.
+- `agent-relay-node connect`: guest join works while Agent Relay Desktop is running; `connect status` finds the temporary Connect core, and Desktop starting does not close an active room. The temporary core uses private socket and state paths.
 - `agent-relay-node`: relayed messages now wake an Antigravity desktop chat (2.38 or later) that sits open after its turn, instead of waiting for your next prompt in it.
 
 ## [18.21.0] - 2026-12-07
