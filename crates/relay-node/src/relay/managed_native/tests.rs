@@ -181,6 +181,15 @@ impl World {
     pub(crate) fn state_home(&self) -> PathBuf {
         self.root.join("state")
     }
+    pub(crate) fn stale_descriptor(&self) {
+        let mut descriptor = self.descriptor.clone();
+        descriptor.directory = self.root.join("gone");
+        fs::write_atomic(
+            &self.paths.descriptor(SID),
+            &serde_json::to_vec(&descriptor).unwrap(),
+        )
+        .unwrap();
+    }
     fn input(&self, id: &str, text: &str) -> Input {
         let r: Registration = serde_json::from_value(json!({"name":"worker","agentID":"recipient",
             "target":{"kind":"claude-terminal","id":SID},"baseURL":"https://relay.test",
@@ -657,17 +666,40 @@ fn journal_preparation_failure_retries_only_after_both_markers_are_cleared() {
 #[test]
 fn accepted_rendering_changes_use_the_original_digest_but_message_changes_refuse() {
     let w = World::new(true);
-    let input = w.input("attachment", "stored message");
-    let mut rendered = input.clone();
-    rendered.text = "stored message; attachment download timed out".into();
-    rendered.digest = hash(format!("{SID}\0{}\0{}", rendered.uuid, rendered.text));
+    let r: Registration = serde_json::from_value(json!({"name":"worker","agentID":"recipient",
+        "target":{"kind":"claude-terminal","id":SID},"baseURL":"https://relay.test",
+        "registeredAt":"2026-12-06T00:00:00Z"}))
+    .unwrap();
+    let mut delivery = Delivery {
+        id: "attachment".into(),
+        message_id: "message-attachment".into(),
+        sender_id: Some("owner".into()),
+        text: Some("stored message".into()),
+        attachments: vec![crate::relay::delivery::policy::Attachment {
+            file_id: "file-one".into(),
+            local: Some(Err("timeout".into())),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let rendered = Input::new(
+        &r,
+        &delivery,
+        "stored message; attachment download timed out",
+    );
     assert_eq!(
         outcome(w.outcome(&rendered, Some(&|| true))),
         InjectOutcome::Delivered
     );
-    let mut retry = input.clone();
-    retry.text = "stored message; attachment saved at local path".into();
-    retry.digest = hash(format!("{SID}\0{}\0{}", retry.uuid, retry.text));
+    delivery.attachments[0].local = Some(Ok(PathBuf::from("/local/attachment")));
+    delivery.attachments[0].fetch_hint = Some("changed local hint".into());
+    let retry = Input::new(
+        &r,
+        &delivery,
+        "stored message; attachment saved at local path",
+    );
+    assert_eq!(rendered.binding, retry.binding);
+    assert_ne!(rendered.digest, retry.digest);
     assert_eq!(outcome(w.outcome(&retry, None)), InjectOutcome::Delivered);
     assert!(matches!(
         outcome(w.outcome(&w.input("attachment", "mutated stored message"), None)),

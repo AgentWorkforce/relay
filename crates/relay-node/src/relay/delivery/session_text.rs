@@ -191,6 +191,18 @@ impl Core {
                 return outcome;
             }
         }
+        #[cfg(unix)]
+        if matches!(
+            source,
+            InputSource::Owner | InputSource::OwnerWaiting | InputSource::OwnerRefused(_)
+        ) {
+            if let Some(outcome) = self
+                .observe_managed_headless(registration, delivery, &text)
+                .await
+            {
+                return outcome;
+            }
+        }
         if let Some(reason) = blocked {
             let revoke = matches!(reason, InjectOutcome::Refused(_));
             return self

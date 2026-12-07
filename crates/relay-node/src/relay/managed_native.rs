@@ -49,7 +49,11 @@ impl Paths {
             .get("XDG_STATE_HOME")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| core.config.home.join(".local/state"));
+            .unwrap_or_else(|| {
+                std::fs::canonicalize(&core.config.home)
+                    .unwrap_or_else(|_| core.config.home.clone())
+                    .join(".local/state")
+            });
         Self {
             registry: state.join("agent-relay/native-headless"),
             journal: core.config.app_data_dir.join("managed-native-claude"),
@@ -509,6 +513,36 @@ fn offer_route(
 }
 
 impl Core {
+    /// Prior provider acceptance is an observation, even if fresh authority
+    /// was revoked. This path never selects or submits a new managed turn.
+    pub(crate) async fn observe_managed_headless(
+        &self,
+        r: &Registration,
+        d: &Delivery,
+        text: &str,
+    ) -> Option<InjectOutcome> {
+        if r.target.kind != SessionKind::ClaudeTerminal || !canonical_uuid(&r.target.id) {
+            return None;
+        }
+        let paths = Paths::new(self);
+        let input = Input::new(r, d, text);
+        match tokio::task::spawn_blocking(move || {
+            offer_route(
+                &paths,
+                &input,
+                &SystemProcesses::default(),
+                None,
+                RECEIPT_WAIT,
+                true,
+            )
+        })
+        .await
+        {
+            Ok(Offer::Outcome(outcome)) => Some(outcome),
+            Ok(Offer::Absent | Offer::Ready) => None,
+            Err(_) => Some(uncertain()),
+        }
+    }
     /// None preserves all existing routes when no managed transport exists.
     /// A selected managed route never falls back after disappearance.
     pub(crate) async fn deliver_managed_headless(

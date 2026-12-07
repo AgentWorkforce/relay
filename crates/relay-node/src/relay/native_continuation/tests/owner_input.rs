@@ -1316,6 +1316,16 @@ async fn external_managed_owner_and_bot_reach_real_fifo_without_spawn_or_peer_fr
             InjectOutcome::Delivered
         );
         assert_eq!(world.frames.lock().unwrap().len(), index + 1);
+        assert_eq!(
+            core.deliver_session_text(
+                &registration,
+                &delivery,
+                String::new(),
+                InputSource::OwnerRefused("owner revoked after acceptance")
+            )
+            .await,
+            InjectOutcome::Delivered
+        );
         let frames = world.frames.lock().unwrap();
         assert_eq!(
             frames[index]["message"]["content"],
@@ -1480,10 +1490,45 @@ async fn managed_registry_uses_home_when_xdg_state_home_is_empty() {
         fixture_kind("claude-terminal").await;
     let mut config = core.config.clone();
     config.env.insert("XDG_STATE_HOME".into(), "".into());
-    let expected = config.home.join(".local/state/agent-relay/native-headless");
+    let expected = std::fs::canonicalize(&config.home)
+        .unwrap()
+        .join(".local/state/agent-relay/native-headless");
     let (core, _) = Core::with_plugins(config, Plugins::default());
     assert_eq!(
         crate::relay::managed_native::tests::registry_path(&core),
         expected
     );
+}
+
+#[tokio::test]
+async fn stale_managed_descriptor_preserves_enabled_mobile_owner_queue() {
+    let (_home, _server, core, native, registration, delivery, _cloud, world) =
+        managed_core_fixture().await;
+    core.mobile_claude_plugins
+        .fixture_target(registration.target.clone());
+    core.mobile_claude_plugins.note_poll(&registration.target);
+    let _doorbell = core
+        .mobile_claude_plugins
+        .listen(&registration.target)
+        .unwrap();
+    assert!(core.mobile_handoff_enabled(&registration));
+    world.stale_descriptor();
+    assert!(matches!(
+        core.deliver_session_text(
+            &registration,
+            &delivery,
+            "mobile owner input".into(),
+            InputSource::Owner
+        )
+        .await,
+        InjectOutcome::Waiting(_)
+    ));
+    assert!(
+        core.previous_mobile_delivery(&registration, &delivery, true)
+            .await
+            .is_some(),
+        "existing mobile queue must own this delivery"
+    );
+    assert!(world.frames.lock().unwrap().is_empty());
+    assert!(native.calls.lock().unwrap().is_empty());
 }
