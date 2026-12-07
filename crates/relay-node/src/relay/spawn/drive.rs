@@ -1279,7 +1279,7 @@ impl Core {
                 OwnerInputVerdict::Verified(proof) => proof,
                 OwnerInputVerdict::NotOwner => {
                     return Err(if selected {
-                        if self.native_input_pinned(registration, delivery) {
+                        if self.native_input_confirmed(registration, delivery) {
                             Waiting("Waiting to reverify the selected owner-bot input.")
                         } else {
                             Refused("Interrupted native input verification could not be confirmed.")
@@ -1290,7 +1290,7 @@ impl Core {
                 }
                 OwnerInputVerdict::Unsupported => {
                     return Err(if selected {
-                        if self.native_input_pinned(registration, delivery) {
+                        if self.native_input_confirmed(registration, delivery) {
                             Waiting(
                                 "The selected owner-bot input needs a supported account adapter.",
                             )

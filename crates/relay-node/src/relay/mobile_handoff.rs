@@ -136,19 +136,34 @@ impl Core {
         let binding = self.mobile_handoff_registration(registration);
         let key = binding.as_ref().map(scope);
         let result = journal::edit(&self.config.app_data_dir, |queue| {
-            Ok(key
+            let mut changed = false;
+            let outcome = key
                 .as_deref()
                 .and_then(|key| {
-                    queue.previous(key, &delivery.id, !revoke, crate::relay::state::now_ms())
+                    let before = (queue.status(key), queue.notice(key));
+                    let outcome = queue.observe_previous(
+                        key,
+                        &delivery.id,
+                        revoke,
+                        crate::relay::state::now_ms(),
+                    );
+                    changed = before != (queue.status(key), queue.notice(key));
+                    outcome
                 })
                 .or_else(|| {
                     queue
                         .contains_delivery(&delivery.id)
                         .then_some(journal::Outcome::InDoubt)
-                }))
+                });
+            Ok((outcome, changed))
         });
         match result {
-            Ok(outcome) => outcome.map(delivery_outcome),
+            Ok((outcome, changed)) => {
+                if changed {
+                    self.mobile_handoff_changed(registration);
+                }
+                outcome.map(delivery_outcome)
+            }
             Err(reason) => Some(InjectOutcome::Retry(reason)),
         }
     }

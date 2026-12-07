@@ -43,14 +43,14 @@ The method returns the internal typed OwnerInputVerdict:
   failure. Verification waits; no input is submitted as owner or peer.
 - Unsupported is an explicit legacy account-adapter policy, and the default
   trait result. It preserves fresh peer behavior when that adapter implements
-  no bot classification. A verified and pinned native delivery still waits.
+  no bot classification. A previously verified native delivery still waits.
   An adapter must never use Unsupported or NotOwner for a failed lookup.
 
 Core also waits on a malformed positive binding or invalid expiry. A selected
 delivery remains native-required even if its direct-message routing fields
 change; admission refuses that changed route instead of becoming peer input.
-If a crash left only the write-ahead fence, a fresh definitive negative or
-unsupported verdict refuses the unresolved delivery. A transient verdict
+If a crash left only the provisional write-ahead fence, a fresh definitive
+negative or unsupported verdict refuses the unresolved delivery. A transient verdict
 leaves it waiting until verification succeeds or the delivery expires.
 
 No production implementation of this account method is included here.
@@ -98,8 +98,8 @@ exact recipient/message pin; complete queue reads also confirm removal.
 Both locked save paths reject an over-cap union from concurrent writers,
 and a failed pin admission rolls back its transactional store edit. Before
 classification begins, Core writes an immutable, private selection record in
-`owner-native-required/`. A positive verdict cannot exist only in memory if
-the main store save fails. That record survives a restart and requires fresh
+`owner-native-required/`. Core persists its positive classification before
+saving the main store pin. That record survives a restart and requires fresh
 authority; it grants none. A completed definitive negative removes its own
 provisional record. An interrupted classification conservatively waits for
 verification, even when its sender might eventually prove to be an ordinary

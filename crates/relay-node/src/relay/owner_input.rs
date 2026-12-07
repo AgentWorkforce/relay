@@ -524,6 +524,7 @@ impl Core {
         fence::begin(
             &self.config.app_data_dir,
             &Intent::new(registration, delivery),
+            false,
         )
         .map_err(|_| {
             Failure::Waiting("Waiting to persist native classification before verification.")
@@ -546,7 +547,7 @@ impl Core {
         let intent = Intent::new(registration, delivery);
         match fence::load(&self.config.app_data_dir, &intent) {
             Err(reason) => Some(crate::relay::inject::InjectOutcome::Waiting(reason)),
-            Ok(pins) if pins.iter().any(|pin| !pin.same_selection(&intent)) => {
+            Ok(pins) if pins.iter().any(|(pin, _)| !pin.same_selection(&intent)) => {
                 Some(crate::relay::inject::InjectOutcome::Refused(
                     "The native selection belongs to another session, message or sender.".into(),
                 ))
@@ -590,6 +591,19 @@ impl Core {
         })
     }
 
+    pub(crate) fn native_input_confirmed(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> bool {
+        self.native_input_pinned(registration, delivery)
+            || fence::load(
+                &self.config.app_data_dir,
+                &Intent::new(registration, delivery),
+            )
+            .map_or(true, |pins| pins.iter().any(|(_, verified)| *verified))
+    }
+
     pub(crate) fn pin_native_input(
         &self,
         registration: &Registration,
@@ -597,12 +611,13 @@ impl Core {
     ) -> bool {
         let intent = Intent::new(registration, delivery);
         match fence::load(&self.config.app_data_dir, &intent) {
-            Ok(pins) if pins.is_empty() => {
-                if fence::begin(&self.config.app_data_dir, &intent).is_err() {
+            Ok(pins) if pins.iter().all(|(pin, _)| pin.same_selection(&intent)) => {
+                if !pins.iter().any(|(_, verified)| *verified)
+                    && fence::begin(&self.config.app_data_dir, &intent, true).is_err()
+                {
                     return false;
                 }
             }
-            Ok(pins) if pins.iter().all(|pin| pin.same_selection(&intent)) => {}
             _ => return false,
         }
         let key = (

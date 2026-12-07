@@ -37,7 +37,7 @@ pub(super) fn snapshot(data: &Path, base: &str, recipient: &str) -> Result<Vec<P
         .collect()
 }
 
-pub(super) fn load(data: &Path, intent: &Intent) -> Result<Vec<Intent>, String> {
+pub(super) fn load(data: &Path, intent: &Intent) -> Result<Vec<(Intent, bool)>, String> {
     let prefix = prefix(&intent.delivery_id);
     snapshot(data, &intent.base_url, &intent.recipient_id)?
         .into_iter()
@@ -48,6 +48,14 @@ pub(super) fn load(data: &Path, intent: &Intent) -> Result<Vec<Intent>, String> 
         .filter_map(|path| match std::fs::read(&path) {
             Ok(bytes) => Some(
                 serde_json::from_slice(&bytes)
+                    .map(|intent| {
+                        (
+                            intent,
+                            path.file_name().is_some_and(|name| {
+                                name.to_string_lossy().ends_with(".verified.json")
+                            }),
+                        )
+                    })
                     .map_err(|_| "Waiting to recover the native selection journal.".into()),
             ),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -58,7 +66,7 @@ pub(super) fn load(data: &Path, intent: &Intent) -> Result<Vec<Intent>, String> 
 
 /// Called before the first verification lookup. If persistence fails, the
 /// lookup never happens; a positive verdict cannot exist only in memory.
-pub(super) fn begin(data: &Path, intent: &Intent) -> Result<PathBuf, String> {
+pub(super) fn begin(data: &Path, intent: &Intent, verified: bool) -> Result<PathBuf, String> {
     let directory = directory(data, &intent.base_url, &intent.recipient_id);
     fs::create_private_dir_all(&directory)
         .map_err(|_| "Waiting to open the native selection journal.")?;
@@ -67,9 +75,10 @@ pub(super) fn begin(data: &Path, intent: &Intent) -> Result<PathBuf, String> {
         .and_then(|()| fs::sync_dir(&data.join("owner-native-required")))
         .map_err(|_| "Waiting to persist the native selection journal directories.")?;
     let path = directory.join(format!(
-        "{}{}.json",
+        "{}{}{}.json",
         prefix(&intent.delivery_id),
-        crate::relay::store::random_uuid()
+        crate::relay::store::random_uuid(),
+        if verified { ".verified" } else { "" },
     ));
     let bytes = serde_json::to_vec(intent).map_err(|_| "Could not encode native selection.")?;
     fs::write_atomic(&path, &bytes)
