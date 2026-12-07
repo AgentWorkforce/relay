@@ -980,7 +980,10 @@ export async function authorizedApiFetch(
   // Sandbox creation passes none, and provisioning can outlast a refresh budget.
   const retryBudget = options.retryAfterLoginTimeoutMs;
   const retryInit: RequestInit =
-    signedInInteractively && typeof retryBudget === 'number' && Number.isFinite(retryBudget) && retryBudget > 0
+    signedInInteractively &&
+    typeof retryBudget === 'number' &&
+    Number.isFinite(retryBudget) &&
+    retryBudget > 0
       ? { ...policyInit, signal: AbortSignal.timeout(retryBudget) }
       : policyInit;
   response = await apiFetch(activeAuth.apiUrl, activeAuth.accessToken, requestPath, retryInit);
