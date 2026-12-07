@@ -6,6 +6,12 @@ use crate::relay::inject::InjectOutcome;
 use crate::relay::process::ProcessTable;
 use std::time::Duration;
 
+/// The hook-inbox binding of messages from a Relay Connect room. One per
+/// conversation: a conversation's Connect deliveries share its
+/// `<sid>:connect` thread, which the hook drains after its relay
+/// registration's.
+pub const CONNECT_BINDING: &str = "connect";
+
 pub fn send(
     config: &AntigravityConfig,
     table: &dyn ProcessTable,
@@ -15,69 +21,134 @@ pub fn send(
     message_id: &str,
     text: &str,
 ) -> InjectOutcome {
+    offer(config, table, uid, sid, binding, message_id, text, false).unwrap_or_else(|| {
+        InjectOutcome::Waiting(
+            "Waiting for this Antigravity conversation's next invocation or waiting stop hook."
+                .into(),
+        )
+    })
+}
+
+/// A Relay Connect message for `sid`: offered to its hooks on the
+/// conversation's Connect thread. Once offered it is accepted, waiting for
+/// the conversation's next hook (`WaitingForTurn`), and later passes observe
+/// it here until the hook's handover is recorded in its transcript.
+pub fn send_connect(
+    config: &AntigravityConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+    sid: &str,
+    message_id: &str,
+    text: &str,
+) -> InjectOutcome {
+    offer(
+        config,
+        table,
+        uid,
+        sid,
+        CONNECT_BINDING,
+        message_id,
+        text,
+        true,
+    )
+    .unwrap_or_else(|| {
+        InjectOutcome::WaitingForTurn(
+            "Waiting for this Antigravity conversation's next invocation or waiting stop hook."
+                .into(),
+        )
+    })
+}
+
+/// The outcome of offering `message_id` to `sid`'s hooks on `binding`'s
+/// thread, or `None` once it is offered and waits for a hook. With
+/// `first_text`, the offer keeps the text it was first made with, until a
+/// hook takes it or its claim's lifetime ends (`TurnInbox::offer_kept`).
+#[allow(clippy::too_many_arguments)]
+fn offer(
+    config: &AntigravityConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+    sid: &str,
+    binding: &str,
+    message_id: &str,
+    text: &str,
+    first_text: bool,
+) -> Option<InjectOutcome> {
     if !super::proof::SUPPORTED {
-        return InjectOutcome::Refused(super::proof::UNSUPPORTED.into());
+        return Some(InjectOutcome::Refused(super::proof::UNSUPPORTED.into()));
     }
     if !crate::relay::store::is_uuid(sid) {
-        return InjectOutcome::Refused("Invalid Antigravity conversation id.".into());
+        return Some(InjectOutcome::Refused(
+            "Invalid Antigravity conversation id.".into(),
+        ));
     }
     let thread = format!("{sid}:{binding}");
     let claim_id = format!("{sid}:{message_id}");
     if config.prepare().is_err() {
-        return InjectOutcome::Retry(
+        return Some(InjectOutcome::Retry(
             "Could not open the Antigravity delivery state directory.".into(),
-        );
+        ));
     }
     // An input claim (`claim_input`) whose release was not recorded is
     // finished first, so a message never written to agy's input is not
     // taken for one that may have been.
     if finish_input_release(config, &claim_id).is_err() {
-        return InjectOutcome::Retry("Could not record the Antigravity delivery claim.".into());
+        return Some(InjectOutcome::Retry(
+            "Could not record the Antigravity delivery claim.".into(),
+        ));
     }
     match config.inbox.claimed(&claim_id) {
         Claimed::Hook { at_ms } => {
             if recorded(config, sid, message_id) {
-                return InjectOutcome::Delivered;
+                return Some(InjectOutcome::Delivered);
             }
             if config.inbox.since(at_ms) < Duration::from_secs(30) {
-                return InjectOutcome::Accepted(
+                return Some(InjectOutcome::Accepted(
                     "Antigravity is accepting the hook message.".into(),
-                );
+                ));
             }
-            return InjectOutcome::InDoubt(
+            return Some(InjectOutcome::InDoubt(
                 "The Antigravity hook claimed this message, but transcript acceptance is unconfirmed; it will not be submitted again."
                     .into(),
-            );
+            ));
         }
         Claimed::Unknown | Claimed::Elsewhere => {
-            return InjectOutcome::InDoubt(
+            return Some(InjectOutcome::InDoubt(
                 "The Antigravity delivery claim is unavailable or belongs to another route.".into(),
-            );
+            ));
         }
-        Claimed::Free if recorded(config, sid, message_id) => return InjectOutcome::Delivered,
+        Claimed::Free if recorded(config, sid, message_id) => {
+            return Some(InjectOutcome::Delivered)
+        }
         _ => {}
     }
     if !config.enabled() {
-        return InjectOutcome::Waiting(
+        return Some(InjectOutcome::Waiting(
             "Enable Antigravity hooks in ~/.gemini/config/hooks.json to receive Agent Relay messages."
                 .into(),
-        );
+        ));
     }
     if sessions::session(config, table, uid, sid).is_none() {
-        return InjectOutcome::Waiting(
+        return Some(InjectOutcome::Waiting(
             "That Antigravity conversation is not open in a live Antigravity runtime.".into(),
-        );
+        ));
     }
     if config
         .prepare()
-        .and_then(|()| config.inbox.offer(&thread, &claim_id, text))
+        .and_then(|()| {
+            if first_text {
+                config.inbox.offer_kept(&thread, &claim_id, text)
+            } else {
+                config.inbox.offer(&thread, &claim_id, text)
+            }
+        })
         .is_err()
     {
-        return InjectOutcome::Retry("Could not record the Antigravity delivery offer.".into());
+        return Some(InjectOutcome::Retry(
+            "Could not record the Antigravity delivery offer.".into(),
+        ));
     }
-    InjectOutcome::Waiting(
-        "Waiting for this Antigravity conversation's next invocation or waiting stop hook.".into(),
-    )
+    None
 }
 
 /// A message of a conversation claimed for the conversation's own input (a

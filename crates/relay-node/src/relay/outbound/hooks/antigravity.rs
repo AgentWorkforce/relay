@@ -35,6 +35,26 @@ impl Outbound {
                 })
             });
         payload["relayBinding"] = json!(binding);
+        // Relay Connect messages wait on the conversation's own Connect
+        // thread. It is drained whatever the conversation's membership now:
+        // Connect keeps a handoff it accepted after the room is left or
+        // closes (its closing notice included), as it does for Codex. A
+        // conversation in a room on this core also keeps its stop hook
+        // waiting for that room's messages.
+        let in_connect = fields
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .filter(|sid| crate::relay::store::is_uuid(sid))
+            .is_some_and(|sid| {
+                self.core
+                    .connect
+                    .lock()
+                    .unwrap()
+                    .sessions
+                    .contains_key(&Target::new(SessionKind::Antigravity, sid).key())
+            });
+        payload["relayConnectBinding"] = json!(crate::relay::antigravity::CONNECT_BINDING);
+        payload["relayConnectMember"] = json!(in_connect);
         let advisory_target = fields
             .get("conversationId")
             .and_then(Value::as_str)
