@@ -165,6 +165,7 @@ describe('connectProvider OpenSSH probe', () => {
     expect(args).toContain('ControlPath=none');
     expect(args.join(' ')).not.toContain('claude');
     const createCall = mocks.authorizedApiFetch.mock.calls.find((call) => call[1] === '/api/v1/cli/auth');
+    expect(createCall).toBeDefined();
     expect(createCall?.[2]).not.toHaveProperty('signal');
     expect(createCall?.[3]).toBeUndefined();
     expect(mocks.authorizedApiFetch).toHaveBeenCalledWith(
@@ -227,6 +228,50 @@ describe('connectProvider OpenSSH probe', () => {
       }),
       { interactive: false }
     );
+  });
+
+  it('reports a rejected failure completion and still throws the ssh error', async () => {
+    const original = new Error('askpass failed');
+    const error = vi.fn();
+    mocks.ensureAuthenticated.mockResolvedValue({ token: 't' });
+    mocks.authorizedApiFetch
+      .mockResolvedValueOnce({
+        response: {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          json: async () => ({
+            sessionId: 'sess-9',
+            remoteCommand: 'claude',
+            ssh: { host: 'sandbox.example', port: 22, user: 'daytona', password: 'pw' },
+          }),
+        },
+        auth: { token: 't' },
+      })
+      .mockResolvedValueOnce({
+        response: {
+          ok: false,
+          status: 503,
+          statusText: 'Service Unavailable',
+          text: async () => JSON.stringify({ error: 'session still open' }),
+        },
+        auth: { token: 't' },
+      });
+
+    await expect(
+      connectProvider({
+        provider: 'claude',
+        io: { log: vi.fn(), error },
+        runtime: {
+          systemOpenSshOffersMlkem768x25519: async () => true,
+          createAskpassScript: () => {
+            throw original;
+          },
+        },
+      })
+    ).rejects.toBe(original);
+
+    expect(String(error.mock.calls)).toContain('session still open');
   });
 });
 

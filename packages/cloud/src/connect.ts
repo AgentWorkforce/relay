@@ -222,7 +222,7 @@ export async function connectProvider(options: ConnectProviderOptions): Promise<
     });
   } catch (error) {
     try {
-      await authorizedApiFetch(
+      const { response } = await authorizedApiFetch(
         auth,
         '/api/v1/cli/auth/complete',
         {
@@ -234,6 +234,11 @@ export async function connectProvider(options: ConnectProviderOptions): Promise<
         },
         { interactive: false }
       );
+      // This helper resolves on HTTP errors. A rejected cleanup is reported
+      // here; the catch below still rethrows the SSH error.
+      if (!response.ok) {
+        io.error(color.dim(`Could not mark the sandbox session failed: ${await getErrorDetails(response)}`));
+      }
     } catch {
       // A failed completion request must not replace the session error.
     }

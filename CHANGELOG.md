@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `agent-relay cloud connect`: after the provider signs in, Escape or Ctrl+C leaves the session. Arrow keys are typed into the provider.
 - `agent-relay cloud connect`: a finished provider login is not then reported as a timeout.
 - `agent-relay cloud connect`: the OAuth callback is reachable only from this computer.
+- `agent-relay cloud connect`: a rejected request to mark the sandbox session failed is reported, and the original SSH error is still the one raised.
 
 ### Fixed
 
