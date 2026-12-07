@@ -1,12 +1,18 @@
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
+import { PassThrough } from 'node:stream';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 
 import { CLI_AUTH_CONFIG } from '@agent-relay/config/cli-auth-config';
 
-import { formatShellInvocation, runInteractiveSession, wrapWithLaunchCheckpoint } from './ssh-interactive.js';
+import {
+  formatShellInvocation,
+  LAUNCH_CHECKPOINT_MARKER,
+  runInteractiveSession,
+  wrapWithLaunchCheckpoint,
+} from './ssh-interactive.js';
 import { MLKEM768X25519_SHA256 } from './ssh-runtime.js';
 
 function fakeStdin(): ChildProcess['stdin'] {
@@ -98,10 +104,14 @@ describe('wrapWithLaunchCheckpoint', () => {
     expect(wrapped).toContain('launching provider CLI');
     expect(wrapped).toContain('>&2;');
     expect(wrapped.endsWith('exec claude')).toBe(true);
+    expect(wrapped).not.toContain(LAUNCH_CHECKPOINT_MARKER);
+    expect(wrapped).toContain("'[agent-rel'");
+    expect(wrapped).toContain("'ay] provider cli ready'");
   });
 
-  it('keeps the checkpoint on stderr so it does not pollute command output piping', () => {
+  it('prints the recognition marker on stdout and keeps the visible line on stderr', () => {
     const wrapped = wrapWithLaunchCheckpoint('true');
+    expect(wrapped.indexOf("'ay] provider cli ready'")).toBeLessThan(wrapped.indexOf('>&2'));
     expect(wrapped).toMatch(/>&2\s*;/);
   });
 
@@ -140,7 +150,7 @@ describe('runInteractiveSession — system OpenSSH', () => {
     const args = spawnProcess.mock.calls[0]?.[1] as string[];
     const kex = args.find((arg) => arg.startsWith('KexAlgorithms='));
     expect(kex).toBe(`KexAlgorithms=^${MLKEM768X25519_SHA256}`);
-    expect(args).toContain('1455:127.0.0.1:1455');
+    expect(args).toContain('localhost:1455:127.0.0.1:1455');
     expect(args).toContain('StrictHostKeyChecking=no');
     expect(args).toContain('ForwardAgent=no');
     expect(args).toContain('ControlPath=none');
@@ -301,7 +311,7 @@ describe('runInteractiveSession — system OpenSSH', () => {
     try {
       const pending = runInteractiveSession(opts);
       await Promise.resolve();
-      onData?.('You are authenticated\r\n');
+      onData?.(`${LAUNCH_CHECKPOINT_MARKER}\r\nYou are authenticated\r\n`);
       process.stdout.emit('resize');
       onExit?.({ exitCode: 0, signal: null });
       const result = await pending;
@@ -361,6 +371,8 @@ describe('runInteractiveSession — system OpenSSH', () => {
       onData?.('Last successful login: Mon Dec 7 from 10.0.0.1\r\n');
       expect(sawSuccess()).toBe(false);
       onData?.('Login successful\r\n');
+      expect(sawSuccess()).toBe(false);
+      onData?.(`Login successful\r\n${LAUNCH_CHECKPOINT_MARKER}Login successful\r\n`);
       expect(sawSuccess()).toBe(true);
       onExit?.({ exitCode: 0, signal: null });
       await expect(pending).resolves.toMatchObject({ authDetected: true, exitCode: 0 });
@@ -396,7 +408,7 @@ describe('runInteractiveSession — system OpenSSH', () => {
     stdin.write = vi.fn(() => {
       queueMicrotask(() => {
         stdout.emit('data', Buffer.from('Last successful login: Mon Dec 7 from 10.0.0.1\n'));
-        stdout.emit('data', Buffer.from('Login successful\n'));
+        stdout.emit('data', Buffer.from(`Login successful\n${LAUNCH_CHECKPOINT_MARKER}\nLogin successful\n`));
         child.emit('exit', 0, null);
         child.emit('close', 0, null);
       });
@@ -430,7 +442,7 @@ describe('runInteractiveSession — system OpenSSH', () => {
     const stdin = fakeStdin();
     stdin.write = vi.fn(() => {
       queueMicrotask(() => {
-        stdout.emit('data', Buffer.from('Login successful\n'));
+        stdout.emit('data', Buffer.from(`${LAUNCH_CHECKPOINT_MARKER}\nLogin successful\n`));
         child.emit('exit', 0, null);
         child.emit('close', 0, null);
       });
@@ -480,11 +492,244 @@ describe('runInteractiveSession — system OpenSSH', () => {
       await Promise.resolve();
 
       child.emit('exit', 0, null);
-      stdout.emit('data', Buffer.from('Login successful\n'));
+      stdout.emit('data', Buffer.from(`${LAUNCH_CHECKPOINT_MARKER}\nLogin successful\n`));
       await Promise.resolve();
       expect(settled).toBe(false);
       expect(stdoutWrite.mock.calls.some((call) => String(call[0]).includes('Login successful'))).toBe(true);
 
+      child.emit('close', 0, null);
+      await expect(pending).resolves.toMatchObject({ authDetected: true, exitCode: 0 });
+    } finally {
+      stdoutWrite.mockRestore();
+    }
+  });
+
+  it('probes the ssh executable the session will launch', async () => {
+    const spawned: string[] = [];
+    const spawn = vi.fn((command: string, args: string[]) => {
+      spawned.push(`${command} ${args[0] ?? ''}`);
+      const child = new EventEmitter() as ChildProcess;
+      child.stdout = new EventEmitter() as ChildProcess['stdout'];
+      child.stderr = new EventEmitter() as ChildProcess['stderr'];
+      child.stdin = fakeStdin();
+      child.kill = () => true;
+      queueMicrotask(() => {
+        if (args[0] === '-V') child.stderr?.emit('data', 'OpenSSH_9.9p1\n');
+        if (args[0] === '-Q') child.stdout?.emit('data', `${MLKEM768X25519_SHA256}\n`);
+        if (args[0] === '-V' || args[0] === '-Q') child.emit('close', 0, null);
+      });
+      return child;
+    });
+    const { opts } = createSession({ spawn, sshExecutable: '/opt/old/ssh' });
+    delete (opts.runtime as { systemOpenSshOffersMlkem768x25519?: unknown })
+      .systemOpenSshOffersMlkem768x25519;
+
+    const pending = runInteractiveSession(opts);
+    for (let i = 0; i < 8 && spawn.mock.calls.length < 3; i += 1) {
+      await Promise.resolve();
+    }
+    const session = spawn.mock.results.at(-1)?.value as ChildProcess;
+    session.emit('close', 0, null);
+    await pending;
+
+    expect(spawned.slice(0, 3)).toEqual(['/opt/old/ssh -V', '/opt/old/ssh -Q', '/opt/old/ssh -o']);
+  });
+
+  it('refuses an explicit ssh executable that does not offer the hybrid kex', async () => {
+    const spawn = vi.fn((_command: string, args: string[]) => {
+      const child = new EventEmitter() as ChildProcess;
+      child.stdout = new EventEmitter() as ChildProcess['stdout'];
+      child.stderr = new EventEmitter() as ChildProcess['stderr'];
+      queueMicrotask(() => {
+        if (args[0] === '-V') child.stderr?.emit('data', 'OpenSSH_9.8p1\n');
+        child.emit('close', 0, null);
+      });
+      return child;
+    });
+    const { opts } = createSession({ spawn, sshExecutable: '/opt/old/ssh' });
+    delete (opts.runtime as { systemOpenSshOffersMlkem768x25519?: unknown })
+      .systemOpenSshOffersMlkem768x25519;
+
+    await expect(runInteractiveSession(opts)).rejects.toThrow(/mlkem768x25519-sha256/);
+    expect(spawn.mock.calls.every((call) => call[0] === '/opt/old/ssh')).toBe(true);
+    expect(spawn.mock.calls.some((call) => (call[1] as string[]).includes('-tt'))).toBe(false);
+  });
+
+  it('matches provider success when a UTF-8 character is split across chunks', async () => {
+    const stdout = new PassThrough();
+    const child = new EventEmitter() as ChildProcess;
+    const stdin = fakeStdin();
+    const bytes = Buffer.from(`${LAUNCH_CHECKPOINT_MARKER}\nLogin\u00A0successful\n`, 'utf8');
+    const splitAt = bytes.indexOf(0xc2);
+    stdin.write = vi.fn(() => {
+      queueMicrotask(() => {
+        stdout.write(bytes.subarray(0, splitAt + 1));
+        stdout.write(bytes.subarray(splitAt + 1));
+        child.emit('close', 0, null);
+      });
+      return true;
+    }) as ChildProcess['stdin'] extends { write: infer W } ? W : never;
+    child.stdin = stdin;
+    child.stdout = stdout as unknown as ChildProcess['stdout'];
+    child.stderr = new PassThrough() as unknown as ChildProcess['stderr'];
+    child.kill = () => true;
+    const spawn = vi.fn(() => child);
+    const { opts } = createSession({ spawn, timeoutMs: 60_000 });
+    opts.successPatterns = CLI_AUTH_CONFIG.anthropic.successPatterns;
+    const stdoutWrite = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      await expect(runInteractiveSession(opts)).resolves.toMatchObject({ authDetected: true, exitCode: 0 });
+    } finally {
+      stdoutWrite.mockRestore();
+    }
+  });
+
+  it('joins a launch marker that arrives in two chunks before matching', async () => {
+    const stdout = new EventEmitter();
+    const child = new EventEmitter() as ChildProcess;
+    child.stdin = fakeStdin();
+    child.stdout = stdout as ChildProcess['stdout'];
+    child.stderr = new EventEmitter() as ChildProcess['stderr'];
+    child.kill = () => true;
+    const spawn = vi.fn(() => child);
+    const { opts } = createSession({ spawn, timeoutMs: 60_000 });
+    opts.successPatterns = [/authenticated/i];
+    const stdoutWrite = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      const pending = runInteractiveSession(opts);
+      await Promise.resolve();
+      stdout.emit('data', Buffer.from('You are authenticated\n'));
+      stdout.emit('data', Buffer.from(LAUNCH_CHECKPOINT_MARKER.slice(0, 8)));
+      stdout.emit('data', Buffer.from(`${LAUNCH_CHECKPOINT_MARKER.slice(8)}\nYou are authenticated\n`));
+      child.emit('close', 0, null);
+      await expect(pending).resolves.toMatchObject({ authDetected: true });
+    } finally {
+      stdoutWrite.mockRestore();
+    }
+  });
+
+  it('does not report a timeout after the provider has already signed in', async () => {
+    const stdout = new EventEmitter();
+    const child = new EventEmitter() as ChildProcess;
+    child.stdin = fakeStdin();
+    child.stdout = stdout as ChildProcess['stdout'];
+    child.stderr = new EventEmitter() as ChildProcess['stderr'];
+    child.kill = vi.fn(() => true);
+    let scheduled: (() => void) | undefined;
+    const setTimeoutFn = ((fn: () => void) => {
+      scheduled = fn;
+      return 1 as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    const spawn = vi.fn(() => child);
+    const { opts } = createSession({ spawn, timeoutMs: 60_000, setTimeout: setTimeoutFn });
+    opts.successPatterns = CLI_AUTH_CONFIG.anthropic.successPatterns;
+    const stdoutWrite = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      const pending = runInteractiveSession(opts);
+      await Promise.resolve();
+      stdout.emit('data', Buffer.from(`${LAUNCH_CHECKPOINT_MARKER}\nLogin successful\n`));
+      await Promise.resolve();
+      scheduled?.();
+      expect(opts.io.error).not.toHaveBeenCalled();
+      expect(child.kill).not.toHaveBeenCalled();
+      child.emit('close', 0, null);
+      await expect(pending).resolves.toMatchObject({ authDetected: true, exitCode: 0 });
+    } finally {
+      stdoutWrite.mockRestore();
+    }
+  });
+
+  it('waits for close when stdin errors after ssh has exited', async () => {
+    const stdout = new EventEmitter();
+    const child = new EventEmitter() as ChildProcess & { exitCode: number | null };
+    const stdin = fakeStdin();
+    child.stdin = stdin;
+    child.stdout = stdout as ChildProcess['stdout'];
+    child.stderr = new EventEmitter() as ChildProcess['stderr'];
+    child.kill = vi.fn(() => true);
+    child.exitCode = null;
+    const spawn = vi.fn(() => child);
+    const { opts } = createSession({ spawn, timeoutMs: 60_000 });
+    opts.successPatterns = CLI_AUTH_CONFIG.anthropic.successPatterns;
+    const stdoutWrite = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      let settled = false;
+      const pending = runInteractiveSession(opts).then((result) => {
+        settled = true;
+        return result;
+      });
+      await Promise.resolve();
+      child.exitCode = 0;
+      stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      stdout.emit('data', Buffer.from(`${LAUNCH_CHECKPOINT_MARKER}\nLogin successful\n`));
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      child.emit('close', 0, null);
+      await expect(pending).resolves.toMatchObject({ authDetected: true, exitCode: 0 });
+    } finally {
+      stdoutWrite.mockRestore();
+    }
+  });
+
+  it('types an arrow key after login and leaves on a lone Escape', async () => {
+    Object.defineProperty(process.stdin, 'isTTY', { configurable: true, value: true });
+    Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true });
+    const writes: string[] = [];
+    const kill = vi.fn();
+    let onData: ((data: string) => void) | undefined;
+    let onExit: ((status: { exitCode: number | null; signal: string | null }) => void) | undefined;
+    const spawnLoginPty = vi.fn(() => ({
+      write: (data: string) => writes.push(data),
+      resize: () => {},
+      onData: (listener: (data: string) => void) => {
+        onData = listener;
+      },
+      onExit: (listener: (status: { exitCode: number | null; signal: string | null }) => void) => {
+        onExit = listener;
+      },
+      kill,
+    }));
+    const { opts } = createSession();
+    opts.runtime = { ...opts.runtime, spawnLoginPty };
+    const stdoutWrite = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      const pending = runInteractiveSession(opts);
+      await Promise.resolve();
+      onData?.(`${LAUNCH_CHECKPOINT_MARKER}\nYou are authenticated\n`);
+      process.stdin.emit('data', '\u001b[A');
+      expect(writes).toContain('\u001b[A');
+      expect(kill).not.toHaveBeenCalled();
+      process.stdin.emit('data', '\u001b');
+      expect(kill).toHaveBeenCalledWith('SIGTERM');
+      onExit?.({ exitCode: 0, signal: null });
+      await expect(pending).resolves.toMatchObject({ authDetected: true, exitCode: 0 });
+    } finally {
+      stdoutWrite.mockRestore();
+    }
+  });
+
+  it('ends a pipe session on Ctrl+C after login and forwards that key before login', async () => {
+    const stdout = new EventEmitter();
+    const child = new EventEmitter() as ChildProcess;
+    const stdin = fakeStdin();
+    child.stdin = stdin;
+    child.stdout = stdout as ChildProcess['stdout'];
+    child.stderr = new EventEmitter() as ChildProcess['stderr'];
+    child.kill = vi.fn(() => true);
+    const spawn = vi.fn(() => child);
+    const { opts } = createSession({ spawn, timeoutMs: 60_000 });
+    const stdoutWrite = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      const pending = runInteractiveSession(opts);
+      await Promise.resolve();
+      process.stdin.emit('data', '\u001b');
+      expect(stdin.write).toHaveBeenCalledWith('\u001b');
+      stdout.emit('data', Buffer.from(`${LAUNCH_CHECKPOINT_MARKER}\nYou are authenticated\n`));
+      process.stdin.emit('data', '\u0003');
+      expect(stdin.write).not.toHaveBeenCalledWith('\u0003');
+      expect(child.kill).toHaveBeenCalledWith('SIGTERM');
       child.emit('close', 0, null);
       await expect(pending).resolves.toMatchObject({ authDetected: true, exitCode: 0 });
     } finally {

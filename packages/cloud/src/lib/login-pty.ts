@@ -47,6 +47,51 @@ interface NodePty {
   };
 }
 
+function moduleNotFound(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    (err as { code?: unknown }).code === 'MODULE_NOT_FOUND'
+  );
+}
+
+/**
+ * Load `node-pty` from the CLI bundle's location, then from the installed
+ * cloud package. A non-hoisted install keeps the module beside
+ * `@agent-relay/cloud`, which the bundle's own lookup does not search.
+ * A missing module throws so the session can use the pipe path.
+ *
+ * @param requireHere - `require` resolved from this file or the CLI bundle
+ * @param requireFromCloud - `require` resolved from `@agent-relay/cloud`, called only when the first lookup cannot find the module
+ * @returns The loaded `node-pty` module
+ */
+export function selectInstalledNodePty(
+  requireHere: (request: string) => unknown,
+  requireFromCloud: (request: string) => unknown
+): unknown {
+  try {
+    return requireHere('node-pty');
+  } catch (err) {
+    if (!moduleNotFound(err)) throw err;
+    return requireFromCloud('node-pty');
+  }
+}
+
+function requireFromCloudPackage(request: string): unknown {
+  const cloudPackage = require.resolve('@agent-relay/cloud/package.json');
+  return createRequire(cloudPackage)(request);
+}
+
+function loadNodePty(): NodePty {
+  try {
+    return selectInstalledNodePty(require, requireFromCloudPackage) as NodePty;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(`Could not open a local terminal for ssh (${message}).`);
+  }
+}
+
 /**
  * Run `file` on a new PTY sized to the local terminal.
  *
@@ -56,13 +101,7 @@ interface NodePty {
  * @returns A handle for writing the login shell, resizing, and reading output
  */
 export function spawnLoginPty(file: string, args: string[], options: LoginPtyOptions): LoginPtyProcess {
-  let pty: NodePty;
-  try {
-    pty = require('node-pty') as NodePty;
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    throw new Error(`Could not open a local terminal for ssh (${message}).`);
-  }
+  const pty = loadNodePty();
 
   const env: Record<string, string | undefined> = {};
   for (const [key, value] of Object.entries(options.env ?? process.env)) {

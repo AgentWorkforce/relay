@@ -126,15 +126,21 @@ export function renderAskpassProgram(
   };
 }
 
-/** Directories this process created for askpass helpers. Recursive cleanup is limited to these. */
-const helperAskpassDirs = new Set<string>();
+/**
+ * Directories this process created for askpass helpers, keyed by the absolute
+ * directory and valued by the temp root recorded at creation. Recursive
+ * cleanup is limited to these, even if the process temp directory later changes.
+ */
+const helperAskpassDirs = new Map<string, string>();
 
 /**
- * Windows commands that lock the askpass helper. Tests replace `execFileSync`
- * because a Node ESM export cannot be spied on. Not part of the package entry.
+ * Windows commands that lock the askpass helper, and the temp directory used
+ * when the helper is created. Tests replace these because a Node ESM export
+ * cannot be spied on. Not part of the package entry.
  */
 export const askpassCommands = {
   execFileSync: childProcess.execFileSync.bind(childProcess) as typeof childProcess.execFileSync,
+  tempDirectory: (): string => tmpdir(),
 };
 
 function windowsSystemBinary(name: string): string {
@@ -174,13 +180,13 @@ function grantCurrentUserOnly(target: string, sid: string, directory: boolean): 
   );
 }
 
-function isTrackedAskpassDir(dir: string): boolean {
+function trackedAskpassDir(dir: string): string | null {
   const resolved = path.resolve(dir);
-  return (
-    helperAskpassDirs.has(resolved) &&
-    path.dirname(resolved) === path.resolve(tmpdir()) &&
-    path.basename(resolved).startsWith('ar-askpass-')
-  );
+  const tempRoot = helperAskpassDirs.get(resolved);
+  if (!tempRoot) return null;
+  if (path.dirname(resolved) !== tempRoot) return null;
+  if (!path.basename(resolved).startsWith('ar-askpass-')) return null;
+  return resolved;
 }
 
 /**
@@ -191,8 +197,9 @@ function isTrackedAskpassDir(dir: string): boolean {
  * @returns Path of the program to assign to SSH_ASKPASS
  */
 export function createAskpassScript(password: string): string {
+  const tempRoot = path.resolve(askpassCommands.tempDirectory());
   const dir = path.resolve(
-    path.join(tmpdir(), `ar-askpass-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`)
+    path.join(tempRoot, `ar-askpass-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`)
   );
   fs.mkdirSync(dir, { mode: 0o700 });
   try {
@@ -223,7 +230,7 @@ export function createAskpassScript(password: string): string {
         fs.chmodSync(filePath, mode);
       }
     }
-    helperAskpassDirs.add(dir);
+    helperAskpassDirs.set(dir, tempRoot);
     return path.join(dir, program.entryName);
   } catch (err) {
     try {
@@ -238,20 +245,27 @@ export function createAskpassScript(password: string): string {
 /**
  * Remove an askpass helper created by {@link createAskpassScript}.
  * Removal errors are ignored so a completed login is not failed by cleanup.
- * Only a directory this helper created, directly under the temp dir, is removed
- * as a tree. Any other path is removed as a single file.
+ * Only a directory this helper created, directly under the temp root recorded
+ * at creation, is removed as a tree. Any other path is removed as a single file.
+ * A failed tree removal keeps that record so a later call can try again.
  *
  * @param askpassPath - Path returned by {@link createAskpassScript}, or any other path
  * @returns Nothing
  */
 export function cleanupAskpassScript(askpassPath: string): void {
-  try {
-    const dir = path.resolve(path.dirname(askpassPath));
-    if (isTrackedAskpassDir(dir)) {
-      helperAskpassDirs.delete(dir);
-      fs.rmSync(dir, { recursive: true, force: true });
+  const dir = path.resolve(path.dirname(askpassPath));
+  const tracked = trackedAskpassDir(dir);
+  if (tracked) {
+    try {
+      fs.rmSync(tracked, { recursive: true, force: true });
+    } catch {
+      // Keep the record. A later cleanup can still remove the password file.
       return;
     }
+    helperAskpassDirs.delete(tracked);
+    return;
+  }
+  try {
     fs.rmSync(askpassPath, { force: true });
   } catch {
     // Best-effort. A busy file must not fail a login that already finished.
@@ -372,6 +386,9 @@ export function resolveSshExecutable(env: NodeJS.ProcessEnv = process.env): stri
       const candidate = path.join(candidateDir, name);
       try {
         fs.accessSync(candidate, mode);
+        // A directory named ssh is searchable, so X_OK is not enough.
+        // stat follows a symlink and accepts one that points at a regular file.
+        if (!fs.statSync(candidate).isFile()) continue;
         return path.resolve(candidate);
       } catch {
         // Keep searching PATH.
@@ -467,7 +484,9 @@ export function buildSystemSshArgs(options: {
     // Daytona resolves `localhost` to ::1, while the provider CLI binds its
     // OAuth callback on 127.0.0.1 only. The ssh2 path dialed 127.0.0.1 for
     // the same reason; this is the system-ssh equivalent.
-    args.push('-L', `${options.localPort}:127.0.0.1:${options.remotePort}`);
+    // `localhost:` is the local bind address. Without it, GatewayPorts=yes
+    // listens on every interface. The remote target stays 127.0.0.1.
+    args.push('-L', `localhost:${options.localPort}:127.0.0.1:${options.remotePort}`);
   }
   return args;
 }

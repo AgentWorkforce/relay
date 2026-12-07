@@ -63,7 +63,7 @@ describe('buildSystemSshArgs', () => {
     expect(args).toContain('ForwardAgent=no');
     expect(args).toContain('ControlPath=none');
     expect(args.some((arg) => arg.startsWith('HostKeyAlgorithms'))).toBe(false);
-    expect(args).toContain('1455:127.0.0.1:1455');
+    expect(args).toContain('localhost:1455:127.0.0.1:1455');
   });
 });
 
@@ -227,7 +227,7 @@ describe('createAskpassScript', () => {
     }
   });
 
-  it('launches the Windows cmd entrypoint through cmd.exe', () => {
+  it('keeps the password out of the Windows launcher and prints it from the node script', () => {
     const password = `p&ass% "word`;
     const program = renderAskpassProgram('win32', password, process.execPath);
     const dir = fs.mkdtempSync(path.join(tmpdir(), 'ar-askpass-win-'));
@@ -237,13 +237,10 @@ describe('createAskpassScript', () => {
       }
       const entry = path.join(dir, program.entryName);
       const launcher = fs.readFileSync(entry, 'utf8');
+      expect(entry.endsWith('askpass.cmd')).toBe(true);
       expect(launcher).not.toContain(password);
       expect(launcher).toContain('"%~dp0askpass.js"');
       expect(launcher).toContain(`"${process.execPath.replace(/"/g, '""')}"`);
-      const shell = process.env.ComSpec ?? 'cmd.exe';
-      const args = ['/d', '/s', '/c', entry];
-      expect(path.basename(shell).toLowerCase()).toMatch(/^cmd(\.exe)?$/);
-      expect(args).toEqual(['/d', '/s', '/c', entry]);
       expect(execFileSync(process.execPath, [path.join(dir, 'askpass.js')], { encoding: 'utf8' })).toBe(
         `${password}\n`
       );
@@ -333,21 +330,59 @@ describe('createAskpassScript', () => {
     }
   });
 
-  it('ignores a removal error', () => {
+  it('ignores a removal error and deletes the password file on a later cleanup', () => {
     const program = createAskpassScript('pw');
+    const dir = path.dirname(program);
     const remove = vi.spyOn(fs, 'rmSync').mockImplementation(() => {
       throw new Error('busy');
     });
     try {
       expect(() => cleanupAskpassScript(program)).not.toThrow();
+      expect(fs.existsSync(dir)).toBe(true);
     } finally {
       remove.mockRestore();
-      fs.rmSync(path.dirname(program), { recursive: true, force: true });
+    }
+    cleanupAskpassScript(program);
+    expect(fs.existsSync(dir)).toBe(false);
+  });
+
+  it('removes the helper from the temp directory recorded at creation', () => {
+    const program = createAskpassScript('pw');
+    const dir = path.dirname(program);
+    const previous = askpassCommands.tempDirectory;
+    askpassCommands.tempDirectory = () => path.join(tmpdir(), 'moved-temp-root');
+    try {
+      cleanupAskpassScript(program);
+      expect(fs.existsSync(dir)).toBe(false);
+    } finally {
+      askpassCommands.tempDirectory = previous;
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });
 
 describe('resolveSshExecutable', () => {
+  it('skips a directory named ssh and keeps a symlink to an executable', () => {
+    if (process.platform === 'win32') return;
+    const root = fs.mkdtempSync(path.join(tmpdir(), 'ar-ssh-path-'));
+    const directory = path.join(root, 'dir');
+    const real = path.join(root, 'real');
+    const link = path.join(root, 'link');
+    try {
+      fs.mkdirSync(directory);
+      fs.mkdirSync(path.join(directory, 'ssh'));
+      fs.mkdirSync(real);
+      fs.writeFileSync(path.join(real, 'ssh'), '#!/bin/sh\n', { mode: 0o755 });
+      fs.mkdirSync(link);
+      fs.symlinkSync(path.join(real, 'ssh'), path.join(link, 'ssh'));
+      expect(resolveSshExecutable({ PATH: `${directory}${path.delimiter}${link}` })).toBe(
+        path.resolve(path.join(link, 'ssh'))
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('treats an empty POSIX PATH entry as the current directory', () => {
     if (process.platform === 'win32') return;
     const cwd = fs.mkdtempSync(path.join(tmpdir(), 'ar-ssh-cwd-'));
@@ -359,7 +394,9 @@ describe('resolveSshExecutable', () => {
       fs.writeFileSync(path.join(later, 'ssh'), '#!/bin/sh\n');
       fs.chmodSync(path.join(later, 'ssh'), 0o755);
       process.chdir(cwd);
-      expect(resolveSshExecutable({ PATH: `${path.delimiter}${later}` })).toBe(path.join(cwd, 'ssh'));
+      expect(resolveSshExecutable({ PATH: `${path.delimiter}${later}` })).toBe(
+        path.resolve(process.cwd(), 'ssh')
+      );
     } finally {
       process.chdir(previous);
       fs.rmSync(cwd, { recursive: true, force: true });

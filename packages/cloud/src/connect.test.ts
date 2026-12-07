@@ -16,6 +16,7 @@ vi.mock('./connect-daytona-local.js', () => ({
 }));
 
 import { connectProvider, getProviderHelpText, normalizeProvider } from './connect.js';
+import { DEFAULT_REFRESH_TIMEOUT_MS } from './types.js';
 
 const ttyDescriptors = {
   stdin: Object.getOwnPropertyDescriptor(process.stdin, 'isTTY'),
@@ -178,18 +179,24 @@ describe('connectProvider OpenSSH probe', () => {
       })
       .mockRejectedValueOnce(new Error('complete failed'));
 
-    await expect(
-      connectProvider({
-        provider: 'claude',
-        io: { log: vi.fn(), error: vi.fn() },
-        runtime: {
-          systemOpenSshOffersMlkem768x25519: async () => true,
-          createAskpassScript: () => {
-            throw original;
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    try {
+      await expect(
+        connectProvider({
+          provider: 'claude',
+          io: { log: vi.fn(), error: vi.fn() },
+          runtime: {
+            systemOpenSshOffersMlkem768x25519: async () => true,
+            createAskpassScript: () => {
+              throw original;
+            },
           },
-        },
-      })
-    ).rejects.toBe(original);
+        })
+      ).rejects.toBe(original);
+      expect(timeout).toHaveBeenCalledWith(DEFAULT_REFRESH_TIMEOUT_MS);
+    } finally {
+      timeout.mockRestore();
+    }
 
     expect(mocks.authorizedApiFetch).toHaveBeenLastCalledWith(
       expect.anything(),
@@ -197,6 +204,7 @@ describe('connectProvider OpenSSH probe', () => {
       expect.objectContaining({
         method: 'POST',
         body: JSON.stringify({ sessionId: 'sess-9', success: false }),
+        signal: expect.any(AbortSignal),
       }),
       { interactive: false }
     );

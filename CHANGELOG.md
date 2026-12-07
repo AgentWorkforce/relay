@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `agent-relay cloud connect`: the sandbox password is protected from other Windows users during provider login.
 - `agent-relay cloud connect`: provider login still recognizes the provider's success text when this build cannot open a local terminal. The window size is not forwarded in that case.
 - `agent-relay cloud connect`: a provider success message is recognized even when the SSH session closes immediately afterward.
+- `agent-relay cloud connect`: installing on Linux does not require a compiler. Provider login still completes when a local terminal cannot be opened.
+- `agent-relay cloud connect`: provider login counts only after the sandbox says it is launching the provider CLI. Earlier profile text does not count.
+- `agent-relay cloud connect`: after the provider signs in, Escape or Ctrl+C leaves the session. Arrow keys are typed into the provider.
+- `agent-relay cloud connect`: a finished provider login is not then reported as a timeout.
+- `agent-relay cloud connect`: the OAuth callback on this computer listens only on loopback. The sandbox side stays `127.0.0.1`.
 
 ### Fixed
 

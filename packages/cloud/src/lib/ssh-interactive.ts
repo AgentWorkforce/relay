@@ -125,6 +125,13 @@ export function formatShellInvocation(command: string): string {
 }
 
 /**
+ * Text the shell prints when the launch checkpoint runs.
+ * {@link wrapWithLaunchCheckpoint} splits this string in the command source,
+ * so a shell that echoes the command does not already contain it.
+ */
+export const LAUNCH_CHECKPOINT_MARKER = '[agent-relay] provider cli ready';
+
+/**
  * Wrap the remote command with a visible checkpoint so the user sees proof
  * the ssh pipeline reached the sandbox before the provider CLI takes over
  * the terminal. Without this, claude/codex enter alt-screen immediately and
@@ -134,10 +141,20 @@ export function formatShellInvocation(command: string): string {
  * user gets one visible line ("launching provider CLI…") right before
  * alt-screen engages. When the provider CLI later exits and the alt-screen
  * tears down, this line remains in scrollback as a breadcrumb.
+ *
+ * A second printf writes {@link LAUNCH_CHECKPOINT_MARKER} to stdout. Provider
+ * success is matched only on text after that line. The marker is assembled
+ * from two pieces so the echoed command does not contain it.
  */
 export function wrapWithLaunchCheckpoint(command: string): string {
-  // Escape single quotes for inclusion in the printf argument.
-  return `printf '\\033[2m[agent-relay] launching provider CLI…\\033[0m\\n' >&2; ${command}`;
+  const marker = "printf '%s%s\\n' '[agent-rel' 'ay] provider cli ready'";
+  const visible = "printf '\\033[2m[agent-relay] launching provider CLI…\\033[0m\\n' >&2";
+  return `${marker}; ${visible}; ${command}`;
+}
+
+/** A lone Escape or Ctrl+C. An arrow key is Escape followed by more bytes. */
+function isPostLoginExit(data: string): boolean {
+  return data === '\u0003' || data === '\u001b';
 }
 
 function terminalSize(): { columns: number; rows: number } {
@@ -230,7 +247,13 @@ export async function runInteractiveSession(
   const runtime = { ...DEFAULT_RUNTIME, ...options.runtime };
 
   let sshExecutable = runtime.sshExecutable;
-  if (sshExecutable) {
+  if (sshExecutable && !options.runtime?.systemOpenSshOffersMlkem768x25519) {
+    const probed = await probeSystemOpenSsh(runtime.spawnProcess, () => sshExecutable ?? null);
+    if (!probed?.offersMlkem768x25519 || !probed.executable) {
+      throw new Error(OPENSSH_MLKEM_KEX_REQUIRED);
+    }
+    sshExecutable = probed.executable;
+  } else if (sshExecutable) {
     const offersMlkem = await runtime.systemOpenSshOffersMlkem768x25519();
     if (!offersMlkem) throw new Error(OPENSSH_MLKEM_KEX_REQUIRED);
   } else if (options.runtime?.systemOpenSshOffersMlkem768x25519) {
@@ -338,15 +361,34 @@ interface SessionWatch {
   setTimeout: typeof setTimeout;
 }
 
+interface ProviderMatchState {
+  buffer: string;
+  authDetected: boolean;
+  /** Output is ignored until the login command has been written. */
+  armed: boolean;
+  /** Success and error patterns apply only after the launch marker. */
+  seenLaunch: boolean;
+}
+
 function noteProviderOutput(
   text: string,
-  state: { buffer: string; authDetected: boolean; enabled: boolean },
+  state: ProviderMatchState,
   watch: SessionWatch
 ): { authDetected: boolean; errorMessage: string | null } {
-  if (!state.enabled || state.authDetected) {
+  if (!state.armed || state.authDetected) {
     return { authDetected: state.authDetected, errorMessage: null };
   }
   state.buffer += text;
+  if (!state.seenLaunch) {
+    const at = state.buffer.indexOf(LAUNCH_CHECKPOINT_MARKER);
+    if (at < 0) {
+      const keep = LAUNCH_CHECKPOINT_MARKER.length - 1;
+      if (state.buffer.length > keep) state.buffer = state.buffer.slice(-keep);
+      return { authDetected: false, errorMessage: null };
+    }
+    state.seenLaunch = true;
+    state.buffer = state.buffer.slice(at + LAUNCH_CHECKPOINT_MARKER.length);
+  }
   if (state.buffer.length > 8192) state.buffer = state.buffer.slice(-8192);
   const clean = stripAnsiCodes(state.buffer);
   for (const pattern of watch.successPatterns) {
@@ -386,12 +428,20 @@ async function runLoginPty(
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let totalBytes = 0;
-      const state = { buffer: '', authDetected: false, enabled: false };
+      const state: ProviderMatchState = { buffer: '', authDetected: false, armed: false, seenLaunch: false };
       const finish = (result: InteractiveSessionResult) => {
         if (settled) return;
         settled = true;
         if (timer !== undefined) clearTimeout(timer);
         resolve(result);
+      };
+      const note = (text: string) => {
+        const noted = noteProviderOutput(text, state, watch);
+        if (noted.authDetected && timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        return noted;
       };
       const onIoError = (error: Error) => {
         dbg('ssh-stdin-error', { message: error.message });
@@ -409,7 +459,7 @@ async function runLoginPty(
       pty.onData((data) => {
         totalBytes += data.length;
         process.stdout.write(data);
-        const noted = noteProviderOutput(data, state, watch);
+        const noted = note(data);
         if (noted.errorMessage) {
           watch.io.error(color.red(noted.errorMessage));
           try {
@@ -449,21 +499,19 @@ async function runLoginPty(
       };
       process.stdout.on('resize', onResize);
 
-      // Match successPatterns only on output that arrives after this write.
-      // The ssh2 shell() path did the same: it wrote the provider command,
-      // discarded the buffer, and then enabled matching, so a MOTD already
-      // received could not count. Output delivered by this write is still
-      // before that point.
+      // Output delivered by this write is still before the launch marker.
+      // Matching starts only after that marker, including text in the same chunk.
       try {
         pty.write(shellInvocation);
       } catch (error) {
         onIoError(asError(error));
       }
       state.buffer = '';
-      state.enabled = true;
+      state.seenLaunch = false;
+      state.armed = true;
 
       const releaseStdin = bindLocalStdin((data) => {
-        if (state.authDetected && (data.charCodeAt(0) === 0x1b || data.charCodeAt(0) === 0x03)) {
+        if (state.authDetected && isPostLoginExit(data)) {
           try {
             pty.kill('SIGTERM');
           } catch {
@@ -479,13 +527,14 @@ async function runLoginPty(
       };
 
       timer = watch.setTimeout(() => {
+        if (state.authDetected) return;
         try {
           pty.kill('SIGTERM');
         } catch {
           // already exited
         }
         watch.io.error(color.red(`Authentication timed out after ${Math.floor(watch.timeoutMs / 1000)}s`));
-        finish({ exitCode: null, exitSignal: 'SIGTERM', authDetected: false });
+        finish({ exitCode: null, exitSignal: 'SIGTERM', authDetected: state.authDetected });
       }, watch.timeoutMs);
     });
   } finally {
@@ -513,12 +562,20 @@ async function runLoginPipe(
     return await new Promise<InteractiveSessionResult>((resolve) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const state = { buffer: '', authDetected: false, enabled: false };
+      const state: ProviderMatchState = { buffer: '', authDetected: false, armed: false, seenLaunch: false };
       const finish = (result: InteractiveSessionResult) => {
         if (settled) return;
         settled = true;
         if (timer !== undefined) clearTimeout(timer);
         resolve(result);
+      };
+      const note = (text: string) => {
+        const noted = noteProviderOutput(text, state, watch);
+        if (noted.authDetected && timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        return noted;
       };
       const onIoError = (error: Error) => {
         dbg('ssh-stdin-error', { message: error.message });
@@ -527,11 +584,7 @@ async function runLoginPipe(
           const code = child.exitCode;
           const signal = child.signalCode;
           if (typeof code === 'number' || signal) {
-            finish({
-              exitCode: typeof code === 'number' ? code : null,
-              exitSignal: signal ? String(signal) : null,
-              authDetected: state.authDetected,
-            });
+            // stdout can still hold the success line. `close` settles after stdio ends.
             return;
           }
           try {
@@ -547,7 +600,7 @@ async function runLoginPipe(
         const text = typeof data === 'string' ? data : data.toString('utf8');
         stream.write(text);
         if (!match) return;
-        const noted = noteProviderOutput(text, state, watch);
+        const noted = note(text);
         if (!noted.errorMessage) return;
         watch.io.error(color.red(noted.errorMessage));
         try {
@@ -557,6 +610,9 @@ async function runLoginPipe(
         }
         finish({ exitCode: 1, exitSignal: null, authDetected: false });
       };
+      // A streaming decoder keeps a character that arrives split across chunks.
+      child.stdout?.setEncoding?.('utf8');
+      child.stderr?.setEncoding?.('utf8');
       child.stdout?.on('data', (data: Buffer | string) => forward(process.stdout, data, true));
       child.stderr?.on('data', (data: Buffer | string) => forward(process.stderr, data, false));
 
@@ -571,19 +627,29 @@ async function runLoginPipe(
         onIoError(asError(error));
       }
       state.buffer = '';
-      state.enabled = true;
+      state.seenLaunch = false;
+      state.armed = true;
       release = bindLocalStdin((data) => {
+        if (state.authDetected && isPostLoginExit(data)) {
+          try {
+            child.kill('SIGTERM');
+          } catch {
+            // already exited
+          }
+          return;
+        }
         child.stdin?.write(data);
       }, onIoError);
 
       timer = watch.setTimeout(() => {
+        if (state.authDetected) return;
         try {
           child.kill('SIGTERM');
         } catch {
           // already exited
         }
         watch.io.error(color.red(`Authentication timed out after ${Math.floor(watch.timeoutMs / 1000)}s`));
-        finish({ exitCode: null, exitSignal: 'SIGTERM', authDetected: false });
+        finish({ exitCode: null, exitSignal: 'SIGTERM', authDetected: state.authDetected });
       }, watch.timeoutMs);
 
       // `exit` can run before stdout is drained. A success line printed as ssh

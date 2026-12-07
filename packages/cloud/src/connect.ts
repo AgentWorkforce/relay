@@ -11,7 +11,7 @@
 import { CLI_AUTH_CONFIG } from '@agent-relay/config/cli-auth-config';
 
 import { ensureAuthenticated, authorizedApiFetch } from './auth.js';
-import { defaultApiUrl, type AuthSessionResponse } from './types.js';
+import { defaultApiUrl, DEFAULT_REFRESH_TIMEOUT_MS, type AuthSessionResponse } from './types.js';
 import { runInteractiveSession } from './lib/ssh-interactive.js';
 import { OPENSSH_MLKEM_KEX_REQUIRED, probeSystemOpenSsh, type AuthSshRuntime } from './lib/ssh-runtime.js';
 
@@ -228,6 +228,9 @@ export async function connectProvider(options: ConnectProviderOptions): Promise<
         {
           method: 'POST',
           body: JSON.stringify({ sessionId: start.sessionId, success: false }),
+          // This POST has no other deadline. The same signal bounds a refresh
+          // that reuses this init, so a stall cannot hold the session error.
+          signal: AbortSignal.timeout(DEFAULT_REFRESH_TIMEOUT_MS),
         },
         { interactive: false }
       );
