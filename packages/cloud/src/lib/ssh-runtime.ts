@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn as spawnProcess } from 'node:child_process';
+import * as childProcess from 'node:child_process';
 import { createServer } from 'node:net';
 import { spawnLoginPty, type LoginPtyProcess } from './login-pty.js';
 
@@ -128,6 +129,51 @@ export function renderAskpassProgram(
 /** Directories this process created for askpass helpers. Recursive cleanup is limited to these. */
 const helperAskpassDirs = new Set<string>();
 
+/**
+ * Windows commands that lock the askpass helper. Tests replace `execFileSync`
+ * because a Node ESM export cannot be spied on. Not part of the package entry.
+ */
+export const askpassCommands = {
+  execFileSync: childProcess.execFileSync.bind(childProcess) as typeof childProcess.execFileSync,
+};
+
+function windowsSystemBinary(name: string): string {
+  const root = process.env.SystemRoot?.trim() || 'C:\\Windows';
+  if (!/^[A-Za-z]:[\\/]/.test(root)) {
+    throw new Error('Could not find Windows system tools to protect the askpass helper');
+  }
+  return path.win32.join(root, 'System32', name);
+}
+
+function currentWindowsUserSid(): string {
+  const output = askpassCommands.execFileSync(
+    windowsSystemBinary('whoami.exe'),
+    ['/user', '/fo', 'csv', '/nh'],
+    {
+      encoding: 'utf8',
+      windowsHide: true,
+    }
+  );
+  const match = String(output).match(/"(S-\d-\d+(?:-\d+)+)"/);
+  if (!match) {
+    throw new Error('Could not determine the current Windows user for the askpass helper');
+  }
+  return match[1];
+}
+
+/**
+ * Remove inherited ACEs and grant only `sid`. A directory grant is inherited
+ * by files created inside it. icacls is execFile, not a shell.
+ */
+function grantCurrentUserOnly(target: string, sid: string, directory: boolean): void {
+  const permission = directory ? '(OI)(CI)F' : '(F)';
+  askpassCommands.execFileSync(
+    windowsSystemBinary('icacls.exe'),
+    [target, '/inheritance:r', '/grant:r', `*${sid}:${permission}`],
+    { stdio: 'ignore', windowsHide: true }
+  );
+}
+
 function isTrackedAskpassDir(dir: string): boolean {
   const resolved = path.resolve(dir);
   return (
@@ -152,13 +198,26 @@ export function createAskpassScript(password: string): string {
   try {
     // mkdir honors umask. chmod makes the directory owner-only even when umask is 0.
     fs.chmodSync(dir, 0o700);
+    // chmod does not change a Windows ACL. Lock the directory before any password bytes are written.
+    const windowsSid = process.platform === 'win32' ? currentWindowsUserSid() : null;
+    if (windowsSid) grantCurrentUserOnly(dir, windowsSid, true);
     const program = renderAskpassProgram(process.platform, password, process.execPath);
     for (const file of program.files) {
       const filePath = path.join(dir, file.name);
-      // 'wx' fails if the name already exists, so a replacement cannot receive the password.
-      fs.writeFileSync(filePath, file.contents, { mode: 0o600, flag: 'wx' });
-      // The Unix helper is executed. The Node script is only read. Neither is group- or world-readable.
-      fs.chmodSync(filePath, file.name.endsWith('.js') ? 0o600 : 0o700);
+      const mode = file.name.endsWith('.js') ? 0o600 : 0o700;
+      if (windowsSid) {
+        // Create the empty file, lock it, then write the password. 'wx' still refuses a replacement.
+        const fd = fs.openSync(filePath, 'wx', 0o600);
+        fs.closeSync(fd);
+        fs.chmodSync(filePath, mode);
+        grantCurrentUserOnly(filePath, windowsSid, false);
+        fs.writeFileSync(filePath, file.contents);
+      } else {
+        // 'wx' fails if the name already exists, so a replacement cannot receive the password.
+        fs.writeFileSync(filePath, file.contents, { mode: 0o600, flag: 'wx' });
+        // The Unix helper is executed. The Node script is only read. Neither is group- or world-readable.
+        fs.chmodSync(filePath, mode);
+      }
     }
     helperAskpassDirs.add(dir);
     return path.join(dir, program.entryName);

@@ -59,7 +59,13 @@ describe('CLI auth config', () => {
       CLI_AUTH_CONFIG.anthropic.successPatterns.some((pattern) => pattern.test('Login successful'))
     ).toBe(true);
     expect(
+      CLI_AUTH_CONFIG.anthropic.successPatterns.some((pattern) => pattern.test('Login was successful'))
+    ).toBe(true);
+    expect(
       CLI_AUTH_CONFIG.copilot.successPatterns.some((pattern) => pattern.test('Authentication successful'))
+    ).toBe(true);
+    expect(
+      CLI_AUTH_CONFIG.copilot.successPatterns.some((pattern) => pattern.test('Authentication was successful'))
     ).toBe(true);
   });
 });

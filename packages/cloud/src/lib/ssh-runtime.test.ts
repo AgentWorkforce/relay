@@ -10,6 +10,7 @@ import {
   MLKEM768X25519_SHA256,
   buildSystemSshArgs,
   cleanupAskpassScript,
+  askpassCommands,
   createAskpassScript,
   opensshOffersMlkem768x25519,
   probeSystemOpenSsh,
@@ -208,8 +209,13 @@ describe('createAskpassScript', () => {
     const password = `a'b`;
     const program = createAskpassScript(password);
     try {
-      expect(fs.statSync(program).mode & 0o077).toBe(0);
-      expect(fs.statSync(path.dirname(program)).mode & 0o077).toBe(0);
+      if (process.platform === 'win32') {
+        const acl = execFileSync('icacls.exe', [program], { encoding: 'utf8', windowsHide: true });
+        expect(acl).not.toMatch(/Everyone|Authenticated Users|BUILTIN\\Users/i);
+      } else {
+        expect(fs.statSync(program).mode & 0o077).toBe(0);
+        expect(fs.statSync(path.dirname(program)).mode & 0o077).toBe(0);
+      }
       expect(runAskpass(program)).toBe(`${password}\n`);
     } finally {
       try {
@@ -243,6 +249,50 @@ describe('createAskpassScript', () => {
       );
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('gives the Windows helper an owner-only ACL before the password is written', () => {
+    const descriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+    const events: string[] = [];
+    const exec = vi.spyOn(askpassCommands, 'execFileSync').mockImplementation((file, args) => {
+      const argv = [String(file), ...((args as readonly string[] | undefined) ?? [])];
+      expect(argv.join(' ')).not.toContain('secret-password');
+      if (String(file).endsWith('whoami.exe')) {
+        events.push('whoami');
+        return '"DESKTOP\\user","S-1-5-21-1-1001"\n';
+      }
+      expect(String(file).endsWith('icacls.exe')).toBe(true);
+      expect(argv).toContain('/inheritance:r');
+      expect(argv).toContain('/grant:r');
+      const grant = argv[argv.length - 1];
+      events.push(`icacls ${grant}`);
+      return '';
+    });
+    const originalWrite = fs.writeFileSync.bind(fs);
+    const write = vi.spyOn(fs, 'writeFileSync').mockImplementation((file, data, options) => {
+      events.push(`write ${path.basename(String(file))}`);
+      return originalWrite(file, data, options);
+    });
+    let program: string | undefined;
+    try {
+      Object.defineProperty(process, 'platform', { ...descriptor, value: 'win32' });
+      program = createAskpassScript('secret-password');
+      expect(events[0]).toBe('whoami');
+      expect(events[1]).toBe('icacls *S-1-5-21-1-1001:(OI)(CI)F');
+      expect(events).toContain('icacls *S-1-5-21-1-1001:(F)');
+      const jsGrant = events.indexOf('icacls *S-1-5-21-1-1001:(F)');
+      const jsWrite = events.indexOf('write askpass.js');
+      expect(jsGrant).toBeGreaterThan(events.indexOf('icacls *S-1-5-21-1-1001:(OI)(CI)F'));
+      expect(jsWrite).toBeGreaterThan(jsGrant);
+      expect(String(write.mock.calls.find((call) => String(call[0]).endsWith('askpass.js'))?.[1])).toContain(
+        'secret-password'
+      );
+    } finally {
+      exec.mockRestore();
+      write.mockRestore();
+      if (descriptor) Object.defineProperty(process, 'platform', descriptor);
+      if (program) cleanupAskpassScript(program);
     }
   });
 

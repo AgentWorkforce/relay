@@ -83,11 +83,11 @@ export interface CLIAuthConfig {
 export const CODEX_PINNED_VERSION = '0.138.0';
 
 /**
- * A provider's own success line, such as "Login successful".
- * An SSH banner such as "Last successful login" is the words in the other
- * order and does not match.
+ * A provider's own success line, such as "Login successful" or "Login was successful".
+ * The login prompts in this file use that wording. An SSH banner such as
+ * "Last successful login" puts the words in the other order and does not match.
  */
-const PROVIDER_LOGIN_SUCCEEDED = /(?:login|authentication)\s+successful\b/i;
+const PROVIDER_LOGIN_SUCCEEDED = /(?:login|authentication)(?:\s+was)?\s+successful\b/i;
 
 /**
  * CLI commands and URL patterns for each provider
