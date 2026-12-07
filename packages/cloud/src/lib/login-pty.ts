@@ -65,7 +65,7 @@ export function spawnLoginPty(file: string, args: string[], options: LoginPtyOpt
   }
 
   const env: Record<string, string | undefined> = {};
-  for (const [key, value] of Object.entries(options.env ?? {})) {
+  for (const [key, value] of Object.entries(options.env ?? process.env)) {
     env[key] = value;
   }
   const term = pty.spawn(file, args, {

@@ -194,6 +194,10 @@ function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
+function isMissingLoginPty(error: unknown): boolean {
+  return asError(error).message.startsWith('Could not open a local terminal for ssh');
+}
+
 /**
  * Run an interactive SSH session with a PTY via the system OpenSSH client.
  *
@@ -234,7 +238,9 @@ export async function runInteractiveSession(
     if (!offersMlkem) throw new Error(OPENSSH_MLKEM_KEX_REQUIRED);
     sshExecutable = 'ssh';
   } else {
-    const probed = await probeSystemOpenSsh(runtime.spawnProcess);
+    const probed = options.runtime?.probeSystemOpenSsh
+      ? await options.runtime.probeSystemOpenSsh()
+      : await probeSystemOpenSsh(runtime.spawnProcess);
     if (!probed?.offersMlkem768x25519 || !probed.executable) {
       throw new Error(OPENSSH_MLKEM_KEX_REQUIRED);
     }
@@ -276,16 +282,36 @@ export async function runInteractiveSession(
     };
     dbg('system-ssh-spawn', { host: ssh.host, port: ssh.port, executable: sshExecutable });
 
+    const watch = {
+      successPatterns,
+      errorPatterns,
+      timeoutMs,
+      io,
+      setTimeout: runtime.setTimeout,
+    };
     const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY && runtime.spawnLoginPty);
-    execResult = interactive
-      ? await runLoginPty(runtime.spawnLoginPty!, sshExecutable, sshArgs, sshEnv, shellInvocation, {
-          successPatterns,
-          errorPatterns,
-          timeoutMs,
-          io,
-          setTimeout: runtime.setTimeout,
-        })
-      : await runLoginPipe(runtime, sshExecutable, sshArgs, sshEnv, shellInvocation, timeoutMs, io);
+    if (interactive) {
+      try {
+        execResult = await runLoginPty(
+          runtime.spawnLoginPty!,
+          sshExecutable,
+          sshArgs,
+          sshEnv,
+          shellInvocation,
+          watch
+        );
+      } catch (error) {
+        if (!isMissingLoginPty(error)) throw error;
+        io.log(
+          color.dim(
+            'Local terminal support is not available in this build, so the window size will not be forwarded.'
+          )
+        );
+        execResult = await runLoginPipe(runtime, sshExecutable, sshArgs, sshEnv, shellInvocation, watch);
+      }
+    } else {
+      execResult = await runLoginPipe(runtime, sshExecutable, sshArgs, sshEnv, shellInvocation, watch);
+    }
   } catch (err) {
     const execError = asError(err);
     io.log('');
@@ -473,13 +499,13 @@ async function runLoginPipe(
   sshArgs: string[],
   sshEnv: NodeJS.ProcessEnv,
   shellInvocation: string,
-  timeoutMs: number,
-  io: InteractiveSessionOptions['io']
+  watch: SessionWatch
 ): Promise<InteractiveSessionResult> {
   // No remote command: ssh requests a login shell. The provider command is
-  // written to that shell so profile scripts run before exec.
+  // written to that shell so profile scripts run before exec. Stdout is piped
+  // so successPatterns can be read, then forwarded to the terminal.
   const child = runtime.spawnProcess(sshExecutable, sshArgs, {
-    stdio: ['pipe', 'inherit', 'inherit'],
+    stdio: ['pipe', 'pipe', 'pipe'],
     env: sshEnv,
   });
   let release = () => {};
@@ -487,6 +513,7 @@ async function runLoginPipe(
     return await new Promise<InteractiveSessionResult>((resolve) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      const state = { buffer: '', authDetected: false, enabled: false };
       const finish = (result: InteractiveSessionResult) => {
         if (settled) return;
         settled = true;
@@ -503,7 +530,7 @@ async function runLoginPipe(
             finish({
               exitCode: typeof code === 'number' ? code : null,
               exitSignal: signal ? String(signal) : null,
-              authDetected: false,
+              authDetected: state.authDetected,
             });
             return;
           }
@@ -512,9 +539,26 @@ async function runLoginPipe(
           } catch {
             // already exited
           }
-          finish({ exitCode: 1, exitSignal: null, authDetected: false });
+          finish({ exitCode: 1, exitSignal: null, authDetected: state.authDetected });
         });
       };
+
+      const forward = (stream: NodeJS.WriteStream, data: Buffer | string, match: boolean) => {
+        const text = typeof data === 'string' ? data : data.toString('utf8');
+        stream.write(text);
+        if (!match) return;
+        const noted = noteProviderOutput(text, state, watch);
+        if (!noted.errorMessage) return;
+        watch.io.error(color.red(noted.errorMessage));
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // already exited
+        }
+        finish({ exitCode: 1, exitSignal: null, authDetected: false });
+      };
+      child.stdout?.on('data', (data: Buffer | string) => forward(process.stdout, data, true));
+      child.stderr?.on('data', (data: Buffer | string) => forward(process.stderr, data, false));
 
       if (!child.stdin) {
         finish({ exitCode: 1, exitSignal: null, authDetected: false });
@@ -526,29 +570,31 @@ async function runLoginPipe(
       } catch (error) {
         onIoError(asError(error));
       }
+      state.buffer = '';
+      state.enabled = true;
       release = bindLocalStdin((data) => {
         child.stdin?.write(data);
       }, onIoError);
 
-      timer = runtime.setTimeout(() => {
+      timer = watch.setTimeout(() => {
         try {
           child.kill('SIGTERM');
         } catch {
           // already exited
         }
-        io.error(color.red(`Authentication timed out after ${Math.floor(timeoutMs / 1000)}s`));
+        watch.io.error(color.red(`Authentication timed out after ${Math.floor(watch.timeoutMs / 1000)}s`));
         finish({ exitCode: null, exitSignal: 'SIGTERM', authDetected: false });
-      }, timeoutMs);
+      }, watch.timeoutMs);
 
       child.on('exit', (code, signal) => {
         finish({
           exitCode: code,
           exitSignal: signal ? String(signal) : null,
-          authDetected: false,
+          authDetected: state.authDetected,
         });
       });
       child.on('error', (err) => {
-        io.error(color.red(`Failed to launch ssh: ${err.message}`));
+        watch.io.error(color.red(`Failed to launch ssh: ${err.message}`));
         finish({ exitCode: 1, exitSignal: null, authDetected: false });
       });
     });

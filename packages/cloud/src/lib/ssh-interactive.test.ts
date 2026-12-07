@@ -295,33 +295,35 @@ describe('runInteractiveSession — system OpenSSH', () => {
     const { opts, spawnProcess } = createSession();
     opts.runtime = { ...opts.runtime, spawnLoginPty };
 
-    const pending = runInteractiveSession(opts);
-    await Promise.resolve();
-    onData?.('You are authenticated\r\n');
-    process.stdout.emit('resize');
-    onExit?.({ exitCode: 0, signal: null });
-    const result = await pending;
+    try {
+      const pending = runInteractiveSession(opts);
+      await Promise.resolve();
+      onData?.('You are authenticated\r\n');
+      process.stdout.emit('resize');
+      onExit?.({ exitCode: 0, signal: null });
+      const result = await pending;
 
-    expect(spawnProcess).not.toHaveBeenCalled();
-    expect(spawnLoginPty).toHaveBeenCalledWith(
-      'ssh',
-      expect.any(Array),
-      expect.objectContaining({ columns: 100, rows: 40 })
-    );
-    const args = spawnLoginPty.mock.calls[0]?.[1] as string[];
-    expect(args).toContain('ControlPath=none');
-    expect(args).toContain(`KexAlgorithms=^${MLKEM768X25519_SHA256}`);
-    expect(args.join(' ')).not.toContain('claude');
-    expect(writes[0]).toBe(formatShellInvocation(wrapWithLaunchCheckpoint('claude')));
-    expect(resizes).toEqual([{ columns: 100, rows: 40 }]);
-    expect(result.authDetected).toBe(true);
-    expect(result.exitCode).toBe(0);
-    stdoutWrite.mockRestore();
-
-    if (columns) Object.defineProperty(process.stdout, 'columns', columns);
-    else delete (process.stdout as { columns?: number }).columns;
-    if (rows) Object.defineProperty(process.stdout, 'rows', rows);
-    else delete (process.stdout as { rows?: number }).rows;
+      expect(spawnProcess).not.toHaveBeenCalled();
+      expect(spawnLoginPty).toHaveBeenCalledWith(
+        'ssh',
+        expect.any(Array),
+        expect.objectContaining({ columns: 100, rows: 40 })
+      );
+      const args = spawnLoginPty.mock.calls[0]?.[1] as string[];
+      expect(args).toContain('ControlPath=none');
+      expect(args).toContain(`KexAlgorithms=^${MLKEM768X25519_SHA256}`);
+      expect(args.join(' ')).not.toContain('claude');
+      expect(writes[0]).toBe(formatShellInvocation(wrapWithLaunchCheckpoint('claude')));
+      expect(resizes).toEqual([{ columns: 100, rows: 40 }]);
+      expect(result.authDetected).toBe(true);
+      expect(result.exitCode).toBe(0);
+    } finally {
+      stdoutWrite.mockRestore();
+      if (columns) Object.defineProperty(process.stdout, 'columns', columns);
+      else delete (process.stdout as { columns?: number }).columns;
+      if (rows) Object.defineProperty(process.stdout, 'rows', rows);
+      else delete (process.stdout as { rows?: number }).rows;
+    }
   });
 
   it('ignores a last-login banner and output that arrives before the command is written', async () => {
@@ -348,16 +350,108 @@ describe('runInteractiveSession — system OpenSSH', () => {
     opts.successPatterns = CLI_AUTH_CONFIG.anthropic.successPatterns;
     opts.runtime = { ...opts.runtime, spawnLoginPty };
 
-    const pending = runInteractiveSession(opts);
-    await Promise.resolve();
-    const sawSuccess = () =>
-      stdoutWrite.mock.calls.some((call) => String(call[0]).includes('Authentication successful'));
-    onData?.('Last successful login: Mon Dec 7 from 10.0.0.1\r\n');
-    expect(sawSuccess()).toBe(false);
-    onData?.('Login successful\r\n');
-    expect(sawSuccess()).toBe(true);
-    onExit?.({ exitCode: 0, signal: null });
-    await expect(pending).resolves.toMatchObject({ authDetected: true, exitCode: 0 });
-    stdoutWrite.mockRestore();
+    try {
+      const pending = runInteractiveSession(opts);
+      await Promise.resolve();
+      const sawSuccess = () =>
+        stdoutWrite.mock.calls.some((call) => String(call[0]).includes('Authentication successful'));
+      onData?.('Last successful login: Mon Dec 7 from 10.0.0.1\r\n');
+      expect(sawSuccess()).toBe(false);
+      onData?.('Login successful\r\n');
+      expect(sawSuccess()).toBe(true);
+      onExit?.({ exitCode: 0, signal: null });
+      await expect(pending).resolves.toMatchObject({ authDetected: true, exitCode: 0 });
+    } finally {
+      stdoutWrite.mockRestore();
+    }
+  });
+
+  it('uses an injected OpenSSH probe when no executable was already chosen', async () => {
+    const probe = vi.fn(async () => ({
+      executable: '/opt/bin/ssh',
+      offersMlkem768x25519: true,
+    }));
+    const { opts, spawnProcess } = createSession();
+    const runtime = { ...opts.runtime } as typeof opts.runtime & {
+      systemOpenSshOffersMlkem768x25519?: unknown;
+      probeSystemOpenSsh?: () => Promise<{ executable: string; offersMlkem768x25519: boolean } | null>;
+    };
+    delete runtime.systemOpenSshOffersMlkem768x25519;
+    runtime.probeSystemOpenSsh = probe;
+    opts.runtime = runtime;
+
+    await runInteractiveSession(opts);
+
+    expect(probe).toHaveBeenCalledOnce();
+    expect(spawnProcess).toHaveBeenCalledWith('/opt/bin/ssh', expect.any(Array), expect.any(Object));
+  });
+
+  it('reads provider success text from a pipe when there is no local terminal', async () => {
+    const stdout = new EventEmitter();
+    const child = new EventEmitter() as ChildProcess;
+    const stdin = fakeStdin();
+    stdin.write = vi.fn(() => {
+      queueMicrotask(() => {
+        stdout.emit('data', Buffer.from('Last successful login: Mon Dec 7 from 10.0.0.1\n'));
+        stdout.emit('data', Buffer.from('Login successful\n'));
+        child.emit('exit', 0, null);
+      });
+      return true;
+    }) as ChildProcess['stdin'] extends { write: infer W } ? W : never;
+    child.stdin = stdin;
+    child.stdout = stdout as ChildProcess['stdout'];
+    child.stderr = new EventEmitter() as ChildProcess['stderr'];
+    child.kill = vi.fn(() => true);
+    const spawn = vi.fn(() => child);
+    const { opts } = createSession({ spawn, timeoutMs: 60_000 });
+    opts.successPatterns = CLI_AUTH_CONFIG.anthropic.successPatterns;
+    const stdoutWrite = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      const result = await runInteractiveSession(opts);
+      expect(result).toMatchObject({ authDetected: true, exitCode: 0 });
+      expect(stdoutWrite).toHaveBeenCalledWith(expect.stringContaining('Last successful login'));
+      expect(String(stdin.write.mock.calls[0]?.[0])).toBe(
+        formatShellInvocation(wrapWithLaunchCheckpoint('claude'))
+      );
+    } finally {
+      stdoutWrite.mockRestore();
+    }
+  });
+
+  it('falls back to a pipe when the local terminal module is missing', async () => {
+    Object.defineProperty(process.stdin, 'isTTY', { configurable: true, value: true });
+    Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true });
+    const stdout = new EventEmitter();
+    const child = new EventEmitter() as ChildProcess;
+    const stdin = fakeStdin();
+    stdin.write = vi.fn(() => {
+      queueMicrotask(() => {
+        stdout.emit('data', Buffer.from('Login successful\n'));
+        child.emit('exit', 0, null);
+      });
+      return true;
+    }) as ChildProcess['stdin'] extends { write: infer W } ? W : never;
+    child.stdin = stdin;
+    child.stdout = stdout as ChildProcess['stdout'];
+    child.stderr = new EventEmitter() as ChildProcess['stderr'];
+    child.kill = vi.fn(() => true);
+    const spawn = vi.fn(() => child);
+    const { opts } = createSession({ spawn, timeoutMs: 60_000 });
+    opts.successPatterns = CLI_AUTH_CONFIG.anthropic.successPatterns;
+    opts.runtime = {
+      ...opts.runtime,
+      spawnLoginPty: () => {
+        throw new Error("Could not open a local terminal for ssh (Cannot find module 'node-pty')");
+      },
+    };
+    const stdoutWrite = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      const result = await runInteractiveSession(opts);
+      expect(spawn).toHaveBeenCalledOnce();
+      expect(result.authDetected).toBe(true);
+      expect(opts.io.log).toHaveBeenCalledWith(expect.stringContaining('window size will not be forwarded'));
+    } finally {
+      stdoutWrite.mockRestore();
+    }
   });
 });

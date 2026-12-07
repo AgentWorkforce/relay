@@ -301,9 +301,12 @@ export function resolveSshExecutable(env: NodeJS.ProcessEnv = process.env): stri
   const pathEnv = env.PATH ?? env.Path ?? '';
   const mode = process.platform === 'win32' ? fs.constants.F_OK : fs.constants.X_OK;
   for (const dir of pathEnv.split(path.delimiter)) {
-    if (!dir) continue;
+    // POSIX execvp treats an empty PATH entry as the current directory.
+    // Windows CreateProcess does not, so an empty entry stays skipped there.
+    const candidateDir = !dir && process.platform !== 'win32' ? '.' : dir;
+    if (!candidateDir) continue;
     for (const name of sshCommandNames(env)) {
-      const candidate = path.join(dir, name);
+      const candidate = path.join(candidateDir, name);
       try {
         fs.accessSync(candidate, mode);
         return path.resolve(candidate);

@@ -197,7 +197,8 @@ describe('connectProvider OpenSSH probe', () => {
       expect.objectContaining({
         method: 'POST',
         body: JSON.stringify({ sessionId: 'sess-9', success: false }),
-      })
+      }),
+      { interactive: false }
     );
   });
 });

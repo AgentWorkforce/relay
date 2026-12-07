@@ -14,6 +14,7 @@ import {
   opensshOffersMlkem768x25519,
   probeSystemOpenSsh,
   renderAskpassProgram,
+  resolveSshExecutable,
   systemOpenSshOffersMlkem768x25519,
 } from './ssh-runtime.js';
 
@@ -229,7 +230,10 @@ describe('createAskpassScript', () => {
         fs.writeFileSync(path.join(dir, file.name), file.contents, { mode: 0o700 });
       }
       const entry = path.join(dir, program.entryName);
-      expect(fs.readFileSync(entry, 'utf8')).not.toContain(password);
+      const launcher = fs.readFileSync(entry, 'utf8');
+      expect(launcher).not.toContain(password);
+      expect(launcher).toContain('"%~dp0askpass.js"');
+      expect(launcher).toContain(`"${process.execPath.replace(/"/g, '""')}"`);
       const shell = process.env.ComSpec ?? 'cmd.exe';
       const args = ['/d', '/s', '/c', entry];
       expect(path.basename(shell).toLowerCase()).toMatch(/^cmd(\.exe)?$/);
@@ -284,6 +288,27 @@ describe('createAskpassScript', () => {
     } finally {
       remove.mockRestore();
       fs.rmSync(path.dirname(program), { recursive: true, force: true });
+    }
+  });
+});
+
+describe('resolveSshExecutable', () => {
+  it('treats an empty POSIX PATH entry as the current directory', () => {
+    if (process.platform === 'win32') return;
+    const cwd = fs.mkdtempSync(path.join(tmpdir(), 'ar-ssh-cwd-'));
+    const later = fs.mkdtempSync(path.join(tmpdir(), 'ar-ssh-later-'));
+    const previous = process.cwd();
+    try {
+      fs.writeFileSync(path.join(cwd, 'ssh'), '#!/bin/sh\n');
+      fs.chmodSync(path.join(cwd, 'ssh'), 0o755);
+      fs.writeFileSync(path.join(later, 'ssh'), '#!/bin/sh\n');
+      fs.chmodSync(path.join(later, 'ssh'), 0o755);
+      process.chdir(cwd);
+      expect(resolveSshExecutable({ PATH: `${path.delimiter}${later}` })).toBe(path.join(cwd, 'ssh'));
+    } finally {
+      process.chdir(previous);
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.rmSync(later, { recursive: true, force: true });
     }
   });
 });

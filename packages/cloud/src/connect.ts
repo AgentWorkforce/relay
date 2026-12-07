@@ -222,10 +222,15 @@ export async function connectProvider(options: ConnectProviderOptions): Promise<
     });
   } catch (error) {
     try {
-      await authorizedApiFetch(auth, '/api/v1/cli/auth/complete', {
-        method: 'POST',
-        body: JSON.stringify({ sessionId: start.sessionId, success: false }),
-      });
+      await authorizedApiFetch(
+        auth,
+        '/api/v1/cli/auth/complete',
+        {
+          method: 'POST',
+          body: JSON.stringify({ sessionId: start.sessionId, success: false }),
+        },
+        { interactive: false }
+      );
     } catch {
       // A failed completion request must not replace the session error.
     }
