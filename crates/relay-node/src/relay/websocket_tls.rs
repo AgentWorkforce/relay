@@ -123,19 +123,38 @@ struct Roots {
     complete: bool,
 }
 
-/// Selects the aws-lc-rs provider as rustls's process default, once.
+/// aws-lc-rs's own default provider: `X25519MLKEM768` first, then the
+/// classical groups. Not installed as rustls's process default.
+fn aws_lc_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    rustls::crypto::aws_lc_rs::default_provider().into()
+}
+
+/// A client config for `store` that names aws-lc-rs explicitly.
 ///
-/// `ClientConfig::builder()` uses that default and only installs one itself
-/// when exactly one of `aws-lc-rs` and `ring` is enabled. Call this before
-/// any `builder()` in this crate.
-pub(crate) fn install_aws_lc_provider() {
-    use std::sync::Once;
-    static INSTALL: Once = Once::new();
-    INSTALL.call_once(|| {
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        );
-    });
+/// `ClientConfig::builder()` will not choose a provider: ureq and reqwest
+/// still compile rustls's ring feature, so both providers are enabled.
+/// Passing this provider leaves every other crate's process default alone.
+pub(crate) fn client_config_with_roots(store: rustls::RootCertStore) -> rustls::ClientConfig {
+    rustls::ClientConfig::builder_with_provider(aws_lc_provider())
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs default provider supports TLS 1.2 and TLS 1.3")
+        .with_root_certificates(store)
+        .with_no_client_auth()
+}
+
+/// A local test server on the same provider. `ServerConfig::builder()` would
+/// install or panic on the process default while ring is also compiled.
+#[cfg(test)]
+pub(crate) fn server_config_with_single_cert(
+    cert: rustls::pki_types::CertificateDer<'static>,
+    key: rustls::pki_types::PrivateKeyDer<'static>,
+) -> rustls::ServerConfig {
+    rustls::ServerConfig::builder_with_provider(aws_lc_provider())
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs default provider supports TLS 1.2 and TLS 1.3")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .expect("test certificate")
 }
 
 /// One configuration, built by the first connect while later ones wait for
@@ -167,16 +186,7 @@ impl Shared {
         } else {
             PARTIAL_REFRESH_AFTER
         };
-        // ureq and reqwest still enable rustls's ring feature, so both
-        // providers are compiled and builder() will not pick one. Install
-        // the aws-lc-rs default (X25519MLKEM768 first, classical groups
-        // still offered) and leave the builder call on that default list.
-        install_aws_lc_provider();
-        let config = Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(store)
-                .with_no_client_auth(),
-        );
+        let config = Arc::new(client_config_with_roots(store));
         if keep {
             *shared = Some((now, keep_for, config.clone()));
         }
@@ -232,6 +242,10 @@ mod tests {
             .cipher_suites
             .iter()
             .any(|suite| { suite.version().version == rustls::ProtocolVersion::TLSv1_2 }));
+        assert!(
+            rustls::crypto::CryptoProvider::get_default().is_none(),
+            "the shared client must not install a process-wide CryptoProvider"
+        );
     }
 
     #[test]

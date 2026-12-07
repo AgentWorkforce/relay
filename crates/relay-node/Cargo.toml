@@ -76,8 +76,11 @@ tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
 # The TLS configuration every WebSocket connect shares, with the platform's
 # roots read once (src/relay/websocket_tls.rs). aws-lc-rs is the rustls 0.23
 # provider that implements X25519MLKEM768; prefer-post-quantum is what puts
-# that group first in the library default list. tls12 stays on, so classical
-# groups and TLS 1.2 are still negotiated. ClientConfig::builder() is unchanged.
+# that group first in its default list. tls12 stays on, so classical groups
+# and TLS 1.2 are still negotiated. The provider is passed to this crate's
+# ClientConfig directly. It is not installed as the process default: ureq and
+# reqwest still enable rustls's ring feature, and a process default would leak
+# into those clients.
 rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
 rustls-native-certs = "0.8"
 # The local OpenClaw Gateway (src/relay/openclaw.rs): a blocking WebSocket
