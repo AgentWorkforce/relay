@@ -1236,15 +1236,21 @@ impl Core {
             .await
             .map_err(|_| Waiting("Waiting to verify the owner's immutable identity."))?
             .ok_or(Waiting("Waiting for the owner's immutable identity."))?;
+        let exact_owner = owner.base_url == registration.base_url
+            && record["id"].as_str() == Some(owner.agent_id.as_str());
         if !account_current() {
-            return Err(Waiting("Waiting to reverify after the account changed."));
+            return Err(
+                if exact_owner && direct_from(delivery, Some(&owner.agent_id)) {
+                    Refused("Native input account, owner or recipient binding changed.")
+                } else {
+                    Waiting("Waiting to reverify after the account changed.")
+                },
+            );
         }
         if !self.owned_here(registration) {
             return Err(Refused("Native input ownership or workspace changed."));
         }
-        if owner.base_url != registration.base_url
-            || record["id"].as_str() != Some(owner.agent_id.as_str())
-        {
+        if !exact_owner {
             return Err(unselected(
                 "The owner's immutable identity binding changed.",
             ));
@@ -1268,13 +1274,15 @@ impl Core {
             )
             .await
             .map_err(|_| Waiting("Waiting for the owner-bot input verdict."))?;
-            if !account_current() {
+            use crate::relay::cloud_session::OwnerInputVerdict;
+            // A stale negative has no standing in the new account. A valid
+            // positive still reaches the binding check and refuses the change.
+            if !account_current() && !matches!(verdict, OwnerInputVerdict::Verified(_)) {
                 return Err(Waiting("Waiting to reverify after the account changed."));
             }
             if !self.owned_here(registration) {
                 return Err(Refused("Native input ownership or workspace changed."));
             }
-            use crate::relay::cloud_session::OwnerInputVerdict;
             let proof = match verdict {
                 OwnerInputVerdict::Verified(proof) => proof,
                 OwnerInputVerdict::NotOwner => {

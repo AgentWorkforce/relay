@@ -27,6 +27,7 @@ struct SignedIn {
     owner_input: Mutex<Option<crate::relay::cloud_session::OwnerInputAttestation>>,
     owner_input_pending: AtomicBool,
     owner_input_verdict: Mutex<Option<crate::relay::cloud_session::OwnerInputVerdict>>,
+    user_after_owner_input: Mutex<Option<String>>,
 }
 impl CloudAccess for SignedIn {
     fn attest_owner_input(
@@ -36,6 +37,9 @@ impl CloudAccess for SignedIn {
         Box::pin(async {
             if self.owner_input_pending.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
+            }
+            if let Some(user) = self.user_after_owner_input.lock().unwrap().take() {
+                *self.user.lock().unwrap() = Some(user);
             }
             if let Some(verdict) = self.owner_input_verdict.lock().unwrap().clone() {
                 return verdict;
@@ -273,6 +277,7 @@ async fn fixture_with_poll(kind: &str, cadence: Option<Duration>) -> Fixture {
         owner_input: Mutex::new(None),
         owner_input_pending: AtomicBool::new(false),
         owner_input_verdict: Mutex::new(None),
+        user_after_owner_input: Mutex::new(None),
     });
     let mut config = config(home.path());
     if let Some(cadence) = cadence {

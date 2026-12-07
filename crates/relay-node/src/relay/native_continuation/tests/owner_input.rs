@@ -1060,6 +1060,37 @@ async fn typed_first_owner_input_verdict_never_turns_an_outage_or_refusal_into_p
 }
 
 #[tokio::test]
+async fn an_account_change_during_attestation_never_classifies_the_delivery_as_peer() {
+    use crate::relay::cloud_session::OwnerInputVerdict;
+    for positive in [false, true] {
+        let (_home, server, core, native, registration, mut delivery, cloud) =
+            fixture_kind("codex").await;
+        delivery.sender_id = Some(
+            server
+                .seed_agent("account-switch-bot", "agent", json!({}))
+                .id,
+        );
+        *cloud.owner_input_verdict.lock().unwrap() = Some(if positive {
+            OwnerInputVerdict::Verified(bot_proof(&registration, &delivery))
+        } else {
+            OwnerInputVerdict::NotOwner
+        });
+        *cloud.user_after_owner_input.lock().unwrap() = Some("new-owner".into());
+        let (text, _, source) = core
+            .session_text(&registration, (&delivery, None), false, false)
+            .await;
+        if positive {
+            assert!(matches!(source, InputSource::OwnerRefused(_)));
+            assert!(core.native_input_selected(&registration, &delivery));
+        } else {
+            assert_eq!(source, InputSource::OwnerWaiting);
+        }
+        assert!(text.is_empty());
+        assert!(native.calls.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn typed_repeat_verdict_preserves_selected_native_mode_for_every_nonpositive_result() {
     use crate::relay::cloud_session::OwnerInputVerdict;
     for verdict in [
