@@ -329,6 +329,9 @@ impl LocalSessions {
                 .filter(|c| c.enabled())
                 .map(|config| self.hermes.sessions(config))
                 .unwrap_or_default(),
+            // Threads Agent Relay starts in T3 Code are spawned agents, not
+            // discovered sessions.
+            SessionPartition::T3 => Vec::new(),
         };
         Some(found)
     }

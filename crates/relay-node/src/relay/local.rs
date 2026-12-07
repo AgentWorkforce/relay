@@ -1393,7 +1393,8 @@ impl LocalInjector {
                 claude::terminal_session(&self.config.claude, &*self.table, &target.id)
                     .is_some_and(|session| session.can_reply())
             }
-            SessionKind::ClaudeCloud | SessionKind::Copilot => false,
+            // A T3 Code thread has no local caller to reply as it.
+            SessionKind::ClaudeCloud | SessionKind::Copilot | SessionKind::T3 => false,
             SessionKind::Antigravity => crate::relay::antigravity::session(
                 &self.config.antigravity,
                 &*self.table,
@@ -1997,6 +1998,10 @@ impl Injector for LocalInjector {
                     "This agent takes messages only through its registered agent.".into(),
                 )
             }
+            // Delivered by its spawn facet (`harness::t3`) only.
+            SessionKind::T3 => InjectOutcome::Refused(
+                "A T3 Code thread takes messages only through the agent Agent Relay started in it.".into(),
+            ),
         }
     }
 

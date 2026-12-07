@@ -436,6 +436,7 @@ mod windows_tests {
             uid: 0,
             environment: None,
             systemd_run: None,
+            t3_code: None,
         };
         let adapter = OpenCodeAdapter::new(&cx);
         let sentence = "OpenCode is not available on Windows.".to_string();

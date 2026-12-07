@@ -96,15 +96,29 @@ pub fn is_app_chat(
 /// records its chats as `sdk-ts` like any SDK run, so only the process tree
 /// tells them apart. A Claude session a chat starts stays automation, and so
 /// does `claude -p` in T3 Code's terminal, which can also record `interactive`.
+/// A chat in a thread Agent Relay started through T3 Code's server is that
+/// adapter's agent, not a chat of its own (`harness::t3::owns_thread`).
 pub fn is_t3_chat(
     table: &dyn ProcessTable,
     session: &TerminalSession,
     registry: &Registry,
 ) -> bool {
+    if started_by_relay(table, session.pid) {
+        return false;
+    }
     if table.start_clock() == StartClock::Windows {
         return windows_t3_chat(table, session);
     }
     is_structured_chat_process(table, session.pid) && hosted_by(table, session, registry, is_t3_app)
+}
+
+/// Whether `pid` runs in a T3 Code thread Agent Relay's T3 Code adapter
+/// started and drives, by the thread id T3 Code puts in its environment.
+fn started_by_relay(table: &dyn ProcessTable, pid: i32) -> bool {
+    use crate::relay::harness::t3;
+    table
+        .environment_var(pid, t3::THREAD_ENV)
+        .is_some_and(|thread| t3::owns_thread(thread.trim()))
 }
 
 /// Windows cannot observe another process's terminal attachment. Require the
@@ -337,6 +351,38 @@ mod tests {
         Registry {
             sessions: sessions.iter().map(|&session| session.clone()).collect(),
             unreadable: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_chat_in_a_thread_relay_started_in_t3_code_is_not_a_chat_of_its_own() {
+        use crate::relay::harness::t3;
+        // Owned threads are process-wide: ids no other test uses.
+        let ours = format!("thread-{}", crate::relay::store::random_uuid());
+        let theirs = format!("thread-{}", crate::relay::store::random_uuid());
+        for t3_app in T3_BUILDS {
+            let table = FakeProcesses::default();
+            table.insert(10, process(1, Some(t3_app)));
+            table.insert(11, process(10, Some(t3_app)));
+            let in_thread = |thread: &str| FakeProcess {
+                environment: [(t3::THREAD_ENV.to_string(), thread.to_string())].into(),
+                ..chat_process(11)
+            };
+            table.insert(12, in_thread(&ours));
+            table.insert(13, in_thread(&theirs));
+            let chat = session(12, Some("interactive"));
+            let other = session(13, Some("interactive"));
+            let sessions = registry(&[&chat, &other]);
+
+            // Before the adapter owns it, it is a person's T3 Code chat.
+            assert!(is_t3_chat(&table, &chat, &sessions), "{t3_app}");
+            t3::note_owned(&ours, true);
+            assert!(!is_t3_chat(&table, &chat, &sessions), "{t3_app}");
+            assert!(!is_app_hosted_chat(&table, &chat, &sessions), "{t3_app}");
+            // A thread the person started is still detected (relay#2348).
+            assert!(is_t3_chat(&table, &other, &sessions), "{t3_app}");
+            t3::note_owned(&ours, false);
+            assert!(is_t3_chat(&table, &chat, &sessions), "{t3_app}");
         }
     }
 

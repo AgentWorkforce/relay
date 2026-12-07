@@ -4148,10 +4148,14 @@ public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Send
     /// `language_server`, reached through lifecycle hooks in
     /// `~/.gemini/config/hooks.json` (`relay::antigravity`).
     case antigravity
+    /// A T3 Code thread Agent Relay launched through T3 Code's own `/mcp`
+    /// server (`harness::t3`), named `<environmentId>/<threadId>`. Opt-in:
+    /// only a core built with a T3 Code access plugin starts one.
+    case t3
     /// A value this build does not know, as the core sent it.
     case unknown(String)
 
-    public static let allCases: [SessionKind] = [.droid, .pi, .omp, .codex, .claudeTerminal, .claudeCloud, .grok, .grokOpen, .opencode, .museOpen, .opencodeOpen, .devin, .cursorCli, .copilot, .openclaw, .hermes, .antigravity]
+    public static let allCases: [SessionKind] = [.droid, .pi, .omp, .codex, .claudeTerminal, .claudeCloud, .grok, .grokOpen, .opencode, .museOpen, .opencodeOpen, .devin, .cursorCli, .copilot, .openclaw, .hermes, .antigravity, .t3]
 
     public init(rawValue: String) {
         switch rawValue {
@@ -4172,6 +4176,7 @@ public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Send
         case "openclaw": self = .openclaw
         case "hermes": self = .hermes
         case "antigravity": self = .antigravity
+        case "t3": self = .t3
         default: self = .unknown(rawValue)
         }
     }
@@ -4195,6 +4200,7 @@ public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Send
         case .openclaw: return "openclaw"
         case .hermes: return "hermes"
         case .antigravity: return "antigravity"
+        case .t3: return "t3"
         case .unknown(let value): return value
         }
     }
