@@ -35,6 +35,22 @@ impl Outbound {
                 })
             });
         payload["relayBinding"] = json!(binding);
+        // A conversation that joined a Relay Connect room on this core also
+        // takes that room's messages, from its own Connect thread.
+        let in_connect = fields
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .filter(|sid| crate::relay::store::is_uuid(sid))
+            .is_some_and(|sid| {
+                self.core
+                    .connect
+                    .lock()
+                    .unwrap()
+                    .sessions
+                    .contains_key(&Target::new(SessionKind::Antigravity, sid).key())
+            });
+        payload["relayConnectBinding"] =
+            json!(in_connect.then_some(crate::relay::antigravity::CONNECT_BINDING));
         let advisory_target = fields
             .get("conversationId")
             .and_then(Value::as_str)

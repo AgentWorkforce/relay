@@ -543,6 +543,164 @@ fn an_idle_desktop_chat_held_only_by_its_presence_lock_still_takes_stop_messages
         .contains("Hello while idle"));
 }
 
+/// A Relay Connect message for an Antigravity conversation is offered on the
+/// conversation's Connect thread and accepted while it waits for a hook. The
+/// waiting stop hook of a conversation in a Connect room drains that thread
+/// after its relay registration's, even with no registration at all.
+#[test]
+fn a_connect_message_reaches_the_waiting_stop_hook_of_a_conversation_in_the_room() {
+    use crate::relay::inject::InjectOutcome;
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, ls_pid) = setup_fake_antigravity(home.path(), &[SID_A]);
+    let helper = home.path().join("agent-relay-probe");
+    std::fs::write(&helper, b"bin").unwrap();
+    AntigravitySettings::new(&config, helper.clone())
+        .set_enabled(true)
+        .unwrap();
+    table
+        .trusted_relay_helpers
+        .lock()
+        .unwrap()
+        .insert(helper.clone());
+    table.insert(
+        200,
+        FakeProcess {
+            parent: hook_launcher(proof::PLATFORM, &config, &table, ls_pid, "stop"),
+            uid: 501,
+            start: 40,
+            executable: Some(helper),
+            arguments: vec![
+                "agent-relay-probe".into(),
+                "antigravity-hook".into(),
+                "--event".into(),
+                "stop".into(),
+            ],
+            cwd: Some(config.config_dir.clone()),
+            ..Default::default()
+        },
+    );
+    let stop = |registration: Option<&str>, connect: Option<&str>| {
+        json!({
+            "conversationId": SID_A,
+            "relayEvent": "stop",
+            "terminationReason": "NO_TOOL_CALL",
+            "relayBinding": registration,
+            "relayConnectBinding": connect,
+            "cwd": "/work/relay",
+        })
+    };
+    let text = "[Relay Connect]\nHello from the room";
+    assert!(matches!(
+        send_connect(&config, &table, 501, SID_A, "connect-msg-1", text),
+        InjectOutcome::WaitingForTurn(_)
+    ));
+    // Offering again while it waits changes nothing.
+    assert!(matches!(
+        send_connect(&config, &table, 501, SID_A, "connect-msg-1", text),
+        InjectOutcome::WaitingForTurn(_)
+    ));
+    // Not in the room on this core: the hook neither waits nor takes it.
+    assert_eq!(
+        hook_answer(&config, &table, 501, 200, &stop(None, None), &|| true),
+        Some(json!({"relayWait": false}))
+    );
+    // In the room, with a registration whose thread is empty: the Connect
+    // thread's message continues the conversation.
+    let answer = hook_answer(
+        &config,
+        &table,
+        501,
+        200,
+        &stop(Some("agent-1:100"), Some(CONNECT_BINDING)),
+        &|| true,
+    )
+    .unwrap();
+    assert_eq!(answer["decision"], "continue");
+    assert!(answer["reason"]
+        .as_str()
+        .unwrap()
+        .contains("Hello from the room"));
+    // Handed over once: the next poll waits on, empty.
+    assert_eq!(
+        hook_answer(
+            &config,
+            &table,
+            501,
+            200,
+            &stop(None, Some(CONNECT_BINDING)),
+            &|| true
+        ),
+        Some(json!({}))
+    );
+    // A later pass observes the claim instead of offering it again.
+    assert!(!matches!(
+        send_connect(&config, &table, 501, SID_A, "connect-msg-1", text),
+        InjectOutcome::WaitingForTurn(_) | InjectOutcome::Waiting(_)
+    ));
+}
+
+/// The registration's thread is drained before the Connect room's.
+#[test]
+fn a_relay_message_goes_before_a_connect_message_at_the_same_hook() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, ls_pid) = setup_fake_antigravity(home.path(), &[SID_A]);
+    let helper = home.path().join("agent-relay-probe");
+    std::fs::write(&helper, b"bin").unwrap();
+    AntigravitySettings::new(&config, helper.clone())
+        .set_enabled(true)
+        .unwrap();
+    table
+        .trusted_relay_helpers
+        .lock()
+        .unwrap()
+        .insert(helper.clone());
+    table.insert(
+        200,
+        FakeProcess {
+            parent: hook_launcher(proof::PLATFORM, &config, &table, ls_pid, "stop"),
+            uid: 501,
+            start: 40,
+            executable: Some(helper),
+            arguments: vec![
+                "agent-relay-probe".into(),
+                "antigravity-hook".into(),
+                "--event".into(),
+                "stop".into(),
+            ],
+            cwd: Some(config.config_dir.clone()),
+            ..Default::default()
+        },
+    );
+    let payload = json!({
+        "conversationId": SID_A,
+        "relayEvent": "stop",
+        "terminationReason": "NO_TOOL_CALL",
+        "relayBinding": "agent-1:100",
+        "relayConnectBinding": CONNECT_BINDING,
+        "cwd": "/work/relay",
+    });
+    send_connect(&config, &table, 501, SID_A, "connect-msg", "from the room");
+    send(
+        &config,
+        &table,
+        501,
+        SID_A,
+        "agent-1:100",
+        "relay-msg",
+        "from the relay",
+    );
+    let first = hook_answer(&config, &table, 501, 200, &payload, &|| true).unwrap();
+    assert!(first["reason"].as_str().unwrap().contains("from the relay"));
+    let second = hook_answer(&config, &table, 501, 200, &payload, &|| true).unwrap();
+    assert!(second["reason"].as_str().unwrap().contains("from the room"));
+}
+
 #[test]
 fn hook_rejects_shell_parent_tool_env_wrong_cwd_and_sibling_hook_command() {
     if !proof::SUPPORTED {

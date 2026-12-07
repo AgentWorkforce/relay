@@ -648,14 +648,19 @@ fn take_answer(
     if event == "stop" && payload["terminationReason"].as_str() != Some("NO_TOOL_CALL") {
         return Some(json!({"relayWait": false}));
     }
-    let Some(binding) = payload["relayBinding"].as_str().filter(|s| !s.is_empty()) else {
+    // The relay registration's thread first, then the Relay Connect room's.
+    let bindings: Vec<&str> = ["relayBinding", "relayConnectBinding"]
+        .iter()
+        .filter_map(|field| payload[*field].as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if bindings.is_empty() {
         return Some(if event == "stop" {
             json!({"relayWait": false})
         } else {
             json!({})
         });
-    };
-    let thread = format!("{sid}:{binding}");
+    }
     let kind = if event == "stop" {
         crate::relay::codex::turn_hook::HookEvent::Stop
     } else {
@@ -666,7 +671,11 @@ fn take_answer(
     if !still_current() {
         return None;
     }
-    let answer = config.inbox.answer(&thread, kind);
+    let answer = bindings
+        .iter()
+        .map(|binding| config.inbox.answer(&format!("{sid}:{binding}"), kind))
+        .find(|answer| answer.as_object().is_some_and(|o| !o.is_empty()))
+        .unwrap_or_else(|| json!({}));
     if event == "stop" {
         let Some(reason) = answer["reason"].as_str().filter(|s| !s.is_empty()) else {
             return Some(json!({}));

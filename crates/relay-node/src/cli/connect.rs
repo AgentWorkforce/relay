@@ -350,6 +350,24 @@ fn local_connect_state(socket: &Path) -> Result<Option<bool>> {
     }
 }
 
+/// Whether the core at `socket` hands Relay Connect messages to the calling
+/// Antigravity conversation. Antigravity takes messages only through its
+/// hooks, and those call Desktop's core, never the private Connect core.
+fn takes_antigravity_hooks(socket: &Path) -> bool {
+    cli::socket_response_with_headers(
+        socket,
+        "GET",
+        "/connect/local-state",
+        &[],
+        Duration::from_secs(5),
+        &[],
+    )
+    .ok()
+    .filter(|(status, _)| *status == 200)
+    .and_then(|(_, body)| serde_json::from_slice::<Value>(&body).ok())
+    .is_some_and(|value| value["ok"] == true && value["data"]["antigravity_hooks"] == true)
+}
+
 fn legacy_data_dir(
     socket: &Path,
     home: &Path,
@@ -437,6 +455,12 @@ fn existing_socket(
                     }
                 }
             }
+        }
+        // Not joined anywhere yet: an Antigravity conversation joins through
+        // Desktop's core, whose hooks it takes Connect messages from, when
+        // that core can hand them over.
+        if takes_antigravity_hooks(&legacy) {
+            return Ok(Some(legacy));
         }
     }
     Ok(private)
@@ -1103,6 +1127,56 @@ mod tests {
                 Some(desktop)
             );
             server.join().unwrap();
+        }
+    }
+
+    /// An Antigravity conversation takes Connect messages only through the
+    /// hooks that call Desktop's core, so a new join from one goes there when
+    /// Desktop's core can hand them over; anything else, or an older Desktop
+    /// that does not say so, gets the private Connect core as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_antigravity_join_goes_to_desktop_when_its_core_takes_antigravity_hooks() {
+        use std::os::unix::net::UnixListener;
+        for (hooks, expected_desktop) in [(Some(true), true), (Some(false), false), (None, false)] {
+            let home = tempfile::tempdir_in("/tmp").unwrap();
+            let env = |_: &str| None;
+            let desktop = home.path().join("desktop.sock");
+            let listener = UnixListener::bind(&desktop).unwrap();
+            platform::fs::set_mode(&desktop, 0o600).unwrap();
+            let pointers = crate::relay::outbound::pointer_directory(home.path());
+            fs::create_dir_all(&pointers).unwrap();
+            fs::write(
+                pointers.join("relay-socket"),
+                desktop.to_string_lossy().as_bytes(),
+            )
+            .unwrap();
+            let state = match hooks {
+                Some(hooks) => json!({"ok":true,"data":{"active":false,"antigravity_hooks":hooks}}),
+                None => json!({"ok":true,"data":{"active":false}}),
+            };
+            let again = state.clone();
+            let server = std::thread::spawn(move || {
+                answer_gets(
+                    listener,
+                    [
+                        ("/connect/local-state", "200 OK", state),
+                        ("/connect/local-state", "200 OK", again),
+                    ],
+                );
+            });
+            let selected = existing_socket(
+                home.path(),
+                &env,
+                &crate::relay::process::FakeProcesses::default(),
+            )
+            .unwrap();
+            server.join().unwrap();
+            assert_eq!(
+                selected,
+                expected_desktop.then(|| desktop.clone()),
+                "{hooks:?}"
+            );
         }
     }
 

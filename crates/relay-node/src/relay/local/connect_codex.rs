@@ -1,5 +1,7 @@
 //! Relay Connect handoffs into a Codex thread: queued through the Codex
 //! router, and once accepted only observed, never written to the queue again.
+//! An Antigravity conversation takes them through its hooks: offered on its
+//! Connect thread, then observed until the hook's handover is recorded.
 
 use super::*;
 
@@ -21,8 +23,22 @@ impl LocalInjector {
                 FleetCodexResolutionRouter::Unavailable(reason) => InjectOutcome::Retry(reason),
                 FleetCodexResolutionRouter::Refused(reason) => InjectOutcome::Refused(reason),
             },
+            SessionKind::Antigravity => self.antigravity_connect(target, message_id, text),
             _ => self.inject(target, message_id, text),
         }
+    }
+
+    /// Offering again is idempotent: a message a hook already claimed is
+    /// only observed, never offered a second time.
+    fn antigravity_connect(&self, target: &Target, message_id: &str, text: &str) -> InjectOutcome {
+        crate::relay::antigravity::send_connect(
+            &self.config.antigravity,
+            &*self.table,
+            self.config.uid,
+            &target.id,
+            message_id,
+            text,
+        )
     }
 
     pub(super) fn connect_observe(
