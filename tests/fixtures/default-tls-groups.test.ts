@@ -120,14 +120,12 @@ function captureDefaultClientHello(): Promise<Buffer> {
         fail(new Error('test server did not bind a TCP port'));
         return;
       }
-      // Host, port, and certificate checking only. No cipher list and no group list.
-      // The peer is a loopback TCP listener with no certificate. This flag only
-      // lets the client finish writing a ClientHello; the handshake never completes.
+      // Host and port only. No cipher list and no group list.
+      // The listener reads the ClientHello and closes. It never sends a
+      // handshake, so certificate verification does not run.
       client = tls.connect({
         host: '127.0.0.1',
         port: address.port,
-        // codeql[js/disabling-certificate-validation]
-        rejectUnauthorized: false,
       });
       client.on('error', () => {});
     });
