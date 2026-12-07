@@ -105,7 +105,8 @@ impl StoreHandle {
                 return Err(blocked.clone());
             }
             file.with_lock(|file| {
-                let (latest, _) = file.latest(store)?;
+                let (mut latest, _) = file.latest(store)?;
+                latest.launch_gates = store.launch_gates.clone();
                 Ok(action(&latest))
             })
         })
@@ -196,6 +197,22 @@ mod tests {
         let path = dir.path().join("injectable-agents.json");
         let reader = StoreHandle::open(path.clone(), "test");
         let writer = StoreHandle::open(path, "test");
+        reader.launch_gates(|gates| {
+            let now = chrono::Utc::now();
+            gates.0.insert(
+                "launched".into(),
+                super::super::LaunchGate {
+                    invocation_id: "invocation".into(),
+                    gate_url: "https://example.test".into(),
+                    agent_id: "launched-agent".into(),
+                    token: Secret::new("fixture-token"),
+                    gate: super::super::GateEnrolment::launched(
+                        now,
+                        now + chrono::TimeDelta::minutes(5),
+                    ),
+                },
+            );
+        });
         writer
             .update(|store| store.mobile_claude_handoff = Some(false))
             .unwrap();
@@ -207,6 +224,7 @@ mod tests {
         reader
             .with_latest_locked(|store| {
                 assert!(!store.mobile_claude_handoff_on());
+                assert_eq!(store.launch_gates.0["launched"].agent_id, "launched-agent");
                 let error = FileExt::try_lock_exclusive(&contender).unwrap_err();
                 assert!(crate::platform::fs::lock_held(&error), "{error:?}");
             })

@@ -164,7 +164,7 @@ pub struct Core {
     #[cfg(test)]
     pub(crate) owner_input_before_mobile_journal: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(all(test, unix))]
-    pub(crate) owner_input_after_mobile_claim: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(crate) owner_input_before_mobile_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Project metadata shared by local discovery and upload history.
     #[doc(hidden)]
     pub project_names: crate::relay::project::Names,
@@ -343,7 +343,7 @@ impl Core {
             #[cfg(test)]
             owner_input_before_mobile_journal: Mutex::new(None),
             #[cfg(all(test, unix))]
-            owner_input_after_mobile_claim: Mutex::new(None),
+            owner_input_before_mobile_commit: Mutex::new(None),
             codex_discovery_refresh: std::sync::atomic::AtomicBool::new(false),
             target_locks: KeyedLocks::default(),
             agent_locks: KeyedLocks::default(),

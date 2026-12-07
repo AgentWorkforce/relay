@@ -582,15 +582,14 @@ impl Core {
                     if let Err(outcome) = route.claim() {
                         return Ok(Err(outcome));
                     }
-                    #[cfg(test)]
-                    if let Some(after) = self.owner_input_after_mobile_claim.lock().unwrap().take()
-                    {
-                        after();
-                    }
                     if let Err(outcome) = admit() {
                         route.release_unsubmitted();
                         return Ok(Err(outcome));
                     }
+                }
+                #[cfg(all(test, unix))]
+                if let Some(before) = self.owner_input_before_mobile_commit.lock().unwrap().take() {
+                    before();
                 }
                 let saved = if let Some(authority) = &authority {
                     self.store

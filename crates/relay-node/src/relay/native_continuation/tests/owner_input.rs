@@ -1514,6 +1514,9 @@ async fn stale_managed_descriptor_preserves_enabled_mobile_owner_queue() {
         .unwrap();
     assert!(core.mobile_handoff_enabled(&registration));
     world.stale_descriptor();
+    let (committing, committed) = std::sync::mpsc::channel();
+    *core.owner_input_before_mobile_commit.lock().unwrap() =
+        Some(Box::new(move || committing.send(()).unwrap()));
     assert!(matches!(
         core.deliver_session_text(
             &registration,
@@ -1524,6 +1527,7 @@ async fn stale_managed_descriptor_preserves_enabled_mobile_owner_queue() {
         .await,
         InjectOutcome::Waiting(_)
     ));
+    committed.try_recv().unwrap();
     assert!(
         core.previous_mobile_delivery(&registration, &delivery, true)
             .await
@@ -1557,7 +1561,7 @@ async fn mobile_opt_out_and_retirement_before_commit_leave_no_queue_or_route_cla
         );
         let (held, pending) = (registration.clone(), delivery.clone());
         let hook = if after_claim {
-            &core.owner_input_after_mobile_claim
+            &core.owner_input_before_mobile_commit
         } else {
             &core.owner_input_before_mobile_journal
         };
@@ -1577,6 +1581,7 @@ async fn mobile_opt_out_and_retirement_before_commit_leave_no_queue_or_route_cla
             .deliver_mobile_turn(&registration, &delivery, "pending owner input", true)
             .await;
         assert!(matches!(outcome, InjectOutcome::Refused(_)), "{outcome:?}");
+        core.store.reload().unwrap();
         assert_eq!(core.native_input_retired(&registration, &delivery), retire);
         assert_eq!(core.mobile_handoff_enabled(&registration), retire);
         assert!(core
