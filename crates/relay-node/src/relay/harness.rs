@@ -28,6 +28,7 @@ pub mod messaging;
 pub mod muse;
 pub mod opencode;
 pub mod relay_mcp;
+pub mod t3;
 
 use crate::relay::claude::AgentEnvironment;
 use crate::relay::contract::transcript::{LocalTranscriptCursor, LocalTranscriptPage};
@@ -58,6 +59,17 @@ static BUILTINS: &[Builtin] = &[
     droid::BUILTIN,
 ];
 
+/// Harnesses known by id but offered only where a build of the core opts in
+/// to them: never published to the apps (`published`), listed (`ids`) or
+/// built by default (`Registry::builtin`). T3 Code runs only when a build
+/// installs a T3 Code access plugin (`t3::install`).
+static OPT_IN: &[Builtin] = &[t3::BUILTIN];
+
+/// Every harness the core knows by id: the published ones, then the opt-in.
+fn known() -> impl Iterator<Item = &'static Builtin> {
+    BUILTINS.iter().chain(OPT_IN.iter())
+}
+
 /// A harness by its stable id, as Relaycast and the settings name it: only
 /// ids of known harnesses exist, so a `HarnessId` is always one of
 /// `BUILTINS`.
@@ -67,8 +79,7 @@ pub struct HarnessId(&'static str);
 impl HarnessId {
     /// The known harness named `name`.
     pub fn from_name(name: &str) -> Option<HarnessId> {
-        BUILTINS
-            .iter()
+        known()
             .map(|builtin| builtin.descriptor.id)
             .find(|id| id.0 == name)
     }
@@ -84,8 +95,7 @@ impl HarnessId {
 
     /// Its descriptor.
     pub fn descriptor(self) -> &'static Descriptor {
-        BUILTINS
-            .iter()
+        known()
             .map(|builtin| builtin.descriptor)
             .find(|descriptor| descriptor.id == self)
             .unwrap_or(&UNKNOWN)
@@ -97,7 +107,7 @@ impl HarnessId {
     }
 }
 
-/// Never reached: every `HarnessId` is one of `BUILTINS`.
+/// Never reached: every `HarnessId` is one of `BUILTINS` or `OPT_IN`.
 const UNKNOWN: Descriptor = Descriptor {
     id: HarnessId("unknown"),
     label: "Unknown",
@@ -172,6 +182,9 @@ pub struct HarnessContext {
     /// `systemd-run`, where a systemd user manager runs this user's
     /// services (`spawn::launch::systemd_run`).
     pub systemd_run: Option<PathBuf>,
+    /// The T3 Code access a build of the core installed (`t3::install`):
+    /// with it, and only with it, the registry has a T3 Code adapter.
+    pub t3_code: Option<Arc<dyn t3::T3CodeAccess>>,
 }
 
 impl HarnessContext {
@@ -191,6 +204,7 @@ impl HarnessContext {
             uid: crate::relay::peer::current_uid(),
             environment: None,
             systemd_run: crate::relay::spawn::launch::systemd_run(&lookup, &|path| path.exists()),
+            t3_code: t3::installed(),
         }
     }
 
@@ -377,11 +391,14 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// Every known harness, built for `cx`.
+    /// Every published harness, built for `cx`, and T3 Code when `cx`
+    /// carries a T3 Code access plugin.
     pub fn builtin(cx: &HarnessContext) -> Registry {
+        let opted_in = cx.t3_code.is_some().then_some(&t3::BUILTIN);
         Registry::new(
             BUILTINS
                 .iter()
+                .chain(opted_in)
                 .map(|builtin| (builtin.adapter)(cx))
                 .collect(),
         )

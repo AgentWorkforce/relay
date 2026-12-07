@@ -485,6 +485,7 @@ fn fallback_title(kind: SessionKind) -> &'static str {
         SessionKind::Hermes => "Hermes",
         SessionKind::Pi => "Pi session",
         SessionKind::Omp => "Oh My Pi session",
+        SessionKind::T3 => "T3 Code thread",
     }
 }
 
@@ -587,7 +588,10 @@ impl LocalSessions {
             SessionKind::ClaudeCloud
             | SessionKind::OpenCode
             | SessionKind::OpenClaw
-            | SessionKind::Hermes => None,
+            | SessionKind::Hermes
+            // A T3 Code thread is reached through T3 Code's server; no
+            // local process of its own calls the socket as it.
+            | SessionKind::T3 => None,
         };
         found
             .map(|s| DiscoveredSession { live: true, ..s })
@@ -738,6 +742,9 @@ impl LocalSessions {
                 // proof; like Codex, it joins only with the opt-in.
                 SessionKind::CursorCli | SessionKind::Copilot | SessionKind::Antigravity => true,
                 SessionKind::OpenClaw | SessionKind::Hermes => false,
+                // Launched by the probe through T3 Code's server, which
+                // registers it itself.
+                SessionKind::T3 => false,
             }
         }
     }
