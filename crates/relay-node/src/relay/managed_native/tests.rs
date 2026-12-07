@@ -914,6 +914,27 @@ fn unreadable_discovery_defers_without_terminal_failure() {
     fs::write_atomic(&record, b"invalid record").unwrap();
     let result = outcome(w.outcome(&input, None));
     assert!(matches!(result, InjectOutcome::Waiting(_)), "{result:?}");
+    let lock = lock_route(&w.paths, &input).unwrap();
+    let shared = w.paths.shared(&input).join(format!("{}.json", input.uuid));
+    save(
+        &w.paths,
+        &shared,
+        &Record {
+            version: 1,
+            binding: input.binding.clone(),
+            uuid: input.uuid.clone(),
+            digest: input.digest.clone(),
+            descriptor: w.descriptor.clone(),
+            attempted: true,
+        },
+    )
+    .unwrap();
+    let result = outcome(w.outcome(&input, None));
+    assert!(matches!(result, InjectOutcome::Waiting(_)), "{result:?}");
+    drop(lock);
+    let result = outcome(w.outcome(&input, None));
+    assert!(matches!(result, InjectOutcome::InDoubt(_)), "{result:?}");
+    std::fs::remove_file(shared).unwrap();
     std::fs::remove_file(record).unwrap();
     assert!(prior_record(&w.paths, &input).unwrap().is_none());
 }

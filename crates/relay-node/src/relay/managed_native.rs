@@ -183,6 +183,7 @@ pub(crate) struct MobileRoute {
     _lock: RouteLock,
     paths: Paths,
     input: Input,
+    existing: bool,
 }
 
 struct RouteLock(std::fs::File);
@@ -198,7 +199,7 @@ impl MobileRoute {
     pub(crate) fn claim(&self) -> Result<(), InjectOutcome> {
         // Repeat the durability barrier even if a failed save left the
         // claim's rename visible.
-        save(
+        if save(
             &self.paths,
             &self.paths.mobile(&self.input),
             &MobileClaim {
@@ -206,7 +207,19 @@ impl MobileRoute {
                 journal: self.paths.journal.clone(),
             },
         )
-        .map_err(|_| waiting())
+        .is_err()
+        {
+            self.release_unsubmitted();
+            return Err(waiting());
+        }
+        Ok(())
+    }
+
+    /// The caller still holds both locks and has not committed the queue.
+    pub(crate) fn release_unsubmitted(&self) {
+        if !self.existing && std::fs::remove_file(self.paths.mobile(&self.input)).is_ok() {
+            let _ = fs::sync_dir(&self.paths.shared(&self.input));
+        }
     }
 }
 #[derive(Deserialize)]
@@ -450,17 +463,26 @@ fn lock_mobile_route(paths: Paths, input: Input) -> Result<MobileRoute, InjectOu
         _lock: lock,
         paths,
         input,
+        existing: claim.is_some(),
     })
 }
 /// Read-only discovery must not make ordinary routes depend on writable
 /// managed storage, a descriptor, or another delivery's session lock.
 fn prior_record(paths: &Paths, input: &Input) -> Result<Option<Record>, InjectOutcome> {
     let mut prior: Option<Record> = None;
+    let mut unreadable = false;
     for path in [
         paths.record(input),
         paths.shared(input).join(format!("{}.json", input.uuid)),
     ] {
-        if let Some(record) = optional::<Record>(&path).map_err(|_| waiting())? {
+        let record = match optional::<Record>(&path) {
+            Ok(record) => record,
+            Err(_) => {
+                unreadable = true;
+                continue;
+            }
+        };
+        if let Some(record) = record {
             if !record.matches(input) {
                 return Err(refused());
             }
@@ -476,6 +498,9 @@ fn prior_record(paths: &Paths, input: &Input) -> Result<Option<Record>, InjectOu
                 prior = Some(record);
             }
         }
+    }
+    if unreadable && !prior.as_ref().is_some_and(|record| record.attempted) {
+        return Err(waiting());
     }
     Ok(prior)
 }

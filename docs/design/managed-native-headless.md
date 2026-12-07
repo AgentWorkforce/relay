@@ -83,25 +83,27 @@ write unconfirmed. Errors omit messages, provider output and credentials.
 
 ## Serialization and recovery
 
-Read-only discovery checks existing records without creating directories or
-waiting for the write lock. An unreadable journal leaves the delivery waiting
-until Core can establish whether it was selected. For an attempted record
-without an accepted receipt, Core uses a nonblocking read-only lock check.
-Ordinary delivery reads coordination state without creating it.
+Receipt observation reads existing records without creating directories or
+waiting for the write lock. An unreadable journal without an established
+attempt leaves the delivery Waiting. For an attempted record without an
+exact accepted receipt, including one with a foreign receipt, Core checks the
+existing lock without blocking. An active writer leaves the delivery Waiting.
+Once that writer releases the lock an unconfirmed attempt returns InDoubt,
+and Core never resends it.
 Mobile delivery keeps its priority for fresh turns, including when the receiver
 registry is unavailable. When an existing record has `attempted: false`,
 an `OwnerWaiting` caller keeps Waiting regardless of descriptor, log or FIFO
-changes. An attempted record with an active writer also returns Waiting, because that
-writer can still finish acceptance or roll back a zero-byte failure. Once the
-writer releases its lock, a missing or in-doubt receipt returns InDoubt.
+changes.
 
 Core uses an advisory per-session lock and shared write-ahead journal under
 `$HOME/.agentworkforce/managed-claude-input/<sha256-session-id>/`. Separate
 Core app-data directories share this state independently of the receiver
 registry. Before enqueueing a fresh mobile owner turn, Core checks for a
-managed record and commits a mobile claim under the same lock. The claim
+managed record and commits a mobile claim under the same lock, after preparing
+the queue update and rechecking the current setting and sender authority. The claim
 identifies the selected mobile journal and prevents a later managed write,
-even after the enqueue releases the lock. The local managed app-data copy is
+even after the enqueue releases the lock. An uncertain queue save retains the
+claim because the mobile update may already be visible. The local managed app-data copy is
 additional recovery evidence. Core syncs journal directory links up to the
 configured home or a system-owned boundary it cannot write. This includes
 links left by an earlier failed sync. Each record binds recipient generation,

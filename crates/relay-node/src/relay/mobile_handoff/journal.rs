@@ -554,6 +554,16 @@ pub(crate) fn edit<T>(
     data: &Path,
     action: impl FnOnce(&mut Journal) -> Result<T, String>,
 ) -> Result<T, String> {
+    edit_before_save(data, action, |_| Ok(())).and_then(|result| result)
+}
+
+/// Runs admission under the journal lock, after preparing the update and
+/// before committing it. A denial leaves the queue unchanged.
+pub(crate) fn edit_before_save<T, E>(
+    data: &Path,
+    action: impl FnOnce(&mut Journal) -> Result<T, String>,
+    admit: impl FnOnce(&T) -> Result<(), E>,
+) -> Result<Result<T, E>, String> {
     let directory = data.join("mobile-claude-handoff");
     create_private_dir(&directory)
         .map_err(|_| "Could not open the mobile message queue.".to_string())?;
@@ -572,11 +582,14 @@ pub(crate) fn edit<T>(
     let result = action(&mut journal)?;
     let bytes = serde_json::to_vec(&journal)
         .map_err(|_| "Could not encode the mobile message queue.".to_string())?;
+    if let Err(outcome) = admit(&result) {
+        return Ok(Err(outcome));
+    }
     if bytes != before {
         write_atomic(&path, &bytes)
             .map_err(|_| "Could not save the mobile message queue.".to_string())?;
     }
-    Ok(result)
+    Ok(Ok(result))
 }
 
 #[cfg(test)]

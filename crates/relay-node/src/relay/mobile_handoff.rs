@@ -529,35 +529,50 @@ impl Core {
         } else {
             None
         };
-        let result = journal::edit(&self.config.app_data_dir, |queue| {
-            let key = binding.scope.clone();
-            let before = (queue.status(&key), queue.notice(&key));
-            let now = crate::relay::state::now_ms();
+        let admit = || {
             if let Some(authority) = &authority {
-                if let Err(failure) = authority.check(self, registration) {
-                    return Ok(Err(failure.outcome()));
+                authority
+                    .check(self, registration)
+                    .map_err(|failure| failure.outcome())?;
+                if !self.store.read(|store| store.mobile_claude_handoff_on()) {
+                    return Err(InjectOutcome::Refused(
+                        "The native mobile route was turned off before submission.".into(),
+                    ));
+                }
+                if !self.mobile_handoff_enabled(registration) {
+                    return Err(InjectOutcome::Waiting(
+                        "Waiting for the selected Claude mobile route.".into(),
+                    ));
                 }
             }
-            #[cfg(unix)]
-            if let Some(route) = &managed_route {
-                if let Err(outcome) = route.claim() {
-                    return Ok(Err(outcome));
-                }
-                if let Some(authority) = &authority {
-                    if let Err(failure) = authority.check(self, registration) {
-                        return Ok(Err(failure.outcome()));
+            self.hand_over_held(registration, delivery)
+                .map_or(Ok(()), Err)
+        };
+        let result = journal::edit_before_save(
+            &self.config.app_data_dir,
+            |queue| {
+                let key = binding.scope.clone();
+                let before = (queue.status(&key), queue.notice(&key));
+                let now = crate::relay::state::now_ms();
+                queue.prune(|id| self.store.read(|store| store.was_handled(id)));
+                let new = !queue.contains_delivery(&delivery.id);
+                let outcome = queue.enqueue_from(binding, &delivery.id, text, !owner_only, now)?;
+                let changed = before != (queue.status(&key), queue.notice(&key));
+                Ok((outcome, changed, new))
+            },
+            |&(_, _, new)| {
+                admit()?;
+                #[cfg(unix)]
+                if let Some(route) = managed_route.as_ref().filter(|_| new) {
+                    route.claim()?;
+                    if let Err(outcome) = admit() {
+                        route.release_unsubmitted();
+                        return Err(outcome);
                     }
                 }
-            }
-            if let Some(waiting) = self.hand_over_held(registration, delivery) {
-                return Ok(Err(waiting));
-            }
-            queue.prune(|id| self.store.read(|store| store.was_handled(id)));
-            let new = !queue.contains_delivery(&delivery.id);
-            let outcome = queue.enqueue_from(binding, &delivery.id, text, !owner_only, now)?;
-            let changed = before != (queue.status(&key), queue.notice(&key));
-            Ok(Ok((outcome, changed, new)))
-        });
+                Ok(())
+            },
+        );
         #[cfg(unix)]
         drop(managed_route);
         let result = match result {

@@ -69,3 +69,8 @@ deliveries retryable. The directory barrier stops at the home or an unwritable
 system boundary and syncs the same journal links on retry. Route writers
 explicitly unlock so an inherited descriptor cannot extend the exclusive lock
 after the writer returns.
+
+On e737481d2, the full Linux no-default-feature library suite passed with
+3,547 tests and 17 ignored. This includes the managed transport, mobile owner
+roundtrip, route preference change, and read-only registry regressions.
+The repository npm lint, typecheck, tests and build passed on 4bd91fab5.
