@@ -180,14 +180,17 @@ pub trait Spawner: Send + Sync {
         message: &Message,
         admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> Option<InjectOutcome> {
-        if let Err(outcome) = admit.check() {
-            return Some(outcome);
-        }
-        self.deliver(target, message)
+        let _ = (target, message, admit);
+        Some(InjectOutcome::Refused(
+            "This harness has no guarded native owner route.".into(),
+        ))
     }
     /// Whether a message may reach a spawned agent as its own user turn.
     fn native_input(&self, _target: &Target) -> bool {
         false
+    }
+    fn owner_native_supported(&self, target: &Target) -> bool {
+        self.native_input(target)
     }
     /// Takes up a spawned agent's pending permission requests (see
     /// `SpawnFacet::poll_requests`). Blocking.
@@ -393,6 +396,11 @@ impl Spawner for RegistrySpawner {
             .is_some_and(|facet| facet.native_input(target))
     }
 
+    fn owner_native_supported(&self, target: &Target) -> bool {
+        self.0
+            .spawner_of(target)
+            .is_some_and(|facet| facet.owner_native_supported(target))
+    }
     fn poll_requests(&self, target: &Target) -> Option<bool> {
         self.0.spawner_of(target)?.poll_requests(target)
     }
@@ -518,6 +526,21 @@ pub(crate) fn write_input(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     Some(input.write_counted(bytes, start, finish))
+}
+
+#[cfg(windows)]
+pub(crate) fn write_input_checked(
+    fifo: &Path,
+    bytes: &[u8],
+    start: std::time::Instant,
+    finish: std::time::Instant,
+    admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+) -> Option<Result<(), crate::platform::pipe::CheckedWriteError<InjectOutcome>>> {
+    let input = held_inputs().get(fifo).cloned()?;
+    let mut input = input
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(input.write_counted_checked(bytes, start, finish, &|| admit.check()))
 }
 
 /// Holds `input` as the input named `fifo`, as `start_with_input` does.

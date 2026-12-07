@@ -104,8 +104,8 @@ impl Injector for Routes {
         admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> InjectOutcome {
         assert!(route.native);
-        if !admit.check().is_ok() {
-            return InjectOutcome::Refused("owner authority changed".into());
+        if let Err(outcome) = admit.check() {
+            return outcome;
         }
         self.owner.lock().unwrap().push(text.into());
         InjectOutcome::Delivered
@@ -122,8 +122,26 @@ impl Spawner for Routes {
         true
     }
     fn stop(&self, _: &Target, _: Option<&SpawnedProcess>) {}
-    fn native_input(&self, _: &Target) -> bool {
-        true
+    fn native_input(&self, target: &Target) -> bool {
+        matches!(
+            target.kind,
+            SessionKind::ClaudeTerminal
+                | SessionKind::Codex
+                | SessionKind::Grok
+                | SessionKind::Devin
+                | SessionKind::OpenCode
+        )
+    }
+    fn deliver_checked(
+        &self,
+        target: &Target,
+        message: &Message,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        if let Err(outcome) = admit.check() {
+            return Some(outcome);
+        }
+        self.deliver(target, message)
     }
     fn deliver(&self, _: &Target, message: &Message) -> Option<InjectOutcome> {
         if !message.native {
@@ -997,4 +1015,102 @@ async fn a_hold_stops_a_native_continuation_at_its_hand_over() {
         .await;
     assert_eq!(outcome, InjectOutcome::Waiting(super::HELD_SINCE.into()));
     assert!(f.routes.owner.lock().unwrap().is_empty());
+}
+
+#[test]
+fn fixture_preserves_transient_native_admission_and_never_records_input() {
+    let routes = Routes::default();
+    let registration: Registration = serde_json::from_value(json!({
+        "name":"worker", "agentID":"recipient", "target":{"kind":"codex", "id":"session"},
+        "baseURL":"https://relay.example", "registeredAt":"2026-12-06T00:00:00Z"
+    }))
+    .unwrap();
+    for outcome in [
+        InjectOutcome::Waiting("expired".into()),
+        InjectOutcome::Retry("offline".into()),
+    ] {
+        let guard = crate::relay::inject::CheckedAdmission(|| Err(outcome.clone()));
+        assert_eq!(
+            routes.inject_native(
+                &registration,
+                &DeliveryRoute {
+                    native: true,
+                    ..Default::default()
+                },
+                "plain",
+                &guard
+            ),
+            outcome
+        );
+    }
+    assert!(routes.owner.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn permanently_unsupported_spawn_refuses_owner_and_allows_a_later_peer() {
+    let f = fixture(SessionKind::MuseOpen, false).await;
+    let (text, _, source) = f
+        .core
+        .session_text(&f.registration, (&f.owner, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Owner);
+    assert!(matches!(
+        f.core
+            .deliver_session_text(&f.registration, &f.owner, text, source)
+            .await,
+        InjectOutcome::Refused(_)
+    ));
+    let peer = Delivery {
+        sender_id: Some("ordinary-peer".into()),
+        sender: Some("peer".into()),
+        ..again(&f.requester, "later-peer")
+    };
+    let (text, _, source) = f
+        .core
+        .session_text(&f.registration, (&peer, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Peer);
+    assert_eq!(
+        f.core
+            .deliver_session_text(&f.registration, &peer, text, source)
+            .await,
+        InjectOutcome::Delivered
+    );
+    assert_eq!(f.routes.peer.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn default_checked_spawner_refuses_an_unguarded_native_writer() {
+    struct Unguarded(std::sync::atomic::AtomicUsize);
+    impl Spawner for Unguarded {
+        fn available(&self) -> Vec<crate::relay::harness::HarnessId> {
+            vec![]
+        }
+        fn launch(&self, _: &Launch, _: Started) -> Result<Launched, LaunchError> {
+            unreachable!()
+        }
+        fn alive(&self, _: &Target, _: Option<&SpawnedProcess>) -> bool {
+            true
+        }
+        fn stop(&self, _: &Target, _: Option<&SpawnedProcess>) {}
+        fn deliver(&self, _: &Target, _: &Message) -> Option<InjectOutcome> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(InjectOutcome::Delivered)
+        }
+    }
+    let route = Unguarded(Default::default());
+    assert!(matches!(
+        route.deliver_checked(
+            &Target::new(SessionKind::Codex, "thread"),
+            &Message {
+                delivery_id: "d",
+                message_id: "m",
+                text: "input",
+                native: true
+            },
+            &|| true
+        ),
+        Some(InjectOutcome::Refused(_))
+    ));
+    assert_eq!(route.0.load(std::sync::atomic::Ordering::SeqCst), 0);
 }

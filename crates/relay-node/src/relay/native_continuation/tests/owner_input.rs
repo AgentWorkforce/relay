@@ -3,6 +3,28 @@ use super::*;
 use crate::relay::cloud_session::{OwnerInputAttestation, OwnerInputBinding};
 use crate::relay::delivery::session_text::InputSource;
 
+async fn boot_fixture_core(core: &Arc<Core>) {
+    std::thread::scope(|scope| scope.spawn(|| core.rediscover_workspace()).join().unwrap());
+    core.hub.update(|status| status.spawn = None);
+    core.person_identity(false).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while core.status().spawn.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    core.hub.update(|status| {
+        status.spawn = Some(crate::relay::state::SpawnStatus {
+            claim: Some(crate::relay::state::SpawnClaim {
+                state: crate::relay::state::SpawnClaimState::Claimed,
+                note: None,
+            }),
+            ..Default::default()
+        });
+    });
+}
+
 fn bot_proof(registration: &Registration, delivery: &Delivery) -> OwnerInputAttestation {
     OwnerInputAttestation {
         binding: OwnerInputBinding {
@@ -388,6 +410,14 @@ impl crate::relay::spawn::launch::Spawner for PipeSpawner {
     fn native_input(&self, target: &Target) -> bool {
         crate::relay::harness::SpawnFacet::native_input(&self.0, target)
     }
+    fn deliver_checked(
+        &self,
+        target: &Target,
+        message: &crate::relay::spawn::launch::Message<'_>,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        crate::relay::harness::SpawnFacet::deliver_checked(&self.0, target, message, admit)
+    }
     fn poll_requests(&self, target: &Target) -> Option<bool> {
         crate::relay::harness::SpawnFacet::poll_requests(&self.0, target)
     }
@@ -508,6 +538,19 @@ async fn verified_owner_and_bot_reach_actual_claude_stdin_once_as_plain_user_tur
             .await;
         assert_eq!(source, InputSource::Owner);
         assert_eq!(text, delivery.text.as_deref().unwrap());
+        // Another process loaded this pending pin before the first Core
+        // settles it. Its unchanged local pin must not permit another FIFO write.
+        let (stale, _) = Core::with_plugins(
+            core.config.clone(),
+            Plugins {
+                cloud: cloud.clone(),
+                injector: core.plugins.injector.clone(),
+                spawner: core.plugins.spawner.clone(),
+                ..Plugins::default()
+            },
+        );
+        boot_fixture_core(&stale).await;
+        assert!(stale.native_input_pinned(&registration, &delivery));
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
             core.handle_native_fixture(&delivery, &registration).await;
@@ -524,6 +567,18 @@ async fn verified_owner_and_bot_reach_actual_claude_stdin_once_as_plain_user_tur
         // protection for a spawned Claude turn.
         core.handle_native_fixture(&delivery, &registration).await;
         assert_eq!(server.delivery_state(&delivery.id).unwrap().state, "acked");
+        let (stale_text, _, stale_source) = stale
+            .session_text(&registration, (&delivery, None), false, false)
+            .await;
+        assert_eq!(stale_source, InputSource::Owner);
+        assert!(matches!(
+            stale
+                .deliver_session_text(&registration, &delivery, stale_text, stale_source)
+                .await,
+            InjectOutcome::Waiting(_) | InjectOutcome::Refused(_)
+        ));
+        assert!(stale.store.read(|store| store.was_handled(&delivery.id)));
+
         // The child echoes FIFO lines in order. Seeing the sentinel proves
         // every write made before it has reached the log, including a late
         // duplicate that would otherwise escape a first-match assertion.
@@ -640,6 +695,33 @@ async fn mobile_journal_admission_waits_if_proof_expires_after_the_outer_check()
         InjectOutcome::Waiting(_)
     ));
     assert!(path.exists(), "fresh authority queues the same exact input");
+    let before = std::fs::read(&path).unwrap();
+    core.store
+        .update(|s| s.record_injected(&delivery.id))
+        .unwrap();
+    let mut next = delivery.clone();
+    next.id = "next-mobile-delivery".into();
+    next.message_id = "next-mobile-message".into();
+    let mut proof = bot_proof(&registration, &next);
+    proof.expires_at_ms = 130_000;
+    *cloud.owner_input.lock().unwrap() = Some(proof);
+    let weak = Arc::downgrade(&core);
+    *core.owner_input_before_mobile_journal.lock().unwrap() = Some(Box::new(move || {
+        weak.upgrade()
+            .unwrap()
+            .owner_input_clock
+            .store(140_000, Ordering::SeqCst);
+    }));
+    assert!(matches!(
+        core.deliver_mobile_turn(&registration, &next, "must not prune or enqueue", true)
+            .await,
+        InjectOutcome::Waiting(_)
+    ));
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "denied authority must not persist pruning without its notification"
+    );
 }
 
 #[tokio::test]
@@ -722,4 +804,151 @@ async fn failed_pin_save_and_missing_bot_proof_never_reclassify_as_peer() {
     );
     assert_eq!(native.calls.lock().unwrap().len(), 1);
     assert!(core.owner_input_unsaved.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_short_malformed_raw_row_retains_its_native_pin_and_durable_fence() {
+    let (_home, server, core, _native, registration, mut delivery, _cloud) =
+        fixture_kind("codex").await;
+    let (id, message) = server.send_dm(
+        "owner",
+        &registration.name,
+        "malformed pending native input",
+    );
+    delivery.id = id;
+    delivery.message_id = message;
+    assert!(core.pin_native_input(&registration, &delivery));
+    core.begin_native_verification(&registration, &delivery)
+        .unwrap();
+    server.clear_delivery_message_id(&delivery.id);
+    core.drain_native_fixture(&registration).await;
+    assert!(core.native_input_pinned(&registration, &delivery));
+    assert!(!core.native_input_retired(&registration, &delivery));
+    assert!(!core.native_fence_snapshot(&registration).is_empty());
+    // A confirmed empty snapshot can retire both, without decoding guesses.
+    server.expire_delivery(&delivery.id);
+    core.drain_native_fixture(&registration).await;
+    assert!(core.native_input_retired(&registration, &delivery));
+    assert!(core.native_fence_snapshot(&registration).is_empty());
+}
+
+#[tokio::test]
+async fn unchanged_pin_admission_reads_latest_retirement_and_completion() {
+    for completed in [false, true] {
+        let (_home, _server, core, _native, registration, delivery, _cloud) =
+            fixture_kind("codex").await;
+        assert!(core.pin_native_input(&registration, &delivery));
+        let (stale, _) = Core::with_plugins(core.config.clone(), Plugins::default());
+        // Positive no-op control: same live pin is still admitted.
+        assert!(stale.pin_native_input(&registration, &delivery));
+        core.store
+            .update(|s| {
+                if completed {
+                    s.record_injected(&delivery.id);
+                } else {
+                    s.acknowledge_owner_input(
+                        &registration.base_url,
+                        &registration.agent_id,
+                        &delivery.id,
+                    );
+                }
+            })
+            .unwrap();
+        assert!(!stale.pin_native_input(&registration, &delivery));
+    }
+}
+
+#[tokio::test]
+async fn failed_save_restart_and_missing_bot_proof_keep_native_selection() {
+    let (_home, server, core, _native, registration, mut delivery, cloud) =
+        fixture_kind("codex").await;
+    delivery.sender_id = Some(server.seed_agent("restart-save-bot", "agent", json!({})).id);
+    *cloud.owner_input.lock().unwrap() = Some(bot_proof(&registration, &delivery));
+    let blocked = BlockFixtureStore::new(core.config.app_data_dir.join("injectable-agents.json"));
+    let (_, _, source) = core
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Owner);
+    assert!(!core.native_input_pinned(&registration, &delivery));
+    drop(blocked);
+    let native = Arc::new(Native::default());
+    native.ready.store(true, Ordering::SeqCst);
+    let (restarted, _) = Core::with_plugins(
+        core.config.clone(),
+        Plugins {
+            cloud: cloud.clone(),
+            injector: native.clone(),
+            ..Plugins::default()
+        },
+    );
+    assert!(restarted.owner_input_unsaved.lock().unwrap().is_empty());
+    boot_fixture_core(&restarted).await;
+    *cloud.owner_input.lock().unwrap() = None;
+    let (text, _, source) = restarted
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Owner);
+    assert!(matches!(
+        restarted
+            .deliver_session_text(&registration, &delivery, text, source)
+            .await,
+        InjectOutcome::Waiting(_)
+    ));
+    assert!(native.calls.lock().unwrap().is_empty());
+    *cloud.owner_input.lock().unwrap() = Some(bot_proof(&registration, &delivery));
+    let (text, _, source) = restarted
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert_eq!(
+        restarted
+            .deliver_session_text(&registration, &delivery, text, source)
+            .await,
+        InjectOutcome::Delivered
+    );
+    assert_eq!(native.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn first_bot_verdict_timeout_waits_but_definitively_untrusted_peer_remains_peer() {
+    let (_home, server, core, native, registration, mut delivery, cloud) =
+        fixture_kind("codex").await;
+    delivery.sender_id = Some(server.seed_agent("possible-bot", "agent", json!({})).id);
+    cloud.owner_input_pending.store(true, Ordering::SeqCst);
+    let (text, _, source) = core
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::OwnerWaiting);
+    assert!(text.is_empty());
+    assert!(matches!(
+        core.deliver_session_text(&registration, &delivery, text, source)
+            .await,
+        InjectOutcome::Waiting(_)
+    ));
+    assert!(native.calls.lock().unwrap().is_empty());
+    cloud.owner_input_pending.store(false, Ordering::SeqCst);
+    let (_, _, source) = core
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Peer);
+    *cloud.owner_input.lock().unwrap() = Some(bot_proof(&registration, &delivery));
+    let (text, _, source) = core
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Owner);
+    assert_eq!(
+        core.deliver_session_text(&registration, &delivery, text, source)
+            .await,
+        InjectOutcome::Delivered
+    );
+}
+
+#[tokio::test]
+async fn a_short_undecodable_queue_cannot_be_reported_empty_for_handover() {
+    let (_home, server, core, _native, registration, _delivery, _cloud) =
+        fixture_kind("codex").await;
+    let (id, _) = server.send_dm("owner", &registration.name, "pending input");
+    server.clear_delivery_message_id(&id);
+    assert!(core.waiting_deliveries(&registration).await.is_err());
+    server.expire_delivery(&id);
+    assert_eq!(core.waiting_deliveries(&registration).await.unwrap(), 0);
 }

@@ -1409,3 +1409,36 @@ fn a_failed_leader_leaves_its_real_exit_status_and_stderr() {
         .unwrap()
         .contains("credentials-rejected"));
 }
+
+#[test]
+fn guarded_prompt_preserves_retryable_denial_after_initialization_without_sending_input() {
+    let world = World::new();
+    let executable = fake_acp_grok(world.path());
+    let mut client = crate::relay::existing_session::grok::LeaderClient::start(
+        &executable,
+        &world.path().join("leader.sock"),
+        &world.project(),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    assert!(client.initialize(deadline).unwrap().is_ok());
+    assert!(client
+        .request("session/new", serde_json::json!({}), deadline)
+        .unwrap()
+        .is_ok());
+    let guard = crate::relay::inject::CheckedAdmission(|| {
+        Err(InjectOutcome::Waiting("expired after preflight".into()))
+    });
+    assert_eq!(
+        client.prompt_checked(SESSION, "grok-4.7", "fix the build", deadline, &guard),
+        Outcome::Waiting(Failure::AuthenticationUnavailable)
+    );
+    assert!(!executable.with_extension("prompt").exists());
+    assert!(matches!(
+        client.prompt_checked(SESSION, "grok-4.7", "fix the build", deadline, &|| true),
+        Outcome::Delivered { .. }
+    ));
+    assert!(std::fs::read_to_string(executable.with_extension("prompt"))
+        .unwrap()
+        .contains("fix the build"));
+}

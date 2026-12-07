@@ -1313,3 +1313,43 @@ fn observed_start_wins_when_admission_expires_at_the_window_boundary() {
     );
     assert!(fake.native.lock().unwrap().is_empty());
 }
+
+#[test]
+fn initial_submit_admission_wait_observes_a_concurrent_terminal_receipt() {
+    for state in [State::Started, State::InDoubt, State::Refused] {
+        let temp = tempfile::tempdir().unwrap();
+        let fake = Fake::new(temp.path());
+        let router = CodexRouter::new(fake.clone());
+        let path = receipt_path(&fake.path, THREAD, "terminal-during-admit");
+        let changed = AtomicBool::new(false);
+        let guard = crate::relay::inject::CheckedAdmission(|| {
+            if path.exists() && !changed.swap(true, Ordering::SeqCst) {
+                journal::edit(&path, |store| {
+                    store.entry(THREAD, "terminal-during-admit").unwrap().state = state.clone();
+                    Ok(())
+                })
+                .unwrap();
+                Err(InjectOutcome::Waiting("proof expired".into()))
+            } else {
+                Ok(())
+            }
+        });
+        let result = router.inject_native_existing_guarded(
+            THREAD,
+            "terminal-during-admit",
+            "plain input",
+            &guard,
+        );
+        assert_eq!(result, outcome(&state).unwrap());
+        assert_eq!(
+            CodexRouter::new(fake.clone()).inject_native_existing_guarded(
+                THREAD,
+                "terminal-during-admit",
+                "plain input",
+                &|| false
+            ),
+            outcome(&state).unwrap()
+        );
+        assert!(fake.native.lock().unwrap().is_empty());
+    }
+}

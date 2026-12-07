@@ -57,7 +57,7 @@ impl Store {
                     .into_iter()
                     .flat_map(|s| s.owner_input_intents.iter().flatten())
                 {
-                    if !intent.retired(retired_owner_inputs.as_ref()) {
+                    if intent.keep(retired_owner_inputs.as_ref()) {
                         if let Some(prior) = pending.iter_mut().find(
                             |prior: &&mut crate::relay::owner_input::Intent| {
                                 prior.same_selection(intent)
@@ -105,6 +105,7 @@ impl Store {
             super::integration::preserve_filters(&mut result, &[ours, base]);
             result.retire_unregistered_refusals(&[base, ours, theirs]);
             result.retire_displaced_native_reads(ours, &[base, ours, theirs]);
+            result.preserve_owner_input_generations(&[base, ours, theirs]);
             result.retire_displaced_owner_inputs(&[base, ours, theirs]);
             return result;
         }
@@ -121,6 +122,7 @@ impl Store {
             super::integration::preserve_filters(&mut result, &[theirs, base]);
             result.retire_unregistered_refusals(&[base, ours, theirs]);
             result.retire_displaced_native_reads(ours, &[base, ours, theirs]);
+            result.preserve_owner_input_generations(&[base, ours, theirs]);
             result.retire_displaced_owner_inputs(&[base, ours, theirs]);
             return result;
         }
@@ -444,6 +446,7 @@ impl Store {
         // a locked setting at another value beside the lock.
         crate::relay::settings_policy::relock(&mut result);
         result.retire_displaced_native_reads(ours, &[base, ours, theirs]);
+        result.preserve_owner_input_generations(&[base, ours, theirs]);
         result.retire_displaced_owner_inputs(&[base, ours, theirs]);
         result
     }

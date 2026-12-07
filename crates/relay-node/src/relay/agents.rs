@@ -919,6 +919,16 @@ impl Core {
         };
         match saved {
             Ok(true) => {
+                // add/merge may assign an instance generation or adopt a
+                // concurrent registration; never return the stale candidate.
+                let current = self.registration_named(&registration.name)?;
+                if current.agent_id != registration.agent_id
+                    || current.base_url != registration.base_url
+                    || current.target != registration.target
+                {
+                    return Err(busy());
+                }
+                let registration = current;
                 if registration.gate.is_some() {
                     self.forget_gate_renewal(&registration.name);
                     // relaygate's register takes no metadata: it follows.
@@ -1890,7 +1900,7 @@ impl Core {
                 ),
             ));
         };
-        let queue = client::deliveries(&registration.base_url, &token)
+        let page = client::deliveries_up_to(&registration.base_url, &token, client::QUEUE_PAGE)
             .await
             .map_err(|e| {
                 relaycast_error(
@@ -1899,7 +1909,7 @@ impl Core {
                 )
             })?;
         let pending = self.store.read(|store| {
-            queue
+            page.items
                 .iter()
                 .filter(|d| d.is_pending() && !store.was_handled(&d.id))
                 .count()
@@ -1907,11 +1917,11 @@ impl Core {
         // One read is the oldest slice, not the whole queue. Handled
         // entries can fill that slice and hide a later message, so an
         // empty count on a full page is not an empty queue.
-        if pending == 0 && queue.len() >= client::QUEUE_PAGE as usize {
+        if pending == 0 && !page.complete_order(client::QUEUE_PAGE) {
             return Err(RpcError::new(
                 ErrorKind::Refused,
                 format!(
-                    "Could not read @{}'s messages. The queue page was full, so a later message may still be waiting.",
+                    "Could not read @{}'s messages. The queue page was full or malformed, so a message may still be waiting.",
                     registration.name
                 ),
             ));

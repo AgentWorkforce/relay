@@ -27,6 +27,8 @@ pub(crate) enum InputSource {
     /// Verified owner/owner-bot input, or a durable native selection whose
     /// authority must be reverified before any new hand-over.
     Owner,
+    /// Verification is incomplete; nothing may be submitted or peer-framed.
+    OwnerWaiting,
     Requester,
     /// A teammate's direct message, started as a user turn by the
     /// session's own Claude plugin under the owner's binding
@@ -132,6 +134,9 @@ impl Core {
         if self.organization_now_holds(registration, delivery) {
             return InjectOutcome::Waiting(HELD_SINCE.into());
         }
+        if source == InputSource::OwnerWaiting {
+            return InjectOutcome::Waiting("Waiting to verify native input authority.".into());
+        }
         if let Some(reservation) = self.native_settlement_reservation(registration, &delivery.id) {
             let opted_out = !self
                 .store
@@ -170,6 +175,22 @@ impl Core {
                 "This native delivery or recipient has been retired.".into(),
             );
         }
+        if source == InputSource::Owner {
+            if let Some(outcome) = self.native_fence_outcome(registration, delivery) {
+                return outcome;
+            }
+        }
+        let authority = if source == InputSource::Owner {
+            match self
+                .native_input_authority_checked(registration, delivery)
+                .await
+            {
+                Ok(authority) => Some(authority),
+                Err(failure) => return failure.outcome(),
+            }
+        } else {
+            None
+        };
         if source == InputSource::Owner && !self.pin_native_input(registration, delivery) {
             if self.store.read(|store| {
                 store
@@ -186,17 +207,6 @@ impl Core {
                 "Waiting to save the exact native input binding.".into(),
             );
         }
-        let authority = if source == InputSource::Owner {
-            match self
-                .native_input_authority_checked(registration, delivery)
-                .await
-            {
-                Ok(authority) => Some(authority),
-                Err(failure) => return failure.outcome(),
-            }
-        } else {
-            None
-        };
         if source.mobile_turn() && self.mobile_handoff_enabled(registration) {
             // A teammate's turn shows the same pointer a peer message does;
             // the person's own message is theirs, and shows whole.
@@ -229,10 +239,14 @@ impl Core {
                 .is_some_and(|spawn| spawn.taken_over_at.is_none())
                 || !self.plugins.spawner.native_input(&registration.target))
         {
-            return if registration
-                .spawn
-                .as_ref()
-                .is_some_and(|s| s.taken_over_at.is_none())
+            return if self
+                .plugins
+                .spawner
+                .owner_native_supported(&registration.target)
+                && registration
+                    .spawn
+                    .as_ref()
+                    .is_some_and(|s| s.taken_over_at.is_none())
             {
                 InjectOutcome::Waiting(
                     "Waiting for the spawned session's native owner route.".into(),
@@ -479,11 +493,17 @@ impl Core {
         // A spawned agent's requests are relayed from its first delivery on.
         self.watch_spawned(registration);
         let message = saved.unwrap_or(delivery);
-        if self.owner_native_turn(registration, delivery).await {
+        let owner = match self.owner_native_selection(registration, delivery).await {
+            Ok(owner) => owner,
+            Err(_) => return (String::new(), None, InputSource::OwnerWaiting),
+        };
+        if owner != crate::relay::owner_input::NativeSelection::Peer {
             // Select durably before any further async lookup can fail.
             // A failed save keeps conservative intent in memory; hand-over
             // is gated on the durable pin below.
-            let _ = self.pin_native_input(registration, delivery);
+            if owner == crate::relay::owner_input::NativeSelection::Verified {
+                let _ = self.pin_native_input(registration, delivery);
+            }
             let text = with_attachments(
                 message.text.clone().unwrap_or_default(),
                 &message.attachments,

@@ -10,6 +10,7 @@ use crate::relay::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+mod fence;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum NativeTerminal {
@@ -30,6 +31,13 @@ pub struct Intent {
     pub target: Target,
     pub message_id: String,
     pub sender_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeSelection {
+    Peer,
+    Required,
+    Verified,
 }
 
 pub(crate) struct Authority {
@@ -125,6 +133,10 @@ impl Intent {
         (&self.base_url, &self.recipient_id, &self.delivery_id)
     }
 
+    fn selection_retirement_key(&self) -> String {
+        format!("selection-{}", self.retirement_key())
+    }
+
     fn retirement_key(&self) -> String {
         format!(
             "message:{:x}",
@@ -152,9 +164,18 @@ impl Intent {
         }
     }
 
+    pub(crate) fn settled(&self, keys: Option<&BTreeSet<String>>) -> bool {
+        keys.is_some_and(|keys| keys.contains(&self.retirement_key()))
+    }
+
+    pub(crate) fn keep(&self, keys: Option<&BTreeSet<String>>) -> bool {
+        !self.settled(keys) && (self.terminal.is_some() || !self.retired(keys))
+    }
+
     pub(crate) fn retired(&self, keys: Option<&BTreeSet<String>>) -> bool {
         keys.is_some_and(|keys| {
             keys.contains(&self.retirement_key())
+                || keys.contains(&self.selection_retirement_key())
                 || keys.contains(&Self::recipient_key(
                     &self.base_url,
                     &self.recipient_id,
@@ -172,7 +193,7 @@ impl crate::relay::store::Store {
         let keys = self.retired_owner_inputs.get_or_insert_with(BTreeSet::new);
         keys.extend(intents.iter().map(Intent::retirement_key));
         if let Some(pins) = self.owner_input_intents.as_mut() {
-            pins.retain(|pin| !pin.retired(Some(keys)));
+            pins.retain(|pin| pin.keep(Some(keys)));
         }
     }
 
@@ -222,12 +243,25 @@ impl crate::relay::store::Store {
         recipient: &str,
         generation: Option<&str>,
     ) {
-        self.retired_owner_inputs
-            .get_or_insert_with(BTreeSet::new)
-            .insert(Intent::recipient_key(base_url, recipient, generation));
+        let keys = self.retired_owner_inputs.get_or_insert_with(BTreeSet::new);
+        // Identity history is separate from instance retirement: it only
+        // forces a fresh nonce on a future enrollment, never retires it.
+        keys.insert(format!(
+            "identity:{:x}",
+            Sha256::digest(format!("{base_url}\0{recipient}"))
+        ));
+        let scope_key = Intent::recipient_key(base_url, recipient, generation);
+        keys.insert(scope_key);
+        for pin in self.owner_input_intents.iter().flatten().filter(|pin| {
+            pin.base_url == base_url
+                && pin.recipient_id == recipient
+                && pin.owner_input_generation.as_deref() == generation
+        }) {
+            keys.insert(pin.selection_retirement_key());
+        }
         let keys = self.retired_owner_inputs.as_ref();
         if let Some(pins) = self.owner_input_intents.as_mut() {
-            pins.retain(|pin| !pin.retired(keys));
+            pins.retain(|pin| pin.keep(keys));
         }
     }
 
@@ -288,6 +322,49 @@ impl crate::relay::store::Store {
         }
     }
 
+    pub(crate) fn preserve_owner_input_generations(&mut self, sources: &[&Self]) {
+        for r in &mut self.registrations {
+            if r.owner_input_generation.is_none() {
+                r.owner_input_generation = sources
+                    .iter()
+                    .rev()
+                    .flat_map(|s| &s.registrations)
+                    .find(|old| {
+                        old.agent_id == r.agent_id
+                            && old.base_url == r.base_url
+                            && old.target == r.target
+                            && old.registered_at == r.registered_at
+                            && old.owner_input_generation.is_some()
+                    })
+                    .and_then(|old| old.owner_input_generation.clone());
+            }
+            for alias in r
+                .alias
+                .iter_mut()
+                .chain(r.retired_aliases.iter_mut().flatten().map(|a| &mut a.alias))
+            {
+                if alias.owner_input_generation.is_none() {
+                    alias.owner_input_generation = sources
+                        .iter()
+                        .rev()
+                        .flat_map(|s| &s.registrations)
+                        .filter(|old| {
+                            old.base_url == r.base_url
+                                && old.target == r.target
+                                && old.registered_at == r.registered_at
+                        })
+                        .flat_map(|old| old.alias.iter().chain(old.retired()))
+                        .find(|old| {
+                            old.agent_id == alias.agent_id
+                                && old.registered_at == alias.registered_at
+                                && old.owner_input_generation.is_some()
+                        })
+                        .and_then(|old| old.owner_input_generation.clone());
+                }
+            }
+        }
+    }
+
     pub(crate) fn retire_displaced_owner_inputs(&mut self, sources: &[&Self]) {
         let old: Vec<_> = sources
             .iter()
@@ -307,8 +384,13 @@ impl Registration {
         // enrolled again after permanent retirement gets a new local nonce;
         // clearing a tombstone would let a stale writer revive old pins.
         let reused = |id: &str| {
-            retired
-                .is_some_and(|keys| keys.contains(&Intent::recipient_key(&self.base_url, id, None)))
+            retired.is_some_and(|keys| {
+                keys.contains(&Intent::recipient_key(&self.base_url, id, None))
+                || keys.contains(&format!("identity:{:x}", Sha256::digest(format!("{}\0{id}", self.base_url))))
+                // A pre-history-marker versioned tombstone is opaque. A
+                // fresh nonce is safe even for an unrelated new recipient.
+                || keys.iter().any(|key| key.starts_with("recipient-v2:"))
+            })
         };
         {
             let same = old.filter(|r| {
@@ -333,7 +415,9 @@ impl Registration {
                 .flatten()
                 .map(|r| &mut r.alias),
         ) {
-            if alias.owner_input_generation.is_none() {
+            if old.is_some_and(|r| r.target != self.target) {
+                alias.owner_input_generation = Some(crate::relay::store::random_uuid());
+            } else if alias.owner_input_generation.is_none() {
                 alias.owner_input_generation = old
                     .and_then(|r| {
                         r.alias.iter().chain(r.retired()).find(|a| {
@@ -363,12 +447,76 @@ impl Core {
         crate::relay::state::now_ms()
     }
 
+    pub(crate) fn native_fence_snapshot(
+        &self,
+        registration: &Registration,
+    ) -> Vec<std::path::PathBuf> {
+        fence::snapshot(
+            &self.config.app_data_dir,
+            &registration.base_url,
+            &registration.agent_id,
+        )
+        .unwrap_or_default()
+    }
+
+    pub(crate) fn reconcile_native_fences(
+        &self,
+        before: &[std::path::PathBuf],
+        queued: &std::collections::HashSet<&str>,
+    ) {
+        fence::reconcile(before, queued);
+    }
+
+    pub(crate) fn begin_native_verification(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> Result<std::path::PathBuf, Failure> {
+        fence::begin(
+            &self.config.app_data_dir,
+            &Intent::new(registration, delivery),
+        )
+        .map_err(|_| {
+            Failure::Waiting("Waiting to persist native classification before verification.")
+        })
+    }
+
+    pub(crate) fn abandon_native_verification(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<(), Failure> {
+        fence::remove(path)
+            .map_err(|_| Failure::Waiting("Waiting to finish native classification."))
+    }
+
+    pub(crate) fn native_fence_outcome(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> Option<crate::relay::inject::InjectOutcome> {
+        let intent = Intent::new(registration, delivery);
+        match fence::load(&self.config.app_data_dir, &intent) {
+            Err(reason) => Some(crate::relay::inject::InjectOutcome::Waiting(reason)),
+            Ok(pins) if pins.iter().any(|pin| !pin.same_selection(&intent)) => {
+                Some(crate::relay::inject::InjectOutcome::Refused(
+                    "The native selection belongs to another session, message or sender.".into(),
+                ))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn native_input_selected(
         &self,
         registration: &Registration,
         delivery: &Delivery,
     ) -> bool {
         self.native_input_pinned(registration, delivery)
+            || fence::load(
+                &self.config.app_data_dir,
+                &Intent::new(registration, delivery),
+            )
+            .map_or(true, |pins| !pins.is_empty())
             || self.owner_input_unsaved.lock().unwrap().contains(&(
                 registration.base_url.clone(),
                 registration.agent_id.clone(),
@@ -399,6 +547,15 @@ impl Core {
         delivery: &Delivery,
     ) -> bool {
         let intent = Intent::new(registration, delivery);
+        match fence::load(&self.config.app_data_dir, &intent) {
+            Ok(pins) if pins.is_empty() => {
+                if fence::begin(&self.config.app_data_dir, &intent).is_err() {
+                    return false;
+                }
+            }
+            Ok(pins) if pins.iter().all(|pin| pin.same_selection(&intent)) => {}
+            _ => return false,
+        }
         let key = (
             registration.base_url.clone(),
             registration.agent_id.clone(),
@@ -408,8 +565,10 @@ impl Core {
         // save without leaving the rejected pin in the transactional store.
         self.owner_input_unsaved.lock().unwrap().insert(key.clone());
         let saved = matches!(
-            self.store.update(|store| {
-                if intent.retired(store.retired_owner_inputs.as_ref()) {
+            self.store.update_latest(|store| {
+                if store.was_handled(&intent.delivery_id)
+                    || intent.retired(store.retired_owner_inputs.as_ref())
+                {
                     return false;
                 }
                 let pending: Vec<_> = store
@@ -436,7 +595,7 @@ impl Core {
             }),
             Ok(true)
         );
-        // `update` merges with other writers before it returns. A
+        // `update_latest` merges even when an exact pin needs no local edit. A
         // conflicting native pin from that merge must also fail closed.
         let pinned = saved
             && self.store.read(|store| {
@@ -450,6 +609,7 @@ impl Core {
                 !matching.is_empty() && matching.into_iter().all(|old| old.same_selection(&intent))
             });
         if pinned {
+            let _ = fence::clear(&self.config.app_data_dir, &intent);
             self.owner_input_unsaved.lock().unwrap().remove(&key);
         }
         pinned
@@ -693,6 +853,161 @@ mod tests {
         assert_eq!(
             stale.read(|s| s.owner_input_intents.as_ref().unwrap().len()),
             800
+        );
+    }
+    fn registration() -> Registration {
+        serde_json::from_value(serde_json::json!({
+            "name":"worker", "agentID":"recipient", "target":{"kind":"codex", "id":"session"},
+            "title":"worker", "baseURL":"https://relay.example", "registeredAt":"2026-12-06T00:00:00Z",
+            "owner_input_generation":"generation-two",
+            "alias":{"name":"alias", "agentID":"alias-recipient", "token":"alias-token", "registeredAt":"2026-12-06T00:00:00Z", "owner_input_generation":"alias-generation"}
+        })).unwrap()
+    }
+
+    #[test]
+    fn legacy_same_instance_writers_preserve_primary_and_alias_generations_on_all_merge_paths() {
+        let mut base = Store::default();
+        base.add(
+            registration(),
+            crate::relay::workspace::Secret::new("token"),
+        );
+        let mut pin = intent(4);
+        pin.owner_input_generation = base.registrations[0].owner_input_generation.clone();
+        base.owner_input_intents = Some(vec![pin.clone()]);
+        let mut legacy = base.clone();
+        legacy.registrations[0].owner_input_generation = None;
+        legacy.registrations[0]
+            .alias
+            .as_mut()
+            .unwrap()
+            .owner_input_generation = None;
+        for full_merge in [false, true] {
+            let mut modern = base.clone();
+            if full_merge {
+                modern.pending_name_markers = Some(vec!["other-change".into()]);
+            }
+            for (ours, theirs) in [(&legacy, &modern), (&modern, &legacy)] {
+                let merged = Store::merged(&base, ours, theirs);
+                assert_eq!(
+                    merged.registrations[0].owner_input_generation,
+                    base.registrations[0].owner_input_generation
+                );
+                assert_eq!(
+                    merged.registrations[0]
+                        .alias
+                        .as_ref()
+                        .unwrap()
+                        .owner_input_generation,
+                    base.registrations[0]
+                        .alias
+                        .as_ref()
+                        .unwrap()
+                        .owner_input_generation
+                );
+                assert!(!pin.retired(merged.retired_owner_inputs.as_ref()));
+                assert_eq!(merged.owner_input_intents.as_ref().unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn versioned_only_retirement_gives_reenrollment_a_fresh_scope() {
+        let mut store = Store::default();
+        let r = registration();
+        store.retired_owner_inputs = Some(
+            [Intent::recipient_key(
+                &r.base_url,
+                &r.agent_id,
+                r.owner_input_generation.as_deref(),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let mut next = r;
+        next.owner_input_generation = None;
+        store.add(next, crate::relay::workspace::Secret::new("new-token"));
+        let current = &store.registrations[0];
+        assert!(current.owner_input_generation.is_some());
+        assert_ne!(
+            current.owner_input_generation.as_deref(),
+            Some("generation-two")
+        );
+    }
+
+    #[test]
+    fn updating_target_retires_both_scopes_but_keeps_unacknowledged_terminal_outcomes() {
+        for terminal in [
+            NativeTerminal::Injected,
+            NativeTerminal::InDoubt,
+            NativeTerminal::Refused,
+        ] {
+            let mut store = Store::default();
+            store.add(
+                registration(),
+                crate::relay::workspace::Secret::new("token"),
+            );
+            let old = store.registrations[0].clone();
+            let mut pin = intent(5);
+            pin.owner_input_generation = old.owner_input_generation.clone();
+            pin.terminal = Some(terminal);
+            let (old_alias, _) = old.alias_credential().unwrap();
+            let mut alias_pin = pin.clone();
+            alias_pin.recipient_id = old_alias.agent_id.clone();
+            alias_pin.delivery_id = "alias-delivery".into();
+            alias_pin.owner_input_generation = old_alias.owner_input_generation.clone();
+            store.owner_input_intents = Some(vec![pin.clone(), alias_pin.clone()]);
+            let mut next = old.clone();
+            next.target.id = "new-session".into();
+            store.update(next);
+            let current = &store.registrations[0];
+            assert_ne!(current.owner_input_generation, old.owner_input_generation);
+            assert_ne!(
+                current.alias.as_ref().unwrap().owner_input_generation,
+                old.alias.as_ref().unwrap().owner_input_generation
+            );
+            assert!(pin.retired(store.retired_owner_inputs.as_ref()));
+            assert!(alias_pin.retired(store.retired_owner_inputs.as_ref()));
+            for i in 0..crate::relay::store::REMEMBERED_DELIVERIES + 1 {
+                store.record_injected(&format!("later-{i}"));
+            }
+            assert!(store.was_handled(&pin.delivery_id));
+            assert!(store.was_handled(&alias_pin.delivery_id));
+            assert_eq!(
+                store.native_input_terminal(&pin.delivery_id),
+                Some(terminal)
+            );
+            store.acknowledge_owner_input(&pin.base_url, &pin.recipient_id, &pin.delivery_id);
+            assert!(!store
+                .owner_input_intents
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|p| p.delivery_id == pin.delivery_id));
+        }
+    }
+    #[test]
+    fn renaming_an_alias_preserves_its_scope_while_retargeting_changes_it() {
+        let mut store = Store::default();
+        store.add(
+            registration(),
+            crate::relay::workspace::Secret::new("token"),
+        );
+        let mut renamed = store.registrations[0].clone();
+        let generation = renamed
+            .alias
+            .as_ref()
+            .unwrap()
+            .owner_input_generation
+            .clone();
+        renamed.alias.as_mut().unwrap().name = "renamed-only".into();
+        store.update(renamed);
+        assert_eq!(
+            store.registrations[0]
+                .alias
+                .as_ref()
+                .unwrap()
+                .owner_input_generation,
+            generation
         );
     }
 }

@@ -146,6 +146,16 @@ fn verified(record: &Record, table: &dyn ProcessTable) -> bool {
 /// the kernel reports at the other end.
 #[cfg(unix)]
 pub(super) fn exchange(record: &Record, table: &dyn ProcessTable, request: Value) -> Option<Value> {
+    exchange_checked(record, table, request, &|| true)
+}
+
+#[cfg(unix)]
+fn exchange_checked(
+    record: &Record,
+    table: &dyn ProcessTable,
+    request: Value,
+    admit: &dyn Fn() -> bool,
+) -> Option<Value> {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::FileTypeExt;
     use std::os::unix::net::UnixStream;
@@ -168,6 +178,9 @@ pub(super) fn exchange(record: &Record, table: &dyn ProcessTable, request: Value
     stream
         .set_write_timeout(Some(Duration::from_secs(3)))
         .ok()?;
+    if !admit() {
+        return None;
+    }
     writeln!(stream, "{request}").ok()?;
     let mut response = String::new();
     BufReader::new(stream)
@@ -187,12 +200,23 @@ pub(super) fn exchange(
     None
 }
 
+#[cfg(windows)]
+fn exchange_checked(
+    record: &Record,
+    table: &dyn ProcessTable,
+    request: Value,
+    _admit: &dyn Fn() -> bool,
+) -> Option<Value> {
+    exchange(record, table, request)
+}
+
 fn deliver_from_runtime(
     dir: &Path,
     table: &dyn ProcessTable,
     session: &str,
     id: &str,
     text: &str,
+    admit: Option<&(dyn crate::relay::inject::NativeAdmission + Send + Sync)>,
 ) -> Option<InjectOutcome> {
     let path = dir.join(format!("{session}.json"));
     if !path.exists() {
@@ -203,8 +227,27 @@ fn deliver_from_runtime(
             "Devin spawn ownership could not be verified".into(),
         ));
     };
+    let denied = std::sync::Mutex::new(None);
+    let check = || {
+        if let Some(admit) = admit {
+            if let Err(outcome) = admit.check() {
+                *denied.lock().unwrap() = Some(outcome);
+                return false;
+            }
+        }
+        true
+    };
+    let response = exchange_checked(
+        &record,
+        table,
+        json!({"op":"prompt", "id":id, "text":text}),
+        &check,
+    );
+    if let Some(outcome) = denied.into_inner().unwrap() {
+        return Some(outcome);
+    }
     Some(
-        match exchange(&record, table, json!({"op":"prompt", "id":id, "text":text}))
+        match response
             .and_then(|v| v["status"].as_str().map(str::to_string))
             .as_deref()
         {
@@ -237,14 +280,26 @@ pub(crate) fn deliver_with_legacy_dev(
     text: &str,
     include_legacy_dev: bool,
 ) -> Option<InjectOutcome> {
+    deliver_guarded(config, table, session, id, text, include_legacy_dev, None)
+}
+
+fn deliver_guarded(
+    config: &DevinConfig,
+    table: &dyn ProcessTable,
+    session: &str,
+    id: &str,
+    text: &str,
+    include_legacy_dev: bool,
+    admit: Option<&(dyn crate::relay::inject::NativeAdmission + Send + Sync)>,
+) -> Option<InjectOutcome> {
     if !is_session_id(session) {
         return None;
     }
-    if let Some(outcome) = deliver_from_runtime(&runtime(config), table, session, id, text) {
+    if let Some(outcome) = deliver_from_runtime(&runtime(config), table, session, id, text, admit) {
         return Some(outcome);
     }
     if include_legacy_dev {
-        return deliver_from_runtime(&legacy_dev_runtime(config), table, session, id, text);
+        return deliver_from_runtime(&legacy_dev_runtime(config), table, session, id, text, admit);
     }
     None
 }
@@ -426,6 +481,30 @@ impl SpawnFacet for DevinAdapter {
         self.owns(target)
     }
 
+    fn deliver_checked(
+        &self,
+        target: &Target,
+        message: &crate::relay::spawn::launch::Message<'_>,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        if !self.owns(target) || !message.native {
+            return None;
+        }
+        Some(
+            deliver_guarded(
+                &self.config,
+                &*self.table,
+                &target.id,
+                message.message_id,
+                message.text,
+                self.build.is_development(),
+                Some(admit),
+            )
+            .unwrap_or_else(|| {
+                InjectOutcome::Waiting("The verified Devin ACP host is unavailable.".into())
+            }),
+        )
+    }
     fn deliver(
         &self,
         target: &Target,

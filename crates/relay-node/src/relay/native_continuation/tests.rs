@@ -25,13 +25,19 @@ struct SignedIn {
     owner: String,
     user: Mutex<Option<String>>,
     owner_input: Mutex<Option<crate::relay::cloud_session::OwnerInputAttestation>>,
+    owner_input_pending: AtomicBool,
 }
 impl CloudAccess for SignedIn {
     fn attest_owner_input(
         &self,
         _: crate::relay::cloud_session::OwnerInputBinding,
     ) -> BoxFuture<'_, Option<crate::relay::cloud_session::OwnerInputAttestation>> {
-        Box::pin(async { self.owner_input.lock().unwrap().clone() })
+        Box::pin(async {
+            if self.owner_input_pending.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            self.owner_input.lock().unwrap().clone()
+        })
     }
     fn agent_owner(&self) -> Option<crate::relay::cloud_session::AgentOwner> {
         None
@@ -255,6 +261,7 @@ async fn fixture_with_poll(kind: &str, cadence: Option<Duration>) -> Fixture {
         owner: owner.id.clone(),
         user: Mutex::new(Some("person".into())),
         owner_input: Mutex::new(None),
+        owner_input_pending: AtomicBool::new(false),
     });
     let mut config = config(home.path());
     if let Some(cadence) = cadence {

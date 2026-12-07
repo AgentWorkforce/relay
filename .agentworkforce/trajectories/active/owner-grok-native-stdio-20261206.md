@@ -155,3 +155,59 @@ covered raw-page decoding, OpenCode, mobile handoff, Devin and messaging.
 Logs: /Volumes/T7/agent-handoffs/pr2357-takeover-check-{0..7}.log.
 The broader production attestation, external headless adapter and live-proof
 work remain separate; completing this review batch does not close those gates.
+
+2026-12-06 round-three repair resumes sole source custody at d73dc268. All
+25 current-head review findings are mapped individually in
+/Volumes/T7/agent-handoffs/pr2357-round3-result.md; shared causes have shared
+repairs, not omitted dispositions. Root retains publication/writeback custody.
+
+The repair reads and merges the latest locked store even for an unchanged
+native pin; restores omitted instance generations before displacement
+retirement on every merge path; separates scope retirement from confirmed
+message settlement; advances alias scopes on target changes; and returns the
+persisted registration after enrollment. Terminal native outcomes survive
+scope retirement and bounded ordinary-history eviction until acknowledgement
+or confirmed queue absence.
+
+Queue readers preserve raw delivery IDs as well as row counts. Unknown or
+duplicate IDs cannot prove absence, and undecodable rows cannot prove complete
+delivery ordering. A private immutable write-ahead selection is synced before
+the first verification lookup; a failed main-store save followed by restart
+cannot silently lose a positive selection. This record grants no authority.
+An interrupted ordinary-peer classification may conservatively wait for
+re-verification. A completed definitive negative removes its provisional
+record; transient initial verification waits without submitting either route.
+
+Guarded native delivery fails closed by default. Spawned Codex, Grok and
+Devin carry admission through provider preparation to the final write; Claude
+also checks after any Windows predecessor write. Unsupported capabilities
+refuse separately from temporarily missing supported routes. Mobile admission
+checks before housekeeping, and transient Codex admission observes concurrent
+terminal receipts. Synthetic provider/pipe regressions remain separate from
+the production attestation and external headless integration gates.
+
+Round-three validation remains in progress at this entry; do not infer hosted
+CI or live beta success from it. The merge hold remains required, and this
+worker performs no GitHub mutations or source push.
+
+Round-three affected test execution completed: 355 passed, with two existing
+ignored fixture helpers. Final owner/pin merge (10), native continuation (47),
+source/dispatch (28), raw queue metadata (2), Windows pipe primitive (3) and
+registration routes (8) regressions pass. Codex router (30), app-server (39)
+and guarded spawn (1), Grok (30), Codex harness (10), Devin (8, 2 ignored),
+Claude channel (9), existing-session (16), mobile handoff (13) and store (101)
+suites also pass. The real Claude stdin regression now includes a second stale
+Core loaded before acknowledgement; the child receives each owner/bot text
+once. Restart recovery verifies the private selection record independently of
+the first Core's in-memory failed-save fence.
+
+No-default targets/examples compile and default all-target checking passed.
+The final queued default recheck and local commit remain to be recorded in
+the external result artifact. Changed-file formatting and whitespace checks
+pass. Early test enum/import/setup diagnostics and two zero-match filters
+are preserved as diagnostics, not claimed as successful test evidence.
+
+The final queued default all-target recheck passed after the last source edit.
+All required local validation is complete. The successor remains for Root's
+review and publication, with current-head hosted CI, independent signoff,
+production attestation and external headless receiver integration still open.

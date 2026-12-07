@@ -187,14 +187,33 @@ pub async fn deliveries(base_url: &str, token: &Secret) -> relaycast::Result<Vec
 pub struct DeliveryPage {
     pub items: Vec<Delivery>,
     pub raw_count: usize,
+    /// IDs of raw rows, including rows whose message body cannot decode.
+    pub raw_ids: std::collections::HashSet<String>,
 }
 
 impl DeliveryPage {
     fn decode(items: Vec<Value>) -> Self {
+        let raw_ids = items
+            .iter()
+            .filter_map(|row| {
+                row["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+            })
+            .collect();
         Self {
+            raw_ids,
             raw_count: items.len(),
             items: Delivery::list(&Value::Array(items)),
         }
+    }
+    pub fn complete_ids(&self, limit: u32) -> bool {
+        self.raw_count < limit as usize && self.raw_ids.len() == self.raw_count
+    }
+
+    pub fn complete_order(&self, limit: u32) -> bool {
+        self.complete_ids(limit) && self.items.len() == self.raw_count
     }
 }
 
@@ -721,6 +740,24 @@ mod delivery_page_tests {
             let page = DeliveryPage::decode(raw);
             assert_eq!(page.raw_count, limit as usize);
             assert_eq!(page.items.len(), limit as usize - 1);
+        }
+    }
+    #[test]
+    fn raw_ids_survive_short_malformed_rows_but_cannot_prove_order() {
+        let page = DeliveryPage::decode(vec![serde_json::json!({"id":"pending-without-message"})]);
+        assert!(page.complete_ids(QUEUE_PAGE));
+        assert!(!page.complete_order(QUEUE_PAGE));
+        assert!(page.raw_ids.contains("pending-without-message"));
+        for rows in [
+            vec![serde_json::json!({"message_id":"unknown-id"})],
+            vec![
+                serde_json::json!({"id":"duplicate"}),
+                serde_json::json!({"id":"duplicate"}),
+            ],
+        ] {
+            let page = DeliveryPage::decode(rows);
+            assert!(!page.complete_ids(QUEUE_PAGE));
+            assert!(!page.complete_order(QUEUE_PAGE));
         }
     }
 }

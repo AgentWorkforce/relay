@@ -76,11 +76,14 @@ impl Core {
         self: &Arc<Core>,
         deliveries: &[Delivery],
         registration: &Registration,
+        whole: bool,
     ) {
         let webhook = registration.webhook.as_ref().map(|w| w.channel_id.as_str());
         let integration = registration.integration_channel_id.as_deref();
         let queued: HashSet<&str> = deliveries.iter().map(|d| d.id.as_str()).collect();
-        let _ = self.with_pins(|pins| pins.retain_queued(&registration.agent_id, &queued));
+        if whole {
+            let _ = self.with_pins(|pins| pins.retain_queued(&registration.agent_id, &queued));
+        }
         // What is still queued, by message id (a recorded batch by the id it
         // was handed over with), unless the read stopped at a full page.
         let mut pending: Vec<String> = deliveries
@@ -89,7 +92,6 @@ impl Core {
             .map(|d| d.message_id.clone())
             .collect();
         pending.extend(self.with_pins(|pins| pins.keys_for(&registration.agent_id)));
-        let whole = deliveries.len() < crate::relay::client::QUEUE_PAGE as usize;
         // Every queue feeding the session: its own and its aliases'.
         let queues = self
             .store

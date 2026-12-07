@@ -9,6 +9,7 @@ mod hook_trust;
 mod mcp_reload;
 pub mod recovery;
 mod websocket;
+pub(crate) use delivery::send_spawned_checked;
 pub use delivery::{send_if_loaded, send_spawned, send_to_spawned};
 pub(crate) use hook_trust::refresh_hook_trust;
 pub use mcp_reload::{connected_server, refresh_mcp, reload_mcp, McpReloadReport};
@@ -2060,6 +2061,72 @@ pub(crate) mod tests {
                 "owner choice did not reach the fake app-server"
             );
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(test)]
+mod guarded_spawn_tests {
+    use super::tests::FakeAppServer;
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    #[test]
+    fn spawned_admission_rechecks_after_provider_preflight_and_never_starts_expired_input() {
+        for allow in [false, true] {
+            let thread = if allow {
+                "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0011"
+            } else {
+                "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0012"
+            };
+            let valid = Arc::new(AtomicBool::new(true));
+            let change = valid.clone();
+            let server = FakeAppServer::new(move |request| match request["method"].as_str() {
+                Some("thread/loaded/list") => {
+                    change.store(allow, Ordering::SeqCst);
+                    Some(tests::server_frame(
+                        &json!({"id":2,"result":{"data":[thread],"nextCursor":null}}),
+                    ))
+                }
+                Some("turn/start") => Some(tests::server_frame(
+                    &json!({"id":3,"result":{"turn":{"id":"turn"}}}),
+                )),
+                _ => None,
+            });
+            let seen = server.seen.clone();
+            let check = || {
+                if valid.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(TurnError::Refused("expired".into()))
+                }
+            };
+            let result = delivery::send_spawned_checked(
+                Box::new(server),
+                (drive::claim(thread).unwrap(), drive::never()),
+                ("plain input", "guarded-spawn"),
+                Hide::Never,
+                Duration::from_secs(1),
+                Some(&check),
+            );
+            assert_eq!(
+                result,
+                if allow {
+                    Ok(true)
+                } else {
+                    Err(TurnError::Refused("expired".into()))
+                }
+            );
+            assert_eq!(
+                seen.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r["method"] == "turn/start")
+                    .count(),
+                usize::from(allow)
+            );
         }
     }
 }

@@ -52,6 +52,11 @@ provider preflight. A retryable pre-send denial leaves Codex Unsent and
 releases OpenCode's unsent attempt; it creates no terminal refusal. The
 Claude input writer rechecks after its process-wide write lock, and mobile
 admission rechecks after acquiring its journal lock, before adding input.
+Spawned Codex checks after provider setup immediately before `turn/start`;
+Grok carries the guard through its route lock and ACP initialize/load to
+`session/prompt`, and Devin checks before its control-socket write. A Windows
+pipe checks after any previous writer finishes, before handing over new bytes.
+Facets without a final guarded route fail closed.
 Once a write begins, its partial-write/in-doubt contract still applies.
 If a later proof expires or is revoked, retries wait for verification;
 they cannot become peer input. A changed session or message cannot reuse
@@ -63,16 +68,29 @@ in-doubt or refused native item cannot turn into a fresh submission while
 its acknowledgement is outstanding. Successful acknowledgement retires its
 exact recipient/message pin; complete queue reads also confirm removal.
 Both locked save paths reject an over-cap union from concurrent writers,
-and a failed pin admission restores this writer's prior in-memory state.
+and a failed pin admission rolls back its transactional store edit. Before
+classification begins, Core writes an immutable, private selection record in
+`owner-native-required/`. A positive verdict cannot exist only in memory if
+the main store save fails. That record survives a restart and requires fresh
+authority; it grants none. A completed definitive negative removes its own
+provisional record. An interrupted classification conservatively waits for
+verification, even when its sender might eventually prove to be an ordinary
+peer. A transient verification failure waits without submitting either route.
+Successful pin persistence removes the sidecar; a complete authenticated queue
+snapshot can retire pre-read sidecars confirmed absent.
 Recipient removal and confirmed absence from a complete authenticated pending
 queue retire pins using monotone hashed keys, so stale writers cannot revive
 them. Expired aliases, explicit alias removal and displaced registrations
-retire their scopes in the same save. Re-enrollment of a retired immutable
+retire their scopes in the same save. Scope retirement preserves unacknowledged
+terminal outcomes until acknowledgement or confirmed queue absence. Re-enrollment of a retired immutable
 recipient gets a fresh local instance nonce; old-instance pins remain
 retired without blocking new input. This nonce grants no sender authority.
 Only pins captured before that queue read are considered. Completeness
-uses the raw server row count, so malformed rows cannot turn a full page
-into an apparently complete snapshot.
+uses the raw server row count and unique raw delivery IDs. An undecodable
+row with an ID remains pending for cleanup; an unknown or duplicate ID makes
+absence unprovable. Complete delivery ordering also requires every row to
+decode. Malformed rows cannot turn a full or short page into evidence that
+unknown work disappeared.
 
 Existing mobile receipts are observed before new authority is requested.
 Native continuation keeps its existing exact-turn settlement lane and

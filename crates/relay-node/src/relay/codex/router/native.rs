@@ -478,9 +478,16 @@ impl CodexRouter {
         if let Err(outcome) = admit.check() {
             if matches!(
                 &outcome,
-                InjectOutcome::Waiting(_) | InjectOutcome::Retry(_)
+                InjectOutcome::Waiting(_)
+                    | InjectOutcome::WaitingForTurn(_)
+                    | InjectOutcome::Retry(_)
             ) {
-                return Ok(outcome);
+                return journal::edit(path, |store| {
+                    let entry = store
+                        .entry(key, id)
+                        .ok_or("The native Codex receipt disappeared.")?;
+                    Ok(self::outcome(&entry.state).unwrap_or(outcome))
+                });
             }
             return self.cancel_unsent_native(path, key, id);
         }
@@ -548,8 +555,11 @@ impl CodexRouter {
             self.routes.native_window(thread, text, id, owner, admit)
         };
         if result == Ok(false) {
-            if let Some(waiting @ (InjectOutcome::Waiting(_) | InjectOutcome::Retry(_))) =
-                denied.into_inner().unwrap()
+            if let Some(
+                waiting @ (InjectOutcome::Waiting(_)
+                | InjectOutcome::WaitingForTurn(_)
+                | InjectOutcome::Retry(_)),
+            ) = denied.into_inner().unwrap()
             {
                 let state = self.save_native(path, key, id, State::Unsent)?;
                 return Ok(outcome(&state).unwrap_or(waiting));

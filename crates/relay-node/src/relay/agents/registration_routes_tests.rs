@@ -401,3 +401,38 @@ mod cli_login {
         }
     }
 }
+
+#[tokio::test]
+async fn new_registration_returns_the_persisted_native_instance_generation() {
+    let (_directory, failures, _fake, core, _temp) = activate(None).await;
+    assert!(failures.is_empty());
+    core.store
+        .update(|store| {
+            store
+                .retired_owner_inputs
+                .get_or_insert_with(Default::default)
+                .insert("recipient-v2:legacy-history".into());
+        })
+        .unwrap();
+    let workspace = core.workspace().unwrap();
+    let returned = core
+        .create_registration(
+            &OpenGrok::row(),
+            "round3-persisted-generation",
+            None,
+            false,
+            false,
+            &workspace,
+            Some(REFERENCE.into()),
+        )
+        .await
+        .unwrap();
+    let saved = core
+        .store
+        .read(|store| store.registration_named(&returned.name).unwrap().clone());
+    assert!(returned.owner_input_generation.is_some());
+    assert_eq!(
+        returned.owner_input_generation,
+        saved.owner_input_generation
+    );
+}

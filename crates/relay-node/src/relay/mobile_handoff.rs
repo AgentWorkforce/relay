@@ -472,13 +472,13 @@ impl Core {
         let result = journal::edit(&self.config.app_data_dir, |queue| {
             let key = binding.scope.clone();
             let before = (queue.status(&key), queue.notice(&key));
-            queue.prune(|id| self.store.read(|store| store.was_handled(id)));
             let now = crate::relay::state::now_ms();
             if let Some(authority) = &authority {
                 if let Err(failure) = authority.check(self, registration) {
                     return Ok(Err(failure.outcome()));
                 }
             }
+            queue.prune(|id| self.store.read(|store| store.was_handled(id)));
             let new = !queue.contains_delivery(&delivery.id);
             let outcome = queue.enqueue_from(binding, &delivery.id, text, !owner_only, now)?;
             let changed = before != (queue.status(&key), queue.notice(&key));

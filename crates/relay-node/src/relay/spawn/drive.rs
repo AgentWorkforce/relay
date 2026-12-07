@@ -1101,13 +1101,54 @@ impl Core {
 
     /// Whether `delivery` selects owner-native input (the owner or an
     /// account-attested owner bot), including a pinned selection on retry.
+    pub(crate) async fn owner_native_selection(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> Result<crate::relay::owner_input::NativeSelection, crate::relay::owner_input::Failure>
+    {
+        use crate::relay::owner_input::{Failure, NativeSelection};
+        if !direct_from(delivery, delivery.sender_id.as_deref()) {
+            return Ok(NativeSelection::Peer);
+        }
+        if self.native_input_selected(registration, delivery) {
+            return Ok(NativeSelection::Required);
+        }
+        let pending = self.begin_native_verification(registration, delivery)?;
+        let result = self
+            .native_input_authority_checked_selected(registration, delivery, false)
+            .await;
+        match result {
+            Ok(_) => Ok(NativeSelection::Verified),
+            Err(Failure::Waiting(reason)) => {
+                self.abandon_native_verification(&pending)?;
+                Err(Failure::Waiting(reason))
+            }
+            Err(Failure::Refused(_)) => {
+                self.abandon_native_verification(&pending)?;
+                self.store
+                    .reload()
+                    .map_err(|_| Failure::Waiting("Waiting for the latest native selections."))?;
+                if self.native_input_selected(registration, delivery) {
+                    Err(Failure::Waiting(
+                        "Waiting to reverify concurrent native selection.",
+                    ))
+                } else {
+                    Ok(NativeSelection::Peer)
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) async fn owner_native_turn(
         &self,
         registration: &Registration,
         delivery: &Delivery,
     ) -> bool {
-        self.native_input_selected(registration, delivery)
-            || self.verified_native_input(registration, delivery).await
+        self.owner_native_selection(registration, delivery)
+            .await
+            .is_ok_and(|selected| selected != crate::relay::owner_input::NativeSelection::Peer)
     }
 
     /// Sender trust is independent of the availability of a native route.
@@ -1137,6 +1178,20 @@ impl Core {
         &self,
         registration: &Registration,
         delivery: &Delivery,
+    ) -> Result<crate::relay::owner_input::Authority, crate::relay::owner_input::Failure> {
+        self.native_input_authority_checked_selected(
+            registration,
+            delivery,
+            self.native_input_selected(registration, delivery),
+        )
+        .await
+    }
+
+    async fn native_input_authority_checked_selected(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+        selected: bool,
     ) -> Result<crate::relay::owner_input::Authority, crate::relay::owner_input::Failure> {
         use crate::relay::owner_input::Failure::{Refused, Waiting};
         if !direct_from(delivery, delivery.sender_id.as_deref()) {
@@ -1190,7 +1245,7 @@ impl Core {
             .await
             .map_err(|_| Waiting("Waiting for the owner-bot input verdict."))?
             .ok_or_else(|| {
-                if self.native_input_selected(registration, delivery) {
+                if selected {
                     Waiting("Waiting to reverify the selected owner-bot input.")
                 } else {
                     Refused("This sender has no verified owner-bot binding.")

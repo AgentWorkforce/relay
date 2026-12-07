@@ -143,22 +143,41 @@ pub fn send_checked(
     admit.check().map_err(SendError::Admission)?;
     let start = Instant::now() + WRITE_WAIT;
     let bytes = format!("{line}\n").into_bytes();
-    match crate::relay::spawn::launch::write_input(fifo, &bytes, start, start + FINISH_WAIT) {
+    match crate::relay::spawn::launch::write_input_checked(
+        fifo,
+        &bytes,
+        start,
+        start + FINISH_WAIT,
+        admit,
+    ) {
         None => Err(SendError::Closed),
         Some(Ok(())) => Ok(()),
+        Some(Err(crate::platform::pipe::CheckedWriteError::Admission(outcome))) => {
+            Err(SendError::Admission(outcome))
+        }
         // Still in the writer's hands: Claude may read it whole later, so
         // it is never written again (`DeadlineWriter::write_counted`).
-        Some(Err(shortfall)) if shortfall.in_doubt => Err(SendError::Partial(format!(
-            "{}; the line may still arrive",
-            shortfall.error
-        ))),
-        Some(Err(shortfall)) if shortfall.written == 0 && closed_pipe(&shortfall.error) => {
+        Some(Err(crate::platform::pipe::CheckedWriteError::Write(shortfall)))
+            if shortfall.in_doubt =>
+        {
+            Err(SendError::Partial(format!(
+                "{}; the line may still arrive",
+                shortfall.error
+            )))
+        }
+        Some(Err(crate::platform::pipe::CheckedWriteError::Write(shortfall)))
+            if shortfall.written == 0 && closed_pipe(&shortfall.error) =>
+        {
             Err(SendError::Closed)
         }
-        Some(Err(shortfall)) if shortfall.written == 0 => {
+        Some(Err(crate::platform::pipe::CheckedWriteError::Write(shortfall)))
+            if shortfall.written == 0 =>
+        {
             Err(SendError::NotWritten(shortfall.error.to_string()))
         }
-        Some(Err(shortfall)) => Err(SendError::Partial(shortfall.error.to_string())),
+        Some(Err(crate::platform::pipe::CheckedWriteError::Write(shortfall))) => {
+            Err(SendError::Partial(shortfall.error.to_string()))
+        }
     }
 }
 

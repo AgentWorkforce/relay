@@ -101,14 +101,32 @@ pub fn send_to_spawned(
 /// the turn so its approval requests can be answered (`drive`), until the
 /// turn completes or `ended` says it is over.
 pub fn send_spawned(
-    mut stream: Box<dyn ProxyStream>,
+    stream: Box<dyn ProxyStream>,
     (claim, ended): (drive::Claim, drive::Ended),
     (text, message_id): (&str, &str),
     hide: Hide,
     timeout: Duration,
 ) -> Result<bool, TurnError> {
+    send_spawned_checked(
+        stream,
+        (claim, ended),
+        (text, message_id),
+        hide,
+        timeout,
+        None,
+    )
+}
+
+pub(crate) fn send_spawned_checked(
+    mut stream: Box<dyn ProxyStream>,
+    (claim, ended): (drive::Claim, drive::Ended),
+    (text, message_id): (&str, &str),
+    hide: Hide,
+    timeout: Duration,
+    admit: Option<&dyn Fn() -> Result<(), TurnError>>,
+) -> Result<bool, TurnError> {
     let thread = claim.thread().to_string();
-    let (result, state) = send_with_state(
+    let (result, state) = send_with_state_checked(
         stream.as_mut(),
         &thread,
         text,
@@ -117,6 +135,7 @@ pub fn send_spawned(
         timeout,
         TurnSpeed::Inherit,
         None,
+        admit,
     );
     if let (Ok(true) | Err(TurnError::InDoubt(_)), Some(state)) = (&result, state) {
         drive::start(stream, state, claim, ended);
@@ -150,6 +169,30 @@ fn send_with_state(
     speed: TurnSpeed,
     accepted: Option<&dyn Fn(super::super::TurnReceipt)>,
 ) -> (Result<bool, TurnError>, Option<ClientState>) {
+    send_with_state_checked(
+        stream,
+        thread,
+        text,
+        message_id,
+        (hide, resume),
+        timeout,
+        speed,
+        accepted,
+        None,
+    )
+}
+
+fn send_with_state_checked(
+    stream: &mut dyn ProxyStream,
+    thread: &str,
+    text: &str,
+    message_id: &str,
+    (hide, resume): (Hide, bool),
+    timeout: Duration,
+    speed: TurnSpeed,
+    accepted: Option<&dyn Fn(super::super::TurnReceipt)>,
+    admit: Option<&dyn Fn() -> Result<(), TurnError>>,
+) -> (Result<bool, TurnError>, Option<ClientState>) {
     let deadline = Instant::now() + timeout;
     let Ok(mut client) = Client::open(stream, deadline) else {
         return (Ok(false), None);
@@ -172,6 +215,11 @@ fn send_with_state(
         Ok(None) => return (Ok(false), None),
         Err(error) => return (Err(error), None),
     };
+    if let Some(admit) = admit {
+        if let Err(outcome) = admit() {
+            return (Err(outcome), None);
+        }
+    }
     let compact = hide != Hide::Never;
     let Some((input, injected)) = turn_input(&mut client, &thread, text, message_id, compact)
     else {
@@ -179,6 +227,11 @@ fn send_with_state(
     };
     if hide == Hide::Only && !injected {
         return (Ok(false), None);
+    }
+    if let Some(admit) = admit {
+        if let Err(outcome) = admit() {
+            return (Err(outcome), None);
+        }
     }
     let result = start_turn(
         &mut client,

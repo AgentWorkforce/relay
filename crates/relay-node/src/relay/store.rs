@@ -1443,6 +1443,12 @@ impl Store {
 
     /// Replaces a registration in place, by name.
     pub fn update(&mut self, mut registration: Registration) {
+        let prior = self
+            .registrations
+            .iter()
+            .filter(|r| r.name == registration.name)
+            .cloned()
+            .collect::<Vec<_>>();
         if let Some(existing) = self
             .registrations
             .iter_mut()
@@ -1454,6 +1460,7 @@ impl Store {
             );
             *existing = registration;
         }
+        self.retire_displaced_owner_input_registrations(&prior);
     }
 
     pub fn remove(&mut self, name: &str) {

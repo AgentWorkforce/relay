@@ -413,6 +413,9 @@ impl SpawnFacet for ClaudeAdapter {
             .then(|| self.deliver_native(&target.id, message))
     }
 
+    fn owner_native_supported(&self, target: &Target) -> bool {
+        self.owns(target)
+    }
     fn deliver_checked(
         &self,
         target: &Target,

@@ -1387,13 +1387,17 @@ impl Core {
             })
             .cloned()
             .collect();
+        let native_fences_before_read = self.native_fence_snapshot(&registration);
         let started = Instant::now();
         let result =
             client::deliveries_up_to(&registration.base_url, &token, client::QUEUE_PAGE).await;
         self.observe_relaycast_result(&workspace, &result);
         match result {
             Ok(page) => {
-                let full = page.raw_count >= client::QUEUE_PAGE as usize;
+                let complete_ids = page.complete_ids(client::QUEUE_PAGE);
+                let complete_order = page.complete_order(client::QUEUE_PAGE);
+                let full = !complete_order;
+                let raw_ids = page.raw_ids;
                 let deliveries = page.items;
                 self.credit_queue_read_if_current(
                     &registration,
@@ -1404,11 +1408,13 @@ impl Core {
                 );
                 self.set_queue_error(name, None);
                 // What left the queue (settled, expired) is not tried again.
-                let queued: HashSet<&str> = deliveries.iter().map(|d| d.id.as_str()).collect();
-                match self
-                    .claude_delivery
-                    .reconcile_queue(&held_before_read, &queued)
-                {
+                let queued: HashSet<&str> = raw_ids.iter().map(String::as_str).collect();
+                match if complete_ids {
+                    self.claude_delivery
+                        .reconcile_queue(&held_before_read, &queued)
+                } else {
+                    Ok(false)
+                } {
                     Ok(true) => self.hub.invalidated(Listing::Activity),
                     Ok(false) => {}
                     Err(error) => self.set_queue_error(
@@ -1418,7 +1424,8 @@ impl Core {
                         )),
                     ),
                 }
-                if !full {
+                if complete_ids {
+                    self.reconcile_native_fences(&native_fences_before_read, &queued);
                     // Release failed-save retry fences only for pre-read
                     // selections confirmed absent by this complete snapshot.
                     let mut unsaved = self.owner_input_unsaved.lock().unwrap();
@@ -1440,12 +1447,10 @@ impl Core {
                         .store
                         .update(|store| store.retire_owner_inputs(&retired));
                 }
-                self.keep_queued(name, &queued, !full);
-                self.handle_pending(&deliveries, &registration).await;
-                return Some(QueueRead {
-                    ids: deliveries.into_iter().map(|d| d.id).collect(),
-                    full,
-                });
+                self.keep_queued(name, &queued, complete_ids);
+                self.handle_pending(&deliveries, &registration, complete_order)
+                    .await;
+                return Some(QueueRead { ids: raw_ids, full });
             }
             // A gate agent's token expired or was revoked: it registers
             // again, once, and its queue is read with the new token.
