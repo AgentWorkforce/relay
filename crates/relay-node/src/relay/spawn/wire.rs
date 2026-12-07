@@ -868,6 +868,7 @@ mod tests {
                 "spawn:muse",
                 "spawn:devin",
                 "spawn:droid",
+                "spawn:agy",
                 "release",
                 "relay:spawn-error-details-v1",
                 "relay:spawn-approval-profile:v1",

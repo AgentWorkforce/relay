@@ -24,7 +24,7 @@ mod settings;
 #[cfg(test)]
 mod tests;
 
-pub use delivery::send;
+pub use delivery::{claim_input, release_input, send, InputClaim};
 pub use proof::Host;
 pub use receipts::final_answer;
 pub use sessions::{discover, hook_answer, session};

@@ -73,3 +73,35 @@ pub fn send(
         "Waiting for this Antigravity conversation's next invocation or waiting stop hook.".into(),
     )
 }
+
+/// A message of a conversation claimed for the conversation's own input (a
+/// spawned `agy`'s stream-json stdin, `harness::agy`) before it is written
+/// there, so no hook of that conversation hands it over as well.
+pub struct InputClaim {
+    claim_id: String,
+    probe: crate::relay::codex::turn_hook::ProbeClaim,
+}
+
+/// Claims `message_id` of conversation `sid` for its own input, as
+/// `send` keys it. `Err(Taken::Hook)` when a hook already took it, whose
+/// route then answers for it; `Err(Taken::Unrecorded)` when the claim could
+/// not be written, so nothing may hand it over yet.
+pub fn claim_input(
+    config: &AntigravityConfig,
+    sid: &str,
+    message_id: &str,
+) -> Result<InputClaim, crate::relay::codex::turn_hook::Taken> {
+    use crate::relay::codex::turn_hook::Taken;
+    if config.prepare().is_err() {
+        return Err(Taken::Unrecorded);
+    }
+    let claim_id = format!("{sid}:{message_id}");
+    let probe = config.inbox.claim_elsewhere(&claim_id)?;
+    Ok(InputClaim { claim_id, probe })
+}
+
+/// Gives back a claim whose message was never written, so a later attempt
+/// may take any route again.
+pub fn release_input(config: &AntigravityConfig, claim: &InputClaim) {
+    let _ = config.inbox.release_probe(&claim.claim_id, &claim.probe);
+}

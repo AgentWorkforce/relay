@@ -16,6 +16,7 @@
 //! else names harnesses. The apps render the per-harness settings from the
 //! descriptors the core publishes (`SpawnStatus::harness_descriptors`).
 
+pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod devin;
@@ -56,6 +57,7 @@ static BUILTINS: &[Builtin] = &[
     muse::BUILTIN,
     devin::BUILTIN,
     droid::BUILTIN,
+    agy::BUILTIN,
 ];
 
 /// A harness by its stable id, as Relaycast and the settings name it: only
@@ -172,6 +174,10 @@ pub struct HarnessContext {
     /// `systemd-run`, where a systemd user manager runs this user's
     /// services (`spawn::launch::systemd_run`).
     pub systemd_run: Option<PathBuf>,
+    /// The core's Antigravity hook inbox, which a spawned `agy` claims each
+    /// message from before writing it to its input (`agy`); `None` where
+    /// nothing delivers through Antigravity's hooks.
+    pub antigravity: Option<crate::relay::antigravity::AntigravityConfig>,
 }
 
 impl HarnessContext {
@@ -191,6 +197,7 @@ impl HarnessContext {
             uid: crate::relay::peer::current_uid(),
             environment: None,
             systemd_run: crate::relay::spawn::launch::systemd_run(&lookup, &|path| path.exists()),
+            antigravity: None,
         }
     }
 
@@ -430,7 +437,8 @@ mod tests {
                 grok::ID,
                 muse::ID,
                 devin::ID,
-                droid::ID
+                droid::ID,
+                agy::ID
             ]
         );
         assert_eq!(HarnessId::from_name("codex"), Some(codex::ID));
@@ -440,6 +448,9 @@ mod tests {
         assert_eq!(opencode::ID.label(), "OpenCode");
         assert_eq!(HarnessId::from_name("grok"), Some(grok::ID));
         assert_eq!(grok::ID.capability(), "spawn:grok");
+        assert_eq!(HarnessId::from_name("agy"), Some(agy::ID));
+        assert_eq!(agy::ID.capability(), "spawn:agy");
+        assert_eq!(agy::ID.label(), "Antigravity CLI");
         assert_eq!(HarnessId::from_name("Codex"), None);
         assert_eq!(HarnessId::from_name("aider"), None);
         assert_eq!(codex::ID.capability(), "spawn:codex");
@@ -497,6 +508,8 @@ mod tests {
                 {"id": "devin", "label": "Devin", "billing": true,
                  "full_access": {"detail": "Spawned Devin uses dangerous permission mode. Off uses accept-edits and permits only the private Agent Relay send tool; other approval requests are refused.", "default_on": false}},
                 {"id": "droid", "label": "Factory Droid", "billing": true},
+                {"id": "agy", "label": "Antigravity CLI", "billing": true,
+                 "full_access": {"detail": "Spawned agy runs with --dangerously-skip-permissions. Off uses its accept-edits mode, which lets it edit files; anything else that would ask for approval cannot be answered remotely.", "default_on": true}},
             ])
         );
     }
@@ -531,6 +544,8 @@ mod tests {
         assert_eq!(owner(SessionKind::Grok), Some(grok::ID));
         assert_eq!(owner(SessionKind::GrokOpen), None);
         assert_eq!(owner(SessionKind::MuseOpen), Some(muse::ID));
+        // Antigravity chats are agy's only once it started them.
+        assert_eq!(owner(SessionKind::Antigravity), None);
         assert!(registry
             .spawner_of(&Target::new(SessionKind::Devin, "d"))
             .is_none());
