@@ -419,6 +419,17 @@ fn existing_socket(
                     let core = pid
                         .map(|pid| processes.command_line(pid))
                         .unwrap_or_default();
+                    // An older core has no local-state route. If its runtime
+                    // socket hides the data path and the peer command line is
+                    // unavailable, do not allocate a second guest by guessing.
+                    let opaque_runtime = legacy
+                        .parent()
+                        .and_then(Path::file_name)
+                        .is_some_and(|name| name.to_string_lossy().starts_with("agent-relay"));
+                    ensure!(
+                        !opaque_runtime || !core.arguments.is_empty(),
+                        SafeError("Agent Relay Desktop has a Connect session at an unknown data path. Update Desktop or retry from its session; no new join was started.".into())
+                    );
                     let data = legacy_data_dir(&legacy, home, env, &core);
                     if has_connect_state(&data, &id)? {
                         return Ok(Some(legacy));
@@ -1251,6 +1262,50 @@ mod tests {
             .unwrap(),
             Some(desktop)
         );
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn old_desktop_with_unknown_runtime_data_path_does_not_allocate_a_guest() {
+        use std::os::unix::net::UnixListener;
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let env = |_: &str| None;
+        let desktop = home.path().join("runtime/agent-relay/relay.sock");
+        fs::create_dir_all(desktop.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&desktop).unwrap();
+        platform::fs::set_mode(&desktop, 0o600).unwrap();
+        let pointers = crate::relay::outbound::pointer_directory(home.path());
+        fs::create_dir_all(&pointers).unwrap();
+        fs::write(
+            pointers.join("relay-socket"),
+            desktop.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        let server = std::thread::spawn(move || {
+            answer_gets(
+                listener,
+                [
+                    (
+                        "/connect/local-state",
+                        "404 Not Found",
+                        json!({"ok":false,"error":{"code":"not_found"}}),
+                    ),
+                    (
+                        "/whoami",
+                        "200 OK",
+                        json!({"ok":true,"data":{"session_id":"session"}}),
+                    ),
+                ],
+            );
+        });
+        let failure = existing_socket(
+            home.path(),
+            &env,
+            &crate::relay::process::FakeProcesses::default(),
+        )
+        .unwrap_err();
+        assert!(failure.to_string().contains("unknown data path"));
         server.join().unwrap();
     }
 
