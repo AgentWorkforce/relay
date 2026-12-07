@@ -52,7 +52,7 @@ pub(super) fn identify_on(
     if runtime != host {
         return None;
     }
-    let held = proof::held(config, table, host.pid, uid);
+    let held = proof::attributable(config, table, host.pid, uid);
     if held.is_empty() {
         return None;
     }
@@ -82,7 +82,7 @@ pub(super) fn identify_on(
     let chosen = matches.into_iter().next()?;
     let still_same = table.process(host.pid) == Some(host)
         && table.process(child.pid) == Some(child)
-        && proof::held(config, table, host.pid, uid)
+        && proof::attributable(config, table, host.pid, uid)
             .iter()
             .any(|sid| sid == &chosen);
     still_same.then_some(chosen)

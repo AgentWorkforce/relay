@@ -326,7 +326,9 @@ fn recorded_sids(config: &AntigravityConfig) -> Option<Vec<String>> {
 /// A conversation is live while a running runtime holds it (`proof::held`).
 ///
 /// The desktop app's `language_server` holds `<conversations>/<uuid>.db`
-/// open only while a turn runs, so a desktop conversation is also live while
+/// open only while a turn runs. From 2.38 it also holds the conversation's
+/// presence lock while it is open, which `proof::held` counts; for earlier
+/// versions, which keep no lock, a desktop conversation is also live while
 /// its hook record names a desktop runtime that is still running (same pid
 /// and start time) and its database is still on disk. That keeps an open
 /// conversation live between turns. It ends when Antigravity quits (the
