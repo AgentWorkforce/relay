@@ -54,6 +54,14 @@ fn parse_summary_timestamp_ms(raw: &str) -> Option<i64> {
         .map(|dt| dt.timestamp_millis())
 }
 
+/// Whether `read_record` failed because the record is not valid JSON, as
+/// opposed to the file not being readable (which can also be `InvalidData`).
+pub(super) fn malformed(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.is::<serde_json::Error>())
+}
+
 fn read_record(config: &AntigravityConfig, sid: &str) -> io::Result<Option<Record>> {
     if !is_uuid(sid) {
         return Ok(None);
@@ -383,7 +391,8 @@ fn live_entries(config: &AntigravityConfig, table: &dyn ProcessTable, uid: u32) 
             Ok(Some(record)) => record,
             // Removed since the folder was listed, or not a record at all.
             Ok(None) => continue,
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => continue,
+            Err(error) if malformed(&error) => continue,
+            // An unreadable record fails closed, like an unreadable folder.
             Err(_) => return None,
         };
         let Some(runtime) = desktops
