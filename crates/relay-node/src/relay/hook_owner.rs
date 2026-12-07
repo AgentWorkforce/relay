@@ -101,9 +101,45 @@ pub fn same_build(command: &str, ours: &str, body_matches: impl Fn(&str) -> bool
     let (mine, my_socket, _) = parse(ours);
     body_matches(body)
         && match (&theirs, &mine) {
-            (Owner::Socket(_), Owner::Profile(_)) => their_socket == my_socket,
+            // Compared as paths, not as written: a hook from a release that
+            // quoted an apostrophe as `'\''` names the same socket as one
+            // quoted `'"'"'` now, and stays this profile's to replace or
+            // take out.
+            (Owner::Socket(_), Owner::Profile(_)) => {
+                their_socket.map(unquoted) == my_socket.map(unquoted)
+            }
             _ => theirs == mine,
         }
+}
+
+/// The path a hook's socket word names, its shell quoting read: single
+/// quotes, double quotes and backslash escapes, as `quoted` and earlier
+/// releases wrote them.
+#[cfg(not(windows))]
+fn unquoted(word: &str) -> String {
+    let mut path = String::new();
+    let mut chars = word.chars();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(open), c) if c == open => quote = None,
+            (None, '\\') => path.extend(chars.next()),
+            (Some('"'), '\\') => match chars.next() {
+                Some(next @ ('$' | '`' | '"' | '\\')) => path.push(next),
+                Some(next) => path.extend(['\\', next]),
+                None => path.push('\\'),
+            },
+            (_, c) => path.push(c),
+        }
+    }
+    path
+}
+
+/// The path a hook's socket word names: `quoted` writes it in double quotes.
+#[cfg(windows)]
+fn unquoted(word: &str) -> String {
+    word.trim_matches('"').to_string()
 }
 
 /// This build's own On/Off choice for one of its hooks, kept in its data
@@ -268,6 +304,35 @@ mod tests {
         );
         assert!(!same_build(&legacy, &elsewhere, ends));
         assert!(!same_build(&legacy, &format!("/p {SUB}"), ends));
+    }
+
+    // Review on #2382: an apostrophe in a socket path is now quoted `'"'"'`
+    // where earlier releases wrote `'\''`. A legacy hook written that way
+    // still names this profile's socket, so it is still the profile's to
+    // replace or take out at Off; one naming another socket is not.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_legacy_hook_quoted_the_old_way_is_still_the_profiles() {
+        let socket = Path::new("/run/user/1000/o'brien/relay.sock");
+        let legacy = format!("/p {SUB} --socket '/run/user/1000/o'\\''brien/relay.sock'");
+        let ours = command("/p", SUB, &Build::Profile("acme".into()), socket);
+        assert!(
+            ours.contains(r#"'/run/user/1000/o'"'"'brien/relay.sock'"#),
+            "{ours}"
+        );
+        assert!(same_build(&legacy, &ours, ends));
+        let other = format!("/p {SUB} --socket '/run/user/1000/o'\\''neil/relay.sock'");
+        assert!(!same_build(&other, &ours, ends));
+        for (word, path) in [
+            ("'/a b'", "/a b"),
+            ("'/o'\\''b'", "/o'b"),
+            (r#"'/o'"'"'b'"#, "/o'b"),
+            (r#""/o'b""#, "/o'b"),
+            (r"/a\ b", "/a b"),
+            (r#""/a\"b\x""#, r#"/a"b\x"#),
+        ] {
+            assert_eq!(unquoted(word), path, "{word}");
+        }
     }
 
     #[test]

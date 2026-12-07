@@ -782,7 +782,7 @@ mod tests {
         );
     }
 
-    // A Codex worker's send quoted with `'\\''` ran inside Codex's sandbox:
+    // A Codex worker's send quoted with `'\''` ran inside Codex's sandbox:
     // Codex cannot read that escape literally, so no Agent Relay rule
     // matched, the socket refused the command and the worker reported Agent
     // Relay as unavailable. A socket path with an apostrophe in it put the

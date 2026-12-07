@@ -318,8 +318,13 @@ mod tests {
             shell_quote(r#"It's marked "ready" for $HOME `now`!"#),
             r#"'It'"'"'s marked "ready" for $HOME `now`!'"#
         );
-        for value in ["it's", r#"it's "x""#, "a'b'c", "'"] {
-            assert!(!shell_quote(value).contains('\\'), "{value}");
+        for (value, quoted) in [
+            ("it's", r#"'it'"'"'s'"#),
+            (r#"it's "x""#, r#"'it'"'"'s "x"'"#),
+            ("a'b'c", r#"'a'"'"'b'"'"'c'"#),
+            ("'", r#"''"'"''"#),
+        ] {
+            assert_eq!(shell_quote(value), quoted, "{value}");
         }
     }
 }

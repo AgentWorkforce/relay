@@ -226,7 +226,8 @@ fn connect_error(error: &std::io::Error, method: &str, path: &str, timeout: Dura
     } else if error.kind() == std::io::ErrorKind::PermissionDenied {
         SafeError(format!(
             "Access to Agent Relay's session socket was refused; the core may still be running. \
-An agent's sandbox refuses it this way. {}",
+Either the agent's sandbox refused the command, or the socket belongs to another user. In a \
+sandbox: {}",
             crate::relay::hosted_mcp::QUOTING_RULE
         ))
     } else {

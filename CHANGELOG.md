@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `agent-relay-node`: a Codex session can send a message that contains an apostrophe. Escaped as `'\''`, such a send ran inside Codex's sandbox, which refused the session socket, and the session reported Agent Relay as unavailable. Codex is now told to write an apostrophe as `'"'"'`, which keeps any message exactly as written, and hint commands quote a path with an apostrophe the same way. A socket that refuses access is now reported as refused, not as unavailable.
+- `agent-relay-node`: Codex sessions can send messages containing an apostrophe, instead of reporting Agent Relay as unavailable. A session socket that refuses access is reported as refused.
 - `agent-relay-node`: on Windows, Claude Code's identity hook and the local `whoami` command can identify callers while Desktop is scanning for sessions.
 - `agent-relay-node`: on Windows, Relay can identify the Claude Code chat behind a Git Bash tool call when the exited shell's process object is still held open.
 - `agent-relay-node connect`: guest join works while Agent Relay Desktop is running; `connect status` finds the temporary Connect core, and Desktop starting does not close an active room. The temporary core uses private socket and state paths.
