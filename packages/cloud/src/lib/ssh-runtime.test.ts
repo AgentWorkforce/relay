@@ -269,10 +269,11 @@ describe('createAskpassScript', () => {
       events.push(`icacls ${grant}`);
       return '';
     });
-    const originalWrite = fs.writeFileSync.bind(fs);
-    const write = vi.spyOn(fs, 'writeFileSync').mockImplementation((file, data, options) => {
-      events.push(`write ${path.basename(String(file))}`);
-      return originalWrite(file, data, options);
+    const pathWrite = vi.spyOn(fs, 'writeFileSync');
+    const originalWrite = fs.writeSync.bind(fs);
+    const write = vi.spyOn(fs, 'writeSync').mockImplementation((fd, data, position, encoding) => {
+      events.push('write');
+      return originalWrite(fd, data, position, encoding);
     });
     let program: string | undefined;
     try {
@@ -282,14 +283,14 @@ describe('createAskpassScript', () => {
       expect(events[1]).toBe('icacls *S-1-5-21-1-1001:(OI)(CI)F');
       expect(events).toContain('icacls *S-1-5-21-1-1001:(F)');
       const jsGrant = events.indexOf('icacls *S-1-5-21-1-1001:(F)');
-      const jsWrite = events.indexOf('write askpass.js');
+      const jsWrite = events.indexOf('write');
       expect(jsGrant).toBeGreaterThan(events.indexOf('icacls *S-1-5-21-1-1001:(OI)(CI)F'));
       expect(jsWrite).toBeGreaterThan(jsGrant);
-      expect(String(write.mock.calls.find((call) => String(call[0]).endsWith('askpass.js'))?.[1])).toContain(
-        'secret-password'
-      );
+      expect(String(write.mock.calls[0]?.[1])).toContain('secret-password');
+      expect(pathWrite).not.toHaveBeenCalled();
     } finally {
       exec.mockRestore();
+      pathWrite.mockRestore();
       write.mockRestore();
       if (descriptor) Object.defineProperty(process, 'platform', descriptor);
       if (program) cleanupAskpassScript(program);
@@ -301,10 +302,14 @@ describe('createAskpassScript', () => {
     const write = vi.spyOn(fs, 'writeFileSync').mockImplementation(() => {
       throw new Error('disk full');
     });
+    const writeFd = vi.spyOn(fs, 'writeSync').mockImplementation(() => {
+      throw new Error('disk full');
+    });
     try {
       expect(() => createAskpassScript('secret-password')).toThrow(/disk full/);
     } finally {
       write.mockRestore();
+      writeFd.mockRestore();
     }
     const leftover = fs
       .readdirSync(tmpdir())

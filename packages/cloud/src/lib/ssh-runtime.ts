@@ -206,12 +206,16 @@ export function createAskpassScript(password: string): string {
       const filePath = path.join(dir, file.name);
       const mode = file.name.endsWith('.js') ? 0o600 : 0o700;
       if (windowsSid) {
-        // Create the empty file, lock it, then write the password. 'wx' still refuses a replacement.
+        // One exclusive descriptor. Writing the path again after this open is a
+        // race, and a path write does not carry the private mode.
         const fd = fs.openSync(filePath, 'wx', 0o600);
-        fs.closeSync(fd);
-        fs.chmodSync(filePath, mode);
-        grantCurrentUserOnly(filePath, windowsSid, false);
-        fs.writeFileSync(filePath, file.contents);
+        try {
+          fs.fchmodSync(fd, mode);
+          grantCurrentUserOnly(filePath, windowsSid, false);
+          fs.writeSync(fd, file.contents);
+        } finally {
+          fs.closeSync(fd);
+        }
       } else {
         // 'wx' fails if the name already exists, so a replacement cannot receive the password.
         fs.writeFileSync(filePath, file.contents, { mode: 0o600, flag: 'wx' });
