@@ -994,7 +994,8 @@ async fn a_leaders_copy_that_fails_never_blocks_or_repeats_the_owners() {
     f.server
         .set_api_error("POST /v1/dm to=lead", Some((500, "unavailable")));
     const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd016";
-    let registration = f.spawned("codex", THREAD);
+    let mut registration = f.spawned("codex", THREAD);
+    registration.spawn.as_mut().unwrap().requester = None;
     let notice = codex_request(THREAD, 441);
     f.core
         .forward_to_owner(&registration, &f.token(), &notice)
@@ -1035,12 +1036,10 @@ async fn a_request_that_is_not_approvable_is_never_sent_to_a_leader() {
     f.core.forward_request(&claude, &f.token(), &notice).await;
     let dms = f.approval_dms();
     let to: Vec<&str> = dms.iter().map(|(to, _, _)| to.as_str()).collect();
-    // Not approvable: a dialog is the owner's to answer, so the owner keeps
-    // a copy beside the spawning agent's (which may only deny it).
-    assert_eq!(to, ["owner", "grokbot"]);
+    assert_eq!(to, ["owner"]);
     assert_eq!(
         dms[0].1,
-        crate::relay::spawn::drive::claude::approval_text_for("c1", &notice, Some("grokbot"))
+        crate::relay::spawn::drive::claude::approval_text_for("c1", &notice, None)
     );
     assert!(!dms[0].1.contains("leader"));
     requests::forget(SESSION);
@@ -2081,48 +2080,47 @@ async fn the_conversation_that_carried_the_reply_decides() {
     assert!(settled(f.core.owner_reply(&registration, &private).await).ends_with("Answered"));
 }
 
-// A session whose spawning agent may answer sends its approval DM to that
-// agent only, never the signed-in person; with requester approvals off the
-// owner is the one sent it, as before.
 #[tokio::test]
-async fn the_owner_is_dmed_only_when_the_spawning_agent_may_not_answer() {
+async fn a_known_requester_receives_full_access_approvals_when_allowed() {
     let f = fixture().await;
     const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd0f1";
-    let registration = f.spawned("codex", THREAD);
+    let mut registration = f.spawned("codex", THREAD);
+    registration.spawn.as_mut().unwrap().approval_profile =
+        Some(crate::relay::spawn::wire::ApprovalProfile::FullAccess);
 
-    // Requester approvals on (the default): the spawner only.
-    f.set(None, None, None);
-    let notice = codex_request(THREAD, 901);
+    let first = codex_request(THREAD, 901);
     f.core
-        .forward_to_owner(&registration, &f.token(), &notice)
+        .forward_to_owner(&registration, &f.token(), &first)
         .await;
-    let to: Vec<String> = f.approval_dms().into_iter().map(|(to, _, _)| to).collect();
-    assert_eq!(to, vec!["grokbot".to_string()], "{to:?}");
-    assert!(codex_drive::unforwarded(THREAD).is_empty(), "forwarded");
+    assert_eq!(f.approval_dms().len(), 1);
+    assert_eq!(f.approval_dms()[0].0, f.requester.name);
+    assert!(codex_drive::unforwarded(THREAD).is_empty());
 
-    // Requester approvals off: the owner only.
     f.set(None, Some(false), None);
-    let notice = codex_request(THREAD, 902);
+    let second = codex_request(THREAD, 902);
     f.core
-        .forward_to_owner(&registration, &f.token(), &notice)
+        .forward_to_owner(&registration, &f.token(), &second)
         .await;
-    let to: Vec<String> = f.approval_dms()[1..]
-        .iter()
-        .map(|(to, _, _)| to.clone())
-        .collect();
-    assert_eq!(to, vec!["owner".to_string()], "{to:?}");
+    assert_eq!(f.approval_dms().len(), 1);
+    assert_eq!(codex_drive::unforwarded(THREAD).len(), 1);
 }
 
-// A spawning agent whose saved name Relaycast now gives another id provably
-// cannot answer: the owner is sent the request instead, and it is forwarded.
 #[tokio::test]
-async fn a_spawner_whose_name_is_now_another_agents_falls_back_to_the_owner() {
+async fn a_requester_lookup_failure_or_mismatch_never_sends_an_owner_copy() {
     let f = fixture().await;
-    f.set(None, None, None);
     const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd0f2";
     let mut registration = f.spawned("codex", THREAD);
-    // The saved requester keeps the name `grokbot`, but under an id Relaycast
-    // no longer gives that name.
+    let lookup = format!("GET /v1/agents/{}", f.requester.name);
+    let notice = codex_request(THREAD, 903);
+
+    f.server.set_api_error(&lookup, Some((503, "unavailable")));
+    f.core
+        .forward_to_owner(&registration, &f.token(), &notice)
+        .await;
+    assert!(f.approval_dms().is_empty());
+    assert_eq!(codex_drive::unforwarded(THREAD).len(), 1);
+
+    f.server.set_api_error(&lookup, None);
     registration
         .spawn
         .as_mut()
@@ -2130,12 +2128,61 @@ async fn a_spawner_whose_name_is_now_another_agents_falls_back_to_the_owner() {
         .requester
         .as_mut()
         .unwrap()
-        .agent_id = "agent_grokbot_before".into();
-    let notice = codex_request(THREAD, 903);
+        .agent_id = "previous-requester-id".into();
     f.core
         .forward_to_owner(&registration, &f.token(), &notice)
         .await;
-    let to: Vec<String> = f.approval_dms().into_iter().map(|(to, _, _)| to).collect();
-    assert_eq!(to, vec!["owner".to_string()], "{to:?}");
-    assert!(codex_drive::unforwarded(THREAD).is_empty(), "forwarded");
+    assert!(f.approval_dms().is_empty());
+    assert_eq!(codex_drive::unforwarded(THREAD).len(), 1);
+
+    registration
+        .spawn
+        .as_mut()
+        .unwrap()
+        .requester
+        .as_mut()
+        .unwrap()
+        .agent_id = f.requester.id.clone();
+    f.core
+        .forward_to_owner(&registration, &f.token(), &notice)
+        .await;
+    assert_eq!(f.approval_dms().len(), 1);
+    assert_eq!(f.approval_dms()[0].0, f.requester.name);
+    assert!(codex_drive::unforwarded(THREAD).is_empty());
+}
+
+#[tokio::test]
+async fn interactive_approvals_and_full_access_choices_go_to_the_owner() {
+    let f = fixture().await;
+    f.core
+        .store
+        .update(|store| store.extras.question_escalation = Some(false))
+        .unwrap();
+    const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd0f3";
+    let mut registration = f.spawned("codex", THREAD);
+    registration.spawn.as_mut().unwrap().approval_profile =
+        Some(crate::relay::spawn::wire::ApprovalProfile::Interactive);
+    let notice = codex_request(THREAD, 904);
+    f.core
+        .forward_to_owner(&registration, &f.token(), &notice)
+        .await;
+
+    registration.spawn.as_mut().unwrap().approval_profile =
+        Some(crate::relay::spawn::wire::ApprovalProfile::FullAccess);
+    let choice = codex_drive::open_request(
+        THREAD,
+        json!({"id": 905, "method": "item/tool/requestUserInput", "params": {
+            "threadId": THREAD,
+            "questions": [{"id": "decision", "header": "Confirm", "question": "Continue?",
+                "options": [{"label": "Continue", "description": "Proceed"},
+                    {"label": "Cancel", "description": "Stop"}]}]
+        }}),
+    );
+    f.core
+        .forward_to_owner(&registration, &f.token(), &choice)
+        .await;
+
+    let recipients: Vec<String> = f.approval_dms().into_iter().map(|(to, _, _)| to).collect();
+    assert_eq!(recipients, [f.owner.name.clone(), f.owner.name.clone()]);
+    assert!(codex_drive::unforwarded(THREAD).is_empty());
 }

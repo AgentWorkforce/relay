@@ -504,7 +504,7 @@ mod tests {
             serde_json::to_value(published()).unwrap(),
             serde_json::json!([
                 {"id": "codex", "label": "Codex", "billing": true,
-                 "full_access": {"detail": "Full access removes the sandbox for spawned Codex. Approval requests can be answered remotely; off keeps Codex in its workspace folder.", "default_on": true}},
+                 "full_access": {"detail": "Full access lets spawned Codex run outside the sandbox and use tools without approval prompts. Off uses the workspace sandbox and allows remote approvals.", "default_on": true}},
                 {"id": "claude", "label": "Claude", "billing": true,
                  "full_access": {"detail": "Spawned Claude runs with --dangerously-skip-permissions. Off lets it edit files; anything else that would ask can be answered remotely.", "default_on": true}},
                 {"id": "opencode", "label": "OpenCode", "billing": true,

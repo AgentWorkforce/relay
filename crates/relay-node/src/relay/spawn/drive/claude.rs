@@ -57,16 +57,10 @@ pub(crate) fn approval_text_with(
     } else if notice.options.is_empty() {
         format!("Reply `deny {reference}` within five minutes. This question cannot be answered through a Relay DM.")
     } else {
-        match requester {
-            Some(name) => format!(
-                "Options: {}. Only the signed-in machine owner may reply `choose {reference} <number>`; the owner or @{name} may reply `deny {reference}` within five minutes.",
-                notice.options.join(", ")
-            ),
-            None => format!(
-                "Options: {}. Reply `choose {reference} <number>` or `deny {reference}` within five minutes.",
-                notice.options.join(", ")
-            ),
-        }
+        format!(
+            "Options: {}. Reply `choose {reference} <number>` or `deny {reference}` within five minutes.",
+            notice.options.join(", ")
+        )
     };
     format!(
         "[Claude approval {reference} for @{agent}]\n{}\n{response} {}",
@@ -213,19 +207,19 @@ impl Core {
             .filter(|(current, _)| current.agent_id == agent_id && spawned_claude(current))
     }
 
-    /// Sends `notice` to the spawning agent when it may answer, otherwise to
-    /// the verified owner (never both: `send_approval`); with approvals from
-    /// workspace leaders on, it goes to the listed leaders too (`Core::notify_leaders`), once, apart from
-    /// the others. Only the owner's or the requester's copy marks it
-    /// forwarded: with neither it is tried again each poll (the leaders'
-    /// copies are not) until the request expires to a refusal.
+    /// Routes `notice` using `Core::send_approval` and schedules any
+    /// eligible leader or delegate copies. The watcher retries the main
+    /// copy until it is delivered or the request expires.
     pub(crate) async fn forward_request(
         &self,
         registration: &Registration,
         token: &Secret,
         notice: &requests::Notice,
     ) {
-        let requester = self.approving_requester(registration);
+        let requester = notice
+            .approvable
+            .then(|| self.approving_requester(registration))
+            .flatten();
         let text = self.approval_plan(
             registration,
             token,

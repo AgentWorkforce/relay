@@ -43,7 +43,7 @@ pub const DESCRIPTOR: Descriptor = Descriptor {
     id: ID,
     label: "Codex",
     full_access: Some(FullAccess {
-        detail: "Full access removes the sandbox for spawned Codex. Approval requests can be answered remotely; off keeps Codex in its workspace folder.",
+        detail: "Full access lets spawned Codex run outside the sandbox and use tools without approval prompts. Off uses the workspace sandbox and allows remote approvals.",
         default: true,
     }),
     billing: true,
