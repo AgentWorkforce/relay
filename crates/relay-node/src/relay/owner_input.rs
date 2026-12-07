@@ -191,6 +191,64 @@ impl Intent {
     }
 }
 
+/// A legacy writer can release an alias without knowing its generation.
+/// Upgrade newly introduced retirement keys for the same baseline alias.
+/// An alias enrolled by a writer that already saw the key keeps its scope.
+pub(crate) fn preserve_legacy_alias_retirements(
+    keys: &mut BTreeSet<String>,
+    base: &crate::relay::store::Store,
+    writers: [&crate::relay::store::Store; 2],
+) {
+    for registration in &base.registrations {
+        for alias in registration.alias.iter().chain(registration.retired()) {
+            let legacy = Intent::recipient_key(&registration.base_url, &alias.agent_id, None);
+            if !keys.contains(&legacy)
+                || base
+                    .retired_owner_inputs
+                    .as_ref()
+                    .is_some_and(|base| base.contains(&legacy))
+            {
+                continue;
+            }
+            let generations = alias.owner_input_generation.iter().chain(
+                writers
+                    .into_iter()
+                    .filter(|writer| {
+                        !writer
+                            .retired_owner_inputs
+                            .as_ref()
+                            .is_some_and(|set| set.contains(&legacy))
+                    })
+                    .flat_map(|writer| &writer.registrations)
+                    .filter(|current| {
+                        current.base_url == registration.base_url
+                            && current.agent_id == registration.agent_id
+                            && current.target == registration.target
+                            && current.registered_at == registration.registered_at
+                    })
+                    .flat_map(|current| current.alias.iter().chain(current.retired()))
+                    .filter(|current| {
+                        current.agent_id == alias.agent_id
+                            && current.registered_at == alias.registered_at
+                            && alias.owner_input_generation.is_none()
+                    })
+                    .filter_map(|current| current.owner_input_generation.as_ref()),
+            );
+            for generation in generations {
+                let scope = Intent::recipient_key(
+                    &registration.base_url,
+                    &alias.agent_id,
+                    Some(generation),
+                );
+                if keys.contains(&Intent::removed_scope_key(&legacy)) {
+                    keys.insert(Intent::removed_scope_key(&scope));
+                }
+                keys.insert(scope);
+            }
+        }
+    }
+}
+
 impl crate::relay::store::Store {
     pub(crate) fn retire_owner_inputs(&mut self, intents: &[Intent]) {
         if intents.is_empty() {
@@ -1081,6 +1139,39 @@ mod tests {
             assert!(merged.registrations[0].alias.is_none());
             assert!(merged.registrations[0].retired_aliases.is_none());
             assert_eq!(merged.registrations[0].agent_id, row.agent_id);
+        }
+    }
+
+    #[test]
+    fn legacy_alias_release_retires_the_previous_instance_but_allows_reenrollment() {
+        use crate::relay::workspace::Secret;
+        for versioned_base in [false, true] {
+            let mut row = registration();
+            let alias = row.alias.clone().unwrap();
+            if !versioned_base {
+                row.alias.as_mut().unwrap().owner_input_generation = None;
+            }
+            let mut base = Store::default();
+            assert!(base.add(row, Secret::new("token")));
+            let mut stale = base.clone();
+            stale.registrations[0].title = "Metadata from an earlier read".into();
+            stale.registrations[0].alias = Some(alias.clone());
+            let mut released = base.clone();
+            released.registrations[0]
+                .alias
+                .as_mut()
+                .unwrap()
+                .owner_input_generation = None;
+            released
+                .retire_owner_input_recipient(&stale.registrations[0].base_url, &alias.agent_id);
+            released.registrations[0].alias = None;
+            let merged = Store::merged(&base, &stale, &released);
+            assert!(merged.registrations[0].alias.is_none());
+            let mut reenrolled = alias.clone();
+            reenrolled.owner_input_generation = Some("replacement-alias".into());
+            released.registrations[0].alias = Some(reenrolled.clone());
+            let merged = Store::merged(&base, &stale, &released);
+            assert_eq!(merged.registrations[0].alias.as_ref(), Some(&reenrolled));
         }
     }
 

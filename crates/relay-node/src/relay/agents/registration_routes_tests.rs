@@ -406,6 +406,10 @@ mod cli_login {
 async fn new_registration_returns_the_persisted_native_instance_generation() {
     let (_directory, failures, _fake, core, _temp) = activate(None).await;
     assert!(failures.is_empty());
+    let target = OpenGrok::row().target;
+    let saved_agent = core
+        .store
+        .read(|store| store.registration_for(&target).unwrap().clone());
     core.store
         .update(|store| {
             store
@@ -415,9 +419,29 @@ async fn new_registration_returns_the_persisted_native_instance_generation() {
         })
         .unwrap();
     let workspace = core.workspace().unwrap();
-    let returned = core
+    let competing = core
         .create_registration(
             &OpenGrok::row(),
+            "round3-competing-registration",
+            None,
+            false,
+            false,
+            &workspace,
+            Some(REFERENCE.into()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(competing.data.kind, crate::relay::protocol::ErrorKind::Busy);
+    assert_eq!(
+        core.store
+            .read(|store| store.registration_for(&target).unwrap().agent_id.clone()),
+        saved_agent.agent_id
+    );
+    let mut distinct_session = OpenGrok::row();
+    distinct_session.target.id = "01a190ab-f370-7331-9f9b-5a99d6fecfdb".into();
+    let returned = core
+        .create_registration(
+            &distinct_session,
             "round3-persisted-generation",
             None,
             false,

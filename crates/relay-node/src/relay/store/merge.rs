@@ -32,7 +32,7 @@ impl Store {
             ours.ingress_records.as_ref(),
             theirs.ingress_records.as_ref(),
         ]);
-        let retired_owner_inputs = if [base, ours, theirs]
+        let mut retired_owner_inputs = if [base, ours, theirs]
             .iter()
             .all(|s| s.retired_owner_inputs.is_none())
         {
@@ -45,6 +45,13 @@ impl Store {
                     .collect(),
             )
         };
+        if let Some(keys) = retired_owner_inputs.as_mut() {
+            crate::relay::owner_input::preserve_legacy_alias_retirements(
+                keys,
+                base,
+                [ours, theirs],
+            );
+        }
         let owner_input_intents =
             if [base, ours, theirs]
                 .iter()

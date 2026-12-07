@@ -373,10 +373,13 @@ impl Core {
                 members: &pin.members,
                 ..Settle::new(registration, token, &workspace, posts)
             };
-            self.posts_failed(
+            self.settle_posts(
                 &settle,
-                "Waiting to verify the channel batch's current registration.".into(),
-            );
+                InjectOutcome::Waiting(
+                    "Waiting to verify the channel batch's current registration.".into(),
+                ),
+            )
+            .await;
             return;
         };
         let (delivery_id, key, text) = (pin.delivery_id.clone(), pin.key.clone(), pin.text.clone());
@@ -502,6 +505,10 @@ mod tests {
             "registeredAt": "2026-11-17T00:00:00Z"
         }))
         .unwrap();
+        assert!(core
+            .store
+            .update(|store| store.add(registration.clone(), Secret::new("token")))
+            .unwrap());
         (home, core, registration)
     }
 
