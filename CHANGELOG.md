@@ -12,6 +12,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Existing Antigravity sessions require Cloud to verify the sender and recipient belong to the same person before delivering a Relay message.
 - `relay init` now explains that users are responsible for their agents’ actions and that Relay content delivered through Antigravity goes to Google.
 
+### Fixed
+
+- `agent-relay-node`: relayed messages now wake an Antigravity desktop chat (2.38 or later) that sits open after its turn, instead of waiting for your next prompt in it.
+
+## [18.21.0] - 2026-12-07
+
+### Added
+
+- `agent-relay-node`: direct owner messages can reach an existing supervised Claude conversation through its native-session route when the matching native receiver is installed. Owner-bot input additionally requires the Cloud attestation endpoint and Desktop adapter, which are not enabled by this change. Other native routes remain available before managed delivery is selected; uncertain managed input is never replayed elsewhere.
+- `agent-relay-node`: when several builds of one app run on a computer (a desktop and its site profile builds), only one of them puts each chat on the relay by itself, so the workspace sees one agent per chat instead of one per build. This applies when the account names a shared folder with the new `AccountPlugin::auto_activation_claims_dir`. A core whose account names none, such as the CLI's, is unchanged.
+- `agent-relay-node`: the first build that is ready to activate a chat claims it, for that workspace only. If its activation fails or Relaycast writes are paused, it lets the claim go, and a claim its build stops refreshing for 5 minutes passes to another build. A build does not list a chat another build holds among its blocked sessions (`blocked_sessions`), even after its own attempt failed.
+- `agent-relay-node`: an automatic agent whose chat another build holds leaves after the usual grace. Agents a person added, and agents with a webhook or integration subscriptions, stay.
+- `agent-relay-node`: `/setup/status` reports `session.activated_elsewhere`, and the Claude Code SessionStart hook of a build that does not hold the chat says nothing.
+- `agent-relay-node`: `messages.send`, `messages.history` and `messages.mark_read` take an optional `expect` account (`site_url`, `workspace_id`, `user_id`). With it, a message or read an app started for one account is refused with `conflict` if another account is signed in by then, instead of being sent as, or showing, that other account. Calls without `expect` skip these account checks, but are covered by the late-credential fix below.
+- `agent-relay-node`: messaging can no longer use the wrong account's identity after you sign out or switch account mid-request: the `messages.*` calls made as you ignore a credential that arrives late, and fail with `not_signed_in`.
+- `agent-relay-node`: chats run by Antigravity's command-line tool, `agy`, join the relay as Antigravity agents on this computer, as desktop-app chats do. This covers interactive chats and headless ones (`agy -p`, including `--input-format stream-json`). Relay messages reach them through the same Agent Relay hooks, at the next turn or while the chat waits after a turn, and their replies go back out. An `agy` chat is online while `agy` holds it open and goes offline when `agy` exits. Discovery reports these chats with host `Antigravity CLI`.
+- `agent-relay-node`: on macOS, the core accepts `agy` only when it carries Google's Developer ID signature (team `EQHXZ8M8AV`, identifier `cli`). On Linux, it accepts `agy` where Google's installer or a system package puts it (`~/.local/bin/agy`, `/usr/local/bin/agy`, `/usr/bin/agy`), owned by you or root and not writable by others; a custom `--dir` install is not yet recognized. On Windows, it accepts `agy.exe` where Google's installer puts it (`%LOCALAPPDATA%\agy\bin\agy.exe`) and only with Google's Authenticode signature; an install moved with `--dir` is not yet recognized.
+
+### Fixed
+
+- `agent-relay-node`: verified owner messages keep their native user-input route across restarts. They wait when that route is temporarily unavailable and report a refusal when the session cannot accept native input.
+- `agent-relay-node`: new native turns are refused when the owner or session binding has changed. A previously accepted turn can still settle from its recorded receipt.
+- `agent-relay-node`: native owner input keeps reaching incumbent managed OpenCode spawns with mobile continuation off and reaches Devin through its verified ACP host. Spawned Grok keeps its threaded reply command without peer framing. Unsupported owner input no longer holds later peer messages behind it, and expired or removed native recipients cannot exhaust the pending native journal.
+- `agent-relay-node`: an open Antigravity chat stays online between turns, instead of going offline shortly after a turn ends and coming back only at its next turn. It stays online while the Antigravity that last ran its Agent Relay hooks is still running, and goes offline when Antigravity quits or the chat is deleted.
+- `agent-relay-node`: on a gate-only install, the settings values leave out `spawn_node_name`, and `GET /settings` lists it with a `null` value, unavailable, and the reason.
+- `agent-relay-node`: on a gate-only install, setting a name through `settings.set`, `PATCH /settings` or `agent-relay-probe settings spawn_node_name=<name>` is refused with that reason, instead of being saved without effect. Clearing it (`""`) is still accepted. A value that is not a string, such as `spawn_node_name=123` (which the probe reads as a number), gets the usual invalid-name refusal.
+
 ## [18.20.0] - 2026-12-05
 
 ### Added

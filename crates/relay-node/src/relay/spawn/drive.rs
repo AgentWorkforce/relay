@@ -1099,18 +1099,245 @@ impl Core {
             .is_some_and(|(_, owner_id)| direct_from(delivery, Some(&owner_id)))
     }
 
-    /// Whether `delivery` is the owner's message, which starts a plain user
-    /// turn rather than a peer-framed one.
+    /// Whether `delivery` selects owner-native input (the owner or an
+    /// account-attested owner bot), including a pinned selection on retry.
+    pub(crate) async fn owner_native_selection(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> Result<crate::relay::owner_input::NativeSelection, crate::relay::owner_input::Failure>
+    {
+        use crate::relay::owner_input::{Failure, NativeSelection};
+        if self.native_input_selected(registration, delivery) {
+            return Ok(NativeSelection::Required);
+        }
+        if !direct_from(delivery, delivery.sender_id.as_deref()) {
+            return Ok(NativeSelection::Peer);
+        }
+        let pending = self.begin_native_verification(registration, delivery)?;
+        let result = self
+            .native_input_authority_checked_selected(registration, delivery, false)
+            .await;
+        match result {
+            Ok(_) => Ok(NativeSelection::Verified),
+            Err(Failure::Waiting(reason)) => {
+                self.abandon_native_verification(&pending)?;
+                Err(Failure::Waiting(reason))
+            }
+            // A definitive denial is not an ordinary-peer verdict. Keep
+            // the write-ahead selection until settlement confirms absence.
+            Err(Failure::Refused(reason)) => Err(Failure::Refused(reason)),
+            Err(Failure::NotOwner(_)) => {
+                self.abandon_native_verification(&pending)?;
+                self.store
+                    .reload()
+                    .map_err(|_| Failure::Waiting("Waiting for the latest native selections."))?;
+                if self.native_input_selected(registration, delivery) {
+                    Err(Failure::Waiting(
+                        "Waiting to reverify concurrent native selection.",
+                    ))
+                } else {
+                    Ok(NativeSelection::Peer)
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) async fn owner_native_turn(
         &self,
         registration: &Registration,
         delivery: &Delivery,
     ) -> bool {
-        self.owner_sent(registration, delivery).await.is_some()
-            || self.mobile_owner_turn(registration, delivery).await
-            || self
-                .native_continuation_owner_turn(registration, delivery)
-                .await
+        self.owner_native_selection(registration, delivery)
+            .await
+            .is_ok_and(|selected| selected != crate::relay::owner_input::NativeSelection::Peer)
+    }
+
+    /// Sender trust is independent of the availability of a native route.
+    /// A verified sender must wait for that route, never become a peer
+    /// because its runtime is busy, unsupported or temporarily unreachable.
+    pub(crate) async fn verified_native_input(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> bool {
+        self.native_input_authority(registration, delivery)
+            .await
+            .is_some()
+    }
+
+    pub(crate) async fn native_input_authority(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> Option<crate::relay::owner_input::Authority> {
+        self.native_input_authority_checked(registration, delivery)
+            .await
+            .ok()
+    }
+
+    pub(crate) async fn native_input_authority_checked(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> Result<crate::relay::owner_input::Authority, crate::relay::owner_input::Failure> {
+        self.native_input_authority_checked_selected(
+            registration,
+            delivery,
+            self.native_input_selected(registration, delivery),
+        )
+        .await
+    }
+
+    async fn native_input_authority_checked_selected(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+        selected: bool,
+    ) -> Result<crate::relay::owner_input::Authority, crate::relay::owner_input::Failure> {
+        use crate::relay::owner_input::Failure::{NotOwner, Refused, Waiting};
+        // A fresh sender with no applicable signed-in owner may remain a
+        // peer. A previously selected delivery must never take that branch.
+        let unselected = |reason| {
+            if selected {
+                Refused(reason)
+            } else {
+                NotOwner(reason)
+            }
+        };
+        if !direct_from(delivery, delivery.sender_id.as_deref()) {
+            return Err(unselected("Native input requires an exact direct sender."));
+        }
+        let account = self
+            .plugins
+            .cloud
+            .account()
+            .filter(|account| account.user_id.as_ref().is_some_and(|id| !id.is_empty()))
+            .ok_or_else(|| unselected("Native input requires a signed-in owner."))?;
+        let generation = self.plugins.cloud.identity_sync_generation();
+        let account_current = || {
+            self.plugins.cloud.account().as_ref() == Some(&account)
+                && self.plugins.cloud.identity_sync_generation() == generation
+        };
+        let workspace = self
+            .workspace()
+            .ok_or(Waiting("Waiting for the native workspace."))?;
+        if !self.owned_in(&workspace, registration) {
+            return Err(unselected("Native input ownership or workspace changed."));
+        }
+        let owner = self
+            .person_identity(false)
+            .await
+            .map_err(|_| Waiting("Waiting for the owner's Relay identity."))?;
+        let http = sdk_gaps::workspace_http(&workspace)
+            .map_err(|_| Waiting("Waiting for workspace verification."))?;
+        let record = sdk_gaps::get_agent(&http, &owner.name)
+            .await
+            .map_err(|_| Waiting("Waiting to verify the owner's immutable identity."))?
+            .ok_or(Waiting("Waiting for the owner's immutable identity."))?;
+        let exact_owner = owner.base_url == registration.base_url
+            && record["id"].as_str() == Some(owner.agent_id.as_str());
+        if !account_current() {
+            return Err(
+                if exact_owner && direct_from(delivery, Some(&owner.agent_id)) {
+                    Refused("Native input account, owner or recipient binding changed.")
+                } else {
+                    Waiting("Waiting to reverify after the account changed.")
+                },
+            );
+        }
+        if !self.owned_here(registration) {
+            return Err(Refused("Native input ownership or workspace changed."));
+        }
+        if !exact_owner {
+            return Err(unselected(
+                "The owner's immutable identity binding changed.",
+            ));
+        }
+        let owner_id = owner.agent_id;
+        let expires_at_ms = if direct_from(delivery, Some(&owner_id)) {
+            None
+        } else {
+            let user = account.user_id.as_ref().unwrap();
+            let binding = crate::relay::cloud_session::OwnerInputBinding {
+                workspace_id: account.workspace_id.clone(),
+                owner_user_id: user.clone(),
+                sender_agent_id: delivery.sender_id.clone().unwrap_or_default(),
+                recipient_agent_id: registration.agent_id.clone(),
+                session_id: registration.target.id.clone(),
+                message_id: delivery.message_id.clone(),
+            };
+            let verdict = tokio::time::timeout(
+                super::report_back::REQUESTER_WAIT,
+                self.plugins.cloud.attest_owner_input(binding.clone()),
+            )
+            .await
+            .map_err(|_| Waiting("Waiting for the owner-bot input verdict."))?;
+            use crate::relay::cloud_session::OwnerInputVerdict;
+            // A stale negative has no standing in the new account. A valid
+            // positive still reaches the binding check and refuses the change.
+            if !account_current() && !matches!(verdict, OwnerInputVerdict::Verified(_)) {
+                return Err(Waiting("Waiting to reverify after the account changed."));
+            }
+            if !self.owned_here(registration) {
+                return Err(Refused("Native input ownership or workspace changed."));
+            }
+            let proof = match verdict {
+                OwnerInputVerdict::Verified(proof) => proof,
+                OwnerInputVerdict::NotOwner => {
+                    return Err(if selected {
+                        if self.native_input_confirmed(registration, delivery) {
+                            Waiting("Waiting to reverify the selected owner-bot input.")
+                        } else {
+                            Refused("Interrupted native input verification could not be confirmed.")
+                        }
+                    } else {
+                        NotOwner("The platform verified this is an ordinary peer.")
+                    });
+                }
+                OwnerInputVerdict::Unsupported => {
+                    return Err(if selected {
+                        if self.native_input_confirmed(registration, delivery) {
+                            Waiting(
+                                "The selected owner-bot input needs a supported account adapter.",
+                            )
+                        } else {
+                            Refused("Interrupted native input verification needs a supported account adapter.")
+                        }
+                    } else {
+                        NotOwner("This account adapter supports only ordinary peer input.")
+                    });
+                }
+                OwnerInputVerdict::Refused => {
+                    return Err(Refused(
+                        "The platform refused this exact owner-input binding.",
+                    ));
+                }
+                OwnerInputVerdict::Unavailable => {
+                    return Err(Waiting("Waiting for the owner-bot input verdict."));
+                }
+            };
+            let now = self.owner_input_now_ms();
+            if proof.binding != binding || proof.expires_at_ms > now.saturating_add(60_000) {
+                return Err(Waiting(
+                    "The owner-bot proof could not be validated; waiting to reverify.",
+                ));
+            }
+            if proof.expires_at_ms <= now {
+                return Err(Waiting("The owner-bot proof expired; waiting to reverify."));
+            }
+            Some(proof.expires_at_ms)
+        };
+        let authority = crate::relay::owner_input::Authority {
+            account,
+            generation,
+            expires_at_ms,
+            recipient: registration.clone(),
+            owner_agent_id: owner_id,
+        };
+        authority.check(self, registration)?;
+        Ok(authority)
     }
 
     /// Answers a pending request when `delivery` is the owner's (or an

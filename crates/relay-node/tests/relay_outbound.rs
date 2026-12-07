@@ -2359,7 +2359,12 @@ async fn sent_deliveries_query_uses_the_calling_sessions_agent_token() {
     assert!(h.fake.calls("GET", upstream).is_empty());
 
     let unknown = h
-        .call(IN_CODEX, "GET", "/messages?sent_message_id=missing", Value::Null)
+        .call(
+            IN_CODEX,
+            "GET",
+            "/messages?sent_message_id=missing",
+            Value::Null,
+        )
         .await;
     assert_eq!(code(unknown).0, 404);
     let requests = h.fake.calls("GET", upstream);
@@ -2424,13 +2429,23 @@ async fn sent_deliveries_recover_original_message_after_alias_token_expires() {
     h.fake.expire_agent_token("current");
 
     let result = h
-        .call(IN_CODEX, "GET", &format!("/messages?sent_message_id={message_id}"), Value::Null)
+        .call(
+            IN_CODEX,
+            "GET",
+            &format!("/messages?sent_message_id={message_id}"),
+            Value::Null,
+        )
         .await
         .unwrap();
     assert_eq!(result["deliveries"][0]["id"], delivery_id);
-    let requests = h.fake.calls("GET", &format!("/v1/messages/{message_id}/deliveries"));
+    let requests = h
+        .fake
+        .calls("GET", &format!("/v1/messages/{message_id}/deliveries"));
     let expired_bearer = format!("Bearer {expired}");
-    assert_eq!(requests[0].authorization.as_deref(), Some(expired_bearer.as_str()));
+    assert_eq!(
+        requests[0].authorization.as_deref(),
+        Some(expired_bearer.as_str())
+    );
     assert_eq!(requests.len(), 2);
     h.stop().await;
 }
@@ -6187,6 +6202,7 @@ async fn copilot_verified_hook_gets_late_identity_once_and_only_core_registratio
         .update(|store| {
             let mut registration = store.registration_for(&chat.target).unwrap().clone();
             registration.alias = Some(agent_relay_node::relay::store::AgentAlias {
+                owner_input_generation: None,
                 name: "copilot-renamed".into(),
                 agent_id: "renamed-agent".into(),
                 token: agent_relay_node::relay::workspace::Secret::new("test-alias-token"),
@@ -6267,6 +6283,7 @@ async fn copilot_claimed_message_survives_rename_and_same_workspace_replacement(
                         registration.registered_at = "2026-11-06T01:00:00Z".into();
                     } else {
                         registration.alias = Some(agent_relay_node::relay::store::AgentAlias {
+                            owner_input_generation: None,
                             name: "renamed-during-receipt".into(),
                             agent_id: "renamed-agent".into(),
                             token: Secret::new("test-alias-token"),

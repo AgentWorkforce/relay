@@ -99,6 +99,15 @@ impl ProcessTable for SystemProcesses {
             && runs_image(pid, executable)
     }
 
+    fn is_trusted_antigravity_cli(&self, pid: i32, executable: &Path) -> bool {
+        let uid = crate::relay::peer::current_uid();
+        agy_location_trusted(executable, crate::relay::paths::home().ok())
+            && fs::metadata(executable).is_ok_and(|m| {
+                m.is_file() && (m.uid() == 0 || m.uid() == uid) && m.mode() & 0o022 == 0
+            })
+            && runs_image(pid, executable)
+    }
+
     fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
         let uid = crate::relay::peer::current_uid();
         bundle == Path::new(ANTIGRAVITY_INSTALL)
@@ -284,6 +293,52 @@ fn runs_this_core(pid: i32, executable: &Path) -> bool {
 /// trusted, since its layout has not been verified.
 const ANTIGRAVITY_INSTALL: &str = "/opt/Antigravity";
 
+/// Where Google's CLI installer (`antigravity.google/cli/install.sh`) puts
+/// `agy` by default, `~/.local/bin/agy`, or a system `bin` folder a package
+/// or an administrator would use. Linux has no code signature to prove the
+/// binary's origin, so a copy in any other folder (including one the
+/// installer's `--dir` chose) is not trusted. As for Codex and Cursor, a
+/// program already running as this user, which could replace the file, is
+/// outside this proof's threat model.
+pub fn in_agy_install(executable: &Path, home: Option<&Path>) -> bool {
+    if executable
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    executable == Path::new("/usr/bin/agy")
+        || executable == Path::new("/usr/local/bin/agy")
+        || home.is_some_and(|home| executable == home.join(".local/bin/agy"))
+}
+
+/// [`in_agy_install`], or one of its approved files named through its
+/// folder resolved: the running image's path is always fully resolved, so
+/// when `~/.local/bin` (or the home folder, or a system bin folder) is a
+/// symlink, the installed `agy` runs under the folder's target. Only the
+/// approved folders are resolved, never the file, so a symlinked `agy`
+/// pointing elsewhere still does not count.
+fn agy_location_trusted(executable: &Path, home: Option<PathBuf>) -> bool {
+    if in_agy_install(executable, home.as_deref()) {
+        return true;
+    }
+    if executable
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    [
+        Some(PathBuf::from("/usr/bin")),
+        Some(PathBuf::from("/usr/local/bin")),
+        home.map(|home| home.join(".local/bin")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|folder| fs::canonicalize(folder).ok())
+    .any(|folder| executable == folder.join("agy"))
+}
+
 pub fn in_antigravity_install(executable: &Path) -> bool {
     executable.starts_with(ANTIGRAVITY_INSTALL)
         && executable
@@ -455,6 +510,51 @@ fn unescape_mount(field: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_is_trusted_only_where_its_installer_or_a_system_bin_puts_it() {
+        let home = Path::new("/home/me");
+        assert!(in_agy_install(
+            Path::new("/home/me/.local/bin/agy"),
+            Some(home)
+        ));
+        assert!(in_agy_install(Path::new("/usr/local/bin/agy"), None));
+        assert!(in_agy_install(Path::new("/usr/bin/agy"), None));
+        for path in [
+            "/home/me/.local/bin/agy-copy",
+            "/home/me/project/agy",
+            "/home/me/.local/bin/../bin/agy",
+            "/tmp/agy",
+            "/home/other/.local/bin/agy",
+        ] {
+            assert!(!in_agy_install(Path::new(path), Some(home)), "{path}");
+        }
+        let root = tempfile::tempdir().unwrap();
+        let real = fs::canonicalize(root.path()).unwrap().join("real");
+        fs::create_dir_all(real.join(".local/bin")).unwrap();
+        let link = root.path().join("home-link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(agy_location_trusted(
+            &real.join(".local/bin/agy"),
+            Some(link)
+        ));
+
+        // `~/.local/bin` itself linked elsewhere: the installed `agy` runs
+        // under the link's target.
+        let home = fs::canonicalize(root.path()).unwrap().join("linked-bin");
+        let tools = home.join("tools/bin");
+        fs::create_dir_all(&tools).unwrap();
+        fs::create_dir_all(home.join(".local")).unwrap();
+        std::os::unix::fs::symlink(&tools, home.join(".local/bin")).unwrap();
+        assert!(agy_location_trusted(&tools.join("agy"), Some(home.clone())));
+        // Only the approved folder is resolved: any other file in the
+        // target, or a path with `..`, still does not count.
+        assert!(!agy_location_trusted(
+            &tools.join("agy-copy"),
+            Some(home.clone())
+        ));
+        assert!(!agy_location_trusted(&tools.join("../bin/agy"), Some(home)));
+    }
 
     #[test]
     fn a_home_or_codex_home_reached_through_a_symlink_still_matches() {

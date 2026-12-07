@@ -528,6 +528,7 @@ async fn consume_alias(forwarding: bool) {
     native.receipts.store(true, Ordering::SeqCst);
     let alias = server.seed_agent("native-alias", "agent", json!({}));
     let alias_record = crate::relay::store::AgentAlias {
+        owner_input_generation: None,
         name: alias.name.clone(),
         agent_id: alias.id.clone(),
         token: Secret::new(alias.token.clone()),

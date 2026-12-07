@@ -32,6 +32,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+pub(crate) mod activation_claims;
 mod activation_journal;
 mod gate_enrolment;
 pub(crate) use gate_enrolment::{GateCleanup, GateRenewals, Renewal};
@@ -49,7 +50,7 @@ pub(crate) use roster_publication::present_registration_names;
 pub const NAME_MAX: usize = 48;
 const AUTO_ACTIVATE_GRACE_SECONDS: i64 = 5 * 60;
 const AUTO_ACTIVATE_WINDOW_SECONDS: i64 = 60;
-const AUTO_ACTIVATE_MAX_PER_WINDOW: usize = 5;
+pub(crate) const AUTO_ACTIVATE_MAX_PER_WINDOW: usize = 5;
 /// Bound automatic name allocation even when many matching names are taken.
 const NAME_ATTEMPTS: usize = 100;
 
@@ -854,6 +855,7 @@ impl Core {
             }
         };
         let registration = Registration {
+            owner_input_generation: None,
             name: agent.name.clone(),
             agent_id: agent.id.clone(),
             target: session.target.clone(),
@@ -880,33 +882,40 @@ impl Core {
             gate,
             control_url: workspace.control_url.clone(),
         };
-        let mut spawned = false;
-        let saved = self.store.update(|store| {
-            // A spawn saved its registration for this session meanwhile:
-            // the session is that agent, so this one is never added.
-            if store
-                .registration_for(&registration.target)
-                .is_some_and(|existing| existing.spawn.is_some())
-            {
-                spawned = true;
-                return false;
+        let saved = self.store.update_latest(|store| {
+            // Another process may have registered the target during the
+            // network request. Keep its registration and clean up ours.
+            if let Some(existing) = store.registration_for(&registration.target) {
+                return Err(if existing.spawn.is_some() { spawned_session() } else { busy() });
             }
-            let added = store.add(registration.clone(), agent.token.clone());
-            if added {
-                if let Some(owner) = owner.as_ref().filter(|owner| owner.workspace_id.is_some()) {
-                    store
-                        .agent_owners
-                        .insert(registration.agent_id.clone(), owner.clone());
-                }
-                if let Some(repository) = &repository {
-                    store
-                        .agent_repositories
-                        .insert(registration.agent_id.clone(), repository.clone());
-                }
+            if !store.add(registration.clone(), agent.token.clone()) {
+                return Err(RpcError::new(
+                    ErrorKind::Conflict,
+                    format!("@{} is already used by another session here. Turn that one off first, or choose another name.", agent.name),
+                ));
             }
-            added
+            if let Some(owner) = owner.as_ref().filter(|owner| owner.workspace_id.is_some()) {
+                store.agent_owners.insert(registration.agent_id.clone(), owner.clone());
+            }
+            if let Some(repository) = &repository {
+                store.agent_repositories.insert(registration.agent_id.clone(), repository.clone());
+            }
+            Ok(store.registration_named(&registration.name)
+                .expect("Store::add inserted the registration").clone())
         });
         let undo = || async {
+            if self.store.read(|store| {
+                store
+                    .credential_for_agent_id(&agent.id)
+                    .is_some_and(|(current, _)| current.base_url == registration.base_url)
+                    || (registration.gate.is_none()
+                        && store.registrations.iter().any(|current| {
+                            current.base_url == registration.base_url
+                                && current.answers_to(&agent.name)
+                        }))
+            }) {
+                return;
+            }
             if registration.gate.is_some() {
                 self.undo_gate_enrolment(&workspace.base_url, &agent.token, &agent.name, &agent.id)
                     .await;
@@ -916,7 +925,7 @@ impl Core {
             }
         };
         match saved {
-            Ok(true) => {
+            Ok(Ok(registration)) => {
                 if registration.gate.is_some() {
                     self.forget_gate_renewal(&registration.name);
                     // relaygate's register takes no metadata: it follows.
@@ -925,16 +934,9 @@ impl Core {
                 }
                 Ok(registration)
             }
-            Ok(false) if spawned => {
+            Ok(Err(error)) => {
                 undo().await;
-                Err(spawned_session())
-            }
-            Ok(false) => {
-                undo().await;
-                Err(RpcError::new(
-                    ErrorKind::Conflict,
-                    format!("@{} is already used by another session here. Turn that one off first, or choose another name.", agent.name),
-                ))
+                Err(error)
             }
             Err(error) => {
                 // Without its token on disk the agent would outlive this
@@ -1328,6 +1330,10 @@ impl Core {
             settings.remove(crate::relay::delegation::SETTING);
             settings.remove(crate::relay::delegation::SPAWN_SETTING);
         }
+        // Likewise naming the spawn node (`spawn::settings::NODE_NAME_GATE_ONLY`).
+        if self.node_name_unavailable().is_some() {
+            settings.remove(crate::relay::spawn::settings::NODE_NAME);
+        }
         settings.extend(self.store.read(crate::relay::question::settings::values));
         for extension in &self.plugins.settings {
             settings.extend(extension.get());
@@ -1395,7 +1401,21 @@ impl Core {
                     return Err(RpcError::setting_refused(reason.to_string()));
                 }
             }
-            if !known.contains_key(key) && !write_only(key) && !leader_approvals && !delegated {
+            // Naming the spawn node likewise: only clearing it is taken.
+            let node_name = key == crate::relay::spawn::settings::NODE_NAME;
+            if let Some(reason) = self.node_name_unavailable().filter(|_| node_name) {
+                // A name is refused; clearing it, or a value of the wrong
+                // type, takes the usual path.
+                if value.as_str().is_some_and(|name| !name.trim().is_empty()) {
+                    return Err(RpcError::setting_refused(reason.to_string()));
+                }
+            }
+            if !known.contains_key(key)
+                && !write_only(key)
+                && !leader_approvals
+                && !delegated
+                && !node_name
+            {
                 return Err(RpcError::invalid_params(format!(
                     "There is no setting named {key}."
                 )));
@@ -1689,8 +1709,10 @@ impl Core {
         let mut failures = Vec::new();
 
         // An agent joins and stays by itself only while its session uploads.
-        let eligible = super::admission::admit(self, &mut found, &moved, &mut failures).await;
+        let mut eligible = super::admission::admit(self, &mut found, &moved, &mut failures).await;
         found.retain(|target, _| !moved.contains(target));
+        // One build on this computer keeps each session on the relay.
+        self.yield_held_sessions(&mut eligible, &live).await;
         let marked_before = self.store.read(present_registration_names);
         let due = match self.reconcile_discovered_registrations(
             &all,
@@ -1868,7 +1890,7 @@ impl Core {
                 ),
             ));
         };
-        let queue = client::deliveries(&registration.base_url, &token)
+        let page = client::deliveries_up_to(&registration.base_url, &token, client::QUEUE_PAGE)
             .await
             .map_err(|e| {
                 relaycast_error(
@@ -1877,7 +1899,7 @@ impl Core {
                 )
             })?;
         let pending = self.store.read(|store| {
-            queue
+            page.items
                 .iter()
                 .filter(|d| d.is_pending() && !store.was_handled(&d.id))
                 .count()
@@ -1885,11 +1907,11 @@ impl Core {
         // One read is the oldest slice, not the whole queue. Handled
         // entries can fill that slice and hide a later message, so an
         // empty count on a full page is not an empty queue.
-        if pending == 0 && queue.len() >= client::QUEUE_PAGE as usize {
+        if pending == 0 && !page.complete_order(client::QUEUE_PAGE) {
             return Err(RpcError::new(
                 ErrorKind::Refused,
                 format!(
-                    "Could not read @{}'s messages. The queue page was full, so a later message may still be waiting.",
+                    "Could not read @{}'s messages. The queue page was full or malformed, so a message may still be waiting.",
                     registration.name
                 ),
             ));
@@ -2201,6 +2223,7 @@ mod tests {
 
     fn automatic_registration(name: &str, id: &str, registered_at: &str) -> Registration {
         Registration {
+            owner_input_generation: None,
             name: name.into(),
             agent_id: format!("agent-{name}"),
             target: Target::new(SessionKind::Codex, id),
@@ -3223,5 +3246,118 @@ mod tests {
         off.insert(SHOW_RELAY_MESSAGES.into(), json!(false));
         core.set_settings(&off).unwrap();
         assert!(core.store.read(Store::hides_relay_messages), "hidden again");
+    }
+
+    #[tokio::test]
+    async fn released_aliases_retire_only_their_native_pins_and_free_capacity() {
+        use crate::relay::delivery::policy::Delivery;
+        use crate::relay::owner_input::Intent;
+        use crate::relay::store::{RetiredAlias, REMEMBERED_DELIVERIES};
+
+        for expired in [true, false] {
+            let (core, _temp) = test_core();
+            let mut registration = automatic_registration("worker", THREAD, "now");
+            registration.base_url = "http://127.0.0.1:1".into();
+            registration.workspace_key = Some(Secret::new("saved-workspace-key"));
+            let alias = |name: &str| AgentAlias {
+                owner_input_generation: None,
+                name: name.into(),
+                agent_id: format!("id-{name}"),
+                token: Secret::new(format!("token-{name}")),
+                registered_at: chrono::Utc::now().to_rfc3339(),
+                gate: None,
+            };
+            let gone = alias("gone");
+            let current = alias("current");
+            let forwarding = alias("forwarding");
+            registration.alias = Some(current.clone());
+            registration.retired_aliases = Some(vec![
+                RetiredAlias {
+                    alias: gone.clone(),
+                    retired_at: (chrono::Utc::now() - chrono::Duration::hours(25)).to_rfc3339(),
+                },
+                RetiredAlias {
+                    alias: forwarding.clone(),
+                    retired_at: chrono::Utc::now().to_rfc3339(),
+                },
+            ]);
+            let pin = |id: usize, recipient: &str| Intent {
+                terminal: None,
+                owner_input_generation: None,
+                delivery_id: format!("d-{id}"),
+                recipient_id: recipient.into(),
+                base_url: registration.base_url.clone(),
+                target: registration.target.clone(),
+                message_id: format!("m-{id}"),
+                sender_id: Some("owner".into()),
+            };
+            let mut pins: Vec<_> = (0..REMEMBERED_DELIVERIES - 4)
+                .map(|i| pin(i, &gone.agent_id))
+                .collect();
+            let mut kept = vec![
+                pin(REMEMBERED_DELIVERIES, &registration.agent_id),
+                pin(REMEMBERED_DELIVERIES + 1, &current.agent_id),
+                pin(REMEMBERED_DELIVERIES + 2, &forwarding.agent_id),
+                pin(REMEMBERED_DELIVERIES + 3, &gone.agent_id),
+            ];
+            kept[3].base_url = "https://other-workspace.example".into();
+            pins.extend(kept.clone());
+            core.store
+                .update(|store| {
+                    assert!(store.add(registration.clone(), Secret::new("canonical-token")));
+                    store.owner_input_intents = Some(pins);
+                })
+                .unwrap();
+            let delivery = Delivery {
+                id: "new-after-release".into(),
+                message_id: "m-new-after-release".into(),
+                sender_id: Some("owner".into()),
+                ..Default::default()
+            };
+            assert!(
+                !core.pin_native_input(&registration, &delivery),
+                "journal starts full"
+            );
+            let before = core.store.snapshot();
+            let (stale_writer, _) = Core::new(core.config.clone());
+            if expired {
+                core.retry_name_markers().await;
+            } else {
+                core.forget_removed_alias(&registration.name, &gone.name);
+            }
+            let retired = core.store.snapshot();
+            assert_eq!(retired.owner_input_intents.as_ref().unwrap(), &kept);
+            assert!(retired.credential_for_agent_id(&gone.agent_id).is_none());
+            for (ours, theirs) in [(&before, &retired), (&retired, &before)] {
+                assert_eq!(
+                    Store::merged(&before, ours, theirs).owner_input_intents,
+                    Some(kept.clone())
+                );
+            }
+            // An actual stale process saves after alias release, then a new
+            // process reloads. Neither may resurrect the abandoned pins.
+            stale_writer
+                .store
+                .remember(|store| {
+                    store.pending_name_markers = Some(vec!["unrelated-dirty-marker".into()])
+                })
+                .unwrap();
+            let (restarted, _) = Core::new(core.config.clone());
+            assert_eq!(
+                restarted.store.read(|s| s.owner_input_intents.clone()),
+                Some(kept)
+            );
+            assert!(
+                restarted.pin_native_input(&registration, &delivery),
+                "alias release frees native admission capacity"
+            );
+            if expired {
+                assert!(retired
+                    .pending_cleanups
+                    .iter()
+                    .flatten()
+                    .any(|cleanup| cleanup.name == gone.name));
+            }
+        }
     }
 }

@@ -41,9 +41,23 @@ pub(super) async fn send(
         admit_person_send(core, context).await?;
         let target = recipient_endpoint(request.to.as_deref(), request.address.as_deref())?;
         let sent = core
-            .send_as_person(&target, &request.text, request.reply_to.as_deref())
+            .send_as_person_for(
+                request.expect.as_ref(),
+                &target,
+                &request.text,
+                request.reply_to.as_deref(),
+            )
             .await?;
-        let recipient = core.recipient_after_send(&target, &sent).await;
+        // Sent as the account meant. A recipient looked up once another
+        // account is signed in may be the next one's view: unknown instead.
+        let mut recipient = core.recipient_after_send(&target, &sent).await;
+        if core.owner_still_signed_in(request.expect.as_ref()).is_err() {
+            recipient = crate::relay::contract::directory::Recipient {
+                known: false,
+                agent: None,
+                message: None,
+            };
+        }
         Ok(SentMessage {
             message_id: sent.message_id,
             conversation_id: sent.conversation_id,

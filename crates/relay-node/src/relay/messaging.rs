@@ -66,8 +66,8 @@
 use crate::relay::backoff::WorkspaceScope;
 use crate::relay::client::{self, Sent};
 use crate::relay::cloud_session::{segment, CloudAccount, CloudError};
-use crate::relay::contract::directory::Recipient;
 use crate::relay::contract::directory::{Conversation, ConversationPeer, Conversations, History};
+use crate::relay::contract::directory::{MessagingOwner, Recipient};
 use crate::relay::daemon::Core;
 use crate::relay::delivery::policy::Attachment;
 use crate::relay::links::Endpoint;
@@ -389,6 +389,7 @@ mod history_tests;
 mod inbox;
 #[cfg(test)]
 mod inbox_tests;
+mod owner;
 pub use conversations::{direct_conversations, find_conversation};
 
 /// The agent id a desktop address carries: `name@<machine prefix>-<id>`,
@@ -700,6 +701,12 @@ impl Core {
             Err(CloudError::SignedOut | CloudError::Rejected) => return Err(sign_in_required()),
             Err(error) => return Err(RpcError::cloud(&error)),
         };
+        // Signed out, or another account signed in, while it was asked
+        // for: the credential may be the next account's session's, and is
+        // not this account's to keep or hand out (as at the gate).
+        if self.plugins.cloud.account().map(|a| account_key(&a)) != Some(account_key(&account)) {
+            return Err(sign_in_required());
+        }
         let identity = &body["identity"];
         let (Some(name), Some(agent_id), Some(token), Some(base_url)) = (
             text(&identity["name"]),
@@ -973,6 +980,19 @@ impl Core {
         text_: &str,
         reply_to: Option<&str>,
     ) -> Result<Sent, RpcError> {
+        self.send_as_person_for(None, endpoint, text_, reply_to)
+            .await
+    }
+
+    /// Sends as you, and only as `expect` when it is given
+    /// (`MessagingOwner`).
+    pub async fn send_as_person_for(
+        &self,
+        expect: Option<&MessagingOwner>,
+        endpoint: &Endpoint,
+        text_: &str,
+        reply_to: Option<&str>,
+    ) -> Result<Sent, RpcError> {
         let body = text_.trim();
         if body.is_empty() {
             return Err(RpcError::invalid_params("Type a message first."));
@@ -987,10 +1007,12 @@ impl Core {
                 }
             }
         };
-        let identity = self.person_identity(false).await?;
+        let identity = self.person_identity_as(expect, false).await?;
         let (identity, sent) = match send(identity.clone()).await {
             Err(error) if error.is_auth_rejection() => {
-                let fresh = self.person_identity_refused(&identity.token).await?;
+                let fresh = self
+                    .person_identity_refused_as(expect, &identity.token)
+                    .await?;
                 (fresh.clone(), send(fresh).await)
             }
             other => (identity, other),
@@ -1121,14 +1143,27 @@ impl Core {
         endpoint: &Endpoint,
         before: Option<&str>,
     ) -> Result<History, RpcError> {
-        let identity = self.person_identity(false).await?;
+        self.history_for(None, endpoint, before).await
+    }
+
+    /// Your conversation with `endpoint`, as `history`, read only as
+    /// `expect` when it is given (`MessagingOwner`).
+    pub async fn history_for(
+        self: &Arc<Self>,
+        expect: Option<&MessagingOwner>,
+        endpoint: &Endpoint,
+        before: Option<&str>,
+    ) -> Result<History, RpcError> {
+        let identity = self.person_identity_as(expect, false).await?;
         let scope = self.person_scope(&identity);
         self.person_read_allowed(&scope)?;
         let result = match self.history_as(&identity, endpoint, before).await {
             Err(error) if error.is_auth_rejection() => {
                 // Nothing read with the refused token is used again.
                 self.messaging.lock().unwrap().drop_listing();
-                let fresh = self.person_identity_refused(&identity.token).await?;
+                let fresh = self
+                    .person_identity_refused_as(expect, &identity.token)
+                    .await?;
                 self.history_as(&fresh, endpoint, before)
                     .await
                     .map(|m| (fresh, m))
@@ -1136,6 +1171,9 @@ impl Core {
             other => other.map(|m| (identity, m)),
         };
         let (identity, messages) = result.map_err(|e| self.person_error(&scope, &e))?;
+        // Read as the account meant, which may have been signed out of
+        // while it was read: then none of it is handed out.
+        self.owner_still_signed_in(expect)?;
         Ok(History {
             identity: identity.name,
             messages,

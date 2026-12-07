@@ -21,6 +21,8 @@ impl Store {
                 && (base.pending_native_settlements.is_none()
                     || side.pending_native_settlements.is_some())
                 && (base.native_reads.is_none() || side.native_reads.is_some())
+                && (base.owner_input_intents.is_none() || side.owner_input_intents.is_some())
+                && (base.retired_owner_inputs.is_none() || side.retired_owner_inputs.is_some())
                 && (base.retired_native_reads.is_none() || side.retired_native_reads.is_some())
                 && (base.auto_activation_failures.is_none()
                     || side.auto_activation_failures.is_some())
@@ -30,6 +32,52 @@ impl Store {
             ours.ingress_records.as_ref(),
             theirs.ingress_records.as_ref(),
         ]);
+        let mut retired_owner_inputs = if [base, ours, theirs]
+            .iter()
+            .all(|s| s.retired_owner_inputs.is_none())
+        {
+            None
+        } else {
+            Some(
+                [base, ours, theirs]
+                    .into_iter()
+                    .flat_map(|s| s.retired_owner_inputs.iter().flatten().cloned())
+                    .collect(),
+            )
+        };
+        if let Some(keys) = retired_owner_inputs.as_mut() {
+            crate::relay::owner_input::preserve_legacy_alias_retirements(
+                keys,
+                base,
+                [ours, theirs],
+            );
+        }
+        let owner_input_intents =
+            if [base, ours, theirs]
+                .iter()
+                .all(|s| s.owner_input_intents.is_none())
+            {
+                None
+            } else {
+                let mut pending = Vec::new();
+                for intent in [base, ours, theirs]
+                    .into_iter()
+                    .flat_map(|s| s.owner_input_intents.iter().flatten())
+                {
+                    if !intent.settled(retired_owner_inputs.as_ref()) {
+                        if let Some(prior) = pending.iter_mut().find(
+                            |prior: &&mut crate::relay::owner_input::Intent| {
+                                prior.same_selection(intent)
+                            },
+                        ) {
+                            prior.terminal = prior.terminal.max(intent.terminal);
+                        } else {
+                            pending.push(intent.clone());
+                        }
+                    }
+                }
+                Some(pending)
+            };
         let retired_native_reads = if [base, ours, theirs]
             .iter()
             .all(|s| s.retired_native_reads.is_none())
@@ -54,6 +102,8 @@ impl Store {
         if ours == base && preserves_journals(theirs) {
             let mut result = theirs.clone();
             result.ingress_records = ingress_records;
+            result.owner_input_intents = owner_input_intents;
+            result.retired_owner_inputs = retired_owner_inputs;
             result.native_reads = native_reads;
             result.retired_native_reads = retired_native_reads;
             result.archived_session_keys = Store::merged_archive_keys(ours, theirs);
@@ -62,11 +112,15 @@ impl Store {
             super::integration::preserve_filters(&mut result, &[ours, base]);
             result.retire_unregistered_refusals(&[base, ours, theirs]);
             result.retire_displaced_native_reads(ours, &[base, ours, theirs]);
+            result.preserve_owner_input_generations(&[base, ours, theirs]);
+            result.retire_displaced_owner_inputs(&[base, ours, theirs]);
             return result;
         }
         if theirs == base && preserves_journals(ours) {
             let mut result = ours.clone();
             result.ingress_records = ingress_records;
+            result.owner_input_intents = owner_input_intents;
+            result.retired_owner_inputs = retired_owner_inputs;
             result.native_reads = native_reads;
             result.retired_native_reads = retired_native_reads;
             result.archived_session_keys = Store::merged_archive_keys(ours, theirs);
@@ -75,13 +129,18 @@ impl Store {
             super::integration::preserve_filters(&mut result, &[theirs, base]);
             result.retire_unregistered_refusals(&[base, ours, theirs]);
             result.retire_displaced_native_reads(ours, &[base, ours, theirs]);
+            result.preserve_owner_input_generations(&[base, ours, theirs]);
+            result.retire_displaced_owner_inputs(&[base, ours, theirs]);
             return result;
         }
-        let (registrations, tokens) = merge_agents(base, ours, theirs);
+        let (registrations, tokens) =
+            merge_agents(base, ours, theirs, retired_owner_inputs.as_ref());
         let mut result = Store {
             registrations,
             tokens,
             ingress_records,
+            owner_input_intents,
+            retired_owner_inputs,
             native_reads,
             retired_native_reads,
             agent_owners: merge_maps(&base.agent_owners, &ours.agent_owners, &theirs.agent_owners),
@@ -395,6 +454,8 @@ impl Store {
         // a locked setting at another value beside the lock.
         crate::relay::settings_policy::relock(&mut result);
         result.retire_displaced_native_reads(ours, &[base, ours, theirs]);
+        result.preserve_owner_input_generations(&[base, ours, theirs]);
+        result.retire_displaced_owner_inputs(&[base, ours, theirs]);
         result
     }
 
@@ -568,6 +629,7 @@ fn merge_agents(
     base: &Store,
     ours: &Store,
     theirs: &Store,
+    retired_owner_inputs: Option<&BTreeSet<String>>,
 ) -> (Vec<Registration>, BTreeMap<String, Secret>) {
     type Agent = (Registration, Option<Secret>);
     let agents = |store: &Store| -> Vec<Agent> {
@@ -604,6 +666,28 @@ fn merge_agents(
         ) else {
             return selected;
         };
+        let scope_retired = |origin: &str, recipient: &str, generation: Option<&str>| {
+            retired_owner_inputs.is_some_and(|keys| {
+                keys.contains(&crate::relay::owner_input::Intent::recipient_key(
+                    origin, recipient, generation,
+                ))
+            })
+        };
+        let retired = |r: &Registration| {
+            // Older clients can omit the generation on a metadata edit.
+            // The baseline supplies it only for the same enrollment.
+            let generation = r.owner_input_generation.as_deref().or_else(|| {
+                (same_scope(r, &base.0) && r.registered_at == base.0.registered_at)
+                    .then_some(base.0.owner_input_generation.as_deref())
+                    .flatten()
+            });
+            scope_retired(&r.base_url, &r.agent_id, generation)
+        };
+        match (retired(&ours.0), retired(&theirs.0)) {
+            (true, false) => return (**theirs).clone(),
+            (false, true) => return (**ours).clone(),
+            _ => {}
+        }
         // Credential/metadata refresh cannot resurrect a scope retired by
         // an explicit replacement. Keep replacement registration + token
         // together; unrelated scope conflicts retain the usual ours policy.
@@ -611,10 +695,41 @@ fn merge_agents(
             !same_scope(&base.0, &ours.0),
             !same_scope(&base.0, &theirs.0),
         ) {
-            (true, false) => (**ours).clone(),
-            (false, true) => (**theirs).clone(),
-            _ => selected,
+            (true, false) => return (**ours).clone(),
+            (false, true) => return (**theirs).clone(),
+            _ => {}
         }
+        if !same_scope(&ours.0, &theirs.0) || ours.0.registered_at != theirs.0.registered_at {
+            return selected;
+        }
+        let retired_alias = |r: &Registration| {
+            r.alias.iter().chain(r.retired()).any(|alias| {
+                let generation = alias.owner_input_generation.as_deref().or_else(|| {
+                    if !same_scope(r, &base.0) || r.registered_at != base.0.registered_at {
+                        return None;
+                    }
+                    base.0
+                        .alias
+                        .iter()
+                        .chain(base.0.retired())
+                        .find(|old| {
+                            old.agent_id == alias.agent_id
+                                && old.registered_at == alias.registered_at
+                        })
+                        .and_then(|old| old.owner_input_generation.as_deref())
+                });
+                scope_retired(&r.base_url, &alias.agent_id, generation)
+            })
+        };
+        let aliases = match (retired_alias(&ours.0), retired_alias(&theirs.0)) {
+            (true, false) => &theirs.0,
+            (false, true) => &ours.0,
+            _ => return selected,
+        };
+        let mut selected = selected;
+        selected.0.alias = aliases.alias.clone();
+        selected.0.retired_aliases = aliases.retired_aliases.clone();
+        selected
     })
     .filter(|(registration, _)| {
         let name = &registration.name;

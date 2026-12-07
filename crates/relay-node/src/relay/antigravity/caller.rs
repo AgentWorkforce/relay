@@ -1,5 +1,5 @@
-//! Caller identification for tool commands running under Antigravity's shared
-//! `language_server`.
+//! Caller identification for tool commands running under an Antigravity
+//! runtime: the desktop app's shared `language_server`, or the `agy` CLI.
 //!
 //! When `language_server` holds a single conversation open, its open
 //! `conversations/<uuid>.db` descriptor names the caller directly. When it
@@ -15,7 +15,7 @@
 //! `_AGY_CMD` variable its command came in, and under PowerShell it can rewrite
 //! its own command line in memory. So on Windows a caller is identified only
 //! while `language_server` holds a single conversation.
-use super::{proof, AntigravityConfig};
+use super::{proof, AntigravityConfig, Host};
 use crate::relay::process::{ProcessInfo, ProcessTable};
 use crate::relay::store::is_uuid;
 use serde_json::Value;
@@ -48,11 +48,11 @@ pub(super) fn identify_on(
     host: ProcessInfo,
     direct_child: Option<ProcessInfo>,
 ) -> Option<String> {
-    let runtime = proof::runtime(table, host.pid, uid)?;
+    let (runtime, kind) = proof::host(table, host.pid, uid)?;
     if runtime != host {
         return None;
     }
-    let held = proof::held(config, table, host.pid, uid);
+    let held = proof::attributable(config, table, host.pid, uid);
     if held.is_empty() {
         return None;
     }
@@ -67,7 +67,7 @@ pub(super) fn identify_on(
     let mut matches = Vec::new();
     let mut uncertain = false;
     for sid in &held {
-        match active_turn_commands(config, sid) {
+        match active_turn_commands(config, kind, sid) {
             Some(commands) => {
                 if commands.iter().any(|c| c == &command) {
                     matches.push(sid.clone());
@@ -82,7 +82,7 @@ pub(super) fn identify_on(
     let chosen = matches.into_iter().next()?;
     let still_same = table.process(host.pid) == Some(host)
         && table.process(child.pid) == Some(child)
-        && proof::held(config, table, host.pid, uid)
+        && proof::attributable(config, table, host.pid, uid)
             .iter()
             .any(|sid| sid == &chosen);
     still_same.then_some(chosen)
@@ -113,11 +113,14 @@ enum TranscriptFile {
     Unreadable,
 }
 
-fn transcript_file(config: &AntigravityConfig, sid: &str) -> TranscriptFile {
+fn transcript_file(config: &AntigravityConfig, host: Host, sid: &str) -> TranscriptFile {
     if !is_uuid(sid) {
         return TranscriptFile::Unreadable;
     }
-    let logs = config.brain().join(sid).join(".system_generated/logs");
+    let logs = config
+        .brain_of(host)
+        .join(sid)
+        .join(".system_generated/logs");
     for name in ["transcript_full.jsonl", "transcript.jsonl"] {
         let path = logs.join(name);
         match std::fs::metadata(&path) {
@@ -130,8 +133,11 @@ fn transcript_file(config: &AntigravityConfig, sid: &str) -> TranscriptFile {
     TranscriptFile::Absent
 }
 
+/// The transcript of `sid`, in the folder of the host whose conversation it
+/// is (`AntigravityConfig::host_of_conversation`).
 pub(super) fn transcript_path(config: &AntigravityConfig, sid: &str) -> Option<PathBuf> {
-    match transcript_file(config, sid) {
+    let host = config.host_of_conversation(sid)?;
+    match transcript_file(config, host, sid) {
         TranscriptFile::Readable(path) => Some(path),
         TranscriptFile::Absent | TranscriptFile::Unreadable => None,
     }
@@ -140,8 +146,8 @@ pub(super) fn transcript_path(config: &AntigravityConfig, sid: &str) -> Option<P
 /// Returns `Some(rows)` for the active turn (empty when no transcript file
 /// exists yet), or `None` when the transcript exists but is unreadable or
 /// truncated past `TAIL_BYTES` without a visible turn boundary.
-fn active_turn_rows(config: &AntigravityConfig, sid: &str) -> Option<Vec<Value>> {
-    let path = match transcript_file(config, sid) {
+fn active_turn_rows(config: &AntigravityConfig, host: Host, sid: &str) -> Option<Vec<Value>> {
+    let path = match transcript_file(config, host, sid) {
         TranscriptFile::Absent => return Some(Vec::new()),
         TranscriptFile::Unreadable => return None,
         TranscriptFile::Readable(path) => path,
@@ -168,8 +174,8 @@ fn active_turn_rows(config: &AntigravityConfig, sid: &str) -> Option<Vec<Value>>
     Some(rows.split_off(turn_start))
 }
 
-fn active_turn_commands(config: &AntigravityConfig, sid: &str) -> Option<Vec<String>> {
-    let rows = active_turn_rows(config, sid)?;
+fn active_turn_commands(config: &AntigravityConfig, host: Host, sid: &str) -> Option<Vec<String>> {
+    let rows = active_turn_rows(config, host, sid)?;
     let mut commands = Vec::new();
     for row in &rows {
         if row["type"].as_str() != Some("PLANNER_RESPONSE") {
@@ -191,8 +197,8 @@ fn active_turn_commands(config: &AntigravityConfig, sid: &str) -> Option<Vec<Str
 /// Parse the tail rows of `sid`'s transcript for the in-flight hook check.
 /// Returns `Some(rows)` (empty when no transcript file exists yet), or `None`
 /// when an existing transcript cannot be read or contains invalid JSON.
-fn recent_turn_rows(config: &AntigravityConfig, sid: &str) -> Option<Vec<Value>> {
-    let path = match transcript_file(config, sid) {
+fn recent_turn_rows(config: &AntigravityConfig, host: Host, sid: &str) -> Option<Vec<Value>> {
+    let path = match transcript_file(config, host, sid) {
         TranscriptFile::Absent => return Some(Vec::new()),
         TranscriptFile::Unreadable => return None,
         TranscriptFile::Readable(path) => path,
@@ -223,11 +229,12 @@ fn recent_turn_rows(config: &AntigravityConfig, sid: &str) -> Option<Vec<Value>>
 /// commands like `rg antigravity-hook` and completed commands return `false`.
 pub(super) fn inflight_hook_invocation(
     config: &AntigravityConfig,
+    host: Host,
     sid: &str,
     helper: &Path,
     event: &str,
 ) -> bool {
-    let Some(rows) = recent_turn_rows(config, sid) else {
+    let Some(rows) = recent_turn_rows(config, host, sid) else {
         return true;
     };
     let Some(last_planner_idx) = rows

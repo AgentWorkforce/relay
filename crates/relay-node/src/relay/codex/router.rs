@@ -85,7 +85,7 @@ pub trait CodexRoutes: Send + Sync {
         _text: &str,
         _message_id: &str,
         _owner: &str,
-        _admit: &(dyn Fn() -> bool + Send + Sync),
+        _admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> Result<bool, TurnError> {
         Ok(false)
     }
@@ -95,7 +95,7 @@ pub trait CodexRoutes: Send + Sync {
         text: &str,
         message_id: &str,
         owner: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
         _accepted: &(dyn Fn(super::TurnReceipt) + Send + Sync),
     ) -> Result<bool, TurnError> {
         self.native_window(thread, text, message_id, owner, admit)
@@ -109,7 +109,7 @@ pub trait CodexRoutes: Send + Sync {
         _text: &str,
         _message_id: &str,
         _owner: &str,
-        _admit: &(dyn Fn() -> bool + Send + Sync),
+        _admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> Result<bool, TurnError> {
         Ok(false)
     }
@@ -122,7 +122,7 @@ pub trait CodexRoutes: Send + Sync {
         text: &str,
         message_id: &str,
         owner: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
         _deadline: std::time::Instant,
     ) -> Result<bool, TurnError> {
         self.native_window(thread, text, message_id, owner, admit)
@@ -135,7 +135,7 @@ pub trait CodexRoutes: Send + Sync {
         text: &str,
         message_id: &str,
         owner: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
         _deadline: std::time::Instant,
         accepted: &(dyn Fn(super::TurnReceipt) + Send + Sync),
     ) -> Result<bool, TurnError> {
@@ -150,7 +150,7 @@ pub trait CodexRoutes: Send + Sync {
         text: &str,
         message_id: &str,
         owner: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
         _accepted: &(dyn Fn(super::TurnReceipt) + Send + Sync),
     ) -> Result<bool, TurnError> {
         self.native_window_fast(thread, text, message_id, owner, admit)
@@ -189,6 +189,17 @@ pub trait CodexRoutes: Send + Sync {
         _steer: Option<&str>,
         _message_id: &str,
         _interrupt: bool,
+    ) -> Result<app_server::recovery::Recovery, TurnError> {
+        Ok(app_server::recovery::Recovery::Unavailable)
+    }
+    fn recover_stalled_checked(
+        &self,
+        _thread: &str,
+        _turn: &str,
+        _steer: Option<&str>,
+        _message_id: &str,
+        _interrupt: bool,
+        _admit: &dyn Fn() -> bool,
     ) -> Result<app_server::recovery::Recovery, TurnError> {
         Ok(app_server::recovery::Recovery::Unavailable)
     }

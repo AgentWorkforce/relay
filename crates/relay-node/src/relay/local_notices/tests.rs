@@ -59,7 +59,7 @@ impl Injector for Probe {
         _: &Registration,
         _: &DeliveryRoute<'_>,
         _: &str,
-        _: &(dyn Fn() -> bool + Send + Sync),
+        _: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> InjectOutcome {
         panic!("a coordination notice can never become native input")
     }

@@ -47,6 +47,17 @@ impl CodexRouter {
         text: &str,
         spawned: bool,
     ) -> InjectOutcome {
+        self.wait_for_turn_checked(thread, message_id, text, spawned, None)
+    }
+
+    pub(crate) fn wait_for_turn_checked(
+        &self,
+        thread: &str,
+        message_id: &str,
+        text: &str,
+        spawned: bool,
+        admit: Option<&(dyn crate::relay::inject::NativeAdmission + Send + Sync)>,
+    ) -> InjectOutcome {
         let waiting = || InjectOutcome::Waiting(BUSY.into());
         let progress = self.routes.progress(thread);
         let now = (self.now)();
@@ -80,10 +91,36 @@ impl CodexRouter {
             let steer = (!super::super::compact::enabled()).then_some(text);
             // A steer hands the message over, so it is claimed from the
             // turn hook first, as every other route does.
-            match steer.map_or(Ok(()), |_| self.leave_turn_hook(message_id)) {
-                Ok(()) => self
-                    .routes
-                    .recover_stalled(thread, &turn, steer, message_id, interrupt),
+            let checked = admit.map_or(Ok(()), |admit| admit.check());
+            match checked.and_then(|()| steer.map_or(Ok(()), |_| self.leave_turn_hook(message_id)))
+            {
+                Ok(()) => match admit {
+                    Some(admit) => {
+                        let denied = std::cell::RefCell::new(None);
+                        let result = self.routes.recover_stalled_checked(
+                            thread,
+                            &turn,
+                            steer,
+                            message_id,
+                            interrupt,
+                            &|| {
+                                if let Err(outcome) = admit.check() {
+                                    denied.replace(Some(outcome));
+                                    return false;
+                                }
+                                true
+                            },
+                        );
+                        if let Some(outcome) = denied.into_inner() {
+                            self.end_recovery(thread, &result);
+                            return outcome;
+                        }
+                        result
+                    }
+                    None => self
+                        .routes
+                        .recover_stalled(thread, &turn, steer, message_id, interrupt),
+                },
                 Err(outcome) => {
                     self.end_recovery(thread, &Ok(Recovery::Unavailable));
                     return outcome;

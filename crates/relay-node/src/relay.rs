@@ -111,6 +111,8 @@ pub mod local;
 pub mod local_methods;
 pub mod local_notices;
 pub mod machine;
+#[cfg(unix)]
+mod managed_native;
 pub mod managed_sessions;
 pub mod message_pointer;
 pub mod messaging;
@@ -127,6 +129,7 @@ pub mod opencode;
 pub mod opencode_existing;
 pub mod opencode_serve;
 pub mod outbound;
+pub(crate) mod owner_input;
 pub mod paseo;
 pub mod paths;
 pub mod peer;

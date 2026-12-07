@@ -177,7 +177,7 @@ impl Fixture {
 
     async fn read(&self, delivery: &Delivery) {
         self.core
-            .handle_pending(std::slice::from_ref(delivery), &self.registration)
+            .handle_pending(std::slice::from_ref(delivery), &self.registration, true)
             .await;
     }
 

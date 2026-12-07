@@ -66,8 +66,11 @@ impl Core {
             // them.
             self.add_fetch_hints(&registration.target, &mut delivery.attachments)
                 .await;
+            // A kept-message read has a message ID, not a pending delivery
+            // identity. It must not create or recover a delivery selection.
+            let owner = self.verified_native_input(registration, &delivery).await;
             let (framed, _, source) = self
-                .session_text(registration, (&delivery, None), false, false)
+                .format_session_text(registration, (&delivery, None), false, false, owner)
                 .await;
             // A delegate's approval is attested again by Agent Relay Cloud,
             // for the same sources as at delivery (`Core::with_delegation`);

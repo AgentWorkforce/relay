@@ -117,6 +117,11 @@ pub const CONFIGURED_KEYS: [&str; 6] = [
 /// The setting naming this computer's spawn node.
 pub const NODE_NAME: &str = "spawn_node_name";
 
+/// Why the spawn node cannot be named here ([`NODE_NAME`]): on a gate-only
+/// install its node credential is bound to the name Control gave it. As
+/// `GET /settings` lists it, and a name other than `""` is refused.
+pub const NODE_NAME_GATE_ONLY: &str = "Naming this computer on Agent Relay is not available here: it reaches its workspace only through relaygate, whose node credential is bound to the name it was given, so its spawn node cannot be renamed.";
+
 /// The longest node name: a DNS label's.
 pub const MAX_NODE_NAME: usize = 63;
 
@@ -572,6 +577,14 @@ fn put_back_harness(store: &mut Store, write: &StoreWrite, id: HarnessId) -> boo
 }
 
 impl Core {
+    /// Why the spawn node cannot be named on this computer, when it cannot
+    /// ([`NODE_NAME_GATE_ONLY`]); `None` otherwise.
+    pub(crate) fn node_name_unavailable(&self) -> Option<&'static str> {
+        self.workspace()
+            .is_some_and(|workspace| workspace.is_gate_only())
+            .then_some(NODE_NAME_GATE_ONLY)
+    }
+
     /// Whether this is Agent Relay Dev, which turns approvals from the
     /// spawning agent on by default.
     pub(crate) fn development(&self) -> bool {

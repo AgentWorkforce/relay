@@ -29,6 +29,9 @@ pub enum StatusRead {
     /// Not on the relay yet, but automatic activation is on: the core puts
     /// the session on the relay by itself within seconds.
     Joining,
+    /// Another build on this computer puts the session on the relay by
+    /// itself; that build's hook tells the chat, and this one says nothing.
+    Elsewhere,
     /// On the relay, with the name, address and access status reported.
     OnRelay {
         name: String,
@@ -106,6 +109,9 @@ pub fn read_status(http_status: u16, body: &[u8]) -> StatusRead {
         // session's folder is excluded from it.
         if !on_relay && session["auto_activates"].as_bool() == Some(true) {
             return StatusRead::Joining;
+        }
+        if !on_relay && session["activated_elsewhere"].as_bool() == Some(true) {
+            return StatusRead::Elsewhere;
         }
         // Registered sessions always retain their identity preamble above.
         // The optional flag also distinguishes an unknown initial policy from

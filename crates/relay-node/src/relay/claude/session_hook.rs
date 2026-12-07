@@ -1115,6 +1115,19 @@ mod tests {
             read_status(200, skipped),
             StatusRead::Registered { .. }
         ));
+        // Another build on this computer puts the chat on: its hook speaks,
+        // and this one is silent rather than promising a second identity.
+        let elsewhere = br#"{"ok":true,"data":{"auto_activate":true,"allow_self_registration":true,"session":{"registered":false,"auto_activates":false,"activated_elsewhere":true}}}"#;
+        assert_eq!(read_status(200, elsewhere), StatusRead::Elsewhere);
+        assert_eq!(
+            hook_output(
+                Some(StatusRead::Elsewhere),
+                Path::new("/run/user/1000/agent-relay/relay.sock"),
+                true,
+                None
+            ),
+            json!({})
+        );
         // Already on the relay: the identity reminder, whatever the setting.
         let on = br#"{"ok":true,"data":{"auto_activate":true,"session":{"registered":true,"name":"n","address":"n@m"}}}"#;
         assert!(matches!(read_status(200, on), StatusRead::OnRelay { .. }));

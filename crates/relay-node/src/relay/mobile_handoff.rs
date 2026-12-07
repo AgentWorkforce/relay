@@ -117,6 +117,57 @@ impl Core {
         Ok(())
     }
 
+    /// Resolve an existing receipt without extending its lease or ringing the plugin.
+    pub(crate) fn observe_mobile_delivery(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+        revoke: bool,
+    ) -> Option<InjectOutcome> {
+        if registration.target.kind != SessionKind::ClaudeTerminal
+            || !self
+                .config
+                .app_data_dir
+                .join("mobile-claude-handoff/queue.json")
+                .exists()
+        {
+            return None;
+        }
+        let binding = self.mobile_handoff_registration(registration);
+        let key = binding.as_ref().map(scope);
+        let result = journal::edit(&self.config.app_data_dir, |queue| {
+            let mut changed = false;
+            let outcome = key
+                .as_deref()
+                .and_then(|key| {
+                    let before = (queue.status(key), queue.notice(key));
+                    let outcome = queue.observe_previous(
+                        key,
+                        &delivery.id,
+                        revoke,
+                        crate::relay::state::now_ms(),
+                    );
+                    changed = before != (queue.status(key), queue.notice(key));
+                    outcome
+                })
+                .or_else(|| {
+                    queue
+                        .contains_delivery(&delivery.id)
+                        .then_some(journal::Outcome::InDoubt)
+                });
+            Ok((outcome, changed))
+        });
+        match result {
+            Ok((outcome, changed)) => {
+                if changed {
+                    self.mobile_handoff_changed(registration);
+                }
+                outcome.map(delivery_outcome)
+            }
+            Err(reason) => Some(InjectOutcome::Retry(reason)),
+        }
+    }
+
     /// A previously leased native message never falls back to a peer inbox,
     /// even after opt-out or a change to the current human's authority.
     pub(crate) async fn previous_mobile_delivery(
@@ -422,30 +473,158 @@ impl Core {
         text: &str,
         owner_only: bool,
     ) -> InjectOutcome {
-        let Some(binding) = self
-            .mobile_handoff_binding(registration)
-            .await
-            .filter(|binding| !owner_only || direct_from(delivery, Some(&binding.owner)))
-        else {
-            return InjectOutcome::Refused(
-                "The signed-in machine owner could not be verified.".into(),
-            );
+        let authority = if owner_only {
+            match self
+                .native_input_authority_checked(registration, delivery)
+                .await
+            {
+                Ok(authority) => Some(authority),
+                Err(failure) => return failure.outcome(),
+            }
+        } else {
+            None
+        };
+        let binding = if let Some(authority) = &authority {
+            if !self.mobile_handoff_enabled(registration) {
+                return InjectOutcome::Refused(
+                    "This session has no enabled native mobile route.".into(),
+                );
+            }
+            self.mobile_handoff_registration(registration)
+                .map(|canonical| Binding {
+                    scope: scope(&canonical),
+                    owner: authority.owner_agent_id.clone(),
+                })
+        } else {
+            self.mobile_handoff_binding(registration).await
+        };
+        let Some(binding) = binding else {
+            return InjectOutcome::Refused("The native mobile session binding changed.".into());
         };
         // The organization's hand-over gate, with no await before the journal
         // takes the turn.
+        if let Some(authority) = &authority {
+            if let Err(failure) = authority.check(self, registration) {
+                return failure.outcome();
+            }
+        }
         if let Some(waiting) = self.hand_over_held(registration, delivery) {
             return waiting;
         }
-        let result = journal::edit(&self.config.app_data_dir, |queue| {
-            let key = binding.scope.clone();
-            let before = (queue.status(&key), queue.notice(&key));
-            queue.prune(|id| self.store.read(|store| store.was_handled(id)));
-            let now = crate::relay::state::now_ms();
-            let new = !queue.contains_delivery(&delivery.id);
-            let outcome = queue.enqueue_from(binding, &delivery.id, text, !owner_only, now)?;
-            let changed = before != (queue.status(&key), queue.notice(&key));
-            Ok((outcome, changed, new))
-        });
+        #[cfg(test)]
+        if let Some(before) = self
+            .owner_input_before_mobile_journal
+            .lock()
+            .unwrap()
+            .take()
+        {
+            before();
+        }
+        #[cfg(unix)]
+        let managed_route = if owner_only {
+            match self.lock_managed_mobile(registration, delivery).await {
+                Ok(route) => route,
+                Err(outcome) => return outcome,
+            }
+        } else {
+            None
+        };
+        let retired =
+            || InjectOutcome::Refused("This native delivery or recipient has been retired.".into());
+        let unreadable =
+            || InjectOutcome::Waiting("Waiting to read the current native input state.".into());
+        let disabled = || {
+            InjectOutcome::Refused(
+                "The native mobile route was turned off before submission.".into(),
+            )
+        };
+        let admit = || {
+            if let Some(authority) = &authority {
+                self.store.reload().map_err(|_| unreadable())?;
+                authority
+                    .check(self, registration)
+                    .map_err(|failure| failure.outcome())?;
+                if self.native_input_retired(registration, delivery) {
+                    return Err(retired());
+                }
+                if !self.store.read(|store| store.mobile_claude_handoff_on()) {
+                    return Err(disabled());
+                }
+                if !self.mobile_handoff_enabled(registration) {
+                    return Err(InjectOutcome::Waiting(
+                        "Waiting for the selected Claude mobile route.".into(),
+                    ));
+                }
+            }
+            self.hand_over_held(registration, delivery)
+                .map_or(Ok(()), Err)
+        };
+        let result = journal::edit_with_commit(
+            &self.config.app_data_dir,
+            |queue| {
+                let key = binding.scope.clone();
+                let before = (queue.status(&key), queue.notice(&key));
+                let now = crate::relay::state::now_ms();
+                queue.prune(|id| self.store.read(|store| store.was_handled(id)));
+                let new = !queue.contains_delivery(&delivery.id);
+                let outcome = queue.enqueue_from(binding, &delivery.id, text, !owner_only, now)?;
+                let changed = before != (queue.status(&key), queue.notice(&key));
+                Ok((outcome, changed, new))
+            },
+            |&(_, _, _new), commit| {
+                if let Err(outcome) = admit() {
+                    return Ok(Err(outcome));
+                }
+                #[cfg(unix)]
+                let route = managed_route.as_ref().filter(|_| _new);
+                #[cfg(unix)]
+                if let Some(route) = route {
+                    if let Err(outcome) = route.claim() {
+                        return Ok(Err(outcome));
+                    }
+                    if let Err(outcome) = admit() {
+                        route.release_unsubmitted();
+                        return Ok(Err(outcome));
+                    }
+                }
+                #[cfg(all(test, unix))]
+                if let Some(before) = self.owner_input_before_mobile_commit.lock().unwrap().take() {
+                    before();
+                }
+                let saved = if let Some(authority) = &authority {
+                    self.store
+                        .with_latest_locked(|store| {
+                            if let Err(failure) =
+                                authority.check_persisted(store, self.owner_input_now_ms())
+                            {
+                                return Ok(Err(failure.outcome()));
+                            }
+                            if store.native_input_retired(registration, delivery) {
+                                return Ok(Err(retired()));
+                            }
+                            if !store.mobile_claude_handoff_on() {
+                                return Ok(Err(disabled()));
+                            }
+                            commit.write().map(Ok)
+                        })
+                        .unwrap_or_else(|_| Ok(Err(unreadable())))
+                } else {
+                    commit.write().map(Ok)
+                };
+                #[cfg(unix)]
+                if let Some(route) = route.filter(|_| matches!(&saved, Ok(Err(_)))) {
+                    route.release_unsubmitted();
+                }
+                saved
+            },
+        );
+        #[cfg(unix)]
+        drop(managed_route);
+        let result = match result {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(outcome)) => return outcome,
+            Err(error) => Err(error),
+        };
         if result.as_ref().is_ok_and(|(_, changed, _)| *changed) {
             self.mobile_handoff_changed(registration);
         }

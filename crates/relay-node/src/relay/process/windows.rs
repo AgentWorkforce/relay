@@ -566,6 +566,28 @@ impl ProcessTable for SystemProcesses {
             && self.windows_signatures.trusted_antigravity(executable)
     }
 
+    /// Google's `agy.exe` CLI: the running image of `pid`, at
+    /// `%LOCALAPPDATA%\agy\bin\agy.exe` where Google's installer
+    /// (`install.ps1`) puts it, and Authenticode-signed by Google LLC. The
+    /// signature does not name the program, so the location is what tells
+    /// the CLI from another Google-signed program renamed `agy.exe`. An
+    /// install moved elsewhere with `--dir` is not recognized.
+    fn is_trusted_antigravity_cli(&self, pid: i32, executable: &Path) -> bool {
+        crate::relay::antigravity::proof::cli_named(
+            crate::relay::antigravity::proof::Platform::Windows,
+            executable,
+        ) && std::env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .is_some_and(|local| {
+                crate::relay::antigravity::proof::windows_agy_install(executable, Path::new(&local))
+            })
+            && self.executable(pid).is_some_and(|running| {
+                crate::relay::antigravity::proof::windows_key(&running)
+                    == crate::relay::antigravity::proof::windows_key(executable)
+            })
+            && self.windows_signatures.trusted_antigravity(executable)
+    }
+
     fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
         let key = crate::relay::antigravity::proof::windows_key(bundle);
         antigravity_roots()

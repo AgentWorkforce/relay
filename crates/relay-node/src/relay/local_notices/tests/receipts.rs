@@ -38,7 +38,7 @@ impl CodexRoutes for DiskRoutes {
         _: &str,
         _: &str,
         _: &str,
-        _: &(dyn Fn() -> bool + Send + Sync),
+        _: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> Result<bool, TurnError> {
         self.submit("native_window");
         Ok(false)

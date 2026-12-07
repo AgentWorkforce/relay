@@ -112,6 +112,14 @@ pub trait Adapter: Send + Sync {
     /// The caller holds one route lock and a durable pending record. An
     /// uncertain result must never be represented as Retry or Waiting.
     fn inject(&self, request: &Request<'_>, command_id: &str) -> Outcome;
+    fn inject_checked(
+        &self,
+        _request: &Request<'_>,
+        _command_id: &str,
+        _admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Outcome {
+        Outcome::Refused(Failure::UnsupportedRoute)
+    }
     /// Reconcile or idempotently replay the same durable command after an
     /// uncertain attempt. Providers without a durable command id must keep the
     /// attempt in doubt.

@@ -1920,7 +1920,7 @@ impl Injector for LocalInjector {
         registration: &crate::relay::store::Registration,
         route: &crate::relay::inject::DeliveryRoute<'_>,
         text: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> InjectOutcome {
         self.deliver_native_continuation(registration, route, text, admit)
     }
@@ -1934,7 +1934,7 @@ impl Injector for LocalInjector {
         registration: &crate::relay::store::Registration,
         route: &crate::relay::inject::DeliveryRoute<'_>,
         text: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
         accepted: &(dyn Fn(crate::relay::codex::TurnReceipt) + Send + Sync),
     ) -> InjectOutcome {
         if route.native && self.native_turn_receipts(registration) {
@@ -2029,6 +2029,28 @@ impl Injector for LocalInjector {
         (registration.target.kind == SessionKind::Codex).then(|| {
             self.codex
                 .wait_for_turn(&registration.target.id, message_id, text, spawned)
+        })
+    }
+
+    fn waiting_codex_turn_checked(
+        &self,
+        registration: &crate::relay::store::Registration,
+        message_id: &str,
+        text: &str,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        let spawned = registration
+            .spawn
+            .as_ref()
+            .is_some_and(|s| s.harness == "codex" && s.taken_over_at.is_none());
+        (registration.target.kind == SessionKind::Codex).then(|| {
+            self.codex.wait_for_turn_checked(
+                &registration.target.id,
+                message_id,
+                text,
+                spawned,
+                Some(admit),
+            )
         })
     }
 

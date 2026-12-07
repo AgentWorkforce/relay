@@ -16,7 +16,7 @@ pub(super) fn window_native_turn(
     text: &str,
     message_id: &str,
     expected_owner: &str,
-    admit: &(dyn Fn() -> bool + Send + Sync),
+    admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
 ) -> Result<bool, TurnError> {
     window_native_turn_with_speed(
         socket,
@@ -37,7 +37,7 @@ pub(super) fn window_native_turn_with_receipt(
     text: &str,
     message_id: &str,
     expected_owner: &str,
-    admit: &(dyn Fn() -> bool + Send + Sync),
+    admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
 ) -> Result<bool, TurnError> {
     window_native_turn_with_speed(
@@ -62,7 +62,7 @@ pub(super) fn window_native_turn_fast(
     text: &str,
     message_id: &str,
     expected_owner: &str,
-    admit: &(dyn Fn() -> bool + Send + Sync),
+    admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
 ) -> Result<bool, TurnError> {
     window_native_turn_with_speed(
         socket,
@@ -85,7 +85,7 @@ pub(super) fn window_native_turn_fast_until(
     text: &str,
     message_id: &str,
     expected_owner: &str,
-    admit: &(dyn Fn() -> bool + Send + Sync),
+    admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     deadline: std::time::Instant,
 ) -> Result<bool, TurnError> {
     window_native_turn_with_speed(
@@ -107,7 +107,7 @@ pub(super) fn window_native_turn_fast_until_with_receipt(
     text: &str,
     message_id: &str,
     expected_owner: &str,
-    admit: &(dyn Fn() -> bool + Send + Sync),
+    admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     deadline: std::time::Instant,
     accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
 ) -> Result<bool, TurnError> {
@@ -131,7 +131,7 @@ pub(super) fn window_native_turn_fast_with_receipt(
     text: &str,
     message_id: &str,
     expected_owner: &str,
-    admit: &(dyn Fn() -> bool + Send + Sync),
+    admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     accepted: &(dyn Fn(super::super::TurnReceipt) + Send + Sync),
 ) -> Result<bool, TurnError> {
     window_native_turn_with_speed(
@@ -153,7 +153,7 @@ fn window_native_turn_with_speed(
     text: &str,
     message_id: &str,
     expected_owner: &str,
-    admit: &(dyn Fn() -> bool + Send + Sync),
+    admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     fast: bool,
     deadline: Option<std::time::Instant>,
     accepted: Option<&(dyn Fn(super::super::TurnReceipt) + Send + Sync)>,
@@ -166,7 +166,7 @@ fn window_native_turn_with_speed(
         Ok(owners) => owners,
         Err(_) => return Ok(false),
     };
-    if owners.get(thread).map(String::as_str) != Some(expected_owner) || !admit() {
+    if owners.get(thread).map(String::as_str) != Some(expected_owner) || !admit.check().is_ok() {
         return Ok(false);
     }
     let started = if fast && deadline.is_none_or(|until| std::time::Instant::now() < until) {
@@ -196,6 +196,7 @@ impl SystemCodexRoutes {
         steer: Option<&str>,
         message_id: &str,
         interrupt: bool,
+        admit: &dyn Fn() -> bool,
     ) -> Result<app_server::recovery::Recovery, TurnError> {
         // Never steal a terminal's queue or interrupt a pending approval.
         if self.terminal_live(thread) || app_server::drive::awaiting_input(thread) {
@@ -210,7 +211,7 @@ impl SystemCodexRoutes {
         else {
             return Ok(app_server::recovery::Recovery::Unavailable);
         };
-        app_server::recovery::recover(
+        app_server::recovery::recover_checked(
             stream.as_mut(),
             thread,
             turn,
@@ -218,6 +219,7 @@ impl SystemCodexRoutes {
             message_id,
             interrupt,
             app_server::SEND_TIMEOUT,
+            admit,
         )
     }
 

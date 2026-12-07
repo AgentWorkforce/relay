@@ -371,3 +371,55 @@ fn a_first_read_that_fails_leaves_the_next_one_first() {
     assert!(!first);
     end(session);
 }
+
+#[test]
+fn native_admission_is_rechecked_after_the_pipe_writer_lock_and_before_any_byte() {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let home = tempfile::tempdir().unwrap();
+    let fifo = home.path().join("guarded.input");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let mut reader = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo)
+        .unwrap();
+    let allowed = AtomicBool::new(true);
+    let guard = crate::relay::inject::CheckedAdmission(|| {
+        if allowed.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(InjectOutcome::Waiting("proof expired".into()))
+        }
+    });
+    std::thread::scope(|scope| {
+        let held = lock(&WRITING);
+        let (entered, waiting) = std::sync::mpsc::sync_channel(0);
+        let (fifo, guard) = (&fifo, &guard);
+        let attempt = scope.spawn(move || {
+            entered.send(()).unwrap();
+            send_checked(fifo, "expired", guard)
+        });
+        waiting.recv().unwrap();
+        allowed.store(false, Ordering::SeqCst);
+        drop(held);
+        assert!(matches!(
+            attempt.join().unwrap(),
+            Err(SendError::Admission(InjectOutcome::Waiting(_)))
+        ));
+    });
+    let mut bytes = [0; 32];
+    assert_eq!(
+        reader.read(&mut bytes).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    allowed.store(true, Ordering::SeqCst);
+    send_checked(&fifo, "fresh", &guard).unwrap();
+    let count = reader.read(&mut bytes).unwrap();
+    assert_eq!(&bytes[..count], b"fresh\n");
+}

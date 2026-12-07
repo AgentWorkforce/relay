@@ -1895,6 +1895,22 @@ async fn on_a_gate_only_install_leader_approvals_are_unavailable_and_say_why() {
     let on = json!({"spawn_leader_approvals": true});
     let refused = f.core.set_settings(on.as_object().unwrap()).unwrap_err();
     assert_eq!(refused.message, crate::relay::leaders::GATE_ONLY);
+    // Naming the spawn node cannot work there either: absent, said why, a
+    // name refused and only clearing it taken.
+    use crate::relay::spawn::settings::{NODE_NAME, NODE_NAME_GATE_ONLY};
+    assert!(!values.contains_key(NODE_NAME));
+    let entry = listed
+        .iter()
+        .find(|entry| entry["key"] == NODE_NAME)
+        .unwrap();
+    assert_eq!(entry["available"], false);
+    assert_eq!(entry["unavailable"], NODE_NAME_GATE_ONLY);
+    let named = json!({NODE_NAME: "studio-mac"});
+    let refused = f.core.set_settings(named.as_object().unwrap()).unwrap_err();
+    assert_eq!(refused.message, NODE_NAME_GATE_ONLY);
+    f.core
+        .set_settings(json!({NODE_NAME: ""}).as_object().unwrap())
+        .unwrap();
     assert_eq!(
         f.core
             .store
