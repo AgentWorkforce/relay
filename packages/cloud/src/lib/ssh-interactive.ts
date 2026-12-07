@@ -258,9 +258,10 @@ function bindLocalStdin(write: (data: string) => void, onError: (error: Error) =
 
 /**
  * Copy local input to `write`. Before login every byte is forwarded, including
- * Ctrl+C. After login, Ctrl+C ends the session immediately. A lone Escape ends
- * it only after {@link LONE_ESCAPE_HOLD_MS}, so an arrow that starts with
- * Escape in one event and finishes in the next is typed through instead.
+ * Ctrl+C. After login, Ctrl+C ends the session immediately, including when it
+ * shares an event with other bytes. That event is not forwarded. A lone Escape
+ * ends the session only after {@link LONE_ESCAPE_HOLD_MS}, so an arrow that
+ * starts with Escape in one event and finishes in the next is typed through.
  */
 function bindPostLoginInput(
   write: (data: string) => void,
@@ -307,7 +308,7 @@ function bindPostLoginInput(
       write(text);
       return;
     }
-    if (data === '\u0003') {
+    if (data.includes('\u0003')) {
       clearHold();
       pending = '';
       onExit();

@@ -795,4 +795,72 @@ describe('runInteractiveSession — system OpenSSH', () => {
       stdoutWrite.mockRestore();
     }
   });
+
+  it('ends the session when Ctrl+C shares an event with other bytes and does not forward that event', async () => {
+    const stdout = new EventEmitter();
+    const child = new EventEmitter() as ChildProcess;
+    const stdin = fakeStdin();
+    child.stdin = stdin;
+    child.stdout = stdout as ChildProcess['stdout'];
+    child.stderr = new EventEmitter() as ChildProcess['stderr'];
+    child.kill = vi.fn(() => true);
+    const spawn = vi.fn(() => child);
+    const { opts } = createSession({ spawn, timeoutMs: 60_000 });
+    const stdoutWrite = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      const pending = runInteractiveSession(opts);
+      await Promise.resolve();
+      const write = stdin.write as ReturnType<typeof vi.fn>;
+      process.stdin.emit('data', 'x\u0003');
+      expect(write).toHaveBeenCalledWith('x\u0003');
+      const writesAfterPreLogin = write.mock.calls.length;
+      stdout.emit('data', Buffer.from(`${LAUNCH_CHECKPOINT_MARKER}\nYou are authenticated\n`));
+      process.stdin.emit('data', 'left\u0003right');
+      expect(write.mock.calls.length).toBe(writesAfterPreLogin);
+      expect(write).not.toHaveBeenCalledWith('left\u0003right');
+      expect(child.kill).toHaveBeenCalledWith('SIGTERM');
+      child.emit('close', 0, null);
+      await expect(pending).resolves.toMatchObject({ authDetected: true, exitCode: 0 });
+    } finally {
+      stdoutWrite.mockRestore();
+    }
+  });
+
+  it('ends a PTY session when Ctrl+C shares an event with other bytes', async () => {
+    Object.defineProperty(process.stdin, 'isTTY', { configurable: true, value: true });
+    Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true });
+    const writes: string[] = [];
+    const kill = vi.fn();
+    let onData: ((data: string) => void) | undefined;
+    let onExit: ((status: { exitCode: number | null; signal: string | null }) => void) | undefined;
+    const spawnLoginPty = vi.fn(() => ({
+      write: (data: string) => writes.push(data),
+      resize: () => {},
+      onData: (listener: (data: string) => void) => {
+        onData = listener;
+      },
+      onExit: (listener: (status: { exitCode: number | null; signal: string | null }) => void) => {
+        onExit = listener;
+      },
+      kill,
+    }));
+    const { opts } = createSession();
+    opts.runtime = { ...opts.runtime, spawnLoginPty };
+    const stdoutWrite = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      const pending = runInteractiveSession(opts);
+      await Promise.resolve();
+      onData?.(`${LAUNCH_CHECKPOINT_MARKER}\nYou are authenticated\n`);
+      process.stdin.emit('data', '\u001b[A');
+      expect(writes).toContain('\u001b[A');
+      expect(kill).not.toHaveBeenCalled();
+      process.stdin.emit('data', 'left\u0003right');
+      expect(writes).not.toContain('left\u0003right');
+      expect(kill).toHaveBeenCalledWith('SIGTERM');
+      onExit?.({ exitCode: 0, signal: null });
+      await expect(pending).resolves.toMatchObject({ authDetected: true, exitCode: 0 });
+    } finally {
+      stdoutWrite.mockRestore();
+    }
+  });
 });
