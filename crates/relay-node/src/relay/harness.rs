@@ -175,8 +175,10 @@ pub struct HarnessContext {
     /// services (`spawn::launch::systemd_run`).
     pub systemd_run: Option<PathBuf>,
     /// The core's Antigravity hook inbox, which a spawned `agy` claims each
-    /// message from before writing it to its input (`agy`); `None` where
-    /// nothing delivers through Antigravity's hooks.
+    /// message from before writing it to its input (`agy`). `None` when
+    /// this context was not given the inbox (`HarnessContext::system` gives
+    /// none; the core's own context does): a spawned `agy` then writes each
+    /// message to its input without claiming it from the hooks first.
     pub antigravity: Option<crate::relay::antigravity::AntigravityConfig>,
 }
 

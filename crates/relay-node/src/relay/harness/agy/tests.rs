@@ -124,6 +124,45 @@ fn a_turn_runs_until_its_result_is_the_last_event() {
 }
 
 #[test]
+fn a_result_longer_than_the_tail_still_ends_the_turn() {
+    let home = tempfile::tempdir().unwrap();
+    let agy = adapter(home.path(), Arc::new(FakeProcesses::default()));
+    let mut lines: Vec<String> = ONE_TURN.lines().map(String::from).collect();
+    lines.pop();
+    let answer = "x".repeat(3 * LOG_TAIL as usize);
+    lines.push(
+        serde_json::json!({"event": "result", "result": {
+            "conversation_id": SID, "status": "SUCCESS", "response": answer}})
+        .to_string(),
+    );
+    write_log(&agy, LAUNCH, &(lines.join("\n") + "\n"));
+    agy.bind(SID, LAUNCH).unwrap();
+    let log = channel::log_path(&agy.logs, &format!("agy-{LAUNCH}"));
+    assert_eq!(
+        read_tail(&log, LOG_TAIL).and_then(|tail| log_state(&tail)),
+        None
+    );
+    assert!(agy.idle(&format!("agy-{LAUNCH}")));
+    assert_eq!(
+        last_state(&log, LOG_TAIL, LOG_EVENT_MAX),
+        Some(WorkState::Idle)
+    );
+    // Read no further than `max`: an event longer than that is not seen.
+    assert_eq!(last_state(&log, 1024, 2 * LOG_TAIL), None);
+    // A cut first line is never taken for an event.
+    let cut = format!(
+        "{}\n{}\n",
+        r#"x","event":"result"}"#,
+        ONE_TURN.lines().nth(1).unwrap()
+    );
+    std::fs::write(&log, format!("{}{cut}", "y".repeat(100))).unwrap();
+    assert_eq!(
+        last_state(&log, cut.len() as u64, 1 << 20),
+        Some(WorkState::Working)
+    );
+}
+
+#[test]
 fn it_is_offered_where_agy_is_installed() {
     let home = tempfile::tempdir().unwrap();
     let env = BTreeMap::new();

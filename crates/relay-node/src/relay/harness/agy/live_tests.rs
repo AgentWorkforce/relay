@@ -22,6 +22,20 @@ fn agy() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// Stops the spawned agy when dropped, so a failed assertion does not
+/// leave it running.
+struct StopOnDrop<'a> {
+    agy: &'a AgyAdapter,
+    target: Target,
+    process: SpawnedProcess,
+}
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.agy.stop(&self.target, Some(&self.process));
+    }
+}
+
 fn wait_for(what: &str, within: Duration, mut done: impl FnMut() -> bool) {
     let until = Instant::now() + within;
     while !done() {
@@ -73,6 +87,11 @@ fn a_spawned_agy_is_its_discovered_conversation_and_answers_a_second_turn() {
     eprintln!("launched: {launched:?}");
     let target = launched.target.clone();
     let process = launched.process.expect("its process");
+    let _stop = StopOnDrop {
+        agy: &agy,
+        target: target.clone(),
+        process,
+    };
     assert_eq!(target.kind, SessionKind::Antigravity);
     assert!(is_uuid(&target.id));
     assert!(agy.owns(&target));

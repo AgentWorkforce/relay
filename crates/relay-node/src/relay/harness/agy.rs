@@ -76,8 +76,11 @@ fn adapter(cx: &HarnessContext) -> Arc<dyn HarnessAdapter> {
 /// message: under Relaycast's 30 s dispatch timeout, after which it may
 /// dispatch the spawn again and reject this node's late answer.
 const READY_TIMEOUT: Duration = Duration::from_secs(25);
-/// How much of a log's end is read for its state.
+/// How much of a log's end is read first for its state.
 const LOG_TAIL: u64 = 64 * 1024;
+/// How far back a log is read for its last whole event: a turn's `result`
+/// carries its whole answer, so it can be much longer than `LOG_TAIL`.
+const LOG_EVENT_MAX: u64 = 32 * 1024 * 1024;
 /// How much of a log's start is read for its conversation: the first
 /// `init` event lists every tool, so it can be long.
 const LOG_HEAD: u64 = 1024 * 1024;
@@ -142,7 +145,11 @@ impl AgyAdapter {
     }
 
     fn log_state(&self, name: &str) -> Option<WorkState> {
-        log_state(&read_tail(&channel::log_path(&self.logs, name), LOG_TAIL)?)
+        last_state(
+            &channel::log_path(&self.logs, name),
+            LOG_TAIL,
+            LOG_EVENT_MAX,
+        )
     }
 
     /// Whether `sid`'s chat is between turns: reading its input, no turn
@@ -163,17 +170,23 @@ impl AgyAdapter {
     ) -> Result<(String, TaskHandoff), String> {
         let log = channel::log_path(&self.logs, name);
         let mut sid = None;
+        // The log is read again only once it grew.
+        let mut read = 0;
         loop {
             // Whether it ended is checked before the log is read, so what
             // it wrote before ending still counts.
             let replaced =
                 launched.is_some_and(|launched| !launched.is(self.table.process(launched.pid)));
             let gone = replaced || self.table.process_gone(pid) || self.table.zombie(pid);
-            if let Some(head) = read_head(&log, LOG_HEAD) {
-                sid = sid.or_else(|| conversation_id(&head));
-                if let Some(sid) = &sid {
-                    if task_taken(&head, sid) {
-                        return Ok((sid.clone(), TaskHandoff::Confirmed));
+            let written = length(&log);
+            if written != read && read < LOG_HEAD {
+                read = written;
+                if let Some(head) = read_head(&log, LOG_HEAD) {
+                    sid = sid.or_else(|| conversation_id(&head));
+                    if let Some(sid) = &sid {
+                        if task_taken(&head, sid) {
+                            return Ok((sid.clone(), TaskHandoff::Confirmed));
+                        }
                     }
                 }
             }
@@ -189,13 +202,19 @@ impl AgyAdapter {
 
     /// The next turn into `sid`'s idle chat, claimed from its hooks first.
     fn submit(&self, sid: &str, name: &str, message: &Message) -> Option<InjectOutcome> {
+        use crate::relay::antigravity::InputTaken;
         let claim = match &self.antigravity {
             Some(config) => {
                 match crate::relay::antigravity::claim_input(config, sid, message.message_id) {
                     Ok(claim) => Some(claim),
                     // A hook has it: its route says where it is.
-                    Err(crate::relay::codex::turn_hook::Taken::Hook { .. }) => return None,
-                    Err(crate::relay::codex::turn_hook::Taken::Unrecorded) => {
+                    Err(InputTaken::Hook) => return None,
+                    Err(InputTaken::Claimed) => {
+                        return Some(InjectOutcome::InDoubt(
+                            "This message was claimed for agy's input before and may be there already; it will not be written again.".into(),
+                        ))
+                    }
+                    Err(InputTaken::Unrecorded) => {
                         return Some(InjectOutcome::Retry(
                             "Could not record the Antigravity delivery claim.".into(),
                         ))
@@ -205,17 +224,18 @@ impl AgyAdapter {
             None => None,
         };
         let release = || {
-            if let (Some(config), Some(claim)) = (&self.antigravity, &claim) {
+            if let (Some(config), Some(claim)) = (&self.antigravity, claim) {
                 crate::relay::antigravity::release_input(config, claim);
             }
         };
-        let at = length(&channel::log_path(&self.logs, name));
+        let log = channel::log_path(&self.logs, name);
+        let at = length(&log);
         match channel::send(
             &channel::input_path(&self.logs, name),
             &user_turn(message.text),
         ) {
             Ok(()) => {
-                submitted().insert(name.to_owned(), (at, Instant::now()));
+                submitted().insert(log, (at, Instant::now()));
                 Some(InjectOutcome::Delivered)
             }
             Err(SendError::Closed) => {
@@ -481,6 +501,33 @@ pub fn task_taken(head: &[u8], sid: &str) -> bool {
     })
 }
 
+/// What agy's output at `path` last says (`log_state`), read back from its
+/// end, `tail` bytes first and further, up to `max`, until a whole event is
+/// in view: a long answer's `result` line still counts as one.
+pub fn last_state(path: &Path, tail: u64, max: u64) -> Option<WorkState> {
+    let mut window = tail.max(1);
+    loop {
+        let bytes = read_tail(path, window)?;
+        let whole = (bytes.len() as u64) < window;
+        // Unless the read starts the file, its first line may be cut.
+        let from = if whole {
+            0
+        } else {
+            bytes
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(bytes.len(), |at| at + 1)
+        };
+        if let Some(state) = log_state(&bytes[from..]) {
+            return Some(state);
+        }
+        if whole || window >= max {
+            return None;
+        }
+        window = window.saturating_mul(4).min(max);
+    }
+}
+
 /// What the tail of agy's output says: idle after a turn's `result`, a
 /// turn running after any other event. `None` when no event is readable.
 pub fn log_state(tail: &[u8]) -> Option<WorkState> {
@@ -515,10 +562,10 @@ fn not_ready(ended: bool, timeout: Duration, log: &Path) -> String {
     format!("agy {what} ({written}); see {}", log.display())
 }
 
-/// Per spawn, the turn written and not yet seen: where its output was and
-/// when.
-fn submitted() -> std::sync::MutexGuard<'static, HashMap<String, (u64, Instant)>> {
-    static SUBMITTED: OnceLock<Mutex<HashMap<String, (u64, Instant)>>> = OnceLock::new();
+/// Per spawn's output log, the turn written and not yet seen: where its
+/// output was and when.
+fn submitted() -> std::sync::MutexGuard<'static, HashMap<PathBuf, (u64, Instant)>> {
+    static SUBMITTED: OnceLock<Mutex<HashMap<PathBuf, (u64, Instant)>>> = OnceLock::new();
     SUBMITTED
         .get_or_init(Default::default)
         .lock()
@@ -528,14 +575,14 @@ fn submitted() -> std::sync::MutexGuard<'static, HashMap<String, (u64, Instant)>
 /// Whether a turn written to `name`'s input has not shown up in its output
 /// yet: until agy writes an event after it, the chat is not idle.
 fn starting(logs: &Path, name: &str) -> bool {
-    let Some((at, when)) = submitted().get(name).copied() else {
+    let log = channel::log_path(logs, name);
+    let Some((at, when)) = submitted().get(&log).copied() else {
         return false;
     };
-    let log = channel::log_path(logs, name);
     let started = length(&log) > at
         && read_from(&log, at).is_some_and(|output| events(&output).next().is_some());
     if started || when.elapsed() >= START_WAIT {
-        submitted().remove(name);
+        submitted().remove(&log);
         return false;
     }
     true
