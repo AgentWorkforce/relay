@@ -51,6 +51,21 @@ impl SignatureCache {
         installed_app_file(path) && self.0.trusted(path, identity, verify_cursor_signature)
     }
 
+    /// Google's `agy` CLI: validly signed by Google (team `EQHXZ8M8AV`) as
+    /// its `cli` code, owned by root or this user and writable by no one
+    /// else. Google's installer puts it in `~/.local/bin` (or the folder
+    /// `--dir` names), never an app folder, so the signature alone vouches
+    /// for its origin; the identifier keeps Google's other signed programs
+    /// out. Keep this cache apart from the desktop's: one caches by path.
+    pub(super) fn trusted_antigravity_cli(&self, path: &Path) -> bool {
+        let uid = crate::relay::peer::current_uid();
+        std::fs::metadata(path)
+            .is_ok_and(|m| m.is_file() && (m.uid() == 0 || m.uid() == uid) && m.mode() & 0o022 == 0)
+            && self
+                .0
+                .trusted(path, identity, |p| verify_signature(p, GOOGLE_CLI))
+    }
+
     /// Google Antigravity: an installed app file validly signed by Google
     /// (team `EQHXZ8M8AV`).
     pub(super) fn trusted_antigravity(&self, path: &Path) -> bool {
@@ -122,9 +137,20 @@ fn core_foundation_url(path: &Path) -> Option<core_foundation::url::CFURL> {
 const MICROSOFT: &str = "anchor apple generic and certificate leaf[subject.OU] = \"UBF8T346G9\"";
 const GITHUB: &str = "anchor apple generic and certificate leaf[subject.OU] = \"VEKTX9H2N7\"";
 const GOOGLE: &str = "anchor apple generic and certificate leaf[subject.OU] = \"EQHXZ8M8AV\"";
+/// The `agy` CLI's designated requirement, less Apple's Developer ID
+/// certificate-extension clauses that `anchor apple generic` with the team
+/// already implies.
+const GOOGLE_CLI: &str =
+    "anchor apple generic and identifier \"cli\" and certificate leaf[subject.OU] = \"EQHXZ8M8AV\"";
 
 pub(super) fn trusted_antigravity_process(pid: i32) -> bool {
     trusted_process(pid, GOOGLE)
+}
+
+/// Bind the CLI's validation to the live process, not a signed file that
+/// replaced its path.
+pub(super) fn trusted_antigravity_cli_process(pid: i32) -> bool {
+    trusted_process(pid, GOOGLE_CLI)
 }
 
 pub(super) fn trusted_antigravity_bundle(bundle: &Path) -> bool {

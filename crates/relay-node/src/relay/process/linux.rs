@@ -99,6 +99,15 @@ impl ProcessTable for SystemProcesses {
             && runs_image(pid, executable)
     }
 
+    fn is_trusted_antigravity_cli(&self, pid: i32, executable: &Path) -> bool {
+        let uid = crate::relay::peer::current_uid();
+        agy_location_trusted(executable, crate::relay::paths::home().ok())
+            && fs::metadata(executable).is_ok_and(|m| {
+                m.is_file() && (m.uid() == 0 || m.uid() == uid) && m.mode() & 0o022 == 0
+            })
+            && runs_image(pid, executable)
+    }
+
     fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
         let uid = crate::relay::peer::current_uid();
         bundle == Path::new(ANTIGRAVITY_INSTALL)
@@ -284,6 +293,34 @@ fn runs_this_core(pid: i32, executable: &Path) -> bool {
 /// trusted, since its layout has not been verified.
 const ANTIGRAVITY_INSTALL: &str = "/opt/Antigravity";
 
+/// Where Google's CLI installer (`antigravity.google/cli/install.sh`) puts
+/// `agy` by default, `~/.local/bin/agy`, or a system `bin` folder a package
+/// or an administrator would use. Linux has no code signature to prove the
+/// binary's origin, so a copy in any other folder (including one the
+/// installer's `--dir` chose) is not trusted. As for Codex and Cursor, a
+/// program already running as this user, which could replace the file, is
+/// outside this proof's threat model.
+pub fn in_agy_install(executable: &Path, home: Option<&Path>) -> bool {
+    if executable
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    executable == Path::new("/usr/bin/agy")
+        || executable == Path::new("/usr/local/bin/agy")
+        || home.is_some_and(|home| executable == home.join(".local/bin/agy"))
+}
+
+/// [`in_agy_install`] with `home` as written and canonicalised, as the
+/// running image's path always is.
+fn agy_location_trusted(executable: &Path, home: Option<PathBuf>) -> bool {
+    let canonical = home
+        .as_ref()
+        .map(|home| fs::canonicalize(home).unwrap_or_else(|_| home.clone()));
+    in_agy_install(executable, home.as_deref()) || in_agy_install(executable, canonical.as_deref())
+}
+
 pub fn in_antigravity_install(executable: &Path) -> bool {
     executable.starts_with(ANTIGRAVITY_INSTALL)
         && executable
@@ -455,6 +492,35 @@ fn unescape_mount(field: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_is_trusted_only_where_its_installer_or_a_system_bin_puts_it() {
+        let home = Path::new("/home/me");
+        assert!(in_agy_install(
+            Path::new("/home/me/.local/bin/agy"),
+            Some(home)
+        ));
+        assert!(in_agy_install(Path::new("/usr/local/bin/agy"), None));
+        assert!(in_agy_install(Path::new("/usr/bin/agy"), None));
+        for path in [
+            "/home/me/.local/bin/agy-copy",
+            "/home/me/project/agy",
+            "/home/me/.local/bin/../bin/agy",
+            "/tmp/agy",
+            "/home/other/.local/bin/agy",
+        ] {
+            assert!(!in_agy_install(Path::new(path), Some(home)), "{path}");
+        }
+        let root = tempfile::tempdir().unwrap();
+        let real = fs::canonicalize(root.path()).unwrap().join("real");
+        fs::create_dir_all(real.join(".local/bin")).unwrap();
+        let link = root.path().join("home-link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(agy_location_trusted(
+            &real.join(".local/bin/agy"),
+            Some(link)
+        ));
+    }
 
     #[test]
     fn a_home_or_codex_home_reached_through_a_symlink_still_matches() {

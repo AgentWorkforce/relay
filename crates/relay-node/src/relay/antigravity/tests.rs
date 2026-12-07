@@ -1969,3 +1969,579 @@ fn windows_managed_command_quotes_the_helper_and_refuses_cmd_metacharacters() {
         "exec '/opt/a b/node' antigravity-hook --event stop --dev"
     );
 }
+
+/// Where Google's CLI installer puts `agy` on this platform.
+fn agy_path() -> PathBuf {
+    if proof::PLATFORM == proof::Platform::Windows {
+        PathBuf::from(r"C:\Users\me\AppData\Local\agy\bin\agy.exe")
+    } else {
+        PathBuf::from("/Users/me/.local/bin/agy")
+    }
+}
+
+/// A trusted `agy` process (pid 300) holding the CLI conversations whose
+/// databases are `dbs` and whose presence locks are `locks`, with no
+/// desktop app running.
+fn setup_fake_cli(
+    home: &Path,
+    dbs: &[&str],
+    locks: &[&str],
+) -> (AntigravityConfig, FakeProcesses, i32) {
+    let config = AntigravityConfig::from_env(&|_| None, home);
+    let conversations = config.conversations_of(Host::Cli);
+    let presence = config.presence_of(Host::Cli).unwrap();
+    std::fs::create_dir_all(&conversations).unwrap();
+    std::fs::create_dir_all(&presence).unwrap();
+    let mut open_files = Vec::new();
+    for sid in dbs.iter().chain(locks.iter()) {
+        let db = conversations.join(format!("{sid}.db"));
+        if !db.exists() {
+            std::fs::write(&db, b"sqlite").unwrap();
+        }
+    }
+    let mut hold = |path: PathBuf| {
+        let birth = crate::relay::process::file_birth_ns(&path);
+        open_files.push(OpenedFile {
+            path,
+            birth_ns: birth,
+        });
+    };
+    for sid in dbs {
+        hold(conversations.join(format!("{sid}.db")));
+    }
+    for sid in locks {
+        let lock = presence.join(format!("{sid}.lock"));
+        std::fs::write(&lock, b"").unwrap();
+        hold(lock);
+    }
+    let agy = agy_path();
+    let table = FakeProcesses::default();
+    table
+        .trusted_antigravity_cli
+        .lock()
+        .unwrap()
+        .insert(agy.clone());
+    table.insert(
+        300,
+        FakeProcess {
+            parent: 1,
+            uid: 501,
+            start: 50,
+            executable: Some(agy.clone()),
+            arguments: vec![agy.to_string_lossy().into_owned(), "-i".into()],
+            opened_files: Some(open_files),
+            ..Default::default()
+        },
+    );
+    (config, table, 300)
+}
+
+fn live_ids(config: &AntigravityConfig, table: &FakeProcesses) -> Vec<String> {
+    let mut ids: Vec<String> = discover(config, table, 501)
+        .unwrap()
+        .into_iter()
+        .map(|row| row.target.id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn agy_is_a_runtime_only_when_trusted_named_and_this_users() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (_config, table, agy) = setup_fake_cli(home.path(), &[SID_A], &[]);
+    assert_eq!(
+        proof::host(&table, agy, 501).map(|(_, host)| host),
+        Some(Host::Cli)
+    );
+    assert!(proof::is_antigravity_process(&table, agy, 501));
+    // Another user's agy is not this user's runtime.
+    assert!(proof::host(&table, agy, 502).is_none());
+    // An agy whose origin is not proven is no runtime.
+    table.trusted_antigravity_cli.lock().unwrap().clear();
+    assert!(proof::host(&table, agy, 501).is_none());
+    // A trusted binary under another name is not the CLI.
+    let renamed = agy_path().with_file_name(if proof::PLATFORM == proof::Platform::Windows {
+        "gemini.exe"
+    } else {
+        "gemini"
+    });
+    table
+        .trusted_antigravity_cli
+        .lock()
+        .unwrap()
+        .insert(renamed.clone());
+    table.insert(
+        301,
+        FakeProcess {
+            parent: 1,
+            uid: 501,
+            start: 60,
+            executable: Some(renamed),
+            ..Default::default()
+        },
+    );
+    assert!(proof::host(&table, 301, 501).is_none());
+    // The desktop's signature does not make an agy the CLI.
+    table.trusted_antigravity.lock().unwrap().insert(agy_path());
+    assert!(proof::host(&table, agy, 501).is_none());
+}
+
+#[test]
+fn cli_names_its_executable_per_platform() {
+    use proof::{cli_named, Platform};
+    assert!(cli_named(
+        Platform::MacOs,
+        Path::new("/Users/me/.local/bin/agy")
+    ));
+    assert!(cli_named(
+        Platform::Linux,
+        Path::new("/home/me/.local/bin/agy")
+    ));
+    assert!(!cli_named(
+        Platform::Linux,
+        Path::new("/home/me/.local/bin/agy.exe")
+    ));
+    assert!(cli_named(
+        Platform::Windows,
+        Path::new(r"C:\a\agy\bin\AGY.EXE")
+    ));
+    assert!(!cli_named(
+        Platform::Windows,
+        Path::new(r"C:\a\agy\bin\agy")
+    ));
+    assert!(!cli_named(Platform::Unsupported, Path::new("/usr/bin/agy")));
+}
+
+#[test]
+fn a_cli_conversation_is_held_by_its_database_or_its_presence_lock() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    // SID_A is mid-turn (database and lock held); SID_B is idle: the CLI
+    // has closed its database but still holds its presence lock.
+    let (config, table, agy) = setup_fake_cli(home.path(), &[SID_A], &[SID_A, SID_B]);
+    assert_eq!(proof::held(&config, &table, agy, 501), {
+        let mut v = vec![SID_A.to_string(), SID_B.to_string()];
+        v.sort();
+        v
+    });
+    let rows = discover(&config, &table, 501).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .all(|row| row.host.as_deref() == Some("Antigravity CLI") && row.live));
+    let row = session(&config, &table, 501, SID_B).expect("idle CLI chat is live");
+    assert_eq!(
+        row.target.kind,
+        crate::relay::store::SessionKind::Antigravity
+    );
+}
+
+#[test]
+fn files_outside_the_cli_folders_hold_nothing() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, agy) = setup_fake_cli(home.path(), &[], &[]);
+    // A desktop conversation the CLI happens to have open, a lock left in
+    // the conversations folder, and a database in the presence folder.
+    std::fs::create_dir_all(config.conversations()).unwrap();
+    let desktop_db = config.conversations().join(format!("{SID_A}.db"));
+    std::fs::write(&desktop_db, b"sqlite").unwrap();
+    let stray_lock = config
+        .conversations_of(Host::Cli)
+        .join(format!("{SID_B}.lock"));
+    std::fs::write(&stray_lock, b"").unwrap();
+    let presence_db = config
+        .presence_of(Host::Cli)
+        .unwrap()
+        .join(format!("{SID_B}.db"));
+    std::fs::write(&presence_db, b"").unwrap();
+    let files = [desktop_db, stray_lock, presence_db]
+        .into_iter()
+        .map(|path| OpenedFile {
+            birth_ns: crate::relay::process::file_birth_ns(&path),
+            path,
+        })
+        .collect();
+    let mut process = table.process_record(agy).unwrap();
+    process.opened_files = Some(files);
+    table.insert(agy, process);
+    assert!(proof::held(&config, &table, agy, 501).is_empty());
+    assert!(discover(&config, &table, 501).unwrap().is_empty());
+}
+
+#[test]
+fn a_replaced_presence_lock_does_not_count() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, agy) = setup_fake_cli(home.path(), &[], &[SID_A]);
+    let lock = config
+        .presence_of(Host::Cli)
+        .unwrap()
+        .join(format!("{SID_A}.lock"));
+    let mut process = table.process_record(agy).unwrap();
+    process.opened_files = Some(vec![OpenedFile {
+        path: lock,
+        birth_ns: Some(1),
+    }]);
+    table.insert(agy, process);
+    assert!(proof::held(&config, &table, agy, 501).is_empty());
+}
+
+#[test]
+fn a_cli_chat_goes_offline_when_agy_leaves_it_or_exits_whatever_its_record_says() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, agy) = setup_fake_cli(home.path(), &[], &[SID_A]);
+    assert_eq!(live_ids(&config, &table), vec![SID_A]);
+    // A hook record naming the running agy (as `observe` writes) does not
+    // keep a conversation agy no longer holds live: only desktop chats
+    // stay live on their record.
+    config.prepare().unwrap();
+    let start = table.process(agy).unwrap().start;
+    std::fs::write(
+        config.state().join(format!("{SID_A}.json")),
+        serde_json::to_vec(&json!({"pid": agy, "start": start, "title": "CLI chat"})).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        session(&config, &table, 501, SID_A).unwrap().title,
+        "CLI chat"
+    );
+    let mut process = table.process_record(agy).unwrap();
+    process.opened_files = Some(Vec::new());
+    table.insert(agy, process);
+    assert!(live_ids(&config, &table).is_empty());
+    assert!(session(&config, &table, 501, SID_A).is_none());
+    // And none once agy exits.
+    table.remove(agy);
+    assert!(live_ids(&config, &table).is_empty());
+}
+
+#[test]
+fn cli_and_desktop_chats_are_discovered_side_by_side_with_their_own_summaries() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, _ls) = setup_fake_antigravity(home.path(), &[SID_A]);
+    // Add a trusted agy holding SID_B to the desktop's table.
+    let (_, cli_table, _) = setup_fake_cli(home.path(), &[], &[SID_B]);
+    table
+        .trusted_antigravity_cli
+        .lock()
+        .unwrap()
+        .insert(agy_path());
+    table.insert(300, cli_table.process_record(300).unwrap());
+    let summaries = |host: Host, sid: &str, title: &str| {
+        let conn = Connection::open(config.summaries_db_of(host)).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', workspace_uris TEXT NOT NULL DEFAULT '[]', parent_conversation_id TEXT NOT NULL DEFAULT '');
+             INSERT INTO conversation_summaries VALUES ('{sid}', '{title}', '[\"file:///work/{title}\"]', '');"
+        ))
+        .unwrap();
+    };
+    summaries(Host::Desktop, SID_A, "desktop");
+    summaries(Host::Cli, SID_B, "cli");
+    let rows = discover(&config, &table, 501).unwrap();
+    let row = |sid: &str| rows.iter().find(|row| row.target.id == sid).unwrap();
+    assert_eq!(row(SID_A).host.as_deref(), Some("Antigravity"));
+    assert_eq!(row(SID_A).title, "desktop");
+    assert_eq!(row(SID_B).host.as_deref(), Some("Antigravity CLI"));
+    assert_eq!(row(SID_B).title, "cli");
+    assert_eq!(row(SID_B).directory.as_deref(), Some("/work/cli"));
+    assert_eq!(session(&config, &table, 501, SID_B).unwrap().title, "cli");
+    // A CLI parent's sidecar hides its subagent from the CLI's brain folder.
+    let sidecars = config
+        .brain_of(Host::Cli)
+        .join(SID_B)
+        .join(".system_generated/subagents");
+    std::fs::create_dir_all(&sidecars).unwrap();
+    std::fs::write(
+        sidecars.join("child.json"),
+        serde_json::to_vec(&json!({"conversationId": SID_A})).unwrap(),
+    )
+    .unwrap();
+    let rows = discover(&config, &table, 501).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].target.id, SID_B);
+}
+
+#[test]
+fn a_tool_under_agy_names_the_one_chat_it_holds() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, agy) = setup_fake_cli(home.path(), &[SID_A], &[SID_A]);
+    table.insert(
+        302,
+        FakeProcess {
+            parent: agy,
+            uid: 501,
+            start: 70,
+            executable: Some(PathBuf::from("/bin/sh")),
+            arguments: vec!["sh".into(), "-c".into(), "agent-relay-probe whoami".into()],
+            ..Default::default()
+        },
+    );
+    let host = table.process(agy).unwrap();
+    assert_eq!(
+        caller::identify(&config, &table, 501, 302, host, table.process(302)).as_deref(),
+        Some(SID_A)
+    );
+}
+
+#[test]
+fn several_cli_chats_are_told_apart_by_the_cli_transcript() {
+    if !proof::SUPPORTED || proof::PLATFORM == proof::Platform::Windows {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, agy) = setup_fake_cli(home.path(), &[SID_A], &[SID_A, SID_B]);
+    let cmd = "agent-relay-probe send --to layered-relay-app";
+    for (sid, command) in [(SID_A, "ls"), (SID_B, cmd)] {
+        let logs = config
+            .brain_of(Host::Cli)
+            .join(sid)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(
+            logs.join("transcript_full.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"hi"}),
+                json!({"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":command}}]}),
+            ),
+        )
+        .unwrap();
+    }
+    table.insert(
+        303,
+        FakeProcess {
+            parent: agy,
+            uid: 501,
+            start: 70,
+            executable: Some(PathBuf::from("/bin/zsh")),
+            arguments: vec!["zsh".into(), "-c".into(), cmd.into()],
+            ..Default::default()
+        },
+    );
+    let host = table.process(agy).unwrap();
+    assert_eq!(
+        caller::identify(&config, &table, 501, 303, host, table.process(303)).as_deref(),
+        Some(SID_B)
+    );
+}
+
+#[test]
+fn agy_hooks_deliver_at_the_waiting_stop_and_settle_from_the_cli_transcript() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    // Idle between turns: only the presence lock is held, as while the
+    // waiting Stop hook runs after the CLI has closed the database.
+    let (config, table, agy) = setup_fake_cli(home.path(), &[], &[SID_A]);
+    let helper = home.path().join("agent-relay-probe");
+    std::fs::write(&helper, b"bin").unwrap();
+    let settings = AntigravitySettings::new(&config, helper.clone());
+    assert!(
+        settings.installed(),
+        "the CLI's data folder counts as installed"
+    );
+    settings.set_enabled(true).unwrap();
+    table
+        .trusted_relay_helpers
+        .lock()
+        .unwrap()
+        .insert(helper.clone());
+    table.insert(
+        310,
+        FakeProcess {
+            parent: hook_launcher(proof::PLATFORM, &config, &table, agy, "stop"),
+            uid: 501,
+            start: 80,
+            executable: Some(helper),
+            arguments: vec![
+                "agent-relay-probe".into(),
+                "antigravity-hook".into(),
+                "--event".into(),
+                "stop".into(),
+            ],
+            cwd: Some(config.config_dir.clone()),
+            ..Default::default()
+        },
+    );
+    let binding = "agent-1:100";
+    let msg_ref = crate::relay::delivery::policy::MessageRef::of("msg-77");
+    let text = format!("[via Agent Relay ref {msg_ref}]\nHello, agy");
+    assert!(matches!(
+        send(&config, &table, 501, SID_A, binding, "msg-77", &text),
+        crate::relay::inject::InjectOutcome::Waiting(_)
+    ));
+    let transcript = config
+        .brain_of(Host::Cli)
+        .join(SID_A)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    let payload = |path: &Path| {
+        json!({
+            "conversationId": SID_A,
+            "relayEvent": "stop",
+            "terminationReason": "NO_TOOL_CALL",
+            "relayBinding": binding,
+            "cwd": "/work/relay",
+            "lastUserInput": "fix the build",
+            "transcriptPath": path.to_string_lossy(),
+        })
+    };
+    // A transcript path in the desktop's brain folder is not this chat's.
+    let desktop_transcript = config
+        .brain()
+        .join(SID_A)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    assert!(hook_answer(
+        &config,
+        &table,
+        501,
+        310,
+        &payload(&desktop_transcript),
+        &|| true
+    )
+    .is_none());
+    let answer = hook_answer(&config, &table, 501, 310, &payload(&transcript), &|| true).unwrap();
+    assert_eq!(answer["decision"], "continue");
+    assert!(answer["reason"].as_str().unwrap().contains("Hello, agy"));
+    // The hook recorded the chat's title and folder for its row.
+    let row = session(&config, &table, 501, SID_A).unwrap();
+    assert_eq!(row.title, "fix the build");
+    assert_eq!(row.directory.as_deref(), Some("/work/relay"));
+
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(
+        &transcript,
+        format!(
+            "{}\n{}\n",
+            json!({"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":text}),
+            json!({"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"On it."}),
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        send(&config, &table, 501, SID_A, binding, "msg-77", &text),
+        crate::relay::inject::InjectOutcome::Delivered
+    ));
+    assert_eq!(
+        final_answer(&config, SID_A, &msg_ref).as_deref(),
+        Some("On it.")
+    );
+
+    // Once agy exits the hook is refused and the chat is offline.
+    table.remove(agy);
+    assert!(hook_answer(&config, &table, 501, 310, &payload(&transcript), &|| true).is_none());
+    assert!(session(&config, &table, 501, SID_A).is_none());
+}
+
+#[test]
+fn a_tool_shell_under_agy_cannot_answer_as_its_hook() {
+    if !proof::SUPPORTED || proof::PLATFORM == proof::Platform::Windows {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, agy) = setup_fake_cli(home.path(), &[SID_A], &[SID_A]);
+    let helper = home.path().join("agent-relay-probe");
+    std::fs::write(&helper, b"bin").unwrap();
+    AntigravitySettings::new(&config, helper.clone())
+        .set_enabled(true)
+        .unwrap();
+    table
+        .trusted_relay_helpers
+        .lock()
+        .unwrap()
+        .insert(helper.clone());
+    let payload = json!({"conversationId": SID_A, "relayEvent": "pre"});
+    let hook = |pid: i32, parent: i32, cwd: PathBuf, environment: &[(&str, &str)]| {
+        table.insert(
+            pid,
+            FakeProcess {
+                parent,
+                uid: 501,
+                start: 90,
+                executable: Some(helper.clone()),
+                arguments: vec![
+                    "agent-relay-probe".into(),
+                    "antigravity-hook".into(),
+                    "--event".into(),
+                    "pre".into(),
+                ],
+                cwd: Some(cwd),
+                environment: environment
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                ..Default::default()
+            },
+        );
+    };
+    // The genuine hook: agy's direct child, in the hooks folder.
+    hook(320, agy, config.config_dir.clone(), &[]);
+    assert!(hook_answer(&config, &table, 501, 320, &payload, &|| true).is_some());
+    // A run_command tool exec-ing the helper carries the tool's metadata.
+    hook(
+        321,
+        agy,
+        config.config_dir.clone(),
+        &[("ANTIGRAVITY_SOURCE_METADATA", "{}")],
+    );
+    assert!(hook_answer(&config, &table, 501, 321, &payload, &|| true).is_none());
+    // A workspace `.agents/hooks.json` runs in its own folder.
+    hook(322, agy, home.path().join("repo/.agents"), &[]);
+    assert!(hook_answer(&config, &table, 501, 322, &payload, &|| true).is_none());
+    // A helper under a tool's shell has the shell, not agy, as parent.
+    table.insert(
+        323,
+        FakeProcess {
+            parent: agy,
+            uid: 501,
+            start: 90,
+            executable: Some(PathBuf::from("/bin/zsh")),
+            arguments: vec!["zsh".into(), "-c".into(), "x".into()],
+            ..Default::default()
+        },
+    );
+    hook(324, 323, config.config_dir.clone(), &[]);
+    assert!(hook_answer(&config, &table, 501, 324, &payload, &|| true).is_none());
+}
+
+#[test]
+fn a_conversation_is_read_from_the_folder_that_holds_it() {
+    let home = tempfile::tempdir().unwrap();
+    let config = AntigravityConfig::from_env(&|_| None, home.path());
+    assert_eq!(config.host_of_conversation(SID_A), Some(Host::Desktop));
+    assert_eq!(config.host_of_conversation("not-a-uuid"), None);
+    for host in [Host::Desktop, Host::Cli] {
+        std::fs::create_dir_all(config.conversations_of(host)).unwrap();
+    }
+    std::fs::write(
+        config
+            .conversations_of(Host::Cli)
+            .join(format!("{SID_A}.db")),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(config.host_of_conversation(SID_A), Some(Host::Cli));
+    std::fs::write(config.conversations().join(format!("{SID_A}.db")), b"").unwrap();
+    assert_eq!(config.host_of_conversation(SID_A), None);
+    assert!(caller::transcript_path(&config, SID_A).is_none());
+}

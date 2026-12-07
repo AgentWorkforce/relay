@@ -566,6 +566,20 @@ impl ProcessTable for SystemProcesses {
             && self.windows_signatures.trusted_antigravity(executable)
     }
 
+    /// Google's `agy.exe` CLI: the running image of `pid`, named `agy.exe`,
+    /// and Authenticode-signed by Google LLC. Google's installer
+    /// (`install.ps1`) puts it in `%LOCALAPPDATA%\agy\bin` or the folder
+    /// `--dir` names, so the signature, not the folder, vouches for it.
+    fn is_trusted_antigravity_cli(&self, pid: i32, executable: &Path) -> bool {
+        crate::relay::antigravity::proof::cli_named(
+            crate::relay::antigravity::proof::Platform::Windows,
+            executable,
+        ) && self.executable(pid).is_some_and(|running| {
+            crate::relay::antigravity::proof::windows_key(&running)
+                == crate::relay::antigravity::proof::windows_key(executable)
+        }) && self.windows_signatures.trusted_antigravity(executable)
+    }
+
     fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
         let key = crate::relay::antigravity::proof::windows_key(bundle);
         antigravity_roots()
