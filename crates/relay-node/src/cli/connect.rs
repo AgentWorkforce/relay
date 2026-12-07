@@ -419,8 +419,8 @@ fn legacy_data_dir(
     Some(app_store::resolve_data_dir(explicit, &core_env, home))
 }
 
-/// The core that holds the caller's room or pending join. With `joining`,
-/// where a new join goes: the private Connect core, except that an
+/// The core that holds the caller's room or pending join. With `joining`
+/// (`connect join` or `connect create`), where the caller's new room goes: the private Connect core, except that an
 /// Antigravity conversation joins through Desktop's core when that core
 /// hands it Connect messages.
 fn existing_socket(
@@ -881,7 +881,8 @@ fn run_inner(command: Command) -> Result<()> {
         &command,
         Command::Create { .. } | Command::Join { .. } | Command::End | Command::Extend { .. }
     );
-    let joining = matches!(&command, Command::Join { .. });
+    // Creating a room also puts the caller in it, as its host.
+    let joining = matches!(&command, Command::Join { .. } | Command::Create { .. });
     let socket = ensure_probe(&home, start, joining)?;
     let result = match command {
         Command::Join { link, name } => join(&socket, &link, name.as_deref(), None)?,

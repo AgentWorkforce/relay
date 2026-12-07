@@ -61,7 +61,8 @@ pub fn send_connect(
 
 /// The outcome of offering `message_id` to `sid`'s hooks on `binding`'s
 /// thread, or `None` once it is offered and waits for a hook. With
-/// `first_text`, an offer already waiting keeps the text it was made with.
+/// `first_text`, the offer is kept until a hook takes it, with the text it
+/// was first made with (`TurnInbox::offer_kept`).
 #[allow(clippy::too_many_arguments)]
 fn offer(
     config: &AntigravityConfig,
@@ -128,7 +129,7 @@ fn offer(
         .prepare()
         .and_then(|()| {
             if first_text {
-                config.inbox.offer_first_text(&thread, &claim_id, text)
+                config.inbox.offer_kept(&thread, &claim_id, text)
             } else {
                 config.inbox.offer(&thread, &claim_id, text)
             }

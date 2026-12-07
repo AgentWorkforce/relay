@@ -650,12 +650,16 @@ fn take_answer(
     }
     // The relay registration's thread first, then the Relay Connect room's.
     let registration = payload["relayBinding"].as_str().filter(|s| !s.is_empty());
-    let connect = payload["relayConnectBinding"]
-        .as_str()
-        .filter(|s| !s.is_empty());
     // Only a registered conversation, or one in a Connect room, waits for
     // messages; any other only takes what is already waiting.
-    let waits = registration.is_some() || payload["relayConnectMember"] == true;
+    let member = payload["relayConnectMember"] == true;
+    let waits = registration.is_some() || member;
+    // Outside a room the Connect thread is read only when something waits
+    // on it, so other hooks never touch the claims journal for it.
+    let connect = payload["relayConnectBinding"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .filter(|binding| member || config.inbox.has_offered(&format!("{sid}:{binding}")));
     let idle = || {
         if event == "stop" && !waits {
             json!({"relayWait": false})
