@@ -14,7 +14,19 @@ impl CodexRoutes for SystemCodexRoutes {
         message_id: &str,
         interrupt: bool,
     ) -> Result<app_server::recovery::Recovery, TurnError> {
-        self.recover_turn(thread, turn, steer, message_id, interrupt)
+        self.recover_turn(thread, turn, steer, message_id, interrupt, &|| true)
+    }
+
+    fn recover_stalled_checked(
+        &self,
+        thread: &str,
+        turn: &str,
+        steer: Option<&str>,
+        message_id: &str,
+        interrupt: bool,
+        admit: &dyn Fn() -> bool,
+    ) -> Result<app_server::recovery::Recovery, TurnError> {
+        self.recover_turn(thread, turn, steer, message_id, interrupt, admit)
     }
 
     fn native_window_owner(&self, thread: &str) -> Option<String> {

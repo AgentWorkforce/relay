@@ -57,7 +57,7 @@ impl Store {
                     .into_iter()
                     .flat_map(|s| s.owner_input_intents.iter().flatten())
                 {
-                    if intent.keep(retired_owner_inputs.as_ref()) {
+                    if !intent.settled(retired_owner_inputs.as_ref()) {
                         if let Some(prior) = pending.iter_mut().find(
                             |prior: &&mut crate::relay::owner_input::Intent| {
                                 prior.same_selection(intent)
@@ -126,7 +126,8 @@ impl Store {
             result.retire_displaced_owner_inputs(&[base, ours, theirs]);
             return result;
         }
-        let (registrations, tokens) = merge_agents(base, ours, theirs);
+        let (registrations, tokens) =
+            merge_agents(base, ours, theirs, retired_owner_inputs.as_ref());
         let mut result = Store {
             registrations,
             tokens,
@@ -621,6 +622,7 @@ fn merge_agents(
     base: &Store,
     ours: &Store,
     theirs: &Store,
+    retired_owner_inputs: Option<&BTreeSet<String>>,
 ) -> (Vec<Registration>, BTreeMap<String, Secret>) {
     type Agent = (Registration, Option<Secret>);
     let agents = |store: &Store| -> Vec<Agent> {
@@ -657,6 +659,20 @@ fn merge_agents(
         ) else {
             return selected;
         };
+        let retired = |r: &Registration| {
+            retired_owner_inputs.is_some_and(|keys| {
+                keys.contains(&crate::relay::owner_input::Intent::recipient_key(
+                    &r.base_url,
+                    &r.agent_id,
+                    r.owner_input_generation.as_deref(),
+                ))
+            })
+        };
+        match (retired(&ours.0), retired(&theirs.0)) {
+            (true, false) => return (**theirs).clone(),
+            (false, true) => return (**ours).clone(),
+            _ => {}
+        }
         // Credential/metadata refresh cannot resurrect a scope retired by
         // an explicit replacement. Keep replacement registration + token
         // together; unrelated scope conflicts retain the usual ours policy.

@@ -357,13 +357,7 @@ impl Adapter for GrokAdapter {
     }
 
     fn inject(&self, request: &Request<'_>, _command_id: &str) -> Outcome {
-        if request.binding.provider != Provider::Grok
-            || request.binding.transport != Transport::Acp
-            || request.binding.workspace_id != self.workspace_id
-            || request.binding.owner_id != self.owner_id
-            || request.binding.owner_uid != self.owner_uid
-            || !self.authority.verify(request.binding)
-        {
+        if !self.binding_is_current(request.binding) {
             return Outcome::Refused(Failure::IdentityMismatch);
         }
         self.transport
@@ -375,17 +369,22 @@ impl Adapter for GrokAdapter {
         _command_id: &str,
         admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> Outcome {
-        if request.binding.provider != Provider::Grok
-            || request.binding.transport != Transport::Acp
-            || request.binding.workspace_id != self.workspace_id
-            || request.binding.owner_id != self.owner_id
-            || request.binding.owner_uid != self.owner_uid
-            || !self.authority.verify(request.binding)
-        {
+        if !self.binding_is_current(request.binding) {
             return Outcome::Refused(Failure::IdentityMismatch);
         }
         self.transport
             .prompt_checked(request.binding, request.text, request.timeout, admit)
+    }
+}
+
+impl GrokAdapter {
+    fn binding_is_current(&self, binding: &Binding) -> bool {
+        binding.provider == Provider::Grok
+            && binding.transport == Transport::Acp
+            && binding.workspace_id == self.workspace_id
+            && binding.owner_id == self.owner_id
+            && binding.owner_uid == self.owner_uid
+            && self.authority.verify(binding)
     }
 }
 
@@ -960,9 +959,11 @@ impl LeaderClient {
         if let Err(outcome) = admit.check() {
             return match outcome {
                 crate::relay::inject::InjectOutcome::Waiting(_)
-                | crate::relay::inject::InjectOutcome::WaitingForTurn(_)
-                | crate::relay::inject::InjectOutcome::Retry(_) => {
+                | crate::relay::inject::InjectOutcome::WaitingForTurn(_) => {
                     Outcome::Waiting(Failure::AuthenticationUnavailable)
+                }
+                crate::relay::inject::InjectOutcome::Retry(_) => {
+                    Outcome::Retry(Failure::AuthenticationUnavailable)
                 }
                 _ => Outcome::Refused(Failure::IdentityMismatch),
             };

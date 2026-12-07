@@ -62,6 +62,10 @@ pub(super) fn begin(data: &Path, intent: &Intent) -> Result<PathBuf, String> {
     let directory = directory(data, &intent.base_url, &intent.recipient_id);
     fs::create_private_dir_all(&directory)
         .map_err(|_| "Waiting to open the native selection journal.")?;
+    // A durable file also needs durable entries for both journal directories.
+    fs::sync_dir(data)
+        .and_then(|()| fs::sync_dir(&data.join("owner-native-required")))
+        .map_err(|_| "Waiting to persist the native selection journal directories.")?;
     let path = directory.join(format!(
         "{}{}.json",
         prefix(&intent.delivery_id),
@@ -76,11 +80,18 @@ pub(super) fn begin(data: &Path, intent: &Intent) -> Result<PathBuf, String> {
 pub(super) fn remove(path: &Path) -> Result<(), String> {
     match std::fs::remove_file(path) {
         Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err("Waiting to retire native selection.".into()),
     }
-    if let Some(parent) = path.parent() {
-        fs::sync_dir(parent).map_err(|_| "Waiting to confirm native selection retirement.")?;
+    let mut parent = path.parent();
+    while let Some(directory) = parent {
+        match fs::sync_dir(directory) {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                parent = directory.parent()
+            }
+            Err(_) => return Err("Waiting to confirm native selection retirement.".into()),
+        }
     }
     Ok(())
 }

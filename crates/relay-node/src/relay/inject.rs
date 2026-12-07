@@ -270,6 +270,17 @@ pub trait Injector: Send + Sync + 'static {
         text: &str,
         spawned: &dyn Fn() -> Option<InjectOutcome>,
     ) -> InjectOutcome {
+        self.inject_spawned_checked(registration, route, text, spawned, None)
+    }
+
+    fn inject_spawned_checked(
+        &self,
+        registration: &Registration,
+        route: &DeliveryRoute<'_>,
+        text: &str,
+        spawned: &dyn Fn() -> Option<InjectOutcome>,
+        admit: Option<&(dyn NativeAdmission + Send + Sync)>,
+    ) -> InjectOutcome {
         let outcome = registration
             .spawn
             .as_ref()
@@ -292,7 +303,14 @@ pub trait Injector: Send + Sync + 'static {
             // plain wait from the router would revoke its reply permission,
             // so only an outcome recovery settled replaces it.
             InjectOutcome::WaitingForTurn(_) => {
-                match self.waiting_codex_turn(registration, route.message_id, text) {
+                let recovered = if route.require_native {
+                    admit.and_then(|admit| {
+                        self.waiting_codex_turn_checked(registration, route.message_id, text, admit)
+                    })
+                } else {
+                    self.waiting_codex_turn(registration, route.message_id, text)
+                };
+                match recovered {
                     None | Some(InjectOutcome::Waiting(_)) => outcome,
                     Some(recovered) => recovered,
                 }
@@ -415,6 +433,16 @@ pub trait Injector: Send + Sync + 'static {
         _registration: &Registration,
         _message_id: &str,
         _text: &str,
+    ) -> Option<InjectOutcome> {
+        None
+    }
+
+    fn waiting_codex_turn_checked(
+        &self,
+        _registration: &Registration,
+        _message_id: &str,
+        _text: &str,
+        _admit: &(dyn NativeAdmission + Send + Sync),
     ) -> Option<InjectOutcome> {
         None
     }

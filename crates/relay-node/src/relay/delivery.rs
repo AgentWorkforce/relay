@@ -1866,6 +1866,12 @@ impl Core {
                 );
             }
             InjectOutcome::Refused(reason) => {
+                if self
+                    .native_settlement_reservation(registration, &delivery.id)
+                    .is_some_and(|attempt| !attempt.ready_to_submit)
+                {
+                    return;
+                }
                 self.revoke_reply_parent(registration, &delivery.message_id);
                 self.settled(&delivery.id);
                 // A terminal event is not disposable even when its text cannot

@@ -172,6 +172,9 @@ pub trait Spawner: Send + Sync {
     fn deliver(&self, _target: &Target, _message: &Message) -> Option<InjectOutcome> {
         None
     }
+    fn observe_native_receipt(&self, _target: &Target, _message_id: &str) -> Option<InjectOutcome> {
+        None
+    }
     /// Carry the owner's last-admission verdict through harness preflight.
     /// Facets that wait on a writer override this and check after that wait.
     fn deliver_checked(
@@ -230,9 +233,13 @@ pub trait Spawner: Send + Sync {
             text,
             native: route.native,
         };
-        injector.inject_spawned(registration, route, text, &|| {
-            self.deliver_checked(&registration.target, &message, admit)
-        })
+        injector.inject_spawned_checked(
+            registration,
+            route,
+            text,
+            &|| self.deliver_checked(&registration.target, &message, admit),
+            Some(admit),
+        )
     }
     /// Whether `target`'s agent can be taken over (`HandoverFacet`).
     fn hands_over(&self, _target: &Target) -> bool {
@@ -378,6 +385,11 @@ impl Spawner for RegistrySpawner {
 
     fn deliver(&self, target: &Target, message: &Message) -> Option<InjectOutcome> {
         self.0.spawner_of(target)?.deliver(target, message)
+    }
+    fn observe_native_receipt(&self, target: &Target, message_id: &str) -> Option<InjectOutcome> {
+        self.0
+            .spawner_of(target)?
+            .observe_native_receipt(target, message_id)
     }
     fn deliver_checked(
         &self,

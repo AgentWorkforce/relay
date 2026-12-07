@@ -192,6 +192,17 @@ pub trait CodexRoutes: Send + Sync {
     ) -> Result<app_server::recovery::Recovery, TurnError> {
         Ok(app_server::recovery::Recovery::Unavailable)
     }
+    fn recover_stalled_checked(
+        &self,
+        _thread: &str,
+        _turn: &str,
+        _steer: Option<&str>,
+        _message_id: &str,
+        _interrupt: bool,
+        _admit: &dyn Fn() -> bool,
+    ) -> Result<app_server::recovery::Recovery, TurnError> {
+        Ok(app_server::recovery::Recovery::Unavailable)
+    }
     /// A turn through the shared app-server: `Ok(false)` when it does not
     /// have the thread loaded.
     fn app_server(&self, thread: &str, text: &str, message_id: &str) -> Result<bool, TurnError>;

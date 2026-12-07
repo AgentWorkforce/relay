@@ -883,7 +883,7 @@ impl Core {
             control_url: workspace.control_url.clone(),
         };
         let mut spawned = false;
-        let saved = self.store.update(|store| {
+        let saved = self.store.update_latest(|store| {
             // A spawn saved its registration for this session meanwhile:
             // the session is that agent, so this one is never added.
             if store
@@ -891,7 +891,7 @@ impl Core {
                 .is_some_and(|existing| existing.spawn.is_some())
             {
                 spawned = true;
-                return false;
+                return None;
             }
             let added = store.add(registration.clone(), agent.token.clone());
             if added {
@@ -906,9 +906,21 @@ impl Core {
                         .insert(registration.agent_id.clone(), repository.clone());
                 }
             }
-            added
+            added.then(|| {
+                store
+                    .registration_named(&registration.name)
+                    .expect("Store::add inserted the registration")
+                    .clone()
+            })
         });
         let undo = || async {
+            if self.store.read(|store| {
+                store
+                    .credential_for_agent_id(&agent.id)
+                    .is_some_and(|(current, _)| current.base_url == registration.base_url)
+            }) {
+                return;
+            }
             if registration.gate.is_some() {
                 self.undo_gate_enrolment(&workspace.base_url, &agent.token, &agent.name, &agent.id)
                     .await;
@@ -918,17 +930,7 @@ impl Core {
             }
         };
         match saved {
-            Ok(true) => {
-                // add/merge may assign an instance generation or adopt a
-                // concurrent registration; never return the stale candidate.
-                let current = self.registration_named(&registration.name)?;
-                if current.agent_id != registration.agent_id
-                    || current.base_url != registration.base_url
-                    || current.target != registration.target
-                {
-                    return Err(busy());
-                }
-                let registration = current;
+            Ok(Some(registration)) => {
                 if registration.gate.is_some() {
                     self.forget_gate_renewal(&registration.name);
                     // relaygate's register takes no metadata: it follows.
@@ -937,11 +939,11 @@ impl Core {
                 }
                 Ok(registration)
             }
-            Ok(false) if spawned => {
+            Ok(None) if spawned => {
                 undo().await;
                 Err(spawned_session())
             }
-            Ok(false) => {
+            Ok(None) => {
                 undo().await;
                 Err(RpcError::new(
                     ErrorKind::Conflict,

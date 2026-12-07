@@ -43,12 +43,15 @@ The method returns the internal typed OwnerInputVerdict:
   failure. Verification waits; no input is submitted as owner or peer.
 - Unsupported is an explicit legacy account-adapter policy, and the default
   trait result. It preserves fresh peer behavior when that adapter implements
-  no bot classification; previously selected native input still waits.
+  no bot classification. A verified and pinned native delivery still waits.
   An adapter must never use Unsupported or NotOwner for a failed lookup.
 
 Core also waits on a malformed positive binding or invalid expiry. A selected
 delivery remains native-required even if its direct-message routing fields
 change; admission refuses that changed route instead of becoming peer input.
+If a crash left only the write-ahead fence, a fresh definitive negative or
+unsupported verdict refuses the unresolved delivery. A transient verdict
+leaves it waiting until verification succeeds or the delivery expires.
 
 No production implementation of this account method is included here.
 Platform and Desktop maintainers must wire the authenticated owner-input
@@ -76,7 +79,8 @@ provider preflight. A retryable pre-send denial leaves Codex Unsent and
 releases OpenCode's unsent attempt; it creates no terminal refusal. The
 Claude input writer rechecks after its process-wide write lock, and mobile
 admission rechecks after acquiring its journal lock, before adding input.
-Spawned Codex checks after provider setup immediately before `turn/start`;
+Spawned Codex checks after provider setup immediately before `turn/start`,
+`turn/steer` or `turn/interrupt`;
 Grok carries the guard through its route lock and ACP initialize/load to
 `session/prompt`, and Devin checks before its control-socket write. A Windows
 pipe checks after any previous writer finishes, before handing over new bytes.
@@ -105,10 +109,12 @@ snapshot can retire pre-read sidecars confirmed absent.
 Recipient removal and confirmed absence from a complete authenticated pending
 queue retire pins using monotone hashed keys, so stale writers cannot revive
 them. Expired aliases, explicit alias removal and displaced registrations
-retire their scopes in the same save. Scope retirement preserves unacknowledged
-terminal outcomes until acknowledgement or confirmed queue absence. Re-enrollment of a retired immutable
-recipient gets a fresh local instance nonce; old-instance pins remain
-retired without blocking new input. This nonce grants no sender authority.
+retire their scopes in the same save. When the same recipient can still read
+its queue, scope retirement keeps the receipt slot until acknowledgement or
+confirmed queue absence, including a provider write still in flight. Permanent
+recipient removal releases the slot and preserves the retirement key, even for
+pins supplied later by stale store writers. Re-enrollment gets a fresh local
+instance nonce, which grants no sender authority.
 Only pins captured before that queue read are considered. Completeness
 uses the raw server row count and unique raw delivery IDs. An undecodable
 row with an ID remains pending for cleanup; an unknown or duplicate ID makes

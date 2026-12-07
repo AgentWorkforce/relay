@@ -2032,6 +2032,28 @@ impl Injector for LocalInjector {
         })
     }
 
+    fn waiting_codex_turn_checked(
+        &self,
+        registration: &crate::relay::store::Registration,
+        message_id: &str,
+        text: &str,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        let spawned = registration
+            .spawn
+            .as_ref()
+            .is_some_and(|s| s.harness == "codex" && s.taken_over_at.is_none());
+        (registration.target.kind == SessionKind::Codex).then(|| {
+            self.codex.wait_for_turn_checked(
+                &registration.target.id,
+                message_id,
+                text,
+                spawned,
+                Some(admit),
+            )
+        })
+    }
+
     fn forget_codex_wait(&self, target: &Target, message_id: &str) {
         if target.kind == SessionKind::Codex {
             self.codex.forget_waiting(&target.id, message_id);

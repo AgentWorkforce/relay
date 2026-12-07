@@ -117,6 +117,42 @@ impl Core {
         Ok(())
     }
 
+    /// Resolve an existing receipt without extending its lease or ringing the plugin.
+    pub(crate) fn observe_mobile_delivery(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+        revoke: bool,
+    ) -> Option<InjectOutcome> {
+        if registration.target.kind != SessionKind::ClaudeTerminal
+            || !self
+                .config
+                .app_data_dir
+                .join("mobile-claude-handoff/queue.json")
+                .exists()
+        {
+            return None;
+        }
+        let binding = self.mobile_handoff_registration(registration);
+        let key = binding.as_ref().map(scope);
+        let result = journal::edit(&self.config.app_data_dir, |queue| {
+            Ok(key
+                .as_deref()
+                .and_then(|key| {
+                    queue.previous(key, &delivery.id, !revoke, crate::relay::state::now_ms())
+                })
+                .or_else(|| {
+                    queue
+                        .contains_delivery(&delivery.id)
+                        .then_some(journal::Outcome::InDoubt)
+                }))
+        });
+        match result {
+            Ok(outcome) => outcome.map(delivery_outcome),
+            Err(reason) => Some(InjectOutcome::Retry(reason)),
+        }
+    }
+
     /// A previously leased native message never falls back to a peer inbox,
     /// even after opt-out or a change to the current human's authority.
     pub(crate) async fn previous_mobile_delivery(

@@ -111,7 +111,9 @@ impl Core {
         for delivery in deliveries.iter().filter(|d| d.is_pending()) {
             // Sent under either of the session's names: acknowledged, not injected.
             let own = self.sent_by_itself(delivery, registration);
-            let post = !own && batched(delivery, webhook, integration);
+            let post = !own
+                && batched(delivery, webhook, integration)
+                && !self.native_input_selected(registration, delivery);
             match delivery.channel_id.as_deref().filter(|_| post) {
                 Some(channel) => group_post(&mut groups, channel, delivery.clone()),
                 None => self.handle(delivery, registration, false).await,
@@ -151,6 +153,9 @@ impl Core {
             .into_iter()
             .filter(|post| !self.waiting(post, now))
             .collect();
+        let (native, posts): (Vec<_>, Vec<_>) = posts
+            .into_iter()
+            .partition(|post| self.native_input_selected(&registration, post));
         let pinned = self.with_pins(|pins| {
             pins.find(&registration.agent_id, posts.iter().map(|p| p.id.as_str()))
         });
@@ -162,11 +167,12 @@ impl Core {
             }
             self.inject_pinned(&registration, &token, pin, members)
                 .await;
-            return Vec::new();
+            return native;
         }
         let (ready, mut others): (Vec<_>, Vec<_>) = posts
             .into_iter()
             .partition(|post| self.post_ready(post, &registration));
+        others.extend(native);
         let take = fitting(&ready, MAX_COALESCED, PROMPT_BUDGET);
         if take < ready.len() {
             self.request_drain(&registration.name);
@@ -272,7 +278,11 @@ impl Core {
         // now covers a post, nothing is pinned and the batch goes back to be
         // handled post by post.
         let saved = self.with_pins(|pins| {
-            if self.batch_held(registration, &original) {
+            if self.batch_held(registration, &original)
+                || original
+                    .iter()
+                    .any(|post| self.native_input_selected(registration, post))
+            {
                 return Ok(false);
             }
             #[cfg(test)]
@@ -351,34 +361,64 @@ impl Core {
             return;
         };
         let (delivery_id, key, text) = (pin.delivery_id.clone(), pin.key.clone(), pin.text.clone());
-        let (reply_post, outcome) = match pin.reply_delivery(registration.target.kind, posts) {
-            Ok(reply_post) => {
-                let channel = reply_post
-                    .as_ref()
-                    .and_then(|p| p.channel_id.clone())
-                    .or_else(|| posts.iter().find_map(|p| p.channel_id.clone()));
-                let answer_ref = reply_post
-                    .as_ref()
-                    .map(|post| post.message_id.clone())
-                    .unwrap_or(key);
-                let spawner = self.plugins.spawner.clone();
-                let outcome = tokio::task::spawn_blocking(move || {
-                    let route = DeliveryRoute {
-                        delivery_id: &delivery_id,
-                        message_id: &answer_ref,
-                        reason: Some("message"),
-                        channel_id: channel.as_deref(),
-                        ..DeliveryRoute::default()
-                    };
-                    spawner.deliver_registered(&*injector, &registered, &route, &text)
-                })
-                .await
-                .unwrap_or_else(|_| {
-                    InjectOutcome::InDoubt("the injection stopped unexpectedly".into())
-                });
-                (reply_post, outcome)
+        let current = self.store.reload();
+        let native_member = || {
+            pin.members.iter().any(|id| {
+                self.native_input_selected(
+                    registration,
+                    &Delivery {
+                        id: id.clone(),
+                        ..Delivery::default()
+                    },
+                )
+            })
+        };
+        let (reply_post, outcome) = if current.is_err() {
+            (
+                None,
+                InjectOutcome::Retry(
+                    "Waiting to verify the channel batch's current routes.".into(),
+                ),
+            )
+        } else if native_member() {
+            // A previously frozen batch may already have been accepted. Its
+            // prompt cannot be changed or replayed with a native member.
+            (
+                None,
+                InjectOutcome::InDoubt(
+                    "A channel batch member now requires native delivery.".into(),
+                ),
+            )
+        } else {
+            match pin.reply_delivery(registration.target.kind, posts) {
+                Ok(reply_post) => {
+                    let channel = reply_post
+                        .as_ref()
+                        .and_then(|p| p.channel_id.clone())
+                        .or_else(|| posts.iter().find_map(|p| p.channel_id.clone()));
+                    let answer_ref = reply_post
+                        .as_ref()
+                        .map(|post| post.message_id.clone())
+                        .unwrap_or(key);
+                    let spawner = self.plugins.spawner.clone();
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        let route = DeliveryRoute {
+                            delivery_id: &delivery_id,
+                            message_id: &answer_ref,
+                            reason: Some("message"),
+                            channel_id: channel.as_deref(),
+                            ..DeliveryRoute::default()
+                        };
+                        spawner.deliver_registered(&*injector, &registered, &route, &text)
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        InjectOutcome::InDoubt("the injection stopped unexpectedly".into())
+                    });
+                    (reply_post, outcome)
+                }
+                Err(reason) => (None, InjectOutcome::InDoubt(reason)),
             }
-            Err(reason) => (None, InjectOutcome::InDoubt(reason)),
         };
         if matches!(outcome, InjectOutcome::Delivered) {
             // Delivered stays delivered; this only watches whether a

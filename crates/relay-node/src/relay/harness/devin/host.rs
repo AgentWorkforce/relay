@@ -387,6 +387,8 @@ impl Engine {
         match request["op"].as_str() {
             Some("status") => json!({"state":if self.active.is_some(){"working"}else{"idle"}}),
             Some("stop") => json!({"status":"stopped"}),
+            Some("receipt") => json!({"receipt": request["id"].as_str()
+                .and_then(|id| self.turns.get(id)).map(|turn| turn.status)}),
             Some("prompt") => {
                 let Some(id) = request["id"]
                     .as_str()
@@ -473,7 +475,11 @@ mod tests {
     fn persistent_host_serializes_turns_and_replays_without_duplicate_prompt() {
         let mut host = Engine::default();
         let request = json!({"op":"prompt","id":"one","text":"hello"});
+        let receipt = json!({"op":"receipt","id":"one"});
+        assert!(host.request(&receipt)["receipt"].is_null());
+        assert!(host.next("session-one").is_none());
         assert_eq!(host.request(&request)["status"], "accepted");
+        assert_eq!(host.request(&receipt)["receipt"], "accepted");
         assert_eq!(host.request(&request)["status"], "accepted");
         assert!(host.next("session-one").is_some());
         assert!(host.next("session-one").is_none());
@@ -481,6 +487,7 @@ mod tests {
         host.observe(&json!({"id":"prompt:one","result":{"stopReason":"end_turn"}}));
         assert_eq!(host.request(&json!({"op":"status"}))["state"], "idle");
         assert_eq!(host.request(&request)["status"], "delivered");
+        assert_eq!(host.request(&receipt)["receipt"], "delivered");
         assert!(host.next("session-one").is_none());
         host.request(&json!({"op":"prompt","id":"two","text":"again"}));
         assert_eq!(

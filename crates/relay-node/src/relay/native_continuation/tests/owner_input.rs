@@ -892,7 +892,7 @@ async fn failed_save_restart_and_missing_bot_proof_keep_native_selection() {
         restarted
             .deliver_session_text(&registration, &delivery, text, source)
             .await,
-        InjectOutcome::Waiting(_)
+        InjectOutcome::Refused(_)
     ));
     assert!(native.calls.lock().unwrap().is_empty());
     *cloud.owner_input.lock().unwrap() = Some(bot_proof(&registration, &delivery));

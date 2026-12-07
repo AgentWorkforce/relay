@@ -244,7 +244,7 @@ fn deliver_from_runtime(
         &check,
     );
     if let Some(outcome) = denied.into_inner().unwrap() {
-        return Some(outcome);
+        return Some(observe_receipt(&record, table, id).unwrap_or(outcome));
     }
     Some(
         match response
@@ -260,6 +260,21 @@ fn deliver_from_runtime(
             _ => InjectOutcome::Waiting("Devin ACP host is not ready".into()),
         },
     )
+}
+
+fn observe_receipt(record: &Record, table: &dyn ProcessTable, id: &str) -> Option<InjectOutcome> {
+    let response = exchange(record, table, json!({"op":"receipt", "id": id}))?;
+    match response["receipt"].as_str()? {
+        "delivered" => Some(InjectOutcome::Delivered),
+        "accepted" => Some(InjectOutcome::Accepted(
+            "Devin ACP host queued this turn".into(),
+        )),
+        "refused" => Some(InjectOutcome::Refused("Devin ACP refused the turn".into())),
+        "in_doubt" => Some(InjectOutcome::InDoubt(
+            "Devin ACP handoff could not be confirmed; it will not be repeated".into(),
+        )),
+        _ => None,
+    }
 }
 
 pub fn deliver(
@@ -479,6 +494,14 @@ impl SpawnFacet for DevinAdapter {
     /// Its ACP host's `session/prompt` is the session's own user input.
     fn native_input(&self, target: &Target) -> bool {
         self.owns(target)
+    }
+
+    fn observe_native_receipt(&self, target: &Target, message_id: &str) -> Option<InjectOutcome> {
+        if !self.owns(target) {
+            return None;
+        }
+        let record = self.record(target)?;
+        observe_receipt(&record, &*self.table, message_id)
     }
 
     fn deliver_checked(

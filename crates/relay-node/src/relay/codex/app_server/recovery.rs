@@ -28,6 +28,29 @@ pub fn recover(
     interrupt: bool,
     timeout: Duration,
 ) -> Result<Recovery, TurnError> {
+    recover_checked(
+        stream,
+        thread,
+        turn,
+        steer,
+        message_id,
+        interrupt,
+        timeout,
+        &|| true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recover_checked(
+    stream: &mut dyn ProxyStream,
+    thread: &str,
+    turn: &str,
+    steer: Option<&str>,
+    message_id: &str,
+    interrupt: bool,
+    timeout: Duration,
+    admit: &dyn Fn() -> bool,
+) -> Result<Recovery, TurnError> {
     if steer.is_none() && !interrupt {
         return Ok(Recovery::Unsupported);
     }
@@ -42,6 +65,9 @@ pub fn recover(
         return Ok(Recovery::Unavailable);
     };
     if let Some(text) = steer {
+        if !admit() {
+            return Ok(Recovery::Unavailable);
+        }
         if let Some(recovered) = steer_turn(&mut client, thread, turn, text, message_id, deadline)?
         {
             return Ok(recovered);
@@ -52,6 +78,9 @@ pub fn recover(
     }
     let request = json!({"id": INTERRUPT_ID, "method": "turn/interrupt",
         "params": {"threadId": thread, "turnId": turn}});
+    if !admit() {
+        return Ok(Recovery::Unavailable);
+    }
     // No input was accepted. Whether interrupt succeeded or timed out, wait
     // for the rollout to confirm idle before ordinary delivery starts again.
     if client.send(&request, deadline).is_err() {
@@ -197,6 +226,30 @@ mod tests {
             seen.iter().filter(|r| r["method"] == "turn/steer").count(),
             1
         );
+        assert!(!seen.iter().any(|r| r["method"] == "turn/interrupt"));
+    }
+
+    #[test]
+    fn recovery_rechecks_admission_before_interrupting_after_unsupported_steering() {
+        let mut server = server(Some(json!({"error": {"code": -32601}})));
+        let checks = std::cell::Cell::new(0);
+        let result = recover_checked(
+            &mut server,
+            "thread",
+            "turn",
+            Some("hello"),
+            "m",
+            true,
+            SEND_TIMEOUT,
+            &|| {
+                checks.set(checks.get() + 1);
+                checks.get() == 1
+            },
+        );
+        assert_eq!(result, Ok(Recovery::Unavailable));
+        assert_eq!(checks.get(), 2);
+        let seen = server.seen.lock().unwrap();
+        assert!(seen.iter().any(|r| r["method"] == "turn/steer"));
         assert!(!seen.iter().any(|r| r["method"] == "turn/interrupt"));
     }
 

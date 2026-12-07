@@ -157,9 +157,7 @@ The broader production attestation, external headless adapter and live-proof
 work remain separate; completing this review batch does not close those gates.
 
 2026-12-06 round-three repair resumes sole source custody at d73dc268. All
-25 current-head review findings are mapped individually in
-/Volumes/T7/agent-handoffs/pr2357-round3-result.md; shared causes have shared
-repairs, not omitted dispositions. Root retains publication/writeback custody.
+25 review findings have individual GitHub dispositions indexed below. Root retains publication/writeback custody.
 
 The repair reads and merges the latest locked store even for an unchanged
 native pin; restores omitted instance generations before displacement
@@ -235,3 +233,58 @@ changed-file formatting and whitespace checks pass. All heavy work used
 aw-heavy and the existing T7 target. Existing provider/store passing evidence
 from 18e3996d2 is reused for untouched code. Root retains successor publication
 and hosted CI; account-adapter and managed-receiver integration remain open.
+
+
+## Round-three review dispositions
+
+- [Read latest retirement during unchanged pin admission](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819733223)
+- [Preserve omitted enrollment generations](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819733360)
+- [Reject incomplete queue counts](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819733488)
+- [Require guarded provider writes](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819733631)
+- [Recover durable pre-verification selection](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819733803)
+- [Assign a fresh generation on re-enrollment](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819733932)
+- [Return the stored enrollment generation](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819734046)
+- [Preserve same-instance generations on both merge paths](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819734191)
+- [Lock latest-store admission on exact pins](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819734401)
+- [Pass raw-page completeness to the delivery loop](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819734523)
+- [Check authority before mobile journal housekeeping](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819734725)
+- [Preserve typed admission outcomes in source tests](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819734874)
+- [Describe selection recovery and retirement in the design](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819735022)
+- [Preserve concurrent terminal Codex receipts](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819735140)
+- [Use raw delivery IDs to prove queue absence](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819735261)
+- [Distinguish unsupported routes from temporarily unavailable routes](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819735392)
+- [Carry Grok admission through ACP preparation](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819735515)
+- [Recheck admission after a previous Windows pipe write](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819735633)
+- [Preserve terminal outcomes on scope retirement](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819735800)
+- [Retire primary and alias scopes when retargeting](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819735968)
+- [Keep restart recovery conservative after a failed store save](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819736169)
+- [Reject retired and handled messages on locked admission](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819736354)
+- [Keep transient account verdicts away from peer delivery](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819736455)
+- [Retire displaced scopes in the store mutation](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819736565)
+- [Restore same-enrollment generations for legacy writers](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819736720)
+
+
+## PR takeover review, 2026-12-06
+
+The three Rust CI jobs failed in the same kept-message delegation test. Reading
+a kept message now rebuilds display framing without entering delivery
+classification or writing a pin. Cloud still reattests a pending approval before
+delegate framing is shown.
+
+| Review findings | Disposition |
+| --- | --- |
+| [Removed recipient pins](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819749109), [merge cleanup](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819765485), [orphan terminal receipts](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819826782) | Permanent removal frees the receipt slots and retains monotone retirement keys. Legacy orphan pins are swept by store reconciliation. |
+| [Devin receipt](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819765461) | A read-only lookup on the verified ACP host observes an existing attempt. A new turn still needs current admission. |
+| [Registration reconciliation](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819765469) | Adopt the latest store and return the installed registration under one lock. Rejected enrollment takes the existing cleanup path and preserves a locally retained immutable identity. |
+| [Grok retry](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819765472), [shared validation](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819765497) | Keep retryable failures in retry accounting and share the binding predicate across both entry points. |
+| [Prior dispositions](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819765481) | Index the 25 published replies in the tracked trajectory. |
+| [Release-note impact](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819765489), [adapter availability](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819827165) | Describe restart routing and refusal separately. The pending notes make no production owner-bot integration claim. |
+| [In-flight writes](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819826790), [stale pins after retirement](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819826808) | A retired scope keeps its receipt slot while that recipient can still settle it. A selection retirement key prevents repinning the delivery to its replacement. |
+| [Journal directory creation](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819826791), [journal unlink retries](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819826793) | Sync the journal ancestors before first verification. Sync a surviving ancestor even if a previous unlink already removed the file. |
+| [Missing sender](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819826795), [final refusal downgraded](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819826801) | The typed-verdict follow-up had already moved selection ahead of sender classification and preserved final refusal. Subsequent ownership changes during lookups also refuse. |
+| [Interrupted provisional fence](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819826797) | A definitive negative or unsupported verdict settles a recovered fence-only delivery as refused. A crash before the pin was saved leaves its prior verdict unknown. |
+| [Codex stalled recovery](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819826803) | Check authorization before claiming the hook and again before each steer or interrupt write. Release recovery state when the check fails. |
+| [Stale metadata after re-enrollment](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819826811) | Keep the live enrollment and its token together when the competing generation is retired. |
+| [Mobile and native receipts](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819827154), [accepted native reservation](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819912674) | The settlement lane retains control of an accepted native attempt. Observe existing mobile receipts without waking a provider under revoked or unverified authority. |
+| [Stale negative verdict](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819912678) | Compare the account and sync generation again after attestation before using the verdict. |
+| [Native-pinned channel post](https://github.com/AgentWorkforce/relay/pull/2357#discussion_r4819912686) | Route the row through individual delivery and prevent a frozen channel batch from replaying a member whose route now requires native input. |

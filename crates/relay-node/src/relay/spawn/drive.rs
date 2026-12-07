@@ -1216,6 +1216,10 @@ impl Core {
             .filter(|account| account.user_id.as_ref().is_some_and(|id| !id.is_empty()))
             .ok_or_else(|| unselected("Native input requires a signed-in owner."))?;
         let generation = self.plugins.cloud.identity_sync_generation();
+        let account_current = || {
+            self.plugins.cloud.account().as_ref() == Some(&account)
+                && self.plugins.cloud.identity_sync_generation() == generation
+        };
         let workspace = self
             .workspace()
             .ok_or(Waiting("Waiting for the native workspace."))?;
@@ -1232,6 +1236,12 @@ impl Core {
             .await
             .map_err(|_| Waiting("Waiting to verify the owner's immutable identity."))?
             .ok_or(Waiting("Waiting for the owner's immutable identity."))?;
+        if !account_current() {
+            return Err(Waiting("Waiting to reverify after the account changed."));
+        }
+        if !self.owned_here(registration) {
+            return Err(Refused("Native input ownership or workspace changed."));
+        }
         if owner.base_url != registration.base_url
             || record["id"].as_str() != Some(owner.agent_id.as_str())
         {
@@ -1258,19 +1268,35 @@ impl Core {
             )
             .await
             .map_err(|_| Waiting("Waiting for the owner-bot input verdict."))?;
+            if !account_current() {
+                return Err(Waiting("Waiting to reverify after the account changed."));
+            }
+            if !self.owned_here(registration) {
+                return Err(Refused("Native input ownership or workspace changed."));
+            }
             use crate::relay::cloud_session::OwnerInputVerdict;
             let proof = match verdict {
                 OwnerInputVerdict::Verified(proof) => proof,
                 OwnerInputVerdict::NotOwner => {
                     return Err(if selected {
-                        Waiting("Waiting to reverify the selected owner-bot input.")
+                        if self.native_input_pinned(registration, delivery) {
+                            Waiting("Waiting to reverify the selected owner-bot input.")
+                        } else {
+                            Refused("Interrupted native input verification could not be confirmed.")
+                        }
                     } else {
                         NotOwner("The platform verified this is an ordinary peer.")
                     });
                 }
                 OwnerInputVerdict::Unsupported => {
                     return Err(if selected {
-                        Waiting("The selected owner-bot input needs a supported account adapter.")
+                        if self.native_input_pinned(registration, delivery) {
+                            Waiting(
+                                "The selected owner-bot input needs a supported account adapter.",
+                            )
+                        } else {
+                            Refused("Interrupted native input verification needs a supported account adapter.")
+                        }
                     } else {
                         NotOwner("This account adapter supports only ordinary peer input.")
                     });

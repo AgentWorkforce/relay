@@ -130,30 +130,42 @@ impl Core {
         source: InputSource,
     ) -> crate::relay::inject::InjectOutcome {
         use crate::relay::inject::{DeliveryRoute, InjectOutcome};
-        if let Some(reason) = super::policy::sent_before_clear(registration.cleared, delivery) {
-            return InjectOutcome::Refused(reason);
-        }
-        if self.organization_now_holds(registration, delivery) {
-            return InjectOutcome::Waiting(HELD_SINCE.into());
-        }
-        if source == InputSource::OwnerWaiting {
-            return InjectOutcome::Waiting("Waiting to verify native input authority.".into());
-        }
-        if let InputSource::OwnerRefused(reason) = source {
-            return InjectOutcome::Refused(reason.into());
-        }
+        let blocked = if let Some(reason) =
+            super::policy::sent_before_clear(registration.cleared, delivery)
+        {
+            Some(InjectOutcome::Refused(reason))
+        } else if self.organization_now_holds(registration, delivery) {
+            Some(InjectOutcome::Waiting(HELD_SINCE.into()))
+        } else {
+            match source {
+                InputSource::OwnerWaiting => Some(InjectOutcome::Waiting(
+                    "Waiting to verify native input authority.".into(),
+                )),
+                InputSource::OwnerRefused(reason) => Some(InjectOutcome::Refused(reason.into())),
+                _ => None,
+            }
+        };
         if let Some(reservation) = self.native_settlement_reservation(registration, &delivery.id) {
+            if !reservation.ready_to_submit {
+                return InjectOutcome::Waiting("Waiting for the native turn receipt.".into());
+            }
             let opted_out = !self
                 .store
                 .read(|store| store.mobile_native_continuation_on());
-            if opted_out && reservation.ready_to_submit {
+            if opted_out || matches!(blocked, Some(InjectOutcome::Refused(_))) {
                 return if self.remove_unsubmitted_native_reservation(&reservation) {
-                    InjectOutcome::Refused(
-                        "Native continuation was turned off before submission.".into(),
-                    )
+                    match blocked {
+                        Some(outcome @ InjectOutcome::Refused(_)) => outcome,
+                        _ => InjectOutcome::Refused(
+                            "Native continuation was turned off before submission.".into(),
+                        ),
+                    }
                 } else {
                     InjectOutcome::Waiting("Waiting to save the native cancellation.".into())
                 };
+            }
+            if let Some(outcome) = blocked {
+                return outcome;
             }
             if source != InputSource::Owner {
                 return InjectOutcome::Waiting("Waiting for the pinned native owner route.".into());
@@ -161,6 +173,29 @@ impl Core {
             return self
                 .deliver_native_continuation(registration, delivery, text)
                 .await;
+        }
+        if registration.target.kind == crate::relay::store::SessionKind::Devin
+            && registration
+                .spawn
+                .as_ref()
+                .is_some_and(|spawn| spawn.taken_over_at.is_none())
+            && (source == InputSource::Owner || blocked.is_some())
+        {
+            let spawner = self.plugins.spawner.clone();
+            let (target, message_id) = (registration.target.clone(), delivery.message_id.clone());
+            if let Ok(Some(outcome)) = tokio::task::spawn_blocking(move || {
+                spawner.observe_native_receipt(&target, &message_id)
+            })
+            .await
+            {
+                return outcome;
+            }
+        }
+        if let Some(reason) = blocked {
+            let revoke = matches!(reason, InjectOutcome::Refused(_));
+            return self
+                .observe_mobile_delivery(registration, delivery, revoke)
+                .unwrap_or(reason);
         }
         if let Some(outcome) = self
             .previous_mobile_delivery(registration, delivery, source.mobile_turn())
@@ -497,7 +532,6 @@ impl Core {
     ) -> (String, Option<String>, InputSource) {
         // A spawned agent's requests are relayed from its first delivery on.
         self.watch_spawned(registration);
-        let message = saved.unwrap_or(delivery);
         let owner = match self.owner_native_selection(registration, delivery).await {
             Ok(owner) => owner,
             Err(crate::relay::owner_input::Failure::Refused(reason)) => {
@@ -505,13 +539,30 @@ impl Core {
             }
             Err(_) => return (String::new(), None, InputSource::OwnerWaiting),
         };
-        if owner != crate::relay::owner_input::NativeSelection::Peer {
-            // Select durably before any further async lookup can fail.
-            // A failed save keeps conservative intent in memory; hand-over
-            // is gated on the durable pin below.
-            if owner == crate::relay::owner_input::NativeSelection::Verified {
-                let _ = self.pin_native_input(registration, delivery);
-            }
+        // Select durably before any further async lookup can fail.
+        if owner == crate::relay::owner_input::NativeSelection::Verified {
+            let _ = self.pin_native_input(registration, delivery);
+        }
+        self.format_session_text(
+            registration,
+            (delivery, saved),
+            via_webhook,
+            via_integration,
+            owner != crate::relay::owner_input::NativeSelection::Peer,
+        )
+        .await
+    }
+
+    pub(super) async fn format_session_text(
+        &self,
+        registration: &Registration,
+        (delivery, saved): (&Delivery, Option<&Delivery>),
+        via_webhook: bool,
+        via_integration: bool,
+        owner: bool,
+    ) -> (String, Option<String>, InputSource) {
+        let message = saved.unwrap_or(delivery);
+        if owner {
             let text = with_attachments(
                 message.text.clone().unwrap_or_default(),
                 &message.attachments,

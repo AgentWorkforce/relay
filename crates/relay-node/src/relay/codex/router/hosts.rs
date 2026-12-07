@@ -196,6 +196,7 @@ impl SystemCodexRoutes {
         steer: Option<&str>,
         message_id: &str,
         interrupt: bool,
+        admit: &dyn Fn() -> bool,
     ) -> Result<app_server::recovery::Recovery, TurnError> {
         // Never steal a terminal's queue or interrupt a pending approval.
         if self.terminal_live(thread) || app_server::drive::awaiting_input(thread) {
@@ -210,7 +211,7 @@ impl SystemCodexRoutes {
         else {
             return Ok(app_server::recovery::Recovery::Unavailable);
         };
-        app_server::recovery::recover(
+        app_server::recovery::recover_checked(
             stream.as_mut(),
             thread,
             turn,
@@ -218,6 +219,7 @@ impl SystemCodexRoutes {
             message_id,
             interrupt,
             app_server::SEND_TIMEOUT,
+            admit,
         )
     }
 
