@@ -87,6 +87,12 @@ pub async fn call(
             })
             .await
         }
+        method::AgentsRestoreAlias::NAME => {
+            answer::<method::AgentsRestoreAlias, _>(raw, |request| async move {
+                core.restore_alias(request).await
+            })
+            .await
+        }
         method::AgentsRename::NAME => {
             answer::<method::AgentsRename, _>(raw, |request| async move {
                 core.rename(&request.name, &request.new_name).await

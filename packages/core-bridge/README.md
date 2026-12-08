@@ -43,6 +43,13 @@ const status = await client.call('status.get');
   listener.
 - `closed`, `close()`, and `[Symbol.asyncDispose]()` for `await using`.
 
+### Restoring a session alias
+
+Pass the target and registration fence from the same `agents.list` row to
+`restoreAlias(client, target, registrationFence, newName)`. A stale fence
+requires a new listing. Older cores can omit the fence or reject the method.
+Leave the alias as it is when restoration is unavailable.
+
 ### Events
 
 A line with `method: "event"` and no `id` is delivered to `onEvent` listeners as

@@ -2100,6 +2100,98 @@ async fn concurrent_automatic_names_are_allocated_to_distinct_sessions() {
 }
 
 #[tokio::test]
+async fn restore_alias_requires_the_listed_target_registration_owner_and_workspace() {
+    use agent_relay_node::relay::cloud_session::AgentOwner;
+
+    let h = Harness::signed_in().await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("original"))
+        .await;
+    let account = h.cloud.as_ref().unwrap().account().unwrap();
+    let set_owner = |user: &str, workspace: &str| {
+        h.core
+            .store
+            .update(|store| {
+                store.cloud.as_mut().unwrap().account_workspace_id =
+                    Some(account.workspace_id.clone());
+                store.agent_owners.insert(
+                    store.registrations[0].agent_id.clone(),
+                    AgentOwner {
+                        user_id: user.into(),
+                        workspace_id: Some(workspace.into()),
+                    },
+                );
+            })
+            .unwrap();
+    };
+    let user = account.user_id.as_deref().unwrap();
+    let listed_params = |row: &Value| {
+        json!({"target": row["target"],
+        "registration_fence": row["registration_fence"], "new_name": "restored"})
+    };
+    for (owner, workspace) in [("other", account.workspace_id.as_str()), (user, "other")] {
+        set_owner(owner, workspace);
+        let rows = client.ok("agents.list", json!({})).await;
+        let params = listed_params(&rows["agents"][0]);
+        assert_eq!(
+            client.error("agents.restore_alias", params).await.0,
+            "refused"
+        );
+        assert!(h.fake.agent("restored").is_none());
+    }
+    set_owner(user, &account.workspace_id);
+    let rows = client.ok("agents.list", json!({})).await;
+    let params = listed_params(&rows["agents"][0]);
+    for (key, value) in [("kind", json!("claude-terminal")), ("id", json!(CLAUDE))] {
+        let mut wrong = params.clone();
+        wrong["target"][key] = value;
+        assert_eq!(
+            client.error("agents.restore_alias", wrong).await.0,
+            "conflict"
+        );
+        assert!(h.fake.agent("restored").is_none());
+    }
+    h.register(
+        &mut client,
+        "claude-terminal",
+        CLAUDE,
+        Some("other-session"),
+    )
+    .await;
+    let mut wrong = params.clone();
+    wrong["target"] = json!({"kind": "claude-terminal", "id": CLAUDE});
+    assert_eq!(
+        client.error("agents.restore_alias", wrong).await.0,
+        "conflict"
+    );
+    client
+        .ok("agents.unregister", json!({"name":"other-session"}))
+        .await;
+
+    let result = client.ok("agents.restore_alias", params.clone()).await;
+    assert_eq!(result["name"], "restored");
+    client
+        .ok("agents.unregister", json!({"name": "original"}))
+        .await;
+    h.register(&mut client, "codex", CODEX, Some("original"))
+        .await;
+    set_owner(user, &account.workspace_id);
+    let replacement = client.ok("agents.list", json!({})).await;
+    assert_ne!(
+        replacement["agents"][0]["registration_fence"],
+        params["registration_fence"]
+    );
+    let mut stale = params;
+    stale["new_name"] = json!("unexpected");
+    assert_eq!(
+        client.error("agents.restore_alias", stale).await.0,
+        "conflict"
+    );
+    assert!(h.fake.agent("unexpected").is_none());
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_rename_adds_an_alias_and_keeps_the_original_name_and_its_webhook() {
     let h = Harness::start(|_| {}).await;
     let mut client = h.client().await;

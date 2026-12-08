@@ -140,6 +140,7 @@ methods! {
     AgentsRegister = "agents.register", Always, RegisterParams => crate::relay::agents::Registered;
     AgentsUnregister = "agents.unregister", Always, NameParams => Done;
     AgentsEnd = "agents.end", Always, NameParams => Done;
+    AgentsRestoreAlias = "agents.restore_alias", Always, RestoreAliasParams => Renamed;
     AgentsRename = "agents.rename", Always, RenameParams => Renamed;
     AgentsTestMessage = "agents.test_message", Always, TestMessageParams => TestMessageSent;
     AgentsReplySetting = "agents.reply_setting", Always, ReplySettingParams => Done;

@@ -107,6 +107,45 @@ impl Core {
         self.rename_checked(name, raw_new_name, None).await
     }
 
+    pub(crate) async fn restore_alias(
+        &self,
+        request: crate::relay::contract::agents::RestoreAliasParams,
+    ) -> Result<Renamed, RpcError> {
+        let generation = self.plugins.cloud.identity_sync_generation();
+        let account = self.plugins.cloud.account().ok_or_else(|| {
+            RpcError::new(
+                ErrorKind::Refused,
+                "Alias restoration needs a signed-in account.",
+            )
+        })?;
+        let registration = self
+            .store
+            .read(|store| {
+                store
+                    .registration_for(&request.target)
+                    .filter(|row| {
+                        row.registration_fence(store.agent_owners.get(&row.agent_id))
+                            == request.registration_fence
+                    })
+                    .cloned()
+            })
+            .ok_or_else(|| {
+                RpcError::new(ErrorKind::Conflict, "The listed registration has changed.")
+            })?;
+        let expected = crate::relay::automatic_edit::AutomaticEdit {
+            registration,
+            account,
+            generation,
+        };
+        if !expected.current(self) {
+            return Err(RpcError::new(
+                ErrorKind::Refused,
+                "The current account cannot restore this registration.",
+            ));
+        }
+        self.rename_if_current(&expected, &request.new_name).await
+    }
+
     pub async fn rename_if_current(
         &self,
         expected: &crate::relay::automatic_edit::AutomaticEdit,
@@ -122,13 +161,16 @@ impl Core {
         raw_new_name: &str,
         expected: Option<&crate::relay::automatic_edit::AutomaticEdit>,
     ) -> Result<Renamed, RpcError> {
-        let registration = self
-            .store
-            .read(|store| store.registration_answering(name).cloned())
-            .ok_or_else(|| not_registered(name))?;
-        if expected.is_some_and(|expected| !expected.current(self)) {
-            return Err(busy());
-        }
+        let registration = if let Some(edit) = expected {
+            if !edit.current(self) {
+                return Err(busy());
+            }
+            edit.registration.clone()
+        } else {
+            self.store
+                .read(|store| store.registration_answering(name).cloned())
+                .ok_or_else(|| not_registered(name))?
+        };
         if registration.spawn.is_some() {
             return Err(RpcError::new(
                 ErrorKind::Refused,
@@ -205,7 +247,7 @@ impl Core {
             }
             return Err(busy());
         }
-        if let Err(error) = self.save_alias(&registration, alias.as_ref()) {
+        if let Err(error) = self.save_alias(&registration, alias.as_ref(), expected) {
             if let Some(alias) = alias.clone().filter(|_| fresh) {
                 undo(alias).await;
             }
@@ -607,6 +649,7 @@ impl Core {
         &self,
         registration: &Registration,
         alias: Option<&AgentAlias>,
+        expected: Option<&crate::relay::automatic_edit::AutomaticEdit>,
     ) -> Result<(), RpcError> {
         let saved = self.store.update(|store| {
             let Some(mut current) = store.registration_named(&registration.name).cloned() else {
@@ -614,6 +657,11 @@ impl Core {
             };
             if current.agent_id != registration.agent_id {
                 return false;
+            }
+            if let Some(edit) = expected {
+                if current != edit.registration || !edit.owns_registration(store, &current) {
+                    return false;
+                }
             }
             let taken_up = alias.map(|a| a.name.as_str());
             let mut retired = current.retired_aliases.take().unwrap_or_default();

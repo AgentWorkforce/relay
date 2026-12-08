@@ -389,6 +389,28 @@ impl GateEnrolment {
 }
 
 impl Registration {
+    /// Opaque compare-and-set value for a listed registration, stable across alias changes.
+    pub(crate) fn registration_fence(
+        &self,
+        owner: Option<&crate::relay::cloud_session::AgentOwner>,
+    ) -> String {
+        use sha2::{Digest, Sha256};
+        let identity = (
+            &self.target,
+            &self.base_url,
+            &self.agent_id,
+            &self.registered_at,
+            &self.owner_input_generation,
+            owner,
+        );
+        format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&identity).expect("registration identity serializes")
+            )
+        )
+    }
+
     /// The machine half of this agent's address: `<prefix>-<agent id>` for
     /// a session on its own direct node (the agent id keeps it unique beside
     /// another session on the same computer), the node name for an agent on

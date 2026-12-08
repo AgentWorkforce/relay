@@ -855,7 +855,7 @@ impl Core {
             }
         };
         let registration = Registration {
-            owner_input_generation: None,
+            owner_input_generation: Some(crate::relay::store::random_uuid()),
             name: agent.name.clone(),
             agent_id: agent.id.clone(),
             target: session.target.clone(),
@@ -1524,6 +1524,7 @@ impl Core {
                 title: r.title.clone(),
                 repository: store.agent_repositories.get(&r.agent_id).cloned(),
                 registered_at: r.registered_at.clone(),
+                registration_fence: Some(r.registration_fence(store.agent_owners.get(&r.agent_id))),
                 added_by_session: r.added_by_session == Some(true),
                 reply_with_final_answer: r.reply_with_final_answer,
                 webhook: r.webhook.as_ref().map(AgentWebhook::from),

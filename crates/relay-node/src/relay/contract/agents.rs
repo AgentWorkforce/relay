@@ -184,6 +184,9 @@ pub struct LocalAgent {
     pub repository: Option<String>,
     /// ISO-8601, seconds precision.
     pub registered_at: String,
+    /// Compare-and-set fence for alias restoration. Older cores omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_fence: Option<String>,
     pub added_by_session: bool,
     /// `true` always answers, `false` never, `null` only when the session
     /// cannot answer itself; for Pi and Oh My Pi sessions `null` never.
@@ -251,6 +254,14 @@ pub struct RegisterParams {
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct NameParams {
     pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreAliasParams {
+    pub target: Target,
+    pub registration_fence: String,
+    pub new_name: String,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]

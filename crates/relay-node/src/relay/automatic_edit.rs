@@ -25,6 +25,17 @@ pub fn authority(core: &Core, account: &CloudAccount, generation: u64) -> bool {
         })
 }
 
+fn owner_matches(
+    store: &crate::relay::store::Store,
+    row: &Registration,
+    account: &CloudAccount,
+) -> bool {
+    store.agent_owners.get(&row.agent_id).is_some_and(|owner| {
+        Some(owner.user_id.as_str()) == account.user_id.as_deref()
+            && owner.workspace_id.as_deref() == Some(account.workspace_id.as_str())
+    })
+}
+
 /// Whether `row` may be edited on `account`'s behalf: a live, unarchived
 /// registration not spawned here, owned by the account's person in its
 /// workspace, on the active workspace's key.
@@ -32,12 +43,7 @@ pub fn eligible(core: &Core, row: &Registration, account: &CloudAccount) -> bool
     row.spawn.is_none()
         && row.archived_at.is_none()
         && row.missing_since.is_none()
-        && core.store.read(|store| {
-            store.agent_owners.get(&row.agent_id).is_some_and(|owner| {
-                Some(owner.user_id.as_str()) == account.user_id.as_deref()
-                    && owner.workspace_id.as_deref() == Some(account.workspace_id.as_str())
-            })
-        })
+        && core.store.read(|store| owner_matches(store, row, account))
         && core.workspace().is_some_and(|workspace| {
             row.base_url == workspace.base_url && core.key_for(row).as_ref() == Some(&workspace.key)
         })
@@ -56,6 +62,19 @@ pub struct AutomaticEdit {
 }
 
 impl AutomaticEdit {
+    pub(crate) fn owns_registration(
+        &self,
+        store: &crate::relay::store::Store,
+        row: &Registration,
+    ) -> bool {
+        store
+            .cloud
+            .as_ref()
+            .and_then(|cloud| cloud.account_workspace_id.as_ref())
+            == Some(&self.account.workspace_id)
+            && owner_matches(store, row, &self.account)
+    }
+
     pub fn current(&self, core: &Core) -> bool {
         authority(core, &self.account, self.generation)
             && eligible(core, &self.registration, &self.account)

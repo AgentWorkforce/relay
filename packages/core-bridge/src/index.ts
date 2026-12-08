@@ -112,3 +112,4 @@ export {
   type InboxSettled,
   type InboxSettleState,
 } from './service-callers.js';
+export { restoreAlias } from './restore-alias.js';

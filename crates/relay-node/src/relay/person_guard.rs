@@ -68,11 +68,12 @@ async fn caller(core: &Core, context: &CallContext) -> Caller {
 /// `settings.set`, which `relay init` and the desktop setup run from inside
 /// a session, and whose person-only settings an agent can only turn off
 /// over the socket.
-pub const PERSON_CONTROL_METHODS: [&str; 21] = [
+pub const PERSON_CONTROL_METHODS: [&str; 22] = [
     "agents.register",
     "agents.unregister",
     "agents.end",
     "agents.rename",
+    "agents.restore_alias",
     "agents.reply_setting",
     "agents.take_over",
     "agents.webhook.create",
