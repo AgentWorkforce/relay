@@ -17,7 +17,7 @@ import {
 } from 'node:fs/promises';
 import os from 'node:os';
 import { basename, dirname, join, relative } from 'node:path';
-import { requestJson } from './http.js';
+import { requestJson, SocketResponseError } from './http.js';
 
 const RELEASE = 'https://github.com/AgentWorkforce/relay-desktop-releases/releases/latest/download';
 const MINIMUM_PROBE_VERSION = '2026.10.4';
@@ -243,7 +243,11 @@ export function linuxProbeSessionUpdateHint(probe, response, platform = process.
 // the caller to a live Claude Code or Codex session. The probe is live; only
 // the caller is unidentified, so waiting longer or installing another probe
 // cannot help. Its version is not readable in that state.
-const SESSION_REJECTIONS = new Set(['not_a_relay_session', 'session_file_unreadable']);
+const SESSION_REJECTIONS = new Set([
+  'not_a_relay_session',
+  'session_file_unreadable',
+  'codex_history_unavailable',
+]);
 
 export function isSessionRejection(response) {
   return response?.ok === false && SESSION_REJECTIONS.has(response?.error?.code);
@@ -256,6 +260,9 @@ export function isSessionRejection(response) {
  */
 export function requireVerifiedProbe(result) {
   if (result?.sessionRejected) {
+    if (result.status?.error?.code === 'codex_history_unavailable') {
+      throw new SocketResponseError(result.status);
+    }
     throw new InstallError(
       "Agent Relay is running, but its version cannot be checked from outside a Claude Code or Codex session. Run `npx -y @agent-relay/connect install` from the agent's own shell (in Claude Code, type it at the prompt prefixed with `!`) to verify or update it.",
       6

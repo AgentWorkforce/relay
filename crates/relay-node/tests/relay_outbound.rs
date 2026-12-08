@@ -1525,18 +1525,12 @@ async fn a_missing_accepted_handoff_settles_in_doubt_without_holding_back_later_
     )
     .await
     .unwrap();
-    h.injector.then(InjectOutcome::Accepted(
-        "the exact message entered the Codex queue".into(),
-    ));
-    h.injector.then(InjectOutcome::Accepted(
-        "the next message entered the queue behind it".into(),
-    ));
-    h.injector.then(InjectOutcome::InDoubt(
-        "the accepted item is no longer queued or recorded".into(),
-    ));
-    // Queued together: the scripted outcomes above are taken in call order,
-    // so a pass that saw only the first would hand them to the wrong
-    // message.
+    // Keep the provider accepted until both durable receipts are observed.
+    // A global outcome queue lets an early observation of either message
+    // consume a result meant for the other on a busy runner.
+    h.injector
+        .hold
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let mut queued = h
         .connect_fake
         .send_dms(
@@ -1550,6 +1544,15 @@ async fn a_missing_accepted_handoff_settles_in_doubt_without_holding_back_later_
         .into_iter();
     let (first_delivery, first_message) = queued.next().unwrap();
     let (second_delivery, second_message) = queued.next().unwrap();
+    for message in [&first_message, &second_message] {
+        h.injector.set_message_outcome(
+            message,
+            InjectOutcome::Accepted("the exact message entered the Codex queue".into()),
+        );
+    }
+    h.injector
+        .hold
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     eventually_for(
         "both handoffs in the provider's ordered queue",
         Duration::from_secs(30),
@@ -1570,6 +1573,12 @@ async fn a_missing_accepted_handoff_settles_in_doubt_without_holding_back_later_
 
     // The next observation finds the first gone from the queue without a
     // recorded turn, and the second recorded behind it.
+    h.injector.set_message_outcome(
+        &first_message,
+        InjectOutcome::InDoubt("the accepted item is no longer queued or recorded".into()),
+    );
+    h.injector
+        .set_message_outcome(&second_message, InjectOutcome::Delivered);
     eventually_for(
         "the uncertain head failed and the next item delivered",
         Duration::from_secs(30),
@@ -1590,14 +1599,18 @@ async fn a_missing_accepted_handoff_settles_in_doubt_without_holding_back_later_
         .map(|item| item.message_id)
         .collect();
     assert_eq!(
-        injected,
-        [
-            first_message.clone(),
-            second_message.clone(),
-            first_message,
-            second_message
-        ]
+        injected[..2],
+        [first_message.clone(), second_message.clone()]
     );
+    let observed = h.injector.connect_observed.lock().unwrap();
+    assert!(observed.contains(&first_message));
+    assert!(observed.contains(&second_message));
+    assert_eq!(
+        injected.len(),
+        observed.len() + 2,
+        "accepted handoffs are only observed, never submitted twice"
+    );
+    drop(observed);
     assert!(h
         .connect_fake
         .delivery_state(&first_delivery)
@@ -4313,6 +4326,52 @@ async fn an_observing_status_read_does_not_apply_agent_led_defaults() {
     h.stop().await;
 }
 
+#[tokio::test]
+async fn missing_codex_history_is_recoverable_but_never_admitted_as_another_identity() {
+    use agent_relay_node::relay::sessions::CallerMiss;
+    let h = Harness::start().await;
+    h.sessions
+        .15
+        .lock()
+        .unwrap()
+        .insert(IN_CODEX, CallerMiss::CodexHistoryUnavailable);
+
+    for (method, path) in [
+        ("GET", "/whoami"),
+        ("GET", "/agents"),
+        ("POST", "/register"),
+    ] {
+        let error = h
+            .call(IN_CODEX, method, path, Value::Null)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.status, error.code.as_str()),
+            (409, "codex_history_unavailable")
+        );
+        assert!(error.message.contains("Fully quit and reopen"));
+        assert!(error.message.contains("ChatGPT"));
+        assert!(
+            !error.message.contains(CODEX),
+            "no private thread identifiers in recovery text"
+        );
+    }
+    let error = h
+        .call_text(IN_CODEX, "POST", "/send?to=alice", "must not be delivered")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "codex_history_unavailable");
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+
+    // Once the provider supplies valid native evidence again, the same
+    // process uses its ordinary identity path; no credential or flag changed.
+    h.sessions.15.lock().unwrap().remove(&IN_CODEX);
+    h.call(IN_CODEX, "GET", "/setup/status", Value::Null)
+        .await
+        .unwrap();
+    h.stop().await;
+}
+
 /// A command inside a running Claude Code session whose registry file does
 /// not parse is told which file is unreadable, and every other session's
 /// setup status lists that file.
@@ -6868,6 +6927,24 @@ async fn a_send_token_names_only_a_session_its_callers_host_holds() {
     assert_eq!(sent["from"], "codex-api");
     let sent = send(under_x, Some(second.clone())).await.unwrap();
     assert_eq!(sent["from"], "codex-web");
+
+    // An observed missing-history refusal keeps this same opt-in, host-scoped
+    // token path. It does not enable tokens or infer a session on its own.
+    h.sessions.15.lock().unwrap().insert(
+        under_x,
+        agent_relay_node::relay::sessions::CallerMiss::CodexHistoryUnavailable,
+    );
+    for token in [None, Some("0".repeat(64))] {
+        assert_eq!(
+            send(under_x, token).await.unwrap_err().code,
+            "codex_history_unavailable"
+        );
+    }
+    assert_eq!(
+        send(under_x, Some(first.clone())).await.unwrap()["from"],
+        "codex-api"
+    );
+    h.sessions.15.lock().unwrap().remove(&under_x);
 
     // A tool under host Y, which holds the second session and another one,
     // but not the first: the first session's token names nobody there.

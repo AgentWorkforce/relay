@@ -214,6 +214,23 @@ script. Put the message in single quotes and write each apostrophe in it as '\"'
 example 'it'\"'\"'s \"ready\"'), never as '\\'': Agent Relay's sandbox rules do not match a \
 command with '\\'' in it, so the socket refuses it.";
 
+/// Select the supported tool shell rather than wrapping the command in
+/// another command. Codex still checks the original probe command against
+/// its exact sandbox rule. Bash retains the script when stdin or redirection
+/// is involved; macOS zsh can exec it away before the caller witness reads it.
+pub(crate) const CODEX_MACOS_SHELL_RULE: &str = "For Agent Relay commands on macOS, use \
+exec_command with shell set to /bin/bash and login set to false. Keep cmd as the supplied command; \
+do not add bash -c inside cmd. This keeps the command available for chat identity \
+verification without changing your login shell or Agent Relay's sandbox rules.";
+
+pub(crate) fn with_socket_shell_guidance(text: String, kind: SessionKind) -> String {
+    if cfg!(target_os = "macos") && kind == SessionKind::Codex {
+        format!("{text}\n{CODEX_MACOS_SHELL_RULE}")
+    } else {
+        text
+    }
+}
+
 /// What goes after the server's name for a session that may not have
 /// linked the tools to `address` yet.
 fn link(address: &str) -> String {
@@ -565,15 +582,21 @@ pub fn codex_preamble(identity: Option<(&str, &str)>, commands: &CodexSocketComm
             commands.whoami
         ),
     };
-    format!(
+    let text = format!(
         "{head} Reach other agents only through this computer's Agent Relay session socket, with \
          these commands (Agent Relay's sandbox rules let them run without asking): list agents \
          with {agents}; send a DM with {send} (the body is the message; --address <address> in \
          place of --to <name> names an agent by its address, and --reply-to <message id> answers \
-         beneath a message). {QUOTING_RULE} {ROUTE_RULE} {NORM}",
+         beneath a message). {QUOTING_RULE} {ROUTE_RULE}",
         agents = commands.agents,
         send = commands.send,
-    )
+    );
+    let text = if cfg!(target_os = "macos") {
+        format!("{text} {CODEX_MACOS_SHELL_RULE}")
+    } else {
+        text
+    };
+    format!("{text} {NORM}")
 }
 
 #[cfg(test)]
@@ -722,6 +745,28 @@ mod tests {
 
     fn codex_commands() -> CodexSocketCommands {
         CodexSocketCommands::for_probe(Path::new("/p"), Path::new("/s")).unwrap()
+    }
+
+    #[test]
+    fn macos_codex_context_selects_bash_without_wrapping_the_allowed_command() {
+        let commands = codex_commands();
+        let context = codex_preamble(Some(("reviewer", "reviewer@desktop")), &commands);
+        assert_eq!(
+            context.contains(CODEX_MACOS_SHELL_RULE),
+            cfg!(target_os = "macos")
+        );
+        assert!(commands
+            .all()
+            .iter()
+            .all(|command| command.starts_with("/p ")));
+        assert!(commands
+            .all()
+            .iter()
+            .all(|command| !command.contains("&&") && !command.contains("eval")));
+        assert_eq!(
+            with_socket_shell_guidance("Claude context".into(), SessionKind::ClaudeTerminal),
+            "Claude context",
+        );
     }
 
     // The coordinator's ask for #2029 after #2031: every command the Codex

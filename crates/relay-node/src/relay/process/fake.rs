@@ -38,6 +38,8 @@ pub struct FakeProcesses {
     pub trusted_hook_shells: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_native_read_helpers: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub executable_sequence: std::sync::Mutex<HashMap<i32, Vec<PathBuf>>>,
+    /// Native open-file observations that change while identity is checked.
+    pub opened_files_sequence: std::sync::Mutex<HashMap<i32, Vec<Vec<OpenedFile>>>>,
     pub trusted_vscode_bundles: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_vscode: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_copilot: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
@@ -234,6 +236,14 @@ impl ProcessTable for FakeProcesses {
         self.with(pid, |p| p.open_files.clone()).unwrap_or_default()
     }
     fn opened_files(&self, pid: i32) -> Vec<OpenedFile> {
+        if let Some(sequence) = self.opened_files_sequence.lock().unwrap().get_mut(&pid) {
+            if sequence.len() > 1 {
+                return sequence.remove(0);
+            }
+            if let Some(last) = sequence.first() {
+                return last.clone();
+            }
+        }
         self.with(pid, |p| p.opened_files.clone())
             .flatten()
             .unwrap_or_else(|| {
