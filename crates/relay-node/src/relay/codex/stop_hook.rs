@@ -59,15 +59,15 @@ pub const HELD: &str = "Waiting — handed over when the Conductor chat's turn e
 
 /// The Codex hook events the hook runs for, as `hooks.json` names them.
 /// At SessionStart it gives the session its Agent Relay preamble
-/// (`hosted_mcp::codex_preamble`). At PreToolUse, for `request_user_input`
-/// alone ([`QUESTION_TOOL`]), it hands the question to question escalation
-/// (`relay::question`).
+/// (`hosted_mcp::codex_preamble`). At PreToolUse, it hands
+/// `request_user_input` to question escalation (`relay::question`) and gives
+/// Desktop the active chat's first Relay MCP `join_relay` call.
 const EVENTS: [&str; 4] = ["Stop", "PostToolUse", "SessionStart", QUESTION_EVENT];
 
 /// The event the question hook runs at, as `hooks.json` names it.
 pub const QUESTION_EVENT: &str = "PreToolUse";
 
-/// The tool the question hook matches: Codex's ask-the-user tool. Codex
+/// Codex's ask-the-user tool, checked as an exact name by question escalation. Codex
 /// 0.154 runs PreToolUse for every function tool, this one included, and a
 /// deny reaches the model as the tool's result instead of the dialog.
 pub const QUESTION_TOOL: &str = "request_user_input";
@@ -519,8 +519,8 @@ impl CodexStopHookSettings {
         *groups != before
     }
 
-    /// The group the hook adds for `event`: the question hook matches only
-    /// [`QUESTION_TOOL`], with a longer timeout.
+    /// The group the hook adds for `event`: its PreToolUse matcher covers the
+    /// question tool and the managed Relay MCP join, with a longer timeout.
     fn entry(&self, event: &str) -> Value {
         if event == QUESTION_EVENT {
             return json!({"matcher": PRETOOL_MATCHER, "hooks": [{"type": "command",
@@ -787,6 +787,7 @@ fn quoted_program(executable: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::relay::agents::SettingsExtension;
     use crate::relay::conductor;
     use std::sync::Arc;
