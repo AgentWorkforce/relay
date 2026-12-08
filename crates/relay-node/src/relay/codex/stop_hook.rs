@@ -70,7 +70,7 @@ pub const QUESTION_EVENT: &str = "PreToolUse";
 /// The tool the question hook matches: Codex's ask-the-user tool. Codex
 /// 0.154 runs PreToolUse for every function tool, this one included, and a
 /// deny reaches the model as the tool's result instead of the dialog.
-pub const QUESTION_TOOL: &str = "request_user_input";
+pub const QUESTION_TOOL: &str = "^(request_user_input|mcp__agent[-_]relay__join_relay)$";
 
 /// How long Codex waits for the question hook, in seconds: past the hook
 /// client's own wait (`cli::codex_stop_hook`, 25 s), which is past the
@@ -1151,7 +1151,7 @@ mod tests {
         }
         assert_eq!(
             value["hooks"][QUESTION_EVENT],
-            json!([theirs, {"matcher": "request_user_input", "hooks": [{"type": "command",
+            json!([theirs, {"matcher": QUESTION_TOOL, "hooks": [{"type": "command",
                 "command": ours(), "timeout": 30}]}])
         );
         assert!(settings.current());
