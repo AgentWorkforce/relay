@@ -18,7 +18,7 @@ The existing transcript and managed-host witnesses correctly refuse it.
 Codex supports selecting the shell in the tool input:
 
 ```json
-{"cmd":"<the supplied Agent Relay probe command>","shell":"/bin/bash","login":false}
+{ "cmd": "<the supplied Agent Relay probe command>", "shell": "/bin/bash", "login": false }
 ```
 
 For the generated plain probe commands, Bash either retains the full script
