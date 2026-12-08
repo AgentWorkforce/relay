@@ -131,6 +131,8 @@ pub struct FakeSessions(
     pub Mutex<HashMap<i32, Vec<DiscoveredSession>>>,
     /// The live route binding a registration of each target is pinned to.
     pub Mutex<HashMap<Target, String>>,
+    /// A specific native caller failure, before any registration lookup.
+    pub Mutex<HashMap<i32, CallerMiss>>,
 );
 
 pub struct CopilotReceiptGate {
@@ -150,6 +152,7 @@ impl FakeSessions {
             Mutex::new(sessions),
             Mutex::default(),
             Mutex::new(Ok(Vec::new())),
+            Mutex::default(),
             Mutex::default(),
             Mutex::default(),
             Mutex::default(),
@@ -264,6 +267,9 @@ impl SessionDirectory for FakeSessions {
     }
 
     fn caller(&self, pid: i32) -> Result<DiscoveredSession, CallerMiss> {
+        if let Some(miss) = self.15.lock().unwrap().get(&pid) {
+            return Err(miss.clone());
+        }
         if let Some(file) = self.3.lock().unwrap().get(&pid) {
             return Err(CallerMiss::Unreadable(file.clone()));
         }

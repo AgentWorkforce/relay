@@ -1023,3 +1023,6 @@ fn bind(thread: &str, calls: &[(String, usize)], spawned: &Spawned) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, target_os = "macos"))]
+mod shell_tests;

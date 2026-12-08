@@ -271,6 +271,17 @@ impl OutboundError {
         )
     }
 
+    fn codex_history_unavailable() -> OutboundError {
+        OutboundError::new(
+            409,
+            "codex_history_unavailable",
+            "Codex is holding a chat whose history is unavailable, so Agent Relay cannot verify \
+             which chat sent this command. Fully quit and reopen the app running your Codex \
+             chats (ChatGPT if that is where they run), then retry. Restarting Agent Relay alone \
+             does not release those chat locks.",
+        )
+    }
+
     /// The caller's nearest session is a running Claude Code session whose
     /// registry file does not parse, so it cannot be named.
     fn session_file_unreadable(file: &UnreadableSessionFile) -> OutboundError {
@@ -571,6 +582,10 @@ impl Outbound {
         match caller_session(&self.core, pid).await {
             Ok(session) => Ok(session),
             Err(CallerMiss::Unreadable(file)) => Err(OutboundError::session_file_unreadable(&file)),
+            Err(CallerMiss::CodexHistoryUnavailable) => match self.token_caller(pid).await {
+                Some(session) => Ok(session),
+                None => Err(OutboundError::codex_history_unavailable()),
+            },
             Err(CallerMiss::Unattributed) => match self.token_caller(pid).await {
                 Some(session) => Ok(session),
                 None => Err(OutboundError::not_a_session()),

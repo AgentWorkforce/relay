@@ -117,6 +117,7 @@ impl Core {
             web_address: web_address.as_deref(),
         }
         .lines();
+        let lines = hosted_mcp::with_socket_shell_guidance(lines, kind);
         match note {
             Some(note) => format!("{lines}\n{note}"),
             None => lines,
@@ -191,5 +192,6 @@ impl Core {
             socket.as_deref(),
             &link_address,
         )
+        .map(|hint| hosted_mcp::with_socket_shell_guidance(hint, registration.target.kind))
     }
 }

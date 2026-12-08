@@ -4313,6 +4313,52 @@ async fn an_observing_status_read_does_not_apply_agent_led_defaults() {
     h.stop().await;
 }
 
+#[tokio::test]
+async fn missing_codex_history_is_recoverable_but_never_admitted_as_another_identity() {
+    use agent_relay_node::relay::sessions::CallerMiss;
+    let h = Harness::start().await;
+    h.sessions
+        .15
+        .lock()
+        .unwrap()
+        .insert(IN_CODEX, CallerMiss::CodexHistoryUnavailable);
+
+    for (method, path) in [
+        ("GET", "/whoami"),
+        ("GET", "/agents"),
+        ("POST", "/register"),
+    ] {
+        let error = h
+            .call(IN_CODEX, method, path, Value::Null)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.status, error.code.as_str()),
+            (409, "codex_history_unavailable")
+        );
+        assert!(error.message.contains("Fully quit and reopen"));
+        assert!(error.message.contains("ChatGPT"));
+        assert!(
+            !error.message.contains(CODEX),
+            "no private thread identifiers in recovery text"
+        );
+    }
+    let error = h
+        .call_text(IN_CODEX, "POST", "/send?to=alice", "must not be delivered")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "codex_history_unavailable");
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+
+    // Once the provider supplies valid native evidence again, the same
+    // process uses its ordinary identity path; no credential or flag changed.
+    h.sessions.15.lock().unwrap().remove(&IN_CODEX);
+    h.call(IN_CODEX, "GET", "/setup/status", Value::Null)
+        .await
+        .unwrap();
+    h.stop().await;
+}
+
 /// A command inside a running Claude Code session whose registry file does
 /// not parse is told which file is unreadable, and every other session's
 /// setup status lists that file.
@@ -6868,6 +6914,24 @@ async fn a_send_token_names_only_a_session_its_callers_host_holds() {
     assert_eq!(sent["from"], "codex-api");
     let sent = send(under_x, Some(second.clone())).await.unwrap();
     assert_eq!(sent["from"], "codex-web");
+
+    // An observed missing-history refusal keeps this same opt-in, host-scoped
+    // token path. It does not enable tokens or infer a session on its own.
+    h.sessions.15.lock().unwrap().insert(
+        under_x,
+        agent_relay_node::relay::sessions::CallerMiss::CodexHistoryUnavailable,
+    );
+    for token in [None, Some("0".repeat(64))] {
+        assert_eq!(
+            send(under_x, token).await.unwrap_err().code,
+            "codex_history_unavailable"
+        );
+    }
+    assert_eq!(
+        send(under_x, Some(first.clone())).await.unwrap()["from"],
+        "codex-api"
+    );
+    h.sessions.15.lock().unwrap().remove(&under_x);
 
     // A tool under host Y, which holds the second session and another one,
     // but not the first: the first session's token names nobody there.
