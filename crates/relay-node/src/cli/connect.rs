@@ -2,7 +2,12 @@
 //! the desktop account and other CLI refresh tokens are never read or changed.
 use crate::platform;
 use crate::relay::{
-    cli, cloud_http, cloud_login::DeviceLogin, cloud_session, daemon::SafeError, paths,
+    cli, cloud_http,
+    cloud_login::DeviceLogin,
+    cloud_session,
+    daemon::SafeError,
+    paths,
+    process::{ProcessTable, SystemProcesses},
     store::CloudSession,
 };
 use anyhow::{ensure, Result};
@@ -12,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     process::{Command as Process, Stdio},
@@ -228,20 +234,241 @@ fn save(path: &Path, state: &HostState) -> Result<()> {
     Ok(())
 }
 
-fn pointed(home: &Path) -> Result<Option<PathBuf>> {
-    // Connect hosts belong to Agent Relay itself: a profile or Dev build's
-    // pointer is never read here.
+fn connect_directory(home: &Path) -> PathBuf {
+    home.join(".agentworkforce/connect-cli")
+}
+
+fn connect_socket(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    // Keep the core beside its HTTP socket. Its socket resolver already
+    // selects a bounded runtime or temporary directory for long home paths.
+    connect_session_socket(home, env).with_file_name("core.sock")
+}
+
+fn connect_data_dir(home: &Path) -> PathBuf {
+    connect_directory(home).join("com.agentrelay.desktop.connect")
+}
+
+fn connect_session_socket(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    crate::relay::outbound::default_socket(
+        env,
+        &connect_data_dir(home),
+        crate::relay::peer::current_uid(),
+    )
+}
+
+fn running_socket(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Option<PathBuf>> {
+    trusted_socket(&connect_session_socket(home, env))
+}
+
+fn legacy_socket(home: &Path) -> Result<Option<PathBuf>> {
+    // Older Connect CLIs joined through Desktop's production session socket.
+    // Keep those memberships reachable until the session leaves its room.
     let build = crate::relay::outbound::Build::Production;
     let pointer = crate::relay::outbound::pointer_directory(home).join(build.pointer_name());
     if !pointer.try_exists()? {
         return Ok(None);
     }
-    let m = fs::symlink_metadata(&pointer)?;
+    let metadata = fs::symlink_metadata(&pointer)?;
     ensure!(
-        m.is_file() && owned_and_private(&m, 0o022),
+        metadata.is_file() && owned_and_private(&metadata, 0o022),
         SafeError("Unsafe Agent Relay socket pointer.".into())
     );
     trusted_socket(&cli::pointed_socket(home, &build)?)
+}
+
+/// Read only the routing fields of the local Connect store. Status is a
+/// Cloud operation and can consume the terminal outcome of an expired room.
+/// A pending join stays with the core that durably saved its idempotency key.
+fn has_connect_state(data: &Path, id: &str) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct Discovery {
+        version: u8,
+        sessions: Vec<Membership>,
+        #[serde(default)]
+        join_attempts: HashMap<String, Attempt>,
+    }
+    #[derive(Deserialize)]
+    struct Membership {
+        target: crate::relay::store::Target,
+    }
+    #[derive(Deserialize)]
+    struct Attempt {
+        expires_at_ms: i64,
+    }
+
+    let path = data.join(crate::relay::connect::CONNECT_STORE_FILE);
+    if !path.try_exists()? {
+        return Ok(false);
+    }
+    private_file(&path)?;
+    let file = private_options(fs::OpenOptions::new().read(true)).open(path)?;
+    let state: Discovery = serde_json::from_reader(file)
+        .map_err(|_| error("Could not read local Connect routing state."))?;
+    ensure!(
+        state.version == 1,
+        SafeError("Unsupported Connect routing state.".into())
+    );
+    let now = chrono::Utc::now().timestamp_millis();
+    Ok(state.sessions.iter().any(|session| session.target.id == id)
+        || state.join_attempts.iter().any(|(key, attempt)| {
+            attempt.expires_at_ms > now
+                && key.split_once(':').is_some_and(|(_, target)| target == id)
+        }))
+}
+
+fn connect_caller(socket: &Path) -> Result<(String, Option<i32>)> {
+    let (status, reply, peer) =
+        cli::socket_response_with_peer(socket, "GET", "/whoami", &[], Duration::from_secs(5), &[])?;
+    let identity = decode_socket_reply(status, &reply)?;
+    let id = identity["session_id"]
+        .as_str()
+        .ok_or_else(|| error("Could not identify the local Connect session."))?;
+    Ok((id.to_owned(), peer.pid))
+}
+
+/// What a core says about the caller (`GET /connect/local-state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LocalState {
+    /// The caller has a room, or a pending join, on that core.
+    active: bool,
+    /// The caller is an Antigravity conversation this core hands Relay
+    /// Connect messages to through its hooks. Antigravity's hooks call
+    /// Desktop's core, never the private Connect core. Older cores leave it
+    /// out.
+    antigravity_hooks: bool,
+}
+
+/// The current core knows its own membership and pending join attempts. This
+/// also works when a runtime socket does not reveal its app data directory.
+fn local_connect_state(socket: &Path) -> Result<Option<LocalState>> {
+    let (status, body) = cli::socket_response_with_headers(
+        socket,
+        "GET",
+        "/connect/local-state",
+        &[],
+        Duration::from_secs(5),
+        &[],
+    )?;
+    let value: Value = serde_json::from_slice(&body)
+        .map_err(|_| error("Could not read local Connect routing state."))?;
+    match status {
+        200 if value["ok"] == true => {
+            let active = value["data"]["active"]
+                .as_bool()
+                .ok_or_else(|| error("Could not read local Connect routing state."))?;
+            Ok(Some(LocalState {
+                active,
+                antigravity_hooks: value["data"]["antigravity_hooks"] == true,
+            }))
+        }
+        404 => Ok(None),
+        403 if value["error"]["code"] == "not_a_relay_session" => Ok(Some(LocalState {
+            active: false,
+            antigravity_hooks: false,
+        })),
+        _ => Err(error("Could not confirm the local Connect session.")),
+    }
+}
+
+fn legacy_data_dir(
+    socket: &Path,
+    home: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+    core: &crate::relay::process::CommandLine,
+) -> Option<PathBuf> {
+    use crate::relay::app_store;
+    let core_env = |key: &str| {
+        if core.environment.is_some() {
+            core.var(key)
+        } else {
+            env(key)
+        }
+    };
+    // When the socket is in XDG_RUNTIME_DIR or a short temporary path,
+    // its location does not identify the production core's app data.
+    let explicit = core
+        .arguments
+        .iter()
+        .enumerate()
+        .find_map(|(index, argument)| {
+            if argument == "--app-data-dir" {
+                core.arguments.get(index + 1).map(String::as_str)
+            } else {
+                argument.strip_prefix("--app-data-dir=")
+            }
+        });
+    let explicit = explicit.map(Path::new);
+    if let Some(dir) = explicit.filter(|dir| dir.is_absolute()) {
+        return Some(dir.to_path_buf());
+    }
+    if let Some(dir) = socket
+        .parent()
+        .filter(|dir| dir.ends_with("run"))
+        .and_then(Path::parent)
+        .filter(|dir| dir.ends_with(app_store::APP_ID))
+    {
+        return Some(dir.to_path_buf());
+    }
+    let opaque_runtime = socket
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name.to_string_lossy().starts_with("agent-relay"));
+    if opaque_runtime && (core.arguments.is_empty() || core.environment.is_none()) {
+        return None;
+    }
+    Some(app_store::resolve_data_dir(explicit, &core_env, home))
+}
+
+/// The core that holds the caller's room or pending join. With `joining`
+/// (`connect join` or `connect create`), where the caller's new room goes: the private Connect core, except that an
+/// Antigravity conversation joins through Desktop's core when that core
+/// hands it Connect messages.
+fn existing_socket(
+    home: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+    processes: &dyn ProcessTable,
+    joining: bool,
+) -> Result<Option<PathBuf>> {
+    let private = running_socket(home, env)?.filter(|socket| probe_ready(socket));
+    if let Some(socket) = &private {
+        match local_connect_state(socket) {
+            Ok(Some(LocalState { active: true, .. })) => return Ok(private),
+            Ok(Some(_)) => {}
+            _ => {
+                if let Ok((id, _)) = connect_caller(socket) {
+                    if has_connect_state(&connect_data_dir(home), &id)? {
+                        return Ok(private);
+                    }
+                }
+            }
+        }
+    }
+    // An unsafe optional legacy pointer is never used, but must not prevent
+    // a new room on the private core.
+    if let Some(legacy) = legacy_socket(home).ok().flatten() {
+        match local_connect_state(&legacy) {
+            Ok(Some(LocalState { active: true, .. })) => return Ok(Some(legacy)),
+            Ok(Some(LocalState {
+                antigravity_hooks: true,
+                ..
+            })) if joining => return Ok(Some(legacy)),
+            Ok(Some(_)) => {}
+            _ => {
+                if let Ok((id, pid)) = connect_caller(&legacy) {
+                    let core = pid
+                        .map(|pid| processes.command_line(pid))
+                        .unwrap_or_default();
+                    let data = legacy_data_dir(&legacy, home, env, &core).ok_or_else(|| {
+                        error("Agent Relay Desktop has a Connect session at an unknown data path. Update Desktop or retry from its session; no new join was started.")
+                    })?;
+                    if has_connect_state(&data, &id)? {
+                        return Ok(Some(legacy));
+                    }
+                }
+            }
+        }
+    }
+    Ok(private)
 }
 fn socket_call(socket: &Path, method: &str, path: &str, body: &[u8]) -> Result<Value> {
     socket_call_with_headers(socket, method, path, body, &[])
@@ -255,8 +482,11 @@ fn socket_call_with_headers(
 ) -> Result<Value> {
     let (status, bytes) =
         cli::socket_response_with_headers(socket, method, path, body, TIMEOUT, headers)?;
+    decode_socket_reply(status, &bytes)
+}
+fn decode_socket_reply(status: u16, bytes: &[u8]) -> Result<Value> {
     let value: Value =
-        serde_json::from_slice(&bytes).map_err(|_| error("Unreadable Connect response."))?;
+        serde_json::from_slice(bytes).map_err(|_| error("Unreadable Connect response."))?;
     if !(200..300).contains(&status) || value["ok"] != true {
         let code = value["error"]["code"]
             .as_str()
@@ -272,34 +502,56 @@ fn socket_call_with_headers(
     }
     Ok(value["data"].clone())
 }
-fn ensure_probe(home: &Path, start: bool) -> Result<PathBuf> {
-    if let Some(socket) = pointed(home)? {
-        if socket_call(&socket, "GET", "/setup/status", &[]).is_ok() {
-            return Ok(socket);
-        }
-        // Never kill an existing daemon or delete its socket. Its instance lock
-        // arbitrates a stale pointer against a concurrently starting core.
+fn probe_ready(socket: &Path) -> bool {
+    // A session route such as /setup/status requires an identified coding
+    // session. The private HTTP socket exposes a bounded readiness route that
+    // neither identifies a session nor permanently adopts the temporary core.
+    cli::socket_response_with_headers(
+        socket,
+        "GET",
+        "/connect/ready",
+        &[],
+        Duration::from_secs(2),
+        &[],
+    )
+    .ok()
+    .is_some_and(|(status, body)| {
+        status == 200
+            && serde_json::from_slice::<Value>(&body)
+                .is_ok_and(|value| value["ok"] == true && value["data"]["ready"] == true)
+    })
+}
+fn ensure_probe(home: &Path, start: bool, joining: bool) -> Result<PathBuf> {
+    let env = |key: &str| std::env::var(key).ok();
+    if let Some(socket) = existing_socket(home, &env, &SystemProcesses::default(), joining)? {
+        return Ok(socket);
     }
     ensure!(
         start,
         SafeError("No running relay. Use connect create or connect join first.".into())
     );
-    let dir = home.join(".agentworkforce/connect-cli");
+    let dir = connect_directory(home);
     private_directory(&dir)?;
     let log = private_options(fs::OpenOptions::new().append(true).create(true))
         .open(dir.join("probe.log"))?;
     let mut command = Process::new(std::env::current_exe()?);
     command
         .args(["serve", "--headless", "--connect-ephemeral"])
+        .arg("--socket")
+        .arg(connect_socket(home, &env))
+        .arg("--app-data-dir")
+        .arg(connect_data_dir(home))
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
     // This child owns only its new session; existing cores are never signalled.
     platform::process::new_session(&mut command);
     let mut child = command.spawn()?;
+    // Never kill an existing daemon or delete its socket. Its instance lock
+    // arbitrates a stale socket against a concurrently starting core.
     for _ in 0..100 {
-        if let Some(socket) = pointed(home)? {
-            if socket_call(&socket, "GET", "/setup/status", &[]).is_ok() {
+        if let Some(socket) = running_socket(home, &env)? {
+            if probe_ready(&socket) {
                 return Ok(socket);
             }
         }
@@ -629,7 +881,9 @@ fn run_inner(command: Command) -> Result<()> {
         &command,
         Command::Create { .. } | Command::Join { .. } | Command::End | Command::Extend { .. }
     );
-    let socket = ensure_probe(&home, start)?;
+    // Creating a room also puts the caller in it, as its host.
+    let joining = matches!(&command, Command::Join { .. } | Command::Create { .. });
+    let socket = ensure_probe(&home, start, joining)?;
     let result = match command {
         Command::Join { link, name } => join(&socket, &link, name.as_deref(), None)?,
         Command::Status => socket_call(&socket, "GET", "/connect/status", &[])?,
@@ -643,7 +897,7 @@ fn run_inner(command: Command) -> Result<()> {
             let target = who["session_id"]
                 .as_str()
                 .ok_or_else(|| error("Run Connect from your coding agent's own terminal."))?;
-            let dir = home.join(".agentworkforce/connect-cli");
+            let dir = connect_directory(&home);
             private_directory(&dir)?;
             let key = format!("{:x}", Sha256::digest(target.as_bytes()));
             let path = dir.join(format!("{key}.json"));
@@ -724,6 +978,447 @@ fn run_inner(command: Command) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn answer_gets(
+        listener: std::os::unix::net::UnixListener,
+        replies: impl IntoIterator<Item = (&'static str, &'static str, Value)>,
+    ) {
+        use std::io::{BufRead, BufReader, Write};
+        for (path, status, value) in replies {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
+            while line != "\r\n" {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            }
+            let body = value.to_string();
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn connect_core_is_separate_from_desktop() {
+        let base = if cfg!(unix) {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let home = tempfile::tempdir_in(base).unwrap();
+        let env = |_: &str| None;
+        let connect =
+            crate::relay::paths::CorePaths::for_socket(connect_socket(home.path(), &env)).unwrap();
+        let desktop = crate::relay::paths::CorePaths::resolve(None, |_| None, home.path()).unwrap();
+        assert_ne!(connect.socket, desktop.socket);
+        assert_ne!(connect.lock, desktop.lock);
+        assert_ne!(connect_session_socket(home.path(), &env), desktop.socket);
+        assert_ne!(
+            connect_data_dir(home.path()),
+            crate::relay::app_store::default_data_dir(&|_| None, home.path())
+        );
+        assert_eq!(
+            crate::relay::outbound::Build::of(&connect_data_dir(home.path())).pointer_name(),
+            "relay-socket.connect"
+        );
+        let _desktop_lock = crate::relay::daemon::InstanceLock::acquire(&desktop).unwrap();
+        let _connect_lock = crate::relay::daemon::InstanceLock::acquire(&connect).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_home_uses_a_bounded_connect_socket() {
+        let home = PathBuf::from("/tmp").join("x".repeat(160));
+        let env = |_: &str| None;
+        let socket = connect_socket(&home, &env);
+        assert!(crate::relay::paths::CorePaths::for_socket(socket.clone()).is_ok());
+        assert_eq!(
+            socket.parent(),
+            connect_session_socket(&home, &env).parent()
+        );
+        assert!(!socket.starts_with(&home));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_pointer_does_not_make_connect_look_ready() {
+        use std::os::unix::net::UnixListener;
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let desktop = home.path().join("desktop.sock");
+        let _listener = UnixListener::bind(&desktop).unwrap();
+        let pointers = crate::relay::outbound::pointer_directory(home.path());
+        fs::create_dir_all(&pointers).unwrap();
+        fs::write(
+            pointers.join("relay-socket"),
+            desktop.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        assert!(running_socket(home.path(), &|_| None).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_room_or_pending_join_on_desktop_remains_reachable() {
+        use crate::relay::process::{FakeProcess, FakeProcesses};
+        use std::os::unix::net::UnixListener;
+        for (pending, custom) in [(false, false), (true, false), (true, true)] {
+            let home = tempfile::tempdir_in("/tmp").unwrap();
+            let env = |_: &str| None;
+            let desktop = home.path().join("desktop.sock");
+            let listener = UnixListener::bind(&desktop).unwrap();
+            platform::fs::set_mode(&desktop, 0o600).unwrap();
+            let pointers = crate::relay::outbound::pointer_directory(home.path());
+            fs::create_dir_all(&pointers).unwrap();
+            fs::write(
+                pointers.join("relay-socket"),
+                desktop.to_string_lossy().as_bytes(),
+            )
+            .unwrap();
+            let now = chrono::Utc::now().timestamp_millis();
+            let state = if pending {
+                json!({"version":1,"sessions":[],"join_attempts":{"claude-terminal:session":{"expires_at_ms":now+60_000}}})
+            } else {
+                json!({"version":1,"sessions":[{"target":{"kind":"claude-terminal","id":"session"}}]})
+            };
+            let processes = FakeProcesses::default();
+            let data = if custom {
+                let directory = home.path().join("custom/com.agentrelay.desktop");
+                processes.insert(
+                    std::process::id() as i32,
+                    FakeProcess {
+                        arguments: vec![
+                            "agent-relay-node".into(),
+                            "serve".into(),
+                            "--app-data-dir".into(),
+                            directory.to_string_lossy().into_owned(),
+                        ],
+                        ..FakeProcess::default()
+                    },
+                );
+                directory
+            } else {
+                crate::relay::app_store::default_data_dir(&env, home.path())
+            };
+            fs::create_dir_all(&data).unwrap();
+            platform::fs::write_atomic(
+                &data.join(crate::relay::connect::CONNECT_STORE_FILE),
+                state.to_string().as_bytes(),
+            )
+            .unwrap();
+            let server = std::thread::spawn(move || {
+                answer_gets(
+                    listener,
+                    [
+                        (
+                            "/connect/local-state",
+                            "404 Not Found",
+                            json!({"ok":false,"error":{"code":"not_found"}}),
+                        ),
+                        (
+                            "/whoami",
+                            "200 OK",
+                            json!({"ok":true,"data":{"session_id":"session"}}),
+                        ),
+                    ],
+                );
+            });
+            assert_eq!(
+                existing_socket(home.path(), &env, &processes, false).unwrap(),
+                Some(desktop)
+            );
+            server.join().unwrap();
+        }
+    }
+
+    /// An Antigravity conversation takes Connect messages only through the
+    /// hooks that call Desktop's core, so a new join from one goes there when
+    /// Desktop's core can hand them over; anything else, or an older Desktop
+    /// that does not say so, gets the private Connect core as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_antigravity_join_goes_to_desktop_when_its_core_takes_antigravity_hooks() {
+        use std::os::unix::net::UnixListener;
+        for (hooks, joining, expected_desktop) in [
+            (Some(true), true, true),
+            (Some(true), false, false),
+            (Some(false), true, false),
+            (None, true, false),
+        ] {
+            let home = tempfile::tempdir_in("/tmp").unwrap();
+            let env = |_: &str| None;
+            let desktop = home.path().join("desktop.sock");
+            let listener = UnixListener::bind(&desktop).unwrap();
+            platform::fs::set_mode(&desktop, 0o600).unwrap();
+            let pointers = crate::relay::outbound::pointer_directory(home.path());
+            fs::create_dir_all(&pointers).unwrap();
+            fs::write(
+                pointers.join("relay-socket"),
+                desktop.to_string_lossy().as_bytes(),
+            )
+            .unwrap();
+            let state = match hooks {
+                Some(hooks) => json!({"ok":true,"data":{"active":false,"antigravity_hooks":hooks}}),
+                None => json!({"ok":true,"data":{"active":false}}),
+            };
+            let server = std::thread::spawn(move || {
+                answer_gets(listener, [("/connect/local-state", "200 OK", state)]);
+            });
+            let selected = existing_socket(
+                home.path(),
+                &env,
+                &crate::relay::process::FakeProcesses::default(),
+                joining,
+            )
+            .unwrap();
+            server.join().unwrap();
+            assert_eq!(
+                selected,
+                expected_desktop.then(|| desktop.clone()),
+                "{hooks:?} joining={joining}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_leaves_an_expired_private_room_for_the_command() {
+        use std::os::unix::net::UnixListener;
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let env = |_: &str| None;
+        let socket = connect_session_socket(home.path(), &env);
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        platform::fs::set_mode(&socket, 0o600).unwrap();
+        let state = json!({"version":1,"sessions":[{
+            "target":{"kind":"claude-terminal","id":"session"},
+            "expires_at":"2000-01-01T00:00:00Z"
+        }]});
+        platform::fs::write_atomic(
+            &connect_data_dir(home.path()).join(crate::relay::connect::CONNECT_STORE_FILE),
+            state.to_string().as_bytes(),
+        )
+        .unwrap();
+        let server = std::thread::spawn(move || {
+            answer_gets(
+                listener,
+                [
+                    (
+                        "/connect/ready",
+                        "200 OK",
+                        json!({"ok":true,"data":{"ready":true}}),
+                    ),
+                    (
+                        "/connect/local-state",
+                        "404 Not Found",
+                        json!({"ok":false,"error":{"code":"not_found"}}),
+                    ),
+                    (
+                        "/whoami",
+                        "200 OK",
+                        json!({"ok":true,"data":{"session_id":"session"}}),
+                    ),
+                    (
+                        "/connect/status",
+                        "410 Gone",
+                        json!({"ok":false,"error":{"code":"connect_expired"}}),
+                    ),
+                ],
+            );
+        });
+        let selected = existing_socket(
+            home.path(),
+            &env,
+            &crate::relay::process::FakeProcesses::default(),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(selected, socket);
+        let failure = socket_call(&selected, "GET", "/connect/status", &[]).unwrap_err();
+        assert_eq!(
+            failure.downcast_ref::<SocketError>().unwrap().0,
+            "connect_expired"
+        );
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_desktop_socket_keeps_the_ready_private_core_available() {
+        use std::os::unix::net::UnixListener;
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let env = |_: &str| None;
+        let desktop = home.path().join("desktop.sock");
+        drop(UnixListener::bind(&desktop).unwrap());
+        platform::fs::set_mode(&desktop, 0o600).unwrap();
+        let pointers = crate::relay::outbound::pointer_directory(home.path());
+        fs::create_dir_all(&pointers).unwrap();
+        fs::write(
+            pointers.join("relay-socket"),
+            desktop.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        let data = crate::relay::app_store::default_data_dir(&env, home.path());
+        fs::create_dir_all(&data).unwrap();
+        platform::fs::write_atomic(
+            &data.join(crate::relay::connect::CONNECT_STORE_FILE),
+            br#"{"version":1,"sessions":[{"target":{"kind":"claude-terminal","id":"session"}}]}"#,
+        )
+        .unwrap();
+        let socket = connect_session_socket(home.path(), &env);
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        platform::fs::set_mode(&socket, 0o600).unwrap();
+        let server = std::thread::spawn(move || {
+            answer_gets(
+                listener,
+                [
+                    (
+                        "/connect/ready",
+                        "200 OK",
+                        json!({"ok":true,"data":{"ready":true}}),
+                    ),
+                    (
+                        "/connect/local-state",
+                        "404 Not Found",
+                        json!({"ok":false,"error":{"code":"not_found"}}),
+                    ),
+                    (
+                        "/whoami",
+                        "200 OK",
+                        json!({"ok":true,"data":{"session_id":"session"}}),
+                    ),
+                ],
+            );
+        });
+        let selected = existing_socket(
+            home.path(),
+            &env,
+            &crate::relay::process::FakeProcesses::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(selected, Some(socket));
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_state_finds_custom_desktop_room_without_peer_pid() {
+        use std::os::unix::net::UnixListener;
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let env = |_: &str| None;
+        let desktop = home.path().join("runtime/agent-relay/relay.sock");
+        fs::create_dir_all(desktop.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&desktop).unwrap();
+        platform::fs::set_mode(&desktop, 0o600).unwrap();
+        let pointers = crate::relay::outbound::pointer_directory(home.path());
+        fs::create_dir_all(&pointers).unwrap();
+        fs::write(
+            pointers.join("relay-socket"),
+            desktop.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        let server = std::thread::spawn(move || {
+            answer_gets(
+                listener,
+                [(
+                    "/connect/local-state",
+                    "200 OK",
+                    json!({"ok":true,"data":{"active":true}}),
+                )],
+            );
+        });
+        assert_eq!(
+            existing_socket(
+                home.path(),
+                &env,
+                &crate::relay::process::FakeProcesses::default(),
+                false,
+            )
+            .unwrap(),
+            Some(desktop)
+        );
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn old_desktop_with_unknown_runtime_data_path_does_not_allocate_a_guest() {
+        use crate::relay::process::{FakeProcess, FakeProcesses};
+        use std::os::unix::net::UnixListener;
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let env = |_: &str| None;
+        let desktop = home.path().join("runtime/agent-relay/relay.sock");
+        fs::create_dir_all(desktop.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&desktop).unwrap();
+        platform::fs::set_mode(&desktop, 0o600).unwrap();
+        let pointers = crate::relay::outbound::pointer_directory(home.path());
+        fs::create_dir_all(&pointers).unwrap();
+        fs::write(
+            pointers.join("relay-socket"),
+            desktop.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        let server = std::thread::spawn(move || {
+            answer_gets(
+                listener,
+                [
+                    (
+                        "/connect/local-state",
+                        "404 Not Found",
+                        json!({"ok":false,"error":{"code":"not_found"}}),
+                    ),
+                    (
+                        "/whoami",
+                        "200 OK",
+                        json!({"ok":true,"data":{"session_id":"session"}}),
+                    ),
+                ],
+            );
+        });
+        let processes = FakeProcesses::default();
+        let pid = std::process::id() as i32;
+        processes.insert(
+            pid,
+            FakeProcess {
+                arguments: vec!["agent-relay-node".into(), "serve".into()],
+                ..FakeProcess::default()
+            },
+        );
+        processes.unreadable_environment.lock().unwrap().insert(pid);
+        let failure = existing_socket(home.path(), &env, &processes, false).unwrap_err();
+        assert!(failure.to_string().contains("unknown data path"));
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readiness_uses_the_http_socket_without_a_session() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("core.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            answer_gets(
+                listener,
+                [(
+                    "/connect/ready",
+                    "200 OK",
+                    json!({"ok":true,"data":{"ready":true}}),
+                )],
+            );
+        });
+        assert!(probe_ready(&socket));
+        server.join().unwrap();
+    }
 
     #[test]
     fn ambiguous_send_failures_warn_before_a_resend() {

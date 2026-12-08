@@ -345,6 +345,7 @@ pub fn plugins_with_options(
     // Each harness's adapter, on this computer.
     let harnesses = crate::relay::harness::HarnessContext {
         environment: agent_environment.clone(),
+        antigravity: Some(local.antigravity.clone()),
         ..crate::relay::harness::HarnessContext::system(
             client_env,
             client_home,
