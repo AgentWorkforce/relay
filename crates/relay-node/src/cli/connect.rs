@@ -362,10 +362,17 @@ fn local_connect_state(socket: &Path) -> Result<Option<LocalState>> {
             }))
         }
         404 => Ok(None),
-        403 if value["error"]["code"] == "not_a_relay_session" => Ok(Some(LocalState {
-            active: false,
-            antigravity_hooks: false,
-        })),
+        _ if value["ok"] == false
+            && matches!(
+                value["error"]["code"].as_str(),
+                Some("not_a_relay_session" | "codex_history_unavailable")
+            ) =>
+        {
+            Ok(Some(LocalState {
+                active: false,
+                antigravity_hooks: false,
+            }))
+        }
         _ => Err(error("Could not confirm the local Connect session.")),
     }
 }

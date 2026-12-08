@@ -72,7 +72,12 @@ fn bash_preserves_redirect_and_heredoc_proofs_without_changing_the_command() {
                     assert!(observed.ends_with(b"original stdin\n"));
                     let argv: Vec<String> =
                         serde_json::from_slice(&fs::read(&capture).unwrap()).unwrap();
-                    let retained = shell == "/bin/bash";
+                    // zsh's optimization may change between versions. Only
+                    // the Bash remedy is required to retain this script.
+                    let retained = argv.last() == Some(&script);
+                    if shell == "/bin/bash" {
+                        assert!(retained, "{shell} {flag}: {argv:?}");
+                    }
                     assert_eq!(
                         super::script_runs(&script, &argv),
                         retained,
@@ -88,6 +93,33 @@ fn bash_preserves_redirect_and_heredoc_proofs_without_changing_the_command() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn bash_plain_command_keeps_verifiable_argv_and_original_stdin() {
+    for flag in ["-c", "-lc"] {
+        let script = "/bin/cat";
+        let mut child = Command::new("/bin/bash")
+            .args([flag, script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let table = SystemProcesses::default();
+        let argv = table.arguments(child.id() as i32);
+        assert!(super::script_runs(script, &argv), "{flag}: {argv:?}");
+        let announced = ["/bin/bash", flag, script].map(str::to_owned);
+        assert!(super::super::watch::runs_command(&announced, &argv));
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"original stdin\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"original stdin\n");
     }
 }
 

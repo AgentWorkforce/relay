@@ -423,19 +423,24 @@ impl LocalSessions {
                 &self.config.codex.home,
                 &self.config.codex.sqlite_home,
             );
-            codex::app_server::watch::vouch(
+            Ok(codex::app_server::watch::vouch(
                 thread,
                 &call,
                 &witness,
                 codex::app_server::watch::ANNOUNCE_WAIT,
-            )
+            ))
         } else {
-            self.transcript_vouches(app_server, thread, &witness)?
+            self.transcript_vouches(app_server, thread, &witness)
         };
-        Ok(vouched
-            && table.process(pid) == Some(*caller)
-            && table.process(spawned.pid) == Some(spawned)
-            && table.process(app_server.pid) == Some(*app_server))
+        // The recovery reason, like a positive identity, must describe the
+        // same native caller and host inspected above.
+        if table.process(pid) != Some(*caller)
+            || table.process(spawned.pid) != Some(spawned)
+            || table.process(app_server.pid) != Some(*app_server)
+        {
+            return Ok(false);
+        }
+        vouched
     }
 
     /// Whether the transcripts of the chats an app-server that cannot be

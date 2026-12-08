@@ -46,6 +46,11 @@ reproduces its loss.
 
 ## A held chat has no inspectable history
 
+This condition applies to shared stdio Codex hosts on every platform. It is
+host-wide: this response does not assert that the tagged calling chat has
+already been verified. A stale or copied thread tag remains refused even
+after the host recovers.
+
 A shared ChatGPT/Codex app-server can retain a writer lock for a chat with no
 open rollout, durable database row or rollout file. The valid calling chat's
 rollout may still be present. Relay cannot discard the missing chat: store

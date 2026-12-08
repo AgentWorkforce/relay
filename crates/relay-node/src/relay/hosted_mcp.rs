@@ -591,10 +591,12 @@ pub fn codex_preamble(identity: Option<(&str, &str)>, commands: &CodexSocketComm
         agents = commands.agents,
         send = commands.send,
     );
-    format!(
-        "{} {NORM}",
-        with_socket_shell_guidance(text, SessionKind::Codex)
-    )
+    let text = if cfg!(target_os = "macos") {
+        format!("{text} {CODEX_MACOS_SHELL_RULE}")
+    } else {
+        text
+    };
+    format!("{text} {NORM}")
 }
 
 #[cfg(test)]
