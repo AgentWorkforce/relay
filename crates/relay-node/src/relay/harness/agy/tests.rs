@@ -37,6 +37,7 @@ fn intent(target: Option<&str>, process: Option<SpawnedProcess>) -> Intent {
         name: "a1".into(),
         harness: ID,
         approval_profile: None,
+        codex_full_access: false,
         node_id: "node-1".into(),
         node_name: "mac-desktop".into(),
         title: "the task".into(),
@@ -387,6 +388,7 @@ fn messages_for_chats_it_did_not_start_take_their_usual_route() {
         message_id: "m1",
         text: "hello",
         native: true,
+        codex_full_access_cwd: None,
     };
     assert!(agy
         .deliver(&Target::new(SessionKind::Antigravity, SID), &message)
@@ -491,6 +493,7 @@ done
             message_id: id,
             text,
             native: false,
+            codex_full_access_cwd: None,
         }
     }
 

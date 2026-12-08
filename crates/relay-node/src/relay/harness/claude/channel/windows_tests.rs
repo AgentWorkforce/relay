@@ -113,6 +113,7 @@ fn a_permission_prompt_is_answered_through_the_input_the_core_holds() {
         message_id: "m",
         text: "please ask-permission",
         native: true,
+        codex_full_access_cwd: None,
     };
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {

@@ -371,6 +371,8 @@ impl Core {
                 name: request.name.clone(),
                 harness: request.harness,
                 approval_profile: request.approval_profile,
+                codex_full_access: request.harness == crate::relay::harness::codex::ID
+                    && full_access,
                 node_id: link.node.node_id.clone(),
                 node_name: link.node.node_name.clone(),
                 title: intents::title(&request.task, &request.name),

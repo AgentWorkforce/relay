@@ -156,6 +156,7 @@ fn a_spawned_agy_is_its_discovered_conversation_and_answers_a_second_turn() {
         message_id: "live-second",
         text: "Reply with exactly: PONG. Do not use any tools.",
         native: false,
+        codex_full_access_cwd: None,
     };
     let before = output().len();
     assert_eq!(

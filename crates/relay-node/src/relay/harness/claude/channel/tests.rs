@@ -121,6 +121,7 @@ impl Fake {
             message_id: "m",
             text,
             native,
+            codex_full_access_cwd: None,
         };
         self.adapter.deliver(&self.target, &message)
     }
@@ -333,6 +334,7 @@ fn a_spawn_from_before_the_channel_keeps_the_peer_inbox() {
         message_id: "m",
         text: "hi",
         native: true,
+        codex_full_access_cwd: None,
     };
     assert_eq!(adapter.deliver(&target, &message), None);
     assert_eq!(adapter.poll_requests(&target), Some(false));

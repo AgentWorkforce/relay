@@ -135,12 +135,14 @@ async fn the_spawning_agent_answers_its_claudes_request_and_the_first_answer_cou
 }
 
 #[tokio::test]
-async fn the_spawning_agent_answers_its_codexs_request() {
+async fn the_spawning_agent_answers_its_full_access_codexs_request() {
     const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bdaaa";
     let home = tempfile::tempdir().unwrap();
     let core = core_with_account(home.path(), Arc::new(FakeSpawner::default()));
     set(&core, Some(true), Some(true));
-    let registration = spawned("codex", THREAD);
+    let mut registration = spawned("codex", THREAD);
+    registration.spawn.as_mut().unwrap().approval_profile =
+        Some(crate::relay::spawn::wire::ApprovalProfile::FullAccess);
     let notice = codex_drive::open_request(
         THREAD,
         json!({"id": 190, "method": "item/commandExecution/requestApproval",
@@ -193,6 +195,12 @@ async fn the_spawning_agent_cannot_choose_an_answer_to_an_owner_only_question() 
 
     assert!(matches!(
         core.owner_reply(&registration, &choice).await,
+        OwnerReply::NotOne
+    ));
+    let mut denial = choice.clone();
+    denial.text = Some(format!("deny {}", notice.reference));
+    assert!(matches!(
+        core.owner_reply(&registration, &denial).await,
         OwnerReply::NotOne
     ));
     assert!(codex_drive::has_pending(THREAD, &notice.reference));
@@ -314,28 +322,6 @@ fn the_approval_dm_names_the_spawning_agent_only_when_it_may_answer() {
         "{both}"
     );
     assert!(!both.contains("Only the signed-in"));
-}
-
-#[test]
-fn the_requesters_notice_says_only_the_owner_may_choose_tool_input() {
-    let notice = codex_drive::open_request(
-        "thread-requester-choice-text",
-        json!({"id": 192, "method": "item/tool/requestUserInput", "params": {
-            "threadId": "thread-requester-choice-text",
-            "questions": [{"id": "decision", "header": "Confirm", "question": "Install?",
-                "options": [{"label": "Install", "description": "Proceed"},
-                    {"label": "Cancel", "description": "Stop"}]}]
-        }}),
-    );
-    let text = approval_text("w1", &notice, Some("grokbot"));
-    assert!(
-        text.contains("Only the signed-in machine owner may reply `choose"),
-        "{text}"
-    );
-    assert!(
-        text.contains("the owner or @grokbot may reply `deny"),
-        "{text}"
-    );
 }
 
 #[test]

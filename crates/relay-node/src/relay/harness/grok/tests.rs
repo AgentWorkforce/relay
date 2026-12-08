@@ -678,6 +678,7 @@ fn a_restart_finds_the_session_by_its_record_and_ends_a_half_started_leader() {
         name: "g1".into(),
         harness: ID,
         approval_profile: None,
+        codex_full_access: false,
         node_id: "node-1".into(),
         node_name: "mac-desktop".into(),
         title: "fix the build".into(),
@@ -955,6 +956,7 @@ fn a_later_message_goes_through_the_proven_leader_once() {
         message_id: "m-1",
         text: "and the tests",
         native: false,
+        codex_full_access_cwd: None,
     };
     assert_eq!(
         grok.deliver(&target, &message),
@@ -1031,6 +1033,7 @@ fn the_leader_is_prompted_with_the_owner_framing() {
         message_id: "m-1",
         text: &owner,
         native: false,
+        codex_full_access_cwd: None,
     };
     let target = Target::new(SessionKind::Grok, SESSION);
     assert_eq!(
@@ -1080,6 +1083,7 @@ fn only_a_spawned_grok_takes_messages_through_its_leader() {
         name: "g1".into(),
         harness: ID,
         approval_profile: None,
+        codex_full_access: false,
         node_id: "node-1".into(),
         node_name: "mac-desktop".into(),
         title: "fix the build".into(),

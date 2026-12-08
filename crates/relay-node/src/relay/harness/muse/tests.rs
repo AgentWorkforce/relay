@@ -55,6 +55,7 @@ fn intent() -> Intent {
         name: "muse-test".into(),
         harness: ID,
         approval_profile: None,
+        codex_full_access: false,
         node_id: "node-test".into(),
         node_name: "test-desktop".into(),
         title: "test".into(),
