@@ -67,6 +67,9 @@ The same response applies when missing history appears at the final native
 open-file recheck. Connect recognizes this as a live probe and preserves its
 recovery text for join, status, send, leave and explicit install verification,
 instead of attempting another installation.
+Native Connect also retains its identity/store fallback for an existing
+membership. If that fallback cannot establish a usable membership, the history
+refusal reaches the caller before a new private core or join can be started.
 
 The caller remains an agent for the person-authority guard. No lock is deleted,
 no host is stopped, and no token option is enabled. The existing explicitly

@@ -1525,18 +1525,12 @@ async fn a_missing_accepted_handoff_settles_in_doubt_without_holding_back_later_
     )
     .await
     .unwrap();
-    h.injector.then(InjectOutcome::Accepted(
-        "the exact message entered the Codex queue".into(),
-    ));
-    h.injector.then(InjectOutcome::Accepted(
-        "the next message entered the queue behind it".into(),
-    ));
-    h.injector.then(InjectOutcome::InDoubt(
-        "the accepted item is no longer queued or recorded".into(),
-    ));
-    // Queued together: the scripted outcomes above are taken in call order,
-    // so a pass that saw only the first would hand them to the wrong
-    // message.
+    // Keep the provider accepted until both durable receipts are observed.
+    // A global outcome queue lets an early observation of either message
+    // consume a result meant for the other on a busy runner.
+    h.injector
+        .hold
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let mut queued = h
         .connect_fake
         .send_dms(
@@ -1550,6 +1544,15 @@ async fn a_missing_accepted_handoff_settles_in_doubt_without_holding_back_later_
         .into_iter();
     let (first_delivery, first_message) = queued.next().unwrap();
     let (second_delivery, second_message) = queued.next().unwrap();
+    for message in [&first_message, &second_message] {
+        h.injector.set_message_outcome(
+            message,
+            InjectOutcome::Accepted("the exact message entered the Codex queue".into()),
+        );
+    }
+    h.injector
+        .hold
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     eventually_for(
         "both handoffs in the provider's ordered queue",
         Duration::from_secs(30),
@@ -1570,6 +1573,12 @@ async fn a_missing_accepted_handoff_settles_in_doubt_without_holding_back_later_
 
     // The next observation finds the first gone from the queue without a
     // recorded turn, and the second recorded behind it.
+    h.injector.set_message_outcome(
+        &first_message,
+        InjectOutcome::InDoubt("the accepted item is no longer queued or recorded".into()),
+    );
+    h.injector
+        .set_message_outcome(&second_message, InjectOutcome::Delivered);
     eventually_for(
         "the uncertain head failed and the next item delivered",
         Duration::from_secs(30),
@@ -1590,14 +1599,18 @@ async fn a_missing_accepted_handoff_settles_in_doubt_without_holding_back_later_
         .map(|item| item.message_id)
         .collect();
     assert_eq!(
-        injected,
-        [
-            first_message.clone(),
-            second_message.clone(),
-            first_message,
-            second_message
-        ]
+        injected[..2],
+        [first_message.clone(), second_message.clone()]
     );
+    let observed = h.injector.connect_observed.lock().unwrap();
+    assert!(observed.contains(&first_message));
+    assert!(observed.contains(&second_message));
+    assert_eq!(
+        injected.len(),
+        observed.len() + 2,
+        "accepted handoffs are only observed, never submitted twice"
+    );
+    drop(observed);
     assert!(h
         .connect_fake
         .delivery_state(&first_delivery)

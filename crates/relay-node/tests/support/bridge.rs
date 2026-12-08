@@ -364,6 +364,9 @@ pub struct Injected {
 pub struct FakeInjector {
     pub injected: Mutex<Vec<Injected>>,
     pub outcomes: Mutex<VecDeque<InjectOutcome>>,
+    /// A provider's current result for a particular message, until changed.
+    pub message_outcomes: Mutex<HashMap<String, InjectOutcome>>,
+    pub connect_observed: Mutex<Vec<String>>,
     pub hint: Mutex<Option<String>>,
     pub note: Mutex<Option<String>>,
     pub answers: Mutex<HashMap<String, String>>,
@@ -386,6 +389,13 @@ impl FakeInjector {
 
     pub fn then(&self, outcome: InjectOutcome) {
         self.outcomes.lock().unwrap().push_back(outcome);
+    }
+
+    pub fn set_message_outcome(&self, message: &str, outcome: InjectOutcome) {
+        self.message_outcomes
+            .lock()
+            .unwrap()
+            .insert(message.into(), outcome);
     }
 
     pub fn cancelled(&self) -> Vec<(Target, String)> {
@@ -411,11 +421,22 @@ impl Injector for FakeInjector {
             std::thread::sleep(Duration::from_millis(5));
         }
         self.holding.store(false, Ordering::SeqCst);
+        if let Some(outcome) = self.message_outcomes.lock().unwrap().get(message_id) {
+            return outcome.clone();
+        }
         self.outcomes
             .lock()
             .unwrap()
             .pop_front()
             .unwrap_or(InjectOutcome::Delivered)
+    }
+
+    fn observe_connect(&self, target: &Target, message_id: &str, text: &str) -> InjectOutcome {
+        self.connect_observed
+            .lock()
+            .unwrap()
+            .push(message_id.into());
+        self.inject(target, message_id, text)
     }
 
     fn note_pending(

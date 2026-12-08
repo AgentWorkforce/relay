@@ -2824,11 +2824,20 @@ async fn a_session_that_can_reply_itself_is_told_how_and_gets_no_automatic_answe
     let text = &h.injector.injected()[0].text;
     assert!(
         text.contains(&format!(
-            "\n[reply: curl relay] to=- address={} reply_to={message}\n{}\n\nhi",
+            "\n[reply: curl relay] to=- address={} reply_to={message}\n{}\n",
             alice.address,
             agent_relay_node::relay::hosted_mcp::ROUTE_LINE
         )),
         "{text}"
+    );
+    assert!(
+        text.contains("\n\nhi\n[end of Agent Relay message"),
+        "{text}"
+    );
+    let (header, _) = text.split_once("\n\n").unwrap();
+    assert_eq!(
+        header.contains("shell set to /bin/bash and login set to false"),
+        cfg!(target_os = "macos")
     );
     let store = h.store();
     assert_eq!(store["replyRoutes"][0]["messageID"], message);
@@ -2886,11 +2895,16 @@ async fn a_host_note_follows_the_reply_hint_before_the_message() {
     let text = &h.injector.injected()[0].text;
     assert!(
         text.contains(&format!(
-            "reply_to={message}\n{}\n[conductor: quote it]\n\nhi",
+            "reply_to={message}\n{}\n",
             agent_relay_node::relay::hosted_mcp::ROUTE_LINE
         )),
         "{text}"
     );
+    let route = text
+        .find(agent_relay_node::relay::hosted_mcp::ROUTE_LINE)
+        .unwrap();
+    let note = text.find("[conductor: quote it]\n\nhi").unwrap();
+    assert!(route < note, "{text}");
     // Without a reply hint the note still precedes the message.
     *h.injector.hint.lock().unwrap() = None;
     let (delivery, _) = h.fake.send_dm("alice", "codex-api", "again");

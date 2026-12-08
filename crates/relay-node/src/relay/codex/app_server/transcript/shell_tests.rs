@@ -51,12 +51,11 @@ fn bash_preserves_redirect_and_heredoc_proofs_without_changing_the_command() {
                         .stderr(Stdio::piped())
                         .spawn()
                         .unwrap();
-                    child
-                        .stdin
-                        .take()
-                        .unwrap()
-                        .write_all(b"original stdin\n")
-                        .unwrap();
+                    let mut stdin = child.stdin.take().unwrap();
+                    if !heredoc {
+                        stdin.write_all(b"original stdin\n").unwrap();
+                    }
+                    drop(stdin);
                     let output = child.wait_with_output().unwrap();
                     assert_eq!(
                         output.status.code(),
