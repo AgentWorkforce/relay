@@ -254,6 +254,10 @@ pub fn hook_output(
         }
         _ => return json!({}),
     };
+    let agent = format!(
+        "{agent} After this session joins Agent Relay, follow this owner-inbox guidance. {}",
+        hosted_mcp::OWNER_RULE_IF_AVAILABLE
+    );
     json!({
         "systemMessage": person,
         "hookSpecificOutput": {
