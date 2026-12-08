@@ -167,6 +167,7 @@ fn spawned(core: &Core, name: &str, kind: SessionKind, harness: HarnessId) {
         name: name.into(),
         harness,
         approval_profile: None,
+        codex_full_access: false,
         node_id: "node_desktop_1".into(),
         node_name: "test-desk-desktop".into(),
         title: "Fix CI".into(),

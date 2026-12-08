@@ -318,8 +318,11 @@ impl LocalSessions {
                     caller,
                 } => self
                     .shared_codex_caller(&caller, &app_server, &thread, &executable)
-                    .then(|| Target::new(SessionKind::Codex, thread))
-                    .ok_or(CallerMiss::Unattributed),
+                    .and_then(|vouched| {
+                        vouched
+                            .then(|| Target::new(SessionKind::Codex, thread))
+                            .ok_or(CallerMiss::Unattributed)
+                    }),
                 crate::relay::process::CodexTag::Ambiguous => Err(CallerMiss::Unattributed),
                 crate::relay::process::CodexTag::Nobody => Err(self.tag_miss(pid, &claude)),
             };
@@ -380,11 +383,11 @@ impl LocalSessions {
         app_server: &crate::relay::process::ProcessInfo,
         thread: &str,
         executable: &Path,
-    ) -> bool {
+    ) -> Result<bool, CallerMiss> {
         let table = &*self.table;
         let pid = caller.pid;
         if table.process(pid) != Some(*caller) {
-            return false;
+            return Ok(false);
         }
         // The caller's ancestor whose parent is the app-server: the process
         // the app-server started for a command.
@@ -394,13 +397,13 @@ impl LocalSessions {
             steps += 1;
             match table.process(spawned.parent) {
                 Some(parent) if steps < MAX_ANCESTRY && parent.pid > 1 => spawned = parent,
-                _ => return false,
+                _ => return Ok(false),
             }
         }
         let Some(start_ms) =
             crate::relay::claude::clear::start_epoch_ms(table.start_clock(), &spawned)
         else {
-            return false;
+            return Ok(false);
         };
         let witness = codex::app_server::watch::Spawned {
             pid: spawned.pid,
@@ -413,26 +416,31 @@ impl LocalSessions {
                 .environment_var(pid, "CODEX_TOOL_CALL_ID")
                 .map(|call| call.trim().to_string())
             else {
-                return false;
+                return Ok(false);
             };
             codex::app_server::watch::ensure(
                 executable,
                 &self.config.codex.home,
                 &self.config.codex.sqlite_home,
             );
-            codex::app_server::watch::vouch(
+            Ok(codex::app_server::watch::vouch(
                 thread,
                 &call,
                 &witness,
                 codex::app_server::watch::ANNOUNCE_WAIT,
-            )
+            ))
         } else {
             self.transcript_vouches(app_server, thread, &witness)
         };
+        // The recovery reason, like a positive identity, must describe the
+        // same native caller and host inspected above.
+        if table.process(pid) != Some(*caller)
+            || table.process(spawned.pid) != Some(spawned)
+            || table.process(app_server.pid) != Some(*app_server)
+        {
+            return Ok(false);
+        }
         vouched
-            && table.process(pid) == Some(*caller)
-            && table.process(spawned.pid) == Some(spawned)
-            && table.process(app_server.pid) == Some(*app_server)
     }
 
     /// Whether the transcripts of the chats an app-server that cannot be
@@ -444,7 +452,7 @@ impl LocalSessions {
         app_server: &crate::relay::process::ProcessInfo,
         thread: &str,
         spawned: &codex::app_server::watch::Spawned,
-    ) -> bool {
+    ) -> Result<bool, CallerMiss> {
         use codex::app_server::transcript;
         let table = &*self.table;
         let open = table.opened_files(app_server.pid);
@@ -453,7 +461,7 @@ impl LocalSessions {
             .filter_map(|file| crate::relay::process::codex_thread_of_lock(&file.path))
             .collect();
         if !locks.contains(thread) {
-            return false;
+            return Ok(false);
         }
         let history = |threads: &BTreeSet<String>| {
             // The app-server may use a different CODEX_HOME or
@@ -496,7 +504,11 @@ impl LocalSessions {
                 crate::relay::diagnostics::write(format_args!(
                     "codex transcript witness: refused {thread}: {detail}"
                 ));
-                return false;
+                return if refusal == transcript::HeldRolloutsRefusal::AbsentWithoutShutdownProof {
+                    Err(CallerMiss::CodexHistoryUnavailable)
+                } else {
+                    Ok(false)
+                };
             }
         };
         // Linux reads its boot time in whole seconds, so a process's start
@@ -522,19 +534,24 @@ impl LocalSessions {
         ) {
             // The chats the app-server holds must be the ones read: a chat
             // that opened meanwhile was never checked.
-            Ok(()) if reread(&table.opened_files(app_server.pid)).as_ref() == Ok(&held) => true,
-            Ok(()) => {
-                crate::relay::diagnostics::write(format_args!(
+            Ok(()) => match reread(&table.opened_files(app_server.pid)) {
+                Ok(current) if current == held => Ok(true),
+                Err(transcript::HeldRolloutsRefusal::AbsentWithoutShutdownProof) => {
+                    Err(CallerMiss::CodexHistoryUnavailable)
+                }
+                _ => {
+                    crate::relay::diagnostics::write(format_args!(
                     "codex transcript witness: refused {thread}: the held chats changed while reading"
                 ));
-                false
-            }
+                    Ok(false)
+                }
+            },
             Err(refusal) => {
                 crate::relay::diagnostics::write(format_args!(
                     "codex transcript witness: refused {thread} for pid {}: {refusal:?}",
                     spawned.pid
                 ));
-                false
+                Ok(false)
             }
         }
     }
@@ -3681,8 +3698,51 @@ mod tests {
         std::fs::remove_file(&archive).unwrap();
         assert!(matches!(
             world.sessions.caller(410),
-            Err(CallerMiss::Unattributed)
+            Err(CallerMiss::CodexHistoryUnavailable)
         ));
+        assert_eq!(
+            world
+                .sessions
+                .caller_among_held(410, &codex(THREAD))
+                .unwrap()
+                .target,
+            codex(THREAD),
+            "the existing opt-in token fallback still checks this caller's own host"
+        );
+        assert!(world
+            .sessions
+            .caller_among_held(410, &codex("019a0000-0000-7000-8000-0000000000ff"))
+            .is_none());
+        // A sibling lock appearing during vouch's wait must produce the
+        // same actionable refusal as one present at the first observation.
+        let after = world.table.opened_files(400);
+        let before = after
+            .iter()
+            .filter(|file| file.path != lock(ghost))
+            .cloned()
+            .collect();
+        world
+            .table
+            .opened_files_sequence
+            .lock()
+            .unwrap()
+            .insert(400, vec![before, after]);
+        let app_server = world.table.process(400).unwrap();
+        let spawned = world.table.process(410).unwrap();
+        assert!(matches!(
+            world.sessions.transcript_vouches(
+                &app_server,
+                THREAD,
+                &codex::app_server::watch::Spawned {
+                    pid: spawned.pid,
+                    start: spawned.start,
+                    start_ms: STARTED_MS + 20,
+                    argv: world.table.arguments(410),
+                }
+            ),
+            Err(CallerMiss::CodexHistoryUnavailable)
+        ));
+        world.table.opened_files_sequence.lock().unwrap().clear();
         world
             .table
             .unreadable_environment

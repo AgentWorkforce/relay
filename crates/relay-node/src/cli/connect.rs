@@ -88,6 +88,9 @@ struct HostState {
 struct SocketError(String, bool, Option<String>);
 impl std::fmt::Display for SocketError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 == "codex_history_unavailable" {
+            return write!(f, "codex_history_unavailable: Codex is holding a chat whose history is unavailable. Fully quit and reopen the app running your Codex chats (ChatGPT if that is where they run), then retry. Restarting Agent Relay alone does not release those chat locks.");
+        }
         write!(
             f,
             "{}: Relay Connect could not complete this command.",
@@ -102,6 +105,12 @@ impl std::fmt::Display for SocketError {
     }
 }
 impl std::error::Error for SocketError {}
+
+fn missing_codex_history(cause: &anyhow::Error) -> bool {
+    cause
+        .downcast_ref::<SocketError>()
+        .is_some_and(|error| error.0 == "codex_history_unavailable")
+}
 
 /// Cloud's answer that the hosted room is gone for good: it expired, its host
 /// ended it, or Cloud no longer knows it. The saved host state can only be
@@ -362,6 +371,9 @@ fn local_connect_state(socket: &Path) -> Result<Option<LocalState>> {
             }))
         }
         404 => Ok(None),
+        _ if value["ok"] == false && value["error"]["code"] == "codex_history_unavailable" => {
+            Err(SocketError("codex_history_unavailable".into(), false, None).into())
+        }
         403 if value["error"]["code"] == "not_a_relay_session" => Ok(Some(LocalState {
             active: false,
             antigravity_hooks: false,
@@ -429,9 +441,11 @@ fn existing_socket(
     processes: &dyn ProcessTable,
     joining: bool,
 ) -> Result<Option<PathBuf>> {
+    let mut recovery = None;
     let private = running_socket(home, env)?.filter(|socket| probe_ready(socket));
     if let Some(socket) = &private {
-        match local_connect_state(socket) {
+        let state = local_connect_state(socket);
+        match &state {
             Ok(Some(LocalState { active: true, .. })) => return Ok(private),
             Ok(Some(_)) => {}
             _ => {
@@ -440,13 +454,19 @@ fn existing_socket(
                         return Ok(private);
                     }
                 }
+                if let Err(cause) = state {
+                    if missing_codex_history(&cause) {
+                        recovery = Some(cause);
+                    }
+                }
             }
         }
     }
     // An unsafe optional legacy pointer is never used, but must not prevent
     // a new room on the private core.
     if let Some(legacy) = legacy_socket(home).ok().flatten() {
-        match local_connect_state(&legacy) {
+        let state = local_connect_state(&legacy);
+        match &state {
             Ok(Some(LocalState { active: true, .. })) => return Ok(Some(legacy)),
             Ok(Some(LocalState {
                 antigravity_hooks: true,
@@ -465,10 +485,20 @@ fn existing_socket(
                         return Ok(Some(legacy));
                     }
                 }
+                if let Err(cause) = state {
+                    if missing_codex_history(&cause) {
+                        recovery = Some(cause);
+                    }
+                }
             }
         }
     }
-    Ok(private)
+    // Unknown membership must not be turned into a new join on another
+    // core. An independently identified active membership above wins.
+    match recovery {
+        Some(cause) => Err(cause),
+        None => Ok(private),
+    }
 }
 fn socket_call(socket: &Path, method: &str, path: &str, body: &[u8]) -> Result<Value> {
     socket_call_with_headers(socket, method, path, body, &[])
@@ -1068,7 +1098,13 @@ mod tests {
     fn a_room_or_pending_join_on_desktop_remains_reachable() {
         use crate::relay::process::{FakeProcess, FakeProcesses};
         use std::os::unix::net::UnixListener;
-        for (pending, custom) in [(false, false), (true, false), (true, true)] {
+        for (pending, custom, missing_history) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
             let home = tempfile::tempdir_in("/tmp").unwrap();
             let env = |_: &str| None;
             let desktop = home.path().join("desktop.sock");
@@ -1118,8 +1154,14 @@ mod tests {
                     [
                         (
                             "/connect/local-state",
-                            "404 Not Found",
-                            json!({"ok":false,"error":{"code":"not_found"}}),
+                            if missing_history {
+                                "409 Conflict"
+                            } else {
+                                "404 Not Found"
+                            },
+                            json!({"ok":false,"error":{"code":if missing_history {
+                                "codex_history_unavailable"
+                            } else { "not_found" }}}),
                         ),
                         (
                             "/whoami",
@@ -1133,6 +1175,45 @@ mod tests {
                 existing_socket(home.path(), &env, &processes, false).unwrap(),
                 Some(desktop)
             );
+            server.join().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unidentified_desktop_history_stops_discovery_before_a_new_join() {
+        use crate::relay::process::FakeProcesses;
+        use std::os::unix::net::UnixListener;
+        for joining in [false, true] {
+            let home = tempfile::tempdir_in("/tmp").unwrap();
+            let desktop = home.path().join("desktop.sock");
+            let listener = UnixListener::bind(&desktop).unwrap();
+            platform::fs::set_mode(&desktop, 0o600).unwrap();
+            let pointers = crate::relay::outbound::pointer_directory(home.path());
+            fs::create_dir_all(&pointers).unwrap();
+            fs::write(
+                pointers.join("relay-socket"),
+                desktop.to_string_lossy().as_bytes(),
+            )
+            .unwrap();
+            let server = std::thread::spawn(move || {
+                answer_gets(listener, ["/connect/local-state", "/whoami"].map(|path| (
+                    path, "409 Conflict", json!({"ok":false,"error":{
+                        "code":"codex_history_unavailable", "message":"private response text"
+                    }})
+                )));
+            });
+            // ensure_probe propagates discovery's error before its start
+            // branch, for status/send/leave and for create/join alike.
+            let failure =
+                existing_socket(home.path(), &|_| None, &FakeProcesses::default(), joining)
+                    .unwrap_err();
+            assert!(missing_codex_history(&failure));
+            let shown = failure.to_string();
+            assert!(shown.contains("Fully quit and reopen"));
+            assert!(shown.contains("ChatGPT"));
+            assert!(!shown.contains("private response text"));
+            assert!(!connect_data_dir(home.path()).exists());
             server.join().unwrap();
         }
     }

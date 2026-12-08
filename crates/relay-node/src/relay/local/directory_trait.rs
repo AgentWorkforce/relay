@@ -375,7 +375,10 @@ impl SessionDirectory for LocalSessions {
         // Everything under an OpenClaw Gateway is the Gateway's agent, never
         // a session a host below it holds.
         if self.openclaw_caller(pid).is_some()
-            || !matches!(self.caller(pid), Err(CallerMiss::Unattributed))
+            || !matches!(
+                self.caller(pid),
+                Err(CallerMiss::Unattributed | CallerMiss::CodexHistoryUnavailable)
+            )
         {
             return None;
         }

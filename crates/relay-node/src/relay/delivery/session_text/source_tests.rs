@@ -1106,7 +1106,8 @@ fn default_checked_spawner_refuses_an_unguarded_native_writer() {
                 delivery_id: "d",
                 message_id: "m",
                 text: "input",
-                native: true
+                native: true,
+                codex_full_access_cwd: None,
             },
             &|| true
         ),

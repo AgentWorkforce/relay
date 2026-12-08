@@ -148,6 +148,7 @@ fn restart_finds_only_its_live_host_and_never_adopts_a_reused_pid() {
         name: "worker".into(),
         harness: ID,
         approval_profile: None,
+        codex_full_access: false,
         node_id: "test-node".into(),
         node_name: "test-desktop".into(),
         title: "Test".into(),

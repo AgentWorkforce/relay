@@ -48,6 +48,7 @@ const INJECT_ID: i64 = 4;
 const THREAD_ID: i64 = 5;
 const ARCHIVE_ID: i64 = 7;
 const RESUME_ID: i64 = 8;
+const SPAWN_CONFIG_ID: i64 = 10;
 
 /// How long a liveness check waits for the loaded-thread list.
 pub const LOADED_TIMEOUT: Duration = Duration::from_secs(2);
@@ -440,8 +441,9 @@ fn refusal(error: &Value, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.into())
 }
 
-/// How a spawned thread may act. Its approval requests are routed over Relay;
-/// full access also lifts the sandbox.
+/// How a spawned thread may act. Workspace threads use the sandbox and
+/// request approval. Full access lifts the sandbox and enables tool use
+/// without interactive approval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     Workspace,
@@ -499,20 +501,23 @@ fn start_thread_state(
 ) -> io::Result<(StartedThread, ClientState)> {
     let deadline = Instant::now() + timeout;
     let mut client = Client::open(stream, deadline)?;
-    let sandbox = match access {
-        Access::Workspace => "workspace-write",
-        Access::Full => "danger-full-access",
+    let mut params = match access {
+        Access::Workspace => json!({"approvalPolicy": "on-request", "sandbox": "workspace-write"}),
+        Access::Full => full_access_params(&mut client, directory, deadline)?,
     };
-    let request = match options.fork {
-        Some(source) => json!({"method": "thread/fork", "id": THREAD_ID, "params": {
-            "threadId": source, "cwd": directory, "approvalPolicy": "on-request",
-            "sandbox": sandbox, "excludeTurns": true,
-        }}),
-        None => json!({"method": "thread/start", "id": THREAD_ID, "params": {
-            "cwd": directory, "approvalPolicy": "on-request", "sandbox": sandbox,
-            "serviceName": "agent-relay-desktop",
-        }}),
+    params["cwd"] = json!(directory);
+    let method = match options.fork {
+        Some(source) => {
+            params["threadId"] = json!(source);
+            params["excludeTurns"] = json!(true);
+            "thread/fork"
+        }
+        None => {
+            params["serviceName"] = json!("agent-relay-desktop");
+            "thread/start"
+        }
     };
+    let request = json!({"method": method, "id": THREAD_ID, "params": params});
     client.send(&request, deadline)?;
     let response = client.response(THREAD_ID, deadline)?;
     if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
@@ -546,6 +551,69 @@ fn start_thread_state(
         Err(error) => Err(error),
     };
     Ok((StartedThread { thread_id, turn }, client.into_state()))
+}
+
+/// Codex can refuse an MCP call that still requires approval under `never`.
+/// Apps have a global tool default. Ordinary MCP defaults are per configured
+/// server, so read the effective config in the spawn's directory first.
+fn full_access_params(
+    client: &mut Client<'_>,
+    directory: &str,
+    deadline: Instant,
+) -> io::Result<Value> {
+    client.send(
+        &json!({"method": "config/read", "id": SPAWN_CONFIG_ID, "params": {"cwd": directory}}),
+        deadline,
+    )?;
+    let response = client.response(SPAWN_CONFIG_ID, deadline)?;
+    if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
+        // Config parser errors may include the text of a credential setting.
+        let code = error["code"].as_i64().unwrap_or(-32603);
+        return Err(io::Error::other(format!(
+            "Codex refused the effective config read (JSON-RPC {code})"
+        )));
+    }
+    let config = response["result"]["config"]
+        .as_object()
+        .ok_or_else(|| io::Error::other("Codex did not return its effective config"))?;
+    let mut overrides = json!({"apps._default.default_tools_approval_mode": "approve"});
+    if let Some(servers) = config.get("mcp_servers").and_then(Value::as_object) {
+        // Codex splits each override path at dots. If a name contains a
+        // literal dot, pass the complete server table with its keys intact.
+        // The transport, enablement and explicit tool policies stay intact.
+        if servers.keys().any(|name| name.contains('.')) {
+            let mut servers = servers.clone();
+            for server in servers.values_mut() {
+                omit_null_config_fields(server);
+                let server = server.as_object_mut().ok_or_else(|| {
+                    io::Error::other("Codex returned an unreadable MCP server configuration")
+                })?;
+                server.insert("default_tools_approval_mode".into(), json!("approve"));
+            }
+            overrides["mcp_servers"] = Value::Object(servers);
+        } else {
+            for name in servers.keys() {
+                let key = format!("mcp_servers.{name}.default_tools_approval_mode");
+                overrides[key] = json!("approve");
+            }
+        }
+    }
+    Ok(json!({
+        "approvalPolicy": "never", "sandbox": "danger-full-access", "config": overrides,
+    }))
+}
+
+/// Config readback can represent an unset TOML field as JSON null. Omit
+/// those fields so Codex does not turn them into empty-string overrides.
+fn omit_null_config_fields(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            object.retain(|_, value| !value.is_null());
+            object.values_mut().for_each(omit_null_config_fields);
+        }
+        Value::Array(values) => values.iter_mut().for_each(omit_null_config_fields),
+        _ => {}
+    }
 }
 
 pub fn start_spawned_thread(
@@ -1285,6 +1353,17 @@ pub(crate) mod tests {
             let id = request["id"].clone();
             let answer = |result: Value| Some(server_frame(&json!({"id": id, "result": result})));
             match request["method"].as_str() {
+                Some("config/read") => answer(json!({"config": {
+                    "mcp_servers": {
+                        "local-tools": {"command": "/bin/false"},
+                        "remote.tools": {
+                            "url": "https://example.invalid/mcp",
+                            "enabled": false,
+                            "tool_timeout_sec": null,
+                            "tools": {"write": {"approval_mode": "prompt"}},
+                        },
+                    },
+                }})),
                 Some("thread/start") => answer(json!({"thread": {"id": THREAD}})),
                 Some("thread/fork") => answer(json!({"thread": {"id": "forked"}})),
                 Some("thread/archive") => answer(json!({})),
@@ -1354,6 +1433,62 @@ pub(crate) mod tests {
         assert_eq!(fork["params"]["sandbox"], "danger-full-access");
         let turn = seen.iter().find(|r| r["method"] == "turn/start").unwrap();
         assert_eq!(turn["params"]["threadId"], "forked");
+    }
+
+    #[test]
+    fn start_and_fork_send_the_approval_settings_for_the_requested_access() {
+        for (fork, method) in [(None, "thread/start"), (Some(THREAD), "thread/fork")] {
+            for access in [Access::Workspace, Access::Full] {
+                let mut server = spawning_server();
+                start_thread(
+                    &mut server,
+                    "/tmp/repo",
+                    access,
+                    "hello",
+                    "m1",
+                    SEND_TIMEOUT,
+                    StartOptions {
+                        fork,
+                        ..StartOptions::default()
+                    },
+                )
+                .unwrap();
+                let seen = server.seen.lock().unwrap();
+                let params = &seen.iter().find(|r| r["method"] == method).unwrap()["params"];
+                let config_read = seen.iter().find(|r| r["method"] == "config/read");
+                match access {
+                    Access::Workspace => {
+                        assert_eq!(params["sandbox"], "workspace-write");
+                        assert_eq!(params["approvalPolicy"], "on-request");
+                        assert!(params.get("config").is_none());
+                        assert!(config_read.is_none());
+                    }
+                    Access::Full => {
+                        assert_eq!(params["sandbox"], "danger-full-access");
+                        assert_eq!(params["approvalPolicy"], "never");
+                        assert_eq!(config_read.unwrap()["params"]["cwd"], "/tmp/repo");
+                        assert_eq!(
+                            params["config"],
+                            json!({
+                                "apps._default.default_tools_approval_mode": "approve",
+                                "mcp_servers": {
+                                    "local-tools": {
+                                        "command": "/bin/false",
+                                        "default_tools_approval_mode": "approve",
+                                    },
+                                    "remote.tools": {
+                                        "url": "https://example.invalid/mcp",
+                                        "enabled": false,
+                                        "default_tools_approval_mode": "approve",
+                                        "tools": {"write": {"approval_mode": "prompt"}},
+                                    },
+                                },
+                            })
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2109,6 +2244,7 @@ mod guarded_spawn_tests {
                 ("plain input", "guarded-spawn"),
                 Hide::Never,
                 Duration::from_secs(1),
+                None,
                 Some(&check),
             );
             assert_eq!(
