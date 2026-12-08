@@ -58,6 +58,10 @@ reopen the app hosting Codex chats. Restarting Relay cannot release another
 process's writer locks. Recovery can release an orphan lock; it does not
 restore history that was deleted. Other ambiguous, unreadable or conflicting
 evidence retains its existing refusal.
+The same response applies when missing history appears at the final native
+open-file recheck. Connect recognizes this as a live probe and preserves its
+recovery text for join, status, send, leave and explicit install verification,
+instead of attempting another installation.
 
 The caller remains an agent for the person-authority guard. No lock is deleted,
 no host is stopped, and no token option is enabled. The existing explicitly

@@ -520,32 +520,35 @@ impl LocalSessions {
                 .collect();
             transcript::held_rollouts(&locks, open, history)
         };
-        Ok(
-            match transcript::vouch(
-                held.rollouts(),
-                thread,
-                spawned,
-                slack_ms,
-                codex::app_server::watch::ANNOUNCE_WAIT,
-            ) {
-                // The chats the app-server holds must be the ones read: a chat
-                // that opened meanwhile was never checked.
-                Ok(()) if reread(&table.opened_files(app_server.pid)).as_ref() == Ok(&held) => true,
-                Ok(()) => {
+        match transcript::vouch(
+            held.rollouts(),
+            thread,
+            spawned,
+            slack_ms,
+            codex::app_server::watch::ANNOUNCE_WAIT,
+        ) {
+            // The chats the app-server holds must be the ones read: a chat
+            // that opened meanwhile was never checked.
+            Ok(()) => match reread(&table.opened_files(app_server.pid)) {
+                Ok(current) if current == held => Ok(true),
+                Err(transcript::HeldRolloutsRefusal::AbsentWithoutShutdownProof) => {
+                    Err(CallerMiss::CodexHistoryUnavailable)
+                }
+                _ => {
                     crate::relay::diagnostics::write(format_args!(
                     "codex transcript witness: refused {thread}: the held chats changed while reading"
                 ));
-                    false
-                }
-                Err(refusal) => {
-                    crate::relay::diagnostics::write(format_args!(
-                        "codex transcript witness: refused {thread} for pid {}: {refusal:?}",
-                        spawned.pid
-                    ));
-                    false
+                    Ok(false)
                 }
             },
-        )
+            Err(refusal) => {
+                crate::relay::diagnostics::write(format_args!(
+                    "codex transcript witness: refused {thread} for pid {}: {refusal:?}",
+                    spawned.pid
+                ));
+                Ok(false)
+            }
+        }
     }
 
     /// Why a session tag in the caller's environment named nobody: the
@@ -3705,6 +3708,36 @@ mod tests {
             .sessions
             .caller_among_held(410, &codex("019a0000-0000-7000-8000-0000000000ff"))
             .is_none());
+        // A sibling lock appearing during vouch's wait must produce the
+        // same actionable refusal as one present at the first observation.
+        let after = world.table.opened_files(400);
+        let before = after
+            .iter()
+            .filter(|file| file.path != lock(ghost))
+            .cloned()
+            .collect();
+        world
+            .table
+            .opened_files_sequence
+            .lock()
+            .unwrap()
+            .insert(400, vec![before, after]);
+        let app_server = world.table.process(400).unwrap();
+        let spawned = world.table.process(410).unwrap();
+        assert!(matches!(
+            world.sessions.transcript_vouches(
+                &app_server,
+                THREAD,
+                &codex::app_server::watch::Spawned {
+                    pid: spawned.pid,
+                    start: spawned.start,
+                    start_ms: STARTED_MS + 20,
+                    argv: world.table.arguments(410),
+                }
+            ),
+            Err(CallerMiss::CodexHistoryUnavailable)
+        ));
+        world.table.opened_files_sequence.lock().unwrap().clear();
         world
             .table
             .unreadable_environment
