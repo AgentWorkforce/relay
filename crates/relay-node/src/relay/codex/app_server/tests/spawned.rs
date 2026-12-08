@@ -66,10 +66,20 @@ fn a_cold_full_access_spawn_reapplies_approval_settings_before_its_follow_up() {
     let seen = seen.lock().unwrap();
     let config = seen.iter().find(|r| r["method"] == "config/read").unwrap();
     assert_eq!(config["params"]["cwd"], "/tmp/worker");
-    let resume = seen
+    let config_at = seen
         .iter()
-        .find(|r| r["method"] == "thread/resume")
+        .position(|r| r["method"] == "config/read")
         .unwrap();
+    let resume_at = seen
+        .iter()
+        .position(|r| r["method"] == "thread/resume")
+        .unwrap();
+    let turn_at = seen
+        .iter()
+        .position(|r| r["method"] == "turn/start")
+        .unwrap();
+    assert!(config_at < resume_at && resume_at < turn_at);
+    let resume = &seen[resume_at];
     assert_eq!(
         resume["params"],
         json!({

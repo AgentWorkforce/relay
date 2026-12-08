@@ -85,6 +85,10 @@ pub enum CallerMiss {
     /// none, or the tag it set names none of them. Anything that sends as
     /// the person must treat it as a session, not as the person.
     Unattributed,
+    /// A trusted shared Codex host holds a chat without a rollout or a
+    /// durable record. It is still an agent caller, never the person; no
+    /// chat can be named without proof that the missing runtime stopped.
+    CodexHistoryUnavailable,
     /// The nearest session around the caller is running, but its own
     /// registry file does not parse.
     Unreadable(UnreadableSessionFile),

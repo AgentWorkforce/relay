@@ -5,7 +5,7 @@
 use crate::relay::{
     daemon::Core,
     delivery::policy::Delivery,
-    store::{Registration, Target},
+    store::{Registration, Store, Target},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -80,27 +80,33 @@ impl Authority {
             && registration.base_url == self.recipient.base_url
             && registration.workspace_key == self.recipient.workspace_key
             && registration.target == self.recipient.target
-            && registration.owner_input_generation == self.recipient.owner_input_generation
-            && core.store.read(|store| {
-                store
-                    .credential_for_agent_id(&self.recipient.agent_id)
-                    .is_some_and(|(current, _)| {
-                        current.target == self.recipient.target
-                            && current.owner_input_generation
-                                == self.recipient.owner_input_generation
-                            && current.base_url == self.recipient.base_url
-                            && current.workspace_key == self.recipient.workspace_key
-                    })
-            });
+            && registration.owner_input_generation == self.recipient.owner_input_generation;
         if !binding_current {
             return Err(Failure::Refused(
                 "Native input account, owner or recipient binding changed.",
             ));
         }
-        if self
-            .expires_at_ms
-            .is_some_and(|expiry| expiry <= core.owner_input_now_ms())
-        {
+        core.store
+            .read(|store| self.check_persisted(store, core.owner_input_now_ms()))
+    }
+
+    /// Checks the recipient and proof against a store snapshot held at commit.
+    /// This can run inside the store lock without re-entering Core's store.
+    pub(crate) fn check_persisted(&self, store: &Store, now_ms: i64) -> Result<(), Failure> {
+        let recipient_current = store
+            .credential_for_agent_id(&self.recipient.agent_id)
+            .is_some_and(|(current, _)| {
+                current.target == self.recipient.target
+                    && current.owner_input_generation == self.recipient.owner_input_generation
+                    && current.base_url == self.recipient.base_url
+                    && current.workspace_key == self.recipient.workspace_key
+            });
+        if !recipient_current {
+            return Err(Failure::Refused(
+                "Native input account, owner or recipient binding changed.",
+            ));
+        }
+        if self.expires_at_ms.is_some_and(|expiry| expiry <= now_ms) {
             return Err(Failure::Waiting(
                 "Native input proof expired; waiting to reverify.",
             ));
@@ -250,6 +256,14 @@ pub(crate) fn preserve_legacy_alias_retirements(
 }
 
 impl crate::relay::store::Store {
+    pub(crate) fn native_input_retired(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> bool {
+        Intent::new(registration, delivery).retired(self.retired_owner_inputs.as_ref())
+    }
+
     pub(crate) fn retire_owner_inputs(&mut self, intents: &[Intent]) {
         if intents.is_empty() {
             return;
@@ -764,9 +778,8 @@ impl Core {
         registration: &Registration,
         delivery: &Delivery,
     ) -> bool {
-        self.store.read(|store| {
-            Intent::new(registration, delivery).retired(store.retired_owner_inputs.as_ref())
-        })
+        self.store
+            .read(|store| store.native_input_retired(registration, delivery))
     }
 }
 

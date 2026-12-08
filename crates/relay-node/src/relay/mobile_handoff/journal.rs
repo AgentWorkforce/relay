@@ -554,15 +554,30 @@ pub(crate) fn edit<T>(
     data: &Path,
     action: impl FnOnce(&mut Journal) -> Result<T, String>,
 ) -> Result<T, String> {
-    edit_before_save(data, action, |_| Ok(())).and_then(|result| result)
+    edit_with_commit(data, action, |_, commit| commit.write().map(Ok)).and_then(|result| result)
 }
 
-/// Runs admission under the journal lock, after preparing the update and
-/// before committing it. A denial leaves the queue unchanged.
-pub(crate) fn edit_before_save<T, E>(
+pub(crate) struct Commit<'a> {
+    path: &'a Path,
+    changed: Option<&'a [u8]>,
+}
+
+impl Commit<'_> {
+    pub(crate) fn write(self) -> Result<(), String> {
+        if let Some(bytes) = self.changed {
+            write_atomic(self.path, bytes)
+                .map_err(|_| "Could not save the mobile message queue.".to_string())?;
+        }
+        Ok(())
+    }
+}
+
+/// Gives the caller a prepared commit while the journal lock is held.
+/// The caller can deny it or commit under an additional admission lock.
+pub(crate) fn edit_with_commit<T, E>(
     data: &Path,
     action: impl FnOnce(&mut Journal) -> Result<T, String>,
-    admit: impl FnOnce(&T) -> Result<(), E>,
+    save: impl FnOnce(&T, Commit<'_>) -> Result<Result<(), E>, String>,
 ) -> Result<Result<T, E>, String> {
     let directory = data.join("mobile-claude-handoff");
     create_private_dir(&directory)
@@ -582,14 +597,11 @@ pub(crate) fn edit_before_save<T, E>(
     let result = action(&mut journal)?;
     let bytes = serde_json::to_vec(&journal)
         .map_err(|_| "Could not encode the mobile message queue.".to_string())?;
-    if let Err(outcome) = admit(&result) {
-        return Ok(Err(outcome));
-    }
-    if bytes != before {
-        write_atomic(&path, &bytes)
-            .map_err(|_| "Could not save the mobile message queue.".to_string())?;
-    }
-    Ok(Ok(result))
+    let commit = Commit {
+        path: &path,
+        changed: (bytes != before).then_some(bytes.as_slice()),
+    };
+    Ok(save(&result, commit)?.map(|()| result))
 }
 
 #[cfg(test)]

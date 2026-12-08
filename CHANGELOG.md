@@ -5,14 +5,31 @@ All notable changes to Agent Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased - Minor]
+
+### Added
+
+- `agent-relay-node`: the relay can spawn `agy` on a computer where it is installed (`spawn:agy`, settings key `spawn_harnesses.agy`, shown as Antigravity CLI). A spawned `agy` is one headless chat that stays open between turns, `agy --input-format stream-json --output-format stream-json -p=` in the workspace. It is the same agent as the chat discovery finds, not a second one. Full access, on by default, runs it with `--dangerously-skip-permissions`; off uses its accept-edits mode. While the chat is idle, each later relay message is its next turn on its input. While a turn runs, messages go through its Agent Relay hooks, as for any `agy` chat, and the hooks never hand over a message already written to its input.
+
+### Changed
+
+- `agent-relay-node`: Claude Code and Copilot agents with Agent Relay MCP ask for decisions in the owner's inbox. They keep the request ID and poll for the result, avoiding duplicate DMs. Agents mark requests as blocking when work depends on the decision and report a blocker if the tools are unavailable.
 
 ### Fixed
 
 - `agent-relay-node`: Codex spawns with full access run without permission prompts and default to allowing MCP tools, including after a managed thread resumes. Explicit app and tool approval rules still apply.
 - `agent-relay-node`: when a non-interactive spawn has a known requester, permission notices that Relay cannot deliver to it stay pending for retry until they expire, after 15 minutes for Codex or five minutes for Claude.
 - `agent-relay-node`: choices, forms and input notices go to the machine owner, with question escalation using the configured inbox.
+- `agent-relay-node`: on macOS, Codex socket instructions use `exec_command` with `shell=/bin/bash` and `login=false` so redirected and heredoc commands retain the evidence needed to identify the chat.
+- `agent-relay-node`: on all platforms, Codex socket requests return HTTP 409 `codex_history_unavailable` when a shared host holds a chat with missing history, with instructions to quit and reopen the host app. Connect shows these recovery instructions without attempting another probe install.
+- `agent-relay-node`: Codex sessions can send messages containing an apostrophe, instead of reporting Agent Relay as unavailable. A session socket that refuses access is reported as refused.
+- `agent-relay-node`: on Windows, Claude Code's identity hook and the local `whoami` command can identify callers while Desktop is scanning for sessions.
+- `agent-relay-node`: on Windows, Relay can identify the Claude Code chat behind a Git Bash tool call when the exited shell's process object is still held open.
+- `agent-relay-node connect`: guest join works while Agent Relay Desktop is running; `connect status` finds the temporary Connect core, and Desktop starting does not close an active room. The temporary core uses private socket and state paths.
 - `agent-relay-node`: relayed messages now wake an Antigravity desktop chat (2.38 or later) that sits open after its turn, instead of waiting for your next prompt in it.
+- `agent-relay-node`: an Antigravity chat's hook record that cannot be read now stops discovery rather than letting that idle chat drop off the relay. Only a record that is not a hook record, or that was removed meanwhile, is skipped.
+- `agent-relay-node connect`: an Antigravity chat that joins a Relay Connect room now receives the room's messages at its next turn or while it waits after one, instead of having each one refused.
+- `agent-relay-node connect`: while Agent Relay Desktop is running, `connect join` from an Antigravity chat joins through Desktop's core.
 
 ## [18.21.0] - 2026-12-07
 

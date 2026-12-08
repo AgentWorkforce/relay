@@ -42,6 +42,7 @@ const LIFETIME_MS: i64 = 24 * 60 * 60 * 1_000;
 /// How long an offer stays takeable without delivery offering it again:
 /// delivery looks at a waiting message every few seconds, so one it no
 /// longer offers (expired, its agent gone) soon has nothing to hand over.
+/// A kept offer (`TurnInbox::offer_kept`) stays for its claim's lifetime.
 const FRESH_MS: i64 = 60 * 1_000;
 
 /// Which route a message is claimed by.
@@ -74,11 +75,16 @@ struct Journal {
 
 /// An offered message's text, kept in memory only: after a restart, or
 /// once delivery stops offering it (it expired, or its agent left the
-/// relay), the hook has nothing to hand over.
+/// relay), the hook has nothing to hand over. A kept offer stays takeable
+/// until its claim's lifetime ends.
 struct Offer {
     text: String,
     /// When the router last offered it.
     seen_ms: i64,
+    /// Kept for the claim's lifetime even once delivery stops offering it:
+    /// a route that already reported the message accepted (Relay Connect)
+    /// may not offer it again.
+    kept: bool,
 }
 
 /// What the claims say about one message.
@@ -112,6 +118,14 @@ pub enum Taken {
 pub(crate) struct ProbeClaim {
     order: u64,
     releasable: bool,
+}
+
+impl ProbeClaim {
+    /// Whether this claim is new: no route other than the hook had claimed
+    /// the message before it. Only a new claim can be released.
+    pub(crate) fn fresh(&self) -> bool {
+        self.releasable
+    }
 }
 
 /// The messages waiting for a running Codex turn's hook, and every route
@@ -187,15 +201,19 @@ impl TurnInbox {
         std::time::Duration::from_millis(elapsed as u64)
     }
 
-    /// The offers delivery still makes; stale ones are dropped, texts and
-    /// all, so an abandoned message is not kept in memory.
+    /// The offers delivery still makes, and kept offers within their claim's
+    /// lifetime; stale ones are dropped, texts and all, so an abandoned
+    /// message is not kept in memory.
     fn offers(&self) -> std::sync::MutexGuard<'_, HashMap<String, Offer>> {
         let now = (self.now_ms)();
         let mut offers = self
             .offers
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        offers.retain(|_, offer| now.saturating_sub(offer.seen_ms) < FRESH_MS);
+        offers.retain(|_, offer| {
+            let age = now.saturating_sub(offer.seen_ms);
+            age < FRESH_MS || (offer.kept && age < LIFETIME_MS)
+        });
         offers
     }
 
@@ -258,9 +276,32 @@ impl TurnInbox {
         }
     }
 
+    /// Offers `text` to `thread`'s hook and keeps it until a hook takes it or
+    /// its claim's lifetime ends, even if it is never offered again. Offering
+    /// it again keeps the text it was first offered with. For a route that
+    /// reports the message accepted once offered, and whose later passes
+    /// rebuild a shorter text (Relay Connect leaves out the reply line).
+    pub fn offer_kept(&self, thread: &str, message_id: &str, text: &str) -> std::io::Result<()> {
+        let kept = self
+            .offers()
+            .get(message_id)
+            .map(|offer| offer.text.clone());
+        self.offer_with(thread, message_id, kept.as_deref().unwrap_or(text), true)
+    }
+
     /// Offers `text` to `thread`'s hook, or keeps the offer with its current
     /// text. Only a message no route has claimed, or one already offered.
     pub fn offer(&self, thread: &str, message_id: &str, text: &str) -> std::io::Result<()> {
+        self.offer_with(thread, message_id, text, false)
+    }
+
+    fn offer_with(
+        &self,
+        thread: &str,
+        message_id: &str,
+        text: &str,
+        kept: bool,
+    ) -> std::io::Result<()> {
         let offered = self.edit(|journal, now| match journal.claims.get_mut(message_id) {
             Some(claim) if claim.route == Route::Offered => {
                 let rebound = self.permanent_claims && claim.thread != thread.to_lowercase();
@@ -296,6 +337,7 @@ impl TurnInbox {
             Offer {
                 text: text.to_string(),
                 seen_ms: (self.now_ms)(),
+                kept,
             },
         );
         Ok(())
@@ -309,12 +351,37 @@ impl TurnInbox {
     }
 
     pub(crate) fn claim_elsewhere(&self, message_id: &str) -> Result<ProbeClaim, Taken> {
+        self.claim_elsewhere_keeping(message_id, false)
+    }
+
+    /// As `claim_elsewhere`, but a claim another route already holds is
+    /// only observed (a non-`fresh` answer) and left as it is, so its
+    /// holder's token still releases it.
+    pub(crate) fn claim_new_elsewhere(&self, message_id: &str) -> Result<ProbeClaim, Taken> {
+        self.claim_elsewhere_keeping(message_id, true)
+    }
+
+    fn claim_elsewhere_keeping(
+        &self,
+        message_id: &str,
+        keep_existing: bool,
+    ) -> Result<ProbeClaim, Taken> {
         let left = self.edit(|journal, now| {
             let before = journal.claims.get(message_id).cloned();
             match before.as_ref().map(|claim| claim.route) {
                 Some(Route::Hook) => {
                     let at_ms = before.map_or(0, |claim| claim.at_ms);
                     return (Err(Taken::Hook { at_ms }), false);
+                }
+                Some(Route::Elsewhere) if keep_existing => {
+                    let order = before.map_or(0, |claim| claim.order);
+                    return (
+                        Ok(ProbeClaim {
+                            order,
+                            releasable: false,
+                        }),
+                        false,
+                    );
                 }
                 Some(Route::Elsewhere | Route::Offered) | None => {}
             }
@@ -850,6 +917,29 @@ mod tests {
         assert!(!inbox.withdraw("m2"));
         inbox.leave("m3").unwrap();
         assert!(!inbox.withdraw("m3"));
+    }
+
+    // A kept offer (Relay Connect's, which reports the message accepted and
+    // may never offer it again) stays takeable after the freshness window,
+    // with the text it was first offered with, until its claim's lifetime.
+    #[test]
+    fn a_kept_offer_outlives_the_freshness_window_with_its_first_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let (inbox, clock) = inbox(dir.path());
+        inbox
+            .offer_kept(THREAD, "m1", "first, with its reply line")
+            .unwrap();
+        inbox.offer_kept(THREAD, "m1", "shorter").unwrap();
+        clock.store(1_000 + FRESH_MS + 1, Ordering::SeqCst);
+        assert!(inbox.has_offered(THREAD));
+        let answer = inbox.answer(THREAD, HookEvent::Stop);
+        assert!(answer["reason"]
+            .as_str()
+            .unwrap()
+            .contains("first, with its reply line"));
+        inbox.offer_kept(THREAD, "m2", "late").unwrap();
+        clock.store(1_000 + FRESH_MS + 1 + LIFETIME_MS, Ordering::SeqCst);
+        assert!(!inbox.has_offered(THREAD));
     }
 
     // Review on #663: an offer delivery stopped making (the message

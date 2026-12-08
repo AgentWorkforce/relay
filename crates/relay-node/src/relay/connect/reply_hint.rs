@@ -13,8 +13,12 @@ pub(super) fn connect_reply_hint(
     kind: SessionKind,
     needs_probe: bool,
 ) -> Option<String> {
-    connect_reply_line(socket, sender, kind, needs_probe)
-        .map(|line| format!("{line}\n{}", crate::relay::hosted_mcp::ROUTE_LINE))
+    connect_reply_line(socket, sender, kind, needs_probe).map(|line| {
+        crate::relay::hosted_mcp::with_socket_shell_guidance(
+            format!("{line}\n{}", crate::relay::hosted_mcp::ROUTE_LINE),
+            kind,
+        )
+    })
 }
 
 pub(super) fn connect_reply_line(

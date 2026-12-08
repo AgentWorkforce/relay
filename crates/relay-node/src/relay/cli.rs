@@ -215,6 +215,26 @@ This is not a setup problem; the core is still running. Try again shortly.",
     ))
 }
 
+/// What to say when the session socket cannot be reached. A refused
+/// connection (`PermissionDenied`) is not a missing core: an agent's sandbox
+/// refuses it that way, Codex's whenever a command is not one its Agent
+/// Relay rules can read, as is a socket that belongs to another user.
+/// Saying "unavailable" there sent agents to report a dead core.
+fn connect_error(error: &std::io::Error, method: &str, path: &str, timeout: Duration) -> SafeError {
+    if timed_out(error) {
+        timeout_error(method, path, timeout)
+    } else if error.kind() == std::io::ErrorKind::PermissionDenied {
+        SafeError(format!(
+            "Access to Agent Relay's session socket was refused; the core may still be running. \
+Either the agent's sandbox refused the command, or the socket belongs to another user. In a \
+sandbox: {}",
+            crate::relay::hosted_mcp::QUOTING_RULE
+        ))
+    } else {
+        SafeError("Agent Relay's session socket is unavailable.".into())
+    }
+}
+
 /// How long a subscription may take. The core waits up to five minutes for
 /// a person to connect the provider in the browser
 /// (`integrations::CONNECT_WAIT`), then makes several cloud requests; a
@@ -983,6 +1003,19 @@ fn socket_response_with(
     timeout: Duration,
     headers: &[(&str, &str)],
 ) -> Result<(u16, Vec<u8>)> {
+    socket_response_with_peer(socket, method, path, body, timeout, headers)
+        .map(|(status, body, _)| (status, body))
+}
+
+/// Returns the peer verified on this exchange for callers that need its PID.
+pub(crate) fn socket_response_with_peer(
+    socket: &Path,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    timeout: Duration,
+    headers: &[(&str, &str)],
+) -> Result<(u16, Vec<u8>, crate::relay::peer::PeerCredentials)> {
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| timeout_error(method, path, timeout))?;
@@ -993,19 +1026,15 @@ fn socket_response_with(
             error.into()
         }
     };
-    let mut stream = BlockingCoreStream::connect_until(socket, deadline).map_err(|error| {
-        if timed_out(&error) {
-            timeout_error(method, path, timeout)
-        } else {
-            SafeError("Agent Relay's session socket is unavailable.".into())
-        }
-    })?;
-    if stream.peer_credentials().map(|peer| peer.uid).ok() != Some(current_uid()) {
-        return Err(SafeError(
-            "The session socket is not served by your own Agent Relay core.".into(),
-        )
-        .into());
-    }
+    let mut stream = BlockingCoreStream::connect_until(socket, deadline)
+        .map_err(|error| connect_error(&error, method, path, timeout))?;
+    let peer = stream
+        .peer_credentials()
+        .ok()
+        .filter(|peer| peer.uid == current_uid())
+        .ok_or_else(|| {
+            SafeError("The session socket is not served by your own Agent Relay core.".into())
+        })?;
     let content_type = if matches!(
         path,
         "/register"
@@ -1053,12 +1082,44 @@ fn socket_response_with(
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|status| status.parse::<u16>().ok())
         .ok_or_else(|| SafeError("The session socket returned an unreadable status.".into()))?;
-    Ok((status, response[split + 4..].to_vec()))
+    Ok((status, response[split + 4..].to_vec(), peer))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A Codex worker's send was refused by its sandbox (EPERM) and the probe
+    // said the socket was unavailable, so the worker reported a dead core.
+    #[test]
+    fn a_refused_socket_is_not_reported_as_unavailable() {
+        let wait = Duration::from_secs(5);
+        let refused = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let text = connect_error(&refused, "POST", "/send?to=a", wait).0;
+        assert!(text.starts_with("Access to Agent Relay's session socket was refused"));
+        assert!(text.contains("the core may still be running"));
+        assert!(text.contains(crate::relay::hosted_mcp::QUOTING_RULE));
+        assert!(!text.contains("unavailable"));
+
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::ConnectionRefused,
+        ] {
+            let text = connect_error(&kind.into(), "POST", "/send", wait).0;
+            assert_eq!(
+                text, "Agent Relay's session socket is unavailable.",
+                "{kind:?}"
+            );
+        }
+        let late = connect_error(
+            &std::io::ErrorKind::TimedOut.into(),
+            "POST",
+            "/send?to=a",
+            wait,
+        )
+        .0;
+        assert!(late.starts_with("Agent Relay did not answer POST /send within 5 seconds."));
+    }
 
     /// Failed writes/flushes must leave startup fallback available.
     #[test]

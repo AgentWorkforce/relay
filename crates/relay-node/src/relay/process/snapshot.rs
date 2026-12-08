@@ -36,6 +36,8 @@ struct Facts {
     process: OnceLock<Option<ProcessInfo>>,
     executable: OnceLock<Option<PathBuf>>,
     command_line: OnceLock<CommandLine>,
+    #[cfg(windows)]
+    arguments: OnceLock<Vec<String>>,
     open_files: OnceLock<Vec<PathBuf>>,
     opened_files: OnceLock<Vec<OpenedFile>>,
     cwd: OnceLock<Option<PathBuf>>,
@@ -210,11 +212,21 @@ impl ProcessTable for ProcessSnapshot {
             .clone()
     }
 
+    #[cfg(not(windows))]
     fn arguments(&self, pid: i32) -> Vec<String> {
         self.facts(pid)
             .command_line
             .get_or_init(|| self.inner.command_line(pid))
             .arguments
+            .clone()
+    }
+
+    #[cfg(windows)]
+    fn arguments(&self, pid: i32) -> Vec<String> {
+        // Reading argv alone need not list the whole system to get the environment.
+        self.facts(pid)
+            .arguments
+            .get_or_init(|| self.inner.arguments(pid))
             .clone()
     }
 
@@ -294,6 +306,8 @@ mod tests {
         inner: FakeProcesses,
         scans: Mutex<usize>,
         command_lines: Mutex<HashMap<i32, usize>>,
+        #[cfg(windows)]
+        arguments: Mutex<HashMap<i32, usize>>,
         processes: Mutex<HashMap<i32, usize>>,
         open_files: Mutex<HashMap<i32, usize>>,
         opened_files: Mutex<HashMap<i32, usize>>,
@@ -328,6 +342,11 @@ mod tests {
             count(&self.command_lines, pid);
             self.inner.command_line(pid)
         }
+        #[cfg(windows)]
+        fn arguments(&self, pid: i32) -> Vec<String> {
+            count(&self.arguments, pid);
+            self.inner.arguments(pid)
+        }
         fn open_files(&self, pid: i32) -> Vec<PathBuf> {
             count(&self.open_files, pid);
             self.inner.open_files(pid)
@@ -346,6 +365,17 @@ mod tests {
 
     fn codex() -> PathBuf {
         PathBuf::from("/opt/codex/bin/codex")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn argv_only_discovery_uses_the_native_arguments_path() {
+        let raw = world();
+        let snapshot = ProcessSnapshot::new(raw.clone());
+        assert_eq!(snapshot.arguments(800), ["codex", "resume", OTHER]);
+        assert_eq!(snapshot.arguments(800), ["codex", "resume", OTHER]);
+        assert_eq!(raw.arguments.lock().unwrap().get(&800), Some(&1));
+        assert!(raw.command_lines.lock().unwrap().is_empty());
     }
 
     fn lock(thread: &str) -> PathBuf {

@@ -1156,6 +1156,31 @@ mod tests {
     }
 
     #[test]
+    fn joining_chats_get_conditional_owner_inbox_guidance() {
+        let socket = Path::new("/tmp/relay.sock");
+        for status in [
+            StatusRead::Joining,
+            open(false),
+            StatusRead::Registered {
+                on_relay: false,
+                self_registration: false,
+            },
+        ] {
+            let output = hook_output(Some(status), socket, true, None);
+            let context = output["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            assert!(context.contains("After this session joins Agent Relay"));
+            assert!(context.ends_with(hosted_mcp::OWNER_RULE_IF_AVAILABLE));
+            assert!(!context.contains(hosted_mcp::OWNER_RULE));
+            assert!(!output["systemMessage"]
+                .as_str()
+                .unwrap()
+                .contains("ask_owner_question"));
+        }
+    }
+
+    #[test]
     fn join_prompt_respects_sharing_policy_but_registered_preamble_remains() {
         let socket = Path::new("/tmp/relay.sock");
         for mode in ["selected", "all", "new"] {

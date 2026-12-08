@@ -271,6 +271,17 @@ impl OutboundError {
         )
     }
 
+    fn codex_history_unavailable() -> OutboundError {
+        OutboundError::new(
+            409,
+            "codex_history_unavailable",
+            "Codex is holding a chat whose history is unavailable, so Agent Relay cannot verify \
+             which chat sent this command. Fully quit and reopen the app running your Codex \
+             chats (ChatGPT if that is where they run), then retry. Restarting Agent Relay alone \
+             does not release those chat locks.",
+        )
+    }
+
     /// The caller's nearest session is a running Claude Code session whose
     /// registry file does not parse, so it cannot be named.
     fn session_file_unreadable(file: &UnreadableSessionFile) -> OutboundError {
@@ -478,6 +489,8 @@ impl Outbound {
 
     async fn route(&self, pid: i32, uid: u32, request: &Request) -> Result<Value, OutboundError> {
         match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/connect/ready") => Ok(json!({"ready": true})),
+            ("GET", "/connect/local-state") => self.connect_local_state(pid, uid).await,
             ("POST", "/connect/join") => {
                 let fields = payload(request, Purpose::Json)?;
                 self.connect_join(pid, uid, &fields).await
@@ -569,6 +582,10 @@ impl Outbound {
         match caller_session(&self.core, pid).await {
             Ok(session) => Ok(session),
             Err(CallerMiss::Unreadable(file)) => Err(OutboundError::session_file_unreadable(&file)),
+            Err(CallerMiss::CodexHistoryUnavailable) => match self.token_caller(pid).await {
+                Some(session) => Ok(session),
+                None => Err(OutboundError::codex_history_unavailable()),
+            },
             Err(CallerMiss::Unattributed) => match self.token_caller(pid).await {
                 Some(session) => Ok(session),
                 None => Err(OutboundError::not_a_session()),
@@ -1009,6 +1026,17 @@ impl Outbound {
             status["delivery"] = delivery;
         }
         Ok(status)
+    }
+
+    async fn connect_local_state(&self, pid: i32, uid: u32) -> Result<Value, OutboundError> {
+        let session = self.identify(pid, uid).await?;
+        let connect = self.core.connect.lock().unwrap();
+        let active = connect.sessions.contains_key(&session.target.key())
+            || connect.has_join_attempt(&session.target);
+        // An Antigravity conversation takes Connect messages only through the
+        // hooks that call this core, so `connect join` keeps it here.
+        let hooks = session.target.kind == SessionKind::Antigravity;
+        Ok(json!({"active": active, "antigravity_hooks": hooks}))
     }
 
     async fn connect_leave(&self, pid: i32, uid: u32) -> Result<Value, OutboundError> {
@@ -3145,9 +3173,9 @@ mod tests {
         // `socket-request`, which a rule prefix could not confine.
         assert!(!hint.contains("socket-request"), "{hint}");
         assert!(hint.contains(
-            " send --socket '/tmp/Relay Socket'\\''s/relay.sock' --to host.o_k --reply-to msg_123 "
+            " send --socket '/tmp/Relay Socket'\"'\"'s/relay.sock' --to host.o_k --reply-to msg_123 "
         ), "{hint}");
-        assert!(hint.contains(" agents --socket '/tmp/Relay Socket'\\''s/relay.sock']"));
+        assert!(hint.contains(" agents --socket '/tmp/Relay Socket'\"'\"'s/relay.sock']"));
         // Review on #2031: an exact address with more than one `@` keeps its
         // probe reply.
         let multi = reply_hint(

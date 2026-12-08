@@ -100,7 +100,9 @@ Core uses an advisory per-session lock and shared write-ahead journal under
 Core app-data directories share this state independently of the receiver
 registry. Before enqueueing a fresh mobile owner turn, Core checks for a
 managed record and commits a mobile claim under the same lock, after preparing
-the queue update and rechecking the current setting and sender authority. The claim
+the queue update and rechecking retirement, the setting and sender authority.
+Core holds the registration store lock across the final recipient, retirement,
+mobile setting and proof-expiry checks and the mobile queue commit. The claim
 identifies the selected mobile journal and prevents a later managed write,
 even after the enqueue releases the lock. An uncertain queue save retains the
 claim because the mobile update may already be visible. The local managed app-data copy is

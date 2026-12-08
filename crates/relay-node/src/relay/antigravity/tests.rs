@@ -543,6 +543,180 @@ fn an_idle_desktop_chat_held_only_by_its_presence_lock_still_takes_stop_messages
         .contains("Hello while idle"));
 }
 
+/// A Relay Connect message for an Antigravity conversation is offered on the
+/// conversation's Connect thread, keeping the text it was first offered with
+/// (later passes leave out the reply line), and accepted while it waits for
+/// a hook. Any hook of the conversation hands it over, with or without a
+/// relay registration, and even after the room was left: Connect keeps a
+/// handoff it accepted. Only a conversation in a room waits for more.
+#[test]
+fn a_connect_message_reaches_the_waiting_stop_hook_of_a_conversation_in_the_room() {
+    use crate::relay::inject::InjectOutcome;
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, ls_pid) = setup_fake_antigravity(home.path(), &[SID_A]);
+    let helper = home.path().join("agent-relay-probe");
+    std::fs::write(&helper, b"bin").unwrap();
+    AntigravitySettings::new(&config, helper.clone())
+        .set_enabled(true)
+        .unwrap();
+    table
+        .trusted_relay_helpers
+        .lock()
+        .unwrap()
+        .insert(helper.clone());
+    table.insert(
+        200,
+        FakeProcess {
+            parent: hook_launcher(proof::PLATFORM, &config, &table, ls_pid, "stop"),
+            uid: 501,
+            start: 40,
+            executable: Some(helper),
+            arguments: vec![
+                "agent-relay-probe".into(),
+                "antigravity-hook".into(),
+                "--event".into(),
+                "stop".into(),
+            ],
+            cwd: Some(config.config_dir.clone()),
+            ..Default::default()
+        },
+    );
+    let stop = |registration: Option<&str>, member: bool| {
+        json!({
+            "conversationId": SID_A,
+            "relayEvent": "stop",
+            "terminationReason": "NO_TOOL_CALL",
+            "relayBinding": registration,
+            "relayConnectBinding": CONNECT_BINDING,
+            "relayConnectMember": member,
+            "cwd": "/work/relay",
+        })
+    };
+    let first = "[Relay Connect]\nHello from the room\nReply: agent-relay-probe connect send";
+    assert!(matches!(
+        send_connect(&config, &table, 501, SID_A, "connect-msg-1", first),
+        InjectOutcome::WaitingForTurn(_)
+    ));
+    // A later pass offers it again without the reply line; the hook still
+    // gets the text it was first offered with.
+    assert!(matches!(
+        send_connect(
+            &config,
+            &table,
+            501,
+            SID_A,
+            "connect-msg-1",
+            "[Relay Connect]\nHello from the room"
+        ),
+        InjectOutcome::WaitingForTurn(_)
+    ));
+    // In the room, with no relay registration: the Connect thread's message
+    // continues the conversation.
+    let answer = hook_answer(&config, &table, 501, 200, &stop(None, true), &|| true).unwrap();
+    assert_eq!(answer["decision"], "continue");
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(reason.contains("Hello from the room"));
+    assert!(reason.contains("connect send"));
+    // Handed over once: a member waits on, empty; anyone else stops waiting.
+    assert_eq!(
+        hook_answer(&config, &table, 501, 200, &stop(None, true), &|| true),
+        Some(json!({}))
+    );
+    assert_eq!(
+        hook_answer(&config, &table, 501, 200, &stop(None, false), &|| true),
+        Some(json!({"relayWait": false}))
+    );
+    // A later pass observes the claim instead of offering it again.
+    assert!(matches!(
+        send_connect(&config, &table, 501, SID_A, "connect-msg-1", first),
+        InjectOutcome::Accepted(_) | InjectOutcome::Delivered
+    ));
+    // A message accepted before the conversation left its room still
+    // reaches it, registered or not.
+    send_connect(
+        &config,
+        &table,
+        501,
+        SID_A,
+        "connect-msg-2",
+        "[Relay Connect]\nRoom closed",
+    );
+    let answer = hook_answer(
+        &config,
+        &table,
+        501,
+        200,
+        &stop(Some("agent-1:100"), false),
+        &|| true,
+    )
+    .unwrap();
+    assert_eq!(answer["decision"], "continue");
+    assert!(answer["reason"].as_str().unwrap().contains("Room closed"));
+}
+
+/// The registration's thread is drained before the Connect room's.
+#[test]
+fn a_relay_message_goes_before_a_connect_message_at_the_same_hook() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, ls_pid) = setup_fake_antigravity(home.path(), &[SID_A]);
+    let helper = home.path().join("agent-relay-probe");
+    std::fs::write(&helper, b"bin").unwrap();
+    AntigravitySettings::new(&config, helper.clone())
+        .set_enabled(true)
+        .unwrap();
+    table
+        .trusted_relay_helpers
+        .lock()
+        .unwrap()
+        .insert(helper.clone());
+    table.insert(
+        200,
+        FakeProcess {
+            parent: hook_launcher(proof::PLATFORM, &config, &table, ls_pid, "stop"),
+            uid: 501,
+            start: 40,
+            executable: Some(helper),
+            arguments: vec![
+                "agent-relay-probe".into(),
+                "antigravity-hook".into(),
+                "--event".into(),
+                "stop".into(),
+            ],
+            cwd: Some(config.config_dir.clone()),
+            ..Default::default()
+        },
+    );
+    let payload = json!({
+        "conversationId": SID_A,
+        "relayEvent": "stop",
+        "terminationReason": "NO_TOOL_CALL",
+        "relayBinding": "agent-1:100",
+        "relayConnectBinding": CONNECT_BINDING,
+        "relayConnectMember": true,
+        "cwd": "/work/relay",
+    });
+    send_connect(&config, &table, 501, SID_A, "connect-msg", "from the room");
+    send(
+        &config,
+        &table,
+        501,
+        SID_A,
+        "agent-1:100",
+        "relay-msg",
+        "from the relay",
+    );
+    let first = hook_answer(&config, &table, 501, 200, &payload, &|| true).unwrap();
+    assert!(first["reason"].as_str().unwrap().contains("from the relay"));
+    let second = hook_answer(&config, &table, 501, 200, &payload, &|| true).unwrap();
+    assert!(second["reason"].as_str().unwrap().contains("from the room"));
+}
+
 #[test]
 fn hook_rejects_shell_parent_tool_env_wrong_cwd_and_sibling_hook_command() {
     if !proof::SUPPORTED {
@@ -1400,10 +1574,8 @@ fn an_idle_recorded_parent_still_hides_its_held_subagent() {
     assert!(session(&config, &table, 501, SID_B).is_none());
 }
 
-#[cfg(unix)]
 #[test]
 fn an_unreadable_record_folder_fails_discovery_closed() {
-    use std::os::unix::fs::PermissionsExt;
     if !proof::SUPPORTED {
         return;
     }
@@ -1413,17 +1585,52 @@ fn an_unreadable_record_folder_fails_discovery_closed() {
     assert!(!config.state().exists());
     assert_eq!(discover(&config, &table, 501).unwrap().len(), 1);
 
-    config.prepare().unwrap();
-    std::fs::set_permissions(config.state(), std::fs::Permissions::from_mode(0o000)).unwrap();
-    let unreadable = std::fs::read_dir(config.state()).is_err();
-    let found = discover(&config, &table, 501);
-    let one = session(&config, &table, 501, SID_A);
-    std::fs::set_permissions(config.state(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    if unreadable {
-        // Not an empty success that would drop idle conversations.
-        assert!(found.is_none());
-        assert!(one.is_none());
+    // A file where the folder belongs cannot be listed, whatever the
+    // privileges of the user running the test.
+    std::fs::create_dir_all(config.state().parent().unwrap()).unwrap();
+    std::fs::write(config.state(), b"").unwrap();
+    assert!(std::fs::read_dir(config.state()).is_err());
+    // Not an empty success that would drop idle conversations.
+    assert!(discover(&config, &table, 501).is_none());
+    assert!(session(&config, &table, 501, SID_A).is_none());
+}
+
+#[test]
+fn a_malformed_record_is_skipped_but_an_unreadable_one_fails_closed() {
+    if !proof::SUPPORTED {
+        return;
     }
+    let home = tempfile::tempdir().unwrap();
+    // SID_A is running (held); SID_B is between turns, so discovery reads
+    // its hook record.
+    let (config, table, _ls_pid) = setup_fake_antigravity(home.path(), &[SID_A]);
+    std::fs::write(
+        config.conversations().join(format!("{SID_B}.db")),
+        b"sqlite",
+    )
+    .unwrap();
+    config.prepare().unwrap();
+    let record = config.state().join(format!("{SID_B}.json"));
+
+    // Not JSON: skipped, so it does not hide the other conversations.
+    std::fs::write(&record, b"not json").unwrap();
+    let found = discover(&config, &table, 501).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].target.id, SID_A);
+
+    // A record that cannot be read fails closed, like an unreadable folder.
+    std::fs::remove_file(&record).unwrap();
+    std::fs::create_dir(&record).unwrap();
+    assert!(discover(&config, &table, 501).is_none());
+
+    // Only a JSON error counts as malformed, not every InvalidData error.
+    let parse = serde_json::from_slice::<serde_json::Value>(b"not json").unwrap_err();
+    assert!(super::sessions::malformed(&std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        parse
+    )));
+    let read_error = std::io::Error::new(std::io::ErrorKind::InvalidData, "read failed");
+    assert!(!super::sessions::malformed(&read_error));
 }
 
 #[test]

@@ -185,7 +185,9 @@ impl Intent {
                 invocation_id: self.invocation_id.clone(),
                 harness: self.harness.name().to_string(),
                 approval_profile: self.approval_profile,
-                codex_full_access: self.codex_full_access,
+                codex_full_access: self.codex_full_access
+                    || (self.harness == crate::relay::harness::codex::ID
+                        && self.approval_profile == Some(super::wire::ApprovalProfile::FullAccess)),
                 requester: self.requester.clone(),
                 launcher: self.launcher.clone(),
                 process,
@@ -532,6 +534,27 @@ pub(super) mod tests {
             target: None,
             process: None,
             control_url: None,
+        }
+    }
+
+    #[test]
+    fn legacy_full_access_codex_intents_recover_the_explicit_launch_policy() {
+        use crate::relay::harness::codex;
+        use crate::relay::spawn::wire::ApprovalProfile;
+        for (harness, profile, expected) in [
+            (codex::ID, Some(ApprovalProfile::FullAccess), true),
+            (codex::ID, None, false),
+            (claude::ID, Some(ApprovalProfile::FullAccess), false),
+        ] {
+            let mut pending = intent("legacy-access");
+            pending.harness = harness;
+            pending.approval_profile = profile;
+            let mut saved = serde_json::to_value(&pending).unwrap();
+            saved.as_object_mut().unwrap().remove("codexFullAccess");
+            let recovered: Intent = serde_json::from_value(saved).unwrap();
+            let target = Target::new(SessionKind::Codex, &recovered.session_id);
+            let registration = recovered.registration("worker", target, None, ("node", "desk"));
+            assert_eq!(registration.spawn.unwrap().codex_full_access, expected);
         }
     }
 
