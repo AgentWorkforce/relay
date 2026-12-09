@@ -1559,9 +1559,9 @@ Sending to a channel requires an existing membership. The send returns the
 membership refusal when the sender has yet to join.
 
 The Linux regression connects real Unix socket peers and checks their process
-ancestry, including a same-user process outside the spawn. Runtime qualification
-also calls for a managed Claude Code send on a gate-only sandbox node, receiver
-readback of the workload identity, and refusal after revoking that spawn.
+ancestry, including a same-user process outside the spawn. Follow the
+[managed WAG qualification](workload-qualification.md) for the gate-only
+sandbox send, independent recipient readback and per-spawn revocation.
 
 ### Delegate approvals
 
