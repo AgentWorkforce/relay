@@ -397,6 +397,8 @@ pub struct Outbound {
     connect_broadcasts: connect_send::Broadcasts,
     mobile_permissions: mobile_handoff_permission::Tickets,
     copilot_identities: Mutex<HashMap<String, String>>,
+    #[cfg(test)]
+    test_workload_authority: Option<workload::TestAuthority>,
 }
 
 /// A request: its query (for `GET /agents` and `?to=` sends) and body.
@@ -461,6 +463,8 @@ impl Outbound {
             connect_broadcasts: connect_send::Broadcasts::default(),
             mobile_permissions: mobile_handoff_permission::Tickets::default(),
             copilot_identities: Mutex::default(),
+            #[cfg(test)]
+            test_workload_authority: None,
         }
     }
 

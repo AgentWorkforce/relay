@@ -19,6 +19,15 @@ pub(super) struct WorkloadSend {
     pub token: Secret,
 }
 
+#[cfg(test)]
+#[doc(hidden)]
+/// Outbound's loopback authority fixture bypasses the guarded production HTTPS client.
+pub(super) struct TestAuthority {
+    resource: Option<std::ffi::OsString>,
+    control: Url,
+    client: Client,
+}
+
 #[derive(Deserialize)]
 struct Grant {
     assertion: Secret,
@@ -48,15 +57,23 @@ fn refused() -> OutboundError {
     )
 }
 
+fn misconfigured() -> OutboundError {
+    OutboundError::new(
+        503,
+        "workload_misconfigured",
+        "Check the workload authority configuration and the registered RelayCast origin.",
+    )
+}
+
 fn https_url(raw: &str) -> Result<Url, OutboundError> {
-    let url = Url::parse(raw).map_err(|_| unavailable())?;
+    let url = Url::parse(raw).map_err(|_| misconfigured())?;
     if url.scheme() != "https"
         || url.username() != ""
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        return Err(unavailable());
+        return Err(misconfigured());
     }
     Ok(url)
 }
@@ -150,11 +167,17 @@ async fn exchange(
             .map_err(|_| unavailable())?,
     )
     .await?;
+    valid_access(access)
+}
+
+fn valid_access(access: Access) -> Result<Secret, OutboundError> {
+    if access.scope != SEND_SCOPE {
+        return Err(refused());
+    }
     let secret = access.access_token.expose().strip_prefix("relay_wat_");
     if access.token_type != "Bearer"
         || access.expires_in == 0
         || access.expires_in > 120
-        || access.scope != SEND_SCOPE
         || secret.is_none_or(|secret| {
             secret.len() != 43
                 || !secret
@@ -177,7 +200,13 @@ impl Outbound {
         uid: u32,
         plain_message: bool,
     ) -> Result<Option<WorkloadSend>, OutboundError> {
-        let Some(resource) = std::env::var_os("RELAY_WAG_RELAYCAST_RESOURCE") else {
+        let resource = std::env::var_os("RELAY_WAG_RELAYCAST_RESOURCE");
+        #[cfg(test)]
+        let resource = self
+            .test_workload_authority
+            .as_ref()
+            .map_or(resource, |authority| authority.resource.clone());
+        let Some(resource) = resource else {
             return Ok(None);
         };
         let Some(spawn) = registration.spawn.as_ref().filter(|spawn| {
@@ -202,31 +231,41 @@ impl Outbound {
         if !process_owns_spawn(processes, owner, pid, uid) {
             return Err(refused());
         }
-        let resource = https_url(resource.to_str().ok_or_else(unavailable)?)?;
-        if resource.path() != "/v1" {
-            return Err(unavailable());
+        let resource = https_url(resource.to_str().ok_or_else(misconfigured)?)?;
+        let registered_origin = https_url(&registration.base_url)?.origin();
+        if resource.path() != "/v1" || resource.origin() != registered_origin {
+            return Err(misconfigured());
         }
         let control = https_url(
             registration
                 .control_url
                 .as_deref()
-                .ok_or_else(unavailable)?,
+                .ok_or_else(misconfigured)?,
         )?;
         let node_key = registration
             .workspace_key
             .as_ref()
             .filter(|credential| is_node_key(credential.expose()))
             .ok_or_else(refused)?;
-        crate::relay::sdk_http::environment_is_safe().map_err(|_| unavailable())?;
-        let tls = crate::relay::websocket_tls::client_config();
-        let client = Client::builder()
-            .use_preconfigured_tls((*tls).clone())
-            .https_only(true)
-            .timeout(Duration::from_secs(4))
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .build()
-            .map_err(|_| unavailable())?;
+        let build_client = || {
+            crate::relay::sdk_http::environment_is_safe().map_err(|_| unavailable())?;
+            let tls = crate::relay::websocket_tls::client_config();
+            Client::builder()
+                .use_preconfigured_tls((*tls).clone())
+                .https_only(true)
+                .timeout(Duration::from_secs(4))
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()
+                .map_err(|_| unavailable())
+        };
+        #[cfg(test)]
+        let (control, client) = match &self.test_workload_authority {
+            Some(authority) => (authority.control.clone(), authority.client.clone()),
+            None => (control, build_client()?),
+        };
+        #[cfg(not(test))]
+        let client = build_client()?;
         let identity = processes.uncached().unwrap_or(processes);
         let caller = identity.process(pid).ok_or_else(refused)?;
         let token = exchange(
@@ -248,6 +287,9 @@ impl Outbound {
         }))
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod outbound_tests;
 
 #[cfg(test)]
 mod tests {

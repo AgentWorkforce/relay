@@ -1540,7 +1540,7 @@ read only; it is absent until a list has been read.
 A configured Linux gate-only node uses workload access tokens for ordinary
 direct and channel messages from its managed Claude Code spawns. Set
 `RELAY_WAG_RELAYCAST_RESOURCE` on the daemon to the exact HTTPS RelayCast API
-resource ending in `/v1`. Control must register that resource with the
+resource ending in `/v1` on the managed registration's HTTPS origin. Control must register that resource with the
 `relay:message:send` scope and the RelayCast gateway and engine must both
 introspect against it.
 
@@ -1549,10 +1549,14 @@ the live caller belongs to the original spawn process tree, and sends the
 stored invocation and worker IDs to Control with the daemon's enrolled node
 credential. It exchanges the assertion in the daemon and sends with the
 resulting access token. The socket returns the normal message receipt.
+Each send obtains a fresh grant and token. The daemon retains neither for reuse.
+A Control rate limit pauses that send with an authority-unavailable response.
 
 The pilot admits new direct and channel messages. Thread replies,
-attachments and owner approval actions require their own workload scopes
-and corresponding resource integrations.
+attachments and owner approval actions return `workload_send_scope` on an opted-in
+spawn. This includes sends initiated from a reply hint that carries `reply_to`.
+Sending to a channel requires an existing membership. The send returns the
+membership refusal when the sender has yet to join.
 
 ### Delegate approvals
 
