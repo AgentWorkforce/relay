@@ -175,7 +175,7 @@ pub fn with_approval_profile(
         let without = if routed && spawner_answers {
             "this agent's permission prompts go to the agent that spawned it, unless the machine owner turns approvals from spawning agents off"
         } else if routed {
-            "this agent's permission prompts go to the machine owner, as approvals from spawning agents are off here"
+            "this agent's permission prompts go to the machine owner, as spawning agents cannot answer them here (approvals from them are off, or no account is signed in)"
         } else {
             "actions this agent's harness would ask about are refused or cannot be answered remotely"
         };
