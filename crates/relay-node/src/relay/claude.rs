@@ -597,6 +597,38 @@ pub fn is_interactive_process(table: &dyn ProcessTable, pid: i32) -> bool {
     table.has_terminal(pid)
 }
 
+/// Whether positive evidence shows that something other than a terminal owns
+/// this live session's input: an Agent SDK entrypoint, `-p`/`--print`, or a
+/// structured `json`/`stream-json` input pipe, as the Claude desktop app
+/// drives its Code chats. Unlike `!is_interactive_terminal`, an unreadable
+/// command line or a missing terminal alone is not evidence: `false` then.
+pub fn host_owns_input(table: &dyn ProcessTable, session: &TerminalSession) -> bool {
+    if session
+        .entrypoint
+        .as_deref()
+        .is_some_and(|entry| entry == "sdk" || entry.starts_with("sdk-"))
+    {
+        return true;
+    }
+    let lowered: Vec<String> = table
+        .arguments(session.pid)
+        .iter()
+        .map(|arg| arg.to_lowercase())
+        .collect();
+    lowered.iter().enumerate().any(|(index, argument)| {
+        if argument == "-p" || argument == "--print" || argument.starts_with("--print=") {
+            return true;
+        }
+        let value = argument.strip_prefix("--input-format=").or_else(|| {
+            (argument == "--input-format")
+                .then(|| lowered.get(index + 1))
+                .flatten()
+                .map(String::as_str)
+        });
+        matches!(value, Some("json" | "stream-json"))
+    })
+}
+
 /// Whether a live registry entry is a chat a person runs in Conductor: in a
 /// Conductor workspace and started by this user's Conductor sidecar.
 /// Conductor drives every chat as a structured `stream-json` Agent SDK run,

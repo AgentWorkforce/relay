@@ -200,6 +200,14 @@ pub trait SessionDirectory: Send + Sync + 'static {
         None
     }
 
+    /// Whether the one live Claude Code session for `target` runs in a host
+    /// that owns its input (`claude::host_owns_input`), so no native owner
+    /// route can reach it in this process. `None` when that cannot be told.
+    /// Grants nothing; it only keeps a fresh owner message off a dead route.
+    fn claude_host_owns_input(&self, _target: &Target) -> Option<bool> {
+        None
+    }
+
     /// Whether the Claude Code session for `target` waits at its prompt, by
     /// its own registry; `None` when that cannot be told. Unlike
     /// `mobile_claude_runtime` it names no process and grants nothing.
