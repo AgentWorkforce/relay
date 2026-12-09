@@ -32,6 +32,12 @@ pub(super) struct Unseen {
     text: String,
 }
 
+#[derive(Clone)]
+enum StartupContext {
+    Registered(String),
+    ManualJoin,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     /// Lowercase thread ids already given the one registration command an
@@ -42,8 +48,8 @@ pub(super) struct State {
     /// cannot spend this marker, and a new registration can be announced.
     registered_identity: HashMap<String, String>,
     /// Startup replies awaiting the same helper's acknowledgement: thread,
-    /// address, kernel peer pid and issue time, keyed by an opaque receipt.
-    startup_receipts: HashMap<String, (String, String, i32, Instant)>,
+    /// context, kernel peer pid and issue time, keyed by an opaque receipt.
+    startup_receipts: HashMap<String, (String, StartupContext, i32, Instant)>,
     /// Discovery has already been nudged by a verified hook for this thread.
     discovery_requested: HashSet<String>,
     /// By lowercase thread id.
@@ -70,11 +76,20 @@ pub struct StopHookInbox {
 impl StopHookInbox {
     /// Offering startup context does not prove the helper received it.
     pub(crate) fn startup_identity_receipt(&self, thread: &str, address: &str, pid: i32) -> String {
+        self.startup_receipt(thread, StartupContext::Registered(address.to_string()), pid)
+    }
+
+    pub(crate) fn startup_join_receipt(&self, thread: &str, pid: i32) -> String {
+        self.startup_receipt(thread, StartupContext::ManualJoin, pid)
+    }
+
+    fn startup_receipt(&self, thread: &str, context: StartupContext, pid: i32) -> String {
         let mut state = self.state();
         let thread = thread.to_lowercase();
         // Resume/compaction starts a new context lifetime. An old receipt
         // must not acknowledge a later startup whose output was lost.
         state.registered_identity.remove(&thread);
+        state.registration_guidance.remove(&thread);
         state.startup_receipts.retain(|_, (owner, _, _, at)| {
             owner != &thread && at.elapsed() < Duration::from_secs(30)
         });
@@ -82,10 +97,9 @@ impl StopHookInbox {
             state.startup_receipts.clear();
         }
         let receipt = crate::relay::store::random_hex(16);
-        state.startup_receipts.insert(
-            receipt.clone(),
-            (thread, address.to_string(), pid, Instant::now()),
-        );
+        state
+            .startup_receipts
+            .insert(receipt.clone(), (thread, context, pid, Instant::now()));
         receipt
     }
 
@@ -97,7 +111,7 @@ impl StopHookInbox {
         receipt: &str,
     ) -> bool {
         let mut state = self.state();
-        let Some((owner, address, peer, at)) = state.startup_receipts.get(receipt) else {
+        let Some((owner, context, peer, at)) = state.startup_receipts.get(receipt) else {
             return false;
         };
         if owner != &thread.to_lowercase()
@@ -106,16 +120,26 @@ impl StopHookInbox {
         {
             return false;
         }
-        let address = address.clone();
+        let context = context.clone();
         state.startup_receipts.remove(receipt);
         // Confirm atomically with receipt validation, so a concurrent
         // startup cannot clear the marker between validation and storage.
-        if state.registered_identity.len() >= GUIDED_LIMIT {
-            state.registered_identity.clear();
+        match context {
+            StartupContext::Registered(address) => {
+                if state.registered_identity.len() >= GUIDED_LIMIT {
+                    state.registered_identity.clear();
+                }
+                state
+                    .registered_identity
+                    .insert(thread.to_lowercase(), address);
+            }
+            StartupContext::ManualJoin => {
+                if state.registration_guidance.len() >= GUIDED_LIMIT {
+                    state.registration_guidance.clear();
+                }
+                state.registration_guidance.insert(thread.to_lowercase());
+            }
         }
-        state
-            .registered_identity
-            .insert(thread.to_lowercase(), address);
         true
     }
 
@@ -441,5 +465,20 @@ mod receipt_tests {
             inbox.startup_identity_receipt(&n.to_string(), "new@host", 42);
         }
         assert!(inbox.state().startup_receipts.len() <= GUIDED_LIMIT);
+    }
+
+    #[test]
+    fn acknowledged_manual_startup_spends_guidance_until_resume() {
+        let inbox = StopHookInbox::default();
+        let receipt = inbox.startup_join_receipt("THREAD", 42);
+        assert!(inbox.needs_registration_guidance("thread"));
+        assert!(!inbox.acknowledge_startup_identity("thread", 99, &receipt));
+        assert!(inbox.acknowledge_startup_identity("thread", 42, &receipt));
+        assert!(!inbox.needs_registration_guidance("thread"));
+        assert!(!inbox.acknowledge_startup_identity("thread", 42, &receipt));
+        let resumed = inbox.startup_join_receipt("thread", 42);
+        assert!(inbox.needs_registration_guidance("thread"));
+        assert!(inbox.acknowledge_startup_identity("thread", 42, &resumed));
+        assert!(!inbox.needs_registration_guidance("thread"));
     }
 }

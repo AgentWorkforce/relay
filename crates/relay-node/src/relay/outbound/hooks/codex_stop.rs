@@ -148,6 +148,7 @@ impl Outbound {
                 (
                     r.display_name().to_string(),
                     r.current_address(&self.core.machine_prefix),
+                    r.link_address(&self.core.machine_prefix),
                 )
             })
         });
@@ -155,12 +156,12 @@ impl Outbound {
         let guidance = if event == HookEvent::PostToolUse {
             identity
                 .as_ref()
-                .filter(|(_, address)| inbox.needs_registered_identity(&thread, address))
-                .and_then(|(name, address)| {
+                .filter(|(_, address, _)| inbox.needs_registered_identity(&thread, address))
+                .and_then(|(name, address, link_address)| {
                     let commands = self.codex_socket_commands()?;
                     Some(json!({"hookSpecificOutput":{"hookEventName":"PostToolUse",
                     "additionalContext": crate::relay::hosted_mcp::codex_preamble(
-                        Some((name.as_str(),address.as_str())), &commands)}}))
+                        Some((name.as_str(),address.as_str(),link_address.as_str())), &commands)}}))
                 })
         } else {
             None
@@ -216,7 +217,7 @@ impl Outbound {
                 let mut answer = inbox.turns().answer(&thread, event);
                 if let Some(guidance) = guidance {
                     let take = match identity.as_ref() {
-                        Some((_, address)) => inbox.take_registered_identity(&thread, address),
+                        Some((_, address, _)) => inbox.take_registered_identity(&thread, address),
                         None => inbox.take_registration_guidance(&thread),
                     };
                     if take {
@@ -433,6 +434,7 @@ impl Outbound {
                     (
                         r.display_name().to_string(),
                         r.current_address(&self.core.machine_prefix),
+                        r.link_address(&self.core.machine_prefix),
                     )
                 })
             })
@@ -472,9 +474,9 @@ impl Outbound {
             }
         }
         let text = crate::relay::hosted_mcp::codex_preamble(
-            identity
-                .as_ref()
-                .map(|(name, address)| (name.as_str(), address.as_str())),
+            identity.as_ref().map(|(name, address, link_address)| {
+                (name.as_str(), address.as_str(), link_address.as_str())
+            }),
             &commands,
         );
         let mut answer = json!({"hookSpecificOutput": {
@@ -484,12 +486,12 @@ impl Outbound {
         // Only the helper's receipt acknowledgement spends the fallback.
         // A timeout or unreadable reply must leave later tool hooks able
         // to supply identity. Resume/compaction still gets fresh context.
-        if let (Some((_, address)), Some(inbox)) = (
-            identity.as_ref(),
-            self.core.plugins.codex_stop_hook.as_ref(),
-        ) {
-            answer["relayIdentityReceipt"] =
-                json!(inbox.startup_identity_receipt(&session.target.id, address, pid));
+        if let Some(inbox) = self.core.plugins.codex_stop_hook.as_ref() {
+            answer["relayIdentityReceipt"] = json!(match identity.as_ref() {
+                Some((_, address, _)) =>
+                    inbox.startup_identity_receipt(&session.target.id, address, pid),
+                None => inbox.startup_join_receipt(&session.target.id, pid),
+            });
         }
         Ok(answer)
     }
@@ -685,7 +687,7 @@ mod tests {
 
     #[tokio::test]
     async fn manual_eligible_codex_gets_mcp_join_guidance_at_session_start() {
-        let (_temp, outbound, _) = fixture();
+        let (_temp, outbound, inbox) = fixture();
         let send = outbound.core.plugins.relay_send.as_ref().unwrap();
         send.serving.set(Some(send.socket.clone()));
         let start = json!({"session_id": THREAD, "hook_event_name": "SessionStart"});
@@ -702,6 +704,24 @@ mod tests {
             .unwrap();
         assert!(context.contains("MCP join_relay with no arguments"));
         assert!(!context.contains("register --socket"));
+        let receipt = answer["relayIdentityReceipt"].as_str().unwrap();
+        assert!(inbox.needs_registration_guidance(THREAD));
+        let ack = json!({"session_id": THREAD, "hook_event_name": "RelayIdentityReceipt", "receipt": receipt});
+        assert_eq!(
+            outbound
+                .codex_stop_hook(42, outbound.uid, ack.as_object().unwrap())
+                .await
+                .unwrap(),
+            json!({})
+        );
+        assert!(!inbox.needs_registration_guidance(THREAD));
+        assert_eq!(
+            outbound
+                .codex_stop_hook(42, outbound.uid, &fields())
+                .await
+                .unwrap(),
+            json!({})
+        );
         assert!(outbound
             .core
             .store
