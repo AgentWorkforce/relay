@@ -372,3 +372,39 @@ async fn a_restored_interactive_spawn_stays_interactive() {
     assert!(!restored.approval_profile_defaulted);
     assert!(!restored.codex_full_access);
 }
+
+// A receipt from an older core records no profile: its origin is restored
+// without one, and without Codex full access, never inferring either.
+#[tokio::test]
+async fn a_legacy_receipt_restores_without_an_inferred_profile() {
+    let home = tempfile::tempdir().unwrap();
+    let core = core(home.path(), Arc::new(FakeSpawner::default()));
+    spawn(&core, "w1").await;
+    let mut row = named(&core, "w1");
+    row.name = "w2".into();
+    row.agent_id = "agent_w2".into();
+    row.spawn = None;
+    let scope = super::completions::Scope::workspace(&core.workspace().unwrap());
+    let mut legacy = request("w2");
+    legacy.invocation_id = "inv_legacy".into();
+    scope
+        .save(
+            &core.config.app_data_dir,
+            &legacy,
+            wire::spawned("w2", Some(&core.config.home)),
+        )
+        .unwrap();
+    let remote = json!({"id":"agent_w2","name":"w2",
+        "metadata":{"fleet":{"node_id":node().node_id,"invocation_id":"inv_legacy"}}});
+    let restored = super::restore_origin::restorable(
+        &row,
+        &remote,
+        &node(),
+        &scope,
+        &core.config.app_data_dir,
+    )
+    .unwrap();
+    assert_eq!(restored.approval_profile, None);
+    assert!(!restored.approval_profile_defaulted);
+    assert!(!restored.codex_full_access);
+}
