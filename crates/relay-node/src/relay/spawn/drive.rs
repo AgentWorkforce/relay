@@ -985,7 +985,12 @@ impl Core {
                 .last
                 .is_some_and(|last| last.elapsed() < REQUESTER_LOOKUP_EVERY)
             {
-                return (lookup.first.elapsed() >= REQUESTER_LOOKUP_GRACE).then_some(current);
+                if lookup.first.elapsed() < REQUESTER_LOOKUP_GRACE {
+                    return None;
+                }
+                // Grace spent for this prompt: a later one starts a new one.
+                lookups.remove(&key);
+                return Some(current);
             }
             lookup.last = Some(now);
         }
@@ -1016,10 +1021,16 @@ impl Core {
                 return Some(current);
             }
             super::report_back::Lookup::Failed => {
-                let first = requester_lookups().get(&key).map(|lookup| lookup.first);
-                return first
-                    .is_some_and(|first| first.elapsed() >= REQUESTER_LOOKUP_GRACE)
-                    .then_some(current);
+                let mut lookups = requester_lookups();
+                let spent = lookups
+                    .get(&key)
+                    .is_none_or(|lookup| lookup.first.elapsed() >= REQUESTER_LOOKUP_GRACE);
+                if !spent {
+                    return None;
+                }
+                // Grace spent for this prompt: a later one starts a new one.
+                lookups.remove(&key);
+                return Some(current);
             }
         };
         let invocation_id = spawn.invocation_id.clone();
