@@ -1131,11 +1131,18 @@ impl Core {
             return false;
         }
         let (directory, target) = (self.plugins.sessions.clone(), registration.target.clone());
-        tokio::task::spawn_blocking(move || directory.claude_host_owns_input(&target))
-            .await
-            .ok()
-            .flatten()
-            == Some(true)
+        let host_owned =
+            tokio::task::spawn_blocking(move || directory.claude_host_owns_input(&target))
+                .await
+                .ok()
+                .flatten()
+                == Some(true);
+        // A channel declared while the probe ran still takes precedence.
+        #[cfg(unix)]
+        if host_owned && self.managed_headless_declared(registration) {
+            return false;
+        }
+        host_owned
     }
 
     #[cfg(test)]

@@ -10,21 +10,21 @@ An owner message contains the original text and attachments as native user
 input, without the peer wrapper or peer authority note. An unavailable
 route waits or reports its explicit refusal; it cannot use a peer injector.
 Ordinary peers keep their existing attribution and permission rules.
-
-One session shape has no owner route at all: a person's own Claude session,
-not spawned, whose running process positive evidence shows another host owns
-its input (an Agent SDK entrypoint, `-p`/`--print`, or a `json`/`stream-json`
-input pipe, as the Claude desktop app drives its Code chats), with nothing at
-its managed headless descriptor path. The mobile plugin cannot submit there
-(`claude_mobile_plugin::native_input_supported`), and refusing would lose the
-owner's message for good. Before any selection, a fresh owner message to such
-a session is classified as a peer's and takes its inbox route, with peer
-framing. An unreadable command line, a missing terminal or an ambiguous
-registry entry is not that evidence and keeps today's classification. A
-delivery already selected (a pin, a write-ahead fence or an unsaved
-selection) never takes this branch.
 Socket-reply harnesses retain their native threaded reply command and parent
 authorization. This adds no peer attribution or peer authority disclaimer.
+
+One session shape has no owner route at all: a person's own Claude session,
+not spawned, whose running process positive evidence shows a host process
+owns its input (an Agent SDK entrypoint, `-p`/`--print`, or a
+`json`/`stream-json` input pipe, as the Claude desktop app drives its Code
+chats), with nothing at its managed headless descriptor path. The mobile
+plugin cannot submit there (`claude_mobile_plugin::native_input_supported`),
+and refusing would lose the owner's message for good. Before any selection, a
+fresh owner message to such a session is classified as a peer's and takes its
+inbox route, with peer framing. An unreadable command line or a missing
+terminal alone is not evidence, nor is an ambiguous registry entry; each
+keeps today's classification. A delivery already selected (a pin, a
+write-ahead fence or an unsaved selection) never takes this branch.
 
 ## Owner-operated bots
 
