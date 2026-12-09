@@ -2006,7 +2006,7 @@ async fn an_expired_connect_is_never_adopted() {
 // ChatGPT" connector: until a relayed message arrived it knew no local
 // route. Agent Relay's Codex hook now gives it one as the session starts.
 #[tokio::test]
-async fn a_starting_codex_session_is_told_who_it_is_and_its_local_route() {
+async fn a_starting_codex_session_is_told_who_it_is_and_its_mcp_route() {
     let h = Harness::start().await;
     let start = json!({"session_id": CODEX, "hook_event_name": "SessionStart"});
     // Not on the relay, and not being put there: nothing to say.
@@ -2028,11 +2028,13 @@ async fn a_starting_codex_session_is_told_who_it_is_and_its_local_route() {
         text.starts_with("This session is on Agent Relay as @codex-api (codex-api@"),
         "{text}"
     );
-    // The probe's own client on this core's socket, which Agent Relay's
-    // Codex sandbox rules allow, never curl.
+    // MCP links this chat before sending. The socket remains a fallback
+    // for an already registered chat on an older client without MCP tools.
+    assert!(text.contains("join_relay desktop_address=\"codex-api@"));
+    assert!(text.contains("expected_sender_mode=verified_native"));
     let socket = format!("--socket '{}'", h.relay_socket.display());
     for command in [
-        format!("agents {socket};"),
+        format!("agents {socket}"),
         format!("send {socket} --to '<name>' --body 'your message'"),
     ] {
         assert!(text.contains(&command), "{command} in {text}");
@@ -2063,6 +2065,14 @@ async fn a_starting_codex_session_is_told_who_it_is_and_its_local_route() {
         text.starts_with(&format!(
             "This session is on Agent Relay as @reviewer ({address})."
         )),
+        "{text}"
+    );
+    assert!(
+        text.contains("join_relay desktop_address=\"codex-api@"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("join_relay desktop_address=\"reviewer@"),
         "{text}"
     );
 
@@ -2166,8 +2176,8 @@ async fn a_codex_startup_helper_confirms_its_received_identity() {
 }
 
 // Review on #2029: a Codex session starts before activation has put it on
-// the relay. The hook runs activation then, says the session is joining
-// while its registration is held, and names it once it is registered; the
+// the relay. The hook runs activation then, gives the session its MCP join
+// route while registration is held, and names it once it is registered; the
 // folder Codex names in the hook's input is what activation checks when
 // the directory does not know the thread yet.
 #[tokio::test]
@@ -2209,7 +2219,7 @@ async fn a_codex_session_starting_before_activation_is_put_on_the_relay() {
         json!({})
     );
     // With Codex's cwd it is admitted; registration is held, so after the
-    // wait the session is told it is joining, with the route.
+    // wait the session is told how to join through MCP.
     let with_cwd = json!({"session_id": NEW, "hook_event_name": "SessionStart",
                           "cwd": "/Users/me/Projects/new"});
     let joining = h
@@ -2220,11 +2230,16 @@ async fn a_codex_session_starting_before_activation_is_put_on_the_relay() {
         .as_str()
         .unwrap();
     assert!(
-        text.starts_with("This session is joining Agent Relay on this computer;"),
+        text.starts_with("This Codex chat is not on Agent Relay yet."),
         "{text}"
     );
-    assert!(text.contains(" whoami --socket "), "{text}");
-    assert!(text.contains(" agents --socket "), "{text}");
+    assert!(text.contains("MCP join_relay with no arguments"), "{text}");
+    assert!(
+        text.contains("expected_sender_mode=verified_native"),
+        "{text}"
+    );
+    assert!(!text.contains(" whoami --socket "), "{text}");
+    assert!(!text.contains(" agents --socket "), "{text}");
     assert!(!text.contains("socket-request"), "{text}");
     assert!(text.contains("never through any other Agent Relay connector or app"));
 
