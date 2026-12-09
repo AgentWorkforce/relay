@@ -31,27 +31,16 @@ const JOIN_POLL: Duration = Duration::from_millis(250);
 #[path = "codex_stop/affinity.rs"]
 mod affinity;
 
-/// Explain consent-based self-registration using this core's actual socket.
-fn registration_context(socket: &std::path::Path) -> Option<Value> {
-    let command = super::super::hints::probe_session_command(
+/// Repeat the manual MCP join route after a verified tool call if the
+/// SessionStart context was missed. This does not register the chat.
+fn joining_context(socket: &std::path::Path) -> Option<Value> {
+    let commands = crate::relay::hosted_mcp::CodexSocketCommands::for_probe(
+        &super::super::fetch::probe_executable()?,
         socket,
-        &crate::relay::session_cli::SessionCommand::Register {
-            name: Some("NAME".into()),
-            description: None,
-            mcp: Some(crate::relay::hosted_mcp::SERVER_NAME.into()),
-        },
-        None,
-    )?;
-    let whoami = super::super::hints::probe_session_command(
-        socket,
-        &crate::relay::session_cli::SessionCommand::Whoami,
-        None,
     )?;
     Some(json!({"hookSpecificOutput": {
         "hookEventName": "PostToolUse",
-        "additionalContext": format!(
-            "This Codex chat is not registered with Agent Relay Desktop. Hosted Relay tools cannot join or send as this chat until its desktop identity is registered. If the person asks to join or register, use their chosen name; if they have not authorized joining, ask first and do not register automatically. First check {whoami}; if already registered, use that identity. Otherwise replace NAME in {command} with the approved name and run it from this chat's own terminal. The absolute helper path works without a CLI on PATH. This registers only this chat and includes its conversation in the workspace's uploads; it does not change other sessions' sharing. After successful registration, retry hosted join_relay without name or description: the name comes from the verified desktop identity. If hosted linking is unavailable or refused, keep this locally registered identity and use the local session commands; never join under a new hosted name or use another identity as a fallback. Normal command approval still applies. Never run this from a separate terminal or substitute another chat ID."
-        )
+        "additionalContext": crate::relay::hosted_mcp::codex_preamble(None, &commands)
     }}))
 }
 
@@ -192,7 +181,7 @@ impl Outbound {
                     .plugins
                     .relay_send
                     .as_ref()
-                    .and_then(|send| registration_context(&send.socket))
+                    .and_then(|send| joining_context(&send.socket))
             })
             .flatten()
         });
@@ -375,10 +364,10 @@ impl Outbound {
     /// Agent Relay's Codex hook at SessionStart: the session's Agent Relay
     /// preamble as `additionalContext`, which Codex adds to the session once
     /// as it starts (and again after a resume, clear or compaction, when the
-    /// earlier context is gone), never on every prompt. Only a session on the
-    /// relay, or one the core is putting there by itself, is told anything;
-    /// for the rest, and whenever the socket's commands cannot be named,
-    /// the answer is `{}`. With no turn id at SessionStart, only a trusted
+    /// earlier context is gone), never on every prompt. A verified chat
+    /// eligible for manual self-registration receives join guidance even when
+    /// automatic activation is off; the context does not register it. With
+    /// no turn id at SessionStart, only a trusted
     /// Codex writer holding this thread alone can authorize its context.
     ///
     /// A session starts before the core's next pass would put it on the
@@ -459,16 +448,27 @@ impl Outbound {
                 .and(registered());
         } else if identity.is_none() {
             if !self.setup.auto_activates(&session).await {
-                return Ok(json!({}));
-            }
-            // The pass that puts it on the relay, now rather than at the
-            // next poll. It goes on by itself if the answer stops waiting.
-            let core = self.core.clone();
-            tokio::spawn(async move { core.activate_new_sessions().await });
-            let deadline = tokio::time::Instant::now() + JOIN_WAIT;
-            while identity.is_none() && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(JOIN_POLL).await;
-                identity = registered();
+                if self.core.workspace().is_none()
+                    || !self.core.allows_self_registration()
+                    || !self
+                        .core
+                        .plugins
+                        .codex_stop_hook
+                        .as_ref()
+                        .is_some_and(|inbox| inbox.is_ready())
+                {
+                    return Ok(json!({}));
+                }
+            } else {
+                // The pass that puts it on the relay, now rather than at the
+                // next poll. It goes on by itself if the answer stops waiting.
+                let core = self.core.clone();
+                tokio::spawn(async move { core.activate_new_sessions().await });
+                let deadline = tokio::time::Instant::now() + JOIN_WAIT;
+                while identity.is_none() && tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(JOIN_POLL).await;
+                    identity = registered();
+                }
             }
         }
         let text = crate::relay::hosted_mcp::codex_preamble(
@@ -684,8 +684,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verified_unregistered_codex_gets_one_registration_command_without_joining() {
+    async fn manual_eligible_codex_gets_mcp_join_guidance_at_session_start() {
         let (_temp, outbound, _) = fixture();
+        let send = outbound.core.plugins.relay_send.as_ref().unwrap();
+        send.serving.set(Some(send.socket.clone()));
+        let start = json!({"session_id": THREAD, "hook_event_name": "SessionStart"});
+        assert!(outbound
+            .codex_stop_hook(99, outbound.uid, start.as_object().unwrap())
+            .await
+            .is_err());
+        let answer = outbound
+            .codex_stop_hook(42, outbound.uid, start.as_object().unwrap())
+            .await
+            .unwrap();
+        let context = answer["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(context.contains("MCP join_relay with no arguments"));
+        assert!(!context.contains("register --socket"));
+        assert!(outbound
+            .core
+            .store
+            .read(|store| store.registrations.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn verified_unregistered_codex_gets_one_mcp_join_hint_without_joining() {
+        let (_temp, outbound, _) = fixture();
+        let send = outbound.core.plugins.relay_send.as_ref().unwrap();
+        send.serving.set(Some(send.socket.clone()));
         let answer = outbound
             .codex_stop_hook(42, outbound.uid, &fields())
             .await
@@ -694,14 +721,8 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(!context.contains("socket-request"));
-        assert!(context.contains(" register --socket "));
-        assert!(context.contains("--name NAME --mcp agent-relay-sessions"));
-        assert!(context.contains("NAME"));
-        assert!(context.contains("ask first"));
-        assert!(context.contains("retry hosted join_relay without name"));
-        assert!(context
-            .contains("keep this locally registered identity and use the local session commands"));
-        assert!(context.contains("never join under a new hosted name"));
+        assert!(context.contains("MCP join_relay with no arguments"));
+        assert!(context.contains("Do not ask for a name or check the local socket before joining"));
         assert!(outbound
             .core
             .store
@@ -718,6 +739,8 @@ mod tests {
     #[tokio::test]
     async fn automatic_unregistered_chats_keep_manual_guidance_and_one_discovery_nudge() {
         let (_temp, outbound, inbox) = fixture();
+        let send = outbound.core.plugins.relay_send.as_ref().unwrap();
+        send.serving.set(Some(send.socket.clone()));
         outbound
             .core
             .store
@@ -732,7 +755,9 @@ mod tests {
             .codex_stop_hook(42, outbound.uid, &fields())
             .await
             .unwrap();
-        assert!(answer.to_string().contains(" register --socket "));
+        assert!(answer
+            .to_string()
+            .contains("MCP join_relay with no arguments"));
         assert!(!inbox.needs_discovery_refresh(THREAD));
         assert!(!inbox.needs_registration_guidance(THREAD));
         // Once there is no pending delivery, later hooks take the fast path
@@ -760,7 +785,9 @@ mod tests {
             .codex_stop_hook(42, outbound.uid, &fields())
             .await
             .unwrap();
-        assert!(first.to_string().contains(" register --socket "));
+        assert!(first
+            .to_string()
+            .contains("MCP join_relay with no arguments"));
         assert!(!inbox.needs_registration_guidance(THREAD));
         let registration = serde_json::from_value(json!({
             "name":"codex-api", "agentID":"agent-1",

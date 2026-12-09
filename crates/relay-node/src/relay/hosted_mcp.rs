@@ -593,22 +593,32 @@ impl CodexSocketCommands {
 /// `identity` is the name and address, or `None` for a session that is
 /// being put on the relay and has no name yet.
 pub fn codex_preamble(identity: Option<(&str, &str)>, commands: &CodexSocketCommands) -> String {
-    let head = match identity {
-        Some((name, address)) => format!(
-            "This session is on Agent Relay as @{} ({}). Use this computer's agent-relay MCP tools for Relay messages.",
-            argument(name),
-            argument(address)
-        ),
-        None => "This Codex chat is not on Agent Relay yet. When the person asks to 'go on the relay' \
-                 or join, call this computer's agent-relay MCP join_relay with no arguments. Its trusted \
-                 PreToolUse hook registers and syncs this exact active chat before the hosted MCP call \
-                 links it. Do not ask for a name or check the local socket before joining. If the call \
-                 is refused, report its reason instead of trying another Relay connection."
-            .to_owned(),
+    let Some((name, address)) = identity else {
+        return format!(
+            "This Codex chat is not on Agent Relay yet. When the person asks to 'go on the relay' \
+             or join, call this computer's agent-relay MCP join_relay with no arguments. Its trusted \
+             PreToolUse hook registers and syncs this exact active chat before the hosted MCP call \
+             links it. Do not ask for a name or check the local socket before joining. After joining, \
+             use the agent-relay MCP list_relay_agents, send_relay_message and check_relay_inbox \
+             tools. On every MCP send_relay_message call set expected_sender_mode=verified_native \
+             and check that the returned from is this chat's identity. If the MCP tools are missing \
+             or a call is refused, report the reason instead of using the socket or another Relay \
+             connection. {ROUTE_RULE} {NORM}"
+        );
     };
+    let head = format!(
+        "This session is on Agent Relay as @{} ({}). Before using this computer's agent-relay MCP tools to send, call join_relay desktop_address=\"{}\" once in this chat, and continue only if it returns linked=desktop with this address. The local registration alone does not link this MCP connection.",
+        argument(name),
+        argument(address),
+        argument(address),
+    );
     let text = format!(
         "{head} For agent discovery, messages and inbox access, use the agent-relay MCP \
-         list_relay_agents, send_relay_message and check_relay_inbox tools. If those tools are \
+         list_relay_agents, send_relay_message and check_relay_inbox tools. On every MCP \
+         send_relay_message call set expected_sender_mode=verified_native: Cloud then refuses \
+         before sending if this exact chat has lost its verified Desktop identity. Check that \
+         the returned from is this chat's identity; if native verification fails or the sender \
+         differs, report it and do not retry through another identity. If those MCP tools are \
          absent in an older Codex client, the local session socket can list agents with {agents} \
          and send a DM with {send} (the body is the message; --address <address> in place of \
          --to <name> names an agent by its address, and --reply-to <message id> answers beneath \
@@ -827,6 +837,10 @@ mod tests {
         // only for older clients without those tools.
         let text = codex_preamble(Some(("codex-api", "codex-api@mac")), &commands);
         assert!(text.contains("agent-relay MCP tools"), "{text}");
+        assert!(
+            text.contains("expected_sender_mode=verified_native"),
+            "{text}"
+        );
         assert!(text.contains(&commands.agents), "{text}");
         assert!(text.contains(&commands.send), "{text}");
         assert!(!text.contains("socket-request"), "{text}");
@@ -834,8 +848,9 @@ mod tests {
         let joining = codex_preamble(None, &commands);
         assert!(joining.contains("MCP join_relay with no arguments"));
         assert!(joining.contains("Do not ask for a name or check the local socket before joining"));
-        assert!(joining.contains(&commands.whoami));
-        assert!(joining.contains("report its reason instead of trying another Relay connection"));
+        assert!(!joining.contains(&commands.whoami));
+        assert!(!joining.contains(&commands.send));
+        assert!(joining.contains("report the reason instead of using the socket or another Relay"));
         assert!(!joining.contains("socket-request"));
         // The send shape takes a reply or an address the same way, still
         // inside the `send` rule.
@@ -908,7 +923,18 @@ mod tests {
         let commands = codex_commands();
         let text = codex_preamble(Some(("codex-api", "codex-api@mac")), &commands);
         assert!(text.starts_with("This session is on Agent Relay as @codex-api (codex-api@mac)."));
+        assert!(text.contains("join_relay desktop_address=\"codex-api@mac\" once in this chat"));
+        assert!(text.contains("continue only if it returns linked=desktop with this address"));
+        assert!(
+            text.find("join_relay desktop_address=").unwrap()
+                < text.find("send_relay_message").unwrap(),
+            "link before the first hosted send: {text}"
+        );
         assert!(text.contains("use the agent-relay MCP list_relay_agents, send_relay_message and check_relay_inbox tools"));
+        assert!(text.contains(
+            "On every MCP send_relay_message call set expected_sender_mode=verified_native"
+        ));
+        assert!(text.contains("if native verification fails or the sender differs, report it and do not retry through another identity"));
         assert!(text.contains(&commands.agents));
         assert!(text.contains(&commands.send));
         assert!(text.contains(ROUTE_RULE), "{text}");
