@@ -20,8 +20,8 @@ pub(super) struct WorkloadSend {
 }
 
 #[cfg(test)]
-// An isolated authority fixture for Outbound tests. Production always uses
-// the configured HTTPS origin and the guarded platform TLS client below.
+#[doc(hidden)]
+/// Outbound's loopback authority fixture bypasses the guarded production HTTPS client.
 pub(super) struct TestAuthority {
     resource: Option<std::ffi::OsString>,
     control: Url,
@@ -57,15 +57,23 @@ fn refused() -> OutboundError {
     )
 }
 
+fn misconfigured() -> OutboundError {
+    OutboundError::new(
+        503,
+        "workload_misconfigured",
+        "Check the workload authority configuration and the registered RelayCast origin.",
+    )
+}
+
 fn https_url(raw: &str) -> Result<Url, OutboundError> {
-    let url = Url::parse(raw).map_err(|_| unavailable())?;
+    let url = Url::parse(raw).map_err(|_| misconfigured())?;
     if url.scheme() != "https"
         || url.username() != ""
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        return Err(unavailable());
+        return Err(misconfigured());
     }
     Ok(url)
 }
@@ -159,11 +167,17 @@ async fn exchange(
             .map_err(|_| unavailable())?,
     )
     .await?;
+    valid_access(access)
+}
+
+fn valid_access(access: Access) -> Result<Secret, OutboundError> {
+    if access.scope != SEND_SCOPE {
+        return Err(refused());
+    }
     let secret = access.access_token.expose().strip_prefix("relay_wat_");
     if access.token_type != "Bearer"
         || access.expires_in == 0
         || access.expires_in > 120
-        || access.scope != SEND_SCOPE
         || secret.is_none_or(|secret| {
             secret.len() != 43
                 || !secret
@@ -217,15 +231,16 @@ impl Outbound {
         if !process_owns_spawn(processes, owner, pid, uid) {
             return Err(refused());
         }
-        let resource = https_url(resource.to_str().ok_or_else(unavailable)?)?;
-        if resource.path() != "/v1" {
-            return Err(unavailable());
+        let resource = https_url(resource.to_str().ok_or_else(misconfigured)?)?;
+        let registered_origin = https_url(&registration.base_url)?.origin();
+        if resource.path() != "/v1" || resource.origin() != registered_origin {
+            return Err(misconfigured());
         }
         let control = https_url(
             registration
                 .control_url
                 .as_deref()
-                .ok_or_else(unavailable)?,
+                .ok_or_else(misconfigured)?,
         )?;
         let node_key = registration
             .workspace_key

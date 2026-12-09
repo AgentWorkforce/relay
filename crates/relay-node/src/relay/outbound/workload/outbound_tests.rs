@@ -11,6 +11,7 @@ use crate::relay::{
     store::{GateEnrolment, LaunchGate, SessionKind, Target},
 };
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -77,6 +78,7 @@ struct Call {
 struct HttpStub {
     origin: Url,
     calls: Arc<Mutex<Vec<Call>>>,
+    connections: Arc<AtomicUsize>,
     task: JoinHandle<()>,
 }
 
@@ -86,8 +88,11 @@ impl HttpStub {
         let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let recorded = calls.clone();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = connections.clone();
         let task = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
+                accepted.fetch_add(1, Ordering::Relaxed);
                 let mut socket = BufReader::new(socket);
                 let mut line = String::new();
                 if socket.read_line(&mut line).await.unwrap() == 0 {
@@ -127,6 +132,7 @@ impl HttpStub {
         HttpStub {
             origin,
             calls,
+            connections,
             task,
         }
     }
@@ -186,7 +192,11 @@ fn fixture(relaycast: &HttpStub, control: Url, wag: bool) -> (tempfile::TempDir,
             .build()
             .unwrap(),
     });
-    let gate_url = relaycast.origin.origin().ascii_serialization();
+    let gate_url = if wag {
+        resource.origin().ascii_serialization()
+    } else {
+        relaycast.origin.origin().ascii_serialization()
+    };
     let registration: Registration = serde_json::from_value(json!({
         "name": "managed", "agentID": WORKER_ID, "target": target, "baseURL": gate_url,
         "registeredAt": "2026-11-23T00:00:00Z", "workspaceKey": "sh_wk_fixture",
@@ -240,13 +250,14 @@ async fn control_rejection_and_outage_do_not_fall_back_to_relaygate() {
     let relaycast = relaycast_stub().await;
     let request = json!({"to": "receiver", "text": "fixture"});
     for denied_endpoint in [GRANT, TOKEN] {
-        for (status, code) in [
-            (403, "workload_grant_refused"),
-            (503, "workload_authority_unavailable"),
+        for (upstream_status, status, code) in [
+            (403, 403, "workload_grant_refused"),
+            (429, 503, "workload_authority_unavailable"),
+            (503, 503, "workload_authority_unavailable"),
         ] {
             let control = HttpStub::start(move |path| {
                 if path == denied_endpoint {
-                    (status, json!({}))
+                    (upstream_status, json!({}))
                 } else {
                     (200, json!({"assertion": "signed-fixture"}))
                 }
@@ -266,7 +277,7 @@ async fn control_rejection_and_outage_do_not_fall_back_to_relaygate() {
                 });
             }
             assert_eq!(*control.calls.lock().unwrap(), expected);
-            assert!(relaycast.calls.lock().unwrap().is_empty());
+            assert_eq!(relaycast.connections.load(Ordering::Relaxed), 0);
         }
     }
 
@@ -279,7 +290,7 @@ async fn control_rejection_and_outage_do_not_fall_back_to_relaygate() {
         (error.status, error.code.as_str()),
         (503, "workload_authority_unavailable")
     );
-    assert!(relaycast.calls.lock().unwrap().is_empty());
+    assert_eq!(relaycast.connections.load(Ordering::Relaxed), 0);
 
     // Check the counterfactual: the same registration can send with its gate
     // token when the WAG pilot is disabled.
@@ -295,6 +306,102 @@ async fn control_rejection_and_outage_do_not_fall_back_to_relaygate() {
     );
 }
 
+#[tokio::test]
+async fn token_scope_and_shape_fail_closed() {
+    let relaycast = relaycast_stub().await;
+    for (field, value, status, code) in [
+        (
+            "scope",
+            json!("relay:message:read"),
+            403,
+            "workload_grant_refused",
+        ),
+        (
+            "access_token",
+            json!("invalid"),
+            503,
+            "workload_authority_unavailable",
+        ),
+        (
+            "access_token",
+            json!("relay_wat_short"),
+            503,
+            "workload_authority_unavailable",
+        ),
+        (
+            "token_type",
+            json!("DPoP"),
+            503,
+            "workload_authority_unavailable",
+        ),
+        (
+            "expires_in",
+            json!(0),
+            503,
+            "workload_authority_unavailable",
+        ),
+        (
+            "expires_in",
+            json!(121),
+            503,
+            "workload_authority_unavailable",
+        ),
+        (
+            "padding",
+            json!("x".repeat(MAX_AUTHORITY_RESPONSE)),
+            503,
+            "workload_authority_unavailable",
+        ),
+    ] {
+        let control = HttpStub::start(move |path| {
+            if path == GRANT {
+                return (200, json!({"assertion": "signed-fixture"}));
+            }
+            let mut token = json!({ "scope": SEND_SCOPE, "token_type": "Bearer", "expires_in": 30,
+                "access_token": format!("relay_wat_{}", "X".repeat(43)) });
+            token[field] = value.clone();
+            (200, token)
+        })
+        .await;
+        let (_temp, outbound) = fixture(&relaycast, control.origin.clone(), true);
+        let error = send(&outbound, json!({"to": "receiver", "text": "fixture"}))
+            .await
+            .unwrap_err();
+        assert_eq!((error.status, error.code.as_str()), (status, code));
+        assert_eq!(
+            *control.calls.lock().unwrap(),
+            vec![
+                Call {
+                    path: GRANT.into(),
+                    authorization: Some("Bearer sh_wk_fixture".into())
+                },
+                Call {
+                    path: TOKEN.into(),
+                    authorization: None
+                },
+            ]
+        );
+        assert_eq!(relaycast.connections.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[tokio::test]
+async fn mismatched_resource_origin_is_refused_before_contacting_control() {
+    let relaycast = relaycast_stub().await;
+    let control = HttpStub::start(|_| (500, json!({}))).await;
+    let (_temp, mut outbound) = fixture(&relaycast, control.origin.clone(), true);
+    outbound.test_workload_authority.as_mut().unwrap().resource =
+        Some("https://different-relaycast.example.test/v1".into());
+    let error = send(&outbound, json!({"to": "receiver", "text": "fixture"}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (error.status, error.code.as_str()),
+        (503, "workload_misconfigured")
+    );
+    assert_eq!(control.connections.load(Ordering::Relaxed), 0);
+    assert_eq!(relaycast.connections.load(Ordering::Relaxed), 0);
+}
 #[tokio::test]
 async fn workload_scope_rejects_unsupported_requests_before_any_network_call() {
     let relaycast = relaycast_stub().await;
