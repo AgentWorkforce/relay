@@ -264,21 +264,58 @@ pub async fn requester(
     app_data_dir: &Path,
     invocation_id: &str,
 ) -> Option<RequestedBy> {
+    match requester_lookup(workspace, app_data_dir, invocation_id).await {
+        Lookup::Found(asked) => Some(asked),
+        Lookup::NoneRecorded | Lookup::Failed => None,
+    }
+}
+
+/// What asking Relaycast who invoked a spawn came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lookup {
+    Found(RequestedBy),
+    /// Relaycast answered and records no usable requester: the invocation
+    /// is unknown (404) or names none, or its id cannot be asked about.
+    NoneRecorded,
+    /// No answer: timed out, refused, unreachable, or no credential to ask
+    /// with. Asking again later may find one.
+    Failed,
+}
+
+/// [`requester`], telling a definite "none recorded" apart from a lookup
+/// that failed and may succeed later.
+pub async fn requester_lookup(
+    workspace: &Workspace,
+    app_data_dir: &Path,
+    invocation_id: &str,
+) -> Lookup {
     let segment = invocation_id
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
     if invocation_id.is_empty() || !segment {
-        return None;
+        return Lookup::NoneRecorded;
     }
     let credential = if workspace.node_scoped() {
-        super::node::node_token(app_data_dir, &workspace.base_url, &workspace.key)?
+        match super::node::node_token(app_data_dir, &workspace.base_url, &workspace.key) {
+            Some(token) => token,
+            None => return Lookup::Failed,
+        }
     } else {
         workspace.key.clone()
     };
-    let http = sdk_gaps::http(&workspace.base_url, &credential).ok()?;
+    let Ok(http) = sdk_gaps::http(&workspace.base_url, &credential) else {
+        return Lookup::Failed;
+    };
     let path = format!("/v1/actions/spawn/invocations/{invocation_id}");
     let read = tokio::time::timeout(REQUESTER_WAIT, http.get::<Value>(&path, None, None));
-    requester_of(&read.await.ok()?.ok()?)
+    match read.await {
+        Ok(Ok(invocation)) => match requester_of(&invocation) {
+            Some(asked) => Lookup::Found(asked),
+            None => Lookup::NoneRecorded,
+        },
+        Ok(Err(relaycast::RelayError::Api { status: 404, .. })) => Lookup::NoneRecorded,
+        Ok(Err(_)) | Err(_) => Lookup::Failed,
+    }
 }
 
 /// Whether the core can read a final answer from this kind of session.

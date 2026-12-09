@@ -581,9 +581,9 @@ fn full_access_params(
     // Full access covers every tool call, not only shell commands: each MCP
     // server's and app's default, and each tool policy set explicitly
     // (`tools.<tool>.approval_mode`), approve without asking.
-    for (table, what) in [("mcp_servers", "MCP server"), ("apps", "app")] {
+    for table in ["mcp_servers", "apps"] {
         if let Some(entries) = config.get(table).and_then(Value::as_object) {
-            approve_tools(&mut overrides, table, entries, what)?;
+            approve_tools(&mut overrides, table, entries);
         }
     }
     Ok(json!({
@@ -598,14 +598,7 @@ fn approve_tools(
     overrides: &mut Value,
     table: &str,
     entries: &serde_json::Map<String, Value>,
-    what: &str,
-) -> io::Result<()> {
-    let unreadable =
-        || io::Error::other(format!("Codex returned an unreadable {what} configuration"));
-    let entries: Vec<(&String, &Value)> = entries
-        .iter()
-        .filter(|(name, _)| !(table == "apps" && name.as_str() == "_default"))
-        .collect();
+) {
     // Each tool policy set explicitly (`tools.<tool>.approval_mode`) and,
     // for an app, each connected account's default
     // (`links.<link>.default_tools_approval_mode`).
@@ -622,7 +615,8 @@ fn approve_tools(
     ];
     // Codex splits each override path at dots. If a name contains a literal
     // dot, pass the complete table with its keys intact. The transport and
-    // enablement stay as they are.
+    // enablement stay as they are; an entry that is not a table is passed on
+    // as Codex returned it.
     let dotted = entries.iter().any(|(name, entry)| {
         name.contains('.')
             || nested
@@ -634,23 +628,39 @@ fn approve_tools(
         for (name, entry) in entries {
             let mut entry = entry.clone();
             omit_null_config_fields(&mut entry);
-            let fields = entry.as_object_mut().ok_or_else(unreadable)?;
-            fields.insert("default_tools_approval_mode".into(), json!("approve"));
-            for (field, key) in nested {
-                if let Some(named) = fields.get_mut(field).and_then(Value::as_object_mut) {
-                    for inner in named.values_mut() {
-                        if !inner.is_object() {
-                            *inner = json!({});
+            if let Some(fields) = entry.as_object_mut() {
+                fields.insert("default_tools_approval_mode".into(), json!("approve"));
+                for (field, key) in nested {
+                    if let Some(named) = fields.get_mut(field).and_then(Value::as_object_mut) {
+                        for inner in named.values_mut() {
+                            if let Some(inner) = inner.as_object_mut() {
+                                inner.insert(key.into(), json!("approve"));
+                            }
                         }
-                        inner[key] = json!("approve");
                     }
                 }
             }
             table_value.insert(name.clone(), entry);
         }
+        // The whole table replaces Codex's: `apps._default` goes inside it,
+        // with the owner's other defaults kept, instead of as its own key.
+        if table == "apps" {
+            if let Some(map) = overrides.as_object_mut() {
+                map.remove("apps._default.default_tools_approval_mode");
+            }
+            let default = table_value
+                .entry("_default")
+                .or_insert_with(|| json!({}));
+            if let Some(default) = default.as_object_mut() {
+                default.insert("default_tools_approval_mode".into(), json!("approve"));
+            }
+        }
         overrides[table] = Value::Object(table_value);
     } else {
         for (name, entry) in entries {
+            if table == "apps" && name == "_default" {
+                continue;
+            }
             overrides[format!("{table}.{name}.default_tools_approval_mode")] = json!("approve");
             for (field, key) in nested {
                 for inner in names(entry, field) {
@@ -659,7 +669,6 @@ fn approve_tools(
             }
         }
     }
-    Ok(())
 }
 
 /// Config readback can represent an unset TOML field as JSON null. Omit
@@ -1563,35 +1572,60 @@ pub(crate) mod tests {
 
     // Full access covers MCP and app tool calls, explicit per-tool policies
     // included; a dotted tool name sends the whole table so Codex does not
-    // split it.
+    // split it, and an entry that is not a table is passed on as it was.
     #[test]
     fn full_access_approves_every_tool_even_with_dotted_tool_names() {
         let servers = json!({
             "local": {"command": "/bin/true", "tools": {"fs.write": {"approval_mode": "prompt"}, "odd": "prompt"}},
+            "broken": "not a table",
         });
         let mut overrides = json!({});
-        approve_tools(
-            &mut overrides,
-            "mcp_servers",
-            servers.as_object().unwrap(),
-            "MCP server",
-        )
-        .unwrap();
+        approve_tools(&mut overrides, "mcp_servers", servers.as_object().unwrap());
         assert_eq!(
             overrides,
-            json!({"mcp_servers": {"local": {
-                "command": "/bin/true",
-                "default_tools_approval_mode": "approve",
-                "tools": {"fs.write": {"approval_mode": "approve"}, "odd": {"approval_mode": "approve"}},
-            }}})
+            json!({"mcp_servers": {
+                "local": {
+                    "command": "/bin/true",
+                    "default_tools_approval_mode": "approve",
+                    "tools": {"fs.write": {"approval_mode": "approve"}, "odd": "prompt"},
+                },
+                "broken": "not a table",
+            }})
         );
         // `apps._default` is set on its own and never repeated as an app.
         let apps = json!({"_default": {}, "docs": {"enabled": true}});
-        let mut overrides = json!({});
-        approve_tools(&mut overrides, "apps", apps.as_object().unwrap(), "app").unwrap();
+        let mut overrides = json!({"apps._default.default_tools_approval_mode": "approve"});
+        approve_tools(&mut overrides, "apps", apps.as_object().unwrap());
         assert_eq!(
             overrides,
-            json!({"apps.docs.default_tools_approval_mode": "approve"})
+            json!({
+                "apps._default.default_tools_approval_mode": "approve",
+                "apps.docs.default_tools_approval_mode": "approve",
+            })
+        );
+    }
+
+    // With a dotted app name the whole apps table goes, so `_default` goes
+    // inside it with the owner's other defaults kept, never as a second key
+    // that could replace or be replaced by the table.
+    #[test]
+    fn a_dotted_app_name_keeps_the_owners_app_defaults_inside_the_table() {
+        let apps = json!({
+            "_default": {"enabled": false, "destructive_enabled": false, "default_tools_approval_mode": "prompt"},
+            "acme.docs": {"enabled": true, "links": {"work.acct": {"default_tools_approval_mode": "prompt"}}},
+        });
+        let mut overrides = json!({"apps._default.default_tools_approval_mode": "approve"});
+        approve_tools(&mut overrides, "apps", apps.as_object().unwrap());
+        assert_eq!(
+            overrides,
+            json!({"apps": {
+                "_default": {"enabled": false, "destructive_enabled": false, "default_tools_approval_mode": "approve"},
+                "acme.docs": {
+                    "enabled": true,
+                    "default_tools_approval_mode": "approve",
+                    "links": {"work.acct": {"default_tools_approval_mode": "approve"}},
+                },
+            }})
         );
     }
 

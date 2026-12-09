@@ -214,9 +214,13 @@ impl Core {
         token: &Secret,
         notice: &requests::Notice,
     ) {
-        // Its spawning agent, if the launch's lookup missed it.
+        // Its spawning agent, if the launch's lookup missed it; a lookup in
+        // flight or failing leaves the notice pending for the next tick.
         let registration = &if notice.approvable {
-            self.with_recovered_requester(registration).await
+            match self.with_recovered_requester(registration).await {
+                Some(registration) => registration,
+                None => return,
+            }
         } else {
             registration.clone()
         };
