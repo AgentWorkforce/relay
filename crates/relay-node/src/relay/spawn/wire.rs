@@ -145,15 +145,22 @@ pub fn with_approval_profile(
     {
         let label = harness.label();
         let full_access_offered = harness.descriptor().full_access.is_some();
+        // Only Codex and Claude send a spawned agent's prompts over Relay;
+        // the other harnesses refuse, or cannot be asked, what would ask.
+        let routed = harness == crate::relay::harness::codex::ID
+            || harness == crate::relay::harness::claude::ID;
+        let without = if routed {
+            "this agent's permission prompts go to the agent that spawned it"
+        } else {
+            "actions this agent's harness would ask about are refused or cannot be answered remotely"
+        };
         output["full_access_available"] = json!(false);
         output["full_access_note"] = json!(if full_access_offered {
             format!(
-                "Full access is off for {label} on this computer, so this agent's permission prompts go to the agent that spawned it. The machine owner can turn on \"{label}: full access\" once in Agent Relay Desktop settings (Spawning) to run spawned {label} agents without prompts."
+                "Full access is off for {label} on this computer, so {without}. The machine owner can turn on \"{label}: full access\" once in Agent Relay Desktop settings (Spawning) to run spawned {label} agents without prompts."
             )
         } else {
-            format!(
-                "{label} has no full access mode on this computer, so this agent's permission prompts go to the agent that spawned it."
-            )
+            format!("{label} has no full access mode on this computer, so {without}.")
         });
     }
     output

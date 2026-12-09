@@ -546,6 +546,29 @@ pub(super) mod tests {
         }
     }
 
+    // Older cores neither write nor read `approvalProfileDefaulted`: one
+    // without it reads as asked for, and it is written only when true.
+    #[test]
+    fn whether_the_profile_was_defaulted_reads_and_writes_with_older_records() {
+        let mut pending = intent("defaulted");
+        let saved = serde_json::to_value(&pending).unwrap();
+        assert!(saved.get("approvalProfileDefaulted").is_none());
+        pending.approval_profile_defaulted = true;
+        let saved = serde_json::to_value(&pending).unwrap();
+        assert_eq!(saved["approvalProfileDefaulted"], true);
+        let read: Intent = serde_json::from_value(saved.clone()).unwrap();
+        assert!(read.approval_profile_defaulted);
+        let target = Target::new(SessionKind::Codex, &read.session_id);
+        let origin = read.registration("worker", target, None, ("node", "desk")).spawn.unwrap();
+        assert!(origin.approval_profile_defaulted);
+        let origin = serde_json::to_value(&origin).unwrap();
+        assert_eq!(origin["approvalProfileDefaulted"], true);
+        let mut older = origin.clone();
+        older.as_object_mut().unwrap().remove("approvalProfileDefaulted");
+        let older: crate::relay::store::SpawnOrigin = serde_json::from_value(older).unwrap();
+        assert!(!older.approval_profile_defaulted);
+    }
+
     #[test]
     fn legacy_full_access_codex_intents_recover_the_explicit_launch_policy() {
         use crate::relay::harness::codex;

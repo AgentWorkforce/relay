@@ -364,13 +364,28 @@ fn plans() -> MutexGuard<'static, HashMap<String, (Instant, String)>> {
 }
 
 /// How often a spawned agent with no known spawning agent has it looked up
-/// again (`Core::with_recovered_requester`).
-pub(crate) const REQUESTER_LOOKUP_EVERY: Duration = Duration::from_secs(30);
+/// again (`Core::with_recovered_requester`) while its prompts wait.
+pub(crate) const REQUESTER_LOOKUP_EVERY: Duration =
+    Duration::from_millis(if cfg!(test) { 50 } else { 10_000 });
 
-/// When each spawned agent's spawning agent was last looked up again, by
-/// Relaycast origin and agent id.
-fn requester_lookups() -> MutexGuard<'static, HashMap<String, Instant>> {
-    static LOOKUPS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+/// How long lookups of a spawning agent may keep failing before its prompts
+/// go to the machine owner instead: well inside the shortest time a prompt
+/// stays open (Claude's five minutes).
+pub(crate) const REQUESTER_LOOKUP_GRACE: Duration =
+    Duration::from_millis(if cfg!(test) { 5_000 } else { 120_000 });
+
+/// The lookups of one spawned agent's spawning agent.
+struct RequesterLookup {
+    first: Instant,
+    last: Option<Instant>,
+    /// Relaycast answered that it records none: no point asking again.
+    none_recorded: bool,
+}
+
+/// The lookups of each spawned agent's spawning agent, by Relaycast origin
+/// and agent id.
+fn requester_lookups() -> MutexGuard<'static, HashMap<String, RequesterLookup>> {
+    static LOOKUPS: OnceLock<Mutex<HashMap<String, RequesterLookup>>> = OnceLock::new();
     LOOKUPS
         .get_or_init(Default::default)
         .lock()
@@ -434,9 +449,13 @@ impl Core {
         if self.escalate_codex_question(registration, notice).await {
             return;
         }
-        // Its spawning agent, if the launch's lookup missed it.
+        // Its spawning agent, if the launch's lookup missed it; a lookup in
+        // flight or failing leaves the notice pending for the next tick.
         let registration = &if notice.approvable {
-            self.with_recovered_requester(registration).await
+            match self.with_recovered_requester(registration).await {
+                Some(registration) => registration,
+                None => return,
+            }
         } else {
             registration.clone()
         };
@@ -897,66 +916,137 @@ impl Core {
             .filter(|leader| Self::leader_may_be(registration, &leader.agent_id))
             .collect()
     }
-
-    /// `registration`, with its spawning agent looked up again when the
-    /// launch's lookup (`report_back::requester`, which waits at most
-    /// `REQUESTER_WAIT`) found none, and saved once found. Without it, its
-    /// prompts could only go to the machine owner. Asked at most once per
-    /// [`REQUESTER_LOOKUP_EVERY`] per agent; anything else, or a lookup
-    /// that finds none, is `registration` as it is.
+    /// `registration` as its next approvable prompt should be routed, with
+    /// its spawning agent looked up again when the launch's lookup
+    /// (`report_back::requester`, which waits at most `REQUESTER_WAIT`)
+    /// found none, and saved once found. The saved record is read first, so
+    /// a requester another prompt just found is used. `None`: try again
+    /// later, leaving the prompt pending, because a lookup is in flight or
+    /// failed and may succeed. Without a requester after Relaycast records
+    /// none, or after [`REQUESTER_LOOKUP_GRACE`] of failed lookups, the
+    /// registration is given as it is and the prompt goes to the machine
+    /// owner, the only one left who could answer it. Nothing is looked up
+    /// where the spawning agent could not answer anyway (an `interactive`
+    /// spawn, one taken over, approvals from it off, or no account).
     pub(crate) async fn with_recovered_requester(
         &self,
         registration: &Registration,
-    ) -> Registration {
-        let Some(spawn) = registration.spawn.as_ref() else {
-            return registration.clone();
+    ) -> Option<Registration> {
+        // A requester another prompt just found and saved, though the
+        // caller's copy predates it.
+        let mut current = registration.clone();
+        if let Some(spawn) = current.spawn.as_mut().filter(|spawn| spawn.requester.is_none()) {
+            let saved = self.store.read(|store| {
+                store
+                    .registrations
+                    .iter()
+                    .find(|saved| saved.agent_id == registration.agent_id)
+                    .and_then(|saved| saved.spawn.as_ref())
+                    .filter(|saved| saved.invocation_id == spawn.invocation_id)
+                    .and_then(|saved| Some((saved.requester.clone()?, saved.launcher.clone())))
+            });
+            if let Some((requester, launcher)) = saved {
+                spawn.requester = Some(requester);
+                spawn.launcher = launcher;
+            }
+        }
+        let Some(spawn) = current.spawn.as_ref() else {
+            return Some(current);
         };
         if spawn.requester.is_some()
             || spawn.taken_over_at.is_some()
             || spawn.approval_profile == Some(ApprovalProfile::Interactive)
             || spawn.invocation_id.is_empty()
+            || self.plugins.account.is_none()
         {
-            return registration.clone();
+            return Some(current);
         }
+        let development = self.development();
+        if !self
+            .store
+            .read(|store| super::settings::requester_approvals(store, development))
         {
-            let key = format!("{}\n{}", registration.base_url, registration.agent_id);
-            let mut asked = requester_lookups();
-            asked.retain(|_, at| at.elapsed() < REQUESTER_LOOKUP_EVERY);
-            if asked.contains_key(&key) {
-                return registration.clone();
+            return Some(current);
+        }
+        let key = format!("{}\n{}", current.base_url, current.agent_id);
+        {
+            let mut lookups = requester_lookups();
+            lookups.retain(|_, lookup| lookup.first.elapsed() < PLAN_KEPT);
+            let now = Instant::now();
+            let lookup = lookups.entry(key.clone()).or_insert(RequesterLookup {
+                first: now,
+                last: None,
+                none_recorded: false,
+            });
+            if lookup.none_recorded {
+                return Some(current);
             }
-            asked.insert(key, Instant::now());
+            if lookup
+                .last
+                .is_some_and(|last| last.elapsed() < REQUESTER_LOOKUP_EVERY)
+            {
+                return (lookup.first.elapsed() >= REQUESTER_LOOKUP_GRACE).then_some(current);
+            }
+            lookup.last = Some(now);
         }
-        let Some(workspace) = self.workspace().filter(|workspace| {
-            workspace.base_url == registration.base_url
-                && registration.workspace_key.as_ref() == Some(&workspace.key)
-        }) else {
-            return registration.clone();
-        };
-        let invocation_id = spawn.invocation_id.as_str();
-        let Some(asked) =
-            super::report_back::requester(&workspace, &self.config.app_data_dir, invocation_id)
+        let workspace = self.workspace().filter(|workspace| {
+            workspace.base_url == current.base_url
+                && current.workspace_key.as_ref() == Some(&workspace.key)
+        });
+        let found = match workspace {
+            Some(workspace) => {
+                super::report_back::requester_lookup(
+                    &workspace,
+                    &self.config.app_data_dir,
+                    &spawn.invocation_id,
+                )
                 .await
-                .filter(|asked| asked.requester.name != registration.name)
-        else {
-            return registration.clone();
+            }
+            // Another workspace's agent: no one here can ask for it.
+            None => super::report_back::Lookup::NoneRecorded,
         };
+        let asked = match found {
+            super::report_back::Lookup::Found(asked) if asked.requester.name != current.name => {
+                asked
+            }
+            super::report_back::Lookup::Found(_) | super::report_back::Lookup::NoneRecorded => {
+                if let Some(lookup) = requester_lookups().get_mut(&key) {
+                    lookup.none_recorded = true;
+                }
+                return Some(current);
+            }
+            super::report_back::Lookup::Failed => {
+                let first = requester_lookups().get(&key).map(|lookup| lookup.first);
+                return first
+                    .is_some_and(|first| first.elapsed() >= REQUESTER_LOOKUP_GRACE)
+                    .then_some(current);
+            }
+        };
+        let invocation_id = spawn.invocation_id.clone();
         let saved = self.store.update(|store| {
-            let current = store
+            let saved = store
                 .registrations
                 .iter_mut()
-                .find(|current| current.agent_id == registration.agent_id)?;
-            let spawn = current
+                .find(|saved| saved.agent_id == current.agent_id)?;
+            let spawn = saved
                 .spawn
                 .as_mut()
-                .filter(|current| current.invocation_id == invocation_id)?;
+                .filter(|spawn| spawn.invocation_id == invocation_id)?;
             if spawn.requester.is_none() {
                 spawn.requester = Some(asked.requester.clone());
                 spawn.launcher = asked.launcher.clone();
             }
-            Some(current.clone())
+            Some(saved.clone())
         });
-        saved.ok().flatten().unwrap_or_else(|| registration.clone())
+        requester_lookups().remove(&key);
+        Some(saved.ok().flatten().unwrap_or_else(|| {
+            let mut current = current.clone();
+            if let Some(spawn) = current.spawn.as_mut() {
+                spawn.requester = Some(asked.requester);
+                spawn.launcher = asked.launcher;
+            }
+            current
+        }))
     }
 
     /// The agent that spawned `registration`, when it may answer the
