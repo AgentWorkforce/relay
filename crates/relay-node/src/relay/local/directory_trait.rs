@@ -115,6 +115,33 @@ impl SessionDirectory for LocalSessions {
         })
     }
 
+    fn claude_host_owns_input(&self, target: &Target) -> Option<bool> {
+        if target.kind != SessionKind::ClaudeTerminal {
+            return None;
+        }
+        let registry = claude::registry(&self.config.claude, &*self.table);
+        let mut matches = registry
+            .sessions
+            .iter()
+            .filter(|session| session.session_id == target.id);
+        let session = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        // The registry names the session; the live process must be its own.
+        let process = self.table.process(session.pid)?;
+        if process.uid != self.config.uid
+            || !claude_start_matches(
+                self.table.start_clock(),
+                session.proc_start.as_deref()?,
+                &process,
+            )
+        {
+            return None;
+        }
+        Some(claude::host_owns_input(&*self.table, session))
+    }
+
     fn mobile_claude_idle(&self, target: &Target) -> Option<bool> {
         if target.kind != SessionKind::ClaudeTerminal {
             return None;

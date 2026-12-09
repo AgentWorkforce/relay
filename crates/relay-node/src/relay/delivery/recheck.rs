@@ -68,7 +68,10 @@ impl Core {
                 .await;
             // A kept-message read has a message ID, not a pending delivery
             // identity. It must not create or recover a delivery selection.
-            let owner = self.verified_native_input(registration, &delivery).await;
+            // It reads as it was delivered: a session with no owner route
+            // took the owner's message on its inbox route, as a peer's.
+            let owner = !self.owner_route_absent(registration).await
+                && self.verified_native_input(registration, &delivery).await;
             let (framed, _, source) = self
                 .format_session_text(registration, (&delivery, None), false, false, owner)
                 .await;

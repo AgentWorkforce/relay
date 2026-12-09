@@ -13,6 +13,19 @@ Ordinary peers keep their existing attribution and permission rules.
 Socket-reply harnesses retain their native threaded reply command and parent
 authorization. This adds no peer attribution or peer authority disclaimer.
 
+One session shape has no owner route at all: a person's own Claude session,
+not spawned, whose running process positive evidence shows a host process
+owns its input (an Agent SDK entrypoint, `-p`/`--print`, or a
+`json`/`stream-json` input pipe, as the Claude desktop app drives its Code
+chats), with nothing at its managed headless descriptor path. The mobile
+plugin cannot submit there (`claude_mobile_plugin::native_input_supported`),
+and refusing would lose the owner's message for good. Before any selection, a
+fresh owner message to such a session is classified as a peer's and takes its
+inbox route, with peer framing. An unreadable command line or a missing
+terminal alone is not evidence, nor is an ambiguous registry entry; each
+keeps today's classification. A delivery already selected (a pin, a
+write-ahead fence or an unsaved selection) never takes this branch.
+
 ## Owner-operated bots
 
 `CloudAccess::attest_owner_input` is an internal account-adapter boundary,
@@ -129,7 +142,8 @@ hand-over returns waiting instead of using the ordinary injector.
 An active managed OpenCode spawn uses its guarded native provider path
 independently of mobile continuation and new-spawn settings. Spawned Devin
 uses its verified ACP host without an inbox or remote fallback. A definitively
-unsupported owner route refuses promptly, allowing later peer DMs to proceed.
+unsupported owner route refuses promptly, allowing later peer DMs to proceed;
+a host-owned Claude session's fresh owner message is a peer's (above).
 
 ## External headless receivers
 

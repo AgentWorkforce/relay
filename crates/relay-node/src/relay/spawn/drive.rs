@@ -1078,6 +1078,12 @@ impl Core {
         if !direct_from(delivery, delivery.sender_id.as_deref()) {
             return Ok(NativeSelection::Peer);
         }
+        // Nothing selected this delivery yet, so no native attempt can be
+        // outstanding. A session whose host owns its input has no owner
+        // route at all; keep its fresh message on the inbox route.
+        if self.owner_route_absent(registration).await {
+            return Ok(NativeSelection::Peer);
+        }
         let pending = self.begin_native_verification(registration, delivery)?;
         let result = self
             .native_input_authority_checked_selected(registration, delivery, false)
@@ -1105,6 +1111,38 @@ impl Core {
                 }
             }
         }
+    }
+
+    /// Whether this registration is a person's own Claude session whose
+    /// running host owns Claude's input (the Claude desktop app's Code chats,
+    /// an SDK host, a print or structured-pipe run), with no managed headless
+    /// channel. No owner route can reach such a session: the mobile plugin
+    /// cannot submit there (`claude_mobile_plugin::native_input_supported`),
+    /// and refusing would lose the owner's message for good. Unknown is
+    /// never absent.
+    pub(crate) async fn owner_route_absent(&self, registration: &Registration) -> bool {
+        if registration.target.kind != crate::relay::store::SessionKind::ClaudeTerminal
+            || registration.spawn.is_some()
+        {
+            return false;
+        }
+        #[cfg(unix)]
+        if self.managed_headless_declared(registration) {
+            return false;
+        }
+        let (directory, target) = (self.plugins.sessions.clone(), registration.target.clone());
+        let host_owned =
+            tokio::task::spawn_blocking(move || directory.claude_host_owns_input(&target))
+                .await
+                .ok()
+                .flatten()
+                == Some(true);
+        // A channel declared while the probe ran still takes precedence.
+        #[cfg(unix)]
+        if host_owned && self.managed_headless_declared(registration) {
+            return false;
+        }
+        host_owned
     }
 
     #[cfg(test)]
