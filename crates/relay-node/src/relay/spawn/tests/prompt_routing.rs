@@ -216,6 +216,13 @@ async fn a_failed_lookup_waits_and_only_then_falls_back_to_the_owner() {
         .await;
     assert_eq!(recipients(&f.approval_dms()), vec![f.owner.name.clone()]);
     assert!(codex_drive::unforwarded(THREAD).is_empty());
+    // A later prompt gets a grace period of its own, not the spent one.
+    let later = codex_request(THREAD, 1012);
+    f.core
+        .forward_to_owner(&registration, &f.token(), &later)
+        .await;
+    assert_eq!(recipients(&f.approval_dms()), vec![f.owner.name.clone()]);
+    assert_eq!(codex_drive::unforwarded(THREAD).len(), 1);
 }
 
 // A failed lookup that recovers within the grace period still reaches the

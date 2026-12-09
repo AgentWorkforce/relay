@@ -626,6 +626,11 @@ fn approve_tools(
     if dotted {
         let mut table_value = serde_json::Map::new();
         for (name, entry) in entries {
+            // Codex reads back an unset entry as null, and would take a
+            // null passed on as `""` and refuse the whole config.
+            if entry.is_null() {
+                continue;
+            }
             let mut entry = entry.clone();
             omit_null_config_fields(&mut entry);
             if let Some(fields) = entry.as_object_mut() {
@@ -651,6 +656,9 @@ fn approve_tools(
             let default = table_value
                 .entry("_default")
                 .or_insert_with(|| json!({}));
+            if !default.is_object() {
+                *default = json!({});
+            }
             if let Some(default) = default.as_object_mut() {
                 default.insert("default_tools_approval_mode".into(), json!("approve"));
             }
@@ -1625,6 +1633,22 @@ pub(crate) mod tests {
                     "default_tools_approval_mode": "approve",
                     "links": {"work.acct": {"default_tools_approval_mode": "approve"}},
                 },
+            }})
+        );
+    }
+
+    // Codex reads an owner's unset `[apps._default]` back as null; a null in
+    // the table would reach Codex as `""` and refuse every full-access spawn.
+    #[test]
+    fn an_unset_app_default_or_null_entry_never_reaches_codex_as_null() {
+        let apps = json!({"_default": null, "acme.docs": {"enabled": true}, "gone": null});
+        let mut overrides = json!({"apps._default.default_tools_approval_mode": "approve"});
+        approve_tools(&mut overrides, "apps", apps.as_object().unwrap());
+        assert_eq!(
+            overrides,
+            json!({"apps": {
+                "_default": {"default_tools_approval_mode": "approve"},
+                "acme.docs": {"enabled": true, "default_tools_approval_mode": "approve"},
             }})
         );
     }
