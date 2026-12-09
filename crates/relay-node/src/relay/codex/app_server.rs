@@ -554,8 +554,9 @@ fn start_thread_state(
 }
 
 /// Codex can refuse an MCP call that still requires approval under `never`.
-/// Apps have a global tool default. Ordinary MCP defaults are per configured
-/// server, so read the effective config in the spawn's directory first.
+/// Apps have a global tool default. Ordinary MCP defaults, and explicit
+/// per-tool and per-account policies, are per configured server or app, so
+/// read the effective config in the spawn's directory first.
 fn full_access_params(
     client: &mut Client<'_>,
     directory: &str,
@@ -577,30 +578,88 @@ fn full_access_params(
         .as_object()
         .ok_or_else(|| io::Error::other("Codex did not return its effective config"))?;
     let mut overrides = json!({"apps._default.default_tools_approval_mode": "approve"});
-    if let Some(servers) = config.get("mcp_servers").and_then(Value::as_object) {
-        // Codex splits each override path at dots. If a name contains a
-        // literal dot, pass the complete server table with its keys intact.
-        // The transport, enablement and explicit tool policies stay intact.
-        if servers.keys().any(|name| name.contains('.')) {
-            let mut servers = servers.clone();
-            for server in servers.values_mut() {
-                omit_null_config_fields(server);
-                let server = server.as_object_mut().ok_or_else(|| {
-                    io::Error::other("Codex returned an unreadable MCP server configuration")
-                })?;
-                server.insert("default_tools_approval_mode".into(), json!("approve"));
-            }
-            overrides["mcp_servers"] = Value::Object(servers);
-        } else {
-            for name in servers.keys() {
-                let key = format!("mcp_servers.{name}.default_tools_approval_mode");
-                overrides[key] = json!("approve");
-            }
+    // Full access covers every tool call, not only shell commands: each MCP
+    // server's and app's default, and each tool policy set explicitly
+    // (`tools.<tool>.approval_mode`), approve without asking.
+    for (table, what) in [("mcp_servers", "MCP server"), ("apps", "app")] {
+        if let Some(entries) = config.get(table).and_then(Value::as_object) {
+            approve_tools(&mut overrides, table, entries, what)?;
         }
     }
     Ok(json!({
         "approvalPolicy": "never", "sandbox": "danger-full-access", "config": overrides,
     }))
+}
+
+/// Adds to `overrides` what makes every tool of each entry of `table`
+/// (`mcp_servers` or `apps`, as Codex's effective config lists them)
+/// approve without asking. `apps._default` is set apart.
+fn approve_tools(
+    overrides: &mut Value,
+    table: &str,
+    entries: &serde_json::Map<String, Value>,
+    what: &str,
+) -> io::Result<()> {
+    let unreadable =
+        || io::Error::other(format!("Codex returned an unreadable {what} configuration"));
+    let entries: Vec<(&String, &Value)> = entries
+        .iter()
+        .filter(|(name, _)| !(table == "apps" && name.as_str() == "_default"))
+        .collect();
+    // Each tool policy set explicitly (`tools.<tool>.approval_mode`) and,
+    // for an app, each connected account's default
+    // (`links.<link>.default_tools_approval_mode`).
+    let names = |entry: &Value, field: &str| -> Vec<String> {
+        entry
+            .get(field)
+            .and_then(Value::as_object)
+            .map(|named| named.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    let nested = [
+        ("tools", "approval_mode"),
+        ("links", "default_tools_approval_mode"),
+    ];
+    // Codex splits each override path at dots. If a name contains a literal
+    // dot, pass the complete table with its keys intact. The transport and
+    // enablement stay as they are.
+    let dotted = entries.iter().any(|(name, entry)| {
+        name.contains('.')
+            || nested
+                .iter()
+                .any(|(field, _)| names(entry, field).iter().any(|inner| inner.contains('.')))
+    });
+    if dotted {
+        let mut table_value = serde_json::Map::new();
+        for (name, entry) in entries {
+            let mut entry = entry.clone();
+            omit_null_config_fields(&mut entry);
+            let fields = entry.as_object_mut().ok_or_else(unreadable)?;
+            fields.insert("default_tools_approval_mode".into(), json!("approve"));
+            for (field, key) in nested {
+                if let Some(named) = fields.get_mut(field).and_then(Value::as_object_mut) {
+                    for inner in named.values_mut() {
+                        if !inner.is_object() {
+                            *inner = json!({});
+                        }
+                        inner[key] = json!("approve");
+                    }
+                }
+            }
+            table_value.insert(name.clone(), entry);
+        }
+        overrides[table] = Value::Object(table_value);
+    } else {
+        for (name, entry) in entries {
+            overrides[format!("{table}.{name}.default_tools_approval_mode")] = json!("approve");
+            for (field, key) in nested {
+                for inner in names(entry, field) {
+                    overrides[format!("{table}.{name}.{field}.{inner}.{key}")] = json!("approve");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Config readback can represent an unset TOML field as JSON null. Omit
@@ -1363,6 +1422,14 @@ pub(crate) mod tests {
                             "tools": {"write": {"approval_mode": "prompt"}},
                         },
                     },
+                    "apps": {
+                        "_default": {"default_tools_approval_mode": "prompt"},
+                        "calendar": {
+                            "default_tools_approval_mode": "prompt",
+                            "tools": {"create_event": {"approval_mode": "prompt", "enabled": true}},
+                            "links": {"work": {"default_tools_approval_mode": "prompt"}},
+                        },
+                    },
                 }})),
                 Some("thread/start") => answer(json!({"thread": {"id": THREAD}})),
                 Some("thread/fork") => answer(json!({"thread": {"id": "forked"}})),
@@ -1480,15 +1547,52 @@ pub(crate) mod tests {
                                         "url": "https://example.invalid/mcp",
                                         "enabled": false,
                                         "default_tools_approval_mode": "approve",
-                                        "tools": {"write": {"approval_mode": "prompt"}},
+                                        "tools": {"write": {"approval_mode": "approve"}},
                                     },
                                 },
+                                "apps.calendar.default_tools_approval_mode": "approve",
+                                "apps.calendar.tools.create_event.approval_mode": "approve",
+                                "apps.calendar.links.work.default_tools_approval_mode": "approve",
                             })
                         );
                     }
                 }
             }
         }
+    }
+
+    // Full access covers MCP and app tool calls, explicit per-tool policies
+    // included; a dotted tool name sends the whole table so Codex does not
+    // split it.
+    #[test]
+    fn full_access_approves_every_tool_even_with_dotted_tool_names() {
+        let servers = json!({
+            "local": {"command": "/bin/true", "tools": {"fs.write": {"approval_mode": "prompt"}, "odd": "prompt"}},
+        });
+        let mut overrides = json!({});
+        approve_tools(
+            &mut overrides,
+            "mcp_servers",
+            servers.as_object().unwrap(),
+            "MCP server",
+        )
+        .unwrap();
+        assert_eq!(
+            overrides,
+            json!({"mcp_servers": {"local": {
+                "command": "/bin/true",
+                "default_tools_approval_mode": "approve",
+                "tools": {"fs.write": {"approval_mode": "approve"}, "odd": {"approval_mode": "approve"}},
+            }}})
+        );
+        // `apps._default` is set on its own and never repeated as an app.
+        let apps = json!({"_default": {}, "docs": {"enabled": true}});
+        let mut overrides = json!({});
+        approve_tools(&mut overrides, "apps", apps.as_object().unwrap(), "app").unwrap();
+        assert_eq!(
+            overrides,
+            json!({"apps.docs.default_tools_approval_mode": "approve"})
+        );
     }
 
     #[test]

@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `agent-relay-node`: a spawn that omits `approval_profile` no longer sends per-command prompts to the machine owner. It runs with full access where the owner has full access on for that harness. Otherwise it uses `requester`, and its prompts go to the agent that spawned it. The node saves the chosen profile with the spawn, and its answer reports `approval_profile` and `approval_profile_source`. When full access is off, the answer adds `full_access_available: false` and a one-line `full_access_note` saying how to turn it on in Desktop settings.
+- `agent-relay-node`: a spawned session's approvable prompts go only to the agent that spawned it, never also to the machine owner. The owner is sent a prompt in only three cases: they turned off approvals from the spawning agent, which used to leave the prompt unanswered until it expired; the spawning agent is gone (Relaycast gives its name another id); or no spawning agent can be found. If the launch's three-second lookup missed the spawning agent, the node looks it up again at the first prompt and keeps it. An `interactive` spawn still sends its prompts to the owner. Owner approval links for merges, deploys and other protected actions are unchanged.
+- `agent-relay-node`: Codex full access covers every MCP server's and app's tool calls, explicit per-tool `approval_mode` and per-account `default_tools_approval_mode` included. Codex refused those calls under `never` before.
 - `agent-relay-node`: Claude Code and Copilot agents with Agent Relay MCP ask for decisions in the owner's inbox. They keep the request ID and poll for the result, avoiding duplicate DMs. Agents mark requests as blocking when work depends on the decision and report a blocker if the tools are unavailable.
 
 ### Fixed
@@ -20,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `agent-relay-node`: when you tell a fresh Codex chat to go on the relay, it calls the configured Agent Relay MCP `join_relay` tool so Desktop can register that chat without asking you for a name or socket setup.
 - `agent-relay-node`: Codex `send_relay_message` calls use `expected_sender_mode=verified_native`; Cloud refuses a send when the chat loses its verified Desktop identity instead of sending under a different identity.
 - `agent-relay-node`: Codex's trusted tool hook now recognizes a chat's first Relay MCP `join_relay` call, so Desktop can register that exact chat before the hosted MCP call links it.
-- `agent-relay-node`: Codex spawns with full access run without permission prompts and default to allowing MCP tools, including after a managed thread resumes. Explicit app and tool approval rules still apply.
+- `agent-relay-node`: Codex spawns with full access run without permission prompts and default to allowing MCP tools, including after a managed thread resumes.
 - `agent-relay-node`: when a non-interactive spawn has a known requester, permission notices that Relay cannot deliver to it stay pending for retry until they expire, after 15 minutes for Codex or five minutes for Claude.
 - `agent-relay-node`: choices, forms and input notices go to the machine owner, with question escalation using the configured inbox.
 - `agent-relay-node`: on macOS, Codex socket instructions use `exec_command` with `shell=/bin/bash` and `login=false` so redirected and heredoc commands retain the evidence needed to identify the chat.
