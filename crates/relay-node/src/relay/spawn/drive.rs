@@ -3,9 +3,13 @@
 //!
 //! The verified machine owner's direct messages can start native user turns.
 //! Choices, forms, input and local verification are sent to the owner. For
-//! non-interactive agent spawns with a known requester, permission prompts go
-//! to that requester when the owner's approval settings allow it. Unsent
-//! prompts stay pending until they can be sent or expire. The first valid
+//! non-interactive agent spawns, permission prompts go to the agent that
+//! spawned the session only, never also to the machine owner, while the
+//! owner's approval settings allow it (`Core::send_approval`). The owner is
+//! sent them only after turning approvals from the spawning agent off, or
+//! when the spawning agent is unknown or gone and the prompt would otherwise
+//! expire unanswered. Unsent prompts stay pending until they can be sent or
+//! expire. The first valid
 //! answer is recorded in the diagnostics log. With
 //! **Approvals from workspace leaders** on (`settings::leader_approvals`,
 //! off unless the machine owner turns it on), each listed workspace leader
@@ -359,6 +363,20 @@ fn plans() -> MutexGuard<'static, HashMap<String, (Instant, String)>> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+/// How often a spawned agent with no known spawning agent has it looked up
+/// again (`Core::with_recovered_requester`).
+pub(crate) const REQUESTER_LOOKUP_EVERY: Duration = Duration::from_secs(30);
+
+/// When each spawned agent's spawning agent was last looked up again, by
+/// Relaycast origin and agent id.
+fn requester_lookups() -> MutexGuard<'static, HashMap<String, Instant>> {
+    static LOOKUPS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    LOOKUPS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The diagnostics line recording who answered `reference` of `agent`.
 pub(crate) fn audit_line(
     harness: &str,
@@ -416,6 +434,12 @@ impl Core {
         if self.escalate_codex_question(registration, notice).await {
             return;
         }
+        // Its spawning agent, if the launch's lookup missed it.
+        let registration = &if notice.approvable {
+            self.with_recovered_requester(registration).await
+        } else {
+            registration.clone()
+        };
         let requester = notice
             .approvable
             .then(|| self.approving_requester(registration))
@@ -497,10 +521,24 @@ impl Core {
         planned
     }
 
-    /// Routes a permission prompt for an agent-spawned session to its
-    /// requester. A failed lookup or send leaves it pending for a retry
-    /// and eventual expiry. Interactive spawns, sessions without a known
-    /// requester, and requests for user input go to the verified owner.
+    /// Routes a permission prompt for an agent-spawned session. An
+    /// approvable prompt goes to the agent that spawned the session only,
+    /// never also to the machine owner. The owner is sent it only when the
+    /// owner asked for it, or when nobody else could answer and it would
+    /// otherwise expire as a silent denial:
+    ///
+    /// - an `interactive` spawn, or a session the owner took over;
+    /// - approvals from the spawning agent turned off by the owner
+    ///   (`spawn_requester_approvals`, or native input from it), or a core
+    ///   without an account, where the spawning agent may not answer;
+    /// - no known spawning agent (`with_recovered_requester` looked again);
+    /// - a spawning agent that is gone: Relaycast no longer gives its name
+    ///   its immutable id;
+    /// - a request that is not approvable (a choice, form, input or local
+    ///   verification), which the spawning agent may never answer.
+    ///
+    /// A failed lookup or send leaves it pending for a retry and eventual
+    /// expiry.
     pub(crate) async fn send_approval(
         &self,
         registration: &Registration,
@@ -510,22 +548,28 @@ impl Core {
         requester: Option<SpawnRequester>,
         approvable: bool,
     ) -> bool {
-        let recipient = if approvable && permission_requester(registration).is_some() {
-            let Some(requester) = requester else {
-                return false;
-            };
-            // A name can be reused. Only send to it while Relaycast still
-            // associates it with the requester's immutable id.
-            if self
-                .holds_name(registration, &requester.name, &requester.agent_id)
-                .await
-                != Some(true)
-            {
-                return false;
+        let spawner = approvable
+            .then(|| permission_requester(registration))
+            .flatten();
+        let recipient = match (spawner, requester) {
+            (Some(_), Some(requester)) => {
+                // A name can be reused. Only send to it while Relaycast still
+                // associates it with the requester's immutable id.
+                match self
+                    .holds_name(registration, &requester.name, &requester.agent_id)
+                    .await
+                {
+                    Some(true) => Some((requester.name, requester.agent_id)),
+                    // Not asked yet: send it again later.
+                    None => return false,
+                    // The spawning agent is gone: no one else could answer.
+                    Some(false) => self.verified_owner(registration).await,
+                }
             }
-            Some((requester.name, requester.agent_id))
-        } else {
-            self.verified_owner(registration).await
+            // The machine owner turned off approvals from the spawning
+            // agent (or this core has no account), so it may not answer.
+            (Some(_), None) => self.verified_owner(registration).await,
+            (None, _) => self.verified_owner(registration).await,
         };
         let Some((name, id)) = recipient else {
             return false;
@@ -852,6 +896,67 @@ impl Core {
             .into_iter()
             .filter(|leader| Self::leader_may_be(registration, &leader.agent_id))
             .collect()
+    }
+
+    /// `registration`, with its spawning agent looked up again when the
+    /// launch's lookup (`report_back::requester`, which waits at most
+    /// `REQUESTER_WAIT`) found none, and saved once found. Without it, its
+    /// prompts could only go to the machine owner. Asked at most once per
+    /// [`REQUESTER_LOOKUP_EVERY`] per agent; anything else, or a lookup
+    /// that finds none, is `registration` as it is.
+    pub(crate) async fn with_recovered_requester(
+        &self,
+        registration: &Registration,
+    ) -> Registration {
+        let Some(spawn) = registration.spawn.as_ref() else {
+            return registration.clone();
+        };
+        if spawn.requester.is_some()
+            || spawn.taken_over_at.is_some()
+            || spawn.approval_profile == Some(ApprovalProfile::Interactive)
+            || spawn.invocation_id.is_empty()
+        {
+            return registration.clone();
+        }
+        {
+            let key = format!("{}\n{}", registration.base_url, registration.agent_id);
+            let mut asked = requester_lookups();
+            asked.retain(|_, at| at.elapsed() < REQUESTER_LOOKUP_EVERY);
+            if asked.contains_key(&key) {
+                return registration.clone();
+            }
+            asked.insert(key, Instant::now());
+        }
+        let Some(workspace) = self.workspace().filter(|workspace| {
+            workspace.base_url == registration.base_url
+                && registration.workspace_key.as_ref() == Some(&workspace.key)
+        }) else {
+            return registration.clone();
+        };
+        let invocation_id = spawn.invocation_id.as_str();
+        let Some(asked) =
+            super::report_back::requester(&workspace, &self.config.app_data_dir, invocation_id)
+                .await
+                .filter(|asked| asked.requester.name != registration.name)
+        else {
+            return registration.clone();
+        };
+        let saved = self.store.update(|store| {
+            let current = store
+                .registrations
+                .iter_mut()
+                .find(|current| current.agent_id == registration.agent_id)?;
+            let spawn = current
+                .spawn
+                .as_mut()
+                .filter(|current| current.invocation_id == invocation_id)?;
+            if spawn.requester.is_none() {
+                spawn.requester = Some(asked.requester.clone());
+                spawn.launcher = asked.launcher.clone();
+            }
+            Some(current.clone())
+        });
+        saved.ok().flatten().unwrap_or_else(|| registration.clone())
     }
 
     /// The agent that spawned `registration`, when it may answer the

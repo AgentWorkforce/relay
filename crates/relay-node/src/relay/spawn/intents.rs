@@ -38,6 +38,13 @@ pub struct Intent {
         skip_serializing_if = "Option::is_none"
     )]
     pub approval_profile: Option<super::wire::ApprovalProfile>,
+    /// The caller omitted the profile and the node chose `approval_profile`.
+    #[serde(
+        rename = "approvalProfileDefaulted",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub approval_profile_defaulted: bool,
     /// The launch enabled Codex full access for this spawn. A cold resume
     /// reapplies that policy using this saved value and the worker's folder.
     #[serde(
@@ -185,6 +192,7 @@ impl Intent {
                 invocation_id: self.invocation_id.clone(),
                 harness: self.harness.name().to_string(),
                 approval_profile: self.approval_profile,
+                approval_profile_defaulted: self.approval_profile_defaulted,
                 codex_full_access: self.codex_full_access
                     || (self.harness == crate::relay::harness::codex::ID
                         && self.approval_profile == Some(super::wire::ApprovalProfile::FullAccess)),
@@ -512,6 +520,7 @@ pub(super) mod tests {
             name: name.into(),
             harness: claude::ID,
             approval_profile: None,
+            approval_profile_defaulted: false,
             codex_full_access: false,
             node_id: "node_desktop_1".into(),
             node_name: "test-desk-desktop".into(),

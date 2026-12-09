@@ -447,6 +447,7 @@ mod tests {
     mod owner_credit;
     mod owner_framing;
     mod owner_turns;
+    mod prompt_routing;
     mod release_inventory;
     mod report_back;
     mod requester_approvals;
@@ -691,6 +692,17 @@ mod tests {
             node_id: "node_desktop_1".into(),
             node_name: "test-desk-desktop".into(),
         }
+    }
+
+    /// `output` as a default spawn here answers it: a Codex spawn with no
+    /// profile asked for, run with full access (Codex's default).
+    fn by_default(output: serde_json::Value) -> serde_json::Value {
+        wire::with_approval_profile(
+            output,
+            Some(codex::ID),
+            None,
+            wire::ApprovalProfile::FullAccess,
+        )
     }
 
     fn request(name: &str) -> SpawnRequest {
@@ -994,7 +1006,11 @@ mod tests {
             result,
             wire::action_output(
                 "inv_w1_new",
-                wire::spawned_unconfirmed("w1", Some(&restarted.config.home), "transport_closed")
+                by_default(wire::spawned_unconfirmed(
+                    "w1",
+                    Some(&restarted.config.home),
+                    "transport_closed"
+                ))
             )
         );
         assert_eq!(spawner.launched.lock().unwrap().len(), 2);
@@ -1150,7 +1166,10 @@ mod tests {
         let answer = core.clone().answer_spawn(link, request("w1")).await;
         assert_eq!(
             answer,
-            wire::action_output("inv_w1", wire::spawned("w1", Some(&core.config.home)))
+            wire::action_output(
+                "inv_w1",
+                by_default(wire::spawned("w1", Some(&core.config.home)))
+            )
         );
         let frames = frames.await.unwrap();
         assert_eq!(frames[0]["type"], "agent.register");
@@ -1200,7 +1219,10 @@ mod tests {
         let again = core.clone().answer_spawn(link, request("w1")).await;
         assert_eq!(
             again,
-            wire::action_output("inv_w1", wire::spawned("w1", Some(&core.config.home)))
+            wire::action_output(
+                "inv_w1",
+                by_default(wire::spawned("w1", Some(&core.config.home)))
+            )
         );
         assert_eq!(spawner.launched.lock().unwrap().len(), 1);
 
@@ -1293,6 +1315,68 @@ mod tests {
             .spawn
             .as_ref()
             .is_some_and(|spawn| spawn.codex_full_access)));
+    }
+
+    // An omitted profile never sends prompts to the machine owner: full
+    // access where the owner has it on, else the spawning agent answers.
+    // The answer says which, and says once when full access is off.
+    #[tokio::test]
+    async fn an_omitted_profile_resolves_to_full_access_or_else_the_requester_and_says_so() {
+        let home = tempfile::tempdir().unwrap();
+        let spawner = Arc::new(FakeSpawner::default());
+        let core = core(home.path(), spawner.clone());
+        let saved = |name: &str| {
+            core.store.read(|store| {
+                store
+                    .registrations
+                    .iter()
+                    .find(|r| r.name == name)
+                    .and_then(|r| r.spawn.as_ref())
+                    .and_then(|spawn| spawn.approval_profile)
+            })
+        };
+
+        let (link, sent) = NodeLink::detached(node());
+        let frames = relaycast(link.clone(), sent);
+        let open = request("open");
+        assert_eq!(open.approval_profile, None);
+        let answer = core.clone().answer_spawn(link, open).await;
+        let _ = frames.await.unwrap();
+        assert_eq!(answer["output"]["ready"], true);
+        assert_eq!(answer["output"]["approval_profile"], "full_access");
+        assert_eq!(answer["output"]["approval_profile_source"], "node_default");
+        assert!(answer["output"].get("full_access_available").is_none());
+        assert!(spawner.launched.lock().unwrap()[0].full_access);
+        assert_eq!(saved("open"), Some(wire::ApprovalProfile::FullAccess));
+
+        core.store
+            .update(|store| store.spawn_full_access_codex = Some(false))
+            .unwrap();
+        let (link, sent) = NodeLink::detached(node());
+        let frames = relaycast(link.clone(), sent);
+        let answer = core.clone().answer_spawn(link, request("asks")).await;
+        let _ = frames.await.unwrap();
+        assert_eq!(answer["output"]["ready"], true);
+        assert_eq!(answer["output"]["approval_profile"], "requester");
+        assert_eq!(answer["output"]["approval_profile_source"], "node_default");
+        assert_eq!(answer["output"]["full_access_available"], false);
+        assert!(answer["output"]["full_access_note"]
+            .as_str()
+            .is_some_and(|note| note.contains("\"Codex: full access\"")
+                && note.contains("the agent that spawned it")));
+        assert!(!spawner.launched.lock().unwrap()[1].full_access);
+        assert_eq!(saved("asks"), Some(wire::ApprovalProfile::Requester));
+
+        // An explicit profile is kept as asked, with no note.
+        let (link, sent) = NodeLink::detached(node());
+        let frames = relaycast(link.clone(), sent);
+        let mut explicit = request("explicit");
+        explicit.approval_profile = Some(wire::ApprovalProfile::Requester);
+        let answer = core.clone().answer_spawn(link, explicit).await;
+        let _ = frames.await.unwrap();
+        assert_eq!(answer["output"]["approval_profile"], "requester");
+        assert_eq!(answer["output"]["approval_profile_source"], "requested");
+        assert!(answer["output"].get("full_access_note").is_none());
     }
 
     #[tokio::test]
@@ -1580,7 +1664,10 @@ mod tests {
         set_max(&core, 1);
         assert_eq!(
             spawn(&core, "w1").await,
-            wire::action_output("inv_w1", wire::spawned("w1", Some(&core.config.home)))
+            wire::action_output(
+                "inv_w1",
+                by_default(wire::spawned("w1", Some(&core.config.home)))
+            )
         );
         let refused = spawn(&core, "w2").await;
         assert_eq!(refused["error"], "spawn_capacity_exceeded");
@@ -1744,7 +1831,10 @@ mod tests {
         // its place takes a new spawn.
         assert_eq!(
             spawn(&core, "w2").await,
-            wire::action_output("inv_w2", wire::spawned("w2", Some(&core.config.home)))
+            wire::action_output(
+                "inv_w2",
+                by_default(wire::spawned("w2", Some(&core.config.home)))
+            )
         );
         // Seen running again, it holds a place again: over the maximum, so
         // new spawns are refused until one is released.
@@ -1886,6 +1976,7 @@ mod tests {
             name: name.into(),
             harness: codex::ID,
             approval_profile: None,
+            approval_profile_defaulted: false,
             codex_full_access: false,
             node_id: node().node_id,
             node_name: node().node_name,
@@ -2425,10 +2516,17 @@ mod tests {
         assert_eq!(core.settings()["spawn_node_name"], "");
         assert_eq!(core.spawn_settings().node_name, None);
         let settings = core
-            .set_settings(json!({"spawn_node_name": " studio-mac "}).as_object().unwrap())
+            .set_settings(
+                json!({"spawn_node_name": " studio-mac "})
+                    .as_object()
+                    .unwrap(),
+            )
             .unwrap();
         assert_eq!(settings["spawn_node_name"], "studio-mac");
-        assert_eq!(core.spawn_settings().node_name.as_deref(), Some("studio-mac"));
+        assert_eq!(
+            core.spawn_settings().node_name.as_deref(),
+            Some("studio-mac")
+        );
         core.store.read(|store| {
             assert_eq!(store.spawn_node_name.as_deref(), Some("studio-mac"));
         });
@@ -2529,7 +2627,10 @@ mod tests {
         let _frames = relaycast(link.clone(), sent);
         assert_eq!(
             core.clone().answer_spawn(link, request.clone()).await,
-            wire::action_output("inv_w1", wire::spawned("w1", Some(&core.config.home)))
+            wire::action_output(
+                "inv_w1",
+                by_default(wire::spawned("w1", Some(&core.config.home)))
+            )
         );
         assert_eq!(spawner.launched.lock().unwrap().len(), 1);
         assert_eq!(named(&core, "w1"), registration);

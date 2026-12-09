@@ -65,8 +65,11 @@ pub const WIRE_VERSION: u64 = 1;
 /// (`spawn:<id>`): one of the harnesses this core knows (`relay::harness`).
 pub use crate::relay::harness::HarnessId;
 
-/// How one spawn handles harness permission prompts. An absent profile keeps
-/// the node owner's existing per-harness setting for older callers. A
+/// How one spawn handles harness permission prompts. An absent profile is
+/// resolved by the node when it spawns (`ApprovalProfile::resolve`):
+/// `full_access` where the machine owner has full access on for the
+/// harness, otherwise `requester`, so an agent spawned by another agent
+/// never sends per-command prompts to the machine owner by default. A
 /// profile limits only the spawning agent: with **Approvals from workspace
 /// leaders** (`spawn_leader_approvals`) on, listed workspace leaders may
 /// approve or deny the session's approvable requests whatever the profile.
@@ -96,6 +99,64 @@ impl ApprovalProfile {
             _ => None,
         }
     }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Interactive => "interactive",
+            Self::Requester => "requester",
+            Self::FullAccess => "full_access",
+        }
+    }
+
+    /// The profile a spawn runs under: the one it asked for, else
+    /// `full_access` when the machine owner has full access on for its
+    /// harness (`full_access`), else `requester`. An omitted profile never
+    /// resolves to `interactive`: prompts of a spawned agent go to the agent
+    /// that spawned it, not to the machine owner, unless the owner asks for
+    /// them (`interactive`, or approvals from the spawning agent turned off).
+    pub fn resolve(requested: Option<Self>, full_access: bool) -> Self {
+        requested.unwrap_or(if full_access {
+            Self::FullAccess
+        } else {
+            Self::Requester
+        })
+    }
+}
+
+/// Adds to a spawn's answer the approval profile it runs under (`effective`)
+/// and whether the caller asked for it (`requested`) or the node chose it,
+/// and, when the node chose one without full access, says so with what
+/// turns it on: the spawned agent will ask the agent that spawned it before
+/// acting where its harness would ask.
+pub fn with_approval_profile(
+    mut output: Value,
+    harness: Option<HarnessId>,
+    requested: Option<ApprovalProfile>,
+    effective: ApprovalProfile,
+) -> Value {
+    output["approval_profile"] = json!(effective.name());
+    output["approval_profile_source"] = json!(if requested.is_some() {
+        "requested"
+    } else {
+        "node_default"
+    });
+    if let Some(harness) =
+        harness.filter(|_| requested.is_none() && effective != ApprovalProfile::FullAccess)
+    {
+        let label = harness.label();
+        let full_access_offered = harness.descriptor().full_access.is_some();
+        output["full_access_available"] = json!(false);
+        output["full_access_note"] = json!(if full_access_offered {
+            format!(
+                "Full access is off for {label} on this computer, so this agent's permission prompts go to the agent that spawned it. The machine owner can turn on \"{label}: full access\" once in Agent Relay Desktop settings (Spawning) to run spawned {label} agents without prompts."
+            )
+        } else {
+            format!(
+                "{label} has no full access mode on this computer, so this agent's permission prompts go to the agent that spawned it."
+            )
+        });
+    }
+    output
 }
 
 /// `POST /v1/nodes`: enrolls (or re-enrolls) this computer's spawn node.
@@ -588,8 +649,9 @@ pub struct SpawnRequest {
     /// The agent on this computer whose session the new agent starts as a
     /// copy of (`fork_from`), continuing its conversation.
     pub fork_from: Option<String>,
-    /// Per-spawn approval policy. `None` preserves the machine's configured
-    /// default for callers from before this field existed. It limits only
+    /// Per-spawn approval policy. `None` lets the node choose
+    /// (`ApprovalProfile::resolve`): full access where the machine owner has
+    /// it on for the harness, otherwise `requester`. It limits only
     /// the spawning agent: with `spawn_leader_approvals` on, workspace
     /// leaders may approve or deny under any profile, `interactive`
     /// included.

@@ -137,8 +137,11 @@ async fn restoring_lost_origin_requires_both_the_local_receipt_and_remote_identi
     let mut expected = row.spawn.take().unwrap();
     assert!(expected.codex_full_access);
     // This legacy receipt proves the spawn identity and folder, but does
-    // not record its access policy. Recovery must not infer full access.
+    // not record its access policy. Recovery must not infer full access,
+    // nor the approval profile the spawn ran under.
     expected.codex_full_access = false;
+    expected.approval_profile = None;
+    expected.approval_profile_defaulted = false;
     let scope = super::completions::Scope::workspace(&core.workspace().unwrap());
     let mut remote = json!({"id":"agent_w1","name":"w1",
         "metadata":{"fleet":{"node_id":node().node_id,"invocation_id":"inv_w1"}}});

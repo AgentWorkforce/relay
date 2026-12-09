@@ -43,7 +43,7 @@ pub const DESCRIPTOR: Descriptor = Descriptor {
     id: ID,
     label: "Codex",
     full_access: Some(FullAccess {
-        detail: "Full access lets spawned Codex run outside the sandbox and use tools without approval prompts. Off uses the workspace sandbox and allows remote approvals.",
+        detail: "Full access lets spawned Codex run outside the sandbox and use shell commands and MCP tools without approval prompts. Off uses the workspace sandbox, and its approval prompts go to the agent that spawned it.",
         default: true,
     }),
     billing: true,

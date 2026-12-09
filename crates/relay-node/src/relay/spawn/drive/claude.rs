@@ -214,6 +214,12 @@ impl Core {
         token: &Secret,
         notice: &requests::Notice,
     ) {
+        // Its spawning agent, if the launch's lookup missed it.
+        let registration = &if notice.approvable {
+            self.with_recovered_requester(registration).await
+        } else {
+            registration.clone()
+        };
         let requester = notice
             .approvable
             .then(|| self.approving_requester(registration))

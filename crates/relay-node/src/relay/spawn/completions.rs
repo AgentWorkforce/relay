@@ -240,11 +240,25 @@ fn digest(parts: &[&str]) -> String {
 pub(super) fn spawned_output(registration: &Registration) -> Value {
     let spawn = registration.spawn.as_ref();
     let directory = spawn.and_then(|spawn| spawn.worker_cwd.as_deref().map(Path::new));
-    match spawn.and_then(|spawn| spawn.task_unconfirmed.as_deref()) {
+    let mut output = match spawn.and_then(|spawn| spawn.task_unconfirmed.as_deref()) {
         Some(verification) => {
             wire::spawned_unconfirmed(&registration.name, directory, verification)
         }
         None => wire::spawned(&registration.name, directory),
+    };
+    // The profile the spawn runs under, as it was saved (absent on spawns
+    // saved by older cores), so a replay answers as the first answer did.
+    match spawn.and_then(|spawn| Some((spawn, spawn.approval_profile?))) {
+        Some((spawn, profile)) => {
+            let harness = HarnessId::from_name(&spawn.harness);
+            wire::with_approval_profile(
+                output,
+                harness,
+                (!spawn.approval_profile_defaulted).then_some(profile),
+                profile,
+            )
+        }
+        None => output,
     }
 }
 
