@@ -3,20 +3,26 @@ use crate::relay::{
     daemon::{Config, Core, Plugins},
     delivery::DeliveryTiming,
     paths::CorePaths,
-    peer::current_uid,
-    process::{FakeProcess, FakeProcesses},
+    peer::{current_uid, peer_credentials},
+    process::{FakeProcess, FakeProcesses, SystemProcesses},
     push::PushTiming,
     sessions::{CallerMiss, DiscoveredSession, SessionDirectory},
     setup::DirectDelivery,
     store::{GateEnrolment, LaunchGate, SessionKind, Target},
 };
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::{
+    io::Read,
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpSocket},
+    net::{TcpListener, TcpSocket, UnixListener},
+    process::{Child, Command},
     task::JoinHandle,
+    time::timeout,
 };
 
 const PID: i32 = 81;
@@ -25,6 +31,117 @@ const WORKER_ID: &str = "agent_fixture";
 const GATE_TOKEN: &str = "rg_fixture";
 const GRANT: &str = "/relay-node/v1/workloads/grant";
 const TOKEN: &str = "/oauth/workload/token";
+const PEER_FIXTURE: &str = "relay::outbound::workload::outbound_tests::workload_peer_child";
+const PEER_SOCKET: &str = "RELAY_WAG_TEST_SOCKET";
+const PEER_DEPTH: &str = "RELAY_WAG_TEST_DEPTH";
+const PEER_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[test]
+#[ignore = "started as a subprocess by the kernel peer test"]
+fn workload_peer_child() {
+    let Some(socket) = std::env::var_os(PEER_SOCKET) else {
+        return;
+    };
+    let depth: u8 = std::env::var(PEER_DEPTH).unwrap().parse().unwrap();
+    if depth == 0 {
+        let mut peer = std::os::unix::net::UnixStream::connect(socket).unwrap();
+        peer.set_read_timeout(Some(PEER_TIMEOUT * 2)).unwrap();
+        peer.read_exact(&mut [0]).unwrap();
+        return;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", PEER_FIXTURE, "--ignored"])
+        .env(PEER_DEPTH, (depth - 1).to_string())
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+fn start_peer(socket: &Path, depth: u8) -> Child {
+    Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", PEER_FIXTURE, "--ignored"])
+        .env(PEER_SOCKET, socket)
+        .env(PEER_DEPTH, depth.to_string())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn kernel_socket_peer_must_descend_from_the_recorded_spawn() {
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("peer.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let processes = SystemProcesses::default();
+    let mut anchor = start_peer(&socket, 2);
+    let anchor_pid = i32::try_from(anchor.id().unwrap()).unwrap();
+    let (mut descendant, _) = timeout(PEER_TIMEOUT, listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let descendant_peer = peer_credentials(&descendant).unwrap();
+    let descendant_pid = descendant_peer.pid.unwrap();
+    let original = SpawnedProcess::of(processes.process(anchor_pid).unwrap());
+    let intermediate = processes.process(descendant_pid).unwrap().parent;
+    assert_ne!(intermediate, anchor_pid);
+    assert_eq!(processes.process(intermediate).unwrap().parent, anchor_pid);
+    assert_eq!(descendant_peer.uid, current_uid());
+    assert!(process_owns_spawn(
+        &processes,
+        &original,
+        descendant_pid,
+        descendant_peer.uid
+    ));
+
+    let stale = SpawnedProcess {
+        start: original.start.wrapping_add(1),
+        ..original
+    };
+    assert!(!process_owns_spawn(
+        &processes,
+        &stale,
+        descendant_pid,
+        descendant_peer.uid
+    ));
+
+    drop(listener);
+    std::fs::remove_file(&socket).unwrap();
+    let replacement = UnixListener::bind(&socket).unwrap();
+    let mut outside = start_peer(&socket, 0);
+    let (mut sibling, _) = timeout(PEER_TIMEOUT, replacement.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let sibling_peer = peer_credentials(&sibling).unwrap();
+    let sibling_pid = sibling_peer.pid.unwrap();
+    assert_eq!(u32::try_from(sibling_pid).unwrap(), outside.id().unwrap());
+    assert_eq!(sibling_peer.uid, descendant_peer.uid);
+    assert!(!process_owns_spawn(
+        &processes,
+        &original,
+        sibling_pid,
+        sibling_peer.uid
+    ));
+
+    descendant.write_all(&[1]).await.unwrap();
+    sibling.write_all(&[1]).await.unwrap();
+    assert!(timeout(PEER_TIMEOUT, anchor.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+    assert!(timeout(PEER_TIMEOUT, outside.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+    assert!(!process_owns_spawn(
+        &processes,
+        &original,
+        descendant_pid,
+        descendant_peer.uid
+    ));
+}
 
 struct Sessions(Target);
 
@@ -292,8 +409,8 @@ async fn control_rejection_and_outage_do_not_fall_back_to_relaygate() {
     );
     assert_eq!(relaycast.connections.load(Ordering::Relaxed), 0);
 
-    // Check the counterfactual: the same registration can send with its gate
-    // token when the WAG pilot is disabled.
+    // Use HTTP to prove the fixture records a legacy gate send. The WAG cases
+    // count TCP accepts at the HTTPS origin, including an attempted TLS fallback.
     let (_legacy_temp, legacy) = fixture(&relaycast, unreachable, false);
     let sent = send(&legacy, request).await.unwrap();
     assert_eq!(sent["message_id"], "message-fixture");

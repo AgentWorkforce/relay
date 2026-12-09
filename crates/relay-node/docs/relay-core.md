@@ -1558,6 +1558,11 @@ spawn. This includes sends initiated from a reply hint that carries `reply_to`.
 Sending to a channel requires an existing membership. The send returns the
 membership refusal when the sender has yet to join.
 
+The Linux regression connects real Unix socket peers and checks their process
+ancestry, including a same-user process outside the spawn. Follow the
+[managed WAG qualification](workload-qualification.md) for the gate-only
+sandbox send, independent recipient readback and per-spawn revocation.
+
 ### Delegate approvals
 
 An owner can name, in Agent Relay Cloud, agents that relay their approval
