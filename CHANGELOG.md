@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `agent-relay-node`: your direct message to a Codex chat in the ChatGPT desktop app reaches that chat through its queue. ChatGPT's bundled Codex app server drains the queue but has no native window router; before, Relay could select native input and refuse the message when it found no window owner. A message already selected for native input still never changes to peer framing.
+
 - `agent-relay-node`: your direct messages from the Relay phone app reach a Claude Code chat in the Claude desktop app, or in another app or SDK host that owns Claude's input, through its inbox like other agents' messages. Before, Relay refused each one for good because that chat cannot take them as your own turns. A message already chosen for native input still never falls back to the inbox. (#2394)
 - `agent-relay-node`: when you tell a fresh Codex chat to go on the relay, it calls the configured Agent Relay MCP `join_relay` tool so Desktop can register that chat without asking you for a name or socket setup.
 - `agent-relay-node`: Codex `send_relay_message` calls use `expected_sender_mode=verified_native`; Cloud refuses a send when the chat loses its verified Desktop identity instead of sending under a different identity.

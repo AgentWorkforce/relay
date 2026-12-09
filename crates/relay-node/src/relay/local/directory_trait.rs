@@ -142,6 +142,20 @@ impl SessionDirectory for LocalSessions {
         Some(claude::host_owns_input(&*self.table, session))
     }
 
+    fn codex_app_host_owns_input(&self, target: &Target) -> Option<bool> {
+        if target.kind != SessionKind::Codex {
+            return None;
+        }
+        codex::processes::codex_app_executable(&*self.table, self.config.uid, &target.id)?;
+        // Older Codex app builds can still expose a native window owner. Its
+        // exact route takes precedence over the app server's queue route.
+        let owners = codex::ipc::open_threads(
+            &self.config.codex.ipc_socket,
+            std::slice::from_ref(&target.id),
+        );
+        Some(!owners.contains_key(&target.id))
+    }
+
     fn mobile_claude_idle(&self, target: &Target) -> Option<bool> {
         if target.kind != SessionKind::ClaudeTerminal {
             return None;

@@ -1113,14 +1113,23 @@ impl Core {
         }
     }
 
-    /// Whether this registration is a person's own Claude session whose
-    /// running host owns Claude's input (the Claude desktop app's Code chats,
-    /// an SDK host, a print or structured-pipe run), with no managed headless
-    /// channel. No owner route can reach such a session: the mobile plugin
-    /// cannot submit there (`claude_mobile_plugin::native_input_supported`),
-    /// and refusing would lose the owner's message for good. Unknown is
+    /// Whether this person's session has a verified host that owns input but
+    /// no native owner route. A fresh owner message takes its peer inbox route;
+    /// a previously pinned native message never changes framing. Unknown is
     /// never absent.
     pub(crate) async fn owner_route_absent(&self, registration: &Registration) -> bool {
+        if registration.target.kind == crate::relay::store::SessionKind::Codex
+            && registration.spawn.is_none()
+        {
+            let (directory, target) = (self.plugins.sessions.clone(), registration.target.clone());
+            return tokio::task::spawn_blocking(move || {
+                directory.codex_app_host_owns_input(&target)
+            })
+            .await
+            .ok()
+            .flatten()
+                == Some(true);
+        }
         if registration.target.kind != crate::relay::store::SessionKind::ClaudeTerminal
             || registration.spawn.is_some()
         {
