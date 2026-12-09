@@ -4,7 +4,7 @@ A thin operator console for an agent workforce: connect your agent tools with `r
 
 ## Install
 
-Requires Node.js 22 or newer.
+Requires Node.js 24.5.0 or newer.
 
 ```bash
 npm install -g agent-relay

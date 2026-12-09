@@ -2,7 +2,7 @@
   "name": "@agent-relay/config",
   "version": "18.21.0",
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=24.5.0"
   },
   "description": "Shared configuration schemas and loaders for Agent Relay",
   "type": "module",

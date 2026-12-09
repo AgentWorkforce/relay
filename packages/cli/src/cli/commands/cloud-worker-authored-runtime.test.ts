@@ -132,7 +132,9 @@ describe('isolated worker authored runtime', () => {
         expect(fs.realpathSync(target)).toBe(fs.realpathSync(SURFACE_ROOT));
         // Causal negative: exactly the materialized flow fails with the former
         // missing-dependency layout; do not substitute a classifier-only test.
-        fs.rmSync(target);
+        // Node.js 24.5.0 fs.rmSync throws ERR_FS_EISDIR on a symlink to a directory.
+        // unlinkSync removes the link entry and avoids that error.
+        fs.unlinkSync(target);
         const refused = spawnSync(process.execPath, [entry, 'flows', 'run', f.workflow, '--input', '{}'], {
           cwd: f.runDir,
           env: childEnv,

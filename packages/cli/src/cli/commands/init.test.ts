@@ -3461,7 +3461,9 @@ describe('relay init outside a project', () => {
       expect(errors.join('\n')).toContain('Relay home');
       expect(fs.readdirSync(relayHome)).toEqual(['cloud-auth.json']);
     } finally {
-      fs.rmSync(link, { force: true });
+      // Node.js 24.5.0 fs.rmSync throws ERR_FS_EISDIR on a symlink to a directory.
+      // unlinkSync removes the link entry and avoids that error.
+      fs.unlinkSync(link);
       fs.rmSync(userHome, { recursive: true, force: true });
     }
   });

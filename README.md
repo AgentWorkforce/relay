@@ -44,7 +44,7 @@ Define multi-step workflows in TypeScript with deterministic checks, required st
 
 ## Getting Started
 
-In a project folder, with Node.js 22 or newer:
+In a project folder, with Node.js 24.5.0 or newer:
 
 ```bash
 npx -y agent-relay init

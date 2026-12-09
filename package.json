@@ -103,7 +103,7 @@
     "zod": "^4.4.3"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=24.5.0"
   },
   "packageManager": "npm@10.5.1",
   "overrides": {

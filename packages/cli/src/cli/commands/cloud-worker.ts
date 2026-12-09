@@ -19,6 +19,7 @@ import {
 } from '@agent-relay/cloud';
 
 import { defaultExit } from '../lib/exit.js';
+import { MINIMUM_NODE_VERSION } from '../lib/node-version.js';
 import { prepareWorkerAuthoredRuntime } from '../lib/cloud-worker-authored-runtime.js';
 import {
   readWorkerEnrollmentToken,
@@ -120,15 +121,22 @@ export function buildWorkerRuntimeEnv(
     delete env.RELAYFILE_TOKEN;
   }
   if (payload.fileType === 'ts') {
-    const [major, minor] = process.versions.node.split('.').map(Number);
-    if (!process.versions.bun && (major! < 22 || (major === 22 && minor! < 12))) {
-      throw new Error('Authored worker assignments require Node.js 22.12 or newer, or Bun.');
+    if (!process.versions.bun && isBelowNodeFloor(process.versions.node)) {
+      throw new Error(
+        `Authored worker assignments require Node.js ${MINIMUM_NODE_VERSION} or newer, or Bun.`
+      );
     }
-    // Node 22.14 needs this opt-in to import .flow.ts. Keep it scoped to
-    // this assignment and inherited by the standalone Bun CLI's SDK Node child.
+    // TypeScript assignments import .flow.ts. Keep the strip-types opt-in scoped
+    // to this assignment and inherited by the standalone Bun CLI's SDK Node child.
     env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ''} --experimental-strip-types`.trim();
   }
   return env;
+}
+
+function isBelowNodeFloor(version: string): boolean {
+  const [major = 0, minor = 0] = version.split('.').map(Number);
+  const [requiredMajor = 0, requiredMinor = 0] = MINIMUM_NODE_VERSION.split('.').map(Number);
+  return major < requiredMajor || (major === requiredMajor && minor < requiredMinor);
 }
 
 function assertFreshWorkerAssignment(payload: WorkerWorkflowPayload): void {

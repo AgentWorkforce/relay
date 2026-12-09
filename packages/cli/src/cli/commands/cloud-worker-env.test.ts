@@ -44,3 +44,49 @@ describe('buildWorkerRuntimeEnv Relayfile settings', () => {
     expect(env.RELAY_API_KEY).toBe('rk_live_secret');
   });
 });
+
+describe('buildWorkerRuntimeEnv authored TypeScript Node floor', () => {
+  const authored = {
+    ...base,
+    fileType: 'ts' as const,
+    sourceFileType: 'ts' as const,
+    workflowFileName: 'example.ts',
+  };
+
+  function withRuntime(node: string, bun: string | undefined, run: () => void): void {
+    const versions = process.versions as unknown as Record<string, string | undefined>;
+    const previousNode = versions.node;
+    const hadBun = Object.prototype.hasOwnProperty.call(versions, 'bun');
+    const previousBun = versions.bun;
+    Object.defineProperty(versions, 'node', { value: node, configurable: true });
+    if (bun === undefined) {
+      delete versions.bun;
+    } else {
+      Object.defineProperty(versions, 'bun', { value: bun, configurable: true });
+    }
+    try {
+      run();
+    } finally {
+      Object.defineProperty(versions, 'node', { value: previousNode, configurable: true });
+      if (hadBun) Object.defineProperty(versions, 'bun', { value: previousBun, configurable: true });
+      else delete versions.bun;
+    }
+  }
+
+  it('rejects Node.js releases below 24.5.0', () => {
+    for (const version of ['22.14.0', '24.4.1']) {
+      withRuntime(version, undefined, () => {
+        expect(() => buildWorkerRuntimeEnv(authored, deps)).toThrow(/Node\.js 24\.5\.0 or newer, or Bun/);
+      });
+    }
+  });
+
+  it('accepts Node.js 24.5.0 and newer, and Bun on an older reported Node version', () => {
+    withRuntime('24.5.0', undefined, () => {
+      expect(buildWorkerRuntimeEnv(authored, deps).NODE_OPTIONS).toContain('--experimental-strip-types');
+    });
+    withRuntime('22.14.0', '1.3.14', () => {
+      expect(buildWorkerRuntimeEnv(authored, deps).NODE_OPTIONS).toContain('--experimental-strip-types');
+    });
+  });
+});

@@ -2,7 +2,7 @@
   "name": "@agent-relay/integration-prompts",
   "version": "18.21.0",
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=24.5.0"
   },
   "description": "Shared Relayfile integration writeback prompt builders for Agent Relay consumers.",
   "type": "module",

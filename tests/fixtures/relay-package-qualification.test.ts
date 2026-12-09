@@ -230,7 +230,7 @@ describe('Relay package qualification producer', () => {
     expect(normalized).toContain('workflow_dispatch:');
     expect(workflow).not.toMatch(/\n\s+push:/);
     expect(normalized).toContain('permissions: contents: read');
-    expect(normalized).toContain('node-version: 22.22.0');
+    expect(normalized).toContain('node-version: 24.23.0');
     expect(normalized).not.toContain('node-version: 22.14.0');
     expect(normalized).toContain('refs/heads/qualification/*');
     expect(normalized).toContain('test "${GITHUB_REPOSITORY}" = "AgentWorkforce/relay"');

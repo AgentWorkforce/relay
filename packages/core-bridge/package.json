@@ -2,7 +2,7 @@
   "name": "@agent-relay/core-bridge",
   "version": "18.21.0",
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=24.5.0"
   },
   "description": "Node client for the Agent Relay core's local bridge: connect, call, events, typed errors and spawn controls",
   "type": "module",

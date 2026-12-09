@@ -2,7 +2,7 @@
   "name": "@agent-relay/cloud",
   "version": "18.21.0",
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=24.5.0"
   },
   "description": "Cloud SDK for Agent Relay — auth, workflow execution, and provider connections",
   "type": "module",
