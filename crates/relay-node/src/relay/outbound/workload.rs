@@ -217,7 +217,10 @@ impl Outbound {
             .as_ref()
             .filter(|credential| is_node_key(credential.expose()))
             .ok_or_else(refused)?;
+        crate::relay::sdk_http::environment_is_safe().map_err(|_| unavailable())?;
+        let tls = crate::relay::websocket_tls::client_config();
         let client = Client::builder()
+            .use_preconfigured_tls((*tls).clone())
             .https_only(true)
             .timeout(Duration::from_secs(4))
             .redirect(reqwest::redirect::Policy::none())
