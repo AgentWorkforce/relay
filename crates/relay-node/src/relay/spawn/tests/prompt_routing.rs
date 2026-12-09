@@ -288,6 +288,20 @@ async fn a_spawn_saved_without_a_profile_never_gets_a_spawner_recovered() {
     const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3be712";
     let mut registration = missed(&f, "codex", THREAD);
     registration.spawn.as_mut().unwrap().approval_profile = None;
+    f.core
+        .store
+        .update(|store| {
+            store
+                .registrations
+                .iter_mut()
+                .find(|r| r.agent_id == registration.agent_id)
+                .unwrap()
+                .spawn
+                .as_mut()
+                .unwrap()
+                .approval_profile = None;
+        })
+        .unwrap();
     let notice = codex_request(THREAD, 1014);
     f.core
         .forward_to_owner(&registration, &f.token(), &notice)

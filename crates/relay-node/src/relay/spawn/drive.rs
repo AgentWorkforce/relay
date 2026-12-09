@@ -1003,11 +1003,11 @@ impl Core {
                 waiting: HashMap::new(),
             });
             lookup.touched = now;
-            lookup.waiting.retain(|_, first| first.elapsed() < PLAN_KEPT);
-            lookup.waiting.entry(reference.to_string()).or_insert(now);
             if lookup.none_recorded {
                 return Some(current);
             }
+            lookup.waiting.retain(|_, first| first.elapsed() < PLAN_KEPT);
+            lookup.waiting.entry(reference.to_string()).or_insert(now);
             if lookup
                 .last
                 .is_some_and(|last| last.elapsed() < REQUESTER_LOOKUP_EVERY)
@@ -1043,11 +1043,13 @@ impl Core {
                 }
                 return Some(current);
             }
+            // Its entry gone means another prompt's lookup saved the
+            // requester meanwhile: the next try takes it.
             super::report_back::Lookup::Failed => {
                 let lookups = requester_lookups();
                 return lookups
                     .get(&key)
-                    .is_none_or(|lookup| spent(lookup))
+                    .is_some_and(|lookup| spent(lookup))
                     .then_some(current);
             }
         };
@@ -1079,7 +1081,7 @@ impl Core {
                 let lookups = requester_lookups();
                 lookups
                     .get(&key)
-                    .is_none_or(|lookup| spent(lookup))
+                    .is_some_and(|lookup| spent(lookup))
                     .then_some(current)
             }
         }
