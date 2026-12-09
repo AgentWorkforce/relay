@@ -1414,7 +1414,10 @@ fn route(
         };
     }
     match (method, segments.as_slice()) {
-        ("GET", ["v1", "actions", "spawn", "invocations", id]) if workspace_key => {
+        ("GET", ["v1", "actions", "spawn", "invocations", _]) if !workspace_key => {
+            error(401, "unauthorized")
+        }
+        ("GET", ["v1", "actions", "spawn", "invocations", id]) => {
             match shared.world.invocations.get(*id) {
                 Some(data) => ok(data.clone()),
                 None => error(404, "not_found"),

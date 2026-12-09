@@ -47,7 +47,7 @@ pub const DESCRIPTOR: Descriptor = Descriptor {
     id: ID,
     label: "Claude",
     full_access: Some(FullAccess {
-        detail: "Spawned Claude runs with --dangerously-skip-permissions. Off lets it edit files; anything else that would ask goes to the agent that spawned it.",
+        detail: "Spawned Claude runs with --dangerously-skip-permissions. Off lets it edit files; anything else that would ask goes to the agent that spawned it, or to you if that agent cannot answer it.",
         default: true,
     }),
     billing: true,

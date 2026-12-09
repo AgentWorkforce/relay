@@ -209,6 +209,16 @@ impl Completion {
             .map(str::to_owned)
     }
 
+    /// The approval profile the receipt's answer says the spawn runs under,
+    /// and whether the node chose it; absent on receipts from older cores.
+    pub(super) fn approval_profile(&self) -> Option<(wire::ApprovalProfile, bool)> {
+        let profile = wire::ApprovalProfile::from_name(self.output["approval_profile"].as_str()?)?;
+        Some((
+            profile,
+            self.output["approval_profile_source"] == "node_default",
+        ))
+    }
+
     pub(super) fn confirms(&self, name: &str, harness: HarnessId) -> bool {
         self.error.is_none() && self.name == name && self.harness == harness
     }

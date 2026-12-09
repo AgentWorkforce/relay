@@ -189,8 +189,9 @@ async fn a_second_prompt_in_the_same_tick_also_goes_to_the_spawner() {
     assert!(codex_drive::unforwarded(THREAD).is_empty());
 }
 
-// A lookup that fails may succeed later: the prompt waits instead of going
-// to the owner, and goes to the owner only after the grace period.
+// A lookup that fails may succeed later: each prompt waits instead of going
+// to the owner, and goes to the owner only after its own grace period. Two
+// prompts held together both get there; a later one gets a grace of its own.
 #[tokio::test]
 async fn a_failed_lookup_waits_and_only_then_falls_back_to_the_owner() {
     let f = fixture().await;
@@ -199,29 +200,31 @@ async fn a_failed_lookup_waits_and_only_then_falls_back_to_the_owner() {
     let registration = missed(&f, "codex", THREAD);
     let lookup = "GET /v1/actions/spawn/invocations/inv_c1";
     f.server.set_api_error(lookup, Some((503, "unavailable")));
-    let notice = codex_request(THREAD, 1009);
-    f.core
-        .forward_to_owner(&registration, &f.token(), &notice)
-        .await;
+    let first = codex_request(THREAD, 1009);
+    let second = codex_request(THREAD, 1013);
+    for notice in [&first, &second] {
+        f.core
+            .forward_to_owner(&registration, &f.token(), notice)
+            .await;
+    }
     assert_eq!(recipients(&f.approval_dms()), Vec::<String>::new());
-    assert_eq!(codex_drive::unforwarded(THREAD).len(), 1);
-    // Asked again within the throttle: still waiting, not the owner's.
-    f.core
-        .forward_to_owner(&registration, &f.token(), &notice)
-        .await;
-    assert!(f.approval_dms().is_empty());
+    assert_eq!(codex_drive::unforwarded(THREAD).len(), 2);
     tokio::time::sleep(crate::relay::spawn::drive::REQUESTER_LOOKUP_GRACE).await;
-    f.core
-        .forward_to_owner(&registration, &f.token(), &notice)
-        .await;
-    assert_eq!(recipients(&f.approval_dms()), vec![f.owner.name.clone()]);
+    for notice in [&first, &second] {
+        f.core
+            .forward_to_owner(&registration, &f.token(), notice)
+            .await;
+    }
+    assert_eq!(
+        recipients(&f.approval_dms()),
+        vec![f.owner.name.clone(), f.owner.name.clone()]
+    );
     assert!(codex_drive::unforwarded(THREAD).is_empty());
-    // A later prompt gets a grace period of its own, not the spent one.
     let later = codex_request(THREAD, 1012);
     f.core
         .forward_to_owner(&registration, &f.token(), &later)
         .await;
-    assert_eq!(recipients(&f.approval_dms()), vec![f.owner.name.clone()]);
+    assert_eq!(f.approval_dms().len(), 2);
     assert_eq!(codex_drive::unforwarded(THREAD).len(), 1);
 }
 
