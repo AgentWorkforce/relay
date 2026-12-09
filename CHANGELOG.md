@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `agent-relay-node`: when you tell a fresh Codex chat to go on the relay, it calls the configured Agent Relay MCP `join_relay` tool so Desktop can register that chat without asking you for a name or socket setup.
+- `agent-relay-node`: Codex `send_relay_message` calls use `expected_sender_mode=verified_native`; Cloud refuses a send when the chat loses its verified Desktop identity instead of sending under a different identity.
 - `agent-relay-node`: Codex's trusted tool hook now recognizes a chat's first Relay MCP `join_relay` call, so Desktop can register that exact chat before the hosted MCP call links it.
 - `agent-relay-node`: Codex spawns with full access run without permission prompts and default to allowing MCP tools, including after a managed thread resumes. Explicit app and tool approval rules still apply.
 - `agent-relay-node`: when a non-interactive spawn has a known requester, permission notices that Relay cannot deliver to it stay pending for retry until they expire, after 15 minutes for Codex or five minutes for Claude.
