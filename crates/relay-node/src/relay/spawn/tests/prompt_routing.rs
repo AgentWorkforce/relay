@@ -90,23 +90,7 @@ async fn a_spawner_the_launch_missed_is_looked_up_again_and_kept() {
     let f = fixture().await;
     f.set(None, None, None);
     const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3be705";
-    let mut registration = f.spawned("codex", THREAD);
-    registration.spawn.as_mut().unwrap().requester = None;
-    f.core
-        .store
-        .update(|store| {
-            let saved = store
-                .registrations
-                .iter_mut()
-                .find(|r| r.agent_id == registration.agent_id)
-                .unwrap();
-            saved.spawn.as_mut().unwrap().requester = None;
-        })
-        .unwrap();
-    f.server.set_invocation(
-        "inv_c1",
-        Some(json!({"id": "inv_c1", "caller_name": f.requester.name, "caller_id": f.requester.id})),
-    );
+    let registration = missed(&f, "codex", THREAD);
     let notice = codex_request(THREAD, 1005);
     f.core
         .forward_to_owner(&registration, &f.token(), &notice)
@@ -151,7 +135,9 @@ async fn a_prompt_with_no_spawner_to_be_found_goes_to_the_owner() {
 /// spawning agent: saved with none, and Relaycast now able to say who.
 fn missed(f: &super::leader_approvals::Fixture, harness: &str, session: &str) -> Registration {
     let mut registration = f.spawned(harness, session);
+    // Saved by this core with the profile it resolved.
     registration.spawn.as_mut().unwrap().requester = None;
+    registration.spawn.as_mut().unwrap().approval_profile = Some(ApprovalProfile::Requester);
     f.core
         .store
         .update(|store| {
@@ -161,6 +147,7 @@ fn missed(f: &super::leader_approvals::Fixture, harness: &str, session: &str) ->
                 .find(|r| r.agent_id == registration.agent_id)
                 .unwrap();
             saved.spawn.as_mut().unwrap().requester = None;
+            saved.spawn.as_mut().unwrap().approval_profile = Some(ApprovalProfile::Requester);
         })
         .unwrap();
     f.server.set_invocation(
@@ -281,6 +268,27 @@ async fn no_lookup_is_made_where_the_spawner_could_not_answer() {
     const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3be711";
     let registration = missed(&f, "codex", THREAD);
     let notice = codex_request(THREAD, 1011);
+    f.core
+        .forward_to_owner(&registration, &f.token(), &notice)
+        .await;
+    assert_eq!(recipients(&f.approval_dms()), vec![f.owner.name.clone()]);
+    assert!(f
+        .server
+        .calls("GET", "/v1/actions/spawn/invocations/inv_c1")
+        .is_empty());
+}
+
+// A spawn saved without a profile (by an older core, or restored from an
+// older receipt, which may have been `interactive`) never has its spawning
+// agent looked up: its prompts stay the machine owner's, as before.
+#[tokio::test]
+async fn a_spawn_saved_without_a_profile_never_gets_a_spawner_recovered() {
+    let f = fixture().await;
+    f.set(None, None, None);
+    const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3be712";
+    let mut registration = missed(&f, "codex", THREAD);
+    registration.spawn.as_mut().unwrap().approval_profile = None;
+    let notice = codex_request(THREAD, 1014);
     f.core
         .forward_to_owner(&registration, &f.token(), &notice)
         .await;

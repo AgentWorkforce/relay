@@ -702,6 +702,7 @@ mod tests {
             Some(codex::ID),
             None,
             wire::ApprovalProfile::FullAccess,
+            false,
         )
     }
 
@@ -1361,11 +1362,12 @@ mod tests {
         assert_eq!(answer["output"]["approval_profile"], "requester");
         assert_eq!(answer["output"]["approval_profile_source"], "node_default");
         assert_eq!(answer["output"]["full_access_available"], false);
-        assert_eq!(answer["output"]["prompts_to"], "spawning_agent");
+        // This core has no account, so no spawning agent may answer here.
+        assert_eq!(answer["output"]["prompts_to"], "machine_owner");
         assert!(answer["output"]["full_access_note"]
             .as_str()
             .is_some_and(|note| note.contains("\"Codex: full access\"")
-                && note.contains("the agent that spawned it")));
+                && note.contains("go to the machine owner")));
         assert!(!spawner.launched.lock().unwrap()[1].full_access);
         assert_eq!(saved("asks"), Some(wire::ApprovalProfile::Requester));
 

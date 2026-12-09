@@ -960,9 +960,16 @@ impl Core {
         let Some(spawn) = current.spawn.as_ref() else {
             return Some(current);
         };
+        // Only a spawn saved with a non-interactive profile: every spawn
+        // this core makes saves one, so none is an older or unknown policy
+        // (an `interactive` spawn restored from an older receipt, say), whose
+        // prompts stay the owner's as before.
         if spawn.requester.is_some()
             || spawn.taken_over_at.is_some()
-            || spawn.approval_profile == Some(ApprovalProfile::Interactive)
+            || !matches!(
+                spawn.approval_profile,
+                Some(ApprovalProfile::Requester | ApprovalProfile::FullAccess)
+            )
             || spawn.invocation_id.is_empty()
             || self.plugins.account.is_none()
         {
@@ -996,6 +1003,7 @@ impl Core {
                 waiting: HashMap::new(),
             });
             lookup.touched = now;
+            lookup.waiting.retain(|_, first| first.elapsed() < PLAN_KEPT);
             lookup.waiting.entry(reference.to_string()).or_insert(now);
             if lookup.none_recorded {
                 return Some(current);
@@ -1065,12 +1073,14 @@ impl Core {
                 Some(saved)
             }
             // Not saved, so its reply could not be matched to it: send it
-            // only once the requester is kept, on a later try.
+            // only once the requester is kept, on a later try, or to the
+            // owner once this prompt's grace is spent.
             Ok(None) | Err(_) => {
-                if let Some(lookup) = requester_lookups().get_mut(&key) {
-                    lookup.last = None;
-                }
-                None
+                let lookups = requester_lookups();
+                lookups
+                    .get(&key)
+                    .is_none_or(|lookup| spent(lookup))
+                    .then_some(current)
             }
         }
     }
@@ -1096,6 +1106,17 @@ impl Core {
             return None;
         }
         permission_requester(registration).cloned()
+    }
+
+    /// Whether an agent that spawned a session here may answer its
+    /// permission and approval requests now: a build with an account, and
+    /// approvals from the spawning agent (and native input from it) on.
+    pub(crate) fn spawner_answers(&self) -> bool {
+        let development = self.development();
+        self.plugins.account.is_some()
+            && self
+                .store
+                .read(|store| super::settings::requester_approvals(store, development))
     }
 
     /// Whether `reference` is one of `registration`'s open requests, and

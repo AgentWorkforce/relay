@@ -247,7 +247,9 @@ fn digest(parts: &[&str]) -> String {
 /// restart, could not rule out).
 /// The answer to the spawn, with the working folder the registration
 /// recorded (none on a record from before it was kept).
-pub(super) fn spawned_output(registration: &Registration) -> Value {
+/// `spawner_answers`: whether a spawning agent may answer prompts here now
+/// (`Core::spawner_answers`), for where the answer says prompts go.
+pub(super) fn spawned_output(registration: &Registration, spawner_answers: bool) -> Value {
     let spawn = registration.spawn.as_ref();
     let directory = spawn.and_then(|spawn| spawn.worker_cwd.as_deref().map(Path::new));
     let mut output = match spawn.and_then(|spawn| spawn.task_unconfirmed.as_deref()) {
@@ -266,6 +268,7 @@ pub(super) fn spawned_output(registration: &Registration) -> Value {
                 harness,
                 (!spawn.approval_profile_defaulted).then_some(profile),
                 profile,
+                spawner_answers,
             )
         }
         None => output,
@@ -297,7 +300,7 @@ impl Core {
             .save(
                 &self.config.app_data_dir,
                 &request,
-                spawned_output(registration),
+                spawned_output(registration, self.spawner_answers()),
             )?
             .replay(&request)
             .map_err(|_| invalid())?;
