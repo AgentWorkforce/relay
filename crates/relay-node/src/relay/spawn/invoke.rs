@@ -178,7 +178,7 @@ impl Core {
                 .into());
             }
             let _ = self.preserve_spawn_completion(&saved);
-            return Ok(completions::spawned_output(&saved));
+            return Ok(completions::spawned_output(&saved, self.spawner_answers()));
         }
         let result = match self
             .spawn_agent_once(link, request, launch_credential)
@@ -641,7 +641,7 @@ impl Core {
             ),
         );
         self.request_drain(&request.name);
-        Ok(completions::spawned_output(&registration))
+        Ok(completions::spawned_output(&registration, self.spawner_answers()))
     }
 }
 

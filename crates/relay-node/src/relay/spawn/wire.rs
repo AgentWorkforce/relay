@@ -142,6 +142,7 @@ pub fn with_approval_profile(
     harness: Option<HarnessId>,
     requested: Option<ApprovalProfile>,
     effective: ApprovalProfile,
+    spawner_answers: bool,
 ) -> Value {
     output["approval_profile"] = json!(effective.name());
     output["approval_profile_source"] = json!(if requested.is_some() {
@@ -150,9 +151,10 @@ pub fn with_approval_profile(
         "node_default"
     });
     // Where the agent's approvable prompts go without full access: the
-    // machine owner for `interactive`; else the spawning agent for the
-    // harnesses that send them over Relay (Codex, Claude), while approvals
-    // from it are on; the other harnesses refuse, or cannot be asked, what
+    // machine owner for `interactive`; else, for the harnesses that send them
+    // over Relay (Codex, Claude), the spawning agent while it may answer them
+    // here (`spawner_answers`: approvals from it on, and an account), or the
+    // machine owner; the other harnesses refuse, or cannot be asked, what
     // would ask.
     let routed = harness.is_some_and(|harness| {
         harness == crate::relay::harness::codex::ID || harness == crate::relay::harness::claude::ID
@@ -160,7 +162,8 @@ pub fn with_approval_profile(
     if effective != ApprovalProfile::FullAccess {
         output["prompts_to"] = json!(match effective {
             ApprovalProfile::Interactive => "machine_owner",
-            _ if routed => "spawning_agent",
+            _ if routed && spawner_answers => "spawning_agent",
+            _ if routed => "machine_owner",
             _ => "refused",
         });
     }
@@ -169,8 +172,10 @@ pub fn with_approval_profile(
     {
         let label = harness.label();
         let full_access_offered = harness.descriptor().full_access.is_some();
-        let without = if routed {
-            "this agent's permission prompts go to the agent that spawned it, unless the machine owner turned approvals from spawning agents off"
+        let without = if routed && spawner_answers {
+            "this agent's permission prompts go to the agent that spawned it, unless the machine owner turns approvals from spawning agents off"
+        } else if routed {
+            "this agent's permission prompts go to the machine owner, as approvals from spawning agents are off here"
         } else {
             "actions this agent's harness would ask about are refused or cannot be answered remotely"
         };
@@ -974,6 +979,31 @@ mod tests {
         assert_eq!(frame["max_agents"], 8);
         assert_eq!(frame["tags"], json!([]));
         assert_eq!(frame["repo_keys"], json!(["AgentWorkforce/relay-desktop"]));
+    }
+
+    // Where an answer says prompts go follows what this node will do now:
+    // the spawning agent only while it may answer them here.
+    #[test]
+    fn an_answer_says_where_prompts_go_without_full_access() {
+        use crate::relay::harness::{codex, opencode};
+        let answer = |harness, requested, effective, spawner| {
+            with_approval_profile(json!({}), Some(harness), requested, effective, spawner)
+        };
+        let full = answer(codex::ID, None, ApprovalProfile::FullAccess, true);
+        assert!(full.get("prompts_to").is_none());
+        assert_eq!(full["approval_profile_source"], "node_default");
+        let routed = answer(codex::ID, None, ApprovalProfile::Requester, true);
+        assert_eq!(routed["prompts_to"], "spawning_agent");
+        assert_eq!(routed["full_access_available"], false);
+        let off = answer(codex::ID, None, ApprovalProfile::Requester, false);
+        assert_eq!(off["prompts_to"], "machine_owner");
+        assert!(off["full_access_note"].as_str().unwrap().contains("go to the machine owner"));
+        let refused = answer(opencode::ID, None, ApprovalProfile::Requester, true);
+        assert_eq!(refused["prompts_to"], "refused");
+        let asked = answer(codex::ID, Some(ApprovalProfile::Interactive), ApprovalProfile::Interactive, true);
+        assert_eq!(asked["prompts_to"], "machine_owner");
+        assert_eq!(asked["approval_profile_source"], "requested");
+        assert!(asked.get("full_access_note").is_none());
     }
 
     #[test]
