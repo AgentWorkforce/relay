@@ -586,36 +586,37 @@ impl CodexSocketCommands {
 }
 
 /// What a Codex session is told as it starts (Agent Relay's Codex
-/// SessionStart hook): who it is on the relay, the exact commands that
-/// list agents and send a DM through this computer's session socket, and
-/// never to send another way. Without it, a fresh Codex asked to message an
-/// agent knew no local route until a relayed message showed one, and
-/// reached for the account-level "Agent Relay in ChatGPT" connector, which
-/// sends as the person's Cloud account into another workspace.
+/// SessionStart hook): join and message through this computer's hosted MCP
+/// server, with the session socket available to older clients that do not
+/// expose those tools. The separate account-level "Agent Relay in ChatGPT"
+/// connector sends as the person's Cloud account into another workspace.
 /// `identity` is the name and address, or `None` for a session that is
 /// being put on the relay and has no name yet.
 pub fn codex_preamble(identity: Option<(&str, &str)>, commands: &CodexSocketCommands) -> String {
     let head = match identity {
         Some((name, address)) => format!(
-            "This session is on Agent Relay as @{} ({}).",
+            "This session is on Agent Relay as @{} ({}). Use this computer's agent-relay MCP tools for Relay messages.",
             argument(name),
             argument(address)
         ),
-        None => format!(
-            "This session is joining Agent Relay on this computer; {} names it once it has joined. \
-             Until then a send is refused as not on the relay: wait a few seconds and run the same \
-             command again, never another way.",
-            commands.whoami
-        ),
+        None => "This Codex chat is not on Agent Relay yet. When the person asks to 'go on the relay' \
+                 or join, call this computer's agent-relay MCP join_relay with no arguments. Its trusted \
+                 PreToolUse hook registers and syncs this exact active chat before the hosted MCP call \
+                 links it. Do not ask for a name or check the local socket before joining. If the call \
+                 is refused, report its reason instead of trying another Relay connection."
+            .to_owned(),
     };
     let text = format!(
-        "{head} Reach other agents only through this computer's Agent Relay session socket, with \
-         these commands (Agent Relay's sandbox rules let them run without asking): list agents \
-         with {agents}; send a DM with {send} (the body is the message; --address <address> in \
-         place of --to <name> names an agent by its address, and --reply-to <message id> answers \
-         beneath a message). {QUOTING_RULE} {ROUTE_RULE}",
+        "{head} For agent discovery, messages and inbox access, use the agent-relay MCP \
+         list_relay_agents, send_relay_message and check_relay_inbox tools. If those tools are \
+         absent in an older Codex client, the local session socket can list agents with {agents} \
+         and send a DM with {send} (the body is the message; --address <address> in place of \
+         --to <name> names an agent by its address, and --reply-to <message id> answers beneath \
+         a message). The socket's {whoami} reports this chat's name only after it joins. \
+         {QUOTING_RULE} {ROUTE_RULE}",
         agents = commands.agents,
         send = commands.send,
+        whoami = commands.whoami,
     );
     let text = if cfg!(target_os = "macos") {
         format!("{text} {CODEX_MACOS_SHELL_RULE}")
@@ -822,19 +823,19 @@ mod tests {
                 "{command}"
             );
         }
-        // And the preamble names these commands and no other way to run
-        // one: the list and send commands, and, while the session has no
-        // name yet, the one that names it.
+        // Hosted MCP takes priority; the socket commands remain available
+        // only for older clients without those tools.
         let text = codex_preamble(Some(("codex-api", "codex-api@mac")), &commands);
+        assert!(text.contains("agent-relay MCP tools"), "{text}");
         assert!(text.contains(&commands.agents), "{text}");
         assert!(text.contains(&commands.send), "{text}");
         assert!(!text.contains("socket-request"), "{text}");
         assert!(!text.contains("curl"), "{text}");
         let joining = codex_preamble(None, &commands);
+        assert!(joining.contains("MCP join_relay with no arguments"));
+        assert!(joining.contains("Do not ask for a name or check the local socket before joining"));
         assert!(joining.contains(&commands.whoami));
-        // A send before the session is registered is refused; it retries
-        // the same way rather than reaching for another connector.
-        assert!(joining.contains("run the same command again, never another way"));
+        assert!(joining.contains("report its reason instead of trying another Relay connection"));
         assert!(!joining.contains("socket-request"));
         // The send shape takes a reply or an address the same way, still
         // inside the `send` rule.
@@ -900,15 +901,16 @@ mod tests {
         assert!(!QUOTING_RULE.contains("double quotes instead"));
     }
 
-    // A fresh Codex asked to DM an agent used the "Agent Relay in ChatGPT"
-    // connector until a relayed message had shown it the local route.
+    // A fresh Codex must use the native hosted MCP server rather than the
+    // account-level ChatGPT connector or the socket as its first route.
     #[test]
-    fn a_codex_session_is_told_who_it_is_and_its_local_route_as_it_starts() {
+    fn a_codex_session_is_told_who_it_is_and_its_mcp_route_as_it_starts() {
         let commands = codex_commands();
         let text = codex_preamble(Some(("codex-api", "codex-api@mac")), &commands);
         assert!(text.starts_with("This session is on Agent Relay as @codex-api (codex-api@mac)."));
-        assert!(text.contains(&format!("list agents with {};", commands.agents)));
-        assert!(text.contains(&format!("send a DM with {} ", commands.send)));
+        assert!(text.contains("use the agent-relay MCP list_relay_agents, send_relay_message and check_relay_inbox tools"));
+        assert!(text.contains(&commands.agents));
+        assert!(text.contains(&commands.send));
         assert!(text.contains(ROUTE_RULE), "{text}");
         assert!(text.contains("Agent Relay in ChatGPT"));
         assert!(text.ends_with(NORM));
@@ -916,13 +918,10 @@ mod tests {
             !text.contains("curl"),
             "Codex's sandbox allows only the probe"
         );
-        assert!(!text.contains("send_relay_message"));
-
         let joining = codex_preamble(None, &commands);
-        assert!(joining.starts_with(&format!(
-            "This session is joining Agent Relay on this computer; {} names it",
-            commands.whoami
-        )));
+        assert!(joining.starts_with("This Codex chat is not on Agent Relay yet."));
+        assert!(joining.contains("MCP join_relay with no arguments"));
+        assert!(joining.contains("Do not ask for a name or check the local socket before joining"));
         assert!(joining.contains(ROUTE_RULE));
     }
 
