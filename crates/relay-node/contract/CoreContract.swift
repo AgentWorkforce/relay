@@ -4993,10 +4993,12 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
     public let spawnRepositories: [String]?
     /// The agent that spawned a session may answer its permission and
     /// approval requests by direct message, as the machine owner may; the
-    /// first answer counts. While it is on, those requests go to the
-    /// spawning agent only, not also to the machine owner, unless the
-    /// spawning agent is gone or unknown. Turned off, they go to the machine
-    /// owner instead. Needs `spawn_native_input`. On unless the machine owner
+    /// first answer counts. While it is on, a non-interactive spawn's
+    /// approvable requests are sent to the spawning agent only, not also to
+    /// the machine owner, unless the spawning agent is gone or Relaycast
+    /// records none, or lookups of it keep failing. Turned off, they go to
+    /// the machine owner instead. `interactive` spawns, and choices, forms,
+    /// input and local verification, always go to the machine owner. Needs `spawn_native_input`. On unless the machine owner
     /// turns it off. Absent in older cores.
     public let spawnRequesterApprovals: Bool?
     /// Whether this computer's spawn node advertises how much of each

@@ -50,6 +50,15 @@ pub const FORK_CAPABILITY: &str = "relay:spawn-fork:v1";
 /// Older nodes ignore that input, so callers must find this marker before
 /// sending an explicit policy. The marker grants no approval authority.
 pub const APPROVAL_PROFILE_CAPABILITY: &str = "relay:spawn-approval-profile:v1";
+/// This node resolves an omitted `approval_profile` itself
+/// (`ApprovalProfile::resolve`): `full_access` where its owner has full access
+/// on for the harness (`metadata.configured.full_access`), else `requester`,
+/// with approvable prompts sent to the spawning agent and not to the machine
+/// owner. Its spawn answers carry `approval_profile`,
+/// `approval_profile_source` and, without full access, `prompts_to`. Callers
+/// describe an omitted profile only for nodes that advertise this; older
+/// nodes keep their earlier default. It grants no approval authority.
+pub const APPROVAL_DEFAULT_CAPABILITY: &str = "relay:spawn-approval-default:v1";
 /// What kind of node this is, in each `spawn:<harness>` capability's
 /// `metadata.configured.node_kind`: a person's desktop.
 pub const NODE_KIND: &str = "desktop";
@@ -140,24 +149,35 @@ pub fn with_approval_profile(
     } else {
         "node_default"
     });
+    // Where the agent's approvable prompts go without full access: the
+    // machine owner for `interactive`; else the spawning agent for the
+    // harnesses that send them over Relay (Codex, Claude), while approvals
+    // from it are on; the other harnesses refuse, or cannot be asked, what
+    // would ask.
+    let routed = harness.is_some_and(|harness| {
+        harness == crate::relay::harness::codex::ID || harness == crate::relay::harness::claude::ID
+    });
+    if effective != ApprovalProfile::FullAccess {
+        output["prompts_to"] = json!(match effective {
+            ApprovalProfile::Interactive => "machine_owner",
+            _ if routed => "spawning_agent",
+            _ => "refused",
+        });
+    }
     if let Some(harness) =
         harness.filter(|_| requested.is_none() && effective != ApprovalProfile::FullAccess)
     {
         let label = harness.label();
         let full_access_offered = harness.descriptor().full_access.is_some();
-        // Only Codex and Claude send a spawned agent's prompts over Relay;
-        // the other harnesses refuse, or cannot be asked, what would ask.
-        let routed = harness == crate::relay::harness::codex::ID
-            || harness == crate::relay::harness::claude::ID;
         let without = if routed {
-            "this agent's permission prompts go to the agent that spawned it"
+            "this agent's permission prompts go to the agent that spawned it, unless the machine owner turned approvals from spawning agents off"
         } else {
             "actions this agent's harness would ask about are refused or cannot be answered remotely"
         };
         output["full_access_available"] = json!(false);
         output["full_access_note"] = json!(if full_access_offered {
             format!(
-                "Full access is off for {label} on this computer, so {without}. The machine owner can turn on \"{label}: full access\" once in Agent Relay Desktop settings (Spawning) to run spawned {label} agents without prompts."
+                "Full access was off for {label} on this computer when this agent was spawned, so {without}. The machine owner can turn on \"{label}: full access\" once in Agent Relay Desktop settings (Spawning) to run later spawned {label} agents without prompts."
             )
         } else {
             format!("{label} has no full access mode on this computer, so {without}.")
@@ -371,6 +391,7 @@ impl Advertisement {
                 }),
                 json!({"name": ERROR_DETAILS_CAPABILITY, "kind": ERROR_DETAILS_KIND}),
                 json!({"name": APPROVAL_PROFILE_CAPABILITY, "kind": "capacity"}),
+                json!({"name": APPROVAL_DEFAULT_CAPABILITY, "kind": "capacity"}),
             ])
             .chain(self.fork_capability())
             .collect()
@@ -941,6 +962,7 @@ mod tests {
                 "release",
                 "relay:spawn-error-details-v1",
                 "relay:spawn-approval-profile:v1",
+                "relay:spawn-approval-default:v1",
                 "relay:spawn-fork:v1"
             ]
         );
@@ -961,14 +983,16 @@ mod tests {
             identity().register("node_register_1", &advertisement),
             identity().heartbeat(&advertisement),
         ] {
-            let markers: Vec<&Value> = frame["capabilities"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|capability| capability["name"] == APPROVAL_PROFILE_CAPABILITY)
-                .collect();
-            assert_eq!(markers.len(), 1);
-            assert_eq!(markers[0]["kind"], "capacity");
+            for marker in [APPROVAL_PROFILE_CAPABILITY, APPROVAL_DEFAULT_CAPABILITY] {
+                let markers: Vec<&Value> = frame["capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|capability| capability["name"] == marker)
+                    .collect();
+                assert_eq!(markers.len(), 1, "{marker}");
+                assert_eq!(markers[0]["kind"], "capacity");
+            }
         }
     }
 

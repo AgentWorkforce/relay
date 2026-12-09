@@ -376,10 +376,13 @@ pub(crate) const REQUESTER_LOOKUP_GRACE: Duration =
 
 /// The lookups of one spawned agent's spawning agent.
 struct RequesterLookup {
-    first: Instant,
+    /// When a prompt last asked; the entry is dropped once idle.
+    touched: Instant,
     last: Option<Instant>,
     /// Relaycast answered that it records none: no point asking again.
     none_recorded: bool,
+    /// Each prompt held for the lookup, by reference, and when it first was.
+    waiting: HashMap<String, Instant>,
 }
 
 /// The lookups of each spawned agent's spawning agent, by Relaycast origin
@@ -452,7 +455,10 @@ impl Core {
         // Its spawning agent, if the launch's lookup missed it; a lookup in
         // flight or failing leaves the notice pending for the next tick.
         let registration = &if notice.approvable {
-            match self.with_recovered_requester(registration).await {
+            match self
+                .with_recovered_requester(registration, &notice.reference)
+                .await
+            {
                 Some(registration) => registration,
                 None => return,
             }
@@ -931,6 +937,7 @@ impl Core {
     pub(crate) async fn with_recovered_requester(
         &self,
         registration: &Registration,
+        reference: &str,
     ) -> Option<Registration> {
         // A requester another prompt just found and saved, though the
         // caller's copy predates it.
@@ -969,15 +976,27 @@ impl Core {
             return Some(current);
         }
         let key = format!("{}\n{}", current.base_url, current.agent_id);
+        // Whether this prompt has waited out its own grace: each prompt gets
+        // one, from when it was first held for the lookup, and keeps it spent
+        // so every later try of it goes to the owner until one is sent.
+        let spent = |lookup: &RequesterLookup| {
+            lookup
+                .waiting
+                .get(reference)
+                .is_some_and(|first| first.elapsed() >= REQUESTER_LOOKUP_GRACE)
+        };
         {
             let mut lookups = requester_lookups();
-            lookups.retain(|_, lookup| lookup.first.elapsed() < PLAN_KEPT);
+            lookups.retain(|_, lookup| lookup.touched.elapsed() < PLAN_KEPT);
             let now = Instant::now();
             let lookup = lookups.entry(key.clone()).or_insert(RequesterLookup {
-                first: now,
+                touched: now,
                 last: None,
                 none_recorded: false,
+                waiting: HashMap::new(),
             });
+            lookup.touched = now;
+            lookup.waiting.entry(reference.to_string()).or_insert(now);
             if lookup.none_recorded {
                 return Some(current);
             }
@@ -985,21 +1004,15 @@ impl Core {
                 .last
                 .is_some_and(|last| last.elapsed() < REQUESTER_LOOKUP_EVERY)
             {
-                if lookup.first.elapsed() < REQUESTER_LOOKUP_GRACE {
-                    return None;
-                }
-                // Grace spent for this prompt: a later one starts a new one.
-                lookups.remove(&key);
-                return Some(current);
+                return spent(lookup).then_some(current);
             }
             lookup.last = Some(now);
         }
-        let workspace = self.workspace().filter(|workspace| {
-            workspace.base_url == current.base_url
-                && current.workspace_key.as_ref() == Some(&workspace.key)
-        });
-        let found = match workspace {
-            Some(workspace) => {
+        let found = match self.workspace() {
+            Some(workspace)
+                if workspace.base_url == current.base_url
+                    && current.workspace_key.as_ref() == Some(&workspace.key) =>
+            {
                 super::report_back::requester_lookup(
                     &workspace,
                     &self.config.app_data_dir,
@@ -1008,7 +1021,9 @@ impl Core {
                 .await
             }
             // Another workspace's agent: no one here can ask for it.
-            None => super::report_back::Lookup::NoneRecorded,
+            Some(_) => super::report_back::Lookup::NoneRecorded,
+            // No workspace just now: ask again later.
+            None => super::report_back::Lookup::Failed,
         };
         let asked = match found {
             super::report_back::Lookup::Found(asked) if asked.requester.name != current.name => {
@@ -1021,16 +1036,11 @@ impl Core {
                 return Some(current);
             }
             super::report_back::Lookup::Failed => {
-                let mut lookups = requester_lookups();
-                let spent = lookups
+                let lookups = requester_lookups();
+                return lookups
                     .get(&key)
-                    .is_none_or(|lookup| lookup.first.elapsed() >= REQUESTER_LOOKUP_GRACE);
-                if !spent {
-                    return None;
-                }
-                // Grace spent for this prompt: a later one starts a new one.
-                lookups.remove(&key);
-                return Some(current);
+                    .is_none_or(|lookup| spent(lookup))
+                    .then_some(current);
             }
         };
         let invocation_id = spawn.invocation_id.clone();
@@ -1049,15 +1059,20 @@ impl Core {
             }
             Some(saved.clone())
         });
-        requester_lookups().remove(&key);
-        Some(saved.ok().flatten().unwrap_or_else(|| {
-            let mut current = current.clone();
-            if let Some(spawn) = current.spawn.as_mut() {
-                spawn.requester = Some(asked.requester);
-                spawn.launcher = asked.launcher;
+        match saved {
+            Ok(Some(saved)) => {
+                requester_lookups().remove(&key);
+                Some(saved)
             }
-            current
-        }))
+            // Not saved, so its reply could not be matched to it: send it
+            // only once the requester is kept, on a later try.
+            Ok(None) | Err(_) => {
+                if let Some(lookup) = requester_lookups().get_mut(&key) {
+                    lookup.last = None;
+                }
+                None
+            }
+        }
     }
 
     /// The agent that spawned `registration`, when it may answer the

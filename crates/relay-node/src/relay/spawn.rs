@@ -1346,6 +1346,7 @@ mod tests {
         assert_eq!(answer["output"]["approval_profile"], "full_access");
         assert_eq!(answer["output"]["approval_profile_source"], "node_default");
         assert!(answer["output"].get("full_access_available").is_none());
+        assert!(answer["output"].get("prompts_to").is_none());
         assert!(spawner.launched.lock().unwrap()[0].full_access);
         assert_eq!(saved("open"), Some(wire::ApprovalProfile::FullAccess));
 
@@ -1360,6 +1361,7 @@ mod tests {
         assert_eq!(answer["output"]["approval_profile"], "requester");
         assert_eq!(answer["output"]["approval_profile_source"], "node_default");
         assert_eq!(answer["output"]["full_access_available"], false);
+        assert_eq!(answer["output"]["prompts_to"], "spawning_agent");
         assert!(answer["output"]["full_access_note"]
             .as_str()
             .is_some_and(|note| note.contains("\"Codex: full access\"")

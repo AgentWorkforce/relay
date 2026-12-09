@@ -217,7 +217,10 @@ impl Core {
         // Its spawning agent, if the launch's lookup missed it; a lookup in
         // flight or failing leaves the notice pending for the next tick.
         let registration = &if notice.approvable {
-            match self.with_recovered_requester(registration).await {
+            match self
+                .with_recovered_requester(registration, &notice.reference)
+                .await
+            {
                 Some(registration) => registration,
                 None => return,
             }
