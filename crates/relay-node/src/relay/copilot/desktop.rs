@@ -146,8 +146,10 @@ fn runtime_cache_path(exe: &Path, home: &Path) -> bool {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
-    use crate::relay::copilot::proof;
+    use crate::relay::copilot::{hook_answer, proof, send, CopilotSettings};
+    use crate::relay::inject::InjectOutcome;
     use crate::relay::process::{FakeProcesses, ProcessTable};
+    use serde_json::{json, Value};
 
     fn fixture() -> (
         tempfile::TempDir,
@@ -186,6 +188,71 @@ mod windows_tests {
         assert_eq!(ids.len(), 1);
         assert!(proof::hook_holds(&config, &table, 103, 501, &ids[0]));
         assert!(proof::held(&config, &table, 102, 999).is_empty());
+    }
+
+    #[test]
+    fn signed_windows_app_chat_takes_a_relay_offer_from_its_stop_hook() {
+        use crate::relay::copilot::proof::tests::HOOK_SHELL;
+
+        const HELPER: &str =
+            r"C:\Users\me\AppData\Local\Programs\AgentRelay\bin\agent-relay-probe.exe";
+        let (_temporary, config, table) = fixture();
+        let sid = proof::held(&config, &table, 102, 501).pop().unwrap();
+        CopilotSettings::new(&config, HELPER.into())
+            .set_enabled(true)
+            .unwrap();
+        table
+            .trusted_relay_helpers
+            .lock()
+            .unwrap()
+            .insert(HELPER.into());
+        let hooks: Value =
+            serde_json::from_slice(&std::fs::read(config.hooks_file()).unwrap()).unwrap();
+        let set_hook = |event: &str, hook: &str| {
+            let command = hooks["hooks"][hook][0]["powershell"].as_str().unwrap();
+            let mut processes = table.processes.lock().unwrap();
+            processes.get_mut(&105).unwrap().arguments =
+                [HOOK_SHELL, "-nop", "-nol", "-c", command]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+            let process = processes.get_mut(&103).unwrap();
+            process.executable = Some(HELPER.into());
+            process.arguments = [HELPER, "copilot-hook", "--event", event]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        };
+        set_hook("start", "sessionStart");
+        let mut payload = json!({"sessionId":sid.clone(),"relayEvent":"start","relayBinding":"windows-app-binding"});
+        assert_eq!(
+            hook_answer(&config, &table, 501, 103, &payload),
+            Some(json!({}))
+        );
+        let message_id = "windows-app-relay-message";
+        let text = "[via Agent Relay] Hello from Codex";
+        assert!(matches!(
+            send(
+                &config,
+                &table,
+                501,
+                &sid,
+                "windows-app-binding",
+                message_id,
+                text
+            ),
+            InjectOutcome::Waiting(_)
+        ));
+        set_hook("stop", "agentStop");
+        payload["relayEvent"] = json!("stop");
+        payload["stopReason"] = json!("end_turn");
+        let answer = hook_answer(&config, &table, 501, 103, &payload).unwrap();
+        assert_eq!(answer["decision"], "block");
+        assert!(answer["reason"].as_str().unwrap().contains(text));
+        assert_eq!(
+            hook_answer(&config, &table, 501, 103, &payload),
+            Some(json!({}))
+        );
     }
 
     #[test]
