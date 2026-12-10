@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const script = fileURLToPath(new URL('./changelog.mjs', import.meta.url));
+const advanceRelease = fileURLToPath(new URL('./advance-release-branch.sh', import.meta.url));
 const header = '# Changelog\n\n';
 const pending = '## [Unreleased - Minor]\n\n### Added\n\n- Existing pending note\n\n';
 const history = '## [1.0.0] - 2026-01-01\n\n### Fixed\n\n- Legacy note\n';
@@ -79,7 +80,7 @@ test('render is byte-identical across file creation order and time zones', (t) =
   first.command(['check']);
 });
 
-test('recover a missing merge at release time and replay alongside a newer PR', (t) => {
+test('recover a missing merge and retry release replay after a concurrent push', (t) => {
   const { cwd, put, read, json, command } = fixture(t);
   const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
   const commit = (title) => {
@@ -90,6 +91,8 @@ test('recover a missing merge at release time and replay alongside a newer PR', 
   git('init', '--quiet', '--initial-branch=main');
   git('config', 'user.name', 'Changelog Test');
   git('config', 'user.email', 'changelog-test@example.com');
+  mkdirSync(join(cwd, 'scripts'));
+  put('scripts/changelog.mjs', readFileSync(script, 'utf8'));
   const cutover = commit('Freeze legacy changelog');
   put('changelog.d/cutover', cutover + '\n');
   const source = commit('PR #42');
@@ -137,7 +140,7 @@ process.stdout.write(typeof response === 'string' ? response : JSON.stringify(re
   assert.match(read('CHANGELOG.md'), /Existing pending note[\s\S]*#42/);
   assert.doesNotMatch(read('CHANGELOG.md'), /#43/);
   commit('Write release records');
-  git('tag', 'v1.1.0');
+  git('tag', '-a', 'v1.1.0', '-m', `Source: ${source}`, '-m', 'Mode: all');
 
   git('checkout', '--quiet', 'main');
   const canonical = { ...released, title: 'fix(cli): Keep the recorded title' };
@@ -151,11 +154,48 @@ process.stdout.write(typeof response === 'string' ? response : JSON.stringify(re
   command(['record-event'], env);
   command(['render']);
   const current = commit('Record merged pull requests');
-  git('rebase', '--onto', current, source, 'v1.1.0^');
+  git('branch', 'concurrent-writer', current);
+  git('checkout', '--quiet', '--detach', source);
+  git('branch', '--force', 'main', next);
+  const upstream = join(cwd, '.git/upstream');
+  git('clone', '--quiet', '--bare', cwd, upstream);
+  git('remote', 'add', 'origin', upstream);
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  const attempts = join(cwd, '.git/push-attempts');
+  put(
+    '.git/bin/git',
+    `#!/usr/bin/env bash
+set -euo pipefail
+if [ "$1" = push ]; then
+  if [ ! -f "$RELEASE_TEST_ATTEMPTS" ]; then
+    "$RELEASE_TEST_GIT" --git-dir="$RELEASE_TEST_UPSTREAM" update-ref refs/heads/main "$RELEASE_TEST_CONCURRENT"
+  fi
+  echo push >> "$RELEASE_TEST_ATTEMPTS"
+fi
+exec "$RELEASE_TEST_GIT" "$@"
+`
+  );
+  execFileSync('chmod', ['+x', join(cwd, '.git/bin/git')]);
+  execFileSync('bash', [advanceRelease], {
+    cwd,
+    env: {
+      ...process.env,
+      ...env,
+      GITHUB_SHA: source,
+      VERSION: '1.1.0',
+      PACKAGE_MODE: 'all',
+      IS_PRERELEASE: 'false',
+      RELEASE_TEST_GIT: realGit,
+      RELEASE_TEST_UPSTREAM: upstream,
+      RELEASE_TEST_CONCURRENT: current,
+      RELEASE_TEST_ATTEMPTS: attempts,
+    },
+    encoding: 'utf8',
+  });
+  assert.equal(read('.git/push-attempts'), 'push\npush\n');
+  assert.equal(git('--git-dir', upstream, 'rev-parse', 'refs/heads/main'), git('rev-parse', 'HEAD'));
+  git('merge-base', '--is-ancestor', current, 'HEAD');
   assert.equal(JSON.parse(read('package.json')).version, '1.1.0');
-
-  command(['replay-release', '1.1.0']);
-  command(['render']);
   const result = read('CHANGELOG.md');
   const [unreleased, release] = result.split('## [1.1.0]');
   assert.match(unreleased, /Unreleased - Minor[\s\S]*#43/);

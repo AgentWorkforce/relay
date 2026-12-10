@@ -159,4 +159,4 @@ Publishing is chief-gated. Until green-light:
   backing implementation (relayfile Go binary, relayflows runtime, ai-hist store).
 - Drift tests in all four repos.
 - Cold `agent-relay --help` startup time does not regress.
-- PR titles describe the new groups and deprecation for the [generated changelog](../changelog.d/README.md).
+- PR titles describe the new groups and deprecation. Use `feat(cli):` or the `changelog:minor` label to reach at least Minor in the [generated changelog](../changelog.d/README.md).

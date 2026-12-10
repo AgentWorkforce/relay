@@ -1384,54 +1384,7 @@ jobs:
           VERSION: ${{ needs.build.outputs.new_version }}
           PACKAGE_MODE: ${{ github.event.inputs.package }}
           IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
-        run: |
-          set -euo pipefail
-          git config user.name "GitHub Actions"
-          git config user.email "actions@github.com"
-          TAG="v${VERSION}"
-          annotation=$(git for-each-ref --format='%(contents)' "refs/tags/${TAG}")
-          grep -Fxq "Source: ${GITHUB_SHA}" <<<"$annotation"
-          grep -Fxq "Mode: ${PACKAGE_MODE}" <<<"$annotation"
-          git merge-base --is-ancestor "$GITHUB_SHA" "$TAG"
-          BRANCH=main
-          if [ "$IS_PRERELEASE" = "true" ]; then BRANCH=staging; fi
-          BASE="$GITHUB_SHA"
-          if git ls-remote --exit-code --heads origin "refs/heads/${BRANCH}" >/dev/null; then
-            git fetch origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
-            BASE="origin/${BRANCH}"
-          else
-            status=$?
-            # A first prerelease can create staging. Network/authentication
-            # errors must fail instead of being treated as an absent branch.
-            if [ "$status" -ne 2 ] || [ "$BRANCH" != "staging" ]; then exit "$status"; fi
-          fi
-          # Staging can still point at an earlier prerelease's source. Include
-          # this release's source before replaying generated metadata. Merge
-          # conflicts fail safely rather than losing either branch's changes.
-          git checkout --detach "$BASE"
-          git merge --no-edit "$GITHUB_SHA"
-          BASE=$(git rev-parse HEAD)
-          # Replay package/trajectory commits. The tag's final changelog
-          # commit is generated from the release source, so rebuild its
-          # Markdown using the full set of entries now on the branch.
-          REPLAY="$TAG"
-          CHANGELOG_MARKER="changelog.d/release-${VERSION}.json"
-          if git cat-file -e "${TAG}:${CHANGELOG_MARKER}" 2>/dev/null; then
-            REPLAY="${TAG}^"
-          fi
-          git rebase --onto "$BASE" "$GITHUB_SHA" "$REPLAY"
-          if [ "$REPLAY" != "$TAG" ]; then
-            node scripts/changelog.mjs replay-release "$VERSION"
-            node scripts/changelog.mjs render
-            git add changelog.d CHANGELOG.md
-            if ! git diff --staged --quiet; then
-              git commit -m "chore(changelog): record v${VERSION}"
-            fi
-          fi
-          test "$(node -p "require('./package.json').version")" = "$VERSION"
-          # A concurrent branch advance causes a safe non-fast-forward failure;
-          # retrying fetches the newer branch. Never force-push a release branch.
-          git push origin "HEAD:refs/heads/${BRANCH}"
+        run: bash scripts/advance-release-branch.sh
 
       - name: Promote verified stable release to latest
         if: needs.build.outputs.is_prerelease != 'true'

@@ -37,6 +37,9 @@ jobs:
 
   update:
     name: Record merged pull requests
+    concurrency:
+      group: changelog-main
+      queue: max
     if: |
       (github.event_name == 'pull_request_target' && github.event.pull_request.merged == true) ||
       ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main')
@@ -60,7 +63,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
-      # Every merge gets its own run. Rebuild from fresh main on a racing push.
+      # Other writers can still advance main. Rebuild on a racing push.
       - name: Append records and regenerate
         env:
           GH_TOKEN: ${{ github.token }}

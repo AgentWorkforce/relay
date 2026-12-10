@@ -38,40 +38,15 @@
     ".github/workflows/publish.yml",
     ".prettierignore",
     "AGENTS.md",
-    "CHANGELOG.md",
     "changelog.d/README.md",
     "changelog.d/cutover",
     "changelog.d/legacy.md",
-    "crates/relay-node/src/relay/codex/turn_hook.rs",
-    "crates/relay-node/src/relay/copilot.rs",
-    "crates/relay-node/src/relay/copilot/delivery.rs",
-    "crates/relay-node/src/relay/copilot/desktop.rs",
-    "crates/relay-node/src/relay/copilot/held.rs",
-    "crates/relay-node/src/relay/copilot/held/tests.rs",
-    "crates/relay-node/src/relay/copilot/sessions.rs",
-    "crates/relay-node/src/relay/copilot/tests.rs",
-    "docs/design/selfhost-flow-provider-runtime.md",
-    "packages/cli/src/cli/commands/cloud-worker-local-agent.test.ts",
-    "packages/cli/src/cli/commands/cloud-worker.ts",
-    "packages/cli/src/cli/lib/cloud-worker-cli-credentials.test.ts",
-    "packages/cli/src/cli/lib/cloud-worker-cli-credentials.ts",
-    "packages/cli/src/cli/lib/cloud-worker-cli-login-confinement.test.ts",
-    "packages/cli/src/cli/lib/cloud-worker-hosted-process.ts",
-    "packages/cli/src/cli/lib/cloud-worker-hosted-recovery.test.ts",
-    "packages/cli/src/cli/lib/cloud-worker-hosted.test.ts",
-    "packages/cli/src/cli/lib/cloud-worker-hosted.ts",
-    "packages/cli/src/cli/lib/cloud-worker-runtime-env.ts",
-    "packages/cloud/src/worker.test.ts",
-    "packages/cloud/src/worker.ts",
     "plans/001-adopt-ai-sdk-harnesses.md",
     "scripts/changelog.mjs",
     "scripts/changelog.test.mjs",
-    "specs/relay-cli-product-surfaces.md",
-    "tests/fixtures/hosted-worker.ts"
+    "specs/relay-cli-product-surfaces.md"
   ],
   "commits": [
-    "088868502",
-    "580261ded",
-    "3257a7bc6"
+    "7bde1f636034fd99db81ef72b95b6a6b9d613c84"
   ]
 }

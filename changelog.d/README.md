@@ -8,9 +8,10 @@ Open PRs should leave the generated file and existing records alone.
 Conventional titles like `feat(cli): …` and `fix(cli): …` set the changelog
 section and pending SemVer level. A breaking `!:` title or the
 `changelog:major` label raises that level to Major. The `changelog:minor`
-label raises it to at least Minor. Web-only, release bookkeeping and
-`relay-feature-guardian` PRs are still recorded. Those entries and PRs with
-the `changelog:skip` label stay out of the rendered release narrative.
+label raises it to at least Minor. The rendered changelog omits release
+bookkeeping, PRs labeled `changelog:skip`, and PRs whose changed files are all
+under `web/` or `.agentworkforce/agents/relay-feature-guardian/`. CI saves a
+record for every merged PR.
 
 Released history predating this workflow is frozen in `legacy.md`.
 The existing pending text goes into the first stable CLI release after

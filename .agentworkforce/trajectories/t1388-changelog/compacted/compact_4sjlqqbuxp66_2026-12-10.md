@@ -5,8 +5,8 @@
 - Decisions: 1
 - Events: 1
 - Agents: relay-changelog-writer
-- Files: 35
-- Commits: 3
+- Files: 12
+- Commits: 1
 
 ## Other
 - Record merged PRs and stable release membership in separate immutable files -> Record merged PRs and stable release membership in separate immutable files (traj_pmcckc7yhapm)
