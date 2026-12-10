@@ -1,0 +1,77 @@
+{
+  "id": "compact_4sjlqqbuxp66",
+  "version": 1,
+  "type": "compacted",
+  "compactedAt": "2026-12-10T05:08:48.134Z",
+  "sourceTrajectories": [
+    "traj_pmcckc7yhapm"
+  ],
+  "dateRange": {
+    "start": "2026-12-10T05:01:15.406Z",
+    "end": "2026-12-10T05:08:41.565Z"
+  },
+  "summary": {
+    "totalDecisions": 1,
+    "totalEvents": 1,
+    "uniqueAgents": [
+      "relay-changelog-writer"
+    ]
+  },
+  "decisionGroups": [
+    {
+      "category": "other",
+      "decisions": [
+        {
+          "question": "Record merged PRs and stable release membership in separate immutable files",
+          "chosen": "Record merged PRs and stable release membership in separate immutable files",
+          "reasoning": "Immutable release membership and regeneration after replay let PR merges continue while a release is in flight. The tag snapshot can recover merged PRs if their changelog job has not run yet.",
+          "fromTrajectory": "traj_pmcckc7yhapm"
+        }
+      ]
+    }
+  ],
+  "keyLearnings": [],
+  "keyFindings": [],
+  "filesAffected": [
+    ".gitattributes",
+    ".github/workflows/changelog.yml",
+    ".github/workflows/publish.yml",
+    ".prettierignore",
+    "AGENTS.md",
+    "CHANGELOG.md",
+    "changelog.d/README.md",
+    "changelog.d/cutover",
+    "changelog.d/legacy.md",
+    "crates/relay-node/src/relay/codex/turn_hook.rs",
+    "crates/relay-node/src/relay/copilot.rs",
+    "crates/relay-node/src/relay/copilot/delivery.rs",
+    "crates/relay-node/src/relay/copilot/desktop.rs",
+    "crates/relay-node/src/relay/copilot/held.rs",
+    "crates/relay-node/src/relay/copilot/held/tests.rs",
+    "crates/relay-node/src/relay/copilot/sessions.rs",
+    "crates/relay-node/src/relay/copilot/tests.rs",
+    "docs/design/selfhost-flow-provider-runtime.md",
+    "packages/cli/src/cli/commands/cloud-worker-local-agent.test.ts",
+    "packages/cli/src/cli/commands/cloud-worker.ts",
+    "packages/cli/src/cli/lib/cloud-worker-cli-credentials.test.ts",
+    "packages/cli/src/cli/lib/cloud-worker-cli-credentials.ts",
+    "packages/cli/src/cli/lib/cloud-worker-cli-login-confinement.test.ts",
+    "packages/cli/src/cli/lib/cloud-worker-hosted-process.ts",
+    "packages/cli/src/cli/lib/cloud-worker-hosted-recovery.test.ts",
+    "packages/cli/src/cli/lib/cloud-worker-hosted.test.ts",
+    "packages/cli/src/cli/lib/cloud-worker-hosted.ts",
+    "packages/cli/src/cli/lib/cloud-worker-runtime-env.ts",
+    "packages/cloud/src/worker.test.ts",
+    "packages/cloud/src/worker.ts",
+    "plans/001-adopt-ai-sdk-harnesses.md",
+    "scripts/changelog.mjs",
+    "scripts/changelog.test.mjs",
+    "specs/relay-cli-product-surfaces.md",
+    "tests/fixtures/hosted-worker.ts"
+  ],
+  "commits": [
+    "088868502",
+    "580261ded",
+    "3257a7bc6"
+  ]
+}

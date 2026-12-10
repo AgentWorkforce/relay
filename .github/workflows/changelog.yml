@@ -1,0 +1,87 @@
+name: Changelog
+
+on:
+  pull_request:
+    branches: [main]
+  pull_request_target:
+    types: [closed]
+    branches: [main]
+  push:
+    branches: [main]
+    paths:
+      - changelog.d/cutover
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Verify generated changelog
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - run: node --test scripts/changelog.test.mjs
+      - run: node scripts/changelog.mjs check
+      - name: Check changelog changes
+        run: |
+          git diff --exit-code HEAD^1 HEAD -- CHANGELOG.md
+          git diff --exit-code --diff-filter=DMRT HEAD^1 HEAD -- changelog.d/ ':!changelog.d/README.md'
+
+  update:
+    name: Record merged pull requests
+    if: |
+      (github.event_name == 'pull_request_target' && github.event.pull_request.merged == true) ||
+      ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        id: pusher
+        with:
+          app-id: ${{ secrets.GH_APP_PUSHER_ID }}
+          private-key: ${{ secrets.GH_APP_PUSHER_PRIVATE_KEY }}
+          permission-contents: write
+      # Only execute code from main, including when the PR came from a fork.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          token: ${{ steps.pusher.outputs.token }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      # Every merge gets its own run. Rebuild from fresh main on a racing push.
+      - name: Append records and regenerate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
+          for attempt in 1 2 3 4 5; do
+            git fetch origin main
+            git checkout --detach origin/main
+            if [ "$GITHUB_EVENT_NAME" = pull_request_target ]; then
+              node scripts/changelog.mjs record-event
+            else
+              node scripts/changelog.mjs collect "$(git rev-parse HEAD)"
+            fi
+            node scripts/changelog.mjs render
+            git add changelog.d CHANGELOG.md
+            if git diff --staged --quiet; then exit 0; fi
+            git commit -m "chore(changelog): record merged pull requests [skip ci]"
+            if git push origin HEAD:refs/heads/main; then exit 0; fi
+            sleep "$((attempt * 2))"
+          done
+          echo "::error::Could not update the changelog on main after five attempts."
+          exit 1

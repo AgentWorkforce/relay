@@ -14,3 +14,8 @@ crates/relay-node/src
 crates/relay-node/resources
 crates/relay-node/tests/fixtures
 crates/relay-node/docs
+
+# Changelog Markdown and records are generated or frozen.
+CHANGELOG.md
+changelog.d/legacy.md
+changelog.d/*.json

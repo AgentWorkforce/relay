@@ -233,7 +233,7 @@ Deep Agents currently supports active messages, live detach/attach, suspend/cont
 
 Update root and published CLI engine declarations to Node `>=22.0.0`. Update every Node 20 CI job to Node `22.14.0` while preserving each job's purpose and platform coverage. Add an early CLI runtime error if the package engine alone does not produce a clear failure.
 
-Update runtime documentation and fixtures. Raise the pending changelog to `[Unreleased - Major]` and add Node 22 under `Breaking Changes` and `Migration Guidance`.
+Update runtime documentation and fixtures. Use a breaking PR title for the Node 22 requirement and document the upgrade in the PR description.
 
 Add the six exact AI SDK harness packages from the confirmed coherent release family to `packages/harnesses/package.json` and update the lockfile.
 
@@ -491,12 +491,7 @@ Update harness and root documentation with:
 - bootstrap/cache and `pnpm` preflight troubleshooting;
 - exact adapter package versions and update procedure.
 
-Add an impact-first changelog entry under `[Unreleased - Major]`:
-
-- `Breaking Changes`: Relay requires Node 22.
-- `Migration Guidance`: upgrade Node before installing the new Relay version.
-- `Added`: AI SDK-backed Claude Code, Codex, OpenCode, Pi, and experimental Deep Agents runtimes, with PTY retained for terminal and unsupported harnesses.
-- `Added`: Relaycast agent activity and agent observability events with runtime capability and fidelity metadata.
+Use impact-first PR titles so the [generated changelog](../changelog.d/README.md) records the Node 22 requirement, the AI SDK runtimes and Relaycast observability. Include the Node upgrade instructions and PTY fallback in the relevant PR descriptions.
 
 **Verify**:
 

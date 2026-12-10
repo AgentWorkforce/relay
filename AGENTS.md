@@ -10,7 +10,7 @@ npm run build
 
 - Work on a feature branch. Never push directly to `main` or merge without explicit approval; a successfully redeemed delegate approval for the merge counts for the merge only (see Agency and guidance).
 - Keep `.agentworkforce/trajectories/` tracked. Use the existing Trail workflow without copying its CLI manual here.
-- Curate `CHANGELOG.md` for user-visible changes; pending release severity only rises. Omit web-only changes, and keep published-release history accurate.
+- Write impact-first PR titles for user-visible changes. CI records merged PRs and generates `CHANGELOG.md` from [append-only changelog records](changelog.d/README.md).
 - Respect the resident’s writer, coordination and publishing authority. Keep dated task-board entries in their issue tracker, not in ambient instructions.
 - For CLI or SDK work, read the matching `.claude/rules/{cli-modules,sdk,testing,typescript}.md`; discover skill instructions on demand.
 
