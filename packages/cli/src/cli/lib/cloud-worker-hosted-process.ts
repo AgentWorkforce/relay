@@ -149,6 +149,14 @@ function ownedProcesses(child: ChildProcess) {
     } catch {
       /* Quarantine without trusting stale numeric IDs. */
     }
+    // The actual live child handle remains a best-effort direct-child backstop.
+    // This does not confirm descendants or release quarantined private state.
+    if (!exited && child.exitCode === null && child.signalCode === null)
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        /* Quarantine remains mandatory. */
+      }
     await Promise.race([exit, delay(1000)]);
     throw new HostedStopUnconfirmedError();
   };

@@ -294,6 +294,7 @@ export function createHostedAssignmentRunner(
           retainLock = true;
           throw new Error('hosted_execution_outcome_unconfirmed');
         }
+        if (receipt.cleanupPending === false) throw new Error('hosted_execution_outcome_unconfirmed');
         try {
           receipt.cleanupPending = true;
           await privateFile(receiptPath, JSON.stringify(receipt));

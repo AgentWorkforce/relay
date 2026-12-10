@@ -451,3 +451,54 @@ it.skipIf(!process.env.RELAYFLOWD_BIN)(
   },
   10000
 );
+
+it('keeps cleaned running receipts uncertain without recovering removed login files', async () => {
+  const f = await fixture();
+  await fsp.mkdir(f.stateRoot, { recursive: true });
+  const receiptPath = path.join(f.stateRoot, 'receipt.json');
+  await fsp.writeFile(
+    receiptPath,
+    JSON.stringify({
+      identity: validateHostedPayload(f.payload),
+      phase: 'running',
+      runtimeStopped: true,
+      cleanupPending: false,
+      loginFiles: [{ credentialId: 'codex-fixture', cli: 'codex', name: '.codex/auth.json' }],
+    })
+  );
+  const fetchMock = vi.fn();
+  f.deps.fetchImpl = fetchMock;
+  await expect(f.runner(f.input)).rejects.toThrow('hosted_execution_outcome_unconfirmed');
+  expect(fetchMock).not.toHaveBeenCalled();
+  const receipt = JSON.parse(await fsp.readFile(receiptPath, 'utf8'));
+  expect(receipt.cleanupPending).toBe(false);
+  expect(receipt.loginWriteBackFailed).toBeUndefined();
+});
+
+it('best-effort kills its live direct child when process probes fail but still refuses confirmation', async () => {
+  const f = await fixture();
+  const probe = vi.spyOn(childProcess, 'execFileSync').mockImplementation((() => {
+    throw new Error('fixture ps failed');
+  }) as typeof childProcess.execFileSync);
+  syncBuiltinESMExports();
+  const abort = new AbortController();
+  const running = runHostedCommand({
+    command: process.execPath,
+    args: ['-e', "require('node:fs').writeFileSync('ready','yes');setInterval(()=>{},1000);"],
+    cwd: f.root,
+    env: f.deps.env,
+    signal: abort.signal,
+    deps: f.deps,
+  });
+  const rejection = expect(running).rejects.toBeInstanceOf(HostedStopUnconfirmedError);
+  try {
+    await vi.waitFor(async () => expect(await fsp.readFile(path.join(f.root, 'ready'), 'utf8')).toBe('yes'));
+    abort.abort();
+    await rejection;
+    const child = [...f.children][0]!;
+    expect(child.signalCode).toBe('SIGKILL');
+  } finally {
+    probe.mockRestore();
+    syncBuiltinESMExports();
+  }
+});

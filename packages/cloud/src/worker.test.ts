@@ -790,35 +790,69 @@ it.each([NaN, Infinity, -1, 0, 1.9, Number.MAX_SAFE_INTEGER])(
   }
 );
 
-it('delivers the first committed terminal outcome with bounded grace when shutdown already started', async () => {
-  const abort = new AbortController();
-  const statuses: WorkerStatusDetail[] = [];
-  const signals: AbortSignal[] = [];
-  const fetchImpl = vi.fn(async (url: URL | RequestInfo, init?: RequestInit) => {
-    const target = String(url);
-    if (target.endsWith('/queue'))
-      return sseResponse([`event: assignment\ndata: ${JSON.stringify(assignment(payload))}\n\n`]);
-    if (target.endsWith('/heartbeat')) return jsonResponse({ nextHeartbeatMs: 60000 });
-    if (target.endsWith('/status')) {
-      const status = JSON.parse(String(init?.body)) as WorkerStatusDetail;
-      statuses.push(status);
-      if (status.phase === 'completed') signals.push(init!.signal!);
+it.each([false, true])(
+  'gives the first committed report exactly3s shutdown grace (stalled request: %s)',
+  async (stalled) => {
+    const abort = new AbortController();
+    const statuses: WorkerStatusDetail[] = [];
+    const signals: AbortSignal[] = [];
+    const timeoutValues: number[] = [];
+    vi.useFakeTimers();
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+      timeoutValues.push(ms);
+      const timeout = new AbortController();
+      setTimeout(() => timeout.abort(new Error('fixture timeout')), ms);
+      return timeout.signal;
+    });
+    const fetchImpl = vi.fn(async (url: URL | RequestInfo, init?: RequestInit) => {
+      const target = String(url);
+      if (target.endsWith('/queue'))
+        return sseResponse([`event: assignment\ndata: ${JSON.stringify(assignment(payload))}\n\n`]);
+      if (target.endsWith('/heartbeat')) return jsonResponse({ nextHeartbeatMs: 60000 });
+      if (target.endsWith('/status')) {
+        const status = JSON.parse(String(init?.body)) as WorkerStatusDetail;
+        statuses.push(status);
+        if (status.phase === 'completed') {
+          signals.push(init!.signal!);
+          if (stalled)
+            return await new Promise<Response>((_resolve, reject) => {
+              init!.signal!.addEventListener('abort', () => reject(new Error('fixture terminal timeout')), {
+                once: true,
+              });
+            });
+        }
+      }
+      return jsonResponse({ ok: true });
+    }) as typeof fetch;
+    try {
+      const running = runCloudWorkerLoop({
+        worker: reportingWorker(),
+        signal: abort.signal,
+        fetchImpl,
+        executeAssignment: async () => {
+          abort.abort();
+          return parkedResult;
+        },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(statuses.map((s) => s.phase)).toEqual(['running', 'completed']);
+      expect(statuses[1]?.result).toEqual(parkedResult.result);
+      expect(timeoutValues).toEqual([30000, 3000]);
+      expect(signals[0]?.aborted).toBe(false);
+      if (stalled) {
+        await vi.advanceTimersByTimeAsync(2999);
+        expect(signals[0]?.aborted).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(signals[0]?.aborted).toBe(true);
+      }
+      await running;
+      expect(statuses.map((s) => s.phase)).toEqual(['running', 'completed']);
+    } finally {
+      timeoutSpy.mockRestore();
+      vi.useRealTimers();
     }
-    return jsonResponse({ ok: true });
-  }) as typeof fetch;
-  await runCloudWorkerLoop({
-    worker: reportingWorker(),
-    signal: abort.signal,
-    fetchImpl,
-    executeAssignment: async () => {
-      abort.abort();
-      return parkedResult;
-    },
-  });
-  expect(statuses.map((s) => s.phase)).toEqual(['running', 'completed']);
-  expect(statuses[1]?.result).toEqual(parkedResult.result);
-  expect(signals[0]?.aborted).toBe(false);
-});
+  }
+);
 
 it('suppresses hosted capability on unsupported hosts even when SDK callers request it', async () => {
   const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;

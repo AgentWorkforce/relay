@@ -89,8 +89,9 @@ RELAYFLOWD_BIN=/tmp/relayflow-proof/node_modules/@relayflows/runtime-darwin-arm6
 ```
 
 Hosted v2 currently requires Linux or macOS process-group ownership. Windows
-workers refuse hosted v2 before source or credential materialization and do
+workers refuse hosted v2 before private source or credential materialization and do
 not advertise that capability; legacy assignments keep their existing runner.
+The queue may resolve a payload into worker memory before the runner refuses it.
 Node's public process API does not provide a held-handle Windows tree-containment
 primitive, so the hosted path does not attempt raw-PID taskkill.
 
