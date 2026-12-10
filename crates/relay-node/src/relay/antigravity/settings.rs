@@ -177,13 +177,18 @@ impl crate::relay::agents::SettingsExtension for AntigravitySettings {
 }
 
 fn managed_entry(executable: &Path) -> Value {
-    managed_entry_with_dev(executable, false)
+    managed_entry_with_dev(executable, false, 10)
 }
 
-fn managed_entry_with_dev(executable: &Path, legacy_dev: bool) -> Value {
+fn managed_entry_with_dev(executable: &Path, legacy_dev: bool, stop_timeout: u64) -> Value {
     let mut entry = Map::new();
     for (event, flag, timeout) in EVENTS {
         let command = hook_command(PLATFORM, executable, flag, legacy_dev);
+        let timeout = if *event == "Stop" {
+            stop_timeout
+        } else {
+            *timeout
+        };
         entry.insert(
             (*event).into(),
             json!([{"type": "command", "command": command, "timeout": timeout}]),
@@ -234,7 +239,9 @@ fn matches_owned_legacy_dev_entry(entry: &Value) -> bool {
     let Some(helper) = managed_helper(entry) else {
         return false;
     };
-    entry == &managed_entry_with_dev(&helper, true)
+    // Old Dev installs used 3600; accept the shorter managed shape as well.
+    entry == &managed_entry_with_dev(&helper, true, 3600)
+        || entry == &managed_entry_with_dev(&helper, true, 10)
 }
 
 pub(super) fn installed_state(config: &AntigravityConfig) -> io::Result<bool> {

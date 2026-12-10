@@ -1653,11 +1653,22 @@ fn settings_extension_refresh_and_legacy_dev_cleanup() {
         .unwrap();
     assert!(prod.enabled());
 
-    // Refresh updates an already-installed entry to a new helper path.
+    // An upgrade replaces both the old hour-long Stop timeout and helper.
+    let mut old_prod: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(cfg.hooks_file()).unwrap()).unwrap();
+    old_prod["agent-relay"]["Stop"][0]["timeout"] = json!(3600);
+    std::fs::write(
+        cfg.hooks_file(),
+        serde_json::to_vec_pretty(&old_prod).unwrap(),
+    )
+    .unwrap();
     let updated = AntigravitySettings::new(&cfg, helper_at("new-helper"));
     assert!(!updated.enabled());
     updated.refresh().unwrap();
     assert!(updated.enabled());
+    let refreshed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(cfg.hooks_file()).unwrap()).unwrap();
+    assert_eq!(refreshed["agent-relay"]["Stop"][0]["timeout"], json!(10));
 
     // Add a legacy owned `"agent-relay-dev"` entry beside `"agent-relay"` and
     // verify disabling cleans up both while preserving user entries.
@@ -1669,7 +1680,7 @@ fn settings_extension_refresh_and_legacy_dev_cleanup() {
         "SessionStart": [{"type": "command", "command": dev("start"), "timeout": 20}],
         "PreInvocation": [{"type": "command", "command": dev("pre"), "timeout": 10}],
         "PostInvocation": [{"type": "command", "command": dev("post"), "timeout": 10}],
-        "Stop": [{"type": "command", "command": dev("stop"), "timeout": 10}],
+        "Stop": [{"type": "command", "command": dev("stop"), "timeout": 3600}],
     });
     doc.as_object_mut()
         .unwrap()
@@ -1692,6 +1703,27 @@ fn settings_extension_refresh_and_legacy_dev_cleanup() {
     assert!(after.get("user-hook").is_some());
     updated.refresh().unwrap();
     assert!(!updated.enabled());
+
+    // The shorter Dev-shaped entry is also recognized and removed.
+    let mut shorter_dev = after.clone();
+    shorter_dev.as_object_mut().unwrap().insert(
+        "agent-relay-dev".into(),
+        json!({
+            "SessionStart": [{"type": "command", "command": dev("start"), "timeout": 20}],
+            "PreInvocation": [{"type": "command", "command": dev("pre"), "timeout": 10}],
+            "PostInvocation": [{"type": "command", "command": dev("post"), "timeout": 10}],
+            "Stop": [{"type": "command", "command": dev("stop"), "timeout": 10}],
+        }),
+    );
+    std::fs::write(
+        cfg.hooks_file(),
+        serde_json::to_vec_pretty(&shorter_dev).unwrap(),
+    )
+    .unwrap();
+    updated.set_enabled(false).unwrap();
+    let shortened_removed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(cfg.hooks_file()).unwrap()).unwrap();
+    assert!(shortened_removed.get("agent-relay-dev").is_none());
 
     // A user-edited or unrelated `"agent-relay-dev"` entry must be left untouched.
     let mut custom = after;
