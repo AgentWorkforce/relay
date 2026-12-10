@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Windows: T3 Code chats installed in the vendor's `t3code` directory are recognized with the current packaged compile-cache path, so their existing Codex and Claude conversations can receive Relay messages.
+
 ## [18.22.0] - 2026-12-10
 
 ### Added

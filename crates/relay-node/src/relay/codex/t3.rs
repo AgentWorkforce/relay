@@ -402,8 +402,9 @@ mod tests {
 
     const NATIVE: &str = "01a0e91e-da81-7632-8367-789d27af58bd";
     const SIBLING: &str = "01a0e91e-da81-7632-8367-789d27af58be";
-    const HOST: &str = r"C:\Users\me\AppData\Local\Programs\T3 Code (Beta)\T3 Code (Beta).exe";
-    const ENTRY: &str = r"C:\Users\me\AppData\Local\Programs\T3 Code (Beta)\resources\server.asar\apps\server\dist\bin.mjs";
+    const HOST: &str = r"C:\Users\me\AppData\Local\Programs\t3code\T3 Code (Beta).exe";
+    const ENTRY: &str =
+        r"C:\Users\me\AppData\Local\Programs\t3code\resources\server.asar\apps\server\dist\bin.mjs";
 
     struct Fixture {
         _temp: tempfile::TempDir,
@@ -476,7 +477,7 @@ mod tests {
                     arguments: [
                         HOST,
                         "--require",
-                        r"C:\Users\me\AppData\Local\Programs\T3 Code (Beta)\resources\app.asar\dist-electron\compileCache.cjs",
+                        r"C:\Users\me\AppData\Local\Programs\t3code\resources\app.asar\apps\desktop\dist-electron\compileCache.cjs",
                         ENTRY,
                         "--bootstrap-fd",
                         "3",
