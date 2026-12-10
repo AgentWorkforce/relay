@@ -195,7 +195,7 @@ export async function startHostedJournalDaemon(input: {
     stdio: 'ignore',
     detached: process.platform !== 'win32',
   });
-  const stop = stopper(child);
+  const stop = stopper(child, true);
   let exited = false;
   child.once('exit', () => {
     exited = true;

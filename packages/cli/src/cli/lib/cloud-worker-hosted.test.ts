@@ -505,10 +505,10 @@ describe('hosted receipt and credential recovery', () => {
       })
     ) as typeof fetch;
     const mkdirOriginal = fsp.mkdir.bind(fsp);
-    const spy = vi.spyOn(fsp, 'mkdir').mockImplementation(((directory: string, ...args: any[]) => {
+    const spy = vi.spyOn(fsp, 'mkdir').mockImplementation(((directory, options) => {
       if (String(directory).endsWith('/.grok'))
         return Promise.reject(Object.assign(new Error('fixture disk failure'), { code: 'ENOSPC' }));
-      return (mkdirOriginal as any)(directory, ...args);
+      return mkdirOriginal(directory, options);
     }) as typeof fsp.mkdir);
     try {
       await expect(f.runner(f.input)).rejects.toThrow('fixture disk failure');
@@ -662,10 +662,10 @@ it('attempts both provider cleanups even when login cleanup fails', async () => 
   const remove = fsp.rm.bind(fsp);
   const spy = vi
     .spyOn(fsp, 'rm')
-    .mockImplementation(((file: string, ...args: any[]) =>
+    .mockImplementation(((file, options) =>
       String(file) === cliLoginHome(f.stateRoot)
         ? Promise.reject(new Error('fixture cleanup failure'))
-        : (remove as any)(file, ...args)) as typeof fsp.rm);
+        : remove(file, options)) as typeof fsp.rm);
   try {
     await expect(f.runner(f.input)).rejects.toThrow('hosted_secret_cleanup_failed');
   } finally {

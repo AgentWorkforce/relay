@@ -15,6 +15,7 @@ import {
   type CloudWorkerRecord,
   type WorkAssignmentRecord,
   type WorkerWorkflowPayload,
+  type WorkerStatusDetail,
 } from './worker.js';
 
 let tmpHome: string;
@@ -551,52 +552,68 @@ describe('cloud worker store and API client', () => {
   });
 });
 
-it('retries a lost human-wait terminal callback on heartbeat without replacing its result or executing again', async () => {
-  const worker: CloudWorkerRecord = {
-    baseUrl: 'https://cloud.test',
-    workerId: 'wrk_1',
-    workerToken: 'ocl_wrk_secret',
-    name: 'fixture',
-    heartbeatIntervalMs: 1,
-    registeredAt: '2026-12-10',
-    updatedAt: '2026-12-10',
-  };
-  const asn = assignment(payload);
-  const terminal: any[] = [];
-  let controller: ReadableStreamDefaultController<Uint8Array>;
-  const queue = new ReadableStream<Uint8Array>({
-    start(c) {
-      controller = c;
-      c.enqueue(new TextEncoder().encode(`event: assignment\ndata: ${JSON.stringify(asn)}\n\n`));
-    },
-  });
-  const fetchImpl = vi.fn(async (url: URL | RequestInfo, init?: RequestInit) => {
-    const target = String(url);
-    if (target.endsWith('/queue'))
-      return new Response(queue, { headers: { 'content-type': 'text/event-stream' } });
-    if (target.endsWith('/heartbeat')) return jsonResponse({ nextHeartbeatMs: 1 });
-    if (target.endsWith('/status')) {
-      const value = JSON.parse(String(init?.body));
-      if (value.phase === 'completed') {
-        terminal.push(value);
-        if (terminal.length === 1) throw new Error('fixture lost callback');
-        controller.enqueue(new TextEncoder().encode('event: revoke\ndata: {}\n\n'));
-        controller.close();
+it.each([false, true])(
+  'retries a lost human-wait callback without replacing its outcome (late original response: %s)',
+  async (lateOriginal) => {
+    const worker: CloudWorkerRecord = {
+      baseUrl: 'https://cloud.test',
+      workerId: 'wrk_1',
+      workerToken: 'ocl_wrk_secret',
+      name: 'fixture',
+      heartbeatIntervalMs: 1,
+      registeredAt: '2026-12-10',
+      updatedAt: '2026-12-10',
+    };
+    const asn = assignment(payload);
+    const terminal: WorkerStatusDetail[] = [];
+    let rejectOriginal: ((error: Error) => void) | undefined;
+    let controller: ReadableStreamDefaultController<Uint8Array>;
+    const queue = new ReadableStream<Uint8Array>({
+      start(c) {
+        controller = c;
+        c.enqueue(new TextEncoder().encode(`event: assignment\ndata: ${JSON.stringify(asn)}\n\n`));
+      },
+    });
+    const fetchImpl = vi.fn(async (url: URL | RequestInfo, init?: RequestInit) => {
+      const target = String(url);
+      if (target.endsWith('/queue'))
+        return new Response(queue, { headers: { 'content-type': 'text/event-stream' } });
+      if (target.endsWith('/heartbeat')) return jsonResponse({ nextHeartbeatMs: 1 });
+      if (target.endsWith('/status')) {
+        const value = JSON.parse(String(init?.body)) as WorkerStatusDetail;
+        if (value.phase === 'completed') {
+          terminal.push(value);
+          if (terminal.length === 1) {
+            if (!lateOriginal) throw new Error('fixture lost callback');
+            return await new Promise<Response>((_resolve, reject) => {
+              rejectOriginal = reject;
+            });
+          }
+          const finish = () => {
+            rejectOriginal?.(new Error('fixture late lost response'));
+            controller.enqueue(new TextEncoder().encode('event: revoke\ndata: {}\n\n'));
+            controller.close();
+          };
+          // Allow the heartbeat to remove its pending map entry before the
+          // original request rejects: the failure guard must use execution state.
+          if (lateOriginal) setTimeout(finish, 0);
+          else finish();
+        }
+        expect(value.phase).not.toBe('failed');
       }
-      expect(value.phase).not.toBe('failed');
-    }
-    return jsonResponse({ ok: true });
-  }) as typeof fetch;
-  const executeAssignment = vi.fn(async () => ({
-    exitCode: 3,
-    result: {
-      engineRunId: 'engine-fixture',
-      completionReason: 'needs_human',
-      humanWait: { waitId: 'human-1', question: 'Approve?', to: 'slack:U0APPROVER' },
-    },
-  }));
-  await runCloudWorkerLoop({ worker, fetchImpl, executeAssignment });
-  expect(executeAssignment).toHaveBeenCalledTimes(1);
-  expect(terminal).toHaveLength(2);
-  expect(terminal[1]).toEqual(terminal[0]);
-});
+      return jsonResponse({ ok: true });
+    }) as typeof fetch;
+    const executeAssignment = vi.fn(async () => ({
+      exitCode: 3,
+      result: {
+        engineRunId: 'engine-fixture',
+        completionReason: 'needs_human',
+        humanWait: { waitId: 'human-1', question: 'Approve?', to: 'slack:U0APPROVER' },
+      },
+    }));
+    await runCloudWorkerLoop({ worker, fetchImpl, executeAssignment });
+    expect(executeAssignment).toHaveBeenCalledTimes(1);
+    expect(terminal).toHaveLength(2);
+    expect(terminal[1]).toEqual(terminal[0]);
+  }
+);

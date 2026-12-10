@@ -823,6 +823,7 @@ export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promi
             continue;
           }
           const startedAt = Date.now();
+          let executionReturned = false;
           try {
             await acknowledgeCloudWorkerAssignment({
               worker: options.worker,
@@ -853,6 +854,7 @@ export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promi
               worker: options.worker,
               signal: options.signal ?? new AbortController().signal,
             });
+            executionReturned = true;
             const terminal: WorkerStatusDetail = {
               phase: 'completed',
               exitCode: result.exitCode ?? 0,
@@ -870,9 +872,9 @@ export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promi
             pendingReports.delete(assignment.runId);
             options.log?.(`Assignment ${assignment.runId} completed.`);
           } catch (error) {
-            if (pendingReports.has(assignment.runId)) {
+            if (executionReturned) {
               options.log?.(
-                `Terminal report for ${assignment.runId} is pending; preserving its execution outcome.`
+                `Terminal response for ${assignment.runId} was unavailable; preserving its execution outcome.`
               );
               if (options.once) return;
               continue;
