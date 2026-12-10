@@ -55,7 +55,8 @@ pub fn send(
 
 /// A message the hook handed over at `at_ms` is never offered again: it is
 /// delivered once Copilot records it, accepted while it still may
-/// (`held::accepting`), and in doubt after that.
+/// (`held::accepting`; only a stop-handed message gets a released stop's
+/// extension), and in doubt after that.
 pub(super) fn hook_claimed(
     config: &CopilotConfig,
     sid: &str,
@@ -65,7 +66,7 @@ pub(super) fn hook_claimed(
     if recorded(config, sid, message_id) {
         return InjectOutcome::Delivered;
     }
-    if super::held::accepting(config, sid, at_ms) {
+    if super::held::accepting(config, sid, message_id, at_ms) {
         return InjectOutcome::Accepted("Copilot is accepting the hook message.".into());
     }
     InjectOutcome::InDoubt("The Copilot hook claimed this message, but native acceptance is unconfirmed; it will not be submitted again.".into())

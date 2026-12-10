@@ -105,10 +105,12 @@ pub(super) fn release_stop(config: &CopilotConfig, sid: &str) -> bool {
     true
 }
 
-/// Whether a message the hook claimed at `at_ms` for chat `sid` may still be
-/// recorded: within `PROOF` of the handoff, or of a later stop released for
-/// the chat, and never past `LIMIT` from the handoff.
-pub(super) fn accepting(config: &CopilotConfig, sid: &str, at_ms: i64) -> bool {
+/// Whether message `message_id`, which the hook claimed at `at_ms` for chat
+/// `sid`, may still be recorded: within `PROOF` of the claim, or, for a message
+/// a stop hook handed over (still in `handed`), of a later stop released for the
+/// chat, and never past `LIMIT` from the handoff. A message handed over by the
+/// tool route is never in `handed`, so a release never extends its window.
+pub(super) fn accepting(config: &CopilotConfig, sid: &str, message_id: &str, at_ms: i64) -> bool {
     if within(config, at_ms, PROOF) {
         return true;
     }
@@ -117,6 +119,7 @@ pub(super) fn accepting(config: &CopilotConfig, sid: &str, at_ms: i64) -> bool {
             .held
             .chats()
             .get(&sid.to_lowercase())
+            .filter(|chat| chat.handed.iter().any(|(id, _)| id == message_id))
             .and_then(|chat| chat.released_ms)
             .is_some_and(|released| released >= at_ms && within(config, released, PROOF))
 }

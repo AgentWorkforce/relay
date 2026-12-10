@@ -63,6 +63,12 @@ impl Chat {
         }
         take_answer(&self.config, &payload, SID, "stop")
     }
+    /// One tool-route handoff, as `hook_answer` makes it for a tool event:
+    /// never recorded as handed over by a stop.
+    fn tool(&self) -> Option<Value> {
+        let payload = json!({"sessionId":SID,"relayEvent":"tool","relayBinding":"binding"});
+        take_answer(&self.config, &payload, SID, "tool")
+    }
     fn outcome(&self, message: &str) -> InjectOutcome {
         match self.config.inbox.claimed(&format!("{SID}:{message}")) {
             Claimed::Hook { at_ms } => hook_claimed(&self.config, SID, message, at_ms),
@@ -209,4 +215,23 @@ fn the_acceptance_window_is_bounded() {
     assert_eq!(chat.stop(), Some(json!({})));
     // In doubt is final: a late receipt still acknowledges, nothing resends.
     assert!(chat.config.inbox.claimed(&format!("{SID}:m1")) != Claimed::Free);
+}
+
+#[test]
+fn a_release_does_not_extend_a_tool_route_claim() {
+    let chat = Chat::new();
+    chat.offer("m1");
+    chat.stop().unwrap();
+    chat.offer("m2");
+    let tool = chat.tool().unwrap();
+    assert!(tool["additionalContext"]
+        .as_str()
+        .unwrap()
+        .contains("Hello Copilot"));
+    // A stop released for the stop-handed m1.
+    chat.at(9_000);
+    assert_eq!(chat.stop(), None);
+    chat.at(35_000);
+    assert!(matches!(chat.outcome("m1"), InjectOutcome::Accepted(_)));
+    assert!(matches!(chat.outcome("m2"), InjectOutcome::InDoubt(_)));
 }
