@@ -182,21 +182,44 @@ struct Record {
 #[cfg(unix)]
 fn monotonic_ms() -> io::Result<u64> {
     let mut stamp: libc::timespec = unsafe { std::mem::zeroed() };
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut stamp) } != 0 {
+    // The admission deadline includes suspend, unlike Linux CLOCK_MONOTONIC.
+    #[cfg(target_os = "linux")]
+    let clock = libc::CLOCK_BOOTTIME;
+    #[cfg(target_os = "macos")]
+    let clock = libc::CLOCK_MONOTONIC_RAW;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let clock = libc::CLOCK_MONOTONIC;
+    if unsafe { libc::clock_gettime(clock, &mut stamp) } != 0 {
         return Err(io::Error::last_os_error());
     }
     let seconds =
         u64::try_from(stamp.tv_sec).map_err(|_| invalid("invalid Devin monotonic clock"))?;
     let nanos =
         u64::try_from(stamp.tv_nsec).map_err(|_| invalid("invalid Devin monotonic clock"))?;
-    seconds
+    let tick = seconds
         .checked_mul(1000)
         .and_then(|s| s.checked_add(nanos / 1_000_000))
-        .ok_or_else(|| invalid("invalid Devin monotonic clock"))
+        .ok_or_else(|| invalid("invalid Devin monotonic clock"))?;
+    Ok(test_clock_offset(tick))
 }
 #[cfg(windows)]
 fn monotonic_ms() -> io::Result<u64> {
-    Ok(unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() })
+    Ok(test_clock_offset(unsafe {
+        windows_sys::Win32::System::SystemInformation::GetTickCount64()
+    }))
+}
+
+#[cfg(test)]
+thread_local! { static CLOCK_OFFSET: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+fn test_clock_offset(tick: u64) -> u64 {
+    #[cfg(test)]
+    {
+        return CLOCK_OFFSET.with(|offset| tick.saturating_add(offset.get()));
+    }
+    #[cfg(not(test))]
+    {
+        tick
+    }
 }
 
 fn submission_age(record: &Record) -> Option<u64> {

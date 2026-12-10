@@ -502,13 +502,17 @@ fn merge_inbox_dir(from: &Path, into: &Path, allow_subdirs: bool) {
         }
         let dst = into.join(entry.file_name());
         if meta.file_type().is_file() {
-            if std::fs::symlink_metadata(&dst).is_err() {
-                let _ = std::fs::rename(&src, &dst);
-            } else if !entry
+            if entry
                 .file_name()
                 .to_str()
                 .is_some_and(|name| name.starts_with(".oversized-"))
             {
+                // Retained bytes are not delivery candidates. Move collisions
+                // to another excluded name, never overwrite either original.
+                let _ = move_recovery_marker(&src, into, &dst);
+            } else if std::fs::symlink_metadata(&dst).is_err() {
+                let _ = std::fs::rename(&src, &dst);
+            } else {
                 let _ = std::fs::remove_file(&src);
             }
         } else if allow_subdirs
@@ -523,6 +527,37 @@ fn merge_inbox_dir(from: &Path, into: &Path, allow_subdirs: bool) {
         }
     }
     let _ = crate::platform::fs::sync_dir(into);
+}
+
+fn move_recovery_marker(source: &Path, into: &Path, target: &Path) -> std::io::Result<()> {
+    let target = match std::fs::hard_link(source, target) {
+        Ok(()) => target.to_path_buf(),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AlreadyExists
+                && same_file::is_same_file(source, target).unwrap_or(false) =>
+        {
+            target.to_path_buf()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let collision = into.join(format!(
+                ".oversized-collision-{}.msg",
+                crate::relay::store::random_uuid()
+            ));
+            std::fs::hard_link(source, &collision)?;
+            collision
+        }
+        Err(e) => return Err(e),
+    };
+    crate::platform::fs::sync_dir(into)?;
+    std::fs::remove_file(source)?;
+    if let Some(parent) = source.parent() {
+        crate::platform::fs::sync_dir(parent)?;
+    }
+    crate::relay::diagnostics::write(format_args!(
+        "[devin] retained legacy recovery bytes moved to {}",
+        target.display()
+    ));
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -666,10 +701,21 @@ mod tests {
             std::fs::read_to_string(current.join(".oversized-collision.msg")).unwrap(),
             "current bytes"
         );
+        let collisions: Vec<_> = std::fs::read_dir(&current)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".oversized-collision-")
+            })
+            .collect();
+        assert_eq!(collisions.len(), 1);
         assert_eq!(
-            std::fs::read_to_string(legacy.join(".oversized-collision.msg")).unwrap(),
+            std::fs::read_to_string(collisions[0].path()).unwrap(),
             "old bytes"
         );
+        assert!(!legacy.exists());
         assert!(!current.join("drained").exists());
         assert!(!current.join("claimed").exists());
     }

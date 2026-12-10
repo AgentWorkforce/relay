@@ -6,6 +6,20 @@ const SESSION: &str = "native-test";
 const MESSAGE: &str = "message-1";
 const TEXT: &str = "[via Agent Relay] harmless test";
 
+struct ClockReset(u64);
+impl Drop for ClockReset {
+    fn drop(&mut self) {
+        CLOCK_OFFSET.with(|v| v.set(self.0));
+    }
+}
+fn advance_clock(by: u64) -> ClockReset {
+    ClockReset(CLOCK_OFFSET.with(|v| {
+        let previous = v.get();
+        v.set(previous + by);
+        previous
+    }))
+}
+
 fn config(home: &Path) -> DevinConfig {
     {
         let config = DevinConfig::from_env(&|_| None, home);
@@ -254,11 +268,7 @@ fn an_unsubmitted_claim_cannot_wait_or_submit_forever() {
     let claim = claim_exact(&config, SESSION, MESSAGE, TEXT, &consumer(&table, "one"))
         .unwrap()
         .unwrap();
-    let mut record = open_record(&claim.path, false)
-        .and_then(|mut f| read_record(&mut f, SESSION, &message_file(SESSION, MESSAGE)))
-        .unwrap();
-    record.claimed_tick_ms = 1;
-    std::fs::write(&claim.path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let _clock = advance_clock(SUBMIT_WITHIN.as_millis() as u64 + 1);
     assert!(matches!(
         observe_claim(&config, &table, SESSION, MESSAGE, TEXT),
         Some(InjectOutcome::InDoubt(_))
@@ -285,11 +295,7 @@ fn a_submitted_live_turn_has_no_age_based_cancellation() {
         .unwrap()
         .unwrap();
     submitted(&config, &claim.receipt).unwrap();
-    let mut record = open_record(&claim.path, false)
-        .and_then(|mut f| read_record(&mut f, SESSION, &message_file(SESSION, MESSAGE)))
-        .unwrap();
-    record.claimed_tick_ms = 1;
-    std::fs::write(&claim.path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let _clock = advance_clock(SUBMIT_WITHIN.as_millis() as u64 + 1);
     assert!(matches!(
         observe_claim(&config, &table, SESSION, MESSAGE, TEXT),
         Some(InjectOutcome::Accepted(_))
@@ -591,11 +597,7 @@ fn a_slow_advisory_does_not_expire_a_positively_written_hook_answer() {
         .unwrap()
         .pop()
         .unwrap();
-    let mut record = open_record(&claim.path, false)
-        .and_then(|mut f| read_record(&mut f, SESSION, &message_file(SESSION, MESSAGE)))
-        .unwrap();
-    record.claimed_tick_ms = 1;
-    std::fs::write(&claim.path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let _clock = advance_clock(SUBMIT_WITHIN.as_millis() as u64 + 1);
     assert!(matches!(
         observe_claim(&config, &table, SESSION, MESSAGE, TEXT),
         Some(InjectOutcome::Accepted(_))
