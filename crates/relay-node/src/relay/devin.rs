@@ -487,16 +487,6 @@ pub(crate) fn send_with_legacy_dev(
     if !is_session_id(session_id) || message_id.is_empty() {
         return InjectOutcome::Refused("invalid Devin session id".into());
     }
-    if text.len() as u64 > inbox::MAX_TEXT {
-        let staged = config
-            .inbox()
-            .join(inbox::message_file(session_id, message_id));
-        return match inbox::recovery::oversized(&config.inbox(), &staged) {
-            Ok(Some(path)) => InjectOutcome::Refused(format!("This older oversized Devin message was retained for recovery at {}. It was not automatically delivered.", path.display())),
-            Ok(None) => InjectOutcome::Refused("The Devin message exceeds the supported size; it was not staged.".into()),
-            Err(_) => InjectOutcome::Retry("An older oversized Devin message needs recovery; its original bytes are retained.".into()),
-        };
-    }
     if text.trim().is_empty() {
         return InjectOutcome::Refused("invalid Devin message size".into());
     }
@@ -509,6 +499,16 @@ pub(crate) fn send_with_legacy_dev(
         legacy_dev_runtime,
     ) {
         return outcome;
+    }
+    match std::fs::metadata(&config.data_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return InjectOutcome::Waiting("that Devin session is not running".into())
+        }
+        Err(_) => return InjectOutcome::Retry("Could not inspect Devin's data root.".into()),
+        Ok(meta) if !meta.is_dir() => {
+            return InjectOutcome::Retry("Devin's data root is unavailable.".into())
+        }
+        Ok(_) => {}
     }
     let name = inbox::message_file(session_id, message_id);
     let inbox = config.inbox();
@@ -532,10 +532,17 @@ pub(crate) fn send_with_legacy_dev(
     if inbox.join(DRAINED_DIR).join(&name).exists() {
         return InjectOutcome::Delivered;
     }
+    match inbox::recovery::retained(&inbox, &name) {
+        Ok(Some(path)) => return InjectOutcome::Refused(format!("This older oversized Devin message is retained for recovery at {}. It was not automatically delivered.",path.display())),
+        Err(_) => return InjectOutcome::Retry("Could not inspect Devin's retained message; its delivery remains queued.".into()),
+        Ok(None) => {},
+    }
+    match inbox::recovery::oversized_locked(&inbox, &target) {
+        Ok(Some(path)) => return InjectOutcome::Refused(format!("This older oversized Devin message is retained for recovery at {}. It was not automatically delivered.",path.display())),
+        Err(_) => return InjectOutcome::Retry("Could not inspect Devin's staged message; its delivery remains queued.".into()),
+        Ok(None) => {},
+    }
     if target.exists() {
-        if let Some(waiting) = inbox::capacity_outcome(&inbox) {
-            return waiting;
-        }
         match inbox::staged_body_matches(&target, text) {
             Ok(true) => {}
             Ok(false) => {
@@ -550,7 +557,12 @@ pub(crate) fn send_with_legacy_dev(
             }
         }
         return InjectOutcome::Accepted(
-            "in the session's inbox; its next lifecycle hook boundary drains it".into(),
+            "in Devin's local inbox; delivery has not yet been confirmed".into(),
+        );
+    }
+    if text.len() as u64 > inbox::MAX_TEXT {
+        return InjectOutcome::Refused(
+            "The Devin message exceeds the supported size; it was not staged.".into(),
         );
     }
     let Some(held) = held(config, table, uid, session_id) else {
@@ -1444,15 +1456,7 @@ mod tests {
             send(&config, &table, UID, "not/an-id", "m-1", "hello"),
             InjectOutcome::Refused(_)
         ));
-        // Only the shared route lock exists; no mail was queued.
-        assert_eq!(
-            std::fs::read_dir(config.inbox())
-                .unwrap()
-                .flatten()
-                .filter(|e| e.path().extension().is_some_and(|x| x == "msg"))
-                .count(),
-            0
-        );
+        assert!(!config.inbox().exists());
     }
 
     fn place(config: &DevinConfig, name: &str, text: &str) {

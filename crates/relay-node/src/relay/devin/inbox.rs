@@ -172,19 +172,39 @@ enum State {
 #[serde(deny_unknown_fields)]
 struct Record {
     version: u8,
-    claimed_at_ms: u64,
+    claimed_tick_ms: u64,
     receipt: Receipt,
     body_digest: String,
     state: State,
     text: Option<String>,
 }
 
-fn now_ms() -> io::Result<u64> {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .ok()
-        .and_then(|d| u64::try_from(d.as_millis()).ok())
-        .ok_or_else(|| invalid("could not establish Devin claim time"))
+#[cfg(unix)]
+fn monotonic_ms() -> io::Result<u64> {
+    let mut stamp: libc::timespec = unsafe { std::mem::zeroed() };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut stamp) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let seconds =
+        u64::try_from(stamp.tv_sec).map_err(|_| invalid("invalid Devin monotonic clock"))?;
+    let nanos =
+        u64::try_from(stamp.tv_nsec).map_err(|_| invalid("invalid Devin monotonic clock"))?;
+    seconds
+        .checked_mul(1000)
+        .and_then(|s| s.checked_add(nanos / 1_000_000))
+        .ok_or_else(|| invalid("invalid Devin monotonic clock"))
+}
+#[cfg(windows)]
+fn monotonic_ms() -> io::Result<u64> {
+    Ok(unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() })
+}
+
+fn submission_age(record: &Record) -> Option<u64> {
+    monotonic_ms().ok()?.checked_sub(record.claimed_tick_ms)
+}
+fn submission_expired(record: &Record) -> bool {
+    !matches!(record.receipt.consumer, Consumer::Hook { .. })
+        && submission_age(record).is_some_and(|age| age > SUBMIT_WITHIN.as_millis() as u64)
 }
 
 fn awaiting_submission(record: &Record) -> bool {
@@ -194,10 +214,7 @@ fn awaiting_submission(record: &Record) -> bool {
     if matches!(record.receipt.consumer, Consumer::Hook { .. }) {
         return true;
     }
-    now_ms()
-        .ok()
-        .and_then(|now| now.checked_sub(record.claimed_at_ms))
-        .is_some_and(|age| age <= SUBMIT_WITHIN.as_millis() as u64)
+    submission_age(record).is_some_and(|age| age <= SUBMIT_WITHIN.as_millis() as u64)
 }
 
 pub struct Claim {
@@ -269,22 +286,38 @@ fn name_matches(session: &str, name: &str) -> bool {
 }
 
 fn private_dir(path: &Path) -> io::Result<()> {
-    private_dir_with(path, private_fs::sync_dir)
+    let root = path
+        .ancestors()
+        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("relay"))
+        .and_then(Path::parent)
+        .ok_or_else(|| invalid("invalid Devin inbox root"))?;
+    private_dir_with(path, root, private_fs::sync_dir)
 }
 
-fn private_dir_with(path: &Path, mut sync: impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> {
+fn private_dir_with(
+    path: &Path,
+    root: &Path,
+    mut sync: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    // Devin creates its data root. Core never creates this anchor or assumes
+    // that a partial Core mkdir made it durable. Only Relay descendants are
+    // created here; every one and its parent are re-synced on retry.
+    if !path.starts_with(root) || !std::fs::metadata(root)?.is_dir() {
+        return Err(invalid("Devin's established data root is unavailable"));
+    }
     private_fs::create_private_dir_all(path)?;
     let meta = std::fs::symlink_metadata(path)?;
     if !meta.file_type().is_dir() || !private_fs::owned_by_current_user(&meta) {
         return Err(invalid("Devin inbox directory is not private"));
     }
     private_fs::set_mode(path, 0o700)?;
-    // Existence cannot prove an earlier attempt persisted the parent entry.
-    // Always retry the complete chain from the filesystem root downward.
-    for directory in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
-        if !directory.as_os_str().is_empty() {
-            sync(directory)?;
-        }
+    let chain: Vec<_> = path
+        .ancestors()
+        .take_while(|p| *p != root)
+        .chain(std::iter::once(root))
+        .collect();
+    for directory in chain.into_iter().rev() {
+        sync(directory)?;
     }
     Ok(())
 }
@@ -323,11 +356,23 @@ pub(super) fn route_lock(inbox: &Path) -> io::Result<File> {
 // Called under the source route lock, before reporting a staged acceptance.
 pub(super) fn capacity_locked(inbox: &Path) -> io::Result<bool> {
     let directory = inbox.join(CLAIMED);
-    if !directory.exists() {
-        return Ok(true);
+    match std::fs::symlink_metadata(&directory) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+        Ok(meta) if !meta.is_dir() => return Err(invalid("invalid Devin claim directory")),
+        Ok(_) => {}
     }
     prune_settled(&directory)?;
-    Ok(std::fs::read_dir(directory)?.take(MAX_CLAIMS).count() < MAX_CLAIMS)
+    Ok(claim_count(&directory)? < MAX_CLAIMS)
+}
+
+fn claim_count(directory: &Path) -> io::Result<usize> {
+    let mut count = 0;
+    for entry in std::fs::read_dir(directory)?.take(MAX_CLAIMS + 1) {
+        entry?;
+        count += 1;
+    }
+    Ok(count)
 }
 
 pub(super) fn capacity_outcome(inbox: &Path) -> Option<InjectOutcome> {
@@ -437,7 +482,7 @@ fn read_record(file: &mut File, session: &str, name: &str) -> io::Result<Record>
     }
     let record: Record =
         serde_json::from_slice(&data).map_err(|_| invalid("unreadable Devin claim"))?;
-    if record.version != 1
+    if record.version != 2
         || record.receipt.session != session
         || record.receipt.file != name
         || !name_matches(session, name)
@@ -582,7 +627,7 @@ fn claim_using(
     // record, which readers report as in doubt after the lock is released.
     let _journal = journal_lock(inbox, true)?;
     prune_settled(&directory)?;
-    let count = std::fs::read_dir(&directory)?.take(MAX_CLAIMS + 1).count();
+    let count = claim_count(&directory)?;
     if count >= MAX_CLAIMS {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -590,7 +635,7 @@ fn claim_using(
         ));
     }
     let mut claimed = Vec::new();
-    let claimed_at_ms = now_ms()?;
+    let claimed_tick_ms = monotonic_ms()?;
     let mut slots = MAX_CLAIMS - count;
     let hook = matches!(consumer, Consumer::Hook { .. });
     for staged in paths {
@@ -634,8 +679,8 @@ fn claim_using(
             consumer: consumer.clone(),
         };
         let record = Record {
-            version: 1,
-            claimed_at_ms,
+            version: 2,
+            claimed_tick_ms,
             receipt: receipt.clone(),
             body_digest: body_digest(&text),
             state: State::Claimed,
@@ -885,7 +930,7 @@ fn observation_record(
         open_record(path, false).and_then(|mut f| read_record(&mut f, session, name))?;
     let abandoned = matches!(record.state, State::Claimed | State::Submitted)
         && (record.receipt.consumer.definitely_dead(table)
-            || (record.state == State::Claimed && !awaiting_submission(&record)));
+            || (record.state == State::Claimed && submission_expired(&record)));
     if abandoned {
         record.state = State::InDoubt;
         record.text = None;

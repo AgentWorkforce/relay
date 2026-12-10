@@ -504,7 +504,11 @@ fn merge_inbox_dir(from: &Path, into: &Path, allow_subdirs: bool) {
         if meta.file_type().is_file() {
             if std::fs::symlink_metadata(&dst).is_err() {
                 let _ = std::fs::rename(&src, &dst);
-            } else {
+            } else if !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(".oversized-"))
+            {
                 let _ = std::fs::remove_file(&src);
             }
         } else if allow_subdirs
@@ -642,5 +646,31 @@ mod tests {
         migrate_legacy_dev_inbox(&shared_legacy, &shared_prod, false);
         assert!(shared_legacy.join("s1.dev.msg").is_file());
         assert!(!shared_prod.join("s1.dev.msg").exists());
+    }
+    #[test]
+    fn isolated_merge_preserves_recovery_markers_without_delivering_or_overwriting() {
+        let home = tempfile::tempdir().unwrap();
+        let legacy = home.path().join("inbox-dev.d");
+        let current = home.path().join("inbox.d");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(legacy.join(".oversized-one.msg"), "legacy bytes").unwrap();
+        std::fs::write(legacy.join(".oversized-collision.msg"), "old bytes").unwrap();
+        std::fs::write(current.join(".oversized-collision.msg"), "current bytes").unwrap();
+        migrate_legacy_dev_inbox(&legacy, &current, true);
+        assert_eq!(
+            std::fs::read_to_string(current.join(".oversized-one.msg")).unwrap(),
+            "legacy bytes"
+        );
+        assert_eq!(
+            std::fs::read_to_string(current.join(".oversized-collision.msg")).unwrap(),
+            "current bytes"
+        );
+        assert_eq!(
+            std::fs::read_to_string(legacy.join(".oversized-collision.msg")).unwrap(),
+            "old bytes"
+        );
+        assert!(!current.join("drained").exists());
+        assert!(!current.join("claimed").exists());
     }
 }

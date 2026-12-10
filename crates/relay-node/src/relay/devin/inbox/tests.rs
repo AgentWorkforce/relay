@@ -7,7 +7,11 @@ const MESSAGE: &str = "message-1";
 const TEXT: &str = "[via Agent Relay] harmless test";
 
 fn config(home: &Path) -> DevinConfig {
-    DevinConfig::from_env(&|_| None, home)
+    {
+        let config = DevinConfig::from_env(&|_| None, home);
+        private_fs::create_private_dir_all(&config.data_dir).unwrap();
+        config
+    }
 }
 
 fn processes() -> FakeProcesses {
@@ -253,7 +257,7 @@ fn an_unsubmitted_claim_cannot_wait_or_submit_forever() {
     let mut record = open_record(&claim.path, false)
         .and_then(|mut f| read_record(&mut f, SESSION, &message_file(SESSION, MESSAGE)))
         .unwrap();
-    record.claimed_at_ms = 1;
+    record.claimed_tick_ms = 1;
     std::fs::write(&claim.path, serde_json::to_vec(&record).unwrap()).unwrap();
     assert!(matches!(
         observe_claim(&config, &table, SESSION, MESSAGE, TEXT),
@@ -284,7 +288,7 @@ fn a_submitted_live_turn_has_no_age_based_cancellation() {
     let mut record = open_record(&claim.path, false)
         .and_then(|mut f| read_record(&mut f, SESSION, &message_file(SESSION, MESSAGE)))
         .unwrap();
-    record.claimed_at_ms = 1;
+    record.claimed_tick_ms = 1;
     std::fs::write(&claim.path, serde_json::to_vec(&record).unwrap()).unwrap();
     assert!(matches!(
         observe_claim(&config, &table, SESSION, MESSAGE, TEXT),
@@ -590,7 +594,7 @@ fn a_slow_advisory_does_not_expire_a_positively_written_hook_answer() {
     let mut record = open_record(&claim.path, false)
         .and_then(|mut f| read_record(&mut f, SESSION, &message_file(SESSION, MESSAGE)))
         .unwrap();
-    record.claimed_at_ms = 1;
+    record.claimed_tick_ms = 1;
     std::fs::write(&claim.path, serde_json::to_vec(&record).unwrap()).unwrap();
     assert!(matches!(
         observe_claim(&config, &table, SESSION, MESSAGE, TEXT),
@@ -944,7 +948,7 @@ fn a_full_replay_fence_journal_backpressures_without_dropping_mail_or_old_fences
             "new-message",
             "new text"
         ),
-        InjectOutcome::Waiting(_)
+        InjectOutcome::Accepted(_)
     ));
     assert_eq!(
         observe_claim(&config, &table, SESSION, MESSAGE, TEXT),
@@ -976,7 +980,7 @@ fn a_retry_syncs_existing_ancestors_after_an_earlier_partial_creation_failure() 
     let parent = home.path().join("one");
     let path = parent.join("two/inbox");
     let mut first = Vec::new();
-    assert!(private_dir_with(&path, |directory| {
+    assert!(private_dir_with(&path, home.path(), |directory| {
         first.push(directory.to_path_buf());
         if directory == parent {
             return Err(io::Error::other("synthetic ancestor fsync failure"));
@@ -989,18 +993,17 @@ fn a_retry_syncs_existing_ancestors_after_an_earlier_partial_creation_failure() 
         "the failed attempt already created every ancestor"
     );
     let mut retry = Vec::new();
-    private_dir_with(&path, |directory| {
+    private_dir_with(&path, home.path(), |directory| {
         retry.push(directory.to_path_buf());
         Ok(())
     })
     .unwrap();
-    let expected: Vec<_> = path
-        .ancestors()
-        .map(Path::to_path_buf)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+    let expected = vec![
+        home.path().to_path_buf(),
+        parent.clone(),
+        parent.join("two"),
+        path.clone(),
+    ];
     assert_eq!(
         retry, expected,
         "existence must never bypass an earlier failed parent sync"
@@ -1048,9 +1051,10 @@ fn oversized_legacy_mail_is_recoverable_and_no_longer_blocks_hook_scans() {
     assert_eq!(claims.len(), 1);
     assert_eq!(claims[0].text, "deliver this");
     assert!(!old.exists());
-    let recovered: Vec<_> = std::fs::read_dir(config.inbox().join("recovery"))
+    let recovered: Vec<_> = std::fs::read_dir(config.inbox())
         .unwrap()
         .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".oversized-"))
         .collect();
     assert_eq!(recovered.len(), 1);
     assert_eq!(std::fs::read_to_string(recovered[0].path()).unwrap(), text);
@@ -1091,22 +1095,227 @@ fn uncertain_claim_text_is_scrubbed_only_after_definitive_abandonment() {
 }
 
 #[test]
-fn a_full_recovery_area_keeps_the_original_oversized_file_intact() {
+fn retained_marker_collision_preserves_both_originals() {
     let home = tempfile::tempdir().unwrap();
     let config = config(home.path());
     let text = "x".repeat(MAX_TEXT as usize + 1);
     let staged = stage(&config, "oversized", &text);
-    let directory = config.inbox().join("recovery");
-    private_dir(&directory).unwrap();
-    for n in 0..32 {
-        std::fs::write(directory.join(format!("retained-{n}")), "retained").unwrap();
-    }
+    let marker = recovery::retained_path(
+        &config.inbox(),
+        staged.file_name().unwrap().to_str().unwrap(),
+    );
+    std::fs::write(&marker, "earlier retained bytes").unwrap();
     assert_eq!(
-        recovery::oversized(&config.inbox(), &staged)
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::WouldBlock
+        recovery::oversized(&config.inbox(), &staged).unwrap(),
+        Some(marker.clone())
     );
     assert_eq!(std::fs::read_to_string(staged).unwrap(), text);
-    assert_eq!(std::fs::read_dir(directory).unwrap().count(), 32);
+    assert_eq!(
+        std::fs::read_to_string(marker).unwrap(),
+        "earlier retained bytes"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn owned_unlistable_ancestors_above_the_vendor_anchor_are_not_opened() {
+    use std::os::unix::fs::PermissionsExt;
+    if crate::relay::peer::current_uid() == 0 {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let protected = home.path().join("protected");
+    let config = config(&protected);
+    std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let result = private_dir(&config.inbox());
+    std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o700)).unwrap();
+    result.unwrap();
+    assert!(private_dir_with(&config.inbox(), &config.data_dir, |p| {
+        if p == config.data_dir {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "anchor sync required",
+            ))
+        } else {
+            Ok(())
+        }
+    })
+    .is_err());
+}
+
+#[test]
+fn missing_vendor_anchor_is_not_created_by_core() {
+    let home = tempfile::tempdir().unwrap();
+    let config = DevinConfig::from_env(&|_| None, home.path());
+    assert!(private_dir(&config.inbox()).is_err());
+    assert!(!config.data_dir.exists());
+}
+
+#[test]
+fn an_invalid_claim_directory_is_not_treated_as_available_capacity() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    private_dir(&config.inbox()).unwrap();
+    assert!(capacity_locked(&config.inbox()).unwrap());
+    std::fs::write(config.inbox().join(CLAIMED), "not a directory").unwrap();
+    assert!(capacity_locked(&config.inbox()).is_err());
+    assert!(matches!(
+        capacity_outcome(&config.inbox()),
+        Some(InjectOutcome::Retry(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn inaccessible_claim_and_recovery_directories_preserve_the_error_signal() {
+    use std::os::unix::fs::PermissionsExt;
+    if crate::relay::peer::current_uid() == 0 {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let directory = config.inbox().join(CLAIMED);
+    private_dir(&directory).unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let capacity = capacity_locked(&config.inbox());
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        capacity.unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    std::fs::set_permissions(config.inbox(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let recovered = recovery::retained(&config.inbox(), &message_file(SESSION, MESSAGE));
+    std::fs::set_permissions(config.inbox(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        recovered.unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}
+
+#[test]
+fn a_future_monotonic_stamp_keeps_uncertainty_nonterminal() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let table = processes();
+    stage(&config, MESSAGE, TEXT);
+    let claim = claim_exact(&config, SESSION, MESSAGE, TEXT, &consumer(&table, "one"))
+        .unwrap()
+        .unwrap();
+    let mut record = open_record(&claim.path, false)
+        .and_then(|mut f| read_record(&mut f, SESSION, &message_file(SESSION, MESSAGE)))
+        .unwrap();
+    record.claimed_tick_ms = monotonic_ms().unwrap() + 60_000;
+    std::fs::write(&claim.path, serde_json::to_vec(&record).unwrap()).unwrap();
+    assert!(matches!(
+        observe_claim(&config, &table, SESSION, MESSAGE, TEXT),
+        Some(InjectOutcome::InDoubt(_))
+    ));
+    let record = open_record(&claim.path, false)
+        .and_then(|mut f| read_record(&mut f, SESSION, &message_file(SESSION, MESSAGE)))
+        .unwrap();
+    assert_eq!(record.state, State::Claimed);
+    assert!(record.text.is_some());
+    assert!(submitted(&config, &claim.receipt).is_err());
+}
+
+#[test]
+fn root_recovery_markers_are_never_claimed_printed_or_counted() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let text = "x".repeat(MAX_TEXT as usize + 1);
+    let staged = stage(&config, "oversized", &text);
+    let marker = recovery::oversized(&config.inbox(), &staged)
+        .unwrap()
+        .unwrap();
+    let owner = Consumer::Hook {
+        process: processes().process(40).unwrap().into(),
+    };
+    assert!(claim_in(&config.inbox(), SESSION, &owner, MAX_BATCH)
+        .unwrap()
+        .is_empty());
+    assert!(super::super::hook_answer_in(
+        &config.inbox(),
+        &serde_json::json!({"hook_event_name":"PreToolUse","session_id":SESSION})
+    )
+    .is_none());
+    assert!(capacity_locked(&config.inbox()).unwrap());
+    assert!(!config.inbox().join(CLAIMED).exists());
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), text);
+}
+
+#[cfg(unix)]
+#[test]
+fn existing_receipts_and_staging_survive_a_larger_regenerated_hint() {
+    use crate::relay::delivery::policy::{injected_text, Delivery};
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let table = processes();
+    let delivery = Delivery {
+        message_id: MESSAGE.into(),
+        text: Some("body".into()),
+        ..Default::default()
+    };
+    let old = injected_text(&delivery, "target", false, Some("short hint"));
+    let large = injected_text(
+        &delivery,
+        "target",
+        false,
+        Some(&"h".repeat(MAX_TEXT as usize + 1)),
+    );
+    stage(&config, MESSAGE, &old);
+    let send = || {
+        super::super::send(
+            &config,
+            &table,
+            crate::relay::peer::current_uid(),
+            SESSION,
+            MESSAGE,
+            &large,
+        )
+    };
+    assert!(matches!(send(), InjectOutcome::Accepted(_)));
+    let claim = claim_exact(&config, SESSION, MESSAGE, &old, &consumer(&table, "one"))
+        .unwrap()
+        .unwrap();
+    submitted(&config, &claim.receipt).unwrap();
+    delivered(&config, &claim.receipt).unwrap();
+    assert!(matches!(send(), InjectOutcome::Delivered));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shorter_hint_does_not_bypass_retained_oversized_legacy_mail() {
+    use crate::relay::delivery::policy::{injected_text, Delivery};
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let delivery = Delivery {
+        message_id: MESSAGE.into(),
+        text: Some("body".into()),
+        ..Default::default()
+    };
+    let large = injected_text(
+        &delivery,
+        "target",
+        false,
+        Some(&"h".repeat(MAX_TEXT as usize + 1)),
+    );
+    let small = injected_text(&delivery, "target", false, None);
+    let staged = stage(&config, MESSAGE, &large);
+    assert!(matches!(
+        super::super::send(
+            &config,
+            &processes(),
+            crate::relay::peer::current_uid(),
+            SESSION,
+            MESSAGE,
+            &small
+        ),
+        InjectOutcome::Refused(_)
+    ));
+    assert!(!staged.exists());
+    assert!(
+        recovery::retained(&config.inbox(), &message_file(SESSION, MESSAGE))
+            .unwrap()
+            .is_some()
+    );
 }
