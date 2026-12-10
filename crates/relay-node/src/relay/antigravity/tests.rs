@@ -206,14 +206,14 @@ fn profile_sidecar_targets_its_own_core_and_refresh_respects_off() {
     }
     let home = tempfile::tempdir().unwrap();
     let config = AntigravityConfig::from_env(&|_| None, home.path());
-    config.set_build(crate::relay::outbound::Build::Profile("wakeqa".into()));
+    config.set_build(crate::relay::outbound::Build::Profile("-wakeqa".into()));
     let settings = AntigravitySettings::new(&config, helper_at("agent-relay-probe"));
     settings.set_enabled(true).unwrap();
     assert!(settings.enabled());
     for event in ["start", "pre", "post", "stop"] {
         let command = super::settings::installed_command(&config, event).unwrap();
         assert!(command.ends_with(&format!(
-            "antigravity-hook --event {event} --profile wakeqa"
+            "antigravity-hook --event {event} --profile=-wakeqa"
         )));
     }
     let definition = config
@@ -223,7 +223,7 @@ fn profile_sidecar_targets_its_own_core_and_refresh_respects_off() {
         serde_json::from_slice(&std::fs::read(&definition).unwrap()).unwrap();
     assert_eq!(
         entry["args"],
-        json!(["antigravity-sidecar", "--profile", "wakeqa"])
+        json!(["antigravity-sidecar", "--profile=-wakeqa"])
     );
     let global = config.config_dir.join("config.json");
     let mut root: serde_json::Value =
@@ -251,6 +251,26 @@ fn broken_sidecar_config_does_not_block_hook_disable() {
     std::fs::write(&global, b"not json").unwrap();
     assert!(settings.set_enabled(false).is_err());
     assert!(!settings.enabled());
+}
+
+#[test]
+fn failed_sidecar_setup_rolls_back_only_a_new_hook() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let config = AntigravityConfig::from_env(&|_| None, home.path());
+    let settings = AntigravitySettings::new(&config, helper_at("agent-relay-probe"));
+    std::fs::create_dir_all(&config.config_dir).unwrap();
+    std::fs::write(config.config_dir.join("config.json"), b"not json").unwrap();
+    assert!(settings.set_enabled(true).is_err());
+    assert!(!settings.enabled());
+
+    std::fs::write(config.config_dir.join("config.json"), b"{}").unwrap();
+    settings.set_enabled(true).unwrap();
+    std::fs::write(config.config_dir.join("config.json"), b"not json").unwrap();
+    assert!(settings.set_enabled(true).is_err());
+    assert!(settings.enabled());
 }
 
 #[test]

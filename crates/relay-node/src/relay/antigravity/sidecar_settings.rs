@@ -36,7 +36,7 @@ fn managed_for(config: &AntigravityConfig) -> Value {
         crate::relay::outbound::Build::Production => json!(["antigravity-sidecar"]),
         crate::relay::outbound::Build::Development => json!(["antigravity-sidecar", "--dev"]),
         crate::relay::outbound::Build::Profile(id) => {
-            json!(["antigravity-sidecar", "--profile", id])
+            json!(["antigravity-sidecar", format!("--profile={id}")])
         }
     };
     value["args"] = args;

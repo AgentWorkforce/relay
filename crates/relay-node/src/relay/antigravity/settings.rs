@@ -102,8 +102,15 @@ impl AntigravitySettings {
             .unwrap_or_else(|poison| poison.into_inner());
         let _file_lock = self.hooks_lock()?;
         if enabled {
+            let was_enabled = self.enabled();
             self.set_hooks_enabled(true)?;
-            super::sidecar_settings::enable(&self.config, true)
+            if let Err(error) = super::sidecar_settings::enable(&self.config, true) {
+                if !was_enabled {
+                    self.set_hooks_enabled(false)?;
+                }
+                return Err(error);
+            }
+            Ok(())
         } else {
             let sidecar = super::sidecar_settings::disable(&self.config);
             let hooks = self.set_hooks_enabled(false);
@@ -272,7 +279,7 @@ fn hook_command_for(
     match build {
         crate::relay::outbound::Build::Production => base,
         crate::relay::outbound::Build::Development => format!("{base} --dev"),
-        crate::relay::outbound::Build::Profile(id) => format!("{base} --profile {id}"),
+        crate::relay::outbound::Build::Profile(id) => format!("{base} --profile={id}"),
     }
 }
 
@@ -400,7 +407,7 @@ pub(super) fn caller_is_hook(
         crate::relay::outbound::Build::Production => {}
         crate::relay::outbound::Build::Development => expected.push("--dev".to_owned()),
         crate::relay::outbound::Build::Profile(id) => {
-            expected.extend(["--profile".to_owned(), id]);
+            expected.push(format!("--profile={id}"));
         }
     }
     args.len() == expected.len() + 1 && args[1..] == expected[..]

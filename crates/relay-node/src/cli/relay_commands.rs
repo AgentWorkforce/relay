@@ -315,7 +315,7 @@ pub enum RelayCommands {
     AntigravityHook {
         #[arg(long)]
         dev: bool,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "dev")]
         profile: Option<String>,
         #[arg(long, value_parser = ["start", "pre", "post", "stop"])]
         event: String,
@@ -325,7 +325,7 @@ pub enum RelayCommands {
     AntigravitySidecar {
         #[arg(long)]
         dev: bool,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "dev")]
         profile: Option<String>,
     },
     /// Agent Relay's Cursor CLI hook, which Cursor runs after each tool call,
@@ -932,6 +932,21 @@ mod tests {
                 assert_eq!(topic.as_deref(), Some("- weekly goals"));
             }
             _ => panic!("subscribe-channel"),
+        }
+    }
+
+    #[test]
+    fn antigravity_profile_commands_accept_leading_hyphens_and_refuse_dev() {
+        for command in ["antigravity-hook", "antigravity-sidecar"] {
+            let args = if command == "antigravity-hook" {
+                vec![command, "--event", "stop", "--profile=-acme"]
+            } else {
+                vec![command, "--profile=-acme"]
+            };
+            assert!(parse(&args).is_ok());
+            let mut conflicting = args;
+            conflicting.push("--dev");
+            assert!(parse(&conflicting).is_err());
         }
     }
 }
