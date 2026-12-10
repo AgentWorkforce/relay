@@ -528,6 +528,33 @@ impl TurnInbox {
         .unwrap_or(false)
     }
 
+    /// Threads and claim IDs still offered to a hook, in delivery order.
+    /// A native host may use this to nudge an idle conversation; the hook
+    /// remains the only route that can claim and hand over the message text.
+    pub fn pending_offers(&self) -> Vec<(String, String)> {
+        let offers = self.offers();
+        if offers.is_empty() {
+            return Vec::new();
+        }
+        self.edit(|journal, _| {
+            let mut pending: Vec<_> = journal
+                .claims
+                .iter()
+                .filter(|(id, claim)| claim.route == Route::Offered && offers.contains_key(*id))
+                .map(|(id, claim)| (claim.order, claim.thread.clone(), id.clone()))
+                .collect();
+            pending.sort_by_key(|(order, _, _)| *order);
+            (
+                pending
+                    .into_iter()
+                    .map(|(_, thread, id)| (thread, id))
+                    .collect(),
+                false,
+            )
+        })
+        .unwrap_or_default()
+    }
+
     /// Hands the hook `thread`'s first offered message that delivery still
     /// offers, once its claim is on disk; `None` when nothing waits or the
     /// claim cannot be written.

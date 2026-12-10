@@ -34,6 +34,9 @@ impl Outbound {
                 "This core does not sign Claude chat proofs.",
             ));
         }
+        if request.path == "/antigravity/wake" {
+            return self.antigravity_wake(pid, uid).await;
+        }
         let fields = payload(request, Purpose::Json)?;
         if request.path == "/copilot/hook" {
             return self.copilot_hook(pid, uid, &fields).await;

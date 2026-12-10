@@ -318,6 +318,12 @@ pub enum RelayCommands {
         #[arg(long, value_parser = ["start", "pre", "post", "stop"])]
         event: String,
     },
+    /// Antigravity App's managed idle-wake sidecar.
+    #[command(hide = true)]
+    AntigravitySidecar {
+        #[arg(long)]
+        dev: bool,
+    },
     /// Agent Relay's Cursor CLI hook, which Cursor runs after each tool call,
     /// when a turn ends and before a prompt starts one: hands the session
     /// the relay messages waiting for it (`additional_context`, or
@@ -719,6 +725,7 @@ pub fn run(command: RelayCommands) -> Result<()> {
         RelayCommands::DevinHook { dev } => relay::cli::devin_hook(dev),
         RelayCommands::CopilotHook { dev, event } => relay::cli::copilot_hook(dev, &event),
         RelayCommands::AntigravityHook { dev, event } => relay::cli::antigravity_hook(dev, &event),
+        RelayCommands::AntigravitySidecar { dev } => relay::cli::antigravity_sidecar(dev),
         RelayCommands::CursorHook { dev, wait } => relay::cli::cursor_hook(dev, wait),
         RelayCommands::ClaudeSessionHook {
             dev,

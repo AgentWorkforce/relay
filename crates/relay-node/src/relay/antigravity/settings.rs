@@ -43,6 +43,11 @@ impl AntigravitySettings {
         self.config.enabled()
     }
 
+    /// Whether the App's managed idle-wake sidecar is configured and on.
+    pub fn wake_enabled(&self) -> bool {
+        super::sidecar_settings::active(&self.config)
+    }
+
     fn hooks_lock(&self) -> Result<std::fs::File, String> {
         let path = self
             .config
@@ -55,6 +60,14 @@ impl AntigravitySettings {
     /// Bring an already-installed managed entry up to date with the current
     /// helper path and event timeouts without re-enabling after an explicit Off.
     pub fn refresh(&self) -> Result<(), String> {
+        self.refresh_hooks()?;
+        if self.enabled() {
+            super::sidecar_settings::enable(&self.config, false)?;
+        }
+        Ok(())
+    }
+
+    fn refresh_hooks(&self) -> Result<(), String> {
         if !proof::SUPPORTED || !helper_usable(PLATFORM, &self.config.helper()) {
             return Ok(());
         }
@@ -83,6 +96,23 @@ impl AntigravitySettings {
     }
 
     pub fn set_enabled(&self, enabled: bool) -> Result<(), String> {
+        if enabled {
+            let was_enabled = self.enabled();
+            self.set_hooks_enabled(true)?;
+            if let Err(error) = super::sidecar_settings::enable(&self.config, true) {
+                if !was_enabled {
+                    let _ = self.set_hooks_enabled(false);
+                }
+                return Err(error);
+            }
+            Ok(())
+        } else {
+            super::sidecar_settings::disable(&self.config)?;
+            self.set_hooks_enabled(false)
+        }
+    }
+
+    fn set_hooks_enabled(&self, enabled: bool) -> Result<(), String> {
         if enabled && !proof::SUPPORTED {
             return Err(proof::UNSUPPORTED.into());
         }

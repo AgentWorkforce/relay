@@ -6,6 +6,58 @@ use crate::relay::store::{SessionKind, Target};
 use serde_json::{json, Map, Value};
 
 impl Outbound {
+    pub(super) async fn antigravity_wake(
+        &self,
+        pid: i32,
+        uid: u32,
+    ) -> Result<Value, OutboundError> {
+        if uid != self.uid {
+            return Err(OutboundError::not_this_user());
+        }
+        let core = self.core.clone();
+        let directory = core.plugins.sessions.clone();
+        let workspace = core.workspace();
+        let generation = core.plugins.cloud.identity_sync_generation();
+        let sid = tokio::task::spawn_blocking(move || {
+            let current = || {
+                core.workspace() == workspace
+                    && core.plugins.cloud.identity_sync_generation() == generation
+            };
+            let allowed = |sid: &str, binding: &str| {
+                let target = Target::new(SessionKind::Antigravity, sid);
+                if binding == crate::relay::antigravity::CONNECT_BINDING {
+                    return core
+                        .connect
+                        .lock()
+                        .unwrap()
+                        .sessions
+                        .contains_key(&target.key());
+                }
+                core.store.read(|store| {
+                    store.registration_for(&target).is_some_and(|registration| {
+                        workspace.as_ref().is_some_and(|workspace| {
+                            registration.base_url == workspace.base_url
+                                && core.key_for(registration).as_ref() == Some(&workspace.key)
+                                && binding
+                                    == format!(
+                                        "{}:{}",
+                                        registration.agent_id, registration.registered_at
+                                    )
+                        })
+                    })
+                })
+            };
+            directory.antigravity_wake_candidate(pid, &allowed, &current)
+        })
+        .await
+        .ok()
+        .flatten();
+        Ok(match sid {
+            Some(sid) => json!({"conversationId": sid}),
+            None => json!({}),
+        })
+    }
+
     pub(super) async fn antigravity_hook(
         &self,
         pid: i32,
