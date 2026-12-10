@@ -26,6 +26,7 @@ import {
   type WorkerEnrollmentTokenStream,
 } from '../lib/cloud-worker-enrollment-token.js';
 import { buildRelayflowsRunArgs, resolveAgentRelayCliChildCommand } from '../lib/agent-relay-cli-reentry.js';
+import { createHostedAssignmentRunner } from '../lib/cloud-worker-hosted.js';
 import {
   isCliCredentialsPayload,
   cliLoginHome,
@@ -249,7 +250,8 @@ export function createDefaultAssignmentRunner(
   deps: CloudWorkerDependencies,
   options: { localAgent?: boolean } = {}
 ): ExecuteWorkerAssignment {
-  return async ({ payload, worker, signal }) => {
+  return async ({ assignment, payload, worker, signal }) => {
+    if (payload.hostedRuntime) return createHostedAssignmentRunner(deps, options)({ assignment, payload, worker, signal });
     // Cloud owns assignment control-plane semantics. Relayflows owns execution.
     // This boundary materializes a fresh Cloud payload into a local workflow
     // directory/env and re-enters Relay's v2 `flows run` surface. State-bearing
@@ -465,6 +467,7 @@ export function registerCloudWorkerCommands(
           env: deps.env,
           fetchImpl: deps.fetchImpl,
           hostInfo: {
+            flowRuntimeV2: true,
             hostname: os.hostname(),
             platform: os.platform(),
             arch: os.arch(),
