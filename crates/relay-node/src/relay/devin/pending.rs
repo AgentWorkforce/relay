@@ -26,26 +26,19 @@ pub struct PendingMessage {
     pub message_id: String,
     pub text: String,
 }
+#[derive(Clone)]
 struct Offer {
+    revision: u64,
     registration: Registration,
     message: PendingMessage,
 }
 #[derive(Default)]
 pub(crate) struct Offers {
     entries: VecDeque<Offer>,
+    revision: u64,
 }
 
 impl Offers {
-    fn retain_staged(&mut self, config: &DevinConfig) {
-        self.entries.retain(|o| {
-            inbox::staged_exact(
-                config,
-                &o.registration.target.id,
-                &o.message.message_id,
-                &o.message.text,
-            )
-        });
-    }
     fn publish(&mut self, registration: &Registration, message: PendingMessage) -> bool {
         self.entries.retain(|o| {
             o.registration == *registration
@@ -77,7 +70,12 @@ impl Offers {
         {
             return false;
         }
+        let Some(revision) = self.revision.checked_add(1) else {
+            return false;
+        };
+        self.revision = revision;
         self.entries.push_back(Offer {
+            revision,
             registration: registration.clone(),
             message,
         });
@@ -103,6 +101,38 @@ impl Offers {
     }
 }
 impl Core {
+    fn prune_devin_with(&self, mut valid: impl FnMut(&Offer) -> bool) {
+        let snapshot = self
+            .delivery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .devin_offers
+            .entries
+            .clone();
+        // No filesystem work while Core's global delivery mutex is held.
+        // Revisions fence a newer offer published while this snapshot checks.
+        let stale: HashSet<_> = snapshot
+            .iter()
+            .filter(|o| !valid(o))
+            .map(|o| o.revision)
+            .collect();
+        self.delivery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .devin_offers
+            .entries
+            .retain(|o| !stale.contains(&o.revision));
+    }
+    fn prune_devin_offers(&self, config: &DevinConfig) {
+        self.prune_devin_with(|o| {
+            inbox::staged_exact(
+                config,
+                &o.registration.target.id,
+                &o.message.message_id,
+                &o.message.text,
+            )
+        });
+    }
     fn devin_inbox_config(&self) -> DevinConfig {
         DevinConfig::from_env(&|key| self.config.env.get(key).cloned(), &self.config.home)
     }
@@ -116,17 +146,20 @@ impl Core {
         if registration.target.kind != SessionKind::Devin {
             return vec![];
         }
-        let current = self.store.read(|store| store.registrations.clone());
-        let mut state = self.delivery.lock().unwrap_or_else(PoisonError::into_inner);
-        state
-            .devin_offers
-            .entries
-            .retain(|o| current.contains(&o.registration));
-        state.devin_offers.retain_staged(&self.devin_inbox_config());
-        if !current.contains(registration) {
-            return vec![];
-        }
-        state.devin_offers.read(registration)
+        self.prune_devin_offers(&self.devin_inbox_config());
+        // Store -> delivery is Core's existing lock order. No filesystem I/O
+        // runs here, and a stale store snapshot cannot erase a newer offer.
+        self.store.read(|store| {
+            let mut state = self.delivery.lock().unwrap_or_else(PoisonError::into_inner);
+            state
+                .devin_offers
+                .entries
+                .retain(|o| store.registrations.contains(&o.registration));
+            if !store.registrations.contains(registration) {
+                return vec![];
+            }
+            state.devin_offers.read(registration)
+        })
     }
     pub(crate) fn record_devin_offer(
         &self,
@@ -141,8 +174,8 @@ impl Core {
         let config = self.devin_inbox_config();
         let is_staged = matches!(outcome, InjectOutcome::Accepted(_))
             && inbox::staged_exact(&config, &registration.target.id, &delivery.message_id, text);
+        self.prune_devin_offers(&config);
         let mut state = self.delivery.lock().unwrap_or_else(PoisonError::into_inner);
-        state.devin_offers.retain_staged(&config);
         if !is_staged {
             return;
         }

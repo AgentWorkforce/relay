@@ -487,7 +487,17 @@ pub(crate) fn send_with_legacy_dev(
     if !is_session_id(session_id) || message_id.is_empty() {
         return InjectOutcome::Refused("invalid Devin session id".into());
     }
-    if text.trim().is_empty() || text.len() as u64 > inbox::MAX_TEXT {
+    if text.len() as u64 > inbox::MAX_TEXT {
+        let staged = config
+            .inbox()
+            .join(inbox::message_file(session_id, message_id));
+        return match inbox::recovery::oversized(&config.inbox(), &staged) {
+            Ok(Some(path)) => InjectOutcome::Refused(format!("This older oversized Devin message was retained for recovery at {}. It was not automatically delivered.", path.display())),
+            Ok(None) => InjectOutcome::Refused("The Devin message exceeds the supported size; it was not staged.".into()),
+            Err(_) => InjectOutcome::Retry("An older oversized Devin message needs recovery; its original bytes are retained.".into()),
+        };
+    }
+    if text.trim().is_empty() {
         return InjectOutcome::Refused("invalid Devin message size".into());
     }
     if let Some(outcome) = crate::relay::harness::devin::deliver_with_legacy_dev(
@@ -523,10 +533,21 @@ pub(crate) fn send_with_legacy_dev(
         return InjectOutcome::Delivered;
     }
     if target.exists() {
-        if !inbox::staged_body_matches(&target, text) {
-            return InjectOutcome::Refused(
-                "The same Devin message ID was reused with a different body.".into(),
-            );
+        if let Some(waiting) = inbox::capacity_outcome(&inbox) {
+            return waiting;
+        }
+        match inbox::staged_body_matches(&target, text) {
+            Ok(true) => {}
+            Ok(false) => {
+                return InjectOutcome::Refused(
+                    "The same Devin message ID was reused with a different body.".into(),
+                )
+            }
+            Err(_) => {
+                return InjectOutcome::Retry(
+                    "Could not read Devin's staged message; its delivery remains queued.".into(),
+                )
+            }
         }
         return InjectOutcome::Accepted(
             "in the session's inbox; its next lifecycle hook boundary drains it".into(),
@@ -542,6 +563,9 @@ pub(crate) fn send_with_legacy_dev(
             // session's durable queue, which loses nothing the pipe would.
             Err(_) => {}
         }
+    }
+    if let Some(waiting) = inbox::capacity_outcome(&inbox) {
+        return waiting;
     }
     let staging = inbox.join(format!(".{name}.tmp"));
     if let Err(error) = std::fs::create_dir_all(&inbox) {

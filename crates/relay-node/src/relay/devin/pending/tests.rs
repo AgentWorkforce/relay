@@ -191,6 +191,17 @@ fn submitted_removed_and_settled_offers_disappear_without_consuming_other_mail()
         .inbox()
         .join(inbox::message_file(&r.target.id, "two"))
         .exists());
+    for untouched in ["one", "three"] {
+        assert_eq!(
+            std::fs::read_to_string(
+                core.devin_inbox_config()
+                    .inbox()
+                    .join(inbox::message_file(&r.target.id, untouched))
+            )
+            .unwrap(),
+            untouched
+        );
+    }
 }
 
 #[test]
@@ -264,4 +275,34 @@ fn the_global_count_and_byte_caps_do_not_evict_existing_offers() {
     }
     assert!(accepted > 0 && accepted < MAX_OFFERS);
     assert_eq!(bytes.entries.len(), accepted);
+}
+
+#[test]
+fn filesystem_validation_never_holds_the_global_delivery_lock_or_erases_a_new_offer() {
+    let root = tempfile::tempdir().unwrap();
+    let core = fixture(root.path());
+    let r = registration();
+    register(&core, &r);
+    offer(&core, &r, "old", "old");
+    let mut checked = 0;
+    core.prune_devin_with(|_| {
+        checked += 1;
+        let mut state = core
+            .delivery
+            .try_lock()
+            .expect("filesystem validation must not hold global delivery lock");
+        state.devin_offers.settled("delivery-old");
+        assert!(state.devin_offers.publish(
+            &r,
+            PendingMessage {
+                delivery_id: "delivery-old".into(),
+                message_id: "old".into(),
+                text: "replacement".into()
+            }
+        ));
+        false
+    });
+    assert_eq!(checked, 1);
+    let state = core.delivery.lock().unwrap();
+    assert_eq!(state.devin_offers.read(&r)[0].text, "replacement");
 }

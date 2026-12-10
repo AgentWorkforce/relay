@@ -16,6 +16,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+pub(super) mod recovery;
 
 const CLAIMED: &str = "claimed";
 pub(super) const MAX_TEXT: u64 = 512 * 1024;
@@ -45,6 +46,14 @@ impl From<ProcessInfo> for ProcessBirth {
 }
 
 impl ProcessBirth {
+    fn definitely_dead(&self, table: &dyn ProcessTable) -> bool {
+        let table = table.uncached().unwrap_or(table);
+        table.process_gone(self.pid)
+            || table.zombie(self.pid)
+            || table
+                .process(self.pid)
+                .is_some_and(|p| p.uid != self.uid || p.start != self.start)
+    }
     fn live(&self, table: &dyn ProcessTable) -> bool {
         let table = table.uncached().unwrap_or(table);
         !table.zombie(self.pid)
@@ -70,6 +79,21 @@ pub enum Consumer {
 }
 
 impl Consumer {
+    fn definitely_dead(&self, table: &dyn ProcessTable) -> bool {
+        match self {
+            Self::Hook { process } => process.definitely_dead(table),
+            Self::Acp {
+                helper,
+                controller,
+                child,
+                ..
+            } => {
+                helper.definitely_dead(table)
+                    || controller.definitely_dead(table)
+                    || child.definitely_dead(table)
+            }
+        }
+    }
     pub fn acp(
         helper: ProcessInfo,
         controller: ProcessInfo,
@@ -194,6 +218,8 @@ fn hash(text: &str) -> String {
 // before a reference-matched closing line. Only reply/authority scaffolding
 // and downloaded-attachment presentation lie outside those boundaries. Never
 // strip matching-looking lines out of the body. Unframed input is all content.
+// policy::frame::body defangs a sender's imitation of the closing line, so
+// only Core's own reference-matched delimiter can end the body here.
 pub(super) fn body_digest(text: &str) -> String {
     let Some((head, tail)) = text.split_once("\n\n") else {
         return hash(text);
@@ -228,8 +254,8 @@ pub(super) fn body_digest(text: &str) -> String {
     hash(body)
 }
 
-pub(super) fn staged_body_matches(path: &Path, text: &str) -> bool {
-    staged_text(path).is_ok_and(|old| body_digest(&old) == body_digest(text))
+pub(super) fn staged_body_matches(path: &Path, text: &str) -> io::Result<bool> {
+    staged_text(path).map(|old| body_digest(&old) == body_digest(text))
 }
 
 fn name_matches(session: &str, name: &str) -> bool {
@@ -243,24 +269,24 @@ fn name_matches(session: &str, name: &str) -> bool {
 }
 
 fn private_dir(path: &Path) -> io::Result<()> {
-    let missing: Vec<_> = path.ancestors().take_while(|p| !p.exists()).collect();
+    private_dir_with(path, private_fs::sync_dir)
+}
+
+fn private_dir_with(path: &Path, mut sync: impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> {
     private_fs::create_private_dir_all(path)?;
     let meta = std::fs::symlink_metadata(path)?;
     if !meta.file_type().is_dir() || !private_fs::owned_by_current_user(&meta) {
         return Err(invalid("Devin inbox directory is not private"));
     }
     private_fs::set_mode(path, 0o700)?;
-    for created in missing.into_iter().rev() {
-        if let Some(parent) = created.parent() {
-            private_fs::sync_dir(parent)?;
+    // Existence cannot prove an earlier attempt persisted the parent entry.
+    // Always retry the complete chain from the filesystem root downward.
+    for directory in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        if !directory.as_os_str().is_empty() {
+            sync(directory)?;
         }
     }
-    // Another writer may just have created it. Its existence is not proof
-    // that its parent entry survived a successful directory sync.
-    if let Some(parent) = path.parent() {
-        private_fs::sync_dir(parent)?;
-    }
-    private_fs::sync_dir(path)
+    Ok(())
 }
 
 fn open_record(path: &Path, write: bool) -> io::Result<File> {
@@ -294,6 +320,24 @@ pub(super) fn route_lock(inbox: &Path) -> io::Result<File> {
     journal_lock(inbox, true)
 }
 
+// Called under the source route lock, before reporting a staged acceptance.
+pub(super) fn capacity_locked(inbox: &Path) -> io::Result<bool> {
+    let directory = inbox.join(CLAIMED);
+    if !directory.exists() {
+        return Ok(true);
+    }
+    prune_settled(&directory)?;
+    Ok(std::fs::read_dir(directory)?.take(MAX_CLAIMS).count() < MAX_CLAIMS)
+}
+
+pub(super) fn capacity_outcome(inbox: &Path) -> Option<InjectOutcome> {
+    match capacity_locked(inbox) {
+        Ok(true) => None,
+        Ok(false) => Some(InjectOutcome::Waiting("Devin delivery is paused because its local receipt storage is full. Existing messages are retained.".into())),
+        Err(_) => Some(InjectOutcome::Retry("Could not check Devin's local delivery storage.".into())),
+    }
+}
+
 pub(super) fn staged_exact(
     config: &DevinConfig,
     session: &str,
@@ -321,8 +365,11 @@ fn staged_paths(inbox: &Path, session: &str) -> io::Result<Vec<PathBuf>> {
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| name_matches(session, n) && !inbox.join(CLAIMED).join(n).exists())
-            && staged_text(&path).is_ok()
         {
+            if staged_text(&path).is_err() {
+                let _ = recovery::oversized(inbox, &path);
+                continue;
+            }
             let stamp = std::fs::symlink_metadata(&path)
                 .and_then(|m| m.modified())
                 .ok();
@@ -612,7 +659,8 @@ fn claim_using(
                     serde_json::to_writer(&mut file, &uncertain)
                         .map_err(|_| invalid("could not record Devin uncertainty"))
                 })
-                .and_then(|_| file.sync_all());
+                .and_then(|_| file.sync_all())
+                .and_then(|_| private_fs::sync_dir(&directory));
             if hook {
                 continue;
             }
@@ -634,7 +682,8 @@ fn claim_using(
                     serde_json::to_writer(&mut file, &uncertain)
                         .map_err(|_| invalid("could not record Devin uncertainty"))
                 })
-                .and_then(|_| file.sync_all());
+                .and_then(|_| file.sync_all())
+                .and_then(|_| private_fs::sync_dir(&directory));
             if hook {
                 continue;
             }
@@ -789,9 +838,9 @@ pub(super) fn observe(
     if std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
         return None;
     }
-    Some(match journal_lock(inbox, false) {
+    Some(match journal_lock(inbox, true) {
         Ok(_guard) => observed(
-            open_record(&path, false).and_then(|mut f| read_record(&mut f, session, name)),
+            observation_record(&path, session, name, table),
             table,
             Some(text),
         ),
@@ -814,13 +863,43 @@ pub(super) fn observe_source_locked(
     if std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
         return None;
     }
-    let record = open_record(&path, false).and_then(|mut f| read_record(&mut f, session, name));
+    let record = observation_record(&path, session, name, table);
     Some(match record {
         Ok(record) if record.body_digest != body_digest(text) => InjectOutcome::Refused(
             "The same Devin message ID was reused with a different body.".into(),
         ),
         record => observed(record, table, None),
     })
+}
+
+// The caller holds the exclusive journal lock. Only a proven dead incarnation
+// or an irrevocably expired unsubmitted helper claim permits lazy scrubbing;
+// a transient process lookup failure is not proof of abandonment.
+fn observation_record(
+    path: &Path,
+    session: &str,
+    name: &str,
+    table: &dyn ProcessTable,
+) -> io::Result<Record> {
+    let mut record =
+        open_record(path, false).and_then(|mut f| read_record(&mut f, session, name))?;
+    let abandoned = matches!(record.state, State::Claimed | State::Submitted)
+        && (record.receipt.consumer.definitely_dead(table)
+            || (record.state == State::Claimed && !awaiting_submission(&record)));
+    if abandoned {
+        record.state = State::InDoubt;
+        record.text = None;
+        let mut file = open_record(path, true)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.set_len(0)?;
+        publish_record(
+            &mut file,
+            &record,
+            path.parent()
+                .ok_or_else(|| invalid("invalid claim directory"))?,
+        )?;
+    }
+    Ok(record)
 }
 
 fn observed(

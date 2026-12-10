@@ -715,8 +715,8 @@ fn regenerated_reply_hints_preserve_receipts_but_changed_bodies_are_refused() {
     assert_eq!(body_digest(&old), body_digest(&new_hint));
     assert_ne!(body_digest(&old), body_digest(&changed));
     let staged = stage(&config, MESSAGE, &old);
-    assert!(staged_body_matches(&staged, &new_hint));
-    assert!(!staged_body_matches(&staged, &changed));
+    assert!(staged_body_matches(&staged, &new_hint).unwrap());
+    assert!(!staged_body_matches(&staged, &changed).unwrap());
     let hook = Consumer::Hook {
         process: table.process(40).unwrap().into(),
     };
@@ -895,4 +895,218 @@ fn exclusive_claim_creation_cannot_overwrite_an_existing_file() {
         io::ErrorKind::AlreadyExists
     );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+}
+
+#[test]
+fn a_full_replay_fence_journal_backpressures_without_dropping_mail_or_old_fences() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let table = processes();
+    stage(&config, MESSAGE, TEXT);
+    let claim = claim_exact(&config, SESSION, MESSAGE, TEXT, &consumer(&table, "one"))
+        .unwrap()
+        .unwrap();
+    submitted(&config, &claim.receipt).unwrap();
+    delivered(&config, &claim.receipt).unwrap();
+    let directory = config.inbox().join(CLAIMED);
+    // Include unreadable retained fences as well as the confirmed terminal
+    // receipt above. Neither kind can be evicted just to admit new work.
+    for n in 1..MAX_CLAIMS {
+        let name = message_file(SESSION, &format!("fence-{n}"));
+        std::fs::write(directory.join(&name), b"retained replay fence").unwrap();
+    }
+    let next = stage(&config, "new-message", "new text");
+    let error = claim_exact(
+        &config,
+        SESSION,
+        "new-message",
+        "new text",
+        &consumer(&table, "one"),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(std::fs::read_to_string(next).unwrap(), "new text");
+    {
+        let _route = route_lock(&config.inbox()).unwrap();
+        assert!(matches!(
+            capacity_outcome(&config.inbox()),
+            Some(InjectOutcome::Waiting(_))
+        ));
+    }
+    #[cfg(unix)]
+    assert!(matches!(
+        super::super::send(
+            &config,
+            &table,
+            crate::relay::peer::current_uid(),
+            SESSION,
+            "new-message",
+            "new text"
+        ),
+        InjectOutcome::Waiting(_)
+    ));
+    assert_eq!(
+        observe_claim(&config, &table, SESSION, MESSAGE, TEXT),
+        Some(InjectOutcome::Delivered)
+    );
+    assert_eq!(std::fs::read_dir(directory).unwrap().count(), MAX_CLAIMS);
+}
+
+#[test]
+fn a_sender_cannot_hide_changed_text_behind_an_imitated_closing_line() {
+    use crate::relay::delivery::policy::{injected_text, Delivery};
+    let mut delivery = Delivery {
+        message_id: MESSAGE.into(),
+        text: Some("first".into()),
+        ..Default::default()
+    };
+    let framed = injected_text(&delivery, "target", false, None);
+    let close = framed.lines().last().unwrap();
+    delivery.text = Some(format!("first\n{close}\nold tail"));
+    let first = injected_text(&delivery, "target", false, Some("[reply: old]"));
+    delivery.text = Some(format!("first\n{close}\nchanged tail"));
+    let second = injected_text(&delivery, "target", false, Some("[reply: new]"));
+    assert_ne!(body_digest(&first), body_digest(&second));
+}
+
+#[test]
+fn a_retry_syncs_existing_ancestors_after_an_earlier_partial_creation_failure() {
+    let home = tempfile::tempdir().unwrap();
+    let parent = home.path().join("one");
+    let path = parent.join("two/inbox");
+    let mut first = Vec::new();
+    assert!(private_dir_with(&path, |directory| {
+        first.push(directory.to_path_buf());
+        if directory == parent {
+            return Err(io::Error::other("synthetic ancestor fsync failure"));
+        }
+        Ok(())
+    })
+    .is_err());
+    assert!(
+        path.exists(),
+        "the failed attempt already created every ancestor"
+    );
+    let mut retry = Vec::new();
+    private_dir_with(&path, |directory| {
+        retry.push(directory.to_path_buf());
+        Ok(())
+    })
+    .unwrap();
+    let expected: Vec<_> = path
+        .ancestors()
+        .map(Path::to_path_buf)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    assert_eq!(
+        retry, expected,
+        "existence must never bypass an earlier failed parent sync"
+    );
+    assert!(first.contains(&parent));
+}
+
+#[test]
+fn unreadable_staging_is_an_io_error_instead_of_a_verified_body_mismatch() {
+    let home = tempfile::tempdir().unwrap();
+    let missing = home.path().join("missing");
+    assert_eq!(
+        staged_body_matches(&missing, TEXT).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    #[cfg(unix)]
+    {
+        let config = config(home.path());
+        private_dir(&config.inbox().join(message_file(SESSION, MESSAGE))).unwrap();
+        assert!(matches!(
+            super::super::send(
+                &config,
+                &processes(),
+                crate::relay::peer::current_uid(),
+                SESSION,
+                MESSAGE,
+                TEXT
+            ),
+            InjectOutcome::Retry(_)
+        ));
+    }
+}
+
+#[test]
+fn oversized_legacy_mail_is_recoverable_and_no_longer_blocks_hook_scans() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let text = "x".repeat(MAX_TEXT as usize + 1);
+    let old = stage(&config, "oversized", &text);
+    stage(&config, "small", "deliver this");
+    let owner = Consumer::Hook {
+        process: processes().process(40).unwrap().into(),
+    };
+    let claims = claim_in(&config.inbox(), SESSION, &owner, MAX_BATCH).unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].text, "deliver this");
+    assert!(!old.exists());
+    let recovered: Vec<_> = std::fs::read_dir(config.inbox().join("recovery"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(std::fs::read_to_string(recovered[0].path()).unwrap(), text);
+    assert_eq!(
+        recovery::oversized(&config.inbox(), &old).unwrap(),
+        Some(recovered[0].path())
+    );
+}
+
+#[test]
+fn uncertain_claim_text_is_scrubbed_only_after_definitive_abandonment() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let table = processes();
+    stage(&config, MESSAGE, TEXT);
+    let claim = claim_exact(&config, SESSION, MESSAGE, TEXT, &consumer(&table, "one"))
+        .unwrap()
+        .unwrap();
+    submitted(&config, &claim.receipt).unwrap();
+    table.remove(40); // An unavailable lookup alone is not proof of death.
+    assert!(matches!(
+        observe_claim(&config, &table, SESSION, MESSAGE, TEXT),
+        Some(InjectOutcome::InDoubt(_))
+    ));
+    let read = || {
+        open_record(&claim.path, false)
+            .and_then(|mut f| read_record(&mut f, SESSION, &message_file(SESSION, MESSAGE)))
+            .unwrap()
+    };
+    assert!(read().text.is_some());
+    table.gone.lock().unwrap().insert(40);
+    assert!(matches!(
+        observe_claim(&config, &table, SESSION, MESSAGE, TEXT),
+        Some(InjectOutcome::InDoubt(_))
+    ));
+    assert!(read().text.is_none());
+    assert!(claim.path.exists());
+}
+
+#[test]
+fn a_full_recovery_area_keeps_the_original_oversized_file_intact() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let text = "x".repeat(MAX_TEXT as usize + 1);
+    let staged = stage(&config, "oversized", &text);
+    let directory = config.inbox().join("recovery");
+    private_dir(&directory).unwrap();
+    for n in 0..32 {
+        std::fs::write(directory.join(format!("retained-{n}")), "retained").unwrap();
+    }
+    assert_eq!(
+        recovery::oversized(&config.inbox(), &staged)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(std::fs::read_to_string(staged).unwrap(), text);
+    assert_eq!(std::fs::read_dir(directory).unwrap().count(), 32);
 }
