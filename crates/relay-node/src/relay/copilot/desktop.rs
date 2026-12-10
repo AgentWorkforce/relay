@@ -251,7 +251,8 @@ mod windows_tests {
         assert!(answer["reason"].as_str().unwrap().contains(text));
         assert_eq!(
             hook_answer(&config, &table, 501, 103, &payload),
-            Some(json!({}))
+            None,
+            "a second stop is released and cannot take the same claim"
         );
     }
 

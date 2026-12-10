@@ -5,7 +5,6 @@ use super::{sessions, CopilotConfig};
 use crate::relay::codex::turn_hook::Claimed;
 use crate::relay::inject::InjectOutcome;
 use crate::relay::process::ProcessTable;
-use std::time::Duration;
 
 pub fn send(
     config: &CopilotConfig,
@@ -30,15 +29,7 @@ pub fn send(
     // thread is registration-scoped. A delivered message can never become Free.
     let claim_id = format!("{sid}:{message_id}");
     match config.inbox.claimed(&claim_id) {
-        Claimed::Hook { at_ms } => {
-            if recorded(config, sid, message_id) {
-                return InjectOutcome::Delivered;
-            }
-            if config.inbox.since(at_ms) < Duration::from_secs(30) {
-                return InjectOutcome::Accepted("Copilot is accepting the hook message.".into());
-            }
-            return InjectOutcome::InDoubt("The Copilot hook claimed this message, but native acceptance is unconfirmed; it will not be submitted again.".into());
-        }
+        Claimed::Hook { at_ms } => return hook_claimed(config, sid, message_id, at_ms),
         Claimed::Unknown | Claimed::Elsewhere => {
             return InjectOutcome::InDoubt(
                 "The Copilot delivery claim is unavailable or belongs to another route.".into(),
@@ -60,4 +51,23 @@ pub fn send(
     InjectOutcome::Waiting(
         "Waiting for this Copilot chat's next tool call or its waiting stop hook.".into(),
     )
+}
+
+/// A message the hook handed over at `at_ms` is never offered again: it is
+/// delivered once Copilot records it, accepted while it still may
+/// (`held::accepting`; only a stop-handed message gets a released stop's
+/// extension), and in doubt after that.
+pub(super) fn hook_claimed(
+    config: &CopilotConfig,
+    sid: &str,
+    message_id: &str,
+    at_ms: i64,
+) -> InjectOutcome {
+    if recorded(config, sid, message_id) {
+        return InjectOutcome::Delivered;
+    }
+    if super::held::accepting(config, sid, message_id, at_ms) {
+        return InjectOutcome::Accepted("Copilot is accepting the hook message.".into());
+    }
+    InjectOutcome::InDoubt("The Copilot hook claimed this message, but native acceptance is unconfirmed; it will not be submitted again.".into())
 }
