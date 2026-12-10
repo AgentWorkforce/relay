@@ -1040,6 +1040,16 @@ jobs:
           fetch-depth: 0
           token: ${{ steps.create_github_app_token.outputs.token || github.token }}
 
+      - name: Verify stable CLI release source
+        if: github.event.inputs.dry_run != 'true' && needs.build.outputs.is_prerelease != 'true' && (github.event.inputs.package == 'all' || github.event.inputs.package == 'main')
+        run: |
+          set -euo pipefail
+          git fetch origin refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "::error::Stable CLI release source must already be on main." >&2
+            exit 1
+          fi
+
       - name: Check existing release tag
         id: release_tag
         env:

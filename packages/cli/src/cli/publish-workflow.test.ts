@@ -1,6 +1,14 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -731,14 +739,20 @@ describe('release finalization', () => {
     }
   });
 
-  it.each(['main', 'staging', 'new-staging', 'older-staging', 'newer-release'])(
-    'safely retries finalization onto %s while preserving newer source and generated commits',
+  it.each(['main', 'staging', 'new-staging', 'older-staging', 'newer-release', 'off-main'])(
+    'handles finalization for %s while preserving the destination branch history',
     (scenario) => {
-      const job = loadPublishWorkflow().jobs['finalize-release'];
-      const advance = job.steps?.find(
+      const jobs = loadPublishWorkflow().jobs;
+      const releaseSteps = jobs['create-release'].steps ?? [];
+      const verifySource = releaseSteps.find((step) => step.name === 'Verify stable CLI release source');
+      const advance = jobs['finalize-release'].steps?.find(
         (step) => step.name === 'Advance release branch without rewriting history'
       );
       expect(advance?.run).toBeTruthy();
+      expect(verifySource?.run).toBeTruthy();
+      expect(releaseSteps.indexOf(verifySource!)).toBeLessThan(
+        releaseSteps.findIndex((step) => step.name === 'Commit and tag')
+      );
       const directory = mkdtempSync(resolve(tmpdir(), 'relay-finalize-'));
       try {
         const origin = resolve(directory, 'origin.git');
@@ -751,6 +765,11 @@ describe('release finalization', () => {
         git(seed, 'config', 'user.name', 'Release test');
         git(seed, 'config', 'user.email', 'release@example.test');
         git(seed, 'remote', 'add', 'origin', origin);
+        mkdirSync(resolve(seed, 'scripts'));
+        copyFileSync(
+          repoPath('scripts/advance-release-branch.sh'),
+          resolve(seed, 'scripts/advance-release-branch.sh')
+        );
         writeFileSync(resolve(seed, 'package.json'), '{"version":"1.0.0"}\n');
         git(seed, 'add', '.');
         git(seed, 'commit', '-m', 'source');
@@ -767,7 +786,7 @@ describe('release finalization', () => {
         git(seed, 'tag', '-a', 'v2.0.0', '-m', 'Release', '-m', `Source: ${source}`, '-m', 'Mode: all');
         const tagged = git(seed, 'rev-parse', 'v2.0.0^{}');
         git(seed, 'checkout', 'main');
-        git(seed, 'reset', '--hard', source);
+        git(seed, 'reset', '--hard', scenario === 'off-main' ? base : source);
         writeFileSync(resolve(seed, 'newer.txt'), 'new source landed while publishing\n');
         git(seed, 'add', '.');
         git(seed, 'commit', '-m', 'new source');
@@ -776,7 +795,7 @@ describe('release finalization', () => {
         if (scenario === 'staging') git(seed, 'push', 'origin', 'main:staging');
         if (scenario === 'older-staging') git(seed, 'push', 'origin', `${base}:refs/heads/staging`);
         git(directory, 'clone', '--branch', 'main', origin, checkout);
-        const branch = scenario === 'main' || scenario === 'newer-release' ? 'main' : 'staging';
+        const branch = ['main', 'newer-release', 'off-main'].includes(scenario) ? 'main' : 'staging';
         const env = {
           ...process.env,
           VERSION: '2.0.0',
@@ -784,7 +803,18 @@ describe('release finalization', () => {
           IS_PRERELEASE: String(branch === 'staging'),
           GITHUB_SHA: source,
         };
-        const run = () => execFileSync('bash', ['-c', advance!.run!], { cwd: checkout, env, stdio: 'pipe' });
+        const runStep = (script: string) =>
+          execFileSync('bash', ['-c', script], { cwd: checkout, env, stdio: 'pipe' });
+        const run = () => runStep(advance!.run!);
+        if (scenario === 'off-main') {
+          expect(() => runStep(verifySource!.run!)).toThrow(
+            /Stable CLI release source must already be on main/
+          );
+          expect(run).toThrow(/Stable CLI release source must already be on main/);
+          expect(git(directory, '--git-dir', origin, 'rev-parse', 'main')).toBe(newer);
+          return;
+        }
+        if (branch === 'main') expect(() => runStep(verifySource!.run!)).not.toThrow();
         expect(run).not.toThrow();
         const firstTip = git(directory, '--git-dir', origin, 'rev-parse', branch);
         // Another source commit lands after finalization but before a job retry.

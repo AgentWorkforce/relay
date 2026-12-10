@@ -15,8 +15,9 @@ record for every merged PR.
 
 Released history predating this workflow is frozen in `legacy.md`.
 The existing pending text goes into the first stable CLI release after
-migration. Stable `all` and `main` publishes add a `release-VERSION.json`
-record listing the PRs included in that release. The release workflow can
+migration. Stable `all` and `main` publishes require a source commit already
+on `main` and add a `release-VERSION.json` record listing the PRs included in
+that release. The release workflow can
 recover PRs whose changelog job is still pending. It rebuilds the tagged
 changelog from the release source and rebuilds again on the branch after
 verification so newer merges stay pending. Prereleases and SDK-only releases

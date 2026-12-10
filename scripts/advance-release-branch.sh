@@ -35,11 +35,16 @@ for attempt in 1 2 3 4 5; do
     if [ "$status" -ne 2 ] || [ "$branch" != "staging" ]; then exit "$status"; fi
   fi
 
-  # Staging can still point at an earlier prerelease's source. Include the
-  # release source and fail on merge conflicts.
+  if [ "$branch" = "main" ] && ! git merge-base --is-ancestor "$GITHUB_SHA" "$base"; then
+    echo "::error::Stable CLI release source must already be on main." >&2
+    exit 1
+  fi
   git checkout --detach "$base"
-  git merge --no-edit "$GITHUB_SHA"
-  base=$(git rev-parse HEAD)
+  if [ "$branch" = "staging" ]; then
+    # Staging can still point at an earlier prerelease's source.
+    git merge --no-edit "$GITHUB_SHA"
+    base=$(git rev-parse HEAD)
+  fi
 
   git rebase --onto "$base" "$GITHUB_SHA" "$replay"
   if [ "$replay" != "$tag" ]; then
