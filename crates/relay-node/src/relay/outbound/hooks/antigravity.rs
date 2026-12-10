@@ -37,11 +37,10 @@ impl Outbound {
                         workspace.as_ref().is_some_and(|workspace| {
                             registration.base_url == workspace.base_url
                                 && core.key_for(registration).as_ref() == Some(&workspace.key)
-                                && binding
-                                    == format!(
-                                        "{}:{}",
-                                        registration.agent_id, registration.registered_at
-                                    )
+                                && binding.eq_ignore_ascii_case(&format!(
+                                    "{}:{}",
+                                    registration.agent_id, registration.registered_at
+                                ))
                         })
                     })
                 })
