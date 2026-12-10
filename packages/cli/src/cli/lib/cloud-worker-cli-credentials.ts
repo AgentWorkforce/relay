@@ -118,13 +118,14 @@ export function cliLoginHome(runDir: string): string {
 }
 
 /**
- * Creates the login directory fresh: anything already there (a directory or a
- * symlink) is removed first, so every path below it is created by the worker
- * and no write follows a link.
+ * Creates the login directory fresh after validating its private parent.
+ * Existing final-home links are removed rather than traversed. This portable
+ * static validation is not atomic isolation from concurrent ancestor swaps.
  */
 async function freshLoginHome(runDir: string): Promise<string> {
   const home = cliLoginHome(runDir);
   await fsp.mkdir(path.dirname(home), { recursive: true, mode: 0o700 });
+  await loginDirectorySnapshot(home, false);
   await fsp.rm(home, { recursive: true, force: true });
   await fsp.mkdir(home, { mode: 0o700 });
   await fsp.chmod(home, 0o700).catch(() => undefined);
@@ -268,23 +269,137 @@ export async function materializeCliCredentials(input: {
   return { env, home, files };
 }
 
-/** Reads a regular file without following a symlink a workflow may have planted. */
-async function readRegularFile(filePath: string): Promise<string | null> {
-  const noFollow = fs.constants.O_NOFOLLOW ?? 0;
-  if (!noFollow) {
-    const stat = await fsp.lstat(filePath).catch(() => null);
-    if (!stat?.isFile()) return null;
+type PathIdentity = { path: string; canonical: string; dev: number; ino: number };
+const unsafeLoginPath = () => new Error('cli_login_path_unsafe');
+async function pathIdentity(
+  file: string,
+  canonical: string,
+  directory: boolean
+): Promise<PathIdentity | null> {
+  const stat = await fsp.lstat(file).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return null;
+    throw unsafeLoginPath();
+  });
+  if (!stat) return null;
+  if (stat.isSymbolicLink() || (directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1))
+    throw unsafeLoginPath();
+  if (
+    (await fsp.realpath(file).catch(() => {
+      throw unsafeLoginPath();
+    })) !== canonical
+  )
+    throw unsafeLoginPath();
+  return { path: file, canonical, dev: stat.dev, ino: stat.ino };
+}
+
+// Configuration may name a canonical-root alias (including macOS /var).
+// Below that anchor, cli-logins and the private home must be real directories.
+async function loginDirectorySnapshot(home: string, includeHome: boolean): Promise<PathIdentity[] | null> {
+  const absolute = path.resolve(home);
+  if (path.basename(path.dirname(absolute)) !== 'cli-logins') throw unsafeLoginPath();
+  const anchor = path.dirname(path.dirname(absolute));
+  const canonical = await fsp.realpath(anchor).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return null;
+    throw unsafeLoginPath();
+  });
+  if (!canonical) return null;
+  const stat = await fsp.stat(canonical).catch(() => {
+    throw unsafeLoginPath();
+  });
+  if (!stat.isDirectory()) throw unsafeLoginPath();
+  const result: PathIdentity[] = [{ path: anchor, canonical, dev: stat.dev, ino: stat.ino }];
+  const names = includeHome ? ['cli-logins', path.basename(absolute)] : ['cli-logins'];
+  let current = anchor;
+  let expected = canonical;
+  for (const name of names) {
+    current = path.join(current, name);
+    expected = path.join(expected, name);
+    const checked = await pathIdentity(current, expected, true);
+    if (!checked) return null;
+    result.push(checked);
   }
+  return result;
+}
+
+async function boundLoginSnapshot(
+  home: string,
+  file: { cli: string; filePath: string }
+): Promise<PathIdentity[] | null> {
+  const layout = Object.hasOwn(CLI_LAYOUTS, file.cli) ? CLI_LAYOUTS[file.cli] : undefined;
+  if (
+    !layout ||
+    path.resolve(file.filePath) !== path.join(path.resolve(home), layout.directory, layout.file) ||
+    path.normalize(file.filePath) !== file.filePath
+  )
+    throw unsafeLoginPath();
+  const result = await loginDirectorySnapshot(home, true);
+  if (!result) return null;
+  let current = path.resolve(home);
+  let canonical = result.at(-1)!.canonical;
+  for (const [index, name] of [layout.directory, layout.file].entries()) {
+    current = path.join(current, name);
+    canonical = path.join(canonical, name);
+    const checked = await pathIdentity(current, canonical, index === 0);
+    if (!checked) return null;
+    result.push(checked);
+  }
+  return result;
+}
+
+/**
+ * Check for an existing bound regular login while refusing unsafe private components.
+ * @param home - The run's private cli-logins home under its configured state anchor.
+ * @param file - Canonical CLI layout and bound file path.
+ * @returns False only for a missing component; unsafe paths throw a fixed reason.
+ */
+export async function hasBoundCliLogin(
+  home: string,
+  file: { cli: string; filePath: string }
+): Promise<boolean> {
+  return (await boundLoginSnapshot(home, file)) !== null;
+}
+
+// Static confinement plus descriptor/identity revalidation, not an atomic openat
+// walk. Concurrent hostile ancestor swaps still require OS sandboxing.
+async function readRegularFile(
+  home: string,
+  file: { cli: string; filePath: string }
+): Promise<string | null> {
+  const before = await boundLoginSnapshot(home, file);
+  if (!before) return null;
+  const leaf = before.at(-1)!;
   let handle: fsp.FileHandle;
   try {
-    handle = await fsp.open(filePath, fs.constants.O_RDONLY | noFollow);
-  } catch {
-    return null;
+    handle = await fsp.open(
+      file.filePath,
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0)
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw unsafeLoginPath();
   }
   try {
     const stat = await handle.stat();
-    if (!stat.isFile() || stat.size > 256 * 1024) return null;
-    return await handle.readFile({ encoding: 'utf-8' });
+    const limit = 256 * 1024;
+    if (
+      !stat.isFile() ||
+      stat.nlink !== 1 ||
+      stat.size > limit ||
+      stat.dev !== leaf.dev ||
+      stat.ino !== leaf.ino
+    )
+      throw unsafeLoginPath();
+    const buffer = Buffer.alloc(limit + 1);
+    let size = 0;
+    while (size < buffer.length) {
+      const read = await handle.read(buffer, size, buffer.length - size, null);
+      if (!read.bytesRead) break;
+      size += read.bytesRead;
+    }
+    if (size > limit) throw unsafeLoginPath();
+    const after = await boundLoginSnapshot(home, file);
+    if (!after || JSON.stringify(after) !== JSON.stringify(before)) throw unsafeLoginPath();
+    return buffer.subarray(0, size).toString('utf8');
   } finally {
     await handle.close();
   }
@@ -307,8 +422,17 @@ export async function writeBackCliCredentials(input: {
   retryDelayMs?: number;
 }): Promise<CliCredentialWriteBack> {
   const result: CliCredentialWriteBack = { written: 0, failed: [] };
+  const offered = offeredCredentials(input.credentials);
   for (const file of input.materialized.files) {
-    const current = await readRegularFile(file.filePath);
+    let current: string | null;
+    try {
+      if (!CREDENTIAL_ID.test(file.credentialId) || offered.get(file.credentialId) !== file.cli)
+        throw unsafeLoginPath();
+      current = await readRegularFile(input.materialized.home, file);
+    } catch {
+      result.failed.push({ credentialId: file.credentialId, cli: file.cli });
+      continue;
+    }
     if (current === null || current === file.original) continue;
     let stored = false;
     for (let attempt = 1; attempt <= WRITE_BACK_ATTEMPTS && !stored; attempt += 1) {
@@ -347,16 +471,27 @@ export async function writeBackCliCredentials(input: {
 
 /** Makes a login tree removable again (a workflow may have chmod-ed it) and removes it. */
 export async function removeLoginHome(home: string): Promise<void> {
+  if (!(await loginDirectorySnapshot(home, false))) return;
+  const root = await fsp.lstat(home).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return null;
+    throw unsafeLoginPath();
+  });
+  if (!root) return;
+  // A final home link is safe to unlink, never a chmod/recurse target.
+  if (root.isSymbolicLink()) {
+    await fsp.unlink(home);
+    return;
+  }
+  if (!root.isDirectory()) throw unsafeLoginPath();
   try {
     await fsp.rm(home, { recursive: true, force: true });
     return;
   } catch {
     // Restore owner permissions and retry once.
   }
-  // Restore owner permissions with chmod(1) rather than a check-then-chmod in
-  // this process: `chmod -R` (default -P) never follows symlinks, applies the
-  // mode to a directory before descending, so a mode-000 directory made by
-  // the workflow is repaired too, and leaves no check/use race in this code.
+  // Restore owner permissions recursively after static parent validation.
+  // Interior links are not intentional traversal targets; final-home links
+  // were handled above. Concurrent ancestor swaps still require OS isolation.
   if (process.platform !== 'win32') {
     await execFileAsync('chmod', ['-R', 'u+rwX', '--', home]).catch(() => undefined);
   }
