@@ -153,6 +153,14 @@ pub fn hook_answer(
         eprintln!("[copilot-hook] released: native stop journal");
         return None;
     }
+    // Copilot surfaces a continuation an earlier stop handed over only once
+    // this stop returns: release it rather than wait (`held`). Like a
+    // cancelled stop, this only refuses; it takes and reveals nothing.
+    if waiting_stop(payload, event) && super::held::release_stop(config, sid) {
+        #[cfg(debug_assertions)]
+        eprintln!("[copilot-hook] released: earlier stop continuation awaits Copilot");
+        return None;
+    }
     // A previously verified runtime's incarnation is enough to stop orphaned
     // empty polls. A descriptor/signature scan still precedes every data claim.
     if idle_stop(config, payload, sid, event) {
@@ -180,7 +188,16 @@ pub fn hook_answer(
     take_answer(config, payload, sid, event)
 }
 
-fn take_answer(config: &CopilotConfig, payload: &Value, sid: &str, event: &str) -> Option<Value> {
+fn waiting_stop(payload: &Value, event: &str) -> bool {
+    event == "stop" && payload["stopReason"] == "end_turn"
+}
+
+pub(super) fn take_answer(
+    config: &CopilotConfig,
+    payload: &Value,
+    sid: &str,
+    event: &str,
+) -> Option<Value> {
     if matches!(event, "start" | "before") {
         return Some(json!({}));
     }
@@ -198,10 +215,13 @@ fn take_answer(config: &CopilotConfig, payload: &Value, sid: &str, event: &str) 
     let Some(binding) = payload["relayBinding"].as_str().filter(|s| !s.is_empty()) else {
         return Some(json!({}));
     };
-    let answer =
+    let (answer, taken) =
         config
             .inbox
-            .answer_with_note(&format!("{sid}:{binding}"), kind, COPILOT_PEER_NOTE);
+            .answer_taking(&format!("{sid}:{binding}"), kind, COPILOT_PEER_NOTE);
+    if let (Some(claim), "stop") = (taken.as_deref(), event) {
+        super::held::handed(config, sid, claim);
+    }
     if event == "tool" {
         return Some(
             answer["hookSpecificOutput"]["additionalContext"]

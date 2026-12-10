@@ -195,6 +195,11 @@ impl TurnInbox {
         self.edit(|_, _| ((), false)).is_ok()
     }
 
+    /// Now, in Unix milliseconds, by this inbox's clock.
+    pub fn now_ms(&self) -> i64 {
+        (self.now_ms)()
+    }
+
     /// How long ago `at_ms` was, by this inbox's clock.
     pub fn since(&self, at_ms: i64) -> std::time::Duration {
         let elapsed = (self.now_ms)().saturating_sub(at_ms).max(0);
@@ -526,7 +531,7 @@ impl TurnInbox {
     /// Hands the hook `thread`'s first offered message that delivery still
     /// offers, once its claim is on disk; `None` when nothing waits or the
     /// claim cannot be written.
-    fn take(&self, thread: &str) -> Option<String> {
+    fn take(&self, thread: &str) -> Option<(String, String)> {
         let thread = thread.to_lowercase();
         let mut offers = self.offers();
         let taken = self
@@ -552,7 +557,8 @@ impl TurnInbox {
             })
             .ok()
             .flatten()?;
-        offers.remove(&taken).map(|offer| offer.text)
+        let text = offers.remove(&taken)?.text;
+        Some((taken, text))
     }
 
     /// Takes back an offer the hook has not taken; `true` when it was still
@@ -596,9 +602,19 @@ impl TurnInbox {
     /// A harness may use a shorter authority note when hook context is
     /// displayed in the chat rather than hidden from the person.
     pub fn answer_with_note(&self, thread: &str, event: HookEvent, note: &str) -> Value {
+        self.answer_taking(thread, event, note).0
+    }
+
+    /// As `answer_with_note`, also naming the claim the answer handed over.
+    pub fn answer_taking(
+        &self,
+        thread: &str,
+        event: HookEvent,
+        note: &str,
+    ) -> (Value, Option<String>) {
         match self.take(thread) {
-            Some(text) => output(event, &framed_with_note(&text, note)),
-            None => json!({}),
+            Some((id, text)) => (output(event, &framed_with_note(&text, note)), Some(id)),
+            None => (json!({}), None),
         }
     }
 }
