@@ -73,6 +73,7 @@ pub(crate) mod send_trace;
 mod session_routes;
 mod settings;
 mod socket_path;
+mod workload;
 use connect_send::ConnectSendKey;
 pub use hints::shell_quote;
 pub(crate) use hints::{
@@ -1293,19 +1294,29 @@ impl Outbound {
             ));
         }
         self.admit(&session.target.key())?;
+        let workload = Box::pin(self.workload_send(
+            &registration,
+            pid,
+            uid,
+            reply_to.is_none()
+                && owner_approval.is_none()
+                && paths.is_empty()
+                && !request.contains_key("thread_id"),
+        ))
+        .await?;
         // A gate agent's token is read again under its renewal lock, held
         // through the uploads and the send: a renewal revokes the token it
         // replaces, and a send refused with that one would leave a claimed
         // automatic answer unsent. A workspace-key agent takes no lock.
-        let _renewals = match &registration.gate {
-            Some(_) => Some(
+        let _renewals = match (&registration.gate, &workload) {
+            (Some(_), None) => Some(
                 self.core
                     .gate_locks
                     .get(&registration.name)
                     .lock_owned()
                     .await,
             ),
-            None => None,
+            _ => None,
         };
         // The sender may be an alias, with a token of its own. Read after
         // the lock wait: only while the name is still this session's agent,
@@ -1321,9 +1332,10 @@ impl Outbound {
                 .map(|(_, token)| token)
                 .ok_or_else(OutboundError::not_registered)
         };
-        let mut token = match &registration.gate {
-            Some(_) => gate_token()?,
-            None => token,
+        let mut token = match (&workload, &registration.gate) {
+            (Some(workload), _) => workload.token.clone(),
+            (None, Some(_)) => gate_token()?,
+            (None, None) => token,
         };
         // Checked under the renewal lock with the current token, after the
         // session's rate limit and before anything is uploaded, claimed or
@@ -1518,7 +1530,12 @@ impl Outbound {
                 .claim_socket_reply(&registration.name, endpoint, reply_to.as_deref())
                 .map_err(|error| OutboundError::from_rpc(&error, "save_failed"))?;
         }
-        let base = &registration.base_url;
+        let base = workload
+            .as_ref()
+            .map_or(registration.base_url.as_str(), |send| {
+                send.base_url.as_str()
+            });
+        let use_workload = workload.is_some();
         let (channel, endpoint, reply_to, attachments, registration) =
             (&channel, &endpoint, &reply_to, &attachments, &registration);
         let owner_approval = &owner_approval;
@@ -1561,6 +1578,10 @@ impl Outbound {
                 };
             }
             if let Some(channel) = channel {
+                if use_workload {
+                    return client::send_channel(base, &token, channel, text, attachments, key)
+                        .await;
+                }
                 self.post(registration, &token, channel, text, attachments, key)
                     .await
             } else {
@@ -1587,7 +1608,8 @@ impl Outbound {
         // relaygate refused the gate agent's token (it expired): nothing was
         // sent, so it registers again, once, under the lock held above, and
         // the send is repeated with the new token. A second refusal stands.
-        if registration.gate.is_some()
+        if !use_workload
+            && registration.gate.is_some()
             && first
                 .as_ref()
                 .is_err_and(crate::relay::sdk_gaps::is_gate_unauthenticated)

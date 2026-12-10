@@ -1535,6 +1535,25 @@ there by an explicit check, whatever the stored value.
 `workspace_leaders` (`{"leaders":[{"name","agent_id"}],"patterns":[...]}`),
 read only; it is absent until a list has been read.
 
+### Workload-authorized sends
+
+A configured Linux gate-only node uses workload access tokens for ordinary
+direct and channel messages from its managed Claude Code spawns. Set
+`RELAY_WAG_RELAYCAST_RESOURCE` on the daemon to the exact HTTPS RelayCast API
+resource ending in `/v1`. Control must register that resource with the
+`relay:message:send` scope and the RelayCast gateway and engine must both
+introspect against it.
+
+The daemon identifies the calling session through the socket, checks that
+the live caller belongs to the original spawn process tree, and sends the
+stored invocation and worker IDs to Control with the daemon's enrolled node
+credential. It exchanges the assertion in the daemon and sends with the
+resulting access token. The socket returns the normal message receipt.
+
+The pilot admits new direct and channel messages. Thread replies,
+attachments and owner approval actions require their own workload scopes
+and corresponding resource integrations.
+
 ### Delegate approvals
 
 An owner can name, in Agent Relay Cloud, agents that relay their approval
