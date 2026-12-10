@@ -126,6 +126,7 @@ fn session_lock_variants(config: &DevinConfig) -> Vec<PathBuf> {
 }
 
 pub(crate) mod hook_command;
+pub mod inbox;
 /// A Devin session id as a lock file names it: lowercase letters, digits
 /// and dashes, starting and ending alphanumeric, at most 128 bytes.
 mod session_id;
@@ -494,38 +495,12 @@ pub(crate) fn send_with_legacy_dev(
     ) {
         return outcome;
     }
-    let nonce: String = message_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .take(120)
-        .collect();
-    let nonce = if nonce.is_empty() {
-        format!(
-            "{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|since| since.as_nanos())
-                .unwrap_or(0)
-        )
-    // Sanitizing can make distinct ids share a name (`a/b`, `a:c` → `a-c`):
-    // a hash of the raw id keeps the file one-per-message.
-    } else if nonce != message_id {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        message_id.hash(&mut hasher);
-        format!("{nonce}-{:x}", hasher.finish())
-    } else {
-        nonce
-    };
-    let name = format!("{session_id}.{nonce}.msg");
+    let name = inbox::message_file(session_id, message_id);
     let inbox = config.inbox();
     let target = inbox.join(&name);
+    if let Some(outcome) = inbox::observe(&inbox, table, session_id, &name, text) {
+        return outcome;
+    }
     // A delivery id hands off exactly once. `Accepted` is retried by the
     // delivery runtime until the delivery leaves its queue, so a repeat
     // `send` for the same id must converge rather than stage again: a
@@ -638,55 +613,6 @@ pub fn question_hook_output(http_status: u16, body: &[u8]) -> Option<serde_json:
     Some(serde_json::json!({"decision": "block", "reason": reason}))
 }
 
-/// One queued message: its inbox file and its text, read but still in
-/// place until the hook's answer is written.
-struct Pending {
-    path: PathBuf,
-    text: String,
-}
-
-/// Each `<session>.<msg>.msg` the inbox holds, oldest staged first — the
-/// file's own mtime, since the message id in its name carries no order.
-/// Nothing is removed here: `settle` tombstones the files once the answer
-/// they fed is written, so a failed or partial write loses nothing. A
-/// `no-session` or malformed id drains nothing: only a real session's
-/// files are touched.
-fn pending_in(inbox: &Path, session_id: &str) -> Vec<Pending> {
-    if !is_session_id(session_id) {
-        return Vec::new();
-    }
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(inbox)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| {
-                            name.starts_with(&format!("{session_id}.")) && name.ends_with(".msg")
-                        })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    paths.sort_by(|a, b| {
-        let stamped = |path: &PathBuf| {
-            std::fs::metadata(path)
-                .and_then(|meta| meta.modified())
-                .ok()
-        };
-        stamped(a).cmp(&stamped(b)).then_with(|| a.cmp(b))
-    });
-    paths
-        .into_iter()
-        .filter_map(|path| {
-            let text = std::fs::read_to_string(&path).ok()?.trim().to_string();
-            (!text.is_empty()).then_some(Pending { path, text })
-        })
-        .collect()
-}
-
 /// The hook's answer to one lifecycle `payload` (what Devin writes on the
 /// hook's stdin): pending inbox texts folded into one injection, shaped
 /// per event — `additionalContext` while the session keeps working,
@@ -719,7 +645,8 @@ pub(crate) fn hook_answer_in(
         return None;
     }
     let session_id = payload["session_id"].as_str().unwrap_or("");
-    let drained = pending_in(inbox, session_id);
+    let consumer = inbox::Consumer::hook().ok()?;
+    let drained = inbox::claim_in(inbox, session_id, &consumer, 32).ok()?;
     if drained.is_empty() {
         return None;
     }
@@ -795,6 +722,17 @@ pub fn settle(paths: &[PathBuf]) {
         }
     };
     for path in paths {
+        if path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            == Some("claimed")
+        {
+            // A managed consumer and a lifecycle hook share the same durable
+            // claim. Only this hook's own positively written answer settles it.
+            let _ = inbox::settle_hook(path);
+            continue;
+        }
         let Some((inbox, name)) = path.parent().zip(path.file_name()) else {
             continue;
         };
@@ -1509,9 +1447,11 @@ mod tests {
             .unwrap();
         assert!(context.contains("first"));
         assert!(context.find("first").unwrap() < context.find("second").unwrap());
-        // Reading alone removes nothing: the files stay until the answer
-        // is written and `settle` runs.
-        assert!(config.inbox().join("real-gallium.9.msg").exists());
+        // The hook owns a durable claim before printing. It is not delivered
+        // until the answer is written and `settle` runs, and a racing ACP
+        // consumer must not be able to read the original staged file again.
+        assert!(!config.inbox().join("real-gallium.9.msg").exists());
+        assert!(config.inbox().join("claimed/real-gallium.9.msg").exists());
         settle(&consumed);
         // Consumed files are tombstoned, not deleted: `drained/` proves to
         // a retried `send` that this message id already reached the session.
@@ -2075,7 +2015,10 @@ mod tests {
         });
         let (output, consumed) = hook_answer_in(&legacy_inbox, &payload).unwrap();
         assert_eq!(output["decision"], "block");
-        assert_eq!(consumed, vec![legacy_inbox.join(&file_name)]);
+        assert_eq!(
+            consumed,
+            vec![legacy_inbox.join("claimed").join(&file_name)]
+        );
 
         // Simulate Dev startup migrating `inbox-dev.d` -> `inbox.d` while the
         // hook still holds the pre-migration path to settle.
