@@ -75,6 +75,9 @@ pub fn wake_candidate(
         {
             continue;
         }
+        if !config.inbox.has_offered(&thread) {
+            continue;
+        }
         if !still_current() || table.process(runtime.pid) != Some(runtime) {
             return None;
         }
