@@ -5,7 +5,12 @@ import type { ExecuteWorkerAssignment, WorkerWorkflowPayload } from '@agent-rela
 import { buildApiUrl, cloudWorkerStateDir } from '@agent-relay/cloud';
 import type { CloudWorkerDependencies } from '../commands/cloud-worker.js';
 import { buildWorkerRuntimeEnv } from '../commands/cloud-worker.js';
-import { runHostedCommand, startHostedJournalDaemon } from './cloud-worker-hosted-process.js';
+import {
+  HostedCommandNotStartedError,
+  HostedStopUnconfirmedError,
+  runHostedCommand,
+  startHostedJournalDaemon,
+} from './cloud-worker-hosted-process.js';
 import { prepareWorkerAuthoredRuntime } from './cloud-worker-authored-runtime.js';
 import { resolveAgentRelayCliChildCommand } from './agent-relay-cli-reentry.js';
 import {
@@ -31,6 +36,9 @@ type Receipt = {
   pendingRepositoryRemote?: string;
   loginFiles?: Array<{ credentialId: string; cli: string; name: string }>;
   loginWriteBackFailed?: string[];
+  runtimeStopped?: boolean;
+  cleanupWarnings?: string[];
+  cleanupPending?: boolean;
 };
 const record = (v: unknown): Record<string, unknown> =>
   v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
@@ -131,6 +139,18 @@ function parseReport(text: string): Report {
   return report as Report;
 }
 
+function annotateCleanup(result: Awaited<ReturnType<ExecuteWorkerAssignment>>, codes: string[]) {
+  result.result ??= {};
+  const previous = Array.isArray(result.result.workerCleanupWarnings)
+    ? result.result.workerCleanupWarnings.filter((v): v is string => typeof v === 'string')
+    : [];
+  result.result.workerCleanupWarnings = [...new Set([...previous, ...codes])];
+  if (!result.summary?.includes('worker cleanup needs operator review'))
+    result.summary =
+      (result.summary ?? 'The journal outcome was recorded.') +
+      ' Worker cleanup needs operator review before this flow can continue.';
+}
+
 /**
  * Execute or continue a self-hosted assignment against its original private journal.
  * @param deps - Worker filesystem, provider HTTP and process dependencies.
@@ -152,14 +172,16 @@ export function createHostedAssignmentRunner(
     const lock = await open(lockPath, 'wx', 0o600).catch(() => {
       throw new Error('hosted_execution_locked');
     });
-    try {
-      const receiptPath = path.join(root, 'receipt.json');
+    let retainLock = false;
+    const receiptPath = path.join(root, 'receipt.json');
+    const execute = async () => {
       let receipt: Receipt | undefined;
       try {
         const parsed = record(JSON.parse(await readFile(receiptPath, 'utf8')));
         if (
           typeof parsed.identity !== 'string' ||
-          !['prepared', 'running', 'settled'].includes(String(parsed.phase)) ||
+          typeof parsed.phase !== 'string' ||
+          !['prepared', 'running', 'settled'].includes(parsed.phase) ||
           (parsed.phase === 'settled' && !parsed.report) ||
           (parsed.phase !== 'settled' && parsed.report) ||
           (parsed.loginFiles !== undefined &&
@@ -169,7 +191,8 @@ export function createHostedAssignmentRunner(
                 return (
                   typeof f.credentialId === 'string' &&
                   /^[A-Za-z0-9_-]{1,128}$/.test(f.credentialId) &&
-                  ['codex', 'grok'].includes(String(f.cli)) &&
+                  typeof f.cli === 'string' &&
+                  ['codex', 'grok'].includes(f.cli) &&
                   f.name === `.${f.cli}/auth.json`
                 );
               })))
@@ -190,7 +213,17 @@ export function createHostedAssignmentRunner(
         if (
           parsed.loginWriteBackFailed !== undefined &&
           (!Array.isArray(parsed.loginWriteBackFailed) ||
-            !parsed.loginWriteBackFailed.every((v) => ['codex', 'grok'].includes(String(v))))
+            !parsed.loginWriteBackFailed.every((v) => typeof v === 'string' && ['codex', 'grok'].includes(v)))
+        )
+          throw new Error('hosted_receipt_invalid');
+        if (parsed.cleanupPending !== undefined && typeof parsed.cleanupPending !== 'boolean')
+          throw new Error('hosted_receipt_invalid');
+        if (parsed.runtimeStopped !== undefined && typeof parsed.runtimeStopped !== 'boolean')
+          throw new Error('hosted_receipt_invalid');
+        if (
+          parsed.cleanupWarnings !== undefined &&
+          (!Array.isArray(parsed.cleanupWarnings) ||
+            !parsed.cleanupWarnings.every((v) => typeof v === 'string' && /^worker_[a-z_]+$/.test(v)))
         )
           throw new Error('hosted_receipt_invalid');
         receipt = parsed as Receipt;
@@ -201,10 +234,12 @@ export function createHostedAssignmentRunner(
       if (
         (!receipt || receipt.phase === 'prepared') &&
         (
-          await readdir(path.join(root, 'journal')).catch((e: NodeJS.ErrnoException) => {
-            if (e.code === 'ENOENT') return [];
-            throw e;
-          })
+          await readdir(path.join(root, 'journal', ...(receipt?.phase === 'prepared' ? ['runs'] : []))).catch(
+            (e: NodeJS.ErrnoException) => {
+              if (e.code === 'ENOENT') return [];
+              throw e;
+            }
+          )
         ).length
       )
         throw new Error('hosted_journal_receipt_missing');
@@ -222,7 +257,8 @@ export function createHostedAssignmentRunner(
         if (failures.some((v) => v.status === 'rejected')) throw new Error('hosted_secret_cleanup_failed');
       };
       const recoverLogins = async () => {
-        if (!receipt?.loginFiles?.length || !payload.cliCredentials) return [] as string[];
+        if (!receipt?.loginFiles?.length) return [] as string[];
+        if (!payload.cliCredentials) return receipt.loginFiles.map((file) => file.cli);
         const home = cliLoginHome(root);
         if (
           !receipt.loginFiles.every((file) =>
@@ -251,6 +287,12 @@ export function createHostedAssignmentRunner(
         return written.failed.map((file) => file.cli);
       };
       if (receipt?.phase === 'running') {
+        // A crash may leave a live runtime. A lock cleared by age alone is
+        // insufficient evidence to write back or delete its private files.
+        if (receipt.runtimeStopped !== true) {
+          retainLock = true;
+          throw new Error('hosted_execution_outcome_unconfirmed');
+        }
         try {
           await recoverLogins();
         } finally {
@@ -258,7 +300,6 @@ export function createHostedAssignmentRunner(
         }
         throw new Error('hosted_execution_outcome_unconfirmed');
       }
-      // A settled receipt repairs a lost callback without replaying effects.
       if (
         receipt?.report &&
         (!state.answer || JSON.stringify(receipt.answer) === JSON.stringify(state.answer))
@@ -266,17 +307,58 @@ export function createHostedAssignmentRunner(
         if (state.engineRunId && receipt.report.runId !== state.engineRunId)
           throw new Error('hosted_engine_run_changed');
         const result = outcome(receipt.report);
+        if (receipt.runtimeStopped !== true) {
+          retainLock = true;
+          cleanupWarning(result, ['worker_runtime_stop_unconfirmed']);
+          return result;
+        }
+        const cleanup = new Set(receipt.cleanupWarnings ?? []);
+        receipt.cleanupPending = true;
         try {
-          const failed = [...new Set([...(receipt.loginWriteBackFailed ?? []), ...(await recoverLogins())])];
-          if (failed.length) {
-            warning(result, failed);
-            receipt.loginWriteBackFailed = failed;
-          }
           await privateFile(receiptPath, JSON.stringify(receipt));
-        } finally {
+        } catch {
+          retainLock = true;
+          cleanupWarning(result, ['worker_cleanup_state_unconfirmed']);
+          return result;
+        }
+        const failed = [
+          ...new Set([
+            ...(receipt.loginWriteBackFailed ?? []),
+            ...(await recoverLogins().catch(() => receipt!.loginFiles?.map((file) => file.cli) ?? [])),
+          ]),
+        ];
+        if (failed.length) {
+          warning(result, failed);
+          receipt.loginWriteBackFailed = failed;
+          try {
+            await privateFile(receiptPath, JSON.stringify(receipt));
+          } catch {
+            retainLock = true;
+            cleanupWarning(result, ['worker_cleanup_state_unconfirmed']);
+            return result;
+          }
+        }
+        try {
           await cleanupSecrets();
+          receipt.cleanupPending = false;
+        } catch {
+          cleanup.add('worker_credential_cleanup_failed');
+        }
+        if (cleanup.size) {
+          receipt.cleanupWarnings = [...cleanup];
+          cleanupWarning(result, [...cleanup]);
+        }
+        try {
+          await privateFile(receiptPath, JSON.stringify(receipt));
+        } catch {
+          retainLock = true;
+          cleanupWarning(result, ['worker_cleanup_state_unconfirmed']);
         }
         return result;
+      }
+      if (receipt?.runtimeStopped === false) {
+        retainLock = true;
+        throw new HostedStopUnconfirmedError();
       }
       if (!receipt)
         await privateFile(receiptPath, JSON.stringify({ identity, phase: 'prepared' } satisfies Receipt));
@@ -293,6 +375,12 @@ export function createHostedAssignmentRunner(
       const refreshAbort = new AbortController();
       let refreshing: Promise<void> | undefined;
       let stopDaemon: (() => Promise<void>) | undefined;
+      let runtimeStopped = false;
+      let committed = false;
+      let refreshCleanupFailed = false;
+      const cleanupWarnings = new Set<string>();
+      let executionFailed = false;
+      let executionError: unknown;
       try {
         if (payload.cliCredentials)
           materialized = await materializeCliCredentials({
@@ -388,10 +476,14 @@ export function createHostedAssignmentRunner(
             if (!refreshing)
               refreshing = refresh('refresh')
                 .catch(async () => {
-                  await Promise.all([
+                  const removed = await Promise.allSettled([
                     rm(tokenFile, { force: true }),
                     rm(path.join(root, 'gh'), { recursive: true, force: true }),
                   ]);
+                  if (removed.some((value) => value.status === 'rejected')) refreshCleanupFailed = true;
+                })
+                .catch(() => {
+                  refreshCleanupFailed = true;
                 })
                 .finally(() => {
                   refreshing = undefined;
@@ -492,12 +584,17 @@ export function createHostedAssignmentRunner(
         }
         stopDaemon = await startHostedJournalDaemon({ dataDir, cwd, env, signal, deps });
         const invoke = async (args: string[]) => {
-          const command = resolveAgentRelayCliChildCommand({
-            execPath: process.execPath,
-            cliEntrypoint: deps.resolveAgentRelayCliEntrypoint(),
-            args: [...args, '--no-spawn'],
-            cwd: root,
-          });
+          let command: ReturnType<typeof resolveAgentRelayCliChildCommand>;
+          try {
+            command = resolveAgentRelayCliChildCommand({
+              execPath: process.execPath,
+              cliEntrypoint: deps.resolveAgentRelayCliEntrypoint(),
+              args: [...args, '--no-spawn'],
+              cwd: root,
+            });
+          } catch {
+            throw new HostedCommandNotStartedError();
+          }
           return runHostedCommand({ command: command.command, args: command.args, cwd, env, signal, deps });
         };
         if (state.answer) {
@@ -531,6 +628,7 @@ export function createHostedAssignmentRunner(
               throw new Error('hosted_answer_not_recorded');
           }
         }
+        const priorReceipt = receipt ?? { identity, phase: 'prepared' as const };
         await privateFile(
           receiptPath,
           JSON.stringify({
@@ -541,7 +639,14 @@ export function createHostedAssignmentRunner(
             loginFiles,
           } satisfies Receipt)
         );
-        const result = await invoke(args);
+        let result: Awaited<ReturnType<typeof invoke>>;
+        try {
+          result = await invoke(args);
+        } catch (error) {
+          if (error instanceof HostedCommandNotStartedError)
+            await privateFile(receiptPath, JSON.stringify(priorReceipt));
+          throw error;
+        }
         const report = parseReport(result.stdout);
         if (state.engineRunId && report.runId !== state.engineRunId)
           throw new Error('hosted_engine_run_changed');
@@ -552,6 +657,13 @@ export function createHostedAssignmentRunner(
         )
           throw new Error('hosted_workflow_failed');
         settledOutcome = outcome(report);
+        try {
+          await stopDaemon();
+          runtimeStopped = true;
+        } catch {
+          retainLock = true;
+          cleanupWarnings.add('worker_runtime_stop_unconfirmed');
+        }
         settledReceipt = {
           identity,
           phase: 'settled',
@@ -559,17 +671,34 @@ export function createHostedAssignmentRunner(
           loginFiles,
           answer: state.answer,
           repositoryRemote,
+          runtimeStopped,
+          cleanupPending: true,
         };
         await privateFile(receiptPath, JSON.stringify(settledReceipt));
+        committed = true;
         return settledOutcome;
+      } catch (error) {
+        if (error instanceof HostedStopUnconfirmedError) retainLock = true;
+        executionFailed = true;
+        executionError = error;
       } finally {
         if (refreshTimer) clearInterval(refreshTimer);
         refreshAbort.abort();
-        await refreshing;
+        await refreshing?.catch(() => {
+          refreshCleanupFailed = true;
+        });
+        if (refreshCleanupFailed) cleanupWarnings.add('worker_refresh_cleanup_failed');
         try {
-          await stopDaemon?.();
-        } finally {
-          try {
+          if (stopDaemon && !runtimeStopped) {
+            try {
+              await stopDaemon();
+              runtimeStopped = true;
+            } catch {
+              retainLock = true;
+              cleanupWarnings.add('worker_runtime_stop_unconfirmed');
+            }
+          }
+          if (!retainLock) {
             if (payload.cliCredentials && materialized) {
               const written = await writeBackCliCredentials({
                 worker,
@@ -578,21 +707,74 @@ export function createHostedAssignmentRunner(
                 fetchImpl: deps.fetchImpl,
                 log: deps.log,
               }).catch(() => ({ written: 0, failed: materialized!.files }));
-              if (written.failed.length && settledOutcome) {
-                warning(
-                  settledOutcome,
-                  written.failed.map((f) => f.cli)
-                );
-                if (settledReceipt) {
-                  settledReceipt.loginWriteBackFailed = written.failed.map((f) => f.cli);
-                  await privateFile(receiptPath, JSON.stringify(settledReceipt));
+              if (written.failed.length) {
+                const names = written.failed.map((file) => file.cli);
+                if (committed && settledOutcome && settledReceipt) {
+                  warning(settledOutcome, names);
+                  settledReceipt.loginWriteBackFailed = names;
+                  try {
+                    await privateFile(receiptPath, JSON.stringify(settledReceipt));
+                  } catch {
+                    retainLock = true;
+                    cleanupWarnings.add('worker_cleanup_state_unconfirmed');
+                  }
+                } else {
+                  try {
+                    const current = record(JSON.parse(await readFile(receiptPath, 'utf8')));
+                    await privateFile(
+                      receiptPath,
+                      JSON.stringify({ ...current, loginWriteBackFailed: names, cleanupPending: true })
+                    );
+                  } catch {
+                    retainLock = true;
+                  }
                 }
               }
             }
-          } finally {
-            await cleanupSecrets();
+            if (!retainLock)
+              try {
+                await cleanupSecrets();
+                if (settledReceipt) settledReceipt.cleanupPending = false;
+              } catch {
+                cleanupWarnings.add('worker_credential_cleanup_failed');
+              }
+          }
+        } catch {
+          retainLock = true;
+          cleanupWarnings.add('worker_cleanup_unconfirmed');
+        }
+        if (committed && settledOutcome && settledReceipt) {
+          settledReceipt.runtimeStopped = runtimeStopped && !retainLock;
+          if (cleanupWarnings.size) {
+            settledReceipt.cleanupWarnings = [...cleanupWarnings];
+            cleanupWarning(settledOutcome, [...cleanupWarnings]);
+          }
+          try {
+            await privateFile(receiptPath, JSON.stringify(settledReceipt));
+          } catch {
+            retainLock = true;
+            cleanupWarning(settledOutcome, ['worker_cleanup_state_unconfirmed']);
+          }
+        } else {
+          if (runtimeStopped && !retainLock) {
+            try {
+              const current = record(JSON.parse(await readFile(receiptPath, 'utf8')));
+              if (current.identity === identity && current.phase === 'running')
+                await privateFile(receiptPath, JSON.stringify({ ...current, runtimeStopped: true }));
+            } catch {
+              retainLock = true;
+            }
+          }
+          if (retainLock) {
+            executionFailed = true;
+            executionError = new HostedStopUnconfirmedError();
           }
         }
+      }
+      if (executionFailed) throw executionError;
+      throw new Error('hosted_runner_outcome_missing');
+      function cleanupWarning(result: ReturnType<typeof outcome>, codes: string[]) {
+        annotateCleanup(result, codes);
       }
       function warning(result: ReturnType<typeof outcome>, names: string[]) {
         result.result.cliLoginWriteBackFailed = [...new Set(names)];
@@ -629,13 +811,61 @@ export function createHostedAssignmentRunner(
             engineRunId: report.runId,
             completionReason,
             ...(wait ? { humanWait: wait } : {}),
-            ...({} as { cliLoginWriteBackFailed?: string[] }),
+            ...({} as { cliLoginWriteBackFailed?: string[]; workerCleanupWarnings?: string[] }),
           },
         };
       }
-    } finally {
-      await lock.close();
-      await rm(lockPath, { force: true });
+    };
+    let result: Awaited<ReturnType<ExecuteWorkerAssignment>> | undefined;
+    let failed = false;
+    let error: unknown;
+    try {
+      result = await execute();
+    } catch (value) {
+      failed = true;
+      error = value;
     }
+    let finalizationFailed = false;
+    try {
+      await lock.close();
+    } catch {
+      retainLock = true;
+      finalizationFailed = true;
+    }
+    if (!retainLock)
+      try {
+        await rm(lockPath, { force: true });
+      } catch {
+        retainLock = true;
+        finalizationFailed = true;
+      }
+    if (finalizationFailed) {
+      if (result) {
+        annotateCleanup(result, ['worker_lock_cleanup_unconfirmed']);
+        try {
+          const current = record(JSON.parse(await readFile(receiptPath, 'utf8')));
+          if (current.identity === identity && current.phase === 'settled')
+            await privateFile(
+              receiptPath,
+              JSON.stringify({
+                ...current,
+                cleanupWarnings: [
+                  ...new Set([
+                    ...(Array.isArray(current.cleanupWarnings) ? current.cleanupWarnings : []),
+                    'worker_lock_cleanup_unconfirmed',
+                  ]),
+                ],
+              })
+            );
+        } catch {
+          /* The retained lock prevents an unsafe replay after lost metadata. */
+        }
+      } else if (!failed) {
+        failed = true;
+        error = new Error('hosted_state_cleanup_failed');
+      }
+    }
+    if (failed) throw error;
+    return result!;
   };
 }

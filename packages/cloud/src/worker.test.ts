@@ -341,6 +341,7 @@ describe('cloud worker store and API client', () => {
     };
     const asn = assignment(payload);
     const requests: Array<{ url: string; method: string; body?: unknown }> = [];
+    const heartbeatHeaders: Headers[] = [];
     const fetchImpl = vi.fn(async (url: URL | RequestInfo, init?: RequestInit) => {
       const requestUrl = String(url);
       const method = init?.method ?? 'GET';
@@ -351,8 +352,7 @@ describe('cloud worker store and API client', () => {
       });
 
       if (requestUrl.endsWith('/heartbeat')) {
-        expect(new Headers(init?.headers).get('x-agent-relay-flow-runtime')).toBe('v2');
-        expect(new Headers(init?.headers).get('authorization')).toBe('Bearer ocl_wrk_secret');
+        heartbeatHeaders.push(new Headers(init?.headers));
         return jsonResponse({ ok: true, nextHeartbeatMs: 60_000 });
       }
       if (requestUrl.endsWith('/queue')) {
@@ -385,6 +385,11 @@ describe('cloud worker store and API client', () => {
     });
 
     expect(executeAssignment).toHaveBeenCalledTimes(1);
+    expect(heartbeatHeaders.length).toBeGreaterThan(0);
+    for (const headers of heartbeatHeaders) {
+      expect(headers.get('x-agent-relay-flow-runtime')).toBe('v2');
+      expect(headers.get('authorization')).toBe('Bearer ocl_wrk_secret');
+    }
     expect(executeAssignment).toHaveBeenCalledWith(
       expect.objectContaining({
         worker,
@@ -552,21 +557,34 @@ describe('cloud worker store and API client', () => {
   });
 });
 
+function reportingWorker(): CloudWorkerRecord {
+  return {
+    baseUrl: 'https://cloud.test',
+    workerId: 'wrk_1',
+    workerToken: 'ocl_wrk_secret',
+    name: 'fixture',
+    heartbeatIntervalMs: 1,
+    registeredAt: '2026-12-10',
+    updatedAt: '2026-12-10',
+  };
+}
+const parkedResult = {
+  exitCode: 3,
+  result: {
+    engineRunId: 'engine-fixture',
+    completionReason: 'needs_human',
+    humanWait: { waitId: 'human-1', question: 'Approve?', to: 'slack:U0APPROVER' },
+  },
+};
+
 it.each([false, true])(
-  'retries a lost human-wait callback without replacing its outcome (late original response: %s)',
-  async (lateOriginal) => {
-    const worker: CloudWorkerRecord = {
-      baseUrl: 'https://cloud.test',
-      workerId: 'wrk_1',
-      workerToken: 'ocl_wrk_secret',
-      name: 'fixture',
-      heartbeatIntervalMs: 1,
-      registeredAt: '2026-12-10',
-      updatedAt: '2026-12-10',
-    };
+  'retries exact outcomes only after a first send fails (delayed first response: %s)',
+  async (delayed) => {
+    const worker = reportingWorker();
     const asn = assignment(payload);
-    const terminal: WorkerStatusDetail[] = [];
-    let rejectOriginal: ((error: Error) => void) | undefined;
+    const statuses: WorkerStatusDetail[] = [];
+    const sendsWhileFirstPending: number[] = [];
+    let rejectFirst: (() => void) | undefined;
     let controller: ReadableStreamDefaultController<Uint8Array>;
     const queue = new ReadableStream<Uint8Array>({
       start(c) {
@@ -578,42 +596,167 @@ it.each([false, true])(
       const target = String(url);
       if (target.endsWith('/queue'))
         return new Response(queue, { headers: { 'content-type': 'text/event-stream' } });
-      if (target.endsWith('/heartbeat')) return jsonResponse({ nextHeartbeatMs: 1 });
+      if (target.endsWith('/heartbeat')) {
+        if (rejectFirst) {
+          sendsWhileFirstPending.push(statuses.filter((s) => s.phase === 'completed').length);
+          const reject = rejectFirst;
+          rejectFirst = undefined;
+          setTimeout(reject, 0);
+        }
+        return jsonResponse({ nextHeartbeatMs: 1 });
+      }
       if (target.endsWith('/status')) {
-        const value = JSON.parse(String(init?.body)) as WorkerStatusDetail;
-        if (value.phase === 'completed') {
-          terminal.push(value);
-          if (terminal.length === 1) {
-            if (!lateOriginal) throw new Error('fixture lost callback');
+        const status = JSON.parse(String(init?.body)) as WorkerStatusDetail;
+        statuses.push(status);
+        if (status.phase === 'completed') {
+          const count = statuses.filter((s) => s.phase === 'completed').length;
+          if (count === 1) {
+            if (!delayed) throw new Error('fixture lost first response');
             return await new Promise<Response>((_resolve, reject) => {
-              rejectOriginal = reject;
+              rejectFirst = () => reject(new Error('fixture delayed first rejection'));
             });
           }
-          const finish = () => {
-            rejectOriginal?.(new Error('fixture late lost response'));
-            controller.enqueue(new TextEncoder().encode('event: revoke\ndata: {}\n\n'));
-            controller.close();
-          };
-          // Allow the heartbeat to remove its pending map entry before the
-          // original request rejects: the failure guard must use execution state.
-          if (lateOriginal) setTimeout(finish, 0);
-          else finish();
+          controller.enqueue(new TextEncoder().encode('event: revoke\ndata: {}\n\n'));
+          controller.close();
         }
-        expect(value.phase).not.toBe('failed');
       }
       return jsonResponse({ ok: true });
     }) as typeof fetch;
-    const executeAssignment = vi.fn(async () => ({
-      exitCode: 3,
-      result: {
-        engineRunId: 'engine-fixture',
-        completionReason: 'needs_human',
-        humanWait: { waitId: 'human-1', question: 'Approve?', to: 'slack:U0APPROVER' },
-      },
-    }));
+    const executeAssignment = vi.fn(async () => parkedResult);
     await runCloudWorkerLoop({ worker, fetchImpl, executeAssignment });
     expect(executeAssignment).toHaveBeenCalledTimes(1);
-    expect(terminal).toHaveLength(2);
-    expect(terminal[1]).toEqual(terminal[0]);
+    expect(statuses.map((s) => s.phase)).toEqual(['running', 'completed', 'completed']);
+    expect(statuses[2]).toEqual(statuses[1]);
+    if (delayed) expect(sendsWhileFirstPending).toEqual([1]);
   }
 );
+
+it.each([false, true])(
+  'one-shot workers retry a saved terminal outcome and surface exhausted delivery (permanent: %s)',
+  async (permanent) => {
+    const worker = { ...reportingWorker(), heartbeatIntervalMs: 60_000 };
+    const statuses: WorkerStatusDetail[] = [];
+    const fetchImpl = vi.fn(async (url: URL | RequestInfo, init?: RequestInit) => {
+      const target = String(url);
+      if (target.endsWith('/queue'))
+        return sseResponse([`event: assignment\ndata: ${JSON.stringify(assignment(payload))}\n\n`]);
+      if (target.endsWith('/heartbeat')) return jsonResponse({ nextHeartbeatMs: 60_000 });
+      if (target.endsWith('/status')) {
+        const status = JSON.parse(String(init?.body)) as WorkerStatusDetail;
+        statuses.push(status);
+        if (
+          status.phase === 'completed' &&
+          (permanent || statuses.filter((s) => s.phase === 'completed').length === 1)
+        )
+          return jsonResponse({ error: 'fixture unavailable' }, { status: 503 });
+      }
+      return jsonResponse({ ok: true });
+    }) as typeof fetch;
+    const executeAssignment = vi.fn(async () => parkedResult);
+    const result = runCloudWorkerLoop({
+      worker,
+      fetchImpl,
+      executeAssignment,
+      once: true,
+      sleep: async () => undefined,
+    });
+    if (permanent) await expect(result).rejects.toThrow('worker_terminal_report_unconfirmed');
+    else await result;
+    expect(executeAssignment).toHaveBeenCalledTimes(1);
+    expect(statuses.map((s) => s.phase)).toEqual(
+      permanent ? ['running', 'completed', 'completed', 'completed'] : ['running', 'completed', 'completed']
+    );
+    for (const status of statuses.filter((s) => s.phase === 'completed')) expect(status).toEqual(statuses[1]);
+  }
+);
+
+it('aborts the active terminal retry and starts no more reports during shutdown', async () => {
+  const worker = reportingWorker();
+  const abort = new AbortController();
+  const statuses: WorkerStatusDetail[] = [];
+  const attempts = new Map<string, number>();
+  let retryStarted = false;
+  let retryAborted = false;
+  let controller: ReadableStreamDefaultController<Uint8Array>;
+  const queue = new ReadableStream<Uint8Array>({
+    start(c) {
+      controller = c;
+      for (let n = 0; n < 3; n++)
+        c.enqueue(
+          new TextEncoder().encode(
+            `event: assignment\ndata: ${JSON.stringify(assignment({ ...payload, runId: 'run_' + n }))}\n\n`
+          )
+        );
+    },
+  });
+  const fetchImpl = vi.fn(async (url: URL | RequestInfo, init?: RequestInit) => {
+    const target = String(url);
+    if (target.endsWith('/queue')) {
+      init?.signal?.addEventListener('abort', () => controller.close(), { once: true });
+      return new Response(queue, { headers: { 'content-type': 'text/event-stream' } });
+    }
+    if (target.endsWith('/heartbeat')) return jsonResponse({ nextHeartbeatMs: 5 });
+    if (target.endsWith('/status')) {
+      const status = JSON.parse(String(init?.body)) as WorkerStatusDetail;
+      statuses.push(status);
+      if (status.phase === 'completed') {
+        const count = (attempts.get(target) ?? 0) + 1;
+        attempts.set(target, count);
+        if (count === 1) return jsonResponse({ error: 'fixture unavailable' }, { status: 503 });
+        retryStarted = true;
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              retryAborted = true;
+              reject(new Error('fixture aborted'));
+            },
+            { once: true }
+          );
+        });
+      }
+    }
+    return jsonResponse({ ok: true });
+  }) as typeof fetch;
+  const looping = runCloudWorkerLoop({
+    worker,
+    fetchImpl,
+    executeAssignment: async () => parkedResult,
+    signal: abort.signal,
+  });
+  await vi.waitFor(() => expect(retryStarted).toBe(true));
+  const count = statuses.length;
+  abort.abort();
+  await looping;
+  expect(retryAborted).toBe(true);
+  expect(statuses).toHaveLength(count);
+});
+
+it('reports a parked outcome then halts the worker when runtime shutdown is unconfirmed', async () => {
+  const worker = reportingWorker();
+  const statuses: WorkerStatusDetail[] = [];
+  const fetchImpl = vi.fn(async (url: URL | RequestInfo, init?: RequestInit) => {
+    const target = String(url);
+    if (target.endsWith('/queue'))
+      return sseResponse([
+        `event: assignment\ndata: ${JSON.stringify(assignment(payload))}\n\n`,
+        `event: assignment\ndata: ${JSON.stringify(assignment({ ...payload, runId: 'must-not-run' }))}\n\n`,
+      ]);
+    if (target.endsWith('/heartbeat')) return jsonResponse({ nextHeartbeatMs: 60_000 });
+    if (target.endsWith('/status')) statuses.push(JSON.parse(String(init?.body)) as WorkerStatusDetail);
+    return jsonResponse({ ok: true });
+  }) as typeof fetch;
+  const executeAssignment = vi.fn(async () => ({
+    ...parkedResult,
+    result: { ...parkedResult.result, workerCleanupWarnings: ['worker_runtime_stop_unconfirmed'] },
+  }));
+  await expect(runCloudWorkerLoop({ worker, fetchImpl, executeAssignment })).rejects.toThrow(
+    'worker_runtime_stop_unconfirmed'
+  );
+  expect(executeAssignment).toHaveBeenCalledTimes(1);
+  expect(statuses.map((value) => value.phase)).toEqual(['running', 'completed']);
+  expect(statuses[1]?.result).toMatchObject({
+    completionReason: 'needs_human',
+    workerCleanupWarnings: ['worker_runtime_stop_unconfirmed'],
+  });
+});

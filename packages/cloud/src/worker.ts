@@ -478,6 +478,8 @@ export async function reportCloudWorkerAssignmentStatus(input: {
   runId: string;
   status: WorkerStatusDetail;
   fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }): Promise<void> {
   const fetcher = input.fetchImpl ?? fetch;
   const response = await fetcher(
@@ -489,7 +491,9 @@ export async function reportCloudWorkerAssignmentStatus(input: {
     ),
     {
       method: 'POST',
-      signal: AbortSignal.timeout(30_000),
+      signal: input.signal
+        ? AbortSignal.any([input.signal, AbortSignal.timeout(input.timeoutMs ?? 30_000)])
+        : AbortSignal.timeout(input.timeoutMs ?? 30_000),
       headers: workerHeaders(input.worker.workerToken, { 'Content-Type': 'application/json' }),
       body: JSON.stringify(input.status),
     }
@@ -724,6 +728,23 @@ async function defaultSleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+class WorkerRuntimeSafetyError extends Error {
+  constructor() {
+    super('worker_runtime_stop_unconfirmed');
+  }
+}
+const runtimeUnsafe = (status: WorkerStatusDetail | undefined) =>
+  Array.isArray(status?.result?.workerCleanupWarnings) &&
+  status!.result!.workerCleanupWarnings.some(
+    (value) => value === 'worker_runtime_stop_unconfirmed' || value === 'worker_cleanup_unconfirmed'
+  );
+
+class WorkerTerminalReportError extends Error {
+  constructor() {
+    super('worker_terminal_report_unconfirmed');
+  }
+}
+
 export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promise<void> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const sleep = options.sleep ?? defaultSleep;
@@ -733,6 +754,50 @@ export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promi
   let stopped = false;
   let wakeHeartbeat: (() => void) | undefined;
   const heartbeatAbort = new AbortController();
+  const statusSignal = options.signal
+    ? AbortSignal.any([options.signal, heartbeatAbort.signal])
+    : heartbeatAbort.signal;
+  const inFlightReports = new Map<string, Promise<void>>();
+  const sendTerminal = async (
+    runId: string,
+    status: WorkerStatusDetail,
+    timeoutMs = options.once ? 3000 : 30_000
+  ): Promise<void> => {
+    const existing = inFlightReports.get(runId);
+    if (existing) return existing;
+    const sending = reportCloudWorkerAssignmentStatus({
+      worker: options.worker,
+      runId,
+      fetchImpl,
+      status,
+      signal: statusSignal,
+      timeoutMs,
+    });
+    inFlightReports.set(runId, sending);
+    try {
+      await sending;
+      if (pendingReports.get(runId) === status) pendingReports.delete(runId);
+    } finally {
+      if (inFlightReports.get(runId) === sending) inFlightReports.delete(runId);
+    }
+  };
+  const drainOnce = async (runId: string): Promise<void> => {
+    // Three attempts including the original, each bounded to3s. A failed
+    // one-shot worker must exit nonzero, never silently lose a parked result.
+    for (let retry = 0; retry < 2; retry++) {
+      const status = pendingReports.get(runId);
+      if (!status) return;
+      if (statusSignal.aborted) throw new WorkerTerminalReportError();
+      try {
+        await sendTerminal(runId, status, 3000);
+        return;
+      } catch {
+        /* Retry the exact saved report. */
+      }
+      if (retry === 0) await sleep(250);
+    }
+    throw new WorkerTerminalReportError();
+  };
 
   const sleepUntilStopped = async (ms: number): Promise<void> => {
     if (stopped || options.signal?.aborted) return;
@@ -758,9 +823,9 @@ export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promi
         // Acked assignments may not be redelivered. Keep retrying the exact
         // terminal outcome while heartbeating, never rerun its effects.
         for (const [runId, status] of pendingReports) {
+          if (stopped || statusSignal.aborted) break;
           try {
-            await reportCloudWorkerAssignmentStatus({ worker: options.worker, runId, fetchImpl, status });
-            pendingReports.delete(runId);
+            await sendTerminal(runId, status);
           } catch {
             options.log?.(`Terminal report for ${runId} is still pending.`);
           }
@@ -803,19 +868,16 @@ export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promi
           const pending = pendingReports.get(assignment.runId);
           if (pending) {
             try {
-              await reportCloudWorkerAssignmentStatus({
-                worker: options.worker,
-                runId: assignment.runId,
-                fetchImpl,
-                status: pending,
-              });
-              pendingReports.delete(assignment.runId);
+              await sendTerminal(assignment.runId, pending);
             } catch {
               options.log?.(
                 `Terminal report for ${assignment.runId} is still pending; execution was not repeated.`
               );
             }
-            if (options.once) return;
+            if (options.once) {
+              await drainOnce(assignment.runId);
+              return;
+            }
             continue;
           }
           if (seenRunIds.has(assignment.runId)) {
@@ -824,6 +886,7 @@ export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promi
           }
           const startedAt = Date.now();
           let executionReturned = false;
+          let terminal: WorkerStatusDetail | undefined;
           try {
             await acknowledgeCloudWorkerAssignment({
               worker: options.worker,
@@ -846,6 +909,7 @@ export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promi
               worker: options.worker,
               runId: assignment.runId,
               fetchImpl,
+              signal: statusSignal,
               status: { phase: 'running' },
             });
             const result = await options.executeAssignment({
@@ -855,34 +919,45 @@ export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promi
               signal: options.signal ?? new AbortController().signal,
             });
             executionReturned = true;
-            const terminal: WorkerStatusDetail = {
+            terminal = {
               phase: 'completed',
               exitCode: result.exitCode ?? 0,
               durationMs: result.durationMs ?? Date.now() - startedAt,
               summary: result.summary,
               result: result.result,
             };
-            pendingReports.set(assignment.runId, terminal);
-            await reportCloudWorkerAssignmentStatus({
-              worker: options.worker,
-              runId: assignment.runId,
-              fetchImpl,
-              status: terminal,
-            });
-            pendingReports.delete(assignment.runId);
+            // Only failed sends enter the retry queue; heartbeats cannot
+            // duplicate the normal first send while it is still in flight.
+            await sendTerminal(assignment.runId, terminal);
+            if (runtimeUnsafe(terminal)) throw new WorkerRuntimeSafetyError();
             options.log?.(`Assignment ${assignment.runId} completed.`);
           } catch (error) {
+            if (error instanceof WorkerRuntimeSafetyError) throw error;
             if (executionReturned) {
+              if (terminal) pendingReports.set(assignment.runId, terminal);
               options.log?.(
                 `Terminal response for ${assignment.runId} was unavailable; preserving its execution outcome.`
               );
-              if (options.once) return;
+              if (runtimeUnsafe(terminal)) {
+                try {
+                  await drainOnce(assignment.runId);
+                } catch {
+                  options.log?.('The saved terminal report remains unconfirmed.');
+                }
+                throw new WorkerRuntimeSafetyError();
+              }
+              if (options.once) {
+                if (!terminal) throw new WorkerTerminalReportError();
+                await drainOnce(assignment.runId);
+                return;
+              }
               continue;
             }
             await reportCloudWorkerAssignmentStatus({
               worker: options.worker,
               runId: assignment.runId,
               fetchImpl,
+              signal: statusSignal,
               status: {
                 phase: 'failed',
                 exitCode: 1,
@@ -894,6 +969,15 @@ export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promi
               options.log?.(`Failed to report assignment failure: ${toShortError(statusError)}`);
             });
             options.log?.(`Assignment ${assignment.runId} failed: ${toShortError(error)}`);
+            if (
+              error instanceof Error &&
+              [
+                'hosted_execution_stop_unconfirmed',
+                'hosted_execution_outcome_unconfirmed',
+                'hosted_execution_locked',
+              ].includes(error.message)
+            )
+              throw new WorkerRuntimeSafetyError();
           }
 
           if (options.once) {
@@ -901,6 +985,8 @@ export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promi
           }
         }
       } catch (error) {
+        if (error instanceof WorkerTerminalReportError || error instanceof WorkerRuntimeSafetyError)
+          throw error;
         if (options.signal?.aborted) {
           return;
         }

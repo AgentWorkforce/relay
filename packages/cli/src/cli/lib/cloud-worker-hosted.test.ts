@@ -3,111 +3,20 @@ import { randomUUID } from 'node:crypto';
 import fsp from 'node:fs/promises';
 import { mkdtemp, readFile, writeFile, mkdir, rm, chmod, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
+import { syncBuiltinESMExports } from 'node:module';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  cloudWorkerStateDir,
-  type WorkerWorkflowPayload,
-  type ExecuteWorkerAssignment,
-} from '@agent-relay/cloud';
-import { createDefaultAssignmentRunner, type CloudWorkerDependencies } from '../commands/cloud-worker.js';
+
 import { validateHostedPayload } from './cloud-worker-hosted.js';
-import { runHostedCommand } from './cloud-worker-hosted-process.js';
+import {
+  runHostedCommand,
+  startHostedJournalDaemon,
+  HostedStopUnconfirmedError,
+} from './cloud-worker-hosted-process.js';
 import { cliLoginHome } from './cloud-worker-cli-credentials.js';
 
-const roots: Array<{ root: string; journal: string }> = [];
-afterEach(async () => {
-  for (const { root, journal } of roots.splice(0)) {
-    const connection = await readFile(path.join(journal, 'connection.json'), 'utf8').catch(() => '{}');
-    const { pid } = JSON.parse(connection) as { pid?: number };
-    if (pid) {
-      try {
-        process.kill(pid, 'SIGTERM');
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
-      }
-    }
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-async function fixture() {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'relay-hosted-proof-'));
-  const runId = randomUUID();
-  const workspaceId = randomUUID();
-  const payload: WorkerWorkflowPayload = {
-    runId,
-    workspaceId,
-    relayWorkspaceId: 'rw_fixture',
-    relaycastApiKey: 'fixture-relaycast',
-    relayfileUrl: '',
-    workflow: 'export default null;',
-    workflowFileName: 'workflow.flow.ts',
-    fileType: 'ts',
-    sourceFileType: 'ts',
-    inputs: {},
-    hostedRuntime: { version: 1, stateRunId: runId },
-    metadata: { controlPlane: 'relaycontrol' },
-  };
-  const wrapper = path.join(root, 'cli.mjs');
-  await writeFile(
-    wrapper,
-    `import { createRelayCliSurface } from ${JSON.stringify(import.meta.resolve('@relayflows/sdk/relay-cli'))};
-const code = await createRelayCliSurface().run(process.argv.slice(3), { stdout: s => process.stdout.write(s), stderr: s => process.stderr.write(s) });
-process.exitCode = code;\n`
-  );
-  const daemonPids: number[] = [];
-  const deps: CloudWorkerDependencies = {
-    env: { ...process.env, AGENT_RELAY_HOME: path.join(root, 'home') },
-    spawnProcess: ((
-      command,
-      ...args: Parameters<typeof spawn> extends [unknown, ...infer Rest] ? Rest : never
-    ) => {
-      const child = spawn(command, ...args);
-      if (command.endsWith('relayflowd') && child.pid) daemonPids.push(child.pid);
-      return child;
-    }) as typeof spawn,
-    cwd: () => root,
-    now: () => new Date(),
-    log: vi.fn(),
-    error: vi.fn(),
-    exit: (code) => {
-      throw new Error(`exit:${code}`);
-    },
-    fetchImpl: fetch,
-    resolveAgentRelayCliEntrypoint: () => wrapper,
-  };
-  const stateRoot = path.join(cloudWorkerStateDir(deps.env), 'hosted-v2', runId);
-  roots.push({ root, journal: path.join(stateRoot, 'journal') });
-  const input: Parameters<ExecuteWorkerAssignment>[0] = {
-    payload,
-    signal: new AbortController().signal,
-    assignment: {
-      id: randomUUID(),
-      workspaceId,
-      workerId: randomUUID(),
-      runId,
-      workflowRef: { type: 'inline', value: '' },
-      status: 'running',
-      queuedAt: new Date().toISOString(),
-      assignedAt: null,
-      startedAt: null,
-      completedAt: null,
-      queueDeadline: new Date().toISOString(),
-    },
-    worker: {
-      baseUrl: 'https://fixture.test',
-      workerId: randomUUID(),
-      workerToken: 'fixture-worker-token',
-      name: 'fixture',
-      heartbeatIntervalMs: 1000,
-      registeredAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    },
-  };
-  return { root, stateRoot, payload, deps, input, daemonPids, runner: createDefaultAssignmentRunner(deps) };
-}
+import { fixture, disposeHostedFixtures } from '../../../../../tests/fixtures/hosted-worker.js';
+afterEach(disposeHostedFixtures);
 
 describe('self-hosted v2 assignment consumer', () => {
   it('refuses tenant, provider URL and arbitrary journal selectors before spawning', async () => {
@@ -187,9 +96,29 @@ export default flow('approval-proof', async (f) => {
   await f.run("printf 'after\\n' >> effects");
   return f.done('success');
 });`;
-      const parked = await f.runner(f.input);
+      const originalRemove = fsp.rm.bind(fsp);
+      let cleanupBeforeExit = false;
+      let cleanupSeen = false;
+      const cleanupSpy = vi.spyOn(fsp, 'rm').mockImplementation(((file, options) => {
+        if (String(file) === path.join(f.stateRoot, 'repository-token')) {
+          cleanupSeen = true;
+          if ([...f.daemons].some((child) => child.exitCode === null && child.signalCode === null))
+            cleanupBeforeExit = true;
+        }
+        return originalRemove(file, options);
+      }) as typeof fsp.rm);
+      let parked: Awaited<ReturnType<typeof f.runner>>;
+      syncBuiltinESMExports();
+      try {
+        parked = await f.runner(f.input);
+      } finally {
+        cleanupSpy.mockRestore();
+        syncBuiltinESMExports();
+      }
+      expect(cleanupSeen).toBe(true);
+      expect(cleanupBeforeExit).toBe(false);
       expect(parked.exitCode).toBe(3);
-      for (const pid of f.daemonPids) expect(() => process.kill(pid, 0)).toThrow();
+      for (const child of f.daemons) expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
       expect(parked.result).toMatchObject({
         completionReason: 'needs_human',
         humanWait: { question: 'Ship this?', to: 'slack:@U0APPROVER' },
@@ -216,28 +145,35 @@ export default flow('approval-proof', async (f) => {
       };
       // The process can die after the answer commits but before resume starts.
       // Recovery must use that answer and journal, rather than opening a new run.
-      execFileSync(
-        process.execPath,
-        [
-          f.deps.resolveAgentRelayCliEntrypoint(),
-          'flows',
-          'answer',
-          first.engineRunId,
-          first.humanWait.waitId,
-          'yes',
-          '--data-dir',
-          path.join(f.stateRoot, 'journal'),
-          '--by',
-          'slack:U0APPROVER',
-          '--json',
-        ],
-        { env: f.deps.env, cwd: f.stateRoot, stdio: 'pipe' }
-      );
-      const manualConnection = JSON.parse(
-        await readFile(path.join(f.stateRoot, 'journal/connection.json'), 'utf8')
-      ) as { pid: number };
-      process.kill(manualConnection.pid, 'SIGTERM');
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      const stopManual = await startHostedJournalDaemon({
+        dataDir: path.join(f.stateRoot, 'journal'),
+        cwd: f.stateRoot,
+        env: f.deps.env,
+        signal: f.input.signal,
+        deps: f.deps,
+      });
+      try {
+        execFileSync(
+          process.execPath,
+          [
+            f.deps.resolveAgentRelayCliEntrypoint(),
+            'flows',
+            'answer',
+            first.engineRunId,
+            first.humanWait.waitId,
+            'yes',
+            '--data-dir',
+            path.join(f.stateRoot, 'journal'),
+            '--by',
+            'slack:U0APPROVER',
+            '--json',
+            '--no-spawn',
+          ],
+          { env: f.deps.env, cwd: f.stateRoot, stdio: 'pipe' }
+        );
+      } finally {
+        await stopManual();
+      }
       const completed = await f.runner(resumed);
       expect(completed.result).toEqual({ engineRunId: first.engineRunId, completionReason: 'success' });
       expect(await readFile(path.join(f.stateRoot, 'effects'), 'utf8')).toBe('before\nafter\n');
@@ -282,11 +218,17 @@ export default flow('approval-proof', async (f) => {
       const apiPath = `/api/v1/workflows/runs/${f.payload.runId}`;
       let prefix = `/cloud${apiPath}`;
       let proxyToken = 'sh_fp_fixture';
+      let credentialUnavailable = false;
       const requests: string[] = [];
       const server = createServer(async (req, res) => {
         const url = req.url!;
         requests.push(url);
         if (url === `${prefix}/repository/credential`) {
+          if (credentialUnavailable) {
+            res.writeHead(503);
+            res.end();
+            return;
+          }
           expect(req.headers.authorization).toBe(`Bearer ${proxyToken}`);
           res.setHeader('content-type', 'application/json');
           res.end(JSON.stringify({ host: 'gitlab', repositoryId: 7, proxy: true }));
@@ -347,7 +289,58 @@ export default flow('approval-proof', async (f) => {
       };
       f.payload.workflow = `import { flow } from '@relayflows/surface'; export default flow('checkout-proof', async f => { await f.run('git rev-parse HEAD > checkout-head'); if (!(await f.human('Continue checkout?', { to: 'slack:@U0APPROVER' }))) return f.done('declined'); await f.run('git ls-remote origin HEAD > remote-head'); return f.done('success'); });`;
       try {
-        const parked = await f.runner(f.input);
+        const setIntervalOriginal = globalThis.setInterval;
+        let refresh: (() => void) | undefined;
+        const intervalSpy = vi.spyOn(globalThis, 'setInterval').mockImplementation(((
+          callback: (...args: unknown[]) => void,
+          ms?: number,
+          ...args: unknown[]
+        ) => {
+          if (ms === 45 * 60_000) refresh = () => callback(...args);
+          return setIntervalOriginal(callback, ms, ...args);
+        }) as typeof setInterval);
+        const removeOriginal = fsp.rm.bind(fsp);
+        let failedDelete = false;
+        let tokenDeletes = 0;
+        const removeSpy = vi.spyOn(fsp, 'rm').mockImplementation(((file, options) => {
+          if (String(file) === path.join(f.stateRoot, 'repository-token')) {
+            tokenDeletes++;
+            if (credentialUnavailable && !failedDelete) {
+              failedDelete = true;
+              return Promise.reject(new Error('fixture invalidate failure'));
+            }
+          }
+          return removeOriginal(file, options);
+        }) as typeof fsp.rm);
+        const spawnOriginal = f.deps.spawnProcess;
+        let triggered = false;
+        f.deps.spawnProcess = ((
+          command: string,
+          args: readonly string[],
+          options: Parameters<typeof spawn>[2]
+        ) => {
+          if (args.includes('run') && !triggered) {
+            triggered = true;
+            credentialUnavailable = true;
+            refresh?.();
+          }
+          return spawnOriginal(command, args, options);
+        }) as typeof spawn;
+        let parked: Awaited<ReturnType<typeof f.runner>>;
+        syncBuiltinESMExports();
+        try {
+          parked = await f.runner(f.input);
+        } finally {
+          intervalSpy.mockRestore();
+          removeSpy.mockRestore();
+          syncBuiltinESMExports();
+          credentialUnavailable = false;
+          f.deps.spawnProcess = spawnOriginal;
+        }
+        expect(triggered).toBe(true);
+        expect(failedDelete).toBe(true);
+        expect(tokenDeletes).toBeGreaterThanOrEqual(2);
+        expect(parked.result?.workerCleanupWarnings).toContain('worker_refresh_cleanup_failed');
         expect(parked.exitCode).toBe(3);
         const first = parked.result as { engineRunId: string; humanWait: { waitId: string } };
         expect((await readFile(path.join(f.stateRoot, 'repository/checkout-head'), 'utf8')).trim()).toBe(sha);
@@ -466,6 +459,7 @@ describe('hosted receipt and credential recovery', () => {
     const receipt = {
       identity: validateHostedPayload(f.payload),
       phase: 'settled',
+      runtimeStopped: true,
       report: { runId: 'engine-original', status: 'completed', ok: true, completionReason: 'success' },
     };
     await mkdir(f.stateRoot, { recursive: true });
@@ -538,11 +532,33 @@ describe('hosted receipt and credential recovery', () => {
       JSON.stringify({
         identity: validateHostedPayload(f.payload),
         phase: 'settled',
+        runtimeStopped: true,
         report: { runId: 'engine-original', status: 'completed', ok: true, completionReason: 'success' },
         loginFiles: [{ credentialId: 'codex-fixture', cli: 'codex', name: '.codex/auth.json' }],
       })
     );
-    const outcome = await f.runner(f.input);
+    const removeOriginal = fsp.rm.bind(fsp);
+    const durableBeforeRemoval: boolean[] = [];
+    const removeSpy = vi.spyOn(fsp, 'rm').mockImplementation((async (file, options) => {
+      if (String(file) === cliLoginHome(f.stateRoot)) {
+        const saved = JSON.parse(await readFile(path.join(f.stateRoot, 'receipt.json'), 'utf8')) as {
+          loginWriteBackFailed?: string[];
+          cleanupPending?: boolean;
+        };
+        durableBeforeRemoval.push(
+          saved.loginWriteBackFailed?.includes('codex') === true && saved.cleanupPending === true
+        );
+      }
+      return removeOriginal(file, options);
+    }) as typeof fsp.rm);
+    let outcome: Awaited<ReturnType<typeof f.runner>>;
+    try {
+      outcome = await f.runner(f.input);
+    } finally {
+      removeSpy.mockRestore();
+    }
+    expect(durableBeforeRemoval.length).toBeGreaterThan(0);
+    expect(durableBeforeRemoval.every(Boolean)).toBe(true);
     expect(puts).toEqual([JSON.stringify({ content: 'fixture-rotated-login' })]);
     expect(outcome.result).toMatchObject({ cliLoginWriteBackFailed: ['codex'] });
     expect(outcome.summary).toContain('sign in again');
@@ -575,12 +591,24 @@ describe('hosted command lifecycle', () => {
       const abort = new AbortController();
       const ready = path.join(f.root, 'ready');
       const effect = path.join(f.root, 'effect');
+      let cleanupChannel: import('node:stream').Duplex | undefined;
+      const originalSpawn = f.deps.spawnProcess;
+      f.deps.spawnProcess = ((
+        command: string,
+        args: readonly string[],
+        options: Parameters<typeof spawn>[2]
+      ) => {
+        const child = originalSpawn(command, args, { ...options, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] });
+        cleanupChannel = child.stdio[3] as import('node:stream').Duplex;
+        cleanupChannel.on('error', () => undefined);
+        return child;
+      }) as typeof spawn;
       await writeFile(
         path.join(f.root, 'worker-child.cjs'),
-        "const fs=require('node:fs'); process.on('SIGTERM',()=>{});fs.writeFileSync('ready',String(process.pid));setTimeout(()=>fs.writeFileSync('effect','unexpected'),5000);setInterval(()=>{},1000);"
+        "const fs=require('node:fs');const net=require('node:net');const cleanup=new net.Socket({fd:3,readable:true,writable:false});cleanup.on('data',()=>process.exit(0));cleanup.on('end',()=>process.exit(0));process.on('SIGTERM',()=>{});fs.writeFileSync('ready',String(process.pid));setTimeout(()=>fs.writeFileSync('effect','unexpected'),5000);setInterval(()=>{},1000);"
       );
       const parent =
-        "const {spawn}=require('node:child_process');spawn(process.execPath,['worker-child.cjs'],{detached:true,stdio:'ignore'});setInterval(()=>{},1000);";
+        "const {spawn}=require('node:child_process');spawn(process.execPath,['worker-child.cjs'],{detached:true,stdio:['ignore','inherit','inherit',3]});setInterval(()=>{},1000);";
       const running = runHostedCommand({
         command: process.execPath,
         args: ['-e', parent],
@@ -590,34 +618,44 @@ describe('hosted command lifecycle', () => {
         deps: f.deps,
       });
       const refusal = expect(running).rejects.toThrow('hosted_execution_cancelled');
-      await vi.waitFor(async () => expect(await readFile(ready, 'utf8')).toMatch(/^\d+$/), { timeout: 3000 });
-      const pid = Number(await readFile(ready, 'utf8'));
-      const effectDeadline = Date.now() + 5250;
-      abort.abort();
-      await refusal;
-      await vi.waitFor(
-        () => {
-          const processState = spawnSync('ps', ['-p', String(pid), '-o', 'stat='], {
-            encoding: 'utf8',
-            timeout: 1000,
-            killSignal: 'SIGKILL',
-          });
-          expect(processState.error).toBeUndefined();
-          if (
-            processState.status === 1 &&
-            processState.stdout.trim() === '' &&
-            processState.stderr.trim() === ''
-          )
-            return;
-          expect(processState.status).toBe(0);
-          // Container PID1 may not reap an orphan. Z cannot execute again;
-          // stopped/sleeping/runnable processes are deliberately rejected.
-          expect(processState.stdout.trim()).toMatch(/^Z/);
-        },
-        { timeout: 3000 }
-      );
-      await new Promise((resolve) => setTimeout(resolve, Math.max(0, effectDeadline - Date.now())));
-      await expect(stat(effect)).rejects.toMatchObject({ code: 'ENOENT' });
+      try {
+        await vi.waitFor(async () => expect(await readFile(ready, 'utf8')).toMatch(/^\d+$/), {
+          timeout: 3000,
+        });
+        const pid = Number(await readFile(ready, 'utf8'));
+        const effectDeadline = Date.now() + 5250;
+        abort.abort();
+        await refusal;
+        await vi.waitFor(
+          () => {
+            const processState = spawnSync('ps', ['-p', String(pid), '-o', 'stat='], {
+              encoding: 'utf8',
+              timeout: 1000,
+              killSignal: 'SIGKILL',
+            });
+            expect(processState.error).toBeUndefined();
+            if (
+              processState.status === 1 &&
+              processState.stdout.trim() === '' &&
+              processState.stderr.trim() === ''
+            )
+              return;
+            expect(processState.status).toBe(0);
+            // Container PID1 may not reap an orphan. Z cannot execute again;
+            // stopped/sleeping/runnable processes are deliberately rejected.
+            expect(processState.stdout.trim()).toMatch(/^Z/);
+          },
+          { timeout: 3000 }
+        );
+        await new Promise((resolve) => setTimeout(resolve, Math.max(0, effectDeadline - Date.now())));
+        await expect(stat(effect)).rejects.toMatchObject({ code: 'ENOENT' });
+      } finally {
+        // This channel belongs to the fixture, not the stop implementation.
+        // Assertions run before fallback cleanup so a missed child still fails.
+        cleanupChannel?.end('stop');
+        abort.abort();
+        await running.catch(() => undefined);
+      }
     },
     10000
   );
@@ -632,7 +670,7 @@ it.skipIf(!process.env.RELAYFLOWD_BIN)(
     await mkdir(f.stateRoot, { recursive: true });
     await writeFile(
       path.join(f.stateRoot, 'cancel-effect.cjs'),
-      "require('fs').writeFileSync('effect-ready','ready');process.on('SIGTERM',()=>{});setTimeout(()=>require('fs').writeFileSync('unexpected-effect','unexpected'),10000);setInterval(()=>{},1000);"
+      "require('fs').writeFileSync('effect-ready','ready');process.on('SIGTERM',()=>{});setTimeout(()=>require('fs').writeFileSync('unexpected-effect','unexpected'),10000);setInterval(()=>{if(require('fs').existsSync('fixture-stop'))process.exit(0);},50);"
     );
     f.payload.workflow =
       "import { flow } from '@relayflows/surface';export default flow('cancel-proof',async f=>{await f.run('node cancel-effect.cjs');return f.done('success');});";
@@ -642,7 +680,7 @@ it.skipIf(!process.env.RELAYFLOWD_BIN)(
     await vi.waitFor(async () => expect(await readFile(ready, 'utf8')).toBe('ready'), { timeout: 10000 });
     controller.abort();
     await refusal;
-    for (const pid of f.daemonPids) expect(() => process.kill(pid, 0)).toThrow();
+    for (const child of f.daemons) expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
     await expect(stat(effect)).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(f.runner(f.input)).rejects.toThrow('hosted_execution_outcome_unconfirmed');
   },
@@ -675,7 +713,14 @@ it('attempts both provider cleanups even when login cleanup fails', async () => 
     JSON.stringify({
       identity: validateHostedPayload(f.payload),
       phase: 'settled',
-      report: { runId: 'engine-original', status: 'completed', ok: true, completionReason: 'success' },
+      runtimeStopped: true,
+      report: {
+        runId: 'engine-original',
+        status: 'failed',
+        ok: false,
+        completionReason: 'needs_human',
+        humanWait: { waitId: 'human-1', question: 'Approve?', to: 'slack:U0APPROVER' },
+      },
     })
   );
   await writeFile(path.join(f.stateRoot, 'repository-token'), 'fixture-token');
@@ -689,7 +734,11 @@ it('attempts both provider cleanups even when login cleanup fails', async () => 
         ? Promise.reject(new Error('fixture cleanup failure'))
         : remove(file, options)) as typeof fsp.rm);
   try {
-    await expect(f.runner(f.input)).rejects.toThrow('hosted_secret_cleanup_failed');
+    const result = await f.runner(f.input);
+    expect(result.result).toMatchObject({
+      completionReason: 'needs_human',
+      workerCleanupWarnings: ['worker_credential_cleanup_failed'],
+    });
   } finally {
     spy.mockRestore();
   }
