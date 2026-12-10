@@ -636,6 +636,23 @@ impl ProcessTable for SystemProcesses {
             .trusted_vscode(&bundle.join("Code.exe"))
     }
 
+    /// The GitHub-signed running image, used only with the exact desktop
+    /// host or versioned CLI path checked by `copilot::desktop`.
+    fn is_trusted_copilot(&self, pid: i32, executable: &Path) -> bool {
+        self.runs(pid, executable) && self.windows_signatures.trusted_copilot(executable)
+    }
+
+    fn is_trusted_copilot_bundle(&self, bundle: &Path) -> bool {
+        crate::relay::paths::home().is_ok_and(|home| {
+            crate::relay::antigravity::proof::windows_key(bundle)
+                == crate::relay::antigravity::proof::windows_key(
+                    &home.join("AppData/Local/Programs/GitHub Copilot"),
+                )
+        }) && self
+            .windows_signatures
+            .trusted_copilot(&bundle.join("github.exe"))
+    }
+
     /// A copy of this program: unsigned on Windows, so the same file or the
     /// same bytes as the running core's own executable.
     fn is_trusted_relay_helper(&self, pid: i32, executable: &Path) -> bool {

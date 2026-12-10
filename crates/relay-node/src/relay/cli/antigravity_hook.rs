@@ -12,11 +12,10 @@ const MAX_INPUT: u64 = 16 << 20;
 /// completion (`NO_TOOL_CALL`), waits for incoming relay messages until a
 /// message arrives, the socket rejects/closes, or the timeout approaches.
 pub fn antigravity_hook(development: bool, event: &str) -> Result<()> {
-    let Some(value) = input(std::io::stdin().lock(), event) else {
+    let Some(mut value) = input(std::io::stdin().lock(), event) else {
         std::io::stdout().write_all(b"{}\n")?;
         return Ok(());
     };
-    let body = serde_json::to_vec(&value)?;
     let Some(socket) = session_hook_socket(
         None,
         &if development {
@@ -39,7 +38,10 @@ pub fn antigravity_hook(development: bool, event: &str) -> Result<()> {
         None
     };
     let until = std::time::Instant::now() + Duration::from_secs(if wait { 3540 } else { 0 });
-    loop {
+    for poll in 0u64.. {
+        // The core logs a waiting stop hook's decision on its first poll only.
+        value["relayPoll"] = json!(poll);
+        let body = serde_json::to_vec(&value)?;
         let timeout = Duration::from_secs(match event {
             "start" => 18,
             "stop" => 30,
@@ -92,6 +94,7 @@ struct HookInput {
     last_user_input: Option<String>,
     termination_reason: Option<String>,
     continuation_active: Option<bool>,
+    fully_idle: Option<bool>,
 }
 
 fn input<R: Read>(reader: R, event: &str) -> Option<Value> {
@@ -136,6 +139,9 @@ fn input<R: Read>(reader: R, event: &str) -> Option<Value> {
     }
     if let Some(active) = hook.continuation_active {
         fields.insert("continuationActive".into(), json!(active));
+    }
+    if let Some(idle) = hook.fully_idle {
+        fields.insert("fullyIdle".into(), json!(idle));
     }
     Some(Value::Object(fields))
 }

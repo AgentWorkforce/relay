@@ -208,6 +208,13 @@ pub trait SessionDirectory: Send + Sync + 'static {
         None
     }
 
+    /// A verified ChatGPT app Codex server holds this exact thread and drains
+    /// its queue, but offers no native window-owner route. `None` is unknown.
+    /// This is only used before a fresh owner's route is selected.
+    fn codex_app_host_owns_input(&self, _target: &Target) -> Option<bool> {
+        None
+    }
+
     /// Whether the Claude Code session for `target` waits at its prompt, by
     /// its own registry; `None` when that cannot be told. Unlike
     /// `mobile_claude_runtime` it names no process and grants nothing.

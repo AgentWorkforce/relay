@@ -1,6 +1,6 @@
 # Copilot desktop and VS Code
 
-The `copilot` session route serves GitHub Copilot desktop and the **Copilot** harness in VS Code on macOS.
+The `copilot` session route serves GitHub Copilot desktop and the **Copilot** harness in VS Code on macOS and Windows.
 The older **Local** harness and standalone Copilot CLI are not live delivery
 routes. Hosted MCP configuration and native Copilot history remain available
 on other platforms; verified messaging and wake support are unavailable there.
@@ -46,6 +46,18 @@ an unsealed app bundle cannot identify a chat. Host checks bracket signature
 and resource validation with the bundle and main executable identities, and
 re-read the kernel image path, refusing a renamed or replaced install. Multiple
 chats held by one runtime stay separate. The desktop host is shown as **GitHub Copilot**.
+
+On Windows, the observed direct-host layout has the app's GitHub-signed `github.exe` in the per-user
+`AppData\Local\Programs\GitHub Copilot` install directly starts its
+GitHub-signed `copilot.exe --server --stdio` in the versioned
+`AppData\Local\github-copilot-sdk\cli` cache. The core checks both running
+images, the exact install and cache paths, their process relationship and
+incarnations, and the same native held-session descriptor before accepting a
+hook. A standalone Copilot CLI or a copied runtime cannot claim an app chat.
+An Agency-wrapped runtime needs its own verified parent proof and is not
+recognized by this path.
+Windows Authenticode checks do not protect against other code already running
+as the same person.
 
 The shared native MCP configuration and owned lifecycle hooks apply to both
 hosts. Start a new chat after provider setup so it loads them. History remains
