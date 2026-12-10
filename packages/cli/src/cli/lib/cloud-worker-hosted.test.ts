@@ -597,7 +597,11 @@ describe('hosted command lifecycle', () => {
       await refusal;
       await vi.waitFor(
         () => {
-          const processState = spawnSync('ps', ['-p', String(pid), '-o', 'stat='], { encoding: 'utf8' });
+          const processState = spawnSync('ps', ['-p', String(pid), '-o', 'stat='], {
+            encoding: 'utf8',
+            timeout: 1000,
+            killSignal: 'SIGKILL',
+          });
           expect(processState.error).toBeUndefined();
           if (
             processState.status === 1 &&
