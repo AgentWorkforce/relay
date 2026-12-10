@@ -70,7 +70,7 @@ impl Offers {
                 || (o.registration.target != registration.target
                     && o.registration.agent_id != registration.agent_id)
         });
-        let policy = Delivery {
+        let mut policy = Delivery {
             id: delivery.id.clone(),
             message_id: delivery.message_id.clone(),
             sender: delivery.sender.clone(),
@@ -82,6 +82,14 @@ impl Offers {
         }) {
             if self.entries[index].message.message_id != message.message_id {
                 return false;
+            }
+            // A delayed push can omit the address a canonical queue read has
+            // already established. It cannot erase that verified attribution.
+            if policy.sender_address.is_none()
+                && self.entries[index].policy.sender_address.is_some()
+            {
+                policy.sender_address = self.entries[index].policy.sender_address.clone();
+                policy.sender = self.entries[index].policy.sender.clone();
             }
             // A canonical queue read may supply a sender address omitted by a
             // push frame. Keep the original text, but judge the current policy
@@ -238,22 +246,63 @@ impl Core {
             return;
         }
         let config = self.devin_inbox_config();
-        let is_staged = matches!(outcome, InjectOutcome::Accepted(_))
-            && inbox::staged_exact(&config, &registration.target.id, &delivery.message_id, text);
         self.prune_devin_offers(&config);
-        let mut state = self.delivery.lock().unwrap_or_else(PoisonError::into_inner);
-        if !is_staged {
+        if !matches!(outcome, InjectOutcome::Accepted(_)) {
             return;
         }
-        if !state.devin_offers.publish_with_policy(
-            registration,
+        let previous = self
+            .delivery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .devin_offers
+            .entries
+            .iter()
+            .find(|o| {
+                o.registration == *registration
+                    && o.message.delivery_id == delivery.id
+                    && o.message.message_id == delivery.message_id
+            })
+            .cloned();
+        // Source delivery can accept the same body with a newly rendered
+        // attribution/reply header. Only a prior offer from this exact Core
+        // registration may preserve its original bytes and refresh policy.
+        // Never adopt a file or replace text by looking up an inbox name alone.
+        let message = if let Some(old) = &previous {
+            if inbox::body_digest(&old.message.text) != inbox::body_digest(text) {
+                return;
+            }
+            old.message.clone()
+        } else {
             PendingMessage {
                 delivery_id: delivery.id.clone(),
                 message_id: delivery.message_id.clone(),
                 text: text.into(),
-            },
-            delivery,
+            }
+        };
+        // Journal/filesystem checks stay outside Core's global delivery lock.
+        if !inbox::staged_exact(
+            &config,
+            &registration.target.id,
+            &delivery.message_id,
+            &message.text,
         ) {
+            return;
+        }
+        let mut state = self.delivery.lock().unwrap_or_else(PoisonError::into_inner);
+        // Settlement, queue removal or a newer refresh wins over this snapshot.
+        if previous.as_ref().is_some_and(|old| {
+            !state.devin_offers.entries.iter().any(|o| {
+                o.revision == old.revision
+                    && o.registration == old.registration
+                    && o.message.delivery_id == old.message.delivery_id
+            })
+        }) {
+            return;
+        }
+        if !state
+            .devin_offers
+            .publish_with_policy(registration, message, delivery)
+        {
             crate::relay::diagnostics::write(format_args!(
                 "[devin] pending offer view is full; delivery remains queued"
             ));

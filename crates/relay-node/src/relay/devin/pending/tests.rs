@@ -160,6 +160,93 @@ fn a_new_organization_hold_blocks_staged_mail_but_preserves_approved_and_admin_m
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_canonical_admin_header_refreshes_policy_without_replacing_the_staged_text() {
+    use crate::relay::{delivery::policy::injected_text, process::SystemProcesses};
+    let root = tempfile::tempdir().unwrap();
+    let core = fixture(root.path());
+    let r = registration();
+    register(&core, &r);
+    let push = Delivery {
+        id: "delivery-admin-header".into(),
+        message_id: "admin-header".into(),
+        sender: Some("Admin".into()),
+        text: Some("original sender body".into()),
+        ..Default::default()
+    };
+    let original = injected_text(&push, &r.name, false, None);
+    let config = core.devin_inbox_config();
+    std::fs::create_dir_all(config.inbox()).unwrap();
+    let path = config
+        .inbox()
+        .join(inbox::message_file(&r.target.id, &push.message_id));
+    crate::platform::fs::write_private(&path, original.as_bytes()).unwrap();
+    core.record_devin_offer(
+        &r,
+        &push,
+        &original,
+        &InjectOutcome::Accepted("push staged".into()),
+    );
+    assert_eq!(core.pending_devin_for(&r)[0].text, original);
+    core.claude_delivery
+        .set_organization_hold(Some(std::collections::BTreeSet::from(
+            ["admin@host".into()],
+        )));
+    assert!(core.pending_devin_for(&r).is_empty());
+
+    let canonical = Delivery {
+        sender_address: Some("admin@host".into()),
+        ..push.clone()
+    };
+    // Even an erroneous Accepted result cannot attach an admin's metadata to
+    // a different sender body under the same IDs.
+    let changed = injected_text(
+        &Delivery {
+            text: Some("changed sender body".into()),
+            ..canonical.clone()
+        },
+        &r.name,
+        false,
+        None,
+    );
+    core.record_devin_offer(
+        &r,
+        &canonical,
+        &changed,
+        &InjectOutcome::Accepted("not a matching body".into()),
+    );
+    assert!(core.pending_devin_for(&r).is_empty());
+    let rendered = injected_text(&canonical, &r.name, false, None);
+    assert_ne!(
+        rendered, original,
+        "the real renderer adds the canonical address to the header"
+    );
+    let outcome = super::super::send(
+        &config,
+        &SystemProcesses::default(),
+        crate::relay::peer::current_uid(),
+        &r.target.id,
+        &canonical.message_id,
+        &rendered,
+    );
+    assert!(matches!(outcome, InjectOutcome::Accepted(_)), "{outcome:?}");
+    core.record_devin_offer(&r, &canonical, &rendered, &outcome);
+    let visible = core.pending_devin_for(&r);
+    assert_eq!(
+        visible.len(),
+        1,
+        "canonical admin metadata must become visible during the hold"
+    );
+    assert_eq!(visible[0].text, original);
+    // A delayed completion for the original address-less push must not erase
+    // the canonical attribution just established by the queue read.
+    core.record_devin_offer(&r, &push, &original, &outcome);
+    assert_eq!(core.pending_devin_for(&r), visible);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    assert!(!config.inbox().join("claimed").exists());
+}
+
 #[test]
 fn stale_generation_is_not_carried_into_a_new_binding() {
     let root = tempfile::tempdir().unwrap();
