@@ -17,15 +17,11 @@ const NUDGE: &str = "An Agent Relay message is waiting for this conversation. Al
 /// Runs only as Antigravity's managed sidecar. Its caller is verified again
 /// by the core on every poll, so a command launched elsewhere cannot wake a
 /// conversation or learn which chat has a pending message.
-pub fn antigravity_sidecar(development: bool) -> Result<()> {
+pub fn antigravity_sidecar(development: bool, profile: Option<&str>) -> Result<()> {
     if std::env::var_os("ANTIGRAVITY_LS_ADDRESS").is_none() {
         return Ok(());
     }
-    let build = if development {
-        Build::Development
-    } else {
-        Build::Production
-    };
+    let build = Build::named(development, profile).map_err(anyhow::Error::msg)?;
     loop {
         if let Some(sid) = session_hook_socket(None, &build)
             .as_deref()

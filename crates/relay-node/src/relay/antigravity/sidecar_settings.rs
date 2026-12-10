@@ -30,6 +30,19 @@ fn managed(helper: &Path) -> Value {
     })
 }
 
+fn managed_for(config: &AntigravityConfig) -> Value {
+    let mut value = managed(&config.helper());
+    let args = match config.build() {
+        crate::relay::outbound::Build::Production => json!(["antigravity-sidecar"]),
+        crate::relay::outbound::Build::Development => json!(["antigravity-sidecar", "--dev"]),
+        crate::relay::outbound::Build::Profile(id) => {
+            json!(["antigravity-sidecar", "--profile", id])
+        }
+    };
+    value["args"] = args;
+    value
+}
+
 fn ours(value: &Value) -> bool {
     value["description"] == DESCRIPTION
         && value["args"][0] == "antigravity-sidecar"
@@ -39,9 +52,15 @@ fn ours(value: &Value) -> bool {
 }
 
 fn object(path: &Path) -> Result<Map<String, Value>, String> {
+    snapshot(path).map(|(root, _)| root)
+}
+
+fn snapshot(path: &Path) -> Result<(Map<String, Value>, Vec<u8>), String> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok((Map::new(), Vec::new()))
+        }
         Err(_) => return Err("Could not read Antigravity sidecar configuration.".into()),
     };
     if !metadata.file_type().is_file() {
@@ -50,11 +69,12 @@ fn object(path: &Path) -> Result<Map<String, Value>, String> {
     let bytes =
         std::fs::read(path).map_err(|_| "Could not read Antigravity sidecar configuration.")?;
     if bytes.iter().all(u8::is_ascii_whitespace) {
-        return Ok(Map::new());
+        return Ok((Map::new(), bytes));
     }
     serde_json::from_slice::<Value>(&bytes)
         .ok()
         .and_then(|value| value.as_object().cloned())
+        .map(|root| (root, bytes))
         .ok_or_else(|| "Antigravity sidecar configuration is not a JSON object.".into())
 }
 
@@ -95,25 +115,41 @@ fn configured(config: &AntigravityConfig) -> Result<bool, String> {
 pub(super) fn enable(config: &AntigravityConfig, force: bool) -> Result<(), String> {
     configured(config)?;
     let path = global(config);
-    let mut root = object(&path)?;
-    let sidecars = root
-        .entry("sidecars")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or("Antigravity's sidecars setting is not a JSON object.")?;
-    if !force
-        && sidecars
-            .get(ID)
-            .and_then(|value| value["enabled"].as_bool())
-            == Some(false)
-    {
-        return Err(
-            "Agent Relay's Antigravity wake sidecar is turned off in Antigravity settings.".into(),
-        );
+    for _ in 0..3 {
+        let (mut root, before) = snapshot(&path)?;
+        let sidecars = root
+            .entry("sidecars")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or("Antigravity's sidecars setting is not a JSON object.")?;
+        if !force
+            && sidecars
+                .get(ID)
+                .and_then(|value| value["enabled"].as_bool())
+                == Some(false)
+        {
+            return Ok(());
+        }
+        let update_global = sidecars.get(ID) != Some(&json!({"enabled": true}));
+        sidecars.insert(ID.into(), json!({"enabled": true}));
+        if update_global && snapshot(&path)?.1 != before {
+            continue;
+        }
+        write(&definition(config), &managed_for(config))?;
+        if update_global {
+            return write(&path, &Value::Object(root));
+        }
+        return Ok(());
     }
-    sidecars.insert(ID.into(), json!({"enabled": true}));
-    write(&definition(config), &managed(&config.helper()))?;
-    write(&path, &Value::Object(root))
+    Err("Antigravity changed its settings while Agent Relay was saving; retry setup.".into())
+}
+
+pub(super) fn opted_out(config: &AntigravityConfig) -> Result<bool, String> {
+    Ok(object(&global(config))?
+        .get("sidecars")
+        .and_then(|value| value.get(ID))
+        .and_then(|value| value["enabled"].as_bool())
+        == Some(false))
 }
 
 pub(super) fn active(config: &AntigravityConfig) -> bool {
@@ -123,7 +159,7 @@ pub(super) fn active(config: &AntigravityConfig) -> bool {
     let Ok(bytes) = std::fs::read(definition(config)) else {
         return false;
     };
-    if serde_json::from_slice::<Value>(&bytes).ok() != Some(managed(&config.helper())) {
+    if serde_json::from_slice::<Value>(&bytes).ok() != Some(managed_for(config)) {
         return false;
     }
     let Ok(root) = object(&global(config)) else {
@@ -138,18 +174,35 @@ pub(super) fn active(config: &AntigravityConfig) -> bool {
 /// Remove only the Agent Relay sidecar. Other Antigravity configuration is
 /// left intact, including sidecars installed by other providers.
 pub(super) fn disable(config: &AntigravityConfig) -> Result<(), String> {
-    if configured(config)? {
+    let managed = configured(config)?;
+    let path = global(config);
+    let mut updated = false;
+    for _ in 0..3 {
+        let (mut root, before) = snapshot(&path)?;
+        let removed = root
+            .get_mut("sidecars")
+            .and_then(Value::as_object_mut)
+            .is_some_and(|sidecars| sidecars.remove(ID).is_some());
+        if !removed {
+            updated = true;
+            break;
+        }
+        if snapshot(&path)?.1 != before {
+            continue;
+        }
+        write(&path, &Value::Object(root))?;
+        updated = true;
+        break;
+    }
+    if !updated {
+        return Err(
+            "Antigravity changed its settings while Agent Relay was saving; retry setup.".into(),
+        );
+    }
+    if managed {
         std::fs::remove_file(definition(config))
             .map_err(|_| "Could not remove Agent Relay's Antigravity sidecar.")?;
         let _ = std::fs::remove_dir(directory(config));
-    }
-    let path = global(config);
-    let mut root = object(&path)?;
-    let Some(sidecars) = root.get_mut("sidecars").and_then(Value::as_object_mut) else {
-        return Ok(());
-    };
-    if sidecars.remove(ID).is_some() {
-        write(&path, &Value::Object(root))?;
     }
     Ok(())
 }

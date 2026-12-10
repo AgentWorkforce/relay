@@ -323,6 +323,8 @@ pub enum RelayCommands {
     AntigravitySidecar {
         #[arg(long)]
         dev: bool,
+        #[arg(long)]
+        profile: Option<String>,
     },
     /// Agent Relay's Cursor CLI hook, which Cursor runs after each tool call,
     /// when a turn ends and before a prompt starts one: hands the session
@@ -725,7 +727,9 @@ pub fn run(command: RelayCommands) -> Result<()> {
         RelayCommands::DevinHook { dev } => relay::cli::devin_hook(dev),
         RelayCommands::CopilotHook { dev, event } => relay::cli::copilot_hook(dev, &event),
         RelayCommands::AntigravityHook { dev, event } => relay::cli::antigravity_hook(dev, &event),
-        RelayCommands::AntigravitySidecar { dev } => relay::cli::antigravity_sidecar(dev),
+        RelayCommands::AntigravitySidecar { dev, profile } => {
+            relay::cli::antigravity_sidecar(dev, profile.as_deref())
+        }
         RelayCommands::CursorHook { dev, wait } => relay::cli::cursor_hook(dev, wait),
         RelayCommands::ClaudeSessionHook {
             dev,

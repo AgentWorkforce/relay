@@ -17,6 +17,7 @@ impl Outbound {
         let core = self.core.clone();
         let directory = core.plugins.sessions.clone();
         let workspace = core.workspace();
+        let expected_workspace = workspace.clone();
         let generation = core.plugins.cloud.identity_sync_generation();
         let sid = tokio::task::spawn_blocking(move || {
             let current = || {
@@ -26,12 +27,10 @@ impl Outbound {
             let allowed = |sid: &str, binding: &str| {
                 let target = Target::new(SessionKind::Antigravity, sid);
                 if binding == crate::relay::antigravity::CONNECT_BINDING {
-                    return core
-                        .connect
-                        .lock()
-                        .unwrap()
-                        .sessions
-                        .contains_key(&target.key());
+                    // Connect keeps accepted handoffs after a room closes or
+                    // this conversation leaves. The waiting offer itself is
+                    // the local proof; the hook drains that same thread.
+                    return true;
                 }
                 core.store.read(|store| {
                     store.registration_for(&target).is_some_and(|registration| {
@@ -52,7 +51,9 @@ impl Outbound {
         .await
         .ok()
         .flatten();
-        Ok(match sid {
+        let unchanged = self.core.workspace() == expected_workspace
+            && self.core.plugins.cloud.identity_sync_generation() == generation;
+        Ok(match sid.filter(|_| unchanged) {
             Some(sid) => json!({"conversationId": sid}),
             None => json!({}),
         })

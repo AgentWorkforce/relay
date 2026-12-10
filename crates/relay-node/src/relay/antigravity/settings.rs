@@ -60,8 +60,13 @@ impl AntigravitySettings {
     /// Bring an already-installed managed entry up to date with the current
     /// helper path and event timeouts without re-enabling after an explicit Off.
     pub fn refresh(&self) -> Result<(), String> {
+        let _held = self
+            .lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let _file_lock = self.hooks_lock()?;
         self.refresh_hooks()?;
-        if self.enabled() {
+        if self.enabled() && !super::sidecar_settings::opted_out(&self.config)? {
             super::sidecar_settings::enable(&self.config, false)?;
         }
         Ok(())
@@ -71,11 +76,6 @@ impl AntigravitySettings {
         if !proof::SUPPORTED || !helper_usable(PLATFORM, &self.config.helper()) {
             return Ok(());
         }
-        let _held = self
-            .lock
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let _file_lock = self.hooks_lock()?;
         let Some(Value::Object(mut root)) =
             document(&self.config).map_err(|_| "Could not read Antigravity hooks.")?
         else {
@@ -96,19 +96,18 @@ impl AntigravitySettings {
     }
 
     pub fn set_enabled(&self, enabled: bool) -> Result<(), String> {
+        let _held = self
+            .lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let _file_lock = self.hooks_lock()?;
         if enabled {
-            let was_enabled = self.enabled();
             self.set_hooks_enabled(true)?;
-            if let Err(error) = super::sidecar_settings::enable(&self.config, true) {
-                if !was_enabled {
-                    let _ = self.set_hooks_enabled(false);
-                }
-                return Err(error);
-            }
-            Ok(())
+            super::sidecar_settings::enable(&self.config, true)
         } else {
-            super::sidecar_settings::disable(&self.config)?;
-            self.set_hooks_enabled(false)
+            let sidecar = super::sidecar_settings::disable(&self.config);
+            let hooks = self.set_hooks_enabled(false);
+            sidecar.and(hooks)
         }
     }
 
@@ -124,11 +123,6 @@ impl AntigravitySettings {
             }
             .into());
         }
-        let _held = self
-            .lock
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let _file_lock = self.hooks_lock()?;
         let path = self.config.hooks_file();
         let mut root = match document(&self.config)
             .map_err(|_| "Could not read Antigravity hooks.")?
