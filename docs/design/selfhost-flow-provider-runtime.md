@@ -83,7 +83,7 @@ still requires separate outcome reconciliation; do not turn it into settled.
 
 Terminal callbacks have one send in flight per run. Only a failed first send
 enters the heartbeat retry queue. Shutdown aborts active retries and starts no new retries. The first committed
-terminal report retains its normal30-second deadline until shutdown starts,
+terminal report retains its normal 30-second deadline until shutdown starts,
 then receives at most three additional seconds (or three seconds from its
 start if shutdown was already requested), so SIGTERM does not discard a reachable parked outcome. A one-shot worker makes bounded retries of the exact saved report;
 if those fail, it exits nonzero with `worker_terminal_report_unconfirmed`, not

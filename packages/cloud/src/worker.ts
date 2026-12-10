@@ -796,7 +796,7 @@ export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promi
       runId,
       fetchImpl,
       status,
-      // Keep the normal deadline until SIGTERM starts a separate3s grace.
+      // Keep the normal deadline until SIGTERM starts a separate 3s grace.
       // Heartbeat retries remain immediately abortable.
       signal: firstSend ? firstDeadline.signal : statusSignal,
       timeoutMs,
