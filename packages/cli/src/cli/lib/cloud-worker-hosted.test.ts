@@ -575,3 +575,51 @@ it.skipIf(!process.env.RELAYFLOWD_BIN)(
   },
   20000
 );
+
+it('leaves input setup failures prepared without starting a runtime', async () => {
+  const f = await fixture();
+  const spawnMock = vi.fn();
+  f.deps.spawnProcess = spawnMock as typeof spawn;
+  await mkdir(path.join(f.stateRoot, 'input.json'), { recursive: true });
+  await expect(f.runner(f.input)).rejects.toMatchObject({ code: 'EISDIR' });
+  expect(JSON.parse(await readFile(path.join(f.stateRoot, 'receipt.json'), 'utf8')).phase).toBe('prepared');
+  await expect(stat(path.join(f.stateRoot, 'journal'))).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(spawnMock).not.toHaveBeenCalled();
+});
+
+it('removes its temporary file when atomic workflow publication fails', async () => {
+  const f = await fixture();
+  await mkdir(path.join(f.stateRoot, 'workflow.flow.ts'), { recursive: true });
+  await expect(f.runner(f.input)).rejects.toMatchObject({ code: 'EISDIR' });
+  expect((await fsp.readdir(f.stateRoot)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+});
+
+it('attempts both provider cleanups even when login cleanup fails', async () => {
+  const f = await fixture();
+  await mkdir(f.stateRoot, { recursive: true });
+  await writeFile(
+    path.join(f.stateRoot, 'receipt.json'),
+    JSON.stringify({
+      identity: validateHostedPayload(f.payload),
+      phase: 'settled',
+      report: { runId: 'engine-original', status: 'completed', ok: true, completionReason: 'success' },
+    })
+  );
+  await writeFile(path.join(f.stateRoot, 'repository-token'), 'fixture-token');
+  await mkdir(path.join(f.stateRoot, 'gh'));
+  await writeFile(path.join(f.stateRoot, 'gh/hosts.yml'), 'fixture-token');
+  const remove = fsp.rm.bind(fsp);
+  const spy = vi
+    .spyOn(fsp, 'rm')
+    .mockImplementation(((file: string, ...args: any[]) =>
+      String(file) === cliLoginHome(f.stateRoot)
+        ? Promise.reject(new Error('fixture cleanup failure'))
+        : (remove as any)(file, ...args)) as typeof fsp.rm);
+  try {
+    await expect(f.runner(f.input)).rejects.toThrow('hosted_secret_cleanup_failed');
+  } finally {
+    spy.mockRestore();
+  }
+  await expect(stat(path.join(f.stateRoot, 'repository-token'))).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(stat(path.join(f.stateRoot, 'gh'))).rejects.toMatchObject({ code: 'ENOENT' });
+});

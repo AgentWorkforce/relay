@@ -459,6 +459,31 @@ export function createHostedAssignmentRunner(
             env.RELAYFLOW_V2_GITLAB_PROXY_URL = remote;
           }
         }
+        let args: string[];
+        if (state.engineRunId)
+          args = [
+            'flows',
+            'resume',
+            state.engineRunId,
+            '--data-dir',
+            dataDir,
+            '--json',
+            ...(options.localAgent ? ['--local-agent'] : []),
+          ];
+        else {
+          const inputPath = path.join(root, 'input.json');
+          await privateFile(inputPath, JSON.stringify(payload.inputs ?? {}));
+          args = [
+            'flows',
+            'run',
+            flowPath,
+            '--data-dir',
+            dataDir,
+            '--json',
+            ...(payload.fileType === 'ts' ? ['--input', inputPath] : []),
+            ...(options.localAgent ? ['--local-agent'] : []),
+          ];
+        }
         stopDaemon = await startHostedJournalDaemon({ dataDir, cwd, env, signal, deps });
         const invoke = async (args: string[]) => {
           const command = resolveAgentRelayCliChildCommand({
@@ -499,31 +524,6 @@ export function createHostedAssignmentRunner(
             )
               throw new Error('hosted_answer_not_recorded');
           }
-        }
-        let args: string[];
-        if (state.engineRunId)
-          args = [
-            'flows',
-            'resume',
-            state.engineRunId,
-            '--data-dir',
-            dataDir,
-            '--json',
-            ...(options.localAgent ? ['--local-agent'] : []),
-          ];
-        else {
-          const inputPath = path.join(root, 'input.json');
-          await privateFile(inputPath, JSON.stringify(payload.inputs ?? {}));
-          args = [
-            'flows',
-            'run',
-            flowPath,
-            '--data-dir',
-            dataDir,
-            '--json',
-            ...(payload.fileType === 'ts' ? ['--input', inputPath] : []),
-            ...(options.localAgent ? ['--local-agent'] : []),
-          ];
         }
         await privateFile(
           receiptPath,
