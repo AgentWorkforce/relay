@@ -773,7 +773,9 @@ async fn the_node_registers_claims_and_reports_under_the_name_it_enrolled_with()
     assert_eq!(*host.claims.lock().unwrap(), [alternate.clone()]);
     socket
         .send(Message::Text(
-            json!({"v": 1, "id": register["id"], "type": "reply", "ok": true}).to_string(),
+            json!({"v": 1, "id": register["id"], "type": "reply", "ok": true})
+                .to_string()
+                .into(),
         ))
         .await
         .unwrap();
@@ -1394,7 +1396,9 @@ async fn a_gate_only_node_enrols_without_a_token_and_connects_through_control() 
     assert_eq!(*host.claims.lock().unwrap(), ["mac-desktop".to_string()]);
     socket
         .send(Message::Text(
-            json!({"v": 1, "id": register["id"], "type": "reply", "ok": true}).to_string(),
+            json!({"v": 1, "id": register["id"], "type": "reply", "ok": true})
+                .to_string()
+                .into(),
         ))
         .await
         .unwrap();
@@ -1407,7 +1411,8 @@ async fn a_gate_only_node_enrols_without_a_token_and_connects_through_control() 
     socket
         .send(Message::Text(
             json!({"v": 1, "type": "deliver", "agent": "mac-desktop-a1", "delivery_id": "d1"})
-                .to_string(),
+                .to_string()
+                .into(),
         ))
         .await
         .unwrap();
@@ -1793,7 +1798,9 @@ async fn the_node_registers_and_is_claimed_under_its_chosen_name() {
     assert_eq!(*host.claims.lock().unwrap(), ["studio-mac".to_string()]);
     socket
         .send(Message::Text(
-            json!({"v": 1, "id": register["id"], "type": "reply", "ok": true}).to_string(),
+            json!({"v": 1, "id": register["id"], "type": "reply", "ok": true})
+                .to_string()
+                .into(),
         ))
         .await
         .unwrap();

@@ -273,7 +273,7 @@ mod tests {
             ))
             .unwrap();
         std::sync::Arc::new(
-            rustls::ClientConfig::builder()
+            crate::relay::websocket_tls::client_builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         )
@@ -320,7 +320,7 @@ mod tests {
             include_bytes!("../../tests/fixtures/platform-tls/localhost-key.der").to_vec(),
         );
         let config = std::sync::Arc::new(
-            rustls::ServerConfig::builder()
+            crate::relay::websocket_tls::server_builder()
                 .with_no_client_auth()
                 .with_single_cert(vec![cert], key.into())
                 .unwrap(),

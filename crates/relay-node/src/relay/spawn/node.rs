@@ -723,7 +723,7 @@ async fn connect_once(
                 host.prepare_advertisement();
                 let heartbeat = identity.heartbeat(&advertise());
                 if sdk_gaps::send_frame(&mut socket, &heartbeat).await.is_err()
-                    || socket.send(Message::Ping(Vec::new())).await.is_err()
+                    || socket.send(Message::Ping(Vec::new().into())).await.is_err()
                 {
                     return closed();
                 }

@@ -33,6 +33,32 @@ pub async fn connect(
         .await
 }
 
+/// Starts a TLS client configuration on the aws-lc-rs provider, with
+/// `X25519MLKEM768` offered first.
+///
+/// The provider is named because rustls cannot pick one here: ureq builds in
+/// its ring provider and the relaycast SDK its aws-lc-rs one, and with both
+/// present `ClientConfig::builder()` panics.
+pub(crate) fn client_builder() -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>
+{
+    rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports the default protocol versions")
+}
+
+/// The server half of `client_builder`, for the tests' TLS listeners.
+#[cfg(test)]
+pub(crate) fn server_builder() -> rustls::ConfigBuilder<rustls::ServerConfig, rustls::WantsVerifier>
+{
+    rustls::ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports the default protocol versions")
+}
+
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
 /// How long one read of the platform's roots is kept.
 const REFRESH_AFTER: Duration = Duration::from_secs(10 * 60);
 
@@ -153,7 +179,7 @@ impl Shared {
             PARTIAL_REFRESH_AFTER
         };
         let config = Arc::new(
-            rustls::ClientConfig::builder()
+            client_builder()
                 .with_root_certificates(store)
                 .with_no_client_auth(),
         );

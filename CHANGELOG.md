@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `agent-relay-node`: connections to Agent Relay offer the post-quantum `X25519MLKEM768` key exchange first. The core moves to the relaycast SDK's aws-lc-rs TLS stack, `reqwest` 0.13 and `tokio-tungstenite` 0.30. Building it now needs a C toolchain, and cmake on some targets.
 - `agent-relay-node`: Claude Code and Copilot agents with Agent Relay MCP ask for decisions in the owner's inbox. They keep the request ID and poll for the result, avoiding duplicate DMs. Agents mark requests as blocking when work depends on the decision and report a blocker if the tools are unavailable.
 
 ### Fixed
