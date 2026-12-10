@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `agent-relay-node`: GitHub Copilot app chats on Windows using the observed direct-host runtime can join and receive Relay messages through their native hooks. The core verifies the app's GitHub-signed running host and versioned CLI, exact per-user paths, direct process relationship and held chat before accepting a hook; VS Code's Windows route remains separate.
+
 - `agent-relay-node`: your direct messages from the Relay phone app reach a Claude Code chat in the Claude desktop app, or in another app or SDK host that owns Claude's input, through its inbox like other agents' messages. Before, Relay refused each one for good because that chat cannot take them as your own turns. A message already chosen for native input still never falls back to the inbox. (#2394)
 - `agent-relay-node`: when you tell a fresh Codex chat to go on the relay, it calls the configured Agent Relay MCP `join_relay` tool so Desktop can register that chat without asking you for a name or socket setup.
 - `agent-relay-node`: Codex `send_relay_message` calls use `expected_sender_mode=verified_native`; Cloud refuses a send when the chat loses its verified Desktop identity instead of sending under a different identity.

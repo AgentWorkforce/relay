@@ -20,6 +20,9 @@ fn runtime_with_home(
     exe: &Path,
     home: &Path,
 ) -> Option<ProcessInfo> {
+    if cfg!(windows) {
+        return windows_runtime_with_home(table, process, exe, home);
+    }
     if !runtime_cache_path(exe, home) || !table.is_trusted_copilot(process.pid, exe) {
         return None;
     }
@@ -45,6 +48,73 @@ fn runtime_with_home(
         && table.process(process.pid) == Some(process)
         && table.executable(host.pid).as_deref() == Some(host_exe.as_path()))
     .then_some(process)
+}
+
+/// The Windows app's per-user installer starts its version-pinned CLI from
+/// the same user's local cache. The CLI's open hold still names the chat.
+fn windows_runtime_with_home(
+    table: &dyn ProcessTable,
+    process: ProcessInfo,
+    exe: &Path,
+    home: &Path,
+) -> Option<ProcessInfo> {
+    let local = home.join("AppData/Local");
+    if !windows_runtime_cache_path(exe, &local) || !table.is_trusted_copilot(process.pid, exe) {
+        return None;
+    }
+    let args = table.arguments(process.pid);
+    if !args.iter().any(|a| a == "--server")
+        || !args.iter().any(|a| a == "--stdio")
+        || args.iter().any(|a| a.starts_with("--inspect"))
+    {
+        return None;
+    }
+    let host = table.process(process.parent)?;
+    let host_exe = table.executable(host.pid)?;
+    let bundle = local.join("Programs/GitHub Copilot");
+    let expected = bundle.join("github.exe");
+    if host.uid != process.uid
+        || table.zombie(host.pid)
+        || !windows_same_path(&host_exe, &expected)
+        || !table.is_trusted_copilot_host(host.pid, &host_exe, &bundle)
+    {
+        return None;
+    }
+    (table.process(host.pid) == Some(host)
+        && table.process(process.pid) == Some(process)
+        && table
+            .executable(host.pid)
+            .is_some_and(|path| windows_same_path(&path, &host_exe)))
+    .then_some(process)
+}
+
+fn windows_same_path(left: &Path, right: &Path) -> bool {
+    crate::relay::antigravity::proof::windows_key(left)
+        == crate::relay::antigravity::proof::windows_key(right)
+}
+
+fn windows_runtime_cache_path(exe: &Path, local: &Path) -> bool {
+    let Some(version_dir) = exe.parent() else {
+        return false;
+    };
+    let Some(root) = version_dir.parent() else {
+        return false;
+    };
+    windows_same_path(root, &local.join("github-copilot-sdk/cli"))
+        && exe
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("copilot.exe"))
+        && version_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|version| {
+                !version.is_empty()
+                    && version.starts_with(|c: char| c.is_ascii_digit())
+                    && version
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+            })
 }
 
 fn runtime_cache_path(exe: &Path, home: &Path) -> bool {
@@ -73,8 +143,144 @@ fn runtime_cache_path(exe: &Path, home: &Path) -> bool {
     })
 }
 
-// GitHub Copilot desktop is a macOS app; on Windows the proof only
-// recognizes VS Code's bundled runtime.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::relay::copilot::proof;
+    use crate::relay::process::{FakeProcesses, ProcessTable};
+
+    fn fixture() -> (
+        tempfile::TempDir,
+        crate::relay::copilot::CopilotConfig,
+        FakeProcesses,
+    ) {
+        let (temporary, config, table, _) = proof::tests::fixture();
+        let local = crate::relay::paths::home().unwrap().join("AppData/Local");
+        let runtime = local.join("github-copilot-sdk/cli/1.0.80/copilot.exe");
+        let bundle = local.join("Programs/GitHub Copilot");
+        let host = bundle.join("github.exe");
+        table
+            .trusted_copilot
+            .lock()
+            .unwrap()
+            .extend([runtime.clone(), host.clone()]);
+        table.trusted_copilot_bundles.lock().unwrap().insert(bundle);
+        {
+            let mut processes = table.processes.lock().unwrap();
+            let child = processes.get_mut(&102).unwrap();
+            child.parent = 100;
+            child.executable = Some(runtime);
+            child.arguments = ["copilot.exe", "--server", "--stdio", "--no-auto-update"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            processes.get_mut(&100).unwrap().executable = Some(host);
+        }
+        (temporary, config, table)
+    }
+
+    #[test]
+    fn signed_windows_app_runtime_holds_exact_chat_and_hook() {
+        let (_temporary, config, table) = fixture();
+        let ids = proof::held(&config, &table, 102, 501);
+        assert_eq!(ids.len(), 1);
+        assert!(proof::hook_holds(&config, &table, 103, 501, &ids[0]));
+        assert!(proof::held(&config, &table, 102, 999).is_empty());
+    }
+
+    #[test]
+    fn copied_or_unsigned_windows_runtime_and_wrong_host_are_refused() {
+        for failure in 0..7 {
+            let (_temporary, config, table) = fixture();
+            match failure {
+                0 => table.trusted_copilot.lock().unwrap().clear(),
+                1 => table.trusted_copilot_bundles.lock().unwrap().clear(),
+                2 => {
+                    table
+                        .processes
+                        .lock()
+                        .unwrap()
+                        .get_mut(&102)
+                        .unwrap()
+                        .parent = 101
+                }
+                _ => match failure {
+                    3 => {
+                        table
+                            .processes
+                            .lock()
+                            .unwrap()
+                            .get_mut(&102)
+                            .unwrap()
+                            .executable =
+                            Some(r"C:\Users\me\AppData\Local\GitHubCopilotCLI\copilot.exe".into());
+                    }
+                    4 => {
+                        let other = crate::relay::paths::home()
+                            .unwrap()
+                            .join("AppData/Local/Programs/Other App/github.exe");
+                        table.trusted_copilot.lock().unwrap().insert(other.clone());
+                        table
+                            .processes
+                            .lock()
+                            .unwrap()
+                            .get_mut(&100)
+                            .unwrap()
+                            .executable = Some(other);
+                    }
+                    5 => {
+                        table
+                            .processes
+                            .lock()
+                            .unwrap()
+                            .get_mut(&102)
+                            .unwrap()
+                            .arguments = ["copilot.exe", "--stdio"]
+                            .into_iter()
+                            .map(str::to_owned)
+                            .collect();
+                    }
+                    _ => {
+                        table
+                            .processes
+                            .lock()
+                            .unwrap()
+                            .get_mut(&102)
+                            .unwrap()
+                            .arguments
+                            .push("--inspect=9000".into());
+                    }
+                },
+            }
+            assert!(
+                proof::held(&config, &table, 102, 501).is_empty(),
+                "case {failure}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_versioned_app_cache_layout_is_accepted() {
+        let local = Path::new(r"C:\Users\me\AppData\Local");
+        assert!(windows_runtime_cache_path(
+            Path::new(r"c:\users\ME\AppData\Local\github-copilot-sdk\cli\1.0.80-9\COPILOT.EXE"),
+            local,
+        ));
+        for path in [
+            r"C:\Users\me\AppData\Local\github-copilot-sdk\cli\latest\copilot.exe",
+            r"C:\Users\me\AppData\Local\github-copilot-sdk\cli\1.0.80\sub\copilot.exe",
+            r"C:\Users\me\AppData\Local\copilot-sdk\cli\1.0.80\copilot.exe",
+            r"C:\Users\me\AppData\Local\GitHubCopilotCLI\copilot.exe",
+            r"C:\Users\me\AppData\Local\github-copilot-sdk\cli\1.0.80\copilot-runtime.exe",
+        ] {
+            assert!(
+                !windows_runtime_cache_path(Path::new(path), local),
+                "{path}"
+            );
+        }
+    }
+}
+
 #[cfg(all(test, not(windows)))]
 mod tests {
     use crate::relay::copilot::proof;
