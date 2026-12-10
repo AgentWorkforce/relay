@@ -8,6 +8,7 @@ import {
   downloadCloudWorkerAssignmentStorage,
   readCloudWorkerStore,
   registerCloudWorker,
+  reportCloudWorkerAssignmentStatus,
   resolveWorkerWorkflowPayload,
   runCloudWorkerLoop,
   sendCloudWorkerHeartbeat,
@@ -759,4 +760,91 @@ it('reports a parked outcome then halts the worker when runtime shutdown is unco
     completionReason: 'needs_human',
     workerCleanupWarnings: ['worker_runtime_stop_unconfirmed'],
   });
+});
+
+it.each([NaN, Infinity, -1, 0, 1.9, Number.MAX_SAFE_INTEGER])(
+  'normalizes terminal request timeout %s',
+  async (timeoutMs) => {
+    const timeouts: number[] = [];
+    const original = AbortSignal.timeout.bind(AbortSignal);
+    const spy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+      timeouts.push(ms);
+      return original(ms);
+    });
+    try {
+      await reportCloudWorkerAssignmentStatus({
+        worker: reportingWorker(),
+        runId: 'run-fixture',
+        status: { phase: 'completed' },
+        timeoutMs,
+        fetchImpl: vi.fn(async () => jsonResponse({ ok: true })) as typeof fetch,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(timeouts).toEqual([
+      Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? Math.min(30000, Math.max(1, Math.floor(timeoutMs)))
+        : 30000,
+    ]);
+  }
+);
+
+it('delivers the first committed terminal outcome with bounded grace when shutdown already started', async () => {
+  const abort = new AbortController();
+  const statuses: WorkerStatusDetail[] = [];
+  const signals: AbortSignal[] = [];
+  const fetchImpl = vi.fn(async (url: URL | RequestInfo, init?: RequestInit) => {
+    const target = String(url);
+    if (target.endsWith('/queue'))
+      return sseResponse([`event: assignment\ndata: ${JSON.stringify(assignment(payload))}\n\n`]);
+    if (target.endsWith('/heartbeat')) return jsonResponse({ nextHeartbeatMs: 60000 });
+    if (target.endsWith('/status')) {
+      const status = JSON.parse(String(init?.body)) as WorkerStatusDetail;
+      statuses.push(status);
+      if (status.phase === 'completed') signals.push(init!.signal!);
+    }
+    return jsonResponse({ ok: true });
+  }) as typeof fetch;
+  await runCloudWorkerLoop({
+    worker: reportingWorker(),
+    signal: abort.signal,
+    fetchImpl,
+    executeAssignment: async () => {
+      abort.abort();
+      return parkedResult;
+    },
+  });
+  expect(statuses.map((s) => s.phase)).toEqual(['running', 'completed']);
+  expect(statuses[1]?.result).toEqual(parkedResult.result);
+  expect(signals[0]?.aborted).toBe(false);
+});
+
+it('suppresses hosted capability on unsupported hosts even when SDK callers request it', async () => {
+  const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  const requests: Array<{ url: string; init?: RequestInit }> = [];
+  const fetchImpl = vi.fn(async (url: URL | RequestInfo, init?: RequestInit) => {
+    requests.push({ url: String(url), init });
+    return jsonResponse(
+      String(url).endsWith('/register')
+        ? { workerId: 'wrk_1', workerToken: 'fixture-worker', heartbeatIntervalMs: 30000 }
+        : { nextHeartbeatMs: 30000 }
+    );
+  }) as typeof fetch;
+  try {
+    Object.defineProperty(process, 'platform', { ...descriptor, value: 'win32' });
+    await registerCloudWorker({
+      enrollmentToken: 'fixture-enrollment',
+      name: 'fixture',
+      baseUrl: 'https://cloud.test',
+      env,
+      hostInfo: { flowRuntimeV2: true },
+      fetchImpl,
+    });
+    await sendCloudWorkerHeartbeat({ worker: reportingWorker(), flowRuntimeV2: true, fetchImpl });
+  } finally {
+    Object.defineProperty(process, 'platform', descriptor);
+  }
+  expect(JSON.parse(String(requests[0]?.init?.body)).hostInfo.flowRuntimeV2).toBe(false);
+  expect(new Headers(requests[1]?.init?.headers).has('x-agent-relay-flow-runtime')).toBe(false);
 });

@@ -198,9 +198,9 @@ export default flow('approval-proof', async (f) => {
     120_000
   );
 
-  it.skipIf(!process.env.RELAYFLOWD_BIN)(
-    'checks out the pinned commit through the real GitLab smart-HTTP proxy contract',
-    async () => {
+  it.skipIf(!process.env.RELAYFLOWD_BIN).each(['failure', 'quarantine-cancel'])(
+    'checks out the pinned commit through the real GitLab smart-HTTP proxy contract (%s)',
+    async (refreshMode) => {
       const f = await fixture();
       const bare = path.join(f.root, 'bare.git');
       const seed = path.join(f.root, 'seed');
@@ -314,6 +314,30 @@ export default flow('approval-proof', async (f) => {
         }) as typeof fsp.rm);
         const spawnOriginal = f.deps.spawnProcess;
         let triggered = false;
+        const fetchOriginal = f.deps.fetchImpl;
+        f.deps.fetchImpl = ((url, init) => {
+          if (
+            refreshMode === 'quarantine-cancel' &&
+            triggered &&
+            String(url).endsWith('/repository/credential')
+          )
+            return new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () => reject(new Error('fixture refresh cancelled')), {
+                once: true,
+              });
+            });
+          return fetchOriginal(url, init);
+        }) as typeof fetch;
+        const killOriginal = process.kill.bind(process);
+        const killSpy = vi.spyOn(process, 'kill').mockImplementation(((pid, signal) => {
+          if (
+            refreshMode === 'quarantine-cancel' &&
+            pid < 0 &&
+            [...f.daemons].some((child) => child.pid === -pid)
+          )
+            return true;
+          return killOriginal(pid, signal);
+        }) as typeof process.kill);
         f.deps.spawnProcess = ((
           command: string,
           args: readonly string[],
@@ -333,11 +357,20 @@ export default flow('approval-proof', async (f) => {
         } finally {
           intervalSpy.mockRestore();
           removeSpy.mockRestore();
+          killSpy.mockRestore();
+          f.deps.fetchImpl = fetchOriginal;
           syncBuiltinESMExports();
           credentialUnavailable = false;
           f.deps.spawnProcess = spawnOriginal;
         }
         expect(triggered).toBe(true);
+        if (refreshMode === 'quarantine-cancel') {
+          expect(parked.result?.workerCleanupWarnings).toEqual(['worker_runtime_stop_unconfirmed']);
+          expect(tokenDeletes).toBe(0);
+          expect(await readFile(path.join(f.stateRoot, 'repository-token'), 'utf8')).toBe(proxyToken);
+          await expect(f.runner(f.input)).rejects.toThrow('hosted_execution_locked');
+          return;
+        }
         expect(failedDelete).toBe(true);
         expect(tokenDeletes).toBeGreaterThanOrEqual(2);
         expect(parked.result?.workerCleanupWarnings).toContain('worker_refresh_cleanup_failed');

@@ -7,6 +7,7 @@ import type { CloudWorkerDependencies } from '../commands/cloud-worker.js';
 import { buildWorkerRuntimeEnv } from '../commands/cloud-worker.js';
 import {
   HostedCommandNotStartedError,
+  supportsHostedRuntime,
   HostedStopUnconfirmedError,
   runHostedCommand,
   startHostedJournalDaemon,
@@ -145,7 +146,7 @@ function annotateCleanup(result: Awaited<ReturnType<ExecuteWorkerAssignment>>, c
     ? result.result.workerCleanupWarnings.filter((v): v is string => typeof v === 'string')
     : [];
   result.result.workerCleanupWarnings = [...new Set([...previous, ...codes])];
-  if (!result.summary?.includes('worker cleanup needs operator review'))
+  if (!result.summary?.includes('Worker cleanup needs operator review'))
     result.summary =
       (result.summary ?? 'The journal outcome was recorded.') +
       ' Worker cleanup needs operator review before this flow can continue.';
@@ -162,6 +163,7 @@ export function createHostedAssignmentRunner(
   options: { localAgent?: boolean } = {}
 ): ExecuteWorkerAssignment {
   return async (input) => {
+    if (!supportsHostedRuntime()) throw new Error('hosted_runtime_platform_unsupported');
     const { payload, worker, signal } = input;
     const started = Date.now();
     const identity = validateHostedPayload(payload);
@@ -294,9 +296,26 @@ export function createHostedAssignmentRunner(
           throw new Error('hosted_execution_outcome_unconfirmed');
         }
         try {
-          await recoverLogins();
-        } finally {
+          receipt.cleanupPending = true;
+          await privateFile(receiptPath, JSON.stringify(receipt));
+          const failed = await recoverLogins();
+          if (failed.length) {
+            receipt.loginWriteBackFailed = [...new Set([...(receipt.loginWriteBackFailed ?? []), ...failed])];
+            await privateFile(receiptPath, JSON.stringify(receipt));
+          }
           await cleanupSecrets();
+          receipt.cleanupPending = false;
+          await privateFile(receiptPath, JSON.stringify(receipt));
+        } catch {
+          receipt.cleanupWarnings = [
+            ...new Set([...(receipt.cleanupWarnings ?? []), 'worker_credential_cleanup_failed']),
+          ];
+          receipt.cleanupPending = true;
+          try {
+            await privateFile(receiptPath, JSON.stringify(receipt));
+          } catch {
+            retainLock = true;
+          }
         }
         throw new Error('hosted_execution_outcome_unconfirmed');
       }
@@ -313,6 +332,7 @@ export function createHostedAssignmentRunner(
           return result;
         }
         const cleanup = new Set(receipt.cleanupWarnings ?? []);
+        const recoverPending = receipt.cleanupPending !== false;
         receipt.cleanupPending = true;
         try {
           await privateFile(receiptPath, JSON.stringify(receipt));
@@ -324,7 +344,9 @@ export function createHostedAssignmentRunner(
         const failed = [
           ...new Set([
             ...(receipt.loginWriteBackFailed ?? []),
-            ...(await recoverLogins().catch(() => receipt!.loginFiles?.map((file) => file.cli) ?? [])),
+            ...(recoverPending
+              ? await recoverLogins().catch(() => receipt!.loginFiles?.map((file) => file.cli) ?? [])
+              : []),
           ]),
         ];
         if (failed.length) {
@@ -355,6 +377,29 @@ export function createHostedAssignmentRunner(
           cleanupWarning(result, ['worker_cleanup_state_unconfirmed']);
         }
         return result;
+      }
+      // Recover a stopped predecessor before a continuation can replace its login home.
+      if (
+        receipt?.phase === 'settled' &&
+        receipt.cleanupPending !== false &&
+        receipt.runtimeStopped === true
+      ) {
+        try {
+          receipt.cleanupPending = true;
+          await privateFile(receiptPath, JSON.stringify(receipt));
+          const failed = await recoverLogins();
+          if (failed.length) {
+            receipt.loginWriteBackFailed = [...new Set([...(receipt.loginWriteBackFailed ?? []), ...failed])];
+            await privateFile(receiptPath, JSON.stringify(receipt));
+            throw new Error('hosted_login_recovery_unconfirmed');
+          }
+          await cleanupSecrets();
+          receipt.cleanupPending = false;
+          await privateFile(receiptPath, JSON.stringify(receipt));
+        } catch {
+          retainLock = true;
+          throw new Error('hosted_login_recovery_unconfirmed');
+        }
       }
       if (receipt?.runtimeStopped === false) {
         retainLock = true;
@@ -476,6 +521,7 @@ export function createHostedAssignmentRunner(
             if (!refreshing)
               refreshing = refresh('refresh')
                 .catch(async () => {
+                  if (refreshAbort.signal.aborted) return;
                   const removed = await Promise.allSettled([
                     rm(tokenFile, { force: true }),
                     rm(path.join(root, 'gh'), { recursive: true, force: true }),
@@ -756,6 +802,26 @@ export function createHostedAssignmentRunner(
             cleanupWarning(settledOutcome, ['worker_cleanup_state_unconfirmed']);
           }
         } else {
+          if (cleanupWarnings.size) {
+            try {
+              const current = record(JSON.parse(await readFile(receiptPath, 'utf8')));
+              await privateFile(
+                receiptPath,
+                JSON.stringify({
+                  ...current,
+                  cleanupPending: true,
+                  cleanupWarnings: [
+                    ...new Set([
+                      ...(Array.isArray(current.cleanupWarnings) ? current.cleanupWarnings : []),
+                      ...cleanupWarnings,
+                    ]),
+                  ],
+                })
+              );
+            } catch {
+              retainLock = true;
+            }
+          }
           if (runtimeStopped && !retainLock) {
             try {
               const current = record(JSON.parse(await readFile(receiptPath, 'utf8')));

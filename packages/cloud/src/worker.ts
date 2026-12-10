@@ -379,7 +379,14 @@ export async function registerCloudWorker(input: {
     body: JSON.stringify({
       enrollmentToken: input.enrollmentToken.trim(),
       name,
-      ...(input.hostInfo ? { hostInfo: input.hostInfo } : {}),
+      ...(input.hostInfo
+        ? {
+            hostInfo: {
+              ...input.hostInfo,
+              ...(!['linux', 'darwin'].includes(process.platform) ? { flowRuntimeV2: false } : {}),
+            },
+          }
+        : {}),
     }),
   });
   const payload = await readJsonResponse(response);
@@ -430,7 +437,9 @@ export async function sendCloudWorkerHeartbeat(input: {
       method: 'POST',
       headers: workerHeaders(
         input.worker.workerToken,
-        input.flowRuntimeV2 ? { 'x-agent-relay-flow-runtime': 'v2' } : undefined
+        input.flowRuntimeV2 && ['linux', 'darwin'].includes(process.platform)
+          ? { 'x-agent-relay-flow-runtime': 'v2' }
+          : undefined
       ),
       signal: input.signal,
     }
@@ -482,6 +491,10 @@ export async function reportCloudWorkerAssignmentStatus(input: {
   timeoutMs?: number;
 }): Promise<void> {
   const fetcher = input.fetchImpl ?? fetch;
+  const timeout =
+    typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
+      ? Math.min(30_000, Math.max(1, Math.floor(input.timeoutMs)))
+      : 30_000;
   const response = await fetcher(
     buildApiUrl(
       input.worker.baseUrl,
@@ -492,8 +505,8 @@ export async function reportCloudWorkerAssignmentStatus(input: {
     {
       method: 'POST',
       signal: input.signal
-        ? AbortSignal.any([input.signal, AbortSignal.timeout(input.timeoutMs ?? 30_000)])
-        : AbortSignal.timeout(input.timeoutMs ?? 30_000),
+        ? AbortSignal.any([input.signal, AbortSignal.timeout(timeout)])
+        : AbortSignal.timeout(timeout),
       headers: workerHeaders(input.worker.workerToken, { 'Content-Type': 'application/json' }),
       body: JSON.stringify(input.status),
     }
@@ -761,7 +774,8 @@ export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promi
   const sendTerminal = async (
     runId: string,
     status: WorkerStatusDetail,
-    timeoutMs = options.once ? 3000 : 30_000
+    timeoutMs = options.once ? 3000 : 30_000,
+    firstSend = false
   ): Promise<void> => {
     const existing = inFlightReports.get(runId);
     if (existing) return existing;
@@ -770,8 +784,10 @@ export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promi
       runId,
       fetchImpl,
       status,
-      signal: statusSignal,
-      timeoutMs,
+      // A committed first report gets a short grace even after SIGTERM.
+      // Heartbeat retries remain abortable and cannot extend shutdown.
+      signal: firstSend ? undefined : statusSignal,
+      timeoutMs: firstSend && statusSignal.aborted ? 3000 : timeoutMs,
     });
     inFlightReports.set(runId, sending);
     try {
@@ -928,7 +944,7 @@ export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promi
             };
             // Only failed sends enter the retry queue; heartbeats cannot
             // duplicate the normal first send while it is still in flight.
-            await sendTerminal(assignment.runId, terminal);
+            await sendTerminal(assignment.runId, terminal, 3000, true);
             if (runtimeUnsafe(terminal)) throw new WorkerRuntimeSafetyError();
             options.log?.(`Assignment ${assignment.runId} completed.`);
           } catch (error) {
@@ -975,6 +991,7 @@ export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promi
                 'hosted_execution_stop_unconfirmed',
                 'hosted_execution_outcome_unconfirmed',
                 'hosted_execution_locked',
+                'hosted_login_recovery_unconfirmed',
               ].includes(error.message)
             )
               throw new WorkerRuntimeSafetyError();

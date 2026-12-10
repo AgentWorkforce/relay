@@ -6,6 +6,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CloudWorkerDependencies } from '../commands/cloud-worker.js';
 
+/**
+ * Whether this host supports observed process-group ownership for hosted v2.
+ * @param platform - Host platform; defaults to the actual Node host.
+ * @returns True only for Linux and macOS; legacy runners are unaffected.
+ */
+export const supportsHostedRuntime = (platform: NodeJS.Platform = process.platform): boolean =>
+  platform === 'darwin' || platform === 'linux';
+
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** A command was provably refused before an OS child could execute. */
@@ -55,8 +63,10 @@ function ownedProcesses(child: ChildProcess) {
     exitResolve = resolve;
   });
   const observed = new Map<number, string>();
-  const groups = new Set<number>(pid ? [pid] : []);
+  const groups = new Map<number, Map<number, string>>();
   let started = false;
+  let rootBirth: string | undefined;
+  let identityChanged = false;
   let stopping: Promise<void> | undefined;
   const markExit = () => {
     exited = true;
@@ -77,7 +87,14 @@ function ownedProcesses(child: ChildProcess) {
     const present = new Map(rows.map((row) => [row.pid, row]));
     for (const [known, birth] of observed) if (present.get(known)?.birth !== birth) observed.delete(known);
     const owned = new Set(observed.keys());
-    if (pid && !exited) owned.add(pid);
+    if (pid && !exited) {
+      const current = present.get(pid);
+      if (current && rootBirth && current.birth !== rootBirth) identityChanged = true;
+      else if (current) {
+        rootBirth ??= current.birth;
+        owned.add(pid);
+      }
+    }
     for (let added = true; added;) {
       added = false;
       for (const row of rows)
@@ -86,13 +103,21 @@ function ownedProcesses(child: ChildProcess) {
           added = true;
         }
     }
+    // A numeric PGID alone is not ownership: retain member birth identities.
+    // An absent/reused group is never re-adopted merely because its number matches.
+    for (const [group, anchors] of groups) {
+      if (!rows.some((row) => row.group === group && anchors.get(row.pid) === row.birth)) {
+        groups.delete(group);
+      } else {
+        for (const row of rows) if (row.group === group) anchors.set(row.pid, row.birth);
+      }
+    }
     for (const row of rows)
       if (owned.has(row.pid)) {
         observed.set(row.pid, row.birth);
-        groups.add(row.group);
+        if (!groups.has(row.group)) groups.set(row.group, new Map());
+        groups.get(row.group)!.set(row.pid, row.birth);
       }
-    // Never keep a retired group ID around for a later unrelated reuse.
-    for (const group of groups) if (!rows.some((row) => row.group === group)) groups.delete(group);
     return rows;
   };
   const monitor =
@@ -110,15 +135,20 @@ function ownedProcesses(child: ChildProcess) {
     if (monitor) clearInterval(monitor);
   };
   const refuse = async (): Promise<never> => {
-    // Even when observation fails, retain hard cancellation of every group
-    // already known to this owner and its actual direct-child handle.
-    for (const group of groups)
-      try {
-        process.kill(-group, 'SIGKILL');
-      } catch {
-        /* Confirmation still fails below. */
-      }
-    if (!exited) child.kill('SIGKILL');
+    // A failed probe cannot authorize signaling a recycled numeric process ID.
+    // Only freshly birth-validated groups may be force-stopped.
+    try {
+      const fresh = capture();
+      for (const [group, anchors] of groups)
+        if (fresh.some((row) => row.group === group && anchors.get(row.pid) === row.birth))
+          try {
+            process.kill(-group, 'SIGKILL');
+          } catch {
+            /* Refuse below. */
+          }
+    } catch {
+      /* Quarantine without trusting stale numeric IDs. */
+    }
     await Promise.race([exit, delay(1000)]);
     throw new HostedStopUnconfirmedError();
   };
@@ -130,31 +160,18 @@ function ownedProcesses(child: ChildProcess) {
         if (started) throw new HostedStopUnconfirmedError();
         return;
       }
-      if (process.platform === 'win32') {
-        if (!exited)
-          execFileSync('taskkill', ['/pid', String(pid), '/T', '/F'], {
-            stdio: 'ignore',
-            timeout: 1500,
-            killSignal: 'SIGKILL',
-          });
-        await Promise.race([
-          exit,
-          delay(1000).then(() => {
-            throw new HostedStopUnconfirmedError();
-          }),
-        ]);
-        return;
-      }
+      if (!supportsHostedRuntime()) throw new HostedStopUnconfirmedError();
       let rows: ProcessRow[];
       try {
         rows = capture();
       } catch {
         return await refuse();
       }
+      if (identityChanged) throw new HostedStopUnconfirmedError();
       const alive = () => rows.some((row) => groups.has(row.group) && !row.state.startsWith('Z'));
       if (exited && !alive()) return;
       const signal = (name: NodeJS.Signals) => {
-        for (const group of groups)
+        for (const group of groups.keys())
           try {
             process.kill(-group, name);
           } catch (error) {
@@ -201,6 +218,7 @@ export async function runHostedCommand(input: {
   signal: AbortSignal;
   deps: CloudWorkerDependencies;
 }): Promise<{ code: number; stdout: string }> {
+  if (!supportsHostedRuntime()) throw new HostedCommandNotStartedError();
   if (input.signal.aborted) throw new HostedCommandNotStartedError();
   let child: ChildProcess;
   try {
@@ -272,7 +290,6 @@ export async function runHostedCommand(input: {
       // EOF should promptly follow a direct-child exit. Remaining inherited
       // pipes are evidence of descendants and must never hang the worker.
       exitTimer = setTimeout(() => {
-        error ??= new HostedStopUnconfirmedError();
         finish();
       }, 200);
     });
@@ -342,6 +359,7 @@ export async function startHostedJournalDaemon(input: {
   signal: AbortSignal;
   deps: CloudWorkerDependencies;
 }): Promise<() => Promise<void>> {
+  if (!supportsHostedRuntime()) throw new Error('hosted_runtime_platform_unsupported');
   input.signal.throwIfAborted();
   const binary = await kernelBinary(input.deps);
   const child = input.deps.spawnProcess(binary, ['--data-dir', input.dataDir, 'serve'], {
@@ -396,7 +414,11 @@ export async function startHostedJournalDaemon(input: {
     }
     throw new Error('hosted_journal_daemon_unavailable');
   } catch (error) {
-    await close();
+    try {
+      await close();
+    } catch {
+      throw new HostedStopUnconfirmedError();
+    }
     throw error;
   }
 }

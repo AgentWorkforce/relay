@@ -50,9 +50,13 @@ fixed operator-review warning; cleanup failure does not turn that outcome into
 a different result. No credentials, journal paths or private CLI instructions
 appear in the warning.
 
-Credential write-back and removal run only after confirmed shutdown. The
-settled receipt records `runtimeStopped: true` and a pending-cleanup marker
-before cleanup begins. Failed login names are persisted before their files
+Final credential write-back and removal run only after confirmed shutdown.
+Emergency invalidation after a real periodic provider-refresh failure may
+remove stale provider files while execution is active; teardown cancellation
+is not a refresh failure and does not invalidate quarantined credentials.
+A settled receipt after confirmed shutdown records `runtimeStopped: true`
+and a pending-cleanup marker before final cleanup begins. An outcome with
+unconfirmed shutdown records `runtimeStopped: false`. Failed login names are persisted before their files
 are removed, so a crash or lost callback cannot hide a rotated-login failure.
 Independent removal attempts still run when another removal fails. Periodic
 refresh cleanup failures are observed immediately and cannot bypass teardown.
@@ -60,14 +64,15 @@ refresh cleanup failures are observed immediately and cannot bypass teardown.
 A crash can leave private files and a lock. An operator must stop the old worker
 and its processes, inspect the authoritative journal and revoke or rotate
 credentials as needed. Never reclaim a lock by age, alter the journal to force
-a retry, or mark `runtimeStopped` true without proving quiescence. A settled
-projection receipt may be cleared for redelivery only after that proof; a
-`running` journal still requires reconciliation before continuation. Keep the
+a retry, or mark `runtimeStopped` true without proving quiescence. Only the stale `execution.lock` may be cleared for redelivery after that
+proof. Preserve `receipt.json`: deleting it while the journal remains refuses
+recovery. A `running` journal still requires reconciliation before continuation. Keep the
 state volume private while it is quarantined.
 
 Terminal callbacks have one send in flight per run. Only a failed first send
-enters the heartbeat retry queue. Shutdown aborts active requests and starts no
-new retries. A one-shot worker makes bounded retries of the exact saved report;
+enters the heartbeat retry queue. Shutdown aborts active retries and starts no new retries. The first committed
+terminal report has a separate three-second grace even when shutdown has
+already started, so SIGTERM does not discard a reachable parked outcome. A one-shot worker makes bounded retries of the exact saved report;
 if those fail, it exits nonzero with `worker_terminal_report_unconfirmed`, not
 with a fabricated failed workflow result. The journal receipt remains available
 for operator recovery.
@@ -83,7 +88,14 @@ npm install --prefix /tmp/relayflow-proof --no-save --package-lock=false @relayf
 RELAYFLOWD_BIN=/tmp/relayflow-proof/node_modules/@relayflows/runtime-darwin-arm64/bin/relayflowd npx vitest run packages/cli/src/cli/lib/cloud-worker-hosted.test.ts packages/cli/src/cli/lib/cloud-worker-hosted-recovery.test.ts
 ```
 
+Hosted v2 currently requires Linux or macOS process-group ownership. Windows
+workers refuse hosted v2 before source or credential materialization and do
+not advertise that capability; legacy assignments keep their existing runner.
+Node's public process API does not provide a held-handle Windows tree-containment
+primitive, so the hosted path does not attempt raw-PID taskkill.
+
 Use the matching runtime package on other supported hosts. Install it alongside
 the CLI, put `relayflowd` on PATH, or set `RELAYFLOWD_BIN` to an executable
-absolute path. Without the runtime, the live journal fixtures explicitly skip;
+absolute path. The live test proof requires `RELAYFLOWD_BIN` explicitly even when production
+can find the binary on PATH. Without that variable, live fixtures explicitly skip;
 unit refusal and process-lifecycle cases still run.
