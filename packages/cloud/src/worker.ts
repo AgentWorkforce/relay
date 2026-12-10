@@ -489,6 +489,7 @@ export async function reportCloudWorkerAssignmentStatus(input: {
     ),
     {
       method: 'POST',
+      signal: AbortSignal.timeout(30_000),
       headers: workerHeaders(input.worker.workerToken, { 'Content-Type': 'application/json' }),
       body: JSON.stringify(input.status),
     }
@@ -727,6 +728,7 @@ export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promi
   const fetchImpl = options.fetchImpl ?? fetch;
   const sleep = options.sleep ?? defaultSleep;
   const seenRunIds = new Set<string>();
+  const pendingReports = new Map<string, WorkerStatusDetail>();
   let heartbeatMs = options.worker.heartbeatIntervalMs || DEFAULT_HEARTBEAT_INTERVAL_MS;
   let stopped = false;
   let wakeHeartbeat: (() => void) | undefined;
@@ -753,6 +755,16 @@ export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promi
           signal: heartbeatAbort.signal,
         });
         heartbeatMs = result.nextHeartbeatMs;
+        // Acked assignments may not be redelivered. Keep retrying the exact
+        // terminal outcome while heartbeating, never rerun its effects.
+        for (const [runId, status] of pendingReports) {
+          try {
+            await reportCloudWorkerAssignmentStatus({ worker: options.worker, runId, fetchImpl, status });
+            pendingReports.delete(runId);
+          } catch {
+            options.log?.(`Terminal report for ${runId} is still pending.`);
+          }
+        }
       } catch (error) {
         if (stopped || heartbeatAbort.signal.aborted || options.signal?.aborted) {
           return;
@@ -788,6 +800,24 @@ export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promi
           }
 
           const assignment = event.assignment;
+          const pending = pendingReports.get(assignment.runId);
+          if (pending) {
+            try {
+              await reportCloudWorkerAssignmentStatus({
+                worker: options.worker,
+                runId: assignment.runId,
+                fetchImpl,
+                status: pending,
+              });
+              pendingReports.delete(assignment.runId);
+            } catch {
+              options.log?.(
+                `Terminal report for ${assignment.runId} is still pending; execution was not repeated.`
+              );
+            }
+            if (options.once) return;
+            continue;
+          }
           if (seenRunIds.has(assignment.runId)) {
             options.log?.(`Ignoring duplicate assignment for run ${assignment.runId}.`);
             continue;
@@ -823,20 +853,30 @@ export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promi
               worker: options.worker,
               signal: options.signal ?? new AbortController().signal,
             });
+            const terminal: WorkerStatusDetail = {
+              phase: 'completed',
+              exitCode: result.exitCode ?? 0,
+              durationMs: result.durationMs ?? Date.now() - startedAt,
+              summary: result.summary,
+              result: result.result,
+            };
+            pendingReports.set(assignment.runId, terminal);
             await reportCloudWorkerAssignmentStatus({
               worker: options.worker,
               runId: assignment.runId,
               fetchImpl,
-              status: {
-                phase: 'completed',
-                exitCode: result.exitCode ?? 0,
-                durationMs: result.durationMs ?? Date.now() - startedAt,
-                summary: result.summary,
-                result: result.result,
-              },
+              status: terminal,
             });
+            pendingReports.delete(assignment.runId);
             options.log?.(`Assignment ${assignment.runId} completed.`);
           } catch (error) {
+            if (pendingReports.has(assignment.runId)) {
+              options.log?.(
+                `Terminal report for ${assignment.runId} is pending; preserving its execution outcome.`
+              );
+              if (options.once) return;
+              continue;
+            }
             await reportCloudWorkerAssignmentStatus({
               worker: options.worker,
               runId: assignment.runId,

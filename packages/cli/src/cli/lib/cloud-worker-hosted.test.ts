@@ -1,6 +1,7 @@
 import { spawn, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, writeFile, mkdir, rm } from 'node:fs/promises';
+import fsp from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, mkdir, rm, chmod, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,6 +13,8 @@ import {
 } from '@agent-relay/cloud';
 import { createDefaultAssignmentRunner, type CloudWorkerDependencies } from '../commands/cloud-worker.js';
 import { validateHostedPayload } from './cloud-worker-hosted.js';
+import { runHostedCommand } from './cloud-worker-hosted-process.js';
+import { cliLoginHome } from './cloud-worker-cli-credentials.js';
 
 const roots: Array<{ root: string; journal: string }> = [];
 afterEach(async () => {
@@ -54,9 +57,17 @@ async function fixture() {
 const code = await createRelayCliSurface().run(process.argv.slice(3), { stdout: s => process.stdout.write(s), stderr: s => process.stderr.write(s) });
 process.exitCode = code;\n`
   );
+  const daemonPids: number[] = [];
   const deps: CloudWorkerDependencies = {
     env: { ...process.env, AGENT_RELAY_HOME: path.join(root, 'home') },
-    spawnProcess: spawn,
+    spawnProcess: ((
+      command,
+      ...args: Parameters<typeof spawn> extends [unknown, ...infer Rest] ? Rest : never
+    ) => {
+      const child = spawn(command, ...args);
+      if (command.endsWith('relayflowd') && child.pid) daemonPids.push(child.pid);
+      return child;
+    }) as typeof spawn,
     cwd: () => root,
     now: () => new Date(),
     log: vi.fn(),
@@ -95,7 +106,7 @@ process.exitCode = code;\n`
       updatedAt: new Date().toISOString(),
     },
   };
-  return { root, stateRoot, payload, deps, input, runner: createDefaultAssignmentRunner(deps) };
+  return { root, stateRoot, payload, deps, input, daemonPids, runner: createDefaultAssignmentRunner(deps) };
 }
 
 describe('self-hosted v2 assignment consumer', () => {
@@ -109,12 +120,37 @@ describe('self-hosted v2 assignment consumer', () => {
     expect(() => validateHostedPayload({ ...f.payload, metadata: { controlPlane: 'cloud' } })).toThrow(
       'hosted_assignment_binding_invalid'
     );
-    expect(() =>
-      validateHostedPayload({
-        ...f.payload,
-        providerCredential: { token: 'sh_fp_fixture', credentialPath: 'https://other.test', gitlabPath: '/' },
-      })
-    ).toThrow('hosted_repository_binding_invalid');
+    const repository = {
+      workspaceId: f.payload.workspaceId,
+      organizationId: randomUUID(),
+      userId: randomUUID(),
+      runId: f.payload.runId,
+      repositoryId: 7,
+      connectionId: randomUUID(),
+      authorizationRevision: '0',
+      repository: {
+        host: 'github' as const,
+        owner: 'example',
+        repo: 'project',
+        baseSha: 'a'.repeat(40),
+        baseBranch: 'main',
+        branch: 'relayflow/test',
+      },
+    };
+    const providerCredential = {
+      token: 'sh_fp_fixture',
+      credentialPath: `/api/v1/workflows/runs/${f.payload.runId}/repository/credential`,
+      gitlabPath: `/api/v1/workflows/runs/${f.payload.runId}/gitlab`,
+    };
+    expect(() => validateHostedPayload({ ...f.payload, repository, providerCredential })).not.toThrow();
+    for (const selector of ['credentialPath', 'gitlabPath'])
+      expect(() =>
+        validateHostedPayload({
+          ...f.payload,
+          repository,
+          providerCredential: { ...providerCredential, [selector]: 'https://other.test/' },
+        })
+      ).toThrow('hosted_repository_binding_invalid');
     await mkdir(f.stateRoot, { recursive: true });
     await writeFile(
       path.join(f.stateRoot, 'receipt.json'),
@@ -153,6 +189,7 @@ export default flow('approval-proof', async (f) => {
 });`;
       const parked = await f.runner(f.input);
       expect(parked.exitCode).toBe(3);
+      for (const pid of f.daemonPids) expect(() => process.kill(pid, 0)).toThrow();
       expect(parked.result).toMatchObject({
         completionReason: 'needs_human',
         humanWait: { question: 'Ship this?', to: 'slack:@U0APPROVER' },
@@ -196,6 +233,11 @@ export default flow('approval-proof', async (f) => {
         ],
         { env: f.deps.env, cwd: f.stateRoot, stdio: 'pipe' }
       );
+      const manualConnection = JSON.parse(
+        await readFile(path.join(f.stateRoot, 'journal/connection.json'), 'utf8')
+      ) as { pid: number };
+      process.kill(manualConnection.pid, 'SIGTERM');
+      await new Promise((resolve) => setTimeout(resolve, 250));
       const completed = await f.runner(resumed);
       expect(completed.result).toEqual({ engineRunId: first.engineRunId, completionReason: 'success' });
       expect(await readFile(path.join(f.stateRoot, 'effects'), 'utf8')).toBe('before\nafter\n');
@@ -355,3 +397,181 @@ export default flow('approval-proof', async (f) => {
     120_000
   );
 });
+
+describe('hosted receipt and credential recovery', () => {
+  it('rejects corrupt receipt phases and an orphaned journal without spawning', async () => {
+    const f = await fixture();
+    const spawnMock = vi.fn();
+    f.deps.spawnProcess = spawnMock as typeof spawn;
+    await mkdir(f.stateRoot, { recursive: true, mode: 0o777 });
+    await chmod(f.stateRoot, 0o777);
+    await writeFile(
+      path.join(f.stateRoot, 'receipt.json'),
+      JSON.stringify({ identity: validateHostedPayload(f.payload), phase: 'unknown' })
+    );
+    await expect(f.runner(f.input)).rejects.toThrow('hosted_receipt_invalid');
+    expect((await stat(f.stateRoot)).mode & 0o777).toBe(0o700);
+    await rm(path.join(f.stateRoot, 'receipt.json'));
+    await mkdir(path.join(f.stateRoot, 'journal'));
+    await writeFile(path.join(f.stateRoot, 'journal/fixture.sqlite3'), 'fixture');
+    await expect(f.runner(f.input)).rejects.toThrow('hosted_journal_receipt_missing');
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
+
+  it('refuses a different engine on settled receipt reuse and retains the original receipt', async () => {
+    const f = await fixture();
+    f.deps.spawnProcess = vi.fn() as typeof spawn;
+    const receipt = {
+      identity: validateHostedPayload(f.payload),
+      phase: 'settled',
+      report: { runId: 'engine-original', status: 'completed', ok: true, completionReason: 'success' },
+    };
+    await mkdir(f.stateRoot, { recursive: true });
+    await writeFile(path.join(f.stateRoot, 'receipt.json'), JSON.stringify(receipt));
+    await expect(
+      f.runner({
+        ...f.input,
+        payload: {
+          ...f.payload,
+          hostedRuntime: { version: 1, stateRunId: f.payload.runId, engineRunId: 'engine-other' },
+        },
+      })
+    ).rejects.toThrow('hosted_engine_run_changed');
+    expect(JSON.parse(await readFile(path.join(f.stateRoot, 'receipt.json'), 'utf8'))).toEqual(receipt);
+  });
+
+  it('removes a partially mounted CLI login when later materialization fails', async () => {
+    const f = await fixture();
+    f.payload.cliCredentials = {
+      ref: 'sh_fixture',
+      path: `/api/v1/workers/{workerId}/assignments/${f.payload.runId}/cli-credentials`,
+      credentials: [{ credentialId: 'codex-fixture', provider: 'openai', cli: 'codex' }],
+    };
+    f.deps.fetchImpl = vi.fn(async () =>
+      Response.json({
+        files: [
+          {
+            credentialId: 'codex-fixture',
+            provider: 'openai',
+            cli: 'codex',
+            homeEnv: 'CODEX_HOME',
+            directory: '.codex',
+            file: 'auth.json',
+            content: 'fixture-login',
+          },
+        ],
+      })
+    ) as typeof fetch;
+    const mkdirOriginal = fsp.mkdir.bind(fsp);
+    const spy = vi.spyOn(fsp, 'mkdir').mockImplementation(((directory: string, ...args: any[]) => {
+      if (String(directory).endsWith('/.grok'))
+        return Promise.reject(Object.assign(new Error('fixture disk failure'), { code: 'ENOSPC' }));
+      return (mkdirOriginal as any)(directory, ...args);
+    }) as typeof fsp.mkdir);
+    try {
+      await expect(f.runner(f.input)).rejects.toThrow('fixture disk failure');
+    } finally {
+      spy.mockRestore();
+    }
+    await expect(stat(cliLoginHome(f.stateRoot))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('writes back a crash-leftover login before cleanup and preserves failed CLI names for callback retries', async () => {
+    const f = await fixture();
+    f.payload.cliCredentials = {
+      ref: 'sh_fixture',
+      path: `/api/v1/workers/{workerId}/assignments/${f.payload.runId}/cli-credentials`,
+      credentials: [{ credentialId: 'codex-fixture', provider: 'openai', cli: 'codex' }],
+    };
+    const puts: string[] = [];
+    f.deps.fetchImpl = vi.fn(async (_url, init) => {
+      puts.push(String(init?.body));
+      return Response.json({ error: 'refused' }, { status: 403 });
+    }) as typeof fetch;
+    await mkdir(path.join(cliLoginHome(f.stateRoot), '.codex'), { recursive: true });
+    await writeFile(path.join(cliLoginHome(f.stateRoot), '.codex/auth.json'), 'fixture-rotated-login');
+    await mkdir(f.stateRoot, { recursive: true });
+    await writeFile(
+      path.join(f.stateRoot, 'receipt.json'),
+      JSON.stringify({
+        identity: validateHostedPayload(f.payload),
+        phase: 'settled',
+        report: { runId: 'engine-original', status: 'completed', ok: true, completionReason: 'success' },
+        loginFiles: [{ credentialId: 'codex-fixture', cli: 'codex', name: '.codex/auth.json' }],
+      })
+    );
+    const outcome = await f.runner(f.input);
+    expect(puts).toEqual([JSON.stringify({ content: 'fixture-rotated-login' })]);
+    expect(outcome.result).toMatchObject({ cliLoginWriteBackFailed: ['codex'] });
+    expect(outcome.summary).toContain('sign in again');
+    await expect(stat(cliLoginHome(f.stateRoot))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await f.runner(f.input)).result).toMatchObject({ cliLoginWriteBackFailed: ['codex'] });
+  });
+});
+
+describe('hosted command lifecycle', () => {
+  it('decodes a multi-byte report split across stdout chunks', async () => {
+    const f = await fixture();
+    const result = await runHostedCommand({
+      command: process.execPath,
+      args: [
+        '-e',
+        "const b=Buffer.from('✅');process.stdout.write(b.subarray(0,1));setTimeout(()=>process.stdout.write(b.subarray(1)),30)",
+      ],
+      cwd: f.root,
+      env: f.deps.env,
+      signal: f.input.signal,
+      deps: f.deps,
+    });
+    expect(result.stdout).toBe('✅');
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'stops a descendant in its own group before cancellation settles',
+    async () => {
+      const f = await fixture();
+      const abort = new AbortController();
+      const ready = path.join(f.root, 'ready');
+      const effect = path.join(f.root, 'effect');
+      const grandchild = `const fs=require('node:fs'); process.on('SIGTERM',()=>{});fs.writeFileSync(${JSON.stringify(ready)},String(process.pid));setTimeout(()=>fs.writeFileSync(${JSON.stringify(effect)},'unexpected'),5000);setInterval(()=>{},1000);`;
+      const parent = `const {spawn}=require('node:child_process');spawn(process.execPath,['-e',${JSON.stringify(grandchild)}],{detached:true,stdio:'ignore'});setInterval(()=>{},1000);`;
+      const running = runHostedCommand({
+        command: process.execPath,
+        args: ['-e', parent],
+        cwd: f.root,
+        env: f.deps.env,
+        signal: abort.signal,
+        deps: f.deps,
+      });
+      const refusal = expect(running).rejects.toThrow('hosted_execution_cancelled');
+      await vi.waitFor(async () => expect(await readFile(ready, 'utf8')).toMatch(/^\d+$/), { timeout: 3000 });
+      const pid = Number(await readFile(ready, 'utf8'));
+      abort.abort();
+      await refusal;
+      await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 });
+      await expect(stat(effect)).rejects.toMatchObject({ code: 'ENOENT' });
+    },
+    10000
+  );
+});
+
+it.skipIf(!process.env.RELAYFLOWD_BIN)(
+  'cancels an active journal command and stops its owned runtime before cleanup',
+  async () => {
+    const f = await fixture();
+    const ready = path.join(f.stateRoot, 'effect-ready');
+    const effect = path.join(f.stateRoot, 'unexpected-effect');
+    const command = `node -e ${JSON.stringify(`require('fs').writeFileSync(${JSON.stringify(ready)},'ready');process.on('SIGTERM',()=>{});setTimeout(()=>require('fs').writeFileSync(${JSON.stringify(effect)},'unexpected'),10000);setInterval(()=>{},1000);`)}`;
+    f.payload.workflow = `import { flow } from '@relayflows/surface';export default flow('cancel-proof',async f=>{await f.run(${JSON.stringify(command)});return f.done('success');});`;
+    const controller = new AbortController();
+    const running = f.runner({ ...f.input, signal: controller.signal });
+    const refusal = expect(running).rejects.toThrow();
+    await vi.waitFor(async () => expect(await readFile(ready, 'utf8')).toBe('ready'), { timeout: 10000 });
+    controller.abort();
+    await refusal;
+    for (const pid of f.daemonPids) expect(() => process.kill(pid, 0)).toThrow();
+    await expect(stat(effect)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(f.runner(f.input)).rejects.toThrow('hosted_execution_outcome_unconfirmed');
+  },
+  20000
+);

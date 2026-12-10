@@ -1,10 +1,11 @@
-import { createHash } from 'node:crypto';
-import { mkdir, readFile, writeFile, rename, lstat, rm, open } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readFile, writeFile, rename, lstat, rm, open, chmod, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { ExecuteWorkerAssignment, WorkerWorkflowPayload } from '@agent-relay/cloud';
 import { buildApiUrl, cloudWorkerStateDir } from '@agent-relay/cloud';
 import type { CloudWorkerDependencies } from '../commands/cloud-worker.js';
 import { buildWorkerRuntimeEnv } from '../commands/cloud-worker.js';
+import { runHostedCommand, startHostedJournalDaemon } from './cloud-worker-hosted-process.js';
 import { prepareWorkerAuthoredRuntime } from './cloud-worker-authored-runtime.js';
 import { resolveAgentRelayCliChildCommand } from './agent-relay-cli-reentry.js';
 import {
@@ -27,6 +28,8 @@ type Receipt = {
   report?: Report;
   answer?: { waitId: string; answer: boolean; answeredBy: string };
   repositoryRemote?: string;
+  loginFiles?: Array<{ credentialId: string; cli: string; name: string }>;
+  loginWriteBackFailed?: string[];
 };
 const record = (v: unknown): Record<string, unknown> =>
   v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
@@ -35,14 +38,23 @@ async function privateDirectory(directory: string) {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const stat = await lstat(directory);
   if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('hosted_state_directory_invalid');
+  await chmod(directory, 0o700);
 }
 async function privateFile(file: string, text: string, mode = 0o600) {
-  const temporary = `${file}.${process.pid}.tmp`;
+  const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
   await writeFile(temporary, text, { mode, flag: 'wx' });
-  await rename(temporary, file);
+  try {
+    await rename(temporary, file);
+  } finally {
+    await rm(temporary, { force: true });
+  }
 }
 
-/** Hosted state never comes from a client-provided path or an unbound engine selector. */
+/**
+ * Bind hosted state to a canonical assignment, never a client-provided path.
+ * @param payload - Assignment returned by the authenticated control plane.
+ * @returns The immutable source/input/repository identity for the root receipt.
+ */
 export function validateHostedPayload(payload: WorkerWorkflowPayload): string {
   const state = payload.hostedRuntime;
   if (
@@ -67,7 +79,8 @@ export function validateHostedPayload(payload: WorkerWorkflowPayload): string {
   const authority = payload.repository;
   if (
     authority &&
-    (authority.runId !== payload.runId ||
+    (!['github', 'gitlab'].includes(authority.repository.host) ||
+      authority.runId !== payload.runId ||
       authority.workspaceId !== payload.workspaceId ||
       !payload.providerCredential ||
       !Number.isSafeInteger(authority.repositoryId) ||
@@ -75,7 +88,8 @@ export function validateHostedPayload(payload: WorkerWorkflowPayload): string {
       !/^[a-f0-9]{40}$/.test(authority.repository.baseSha) ||
       !/^relayflow\/[A-Za-z0-9_./-]+$/.test(authority.repository.branch) ||
       authority.repository.branch.includes('..') ||
-      !/^[A-Za-z0-9_-]+(?:[./-][A-Za-z0-9_-]+)*$/.test(authority.repository.owner) ||
+      authority.repository.owner.length > 240 ||
+      !/^[A-Za-z0-9_-]+(?:[./][A-Za-z0-9_-]+)*$/.test(authority.repository.owner) ||
       !/^[A-Za-z0-9_.-]+$/.test(authority.repository.repo) ||
       ['.', '..'].includes(authority.repository.repo))
   )
@@ -103,53 +117,6 @@ export function validateHostedPayload(payload: WorkerWorkflowPayload): string {
     .digest('hex');
 }
 
-/** Captures machine output privately; provider tokens and CLI diagnostics never enter a public status. */
-export async function runHostedCommand(input: {
-  command: string;
-  args: string[];
-  cwd: string;
-  env: NodeJS.ProcessEnv;
-  signal: AbortSignal;
-  deps: CloudWorkerDependencies;
-}) {
-  return new Promise<{ code: number; stdout: string }>((resolve, reject) => {
-    if (input.signal.aborted) return reject(new Error('hosted_execution_cancelled'));
-    const child = input.deps.spawnProcess(input.command, input.args, {
-      cwd: input.cwd,
-      env: input.env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let output = '';
-    let bytes = 0;
-    let error: Error | undefined;
-    let killTimer: ReturnType<typeof setTimeout> | undefined;
-    const stop = () => {
-      child.kill('SIGTERM');
-      killTimer = setTimeout(() => child.kill('SIGKILL'), 5000);
-      killTimer.unref();
-    };
-    input.signal.addEventListener('abort', stop, { once: true });
-    child.stdout?.on('data', (chunk) => {
-      bytes += chunk.length;
-      if (bytes > 8 * 1024 * 1024) {
-        error = new Error('hosted_report_too_large');
-        stop();
-      } else output += String(chunk);
-    });
-    // Drain stderr, but do not forward arbitrary source output or credentials.
-    child.stderr?.on('data', () => undefined);
-    child.once('error', (value) => {
-      error = value;
-    });
-    child.once('close', (code) => {
-      input.signal.removeEventListener('abort', stop);
-      if (killTimer) clearTimeout(killTimer);
-      if (error || input.signal.aborted) reject(error ?? new Error('hosted_execution_cancelled'));
-      else resolve({ code: code ?? 1, stdout: output });
-    });
-  });
-}
-
 function parseReport(text: string): Report {
   let parsed: unknown;
   try {
@@ -163,6 +130,12 @@ function parseReport(text: string): Report {
   return report as Report;
 }
 
+/**
+ * Execute or continue a self-hosted assignment against its original private journal.
+ * @param deps - Worker filesystem, provider HTTP and process dependencies.
+ * @param options - Whether the SDK should host a local agent.
+ * @returns An assignment executor with bound receipts and credential cleanup.
+ */
 export function createHostedAssignmentRunner(
   deps: CloudWorkerDependencies,
   options: { localAgent?: boolean } = {}
@@ -182,24 +155,127 @@ export function createHostedAssignmentRunner(
       const receiptPath = path.join(root, 'receipt.json');
       let receipt: Receipt | undefined;
       try {
-        receipt = JSON.parse(await readFile(receiptPath, 'utf8')) as Receipt;
+        const parsed = record(JSON.parse(await readFile(receiptPath, 'utf8')));
+        if (
+          typeof parsed.identity !== 'string' ||
+          !['prepared', 'running', 'settled'].includes(String(parsed.phase)) ||
+          (parsed.phase === 'settled' && !parsed.report) ||
+          (parsed.phase !== 'settled' && parsed.report) ||
+          (parsed.loginFiles !== undefined &&
+            (!Array.isArray(parsed.loginFiles) ||
+              !parsed.loginFiles.every((v) => {
+                const f = record(v);
+                return (
+                  typeof f.credentialId === 'string' &&
+                  /^[A-Za-z0-9_-]{1,128}$/.test(f.credentialId) &&
+                  ['codex', 'grok'].includes(String(f.cli)) &&
+                  f.name === `.${f.cli}/auth.json`
+                );
+              })))
+        )
+          throw new Error('hosted_receipt_invalid');
+        if (parsed.answer !== undefined) {
+          const answer = record(parsed.answer);
+          if (
+            typeof answer.waitId !== 'string' ||
+            !/^human-[1-9]\d*$/.test(answer.waitId) ||
+            typeof answer.answer !== 'boolean' ||
+            typeof answer.answeredBy !== 'string' ||
+            !/^slack:[UW][A-Z0-9]{6,}$/.test(answer.answeredBy)
+          )
+            throw new Error('hosted_receipt_invalid');
+        }
+        if (parsed.report) parseReport(JSON.stringify(parsed.report));
+        if (
+          parsed.loginWriteBackFailed !== undefined &&
+          (!Array.isArray(parsed.loginWriteBackFailed) ||
+            !parsed.loginWriteBackFailed.every((v) => ['codex', 'grok'].includes(String(v))))
+        )
+          throw new Error('hosted_receipt_invalid');
+        receipt = parsed as Receipt;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
       if (receipt && receipt.identity !== identity) throw new Error('hosted_journal_binding_changed');
+      if (
+        (!receipt || receipt.phase === 'prepared') &&
+        (
+          await readdir(path.join(root, 'journal')).catch((e: NodeJS.ErrnoException) => {
+            if (e.code === 'ENOENT') return [];
+            throw e;
+          })
+        ).length
+      )
+        throw new Error('hosted_journal_receipt_missing');
       if (!receipt && state.engineRunId) throw new Error('hosted_journal_unavailable');
-      if (receipt?.phase === 'running') throw new Error('hosted_execution_outcome_unconfirmed');
-      // A terminal receipt repairs a lost terminal callback without replaying effects.
+      const cleanupSecrets = async () => {
+        const temporaryTokens = (await readdir(root)).filter((name) =>
+          /^repository-token\.\d+(?:\.[a-f0-9-]{36})?\.tmp$/.test(name)
+        );
+        const failures = await Promise.allSettled([
+          ...temporaryTokens.map((name) => rm(path.join(root, name), { force: true })),
+          rm(path.join(root, 'repository-token'), { force: true }),
+          rm(path.join(root, 'gh'), { recursive: true, force: true }),
+          removeLoginHome(cliLoginHome(root)),
+        ]);
+        if (failures.some((v) => v.status === 'rejected')) throw new Error('hosted_secret_cleanup_failed');
+      };
+      const recoverLogins = async () => {
+        if (!receipt?.loginFiles?.length || !payload.cliCredentials) return [] as string[];
+        const home = cliLoginHome(root);
+        if (
+          !receipt.loginFiles.every((file) =>
+            payload.cliCredentials?.credentials?.some(
+              (offered) => offered.credentialId === file.credentialId && offered.cli === file.cli
+            )
+          )
+        )
+          throw new Error('hosted_login_receipt_binding_changed');
+        const written = await writeBackCliCredentials({
+          worker,
+          credentials: payload.cliCredentials,
+          materialized: {
+            home,
+            env: {},
+            files: receipt.loginFiles.map((file) => ({
+              credentialId: file.credentialId,
+              cli: file.cli,
+              filePath: path.join(home, file.name),
+              original: '',
+            })),
+          },
+          fetchImpl: deps.fetchImpl,
+          log: deps.log,
+        }).catch(() => ({ written: 0, failed: receipt!.loginFiles! }));
+        return written.failed.map((file) => file.cli);
+      };
+      if (receipt?.phase === 'running') {
+        try {
+          await recoverLogins();
+        } finally {
+          await cleanupSecrets();
+        }
+        throw new Error('hosted_execution_outcome_unconfirmed');
+      }
+      // A settled receipt repairs a lost callback without replaying effects.
       if (
         receipt?.report &&
         (!state.answer || JSON.stringify(receipt.answer) === JSON.stringify(state.answer))
       ) {
-        // A crash after the receipt write may have interrupted the original
-        // finally block. Reusing the receipt still completes secret cleanup.
-        await rm(path.join(root, 'repository-token'), { force: true });
-        await rm(path.join(root, 'gh'), { recursive: true, force: true });
-        await removeLoginHome(cliLoginHome(root));
-        return outcome(receipt.report);
+        if (state.engineRunId && receipt.report.runId !== state.engineRunId)
+          throw new Error('hosted_engine_run_changed');
+        const result = outcome(receipt.report);
+        try {
+          const failed = [...new Set([...(receipt.loginWriteBackFailed ?? []), ...(await recoverLogins())])];
+          if (failed.length) {
+            warning(result, failed);
+            receipt.loginWriteBackFailed = failed;
+          }
+          await privateFile(receiptPath, JSON.stringify(receipt));
+        } finally {
+          await cleanupSecrets();
+        }
+        return result;
       }
       if (!receipt)
         await privateFile(receiptPath, JSON.stringify({ identity, phase: 'prepared' } satisfies Receipt));
@@ -209,9 +285,13 @@ export function createHostedAssignmentRunner(
       const dataDir = path.join(root, 'journal');
       let repositoryRemote = receipt?.repositoryRemote;
       let materialized: MaterializedCliCredentials | null = null;
+      let settledOutcome: ReturnType<typeof outcome> | undefined;
+      let settledReceipt: Receipt | undefined;
+      let loginFiles: Receipt['loginFiles'];
       let refreshTimer: ReturnType<typeof setInterval> | undefined;
       const refreshAbort = new AbortController();
       let refreshing: Promise<void> | undefined;
+      let stopDaemon: (() => Promise<void>) | undefined;
       try {
         if (payload.cliCredentials)
           materialized = await materializeCliCredentials({
@@ -222,6 +302,11 @@ export function createHostedAssignmentRunner(
             signal,
             log: deps.log,
           });
+        loginFiles = materialized?.files.map((f) => ({
+          credentialId: f.credentialId,
+          cli: f.cli,
+          name: path.relative(materialized!.home, f.filePath),
+        }));
         const env = buildWorkerRuntimeEnv(payload, deps, materialized?.env);
         let cwd = root;
         if (payload.repository) {
@@ -229,7 +314,7 @@ export function createHostedAssignmentRunner(
           for (const key of Object.keys(env))
             if (
               /^(?:GIT_|GH_|GITHUB_|GITLAB_|WORKFORCE_INTEGRATION_(?:GITHUB|GITLAB)_|LD_|DYLD_|BASH_ENV$|ENV$)|(?:^|_)PROXY$/.test(
-                key
+                key.toUpperCase()
               )
             )
               delete env[key];
@@ -302,7 +387,10 @@ export function createHostedAssignmentRunner(
             if (!refreshing)
               refreshing = refresh('refresh')
                 .catch(async () => {
-                  await rm(tokenFile, { force: true });
+                  await Promise.all([
+                    rm(tokenFile, { force: true }),
+                    rm(path.join(root, 'gh'), { recursive: true, force: true }),
+                  ]);
                 })
                 .finally(() => {
                   refreshing = undefined;
@@ -371,11 +459,12 @@ export function createHostedAssignmentRunner(
             env.RELAYFLOW_V2_GITLAB_PROXY_URL = remote;
           }
         }
+        stopDaemon = await startHostedJournalDaemon({ dataDir, cwd, env, signal, deps });
         const invoke = async (args: string[]) => {
           const command = resolveAgentRelayCliChildCommand({
             execPath: process.execPath,
             cliEntrypoint: deps.resolveAgentRelayCliEntrypoint(),
-            args,
+            args: [...args, '--no-spawn'],
             cwd: root,
           });
           return runHostedCommand({ command: command.command, args: command.args, cwd, env, signal, deps });
@@ -411,15 +500,6 @@ export function createHostedAssignmentRunner(
               throw new Error('hosted_answer_not_recorded');
           }
         }
-        await privateFile(
-          receiptPath,
-          JSON.stringify({
-            identity,
-            phase: 'running',
-            answer: state.answer,
-            repositoryRemote,
-          } satisfies Receipt)
-        );
         let args: string[];
         if (state.engineRunId)
           args = [
@@ -445,6 +525,16 @@ export function createHostedAssignmentRunner(
             ...(options.localAgent ? ['--local-agent'] : []),
           ];
         }
+        await privateFile(
+          receiptPath,
+          JSON.stringify({
+            identity,
+            phase: 'running',
+            answer: state.answer,
+            repositoryRemote,
+            loginFiles,
+          } satisfies Receipt)
+        );
         const result = await invoke(args);
         const report = parseReport(result.stdout);
         if (state.engineRunId && report.runId !== state.engineRunId)
@@ -455,33 +545,52 @@ export function createHostedAssignmentRunner(
           !(report.status === 'failed' && typeof report.completionReason === 'string')
         )
           throw new Error('hosted_workflow_failed');
-        await privateFile(
-          receiptPath,
-          JSON.stringify({
-            identity,
-            phase: 'settled',
-            report,
-            answer: state.answer,
-            repositoryRemote,
-          } satisfies Receipt)
-        );
-        return outcome(report);
+        settledOutcome = outcome(report);
+        settledReceipt = {
+          identity,
+          phase: 'settled',
+          report,
+          loginFiles,
+          answer: state.answer,
+          repositoryRemote,
+        };
+        await privateFile(receiptPath, JSON.stringify(settledReceipt));
+        return settledOutcome;
       } finally {
         if (refreshTimer) clearInterval(refreshTimer);
         refreshAbort.abort();
         await refreshing;
-        if (payload.cliCredentials && materialized) {
-          await writeBackCliCredentials({
-            worker,
-            credentials: payload.cliCredentials,
-            materialized,
-            fetchImpl: deps.fetchImpl,
-            log: deps.log,
-          }).catch(() => undefined);
-          await removeLoginHome(materialized.home);
+        try {
+          await stopDaemon?.();
+        } finally {
+          try {
+            if (payload.cliCredentials && materialized) {
+              const written = await writeBackCliCredentials({
+                worker,
+                credentials: payload.cliCredentials,
+                materialized,
+                fetchImpl: deps.fetchImpl,
+                log: deps.log,
+              }).catch(() => ({ written: 0, failed: materialized!.files }));
+              if (written.failed.length && settledOutcome) {
+                warning(
+                  settledOutcome,
+                  written.failed.map((f) => f.cli)
+                );
+                if (settledReceipt) {
+                  settledReceipt.loginWriteBackFailed = written.failed.map((f) => f.cli);
+                  await privateFile(receiptPath, JSON.stringify(settledReceipt));
+                }
+              }
+            }
+          } finally {
+            await cleanupSecrets();
+          }
         }
-        await rm(path.join(root, 'repository-token'), { force: true });
-        await rm(path.join(root, 'gh'), { recursive: true, force: true });
+      }
+      function warning(result: ReturnType<typeof outcome>, names: string[]) {
+        result.result.cliLoginWriteBackFailed = [...new Set(names)];
+        result.summary += ` The refreshed ${result.result.cliLoginWriteBackFailed.join(', ')} login could not be stored; sign in again if the next run fails.`;
       }
       function outcome(report: Report) {
         const wait = report.humanWait;
@@ -510,7 +619,12 @@ export function createHostedAssignmentRunner(
             : failed
               ? 'Workflow failed.'
               : 'Workflow completed.',
-          result: { engineRunId: report.runId, completionReason, ...(wait ? { humanWait: wait } : {}) },
+          result: {
+            engineRunId: report.runId,
+            completionReason,
+            ...(wait ? { humanWait: wait } : {}),
+            ...({} as { cliLoginWriteBackFailed?: string[] }),
+          },
         };
       }
     } finally {
