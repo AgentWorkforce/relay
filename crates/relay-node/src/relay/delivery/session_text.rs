@@ -327,7 +327,13 @@ impl Core {
                 InjectOutcome::Refused("Native owner input is unsupported for this session.".into())
             };
         }
-        if matches!(source, InputSource::Peer | InputSource::Leader) {
+        // The provider already owns an accepted peer inbox handoff. A later
+        // native route cannot reclassify it or block its completion check.
+        let accepted_peer_handoff = registration.target.kind
+            == crate::relay::store::SessionKind::Codex
+            && registration.spawn.is_none()
+            && self.peer_handoff_selected(delivery);
+        if matches!(source, InputSource::Peer | InputSource::Leader) && !accepted_peer_handoff {
             if let Some(outcome) = self
                 .native_continuation_peer_guard(registration, delivery)
                 .await

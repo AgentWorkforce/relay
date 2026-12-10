@@ -11,7 +11,10 @@ use crate::relay::spawn::launch::{
 use crate::relay::store::{CloudWorkspace, SessionKind, Target};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::Duration;
 
 #[path = "../../../../tests/support/fake_relaycast.rs"]
@@ -51,10 +54,16 @@ impl CloudAccess for SignedIn {
     }
 }
 
-struct Managed;
+#[derive(Default)]
+struct Managed {
+    codex_app_host: AtomicBool,
+}
 impl SessionDirectory for Managed {
     fn sessions(&self) -> Vec<DiscoveredSession> {
         vec![]
+    }
+    fn codex_app_host_owns_input(&self, target: &Target) -> Option<bool> {
+        (target.kind == SessionKind::Codex).then(|| self.codex_app_host.load(Ordering::SeqCst))
     }
     fn managed_authority(&self, target: &Target) -> Option<ManagedAuthority> {
         (target.kind == SessionKind::OpenCode).then(|| ManagedAuthority {
@@ -70,6 +79,8 @@ struct Routes {
     owner: Mutex<Vec<String>>,
     requester: Mutex<Vec<String>>,
     peer: Mutex<Vec<String>>,
+    accept_peer: AtomicBool,
+    observe_peer: AtomicBool,
 }
 impl Injector for Routes {
     fn reply_hint(
@@ -87,8 +98,17 @@ impl Injector for Routes {
         })
     }
     fn inject(&self, _: &Target, _: &str, text: &str) -> InjectOutcome {
+        if self.observe_peer.load(Ordering::SeqCst)
+            && self.peer.lock().unwrap().iter().any(|held| held == text)
+        {
+            return InjectOutcome::Delivered;
+        }
         self.peer.lock().unwrap().push(text.into());
-        InjectOutcome::Delivered
+        if self.accept_peer.load(Ordering::SeqCst) {
+            InjectOutcome::Accepted("Queued in the Codex inbox".into())
+        } else {
+            InjectOutcome::Delivered
+        }
     }
     fn final_answer(&self, _: &Target, _: &str) -> Option<String> {
         None
@@ -157,6 +177,7 @@ struct Fixture {
     _server: fake_relaycast::FakeRelaycast,
     core: Arc<Core>,
     routes: Arc<Routes>,
+    sessions: Arc<Managed>,
     registration: Registration,
     requester: Delivery,
     owner: Delivery,
@@ -168,6 +189,7 @@ async fn fixture(kind: SessionKind, mobile: bool) -> Fixture {
     let child = server.seed_agent("child", "agent", json!({}));
     let home = tempfile::tempdir().unwrap();
     let routes = Arc::new(Routes::default());
+    let sessions = Arc::new(Managed::default());
     let config = Config {
         paths: crate::relay::paths::CorePaths::for_socket(home.path().join("core.sock")).unwrap(),
         home: home.path().into(),
@@ -186,7 +208,7 @@ async fn fixture(kind: SessionKind, mobile: bool) -> Fixture {
                 base: server.base_url.clone(),
                 owner: owner.id.clone(),
             }),
-            sessions: Arc::new(Managed),
+            sessions: sessions.clone(),
             injector: routes.clone(),
             spawner: routes.clone(),
             ..Plugins::default()
@@ -252,10 +274,154 @@ async fn fixture(kind: SessionKind, mobile: bool) -> Fixture {
         _server: server,
         core,
         routes,
+        sessions,
         registration,
         requester: make("requester", requester.id),
         owner: make("owner", owner.id),
     }
+}
+
+#[tokio::test]
+async fn codex_app_host_uses_peer_inbox_before_native_selection() {
+    let mut f = fixture(SessionKind::Codex, true).await;
+    f.sessions.codex_app_host.store(true, Ordering::SeqCst);
+    // This is a person's existing ChatGPT-hosted Codex chat, not a spawn.
+    f.registration.spawn = None;
+
+    let (text, _, source) = f
+        .core
+        .session_text(&f.registration, (&f.owner, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Peer);
+    assert!(!f.core.native_input_selected(&f.registration, &f.owner));
+    assert_eq!(
+        f.core
+            .deliver_session_text(&f.registration, &f.owner, text, source)
+            .await,
+        InjectOutcome::Delivered
+    );
+    assert_eq!(f.routes.peer.lock().unwrap().len(), 1);
+    assert!(f.routes.owner.lock().unwrap().is_empty());
+
+    // An older choice stays native even if the app host is recognized later.
+    let pinned = again(&f.owner, "previous-native");
+    assert!(f.core.pin_native_input(&f.registration, &pinned));
+    let (_, _, source) = f
+        .core
+        .session_text(&f.registration, (&pinned, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Owner);
+}
+
+#[tokio::test]
+async fn accepted_codex_inbox_handoff_stays_peer_on_retry() {
+    let mut f = fixture(SessionKind::Codex, true).await;
+    f.sessions.codex_app_host.store(true, Ordering::SeqCst);
+    f.routes.accept_peer.store(true, Ordering::SeqCst);
+    f.registration.spawn = None;
+    let (text, _, source) = f
+        .core
+        .session_text(&f.registration, (&f.owner, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Peer);
+    let outcome = f
+        .core
+        .deliver_session_text(&f.registration, &f.owner, text, source)
+        .await;
+    assert!(matches!(outcome, InjectOutcome::Accepted(_)));
+    f.core.keep_waiting(&f.registration, &f.owner, &outcome);
+
+    // A later pass no longer recognizes the app window and native input is
+    // disabled, but the earlier accepted peer handoff still owns the retry.
+    f.sessions.codex_app_host.store(false, Ordering::SeqCst);
+    f.core
+        .store
+        .update(|store| store.mobile_native_continuation = Some(false))
+        .unwrap();
+    let (_, _, source) = f
+        .core
+        .session_text(&f.registration, (&f.owner, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Peer);
+    assert!(!f.core.native_input_selected(&f.registration, &f.owner));
+    assert!(f.core.delivery_handed_over(&f.owner.id));
+    assert!(f.routes.owner.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn accepted_codex_peer_handoff_ignores_later_native_guard_without_reinjection() {
+    let mut f = fixture(SessionKind::Codex, true).await;
+    f.sessions.codex_app_host.store(true, Ordering::SeqCst);
+    f.routes.accept_peer.store(true, Ordering::SeqCst);
+    f.registration.spawn = None;
+    f.core
+        .store
+        .update(|store| {
+            store
+                .registrations
+                .iter_mut()
+                .find(|entry| entry.agent_id == f.registration.agent_id)
+                .unwrap()
+                .spawn = None;
+        })
+        .unwrap();
+
+    let (text, _, source) = f
+        .core
+        .session_text(&f.registration, (&f.owner, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Peer);
+    let outcome = f
+        .core
+        .deliver_session_text(&f.registration, &f.owner, text, source)
+        .await;
+    assert!(matches!(outcome, InjectOutcome::Accepted(_)));
+    f.core.keep_waiting(&f.registration, &f.owner, &outcome);
+    assert!(f.core.delivery_handed_over(&f.owner.id));
+    assert_eq!(f.routes.peer.lock().unwrap().len(), 1);
+
+    // A native owner route appears before the retry, while mobile native
+    // continuation remains on. The prior peer route has already accepted
+    // this exact message and must be observed instead of guarded or resent.
+    f.core
+        .store
+        .update(|store| {
+            store
+                .registrations
+                .iter_mut()
+                .find(|entry| entry.agent_id == f.registration.agent_id)
+                .unwrap()
+                .spawn
+                .as_mut()
+                .unwrap()
+                .taken_over_at = Some("2026-11-12T00:00:00Z".into());
+        })
+        .unwrap();
+    f.sessions.codex_app_host.store(false, Ordering::SeqCst);
+    assert!(f.core.native_continuation_capable(&f.registration).await);
+    assert!(matches!(
+        f.core
+            .native_continuation_peer_guard(&f.registration, &f.owner)
+            .await,
+        Some(InjectOutcome::Waiting(_))
+    ));
+    f.routes.observe_peer.store(true, Ordering::SeqCst);
+    let (text, _, source) = f
+        .core
+        .session_text(&f.registration, (&f.owner, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Peer);
+    assert_eq!(
+        f.core
+            .deliver_session_text(&f.registration, &f.owner, text, source)
+            .await,
+        InjectOutcome::Delivered
+    );
+    assert!(f.core.delivery_handed_over(&f.owner.id));
+    assert_eq!(f.routes.peer.lock().unwrap().len(), 1);
+    assert!(f.routes.owner.lock().unwrap().is_empty());
+    assert!(!f.core.native_input_selected(&f.registration, &f.owner));
 }
 
 async fn deliver(f: &Fixture, delivery: &Delivery) -> (InputSource, String) {
