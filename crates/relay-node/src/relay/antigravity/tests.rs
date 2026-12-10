@@ -1091,6 +1091,104 @@ fn unregistered_stop_signals_no_wait_and_stale_fence_does_not_strand_offers() {
 }
 
 #[test]
+fn stop_hook_exiting_while_claim_lock_waits_leaves_message_for_next_turn() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    use crate::relay::codex::turn_hook::Claimed;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, ls_pid) = setup_fake_antigravity(home.path(), &[SID_A]);
+    let helper = home.path().join("agent-relay-probe");
+    std::fs::write(&helper, b"bin").unwrap();
+    AntigravitySettings::new(&config, helper.clone())
+        .set_enabled(true)
+        .unwrap();
+    table
+        .trusted_relay_helpers
+        .lock()
+        .unwrap()
+        .insert(helper.clone());
+    let hook = FakeProcess {
+        parent: hook_launcher(proof::PLATFORM, &config, &table, ls_pid, "stop"),
+        uid: 501,
+        start: 40,
+        executable: Some(helper),
+        arguments: vec![
+            "agent-relay-probe".into(),
+            "antigravity-hook".into(),
+            "--event".into(),
+            "stop".into(),
+        ],
+        cwd: Some(config.config_dir.clone()),
+        ..Default::default()
+    };
+    table.insert(200, hook.clone());
+    let binding = "agent-1:100";
+    let msg_ref = crate::relay::delivery::policy::MessageRef::of("msg-late-claim");
+    let text = format!("[via Agent Relay ref {msg_ref}]\nStill queued");
+    let _ = send(
+        &config,
+        &table,
+        501,
+        SID_A,
+        binding,
+        "msg-late-claim",
+        &text,
+    );
+    let payload = json!({
+        "conversationId": SID_A,
+        "relayEvent": "stop",
+        "terminationReason": "NO_TOOL_CALL",
+        "relayBinding": binding,
+    });
+
+    // The server has authenticated the first hook but stalls waiting for the
+    // journal lock. Its client times out and exits before the claim can commit.
+    let lock = crate::platform::fs::lock_exclusive_migrating_legacy(
+        &config.state().join("claims.json").with_extension("lock"),
+    )
+    .unwrap();
+    let checks = AtomicUsize::new(0);
+    let (ready, reached) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            hook_answer(&config, &table, 501, 200, &payload, &|| {
+                if checks.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ready.send(()).unwrap();
+                }
+                true
+            })
+        });
+        reached.recv_timeout(Duration::from_secs(2)).unwrap();
+        table.remove(200);
+        drop(lock);
+        assert!(first.join().unwrap().is_some());
+    });
+    let claim_id = format!("{SID_A}:msg-late-claim");
+    assert_eq!(config.inbox.claimed(&claim_id), Claimed::Offered);
+
+    let mut next = hook;
+    next.start = 41;
+    table.insert(201, next);
+    let mut expired = payload.clone();
+    expired["relayClaimDeadlineMs"] = json!(0);
+    let timed_out = hook_answer(&config, &table, 501, 201, &expired, &|| true).unwrap();
+    assert!(timed_out.get("decision").is_none());
+    assert_eq!(config.inbox.claimed(&claim_id), Claimed::Offered);
+    let answer = hook_answer(&config, &table, 501, 201, &payload, &|| true).unwrap();
+    assert_eq!(answer["decision"], "continue");
+    assert!(answer["reason"].as_str().unwrap().contains("Still queued"));
+    assert!(matches!(
+        config.inbox.claimed(&claim_id),
+        Claimed::Hook { .. }
+    ));
+    let duplicate = hook_answer(&config, &table, 501, 201, &payload, &|| true).unwrap();
+    assert!(duplicate.get("decision").is_none());
+}
+
+#[test]
 fn receipts_match_exact_refs_ignore_tool_steps_and_respect_turn_boundaries() {
     let home = tempfile::tempdir().unwrap();
     let config = AntigravityConfig::from_env(&|_| None, home.path());
@@ -1653,11 +1751,22 @@ fn settings_extension_refresh_and_legacy_dev_cleanup() {
         .unwrap();
     assert!(prod.enabled());
 
-    // Refresh updates an already-installed entry to a new helper path.
+    // An upgrade replaces both the old hour-long Stop timeout and helper.
+    let mut old_prod: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(cfg.hooks_file()).unwrap()).unwrap();
+    old_prod["agent-relay"]["Stop"][0]["timeout"] = json!(3600);
+    std::fs::write(
+        cfg.hooks_file(),
+        serde_json::to_vec_pretty(&old_prod).unwrap(),
+    )
+    .unwrap();
     let updated = AntigravitySettings::new(&cfg, helper_at("new-helper"));
     assert!(!updated.enabled());
     updated.refresh().unwrap();
     assert!(updated.enabled());
+    let refreshed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(cfg.hooks_file()).unwrap()).unwrap();
+    assert_eq!(refreshed["agent-relay"]["Stop"][0]["timeout"], json!(10));
 
     // Add a legacy owned `"agent-relay-dev"` entry beside `"agent-relay"` and
     // verify disabling cleans up both while preserving user entries.
@@ -1692,6 +1801,27 @@ fn settings_extension_refresh_and_legacy_dev_cleanup() {
     assert!(after.get("user-hook").is_some());
     updated.refresh().unwrap();
     assert!(!updated.enabled());
+
+    // The shorter Dev-shaped entry is also recognized and removed.
+    let mut shorter_dev = after.clone();
+    shorter_dev.as_object_mut().unwrap().insert(
+        "agent-relay-dev".into(),
+        json!({
+            "SessionStart": [{"type": "command", "command": dev("start"), "timeout": 20}],
+            "PreInvocation": [{"type": "command", "command": dev("pre"), "timeout": 10}],
+            "PostInvocation": [{"type": "command", "command": dev("post"), "timeout": 10}],
+            "Stop": [{"type": "command", "command": dev("stop"), "timeout": 10}],
+        }),
+    );
+    std::fs::write(
+        cfg.hooks_file(),
+        serde_json::to_vec_pretty(&shorter_dev).unwrap(),
+    )
+    .unwrap();
+    updated.set_enabled(false).unwrap();
+    let shortened_removed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(cfg.hooks_file()).unwrap()).unwrap();
+    assert!(shortened_removed.get("agent-relay-dev").is_none());
 
     // A user-edited or unrelated `"agent-relay-dev"` entry must be left untouched.
     let mut custom = after;
