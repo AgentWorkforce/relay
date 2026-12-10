@@ -745,6 +745,7 @@ it('removes its temporary file when atomic workflow publication fails', async ()
 it('attempts both provider cleanups even when login cleanup fails', async () => {
   const f = await fixture();
   await mkdir(f.stateRoot, { recursive: true });
+  await mkdir(cliLoginHome(f.stateRoot), { recursive: true });
   await writeFile(
     path.join(f.stateRoot, 'receipt.json'),
     JSON.stringify({

@@ -15,6 +15,7 @@ import { prepareWorkerAuthoredRuntime } from './cloud-worker-authored-runtime.js
 import { resolveAgentRelayCliChildCommand } from './agent-relay-cli-reentry.js';
 import {
   cliLoginHome,
+  hasBoundCliLogin,
   materializeCliCredentials,
   removeLoginHome,
   writeBackCliCredentials,
@@ -262,13 +263,8 @@ export function createHostedAssignmentRunner(
         const home = cliLoginHome(root);
         const pending: NonNullable<Receipt['loginFiles']> = [];
         for (const file of receipt.loginFiles) {
-          const status = await lstat(path.join(home, file.name)).catch((error: NodeJS.ErrnoException) => {
-            if (error.code === 'ENOENT') return undefined;
-            throw error;
-          });
-          if (!status) continue;
-          if (!status.isFile() || status.isSymbolicLink())
-            throw new Error('hosted_login_receipt_binding_changed');
+          if (!(await hasBoundCliLogin(home, { cli: file.cli, filePath: path.join(home, file.name) })))
+            continue;
           pending.push(file);
         }
         if (!pending.length) return [] as string[];

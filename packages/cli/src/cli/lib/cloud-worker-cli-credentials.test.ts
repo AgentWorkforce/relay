@@ -225,7 +225,7 @@ describe('cloud worker CLI logins', () => {
         materialized,
         fetchImpl: cp.fetchImpl,
       });
-      expect(outcome).toEqual({ written: 1, failed: [] });
+      expect(outcome).toEqual({ written: 1, failed: posix ? [{ credentialId: 'c-grok', cli: 'grok' }] : [] });
       const puts = cp.calls.filter((call) => call.method === 'PUT');
       expect(puts).toHaveLength(1);
       expect(puts[0]!.url).toBe(

@@ -82,13 +82,24 @@ operator CLI or permission to alter the journal. A running/ambiguous journal
 still requires separate outcome reconciliation; do not turn it into settled.
 
 Terminal callbacks have one send in flight per run. Only a failed first send
-enters the heartbeat retry queue. Shutdown aborts active retries and starts no new retries. The first committed
-terminal report retains its normal 30-second deadline until shutdown starts,
-then receives at most three additional seconds (or three seconds from its
-start if shutdown was already requested), so SIGTERM does not discard a reachable parked outcome. A one-shot worker makes bounded retries of the exact saved report;
-if those fail, it exits nonzero with `worker_terminal_report_unconfirmed`, not
-with a fabricated failed workflow result. The journal receipt remains available
-for operator recovery.
+enters the heartbeat retry queue. Persistent workers use a normal 30-second
+first-send deadline; shutdown then permits at most three additional seconds,
+or three seconds from request start when shutdown was already requested.
+One-shot workers instead bound their initial terminal send to three seconds
+and make bounded retries of the exact saved report. Shutdown aborts active
+retries and starts no new retries. Exhausted one-shot delivery exits nonzero
+with `worker_terminal_report_unconfirmed`, without fabricating a failed
+workflow result. The journal receipt remains available for operator recovery.
+
+Login reads bind the credential ID, CLI and canonical layout. They validate the
+private home and every component under the configured canonical state anchor,
+reject symlinks/hard links and traversal, open a bounded no-follow regular-file
+descriptor and revalidate identities after reading. Missing files are distinct
+from unsafe paths. Cleanup validates the private parent before removal and refuses observed
+symlinked ancestors rather than traversing them. Configured
+root aliases and benign system aliases remain valid. These are static
+confinement and descriptor/revalidation checks, not an atomic cross-platform
+`openat` walk; concurrent hostile ancestor swaps still require OS sandboxing.
 
 `f.human` questions are delivered by the control plane. Authorized Slack answers
 arrive as bound continuation assignments. The worker uses the published SDK's
