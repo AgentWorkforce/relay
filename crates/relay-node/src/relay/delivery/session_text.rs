@@ -384,7 +384,7 @@ impl Core {
             } else {
                 DeliveryRoute::of(&routed).native(native)
             };
-            if let Some(authority) = &authority {
+            let outcome = if let Some(authority) = &authority {
                 let admit = crate::relay::inject::CheckedAdmission(|| {
                     authority
                         .check(&core, &held)
@@ -393,7 +393,9 @@ impl Core {
                 spawner.deliver_registered_checked(&*injector, &registered, &route, &text, &admit)
             } else {
                 spawner.deliver_registered(&*injector, &registered, &route, &text)
-            }
+            };
+            core.record_devin_offer(&held, &routed, &text, &outcome);
+            outcome
         })
         .await
         .unwrap_or_else(|_| InjectOutcome::InDoubt("the injection stopped unexpectedly".into()))

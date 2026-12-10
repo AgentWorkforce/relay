@@ -24,6 +24,7 @@ impl Core {
     /// nor waiting any more.
     pub(super) fn settled(&self, id: &str) {
         let mut state = self.delivery.lock().unwrap_or_else(PoisonError::into_inner);
+        state.devin_offers.settled(id);
         state.retries.remove(id);
         state.acknowledged.remove(id);
         state.waiting.remove(id);
@@ -39,6 +40,7 @@ impl Core {
             .retries
             .retain(|id, retry| retry.agent != agent || queued.contains(id.as_str()));
         if whole {
+            state.devin_offers.keep_queued(agent, queued);
             state
                 .waiting
                 .retain(|id, waited| waited.agent != agent || queued.contains(id.as_str()));

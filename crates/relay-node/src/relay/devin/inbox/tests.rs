@@ -504,6 +504,10 @@ fn windows_existing_claim_is_never_overwritten() {
         .unwrap()
         .unwrap();
     let before = std::fs::read(&claim.path).unwrap();
+    assert_eq!(
+        create_claim_file(&claim.path).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
     stage(&config, MESSAGE, "replacement");
     assert!(claim_exact(
         &config,
@@ -515,4 +519,380 @@ fn windows_existing_claim_is_never_overwritten() {
     .unwrap()
     .is_none());
     assert_eq!(std::fs::read(claim.path).unwrap(), before);
+}
+
+#[test]
+fn bad_staged_files_do_not_strand_earlier_or_starve_later_hook_messages() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let table = processes();
+    let hook = Consumer::Hook {
+        process: table.process(40).unwrap().into(),
+    };
+    let first = stage(&config, "good-first", "first");
+    File::options()
+        .write(true)
+        .open(&first)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+        .unwrap();
+    // More than a batch of bad entries must not starve the valid tail.
+    for n in 0..MAX_BATCH + 1 {
+        let bad = stage(&config, &format!("bad-{n}"), "");
+        File::options()
+            .write(true)
+            .open(&bad)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(2))
+            .unwrap();
+    }
+    stage(&config, "bad-large", &"x".repeat(MAX_TEXT as usize + 1));
+    let last = stage(&config, "good-last", "last");
+    File::options()
+        .write(true)
+        .open(&last)
+        .unwrap()
+        .set_modified(SystemTime::now() + Duration::from_secs(1))
+        .unwrap();
+    let claims = claim_in(&config.inbox(), SESSION, &hook, MAX_BATCH).unwrap();
+    assert_eq!(
+        claims.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+        vec!["first", "last"]
+    );
+    for claim in claims {
+        settle_hook(&claim.path).unwrap();
+        assert_eq!(
+            observe(
+                &config.inbox(),
+                &table,
+                SESSION,
+                &claim.receipt.file,
+                &claim.text
+            ),
+            Some(InjectOutcome::Delivered)
+        );
+    }
+}
+
+#[test]
+fn a_slow_advisory_does_not_expire_a_positively_written_hook_answer() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let table = processes();
+    let hook = Consumer::Hook {
+        process: table.process(40).unwrap().into(),
+    };
+    stage(&config, MESSAGE, TEXT);
+    let claim = claim_in(&config.inbox(), SESSION, &hook, 1)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut record = open_record(&claim.path, false)
+        .and_then(|mut f| read_record(&mut f, SESSION, &message_file(SESSION, MESSAGE)))
+        .unwrap();
+    record.claimed_at_ms = 1;
+    std::fs::write(&claim.path, serde_json::to_vec(&record).unwrap()).unwrap();
+    assert!(matches!(
+        observe_claim(&config, &table, SESSION, MESSAGE, TEXT),
+        Some(InjectOutcome::Accepted(_))
+    ));
+    settle_hook(&claim.path).unwrap();
+    assert_eq!(
+        observe_claim(&config, &table, SESSION, MESSAGE, TEXT),
+        Some(InjectOutcome::Delivered)
+    );
+}
+
+#[test]
+fn a_second_publication_failure_returns_earlier_claims_and_continues_the_batch() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let table = processes();
+    let hook = Consumer::Hook {
+        process: table.process(40).unwrap().into(),
+    };
+    let paths = [
+        stage(&config, "one", "first"),
+        stage(&config, "two", "second"),
+        stage(&config, "three", "third"),
+    ];
+    let mut calls = 0;
+    let claims = claim_using(
+        &config.inbox(),
+        SESSION,
+        &hook,
+        paths.to_vec(),
+        None,
+        MAX_BATCH,
+        &mut |file, record, directory| {
+            calls += 1;
+            if calls == 2 {
+                return Err(io::Error::other("synthetic publication failure"));
+            }
+            publish_record(file, record, directory)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        claims.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+        vec!["first", "third"]
+    );
+    assert!(matches!(
+        observe_claim(&config, &table, SESSION, "two", "second"),
+        Some(InjectOutcome::InDoubt(_))
+    ));
+    for claim in claims {
+        settle_hook(&claim.path).unwrap();
+    }
+    assert_eq!(
+        observe_claim(&config, &table, SESSION, "one", "first"),
+        Some(InjectOutcome::Delivered)
+    );
+}
+
+#[test]
+fn claim_liveness_bypasses_a_stale_process_snapshot() {
+    use crate::relay::process::ProcessSnapshot;
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let table = Arc::new(processes());
+    let snapshot = ProcessSnapshot::with_window(table.clone(), Duration::from_secs(3600));
+    let owner = consumer(&table, "one");
+    assert!(owner.live(&snapshot));
+    // Explicitly warm the view; live() must continue using its uncached table.
+    assert!(snapshot.process(42).is_some());
+    stage(&config, MESSAGE, TEXT);
+    let claim = claim_exact(&config, SESSION, MESSAGE, TEXT, &owner)
+        .unwrap()
+        .unwrap();
+    submitted(&config, &claim.receipt).unwrap();
+    table.insert(
+        42,
+        FakeProcess {
+            uid: crate::relay::peer::current_uid(),
+            parent: 40,
+            start: 999,
+            ..Default::default()
+        },
+    );
+    assert_ne!(snapshot.process(42), table.process(42));
+    assert!(matches!(
+        observe_claim(&config, &snapshot, SESSION, MESSAGE, TEXT),
+        Some(InjectOutcome::InDoubt(_))
+    ));
+}
+
+#[test]
+fn regenerated_reply_hints_preserve_receipts_but_changed_bodies_are_refused() {
+    use crate::relay::delivery::policy::{injected_text, Delivery};
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let table = processes();
+    let mut delivery = Delivery {
+        message_id: MESSAGE.into(),
+        text: Some("original body".into()),
+        ..Default::default()
+    };
+    let old = injected_text(
+        &delivery,
+        "target",
+        false,
+        Some("[reply: old socket command]"),
+    );
+    let new_hint = injected_text(
+        &delivery,
+        "target",
+        false,
+        Some("[reply: new token command]"),
+    );
+    delivery.text = Some("changed body".into());
+    let changed = injected_text(
+        &delivery,
+        "target",
+        false,
+        Some("[reply: new token command]"),
+    );
+    assert_eq!(body_digest(&old), body_digest(&new_hint));
+    assert_ne!(body_digest(&old), body_digest(&changed));
+    let staged = stage(&config, MESSAGE, &old);
+    assert!(staged_body_matches(&staged, &new_hint));
+    assert!(!staged_body_matches(&staged, &changed));
+    let hook = Consumer::Hook {
+        process: table.process(40).unwrap().into(),
+    };
+    let claim = claim_in(&config.inbox(), SESSION, &hook, 1)
+        .unwrap()
+        .pop()
+        .unwrap();
+    settle_hook(&claim.path).unwrap();
+    let _route = route_lock(&config.inbox()).unwrap();
+    assert_eq!(
+        observe_source_locked(
+            &config.inbox(),
+            &table,
+            SESSION,
+            &message_file(SESSION, MESSAGE),
+            &new_hint
+        ),
+        Some(InjectOutcome::Delivered)
+    );
+    assert!(matches!(
+        observe_source_locked(
+            &config.inbox(),
+            &table,
+            SESSION,
+            &message_file(SESSION, MESSAGE),
+            &changed
+        ),
+        Some(InjectOutcome::Refused(_))
+    ));
+    drop(_route);
+    // Private consumers still verify the entire exact original rendered text.
+    assert!(matches!(
+        observe_claim(&config, &table, SESSION, MESSAGE, &new_hint),
+        Some(InjectOutcome::Refused(_))
+    ));
+}
+
+#[test]
+fn source_route_selection_and_claims_share_the_same_lock() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let table = processes();
+    stage(&config, MESSAGE, TEXT);
+    let owner = consumer(&table, "one");
+    let lock = route_lock(&config.inbox()).unwrap();
+    let second = journal_lock_probe(&config.inbox());
+    assert!(private_fs::lock_held(
+        &second.try_lock_exclusive().unwrap_err()
+    ));
+    drop(lock);
+    let claim = claim_exact(&config, SESSION, MESSAGE, TEXT, &owner)
+        .unwrap()
+        .unwrap();
+    let _route = route_lock(&config.inbox()).unwrap();
+    assert!(matches!(
+        observe_source_locked(
+            &config.inbox(),
+            &table,
+            SESSION,
+            &message_file(SESSION, MESSAGE),
+            TEXT
+        ),
+        Some(InjectOutcome::Accepted(_))
+    ));
+    assert!(!config.inbox().join(message_file(SESSION, MESSAGE)).exists());
+    assert!(!claim.text.is_empty());
+}
+fn journal_lock_probe(inbox: &Path) -> File {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(inbox.join(".claim.lock"))
+        .unwrap()
+}
+
+#[test]
+fn an_oversized_backlog_drains_oldest_messages_instead_of_blocking() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    private_dir(&config.inbox()).unwrap();
+    for n in 0..MAX_CLAIMS + 1 {
+        std::fs::write(
+            config
+                .inbox()
+                .join(message_file(SESSION, &format!("mail-{n:05}"))),
+            "valid",
+        )
+        .unwrap();
+    }
+    let hook = Consumer::Hook {
+        process: processes().process(40).unwrap().into(),
+    };
+    let claims = claim_in(&config.inbox(), SESSION, &hook, MAX_BATCH).unwrap();
+    assert_eq!(claims.len(), MAX_BATCH);
+    assert_eq!(
+        std::fs::read_dir(config.inbox())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|e| e == "msg"))
+            .count(),
+        MAX_CLAIMS + 1 - MAX_BATCH
+    );
+}
+
+#[test]
+fn repeated_settlement_never_rewrites_the_durable_terminal_record() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let table = processes();
+    stage(&config, MESSAGE, TEXT);
+    let claim = claim_exact(&config, SESSION, MESSAGE, TEXT, &consumer(&table, "one"))
+        .unwrap()
+        .unwrap();
+    submitted(&config, &claim.receipt).unwrap();
+    delivered(&config, &claim.receipt).unwrap();
+    let file = File::options().write(true).open(&claim.path).unwrap();
+    file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+        .unwrap();
+    stage(&config, MESSAGE, TEXT);
+    delivered(&config, &claim.receipt).unwrap();
+    assert_eq!(
+        std::fs::metadata(&claim.path).unwrap().modified().unwrap(),
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1)
+    );
+    assert!(!config.inbox().join(message_file(SESSION, MESSAGE)).exists());
+}
+
+#[test]
+fn uncertainty_keeps_the_replay_fence_without_retaining_message_text() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let table = processes();
+    stage(&config, MESSAGE, TEXT);
+    let claim = claim_exact(&config, SESSION, MESSAGE, TEXT, &consumer(&table, "one"))
+        .unwrap()
+        .unwrap();
+    in_doubt(&config, &claim.receipt).unwrap();
+    let record = open_record(&claim.path, false)
+        .and_then(|mut f| read_record(&mut f, SESSION, &message_file(SESSION, MESSAGE)))
+        .unwrap();
+    assert!(record.text.is_none());
+    assert!(matches!(
+        observe_claim(&config, &table, SESSION, MESSAGE, TEXT),
+        Some(InjectOutcome::InDoubt(_))
+    ));
+}
+
+#[test]
+fn empty_message_ids_cannot_take_a_new_or_legacy_handoff() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let table = processes();
+    assert!(claim_exact(&config, SESSION, "", TEXT, &consumer(&table, "one")).is_err());
+    assert!(pending_exact(&config, SESSION, "").is_err());
+    assert!(matches!(
+        super::super::send(
+            &config,
+            &table,
+            crate::relay::peer::current_uid(),
+            SESSION,
+            "",
+            TEXT
+        ),
+        InjectOutcome::Refused(_)
+    ));
+    assert!(!config.inbox().exists());
+}
+
+#[test]
+fn exclusive_claim_creation_cannot_overwrite_an_existing_file() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("claim");
+    std::fs::write(&file, "original").unwrap();
+    assert_eq!(
+        create_claim_file(&file).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
 }

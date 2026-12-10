@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const CLAIMED: &str = "claimed";
-const MAX_TEXT: u64 = 512 * 1024;
+pub(super) const MAX_TEXT: u64 = 512 * 1024;
 const MAX_RECORD: u64 = MAX_TEXT * 6 + 4096;
 const MAX_BATCH: usize = 32;
 const MAX_CLAIMS: usize = 4096;
@@ -46,6 +46,7 @@ impl From<ProcessInfo> for ProcessBirth {
 
 impl ProcessBirth {
     fn live(&self, table: &dyn ProcessTable) -> bool {
+        let table = table.uncached().unwrap_or(table);
         !table.zombie(self.pid)
             && table
                 .process(self.pid)
@@ -149,6 +150,7 @@ struct Record {
     version: u8,
     claimed_at_ms: u64,
     receipt: Receipt,
+    body_digest: String,
     state: State,
     text: Option<String>,
 }
@@ -162,6 +164,12 @@ fn now_ms() -> io::Result<u64> {
 }
 
 fn awaiting_submission(record: &Record) -> bool {
+    // Hooks can wait for a Core advisory before printing. Their process birth
+    // remains the liveness fence; the managed helper's admission deadline must
+    // not invalidate a hook answer that was positively written later.
+    if matches!(record.receipt.consumer, Consumer::Hook { .. }) {
+        return true;
+    }
     now_ms()
         .ok()
         .and_then(|now| now.checked_sub(record.claimed_at_ms))
@@ -182,6 +190,48 @@ fn hash(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
+// Core's closed frames place the sender body after the first blank line and
+// before a reference-matched closing line. Only reply/authority scaffolding
+// and downloaded-attachment presentation lie outside those boundaries. Never
+// strip matching-looking lines out of the body. Unframed input is all content.
+pub(super) fn body_digest(text: &str) -> String {
+    let Some((head, tail)) = text.split_once("\n\n") else {
+        return hash(text);
+    };
+    let header = head.lines().next().unwrap_or("");
+    if !crate::relay::delivery::policy::RELAYED_PREFIXES
+        .iter()
+        .any(|prefix| header.starts_with(prefix))
+    {
+        return hash(text);
+    }
+    let Some(reference) = header
+        .rsplit_once(" · ref ")
+        .and_then(|(_, r)| r.strip_suffix(']'))
+    else {
+        return hash(text);
+    };
+    if reference.len() != 12 || !reference.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return hash(text);
+    }
+    let close = crate::relay::delivery::policy::frame::closing_line(reference);
+    if tail == close || tail.starts_with(&format!("{close}\n")) {
+        return hash("");
+    }
+    let marker = format!("\n{close}");
+    let Some((body, after)) = tail.split_once(&marker) else {
+        return hash(text);
+    };
+    if !after.is_empty() && !after.starts_with('\n') {
+        return hash(text);
+    }
+    hash(body)
+}
+
+pub(super) fn staged_body_matches(path: &Path, text: &str) -> bool {
+    staged_text(path).is_ok_and(|old| body_digest(&old) == body_digest(text))
+}
+
 fn name_matches(session: &str, name: &str) -> bool {
     is_session_id(session)
         && name.starts_with(&format!("{session}."))
@@ -193,12 +243,24 @@ fn name_matches(session: &str, name: &str) -> bool {
 }
 
 fn private_dir(path: &Path) -> io::Result<()> {
+    let missing: Vec<_> = path.ancestors().take_while(|p| !p.exists()).collect();
     private_fs::create_private_dir_all(path)?;
     let meta = std::fs::symlink_metadata(path)?;
     if !meta.file_type().is_dir() || !private_fs::owned_by_current_user(&meta) {
         return Err(invalid("Devin inbox directory is not private"));
     }
-    private_fs::set_mode(path, 0o700)
+    private_fs::set_mode(path, 0o700)?;
+    for created in missing.into_iter().rev() {
+        if let Some(parent) = created.parent() {
+            private_fs::sync_dir(parent)?;
+        }
+    }
+    // Another writer may just have created it. Its existence is not proof
+    // that its parent entry survived a successful directory sync.
+    if let Some(parent) = path.parent() {
+        private_fs::sync_dir(parent)?;
+    }
+    private_fs::sync_dir(path)
 }
 
 fn open_record(path: &Path, write: bool) -> io::Result<File> {
@@ -227,6 +289,22 @@ fn journal_lock(inbox: &Path, exclusive: bool) -> io::Result<File> {
     Ok(file)
 }
 
+pub(super) fn route_lock(inbox: &Path) -> io::Result<File> {
+    private_dir(inbox)?;
+    journal_lock(inbox, true)
+}
+
+pub(super) fn staged_exact(
+    config: &DevinConfig,
+    session: &str,
+    message_id: &str,
+    text: &str,
+) -> bool {
+    pending_exact(config, session, message_id).unwrap_or(false)
+        && staged_text(&config.inbox().join(message_file(session, message_id)))
+            .is_ok_and(|staged| staged == text)
+}
+
 fn staged_paths(inbox: &Path, session: &str) -> io::Result<Vec<PathBuf>> {
     if !is_session_id(session) {
         return Err(invalid("invalid Devin session"));
@@ -236,30 +314,29 @@ fn staged_paths(inbox: &Path, session: &str) -> io::Result<Vec<PathBuf>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    let mut paths = Vec::new();
+    let mut oldest = std::collections::BinaryHeap::new();
     for entry in entries {
         let path = entry?.path();
         if path
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| name_matches(session, n))
+            .is_some_and(|n| name_matches(session, n) && !inbox.join(CLAIMED).join(n).exists())
+            && staged_text(&path).is_ok()
         {
-            paths.push(path);
-            if paths.len() > MAX_CLAIMS {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "Devin inbox is full",
-                ));
+            let stamp = std::fs::symlink_metadata(&path)
+                .and_then(|m| m.modified())
+                .ok();
+            oldest.push((stamp, path));
+            if oldest.len() > MAX_CLAIMS {
+                oldest.pop();
             }
         }
     }
-    paths.sort_by_key(|p| {
-        (
-            std::fs::metadata(p).and_then(|m| m.modified()).ok(),
-            p.clone(),
-        )
-    });
-    Ok(paths)
+    Ok(oldest
+        .into_sorted_vec()
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect())
 }
 
 fn staged_text(path: &Path) -> io::Result<String> {
@@ -297,7 +374,9 @@ fn prune_settled(directory: &Path) -> io::Result<()> {
         if staged_gone
             && record.is_ok_and(|r| matches!(r.state, State::Delivered | State::Undelivered))
         {
-            std::fs::remove_file(path)?;
+            // A tombstone that cannot be removed still fences replay. It
+            // must not prevent unrelated messages from being claimed.
+            let _ = std::fs::remove_file(path);
         }
     }
     private_fs::sync_dir(directory)
@@ -328,7 +407,7 @@ fn read_record(file: &mut File, session: &str, name: &str) -> io::Result<Record>
 /// Non-consuming metadata check, suitable for a bounded cancellable long-poll.
 /// It never creates a directory, reserves a message or returns its text.
 pub fn pending_exact(config: &DevinConfig, session: &str, message_id: &str) -> io::Result<bool> {
-    if !is_session_id(session) {
+    if !is_session_id(session) || message_id.is_empty() {
         return Err(invalid("invalid Devin session"));
     }
     let name = message_file(session, message_id);
@@ -343,7 +422,9 @@ pub fn pending_exact(config: &DevinConfig, session: &str, message_id: &str) -> i
 }
 
 /// Claim only a message the controller independently knows belongs to its
-/// current registered delivery. A session ID alone is not account authority:
+/// current registered delivery. `message_id` is the Relay message ID, not the
+/// delivery ID; the controller must establish that association separately.
+/// A session ID alone is not account authority:
 /// the global legacy inbox can contain mail staged by another installation.
 pub fn claim_exact(
     config: &DevinConfig,
@@ -352,9 +433,19 @@ pub fn claim_exact(
     expected_text: &str,
     consumer: &Consumer,
 ) -> io::Result<Option<Claim>> {
+    if message_id.is_empty() {
+        return Err(invalid("missing Devin message ID"));
+    }
     let inbox = config.inbox();
     let path = inbox.join(message_file(session, message_id));
-    let mut claims = claim_selected(&inbox, session, consumer, vec![path], Some(expected_text))?;
+    let mut claims = claim_selected(
+        &inbox,
+        session,
+        consumer,
+        vec![path],
+        Some(expected_text),
+        1,
+    )?;
     Ok(claims.pop())
 }
 
@@ -383,9 +474,9 @@ pub(super) fn claim_in(
                 p.file_name()
                     .is_some_and(|name| !inbox.join(CLAIMED).join(name).exists())
             })
-            .take(limit.min(MAX_BATCH))
             .collect(),
         None,
+        limit.min(MAX_BATCH),
     )
 }
 
@@ -395,6 +486,40 @@ fn claim_selected(
     consumer: &Consumer,
     paths: Vec<PathBuf>,
     expected: Option<&str>,
+    limit: usize,
+) -> io::Result<Vec<Claim>> {
+    claim_using(
+        inbox,
+        session,
+        consumer,
+        paths,
+        expected,
+        limit,
+        &mut publish_record,
+    )
+}
+
+fn publish_record(file: &mut File, record: &Record, directory: &Path) -> io::Result<()> {
+    serde_json::to_writer(&mut *file, record)
+        .map_err(|_| invalid("could not write Devin claim"))?;
+    file.sync_all()?;
+    private_fs::sync_dir(directory)
+}
+
+fn create_claim_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    private_fs::private(&mut options).open(path)
+}
+
+fn claim_using(
+    inbox: &Path,
+    session: &str,
+    consumer: &Consumer,
+    paths: Vec<PathBuf>,
+    expected: Option<&str>,
+    limit: usize,
+    publish: &mut impl FnMut(&mut File, &Record, &Path) -> io::Result<()>,
 ) -> io::Result<Vec<Claim>> {
     if !is_session_id(session) {
         return Err(invalid("invalid Devin session"));
@@ -418,7 +543,13 @@ fn claim_selected(
         ));
     }
     let mut claimed = Vec::new();
-    for staged in paths.into_iter().take((MAX_CLAIMS - count).min(MAX_BATCH)) {
+    let claimed_at_ms = now_ms()?;
+    let mut slots = MAX_CLAIMS - count;
+    let hook = matches!(consumer, Consumer::Hook { .. });
+    for staged in paths {
+        if slots == 0 || claimed.len() >= limit.min(MAX_BATCH) {
+            break;
+        }
         let Some(name) = staged
             .file_name()
             .and_then(|n| n.to_str())
@@ -429,22 +560,26 @@ fn claim_selected(
         if directory.join(name).exists() {
             continue;
         }
-        let text = staged_text(&staged)?;
+        let text = match staged_text(&staged) {
+            Ok(text) => text,
+            Err(_) if hook => continue,
+            Err(error) => return Err(error),
+        };
         if expected.is_some_and(|expected| text != expected) {
             return Err(invalid(
                 "Devin staged content does not match the controller's delivery",
             ));
         }
         let path = directory.join(name);
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
         // create_new provides exclusive ownership on Unix AND Windows. Never
         // use an overwriting rename or a check-then-rename as the claim.
-        let mut file = match private_fs::private(&mut options).open(&path) {
+        let mut file = match create_claim_file(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) if hook => continue,
             Err(e) => return Err(e),
         };
+        slots -= 1;
         let receipt = Receipt {
             session: session.into(),
             file: name.into(),
@@ -453,15 +588,13 @@ fn claim_selected(
         };
         let record = Record {
             version: 1,
-            claimed_at_ms: now_ms()?,
+            claimed_at_ms,
             receipt: receipt.clone(),
+            body_digest: body_digest(&text),
             state: State::Claimed,
             text: Some(text.clone()),
         };
-        let published = serde_json::to_writer(&mut file, &record)
-            .map_err(|_| invalid("could not write Devin claim"))
-            .and_then(|_| file.sync_all())
-            .and_then(|_| private_fs::sync_dir(&directory));
+        let published = publish(&mut file, &record, &directory);
         if let Err(error) = published {
             // The exclusive record may already be visible. Do not leave a
             // live consumer looking as though it received a failed handoff.
@@ -469,6 +602,7 @@ fn claim_selected(
             // unsubmitted deadline still reports uncertainty, never a replay.
             let uncertain = Record {
                 state: State::InDoubt,
+                text: None,
                 ..record
             };
             let _ = file
@@ -479,11 +613,33 @@ fn claim_selected(
                         .map_err(|_| invalid("could not record Devin uncertainty"))
                 })
                 .and_then(|_| file.sync_all());
+            if hook {
+                continue;
+            }
             return Err(error);
         }
-        // A leftover staged file cannot be claimed again: the exclusive file
-        // above stays authoritative even if removal or directory sync fails.
-        let _ = std::fs::remove_file(&staged);
+        // An older hook binary does not understand claims. If its staged
+        // bytes cannot be removed, withhold this new handoff rather than
+        // giving both versions the text. The durable claim stays uncertain.
+        if let Err(error) = std::fs::remove_file(&staged) {
+            let uncertain = Record {
+                state: State::InDoubt,
+                text: None,
+                ..record
+            };
+            let _ = file
+                .seek(SeekFrom::Start(0))
+                .and_then(|_| file.set_len(0))
+                .and_then(|_| {
+                    serde_json::to_writer(&mut file, &uncertain)
+                        .map_err(|_| invalid("could not record Devin uncertainty"))
+                })
+                .and_then(|_| file.sync_all());
+            if hook {
+                continue;
+            }
+            return Err(error);
+        }
         let _ = private_fs::sync_dir(inbox);
         claimed.push(Claim {
             receipt,
@@ -506,6 +662,13 @@ fn transition(inbox: &Path, receipt: &Receipt, state: State) -> io::Result<()> {
     if record.receipt != *receipt {
         return Err(invalid("Devin claim generation changed"));
     }
+    if record.state == state {
+        file.sync_all()?;
+        if matches!(record.state, State::Delivered | State::Undelivered) {
+            cleanup_staged(inbox, receipt);
+        }
+        return Ok(());
+    }
     if record.state == State::Claimed && state == State::Submitted && !awaiting_submission(&record)
     {
         return Err(invalid(
@@ -527,7 +690,10 @@ fn transition(inbox: &Path, receipt: &Receipt, state: State) -> io::Result<()> {
         return Err(invalid("invalid Devin claim transition"));
     }
     record.state = state;
-    if matches!(record.state, State::Delivered | State::Undelivered) {
+    if matches!(
+        record.state,
+        State::Delivered | State::Undelivered | State::InDoubt
+    ) {
         record.text = None;
     }
     file.seek(SeekFrom::Start(0))?;
@@ -536,13 +702,17 @@ fn transition(inbox: &Path, receipt: &Receipt, state: State) -> io::Result<()> {
         .map_err(|_| invalid("could not settle Devin claim"))?;
     file.sync_all()?;
     if matches!(record.state, State::Delivered | State::Undelivered) {
-        let staged = inbox.join(&receipt.file);
-        if staged_text(&staged).is_ok_and(|text| hash(&text) == receipt.digest) {
-            let _ = std::fs::remove_file(staged);
-            let _ = private_fs::sync_dir(inbox);
-        }
+        cleanup_staged(inbox, receipt);
     }
     Ok(())
+}
+
+fn cleanup_staged(inbox: &Path, receipt: &Receipt) {
+    let staged = inbox.join(&receipt.file);
+    if staged_text(&staged).is_ok_and(|text| hash(&text) == receipt.digest) {
+        let _ = std::fs::remove_file(staged);
+        let _ = private_fs::sync_dir(inbox);
+    }
 }
 
 /// Persist immediately before provider submission, after current authorization
@@ -619,11 +789,47 @@ pub(super) fn observe(
     if std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
         return None;
     }
-    let record = journal_lock(inbox, false).and_then(|_guard| {
-        open_record(&path, false).and_then(|mut f| read_record(&mut f, session, name))
-    });
+    Some(match journal_lock(inbox, false) {
+        Ok(_guard) => observed(
+            open_record(&path, false).and_then(|mut f| read_record(&mut f, session, name)),
+            table,
+            Some(text),
+        ),
+        Err(error) => observed(Err(error), table, Some(text)),
+    })
+}
+
+// Core's redrive identifies the Relay message, whose generated reply hints can
+// change between attempts. Exact byte checks remain mandatory for managed
+// claims/receipts, but do not invalidate an existing source-owned handoff.
+// The caller already holds the route/claim journal exclusively.
+pub(super) fn observe_source_locked(
+    inbox: &Path,
+    table: &dyn ProcessTable,
+    session: &str,
+    name: &str,
+    text: &str,
+) -> Option<InjectOutcome> {
+    let path = inbox.join(CLAIMED).join(name);
+    if std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        return None;
+    }
+    let record = open_record(&path, false).and_then(|mut f| read_record(&mut f, session, name));
     Some(match record {
-        Ok(record) if record.receipt.digest != hash(text) => InjectOutcome::Refused("The same Devin message ID was reused with different content.".into()),
+        Ok(record) if record.body_digest != body_digest(text) => InjectOutcome::Refused(
+            "The same Devin message ID was reused with a different body.".into(),
+        ),
+        record => observed(record, table, None),
+    })
+}
+
+fn observed(
+    record: io::Result<Record>,
+    table: &dyn ProcessTable,
+    text: Option<&str>,
+) -> InjectOutcome {
+    match record {
+        Ok(record) if text.is_some_and(|text| record.receipt.digest != hash(text)) => InjectOutcome::Refused("The same Devin message ID was reused with different content.".into()),
         Ok(record) => match record.state {
             State::Delivered => InjectOutcome::Delivered,
             State::Undelivered => InjectOutcome::Refused("Devin did not receive this message; its claimed route was stopped before submission.".into()),
@@ -632,7 +838,7 @@ pub(super) fn observe(
             _ => InjectOutcome::InDoubt("Devin's message claim has no confirmed outcome; it is not sent again.".into()),
         },
         Err(_) => InjectOutcome::InDoubt("Devin's message claim could not be verified; it is not sent again.".into()),
-    })
+    }
 }
 
 pub(super) fn settle_hook(path: &Path) -> io::Result<()> {

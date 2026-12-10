@@ -416,6 +416,7 @@ pub(crate) enum RetryCheckpoint {
 /// restart: what must is in the store.
 #[derive(Default)]
 pub struct DeliveryState {
+    pub(crate) devin_offers: crate::relay::devin::pending::Offers,
     pub(crate) codex_mobile: crate::relay::codex_mobile::Manager,
     pub(crate) native_continuation_capabilities: crate::relay::native_continuation::Capabilities,
     lines: HashMap<String, Line>,
@@ -1194,6 +1195,7 @@ impl Core {
         };
         let queue_error = {
             let mut state = self.delivery.lock().unwrap();
+            state.devin_offers.forget_agent(name);
             state.queue_errors.remove(name);
             state.integration_retries.remove(name);
             state.retries.retain(|_, retry| retry.agent != name);

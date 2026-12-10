@@ -127,6 +127,8 @@ fn session_lock_variants(config: &DevinConfig) -> Vec<PathBuf> {
 
 pub(crate) mod hook_command;
 pub mod inbox;
+pub(crate) mod pending;
+pub use pending::PendingMessage;
 /// A Devin session id as a lock file names it: lowercase letters, digits
 /// and dashes, starting and ending alphanumeric, at most 128 bytes.
 mod session_id;
@@ -482,8 +484,11 @@ pub(crate) fn send_with_legacy_dev(
     if let Some(reason) = platform::unsupported(DEVIN) {
         return InjectOutcome::Refused(reason);
     }
-    if !is_session_id(session_id) {
+    if !is_session_id(session_id) || message_id.is_empty() {
         return InjectOutcome::Refused("invalid Devin session id".into());
+    }
+    if text.trim().is_empty() || text.len() as u64 > inbox::MAX_TEXT {
+        return InjectOutcome::Refused("invalid Devin message size".into());
     }
     if let Some(outcome) = crate::relay::harness::devin::deliver_with_legacy_dev(
         config,
@@ -498,7 +503,14 @@ pub(crate) fn send_with_legacy_dev(
     let name = inbox::message_file(session_id, message_id);
     let inbox = config.inbox();
     let target = inbox.join(&name);
-    if let Some(outcome) = inbox::observe(&inbox, table, session_id, &name, text) {
+    // Route selection and staging share the hook/ACP claim lock. A racing
+    // claimant cannot remove a staged file between observation and the pipe
+    // fallback and make one delivery take both routes.
+    let _route = match inbox::route_lock(&inbox) {
+        Ok(lock) => lock,
+        Err(_) => return InjectOutcome::Retry("could not lock Devin's inbox".into()),
+    };
+    if let Some(outcome) = inbox::observe_source_locked(&inbox, table, session_id, &name, text) {
         return outcome;
     }
     // A delivery id hands off exactly once. `Accepted` is retried by the
@@ -511,6 +523,11 @@ pub(crate) fn send_with_legacy_dev(
         return InjectOutcome::Delivered;
     }
     if target.exists() {
+        if !inbox::staged_body_matches(&target, text) {
+            return InjectOutcome::Refused(
+                "The same Devin message ID was reused with a different body.".into(),
+            );
+        }
         return InjectOutcome::Accepted(
             "in the session's inbox; its next lifecycle hook boundary drains it".into(),
         );
@@ -1381,7 +1398,11 @@ mod tests {
         let outcome = send(&config, &table, UID, "real-gallium", "m-1", "hello");
         assert!(matches!(outcome, InjectOutcome::Accepted(_)));
         assert_eq!(
-            std::fs::read_dir(config.inbox()).unwrap().flatten().count(),
+            std::fs::read_dir(config.inbox())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "msg"))
+                .count(),
             1
         );
     }
@@ -1399,8 +1420,15 @@ mod tests {
             send(&config, &table, UID, "not/an-id", "m-1", "hello"),
             InjectOutcome::Refused(_)
         ));
-        // Nothing was queued for either.
-        assert!(!config.inbox().exists());
+        // Only the shared route lock exists; no mail was queued.
+        assert_eq!(
+            std::fs::read_dir(config.inbox())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "msg"))
+                .count(),
+            0
+        );
     }
 
     fn place(config: &DevinConfig, name: &str, text: &str) {
