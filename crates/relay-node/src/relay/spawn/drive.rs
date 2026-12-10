@@ -3,9 +3,13 @@
 //!
 //! The verified machine owner's direct messages can start native user turns.
 //! Choices, forms, input and local verification are sent to the owner. For
-//! non-interactive agent spawns with a known requester, permission prompts go
-//! to that requester when the owner's approval settings allow it. Unsent
-//! prompts stay pending until they can be sent or expire. The first valid
+//! non-interactive agent spawns, permission prompts go to the agent that
+//! spawned the session only, never also to the machine owner, while the
+//! owner's approval settings allow it (`Core::send_approval`). The owner is
+//! sent them only after turning approvals from the spawning agent off, or
+//! when the spawning agent is unknown or gone and the prompt would otherwise
+//! expire unanswered. Unsent prompts stay pending until they can be sent or
+//! expire. The first valid
 //! answer is recorded in the diagnostics log. With
 //! **Approvals from workspace leaders** on (`settings::leader_approvals`,
 //! off unless the machine owner turns it on), each listed workspace leader
@@ -359,6 +363,38 @@ fn plans() -> MutexGuard<'static, HashMap<String, (Instant, String)>> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+/// How often a spawned agent with no known spawning agent has it looked up
+/// again (`Core::with_recovered_requester`) while its prompts wait.
+pub(crate) const REQUESTER_LOOKUP_EVERY: Duration =
+    Duration::from_millis(if cfg!(test) { 50 } else { 10_000 });
+
+/// How long lookups of a spawning agent may keep failing before its prompts
+/// go to the machine owner instead: well inside the shortest time a prompt
+/// stays open (Claude's five minutes).
+pub(crate) const REQUESTER_LOOKUP_GRACE: Duration =
+    Duration::from_millis(if cfg!(test) { 5_000 } else { 120_000 });
+
+/// The lookups of one spawned agent's spawning agent.
+struct RequesterLookup {
+    /// When a prompt last asked; the entry is dropped once idle.
+    touched: Instant,
+    last: Option<Instant>,
+    /// Relaycast answered that it records none: no point asking again.
+    none_recorded: bool,
+    /// Each prompt held for the lookup, by reference, and when it first was.
+    waiting: HashMap<String, Instant>,
+}
+
+/// The lookups of each spawned agent's spawning agent, by Relaycast origin
+/// and agent id.
+fn requester_lookups() -> MutexGuard<'static, HashMap<String, RequesterLookup>> {
+    static LOOKUPS: OnceLock<Mutex<HashMap<String, RequesterLookup>>> = OnceLock::new();
+    LOOKUPS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The diagnostics line recording who answered `reference` of `agent`.
 pub(crate) fn audit_line(
     harness: &str,
@@ -416,6 +452,19 @@ impl Core {
         if self.escalate_codex_question(registration, notice).await {
             return;
         }
+        // Its spawning agent, if the launch's lookup missed it; a lookup in
+        // flight or failing leaves the notice pending for the next tick.
+        let registration = &if notice.approvable {
+            match self
+                .with_recovered_requester(registration, &notice.reference)
+                .await
+            {
+                Some(registration) => registration,
+                None => return,
+            }
+        } else {
+            registration.clone()
+        };
         let requester = notice
             .approvable
             .then(|| self.approving_requester(registration))
@@ -497,10 +546,24 @@ impl Core {
         planned
     }
 
-    /// Routes a permission prompt for an agent-spawned session to its
-    /// requester. A failed lookup or send leaves it pending for a retry
-    /// and eventual expiry. Interactive spawns, sessions without a known
-    /// requester, and requests for user input go to the verified owner.
+    /// Routes a permission prompt for an agent-spawned session. An
+    /// approvable prompt goes to the agent that spawned the session only,
+    /// never also to the machine owner. The owner is sent it only when the
+    /// owner asked for it, or when nobody else could answer and it would
+    /// otherwise expire as a silent denial:
+    ///
+    /// - an `interactive` spawn, or a session the owner took over;
+    /// - approvals from the spawning agent turned off by the owner
+    ///   (`spawn_requester_approvals`, or native input from it), or a core
+    ///   without an account, where the spawning agent may not answer;
+    /// - no known spawning agent (`with_recovered_requester` looked again);
+    /// - a spawning agent that is gone: Relaycast no longer gives its name
+    ///   its immutable id;
+    /// - a request that is not approvable (a choice, form, input or local
+    ///   verification), which the spawning agent may never answer.
+    ///
+    /// A failed lookup or send leaves it pending for a retry and eventual
+    /// expiry.
     pub(crate) async fn send_approval(
         &self,
         registration: &Registration,
@@ -510,22 +573,28 @@ impl Core {
         requester: Option<SpawnRequester>,
         approvable: bool,
     ) -> bool {
-        let recipient = if approvable && permission_requester(registration).is_some() {
-            let Some(requester) = requester else {
-                return false;
-            };
-            // A name can be reused. Only send to it while Relaycast still
-            // associates it with the requester's immutable id.
-            if self
-                .holds_name(registration, &requester.name, &requester.agent_id)
-                .await
-                != Some(true)
-            {
-                return false;
+        let spawner = approvable
+            .then(|| permission_requester(registration))
+            .flatten();
+        let recipient = match (spawner, requester) {
+            (Some(_), Some(requester)) => {
+                // A name can be reused. Only send to it while Relaycast still
+                // associates it with the requester's immutable id.
+                match self
+                    .holds_name(registration, &requester.name, &requester.agent_id)
+                    .await
+                {
+                    Some(true) => Some((requester.name, requester.agent_id)),
+                    // Not asked yet: send it again later.
+                    None => return false,
+                    // The spawning agent is gone: no one else could answer.
+                    Some(false) => self.verified_owner(registration).await,
+                }
             }
-            Some((requester.name, requester.agent_id))
-        } else {
-            self.verified_owner(registration).await
+            // The machine owner turned off approvals from the spawning
+            // agent (or this core has no account), so it may not answer.
+            (Some(_), None) => self.verified_owner(registration).await,
+            (None, _) => self.verified_owner(registration).await,
         };
         let Some((name, id)) = recipient else {
             return false;
@@ -853,6 +922,170 @@ impl Core {
             .filter(|leader| Self::leader_may_be(registration, &leader.agent_id))
             .collect()
     }
+    /// `registration` as its next approvable prompt should be routed, with
+    /// its spawning agent looked up again when the launch's lookup
+    /// (`report_back::requester`, which waits at most `REQUESTER_WAIT`)
+    /// found none, and saved once found. The saved record is read first, so
+    /// a requester another prompt just found is used. `None`: try again
+    /// later, leaving the prompt pending, because a lookup is in flight or
+    /// failed and may succeed. Without a requester after Relaycast records
+    /// none, or after [`REQUESTER_LOOKUP_GRACE`] of failed lookups, the
+    /// registration is given as it is and the prompt goes to the machine
+    /// owner, the only one left who could answer it. Nothing is looked up
+    /// where the spawning agent could not answer anyway (an `interactive`
+    /// spawn, one taken over, approvals from it off, or no account).
+    pub(crate) async fn with_recovered_requester(
+        &self,
+        registration: &Registration,
+        reference: &str,
+    ) -> Option<Registration> {
+        // A requester another prompt just found and saved, though the
+        // caller's copy predates it.
+        let mut current = registration.clone();
+        if let Some(spawn) = current.spawn.as_mut().filter(|spawn| spawn.requester.is_none()) {
+            let saved = self.store.read(|store| {
+                store
+                    .registrations
+                    .iter()
+                    .find(|saved| saved.agent_id == registration.agent_id)
+                    .and_then(|saved| saved.spawn.as_ref())
+                    .filter(|saved| saved.invocation_id == spawn.invocation_id)
+                    .and_then(|saved| Some((saved.requester.clone()?, saved.launcher.clone())))
+            });
+            if let Some((requester, launcher)) = saved {
+                spawn.requester = Some(requester);
+                spawn.launcher = launcher;
+            }
+        }
+        let Some(spawn) = current.spawn.as_ref() else {
+            return Some(current);
+        };
+        // Only a spawn saved with a non-interactive profile: every spawn
+        // this core makes saves one, so none is an older or unknown policy
+        // (an `interactive` spawn restored from an older receipt, say), whose
+        // prompts stay the owner's as before.
+        if spawn.requester.is_some()
+            || spawn.taken_over_at.is_some()
+            || !matches!(
+                spawn.approval_profile,
+                Some(ApprovalProfile::Requester | ApprovalProfile::FullAccess)
+            )
+            || spawn.invocation_id.is_empty()
+            || self.plugins.account.is_none()
+        {
+            return Some(current);
+        }
+        let development = self.development();
+        if !self
+            .store
+            .read(|store| super::settings::requester_approvals(store, development))
+        {
+            return Some(current);
+        }
+        let key = format!("{}\n{}", current.base_url, current.agent_id);
+        // Whether this prompt has waited out its own grace: each prompt gets
+        // one, from when it was first held for the lookup, and keeps it spent
+        // so every later try of it goes to the owner until one is sent.
+        let spent = |lookup: &RequesterLookup| {
+            lookup
+                .waiting
+                .get(reference)
+                .is_some_and(|first| first.elapsed() >= REQUESTER_LOOKUP_GRACE)
+        };
+        {
+            let mut lookups = requester_lookups();
+            lookups.retain(|_, lookup| lookup.touched.elapsed() < PLAN_KEPT);
+            let now = Instant::now();
+            let lookup = lookups.entry(key.clone()).or_insert(RequesterLookup {
+                touched: now,
+                last: None,
+                none_recorded: false,
+                waiting: HashMap::new(),
+            });
+            lookup.touched = now;
+            if lookup.none_recorded {
+                return Some(current);
+            }
+            lookup.waiting.retain(|_, first| first.elapsed() < PLAN_KEPT);
+            lookup.waiting.entry(reference.to_string()).or_insert(now);
+            if lookup
+                .last
+                .is_some_and(|last| last.elapsed() < REQUESTER_LOOKUP_EVERY)
+            {
+                return spent(lookup).then_some(current);
+            }
+            lookup.last = Some(now);
+        }
+        let found = match self.workspace() {
+            Some(workspace)
+                if workspace.base_url == current.base_url
+                    && current.workspace_key.as_ref() == Some(&workspace.key) =>
+            {
+                super::report_back::requester_lookup(
+                    &workspace,
+                    &self.config.app_data_dir,
+                    &spawn.invocation_id,
+                )
+                .await
+            }
+            // Another workspace's agent: no one here can ask for it.
+            Some(_) => super::report_back::Lookup::NoneRecorded,
+            // No workspace just now: ask again later.
+            None => super::report_back::Lookup::Failed,
+        };
+        let asked = match found {
+            super::report_back::Lookup::Found(asked) if asked.requester.name != current.name => {
+                asked
+            }
+            super::report_back::Lookup::Found(_) | super::report_back::Lookup::NoneRecorded => {
+                if let Some(lookup) = requester_lookups().get_mut(&key) {
+                    lookup.none_recorded = true;
+                }
+                return Some(current);
+            }
+            // Its entry gone means another prompt's lookup saved the
+            // requester meanwhile: the next try takes it.
+            super::report_back::Lookup::Failed => {
+                let lookups = requester_lookups();
+                return lookups
+                    .get(&key)
+                    .is_some_and(|lookup| spent(lookup))
+                    .then_some(current);
+            }
+        };
+        let invocation_id = spawn.invocation_id.clone();
+        let saved = self.store.update(|store| {
+            let saved = store
+                .registrations
+                .iter_mut()
+                .find(|saved| saved.agent_id == current.agent_id)?;
+            let spawn = saved
+                .spawn
+                .as_mut()
+                .filter(|spawn| spawn.invocation_id == invocation_id)?;
+            if spawn.requester.is_none() {
+                spawn.requester = Some(asked.requester.clone());
+                spawn.launcher = asked.launcher.clone();
+            }
+            Some(saved.clone())
+        });
+        match saved {
+            Ok(Some(saved)) => {
+                requester_lookups().remove(&key);
+                Some(saved)
+            }
+            // Not saved, so its reply could not be matched to it: send it
+            // only once the requester is kept, on a later try, or to the
+            // owner once this prompt's grace is spent.
+            Ok(None) | Err(_) => {
+                let lookups = requester_lookups();
+                lookups
+                    .get(&key)
+                    .is_some_and(|lookup| spent(lookup))
+                    .then_some(current)
+            }
+        }
+    }
 
     /// The agent that spawned `registration`, when it may answer the
     /// session's requests: the machine owner's native-input and requester-
@@ -875,6 +1108,17 @@ impl Core {
             return None;
         }
         permission_requester(registration).cloned()
+    }
+
+    /// Whether an agent that spawned a session here may answer its
+    /// permission and approval requests now: a build with an account, and
+    /// approvals from the spawning agent (and native input from it) on.
+    pub(crate) fn spawner_answers(&self) -> bool {
+        let development = self.development();
+        self.plugins.account.is_some()
+            && self
+                .store
+                .read(|store| super::settings::requester_approvals(store, development))
     }
 
     /// Whether `reference` is one of `registration`'s open requests, and

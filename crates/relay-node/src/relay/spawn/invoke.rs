@@ -178,7 +178,7 @@ impl Core {
                 .into());
             }
             let _ = self.preserve_spawn_completion(&saved);
-            return Ok(completions::spawned_output(&saved));
+            return Ok(completions::spawned_output(&saved, self.spawner_answers()));
         }
         let result = match self
             .spawn_agent_once(link, request, launch_credential)
@@ -312,11 +312,15 @@ impl Core {
         settings: &SpawnSettings,
         left: &mut Option<(Intent, Unanswered)>,
     ) -> Result<Value, SpawnError> {
-        let full_access = match request.approval_profile {
-            Some(wire::ApprovalProfile::Interactive | wire::ApprovalProfile::Requester) => false,
-            Some(wire::ApprovalProfile::FullAccess) => true,
-            None => settings.full_access(request.harness),
-        };
+        // An omitted profile resolves here, once, and is saved with the
+        // spawn: full access where the machine owner has it on for this
+        // harness, else the spawning agent answers the prompts. Never the
+        // machine owner by default.
+        let approval_profile = wire::ApprovalProfile::resolve(
+            request.approval_profile,
+            settings.full_access(request.harness),
+        );
+        let full_access = approval_profile == wire::ApprovalProfile::FullAccess;
         let workspace = self
             .workspace()
             .ok_or("spawn_failed: this computer has no Agent Relay workspace")?;
@@ -370,7 +374,8 @@ impl Core {
                 gate_launch: launch_credential.is_some() && workspace.gate_url.is_some(),
                 name: request.name.clone(),
                 harness: request.harness,
-                approval_profile: request.approval_profile,
+                approval_profile: Some(approval_profile),
+                approval_profile_defaulted: request.approval_profile.is_none(),
                 codex_full_access: request.harness == crate::relay::harness::codex::ID
                     && full_access,
                 node_id: link.node.node_id.clone(),
@@ -636,7 +641,7 @@ impl Core {
             ),
         );
         self.request_drain(&request.name);
-        Ok(completions::spawned_output(&registration))
+        Ok(completions::spawned_output(&registration, self.spawner_answers()))
     }
 }
 

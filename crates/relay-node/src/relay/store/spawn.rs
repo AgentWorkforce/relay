@@ -27,14 +27,23 @@ pub struct SpawnOrigin {
     pub invocation_id: String,
     /// The harness's id (`relay::harness`), such as `codex`.
     pub harness: String,
-    /// The approval policy selected for this spawn. Absent on spawns from
-    /// older callers, which continue to use the machine's configured default.
+    /// The approval policy this spawn runs under: the one asked for, or the
+    /// one the node chose when it was omitted. Absent on spawns saved by
+    /// older cores, which continue to use the machine's configured default.
     #[serde(
         rename = "approvalProfile",
         default,
         skip_serializing_if = "Option::is_none"
     )]
     pub approval_profile: Option<crate::relay::spawn::wire::ApprovalProfile>,
+    /// The caller omitted the profile and the node chose `approval_profile`
+    /// (`ApprovalProfile::resolve`). Absent on spawns from older cores.
+    #[serde(
+        rename = "approvalProfileDefaulted",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub approval_profile_defaulted: bool,
     /// The launch enabled Codex full access for this spawn. A cold resume
     /// reapplies that policy using this saved value and the worker's folder.
     #[serde(

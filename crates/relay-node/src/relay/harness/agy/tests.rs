@@ -37,6 +37,7 @@ fn intent(target: Option<&str>, process: Option<SpawnedProcess>) -> Intent {
         name: "a1".into(),
         harness: ID,
         approval_profile: None,
+        approval_profile_defaulted: false,
         codex_full_access: false,
         node_id: "node-1".into(),
         node_name: "mac-desktop".into(),

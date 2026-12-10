@@ -209,6 +209,16 @@ impl Completion {
             .map(str::to_owned)
     }
 
+    /// The approval profile the receipt's answer says the spawn runs under,
+    /// and whether the node chose it; absent on receipts from older cores.
+    pub(super) fn approval_profile(&self) -> Option<(wire::ApprovalProfile, bool)> {
+        let profile = wire::ApprovalProfile::from_name(self.output["approval_profile"].as_str()?)?;
+        Some((
+            profile,
+            self.output["approval_profile_source"] == "node_default",
+        ))
+    }
+
     pub(super) fn confirms(&self, name: &str, harness: HarnessId) -> bool {
         self.error.is_none() && self.name == name && self.harness == harness
     }
@@ -237,14 +247,31 @@ fn digest(parts: &[&str]) -> String {
 /// restart, could not rule out).
 /// The answer to the spawn, with the working folder the registration
 /// recorded (none on a record from before it was kept).
-pub(super) fn spawned_output(registration: &Registration) -> Value {
+/// `spawner_answers`: whether a spawning agent may answer prompts here now
+/// (`Core::spawner_answers`), for where the answer says prompts go.
+pub(super) fn spawned_output(registration: &Registration, spawner_answers: bool) -> Value {
     let spawn = registration.spawn.as_ref();
     let directory = spawn.and_then(|spawn| spawn.worker_cwd.as_deref().map(Path::new));
-    match spawn.and_then(|spawn| spawn.task_unconfirmed.as_deref()) {
+    let mut output = match spawn.and_then(|spawn| spawn.task_unconfirmed.as_deref()) {
         Some(verification) => {
             wire::spawned_unconfirmed(&registration.name, directory, verification)
         }
         None => wire::spawned(&registration.name, directory),
+    };
+    // The profile the spawn runs under, as it was saved (absent on spawns
+    // saved by older cores), so a replay answers as the first answer did.
+    match spawn.and_then(|spawn| Some((spawn, spawn.approval_profile?))) {
+        Some((spawn, profile)) => {
+            let harness = HarnessId::from_name(&spawn.harness);
+            wire::with_approval_profile(
+                output,
+                harness,
+                (!spawn.approval_profile_defaulted).then_some(profile),
+                profile,
+                spawner_answers,
+            )
+        }
+        None => output,
     }
 }
 
@@ -273,7 +300,7 @@ impl Core {
             .save(
                 &self.config.app_data_dir,
                 &request,
-                spawned_output(registration),
+                spawned_output(registration, self.spawner_answers()),
             )?
             .replay(&request)
             .map_err(|_| invalid())?;

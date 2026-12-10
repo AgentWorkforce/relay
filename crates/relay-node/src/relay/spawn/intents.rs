@@ -38,6 +38,13 @@ pub struct Intent {
         skip_serializing_if = "Option::is_none"
     )]
     pub approval_profile: Option<super::wire::ApprovalProfile>,
+    /// The caller omitted the profile and the node chose `approval_profile`.
+    #[serde(
+        rename = "approvalProfileDefaulted",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub approval_profile_defaulted: bool,
     /// The launch enabled Codex full access for this spawn. A cold resume
     /// reapplies that policy using this saved value and the worker's folder.
     #[serde(
@@ -185,6 +192,7 @@ impl Intent {
                 invocation_id: self.invocation_id.clone(),
                 harness: self.harness.name().to_string(),
                 approval_profile: self.approval_profile,
+                approval_profile_defaulted: self.approval_profile_defaulted,
                 codex_full_access: self.codex_full_access
                     || (self.harness == crate::relay::harness::codex::ID
                         && self.approval_profile == Some(super::wire::ApprovalProfile::FullAccess)),
@@ -512,6 +520,7 @@ pub(super) mod tests {
             name: name.into(),
             harness: claude::ID,
             approval_profile: None,
+            approval_profile_defaulted: false,
             codex_full_access: false,
             node_id: "node_desktop_1".into(),
             node_name: "test-desk-desktop".into(),
@@ -535,6 +544,29 @@ pub(super) mod tests {
             process: None,
             control_url: None,
         }
+    }
+
+    // Older cores neither write nor read `approvalProfileDefaulted`: one
+    // without it reads as asked for, and it is written only when true.
+    #[test]
+    fn whether_the_profile_was_defaulted_reads_and_writes_with_older_records() {
+        let mut pending = intent("defaulted");
+        let saved = serde_json::to_value(&pending).unwrap();
+        assert!(saved.get("approvalProfileDefaulted").is_none());
+        pending.approval_profile_defaulted = true;
+        let saved = serde_json::to_value(&pending).unwrap();
+        assert_eq!(saved["approvalProfileDefaulted"], true);
+        let read: Intent = serde_json::from_value(saved.clone()).unwrap();
+        assert!(read.approval_profile_defaulted);
+        let target = Target::new(SessionKind::Codex, &read.session_id);
+        let origin = read.registration("worker", target, None, ("node", "desk")).spawn.unwrap();
+        assert!(origin.approval_profile_defaulted);
+        let origin = serde_json::to_value(&origin).unwrap();
+        assert_eq!(origin["approvalProfileDefaulted"], true);
+        let mut older = origin.clone();
+        older.as_object_mut().unwrap().remove("approvalProfileDefaulted");
+        let older: crate::relay::store::SpawnOrigin = serde_json::from_value(older).unwrap();
+        assert!(!older.approval_profile_defaulted);
     }
 
     #[test]
