@@ -251,7 +251,8 @@ export function createDefaultAssignmentRunner(
   options: { localAgent?: boolean } = {}
 ): ExecuteWorkerAssignment {
   return async ({ assignment, payload, worker, signal }) => {
-    if (payload.hostedRuntime) return createHostedAssignmentRunner(deps, options)({ assignment, payload, worker, signal });
+    if (payload.hostedRuntime)
+      return createHostedAssignmentRunner(deps, options)({ assignment, payload, worker, signal });
     // Cloud owns assignment control-plane semantics. Relayflows owns execution.
     // This boundary materializes a fresh Cloud payload into a local workflow
     // directory/env and re-enters Relay's v2 `flows run` surface. State-bearing

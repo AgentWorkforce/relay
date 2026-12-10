@@ -10,10 +10,30 @@ export type WorkerFileType = 'yaml' | 'ts';
 
 export type WorkerWorkflowPayload = {
   inputs?: unknown;
-  hostedRuntime?: { version: 1; stateRunId: string; engineRunId?: string; answer?: { waitId: string; answer: boolean; answeredBy: string } };
-  repository?: { runId: string; workspaceId: string; organizationId: string; userId: string; repositoryId: number;
-    connectionId: string; authorizationRevision: string;
-    repository: { host: 'github' | 'gitlab'; owner: string; repo: string; baseBranch: string; baseSha: string; branch: string; workflows?: boolean } };
+  hostedRuntime?: {
+    version: 1;
+    stateRunId: string;
+    engineRunId?: string;
+    answer?: { waitId: string; answer: boolean; answeredBy: string };
+  };
+  repository?: {
+    runId: string;
+    workspaceId: string;
+    organizationId: string;
+    userId: string;
+    repositoryId: number;
+    connectionId: string;
+    authorizationRevision: string;
+    repository: {
+      host: 'github' | 'gitlab';
+      owner: string;
+      repo: string;
+      baseBranch: string;
+      baseSha: string;
+      branch: string;
+      workflows?: boolean;
+    };
+  };
   providerCredential?: { token: string; credentialPath: string; gitlabPath: string };
   runId: string;
   workspaceId: string;
