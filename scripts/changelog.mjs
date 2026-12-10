@@ -31,6 +31,7 @@ const github = (...args) =>
 
 function checkPr(entry, name) {
   if (
+    !entry ||
     !Number.isSafeInteger(entry.number) ||
     entry.number <= 0 ||
     typeof entry.title !== 'string' ||
@@ -42,9 +43,9 @@ function checkPr(entry, name) {
     !sections.includes(entry.section) ||
     !severities.slice(1).includes(entry.severity) ||
     typeof entry.visible !== 'boolean' ||
-    name !== prName(entry)
+    (name !== undefined && name !== prName(entry))
   ) {
-    throw new Error(`Invalid PR changelog record ${name}`);
+    throw new Error(`Invalid PR changelog record ${name ?? `#${entry?.number ?? '?'}`}`);
   }
 }
 
@@ -54,11 +55,11 @@ function checkRelease(release, name) {
     !timestampPattern.test(release.startedAt) ||
     !shaPattern.test(release.source) ||
     !Array.isArray(release.pullRequests) ||
-    !release.pullRequests.every((number) => Number.isSafeInteger(number) && number > 0) ||
     name !== releaseName(release.version)
   ) {
     throw new Error(`Invalid changelog release record ${name}`);
   }
+  for (const entry of release.pullRequests) checkPr(entry);
 }
 
 function loadRecords() {
@@ -177,8 +178,7 @@ function collect(source, { entries, releases }) {
   }
   return [...entries.values()]
     .filter(({ mergeCommit }) => commits.has(mergeCommit))
-    .map(({ number }) => number)
-    .sort((a, b) => a - b);
+    .sort((a, b) => a.number - b.number);
 }
 
 function formatEntry({ title, number, author, mergedAt }) {
@@ -214,6 +214,12 @@ function formatBody(seed, entries) {
   );
 }
 
+function visibleEntries(entries) {
+  return entries
+    .filter(({ visible }) => visible)
+    .sort((a, b) => descending(a.mergedAt, b.mergedAt) || b.number - a.number);
+}
+
 function renderChangelog() {
   const { entries, releases } = loadRecords();
   const legacy = read('legacy.md');
@@ -222,27 +228,21 @@ function renderChangelog() {
   );
   if (!pending) throw new Error('Missing pending section in the legacy changelog');
   const [, legacySeverity = '', legacyBody] = pending;
-  const visible = [...entries.values()]
-    .filter(({ visible }) => visible)
-    .sort((a, b) => descending(a.mergedAt, b.mergedAt) || b.number - a.number);
   const assigned = new Set();
   const published = releases.map((release, index) => {
-    const numbers = new Set();
-    for (const number of release.pullRequests) {
-      if (!entries.has(number) || assigned.has(number)) {
-        throw new Error(`Release ${release.version} references missing or already released PR #${number}`);
+    for (const { number, mergeCommit } of release.pullRequests) {
+      if (entries.get(number)?.mergeCommit !== mergeCommit || assigned.has(number)) {
+        throw new Error(
+          `Release ${release.version} references an unknown merge or already released PR #${number}`
+        );
       }
       assigned.add(number);
-      numbers.add(number);
     }
     const seed = index === releases.length - 1 ? legacyBody : '';
-    const body = formatBody(
-      seed,
-      visible.filter(({ number }) => numbers.has(number))
-    );
+    const body = formatBody(seed, visibleEntries(release.pullRequests));
     return `## [${release.version}] - ${day(release.startedAt)}\n\n${body}`;
   });
-  const unreleased = visible.filter(({ number }) => !assigned.has(number));
+  const unreleased = visibleEntries([...entries.values()].filter(({ number }) => !assigned.has(number)));
   const severity =
     severities[
       Math.max(

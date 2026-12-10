@@ -33,6 +33,7 @@ jobs:
       - name: Check changelog changes
         run: |
           git diff --exit-code HEAD^1 HEAD -- CHANGELOG.md
+          git diff --exit-code HEAD^1 HEAD -- ':(glob)changelog.d/*.json'
           git diff --exit-code --diff-filter=DMRT HEAD^1 HEAD -- changelog.d/ ':!changelog.d/README.md'
 
   update:

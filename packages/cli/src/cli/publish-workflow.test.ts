@@ -739,7 +739,7 @@ describe('release finalization', () => {
     }
   });
 
-  it.each(['main', 'staging', 'new-staging', 'older-staging', 'newer-release', 'off-main'])(
+  it.each(['main', 'staging', 'new-staging', 'older-staging', 'newer-release', 'off-main', 'stale-baseline'])(
     'handles finalization for %s while preserving the destination branch history',
     (scenario) => {
       const jobs = loadPublishWorkflow().jobs;
@@ -788,6 +788,11 @@ describe('release finalization', () => {
         git(seed, 'checkout', 'main');
         git(seed, 'reset', '--hard', scenario === 'off-main' ? base : source);
         writeFileSync(resolve(seed, 'newer.txt'), 'new source landed while publishing\n');
+        if (scenario === 'main' || scenario === 'stale-baseline') {
+          mkdirSync(resolve(seed, 'changelog.d'));
+          const record = scenario === 'main' ? 'pr-2026-12-10-42.json' : 'release-1.0.0.json';
+          writeFileSync(resolve(seed, 'changelog.d', record), '{}\n');
+        }
         git(seed, 'add', '.');
         git(seed, 'commit', '-m', 'new source');
         const newer = git(seed, 'rev-parse', 'HEAD');
@@ -795,16 +800,23 @@ describe('release finalization', () => {
         if (scenario === 'staging') git(seed, 'push', 'origin', 'main:staging');
         if (scenario === 'older-staging') git(seed, 'push', 'origin', `${base}:refs/heads/staging`);
         git(directory, 'clone', '--branch', 'main', origin, checkout);
-        const branch = ['main', 'newer-release', 'off-main'].includes(scenario) ? 'main' : 'staging';
+        const branch = ['main', 'newer-release', 'off-main', 'stale-baseline'].includes(scenario)
+          ? 'main'
+          : 'staging';
         const env = {
           ...process.env,
           VERSION: '2.0.0',
           PACKAGE_MODE: 'all',
           IS_PRERELEASE: String(branch === 'staging'),
           GITHUB_SHA: source,
+          RELEASE_TAG_EXISTS: '',
         };
-        const runStep = (script: string) =>
-          execFileSync('bash', ['-c', script], { cwd: checkout, env, stdio: 'pipe' });
+        const runStep = (script: string, overrides: Record<string, string> = {}) =>
+          execFileSync('bash', ['-c', script], {
+            cwd: checkout,
+            env: { ...env, ...overrides },
+            stdio: 'pipe',
+          });
         const run = () => runStep(advance!.run!);
         if (scenario === 'off-main') {
           expect(() => runStep(verifySource!.run!)).toThrow(
@@ -812,6 +824,11 @@ describe('release finalization', () => {
           );
           expect(run).toThrow(/Stable CLI release source must already be on main/);
           expect(git(directory, '--git-dir', origin, 'rev-parse', 'main')).toBe(newer);
+          return;
+        }
+        if (scenario === 'stale-baseline') {
+          expect(() => runStep(verifySource!.run!)).toThrow(/The finalized changelog releases have changed/);
+          expect(() => runStep(verifySource!.run!, { RELEASE_TAG_EXISTS: 'true' })).not.toThrow();
           return;
         }
         if (branch === 'main') expect(() => runStep(verifySource!.run!)).not.toThrow();

@@ -139,14 +139,22 @@ process.stdout.write(typeof response === 'string' ? response : JSON.stringify(re
   assert.match(read('CHANGELOG.md'), /## \[Unreleased\]\n\n## \[1\.1\.0\] - 2026-12-11/);
   assert.match(read('CHANGELOG.md'), /Existing pending note[\s\S]*#42/);
   assert.doesNotMatch(read('CHANGELOG.md'), /#43/);
+  const releaseHeading = '## [1.1.0]';
+  const publishedSection = read('CHANGELOG.md').split(releaseHeading)[1];
+  const releaseRecord = read('changelog.d/release-1.1.0.json');
   commit('Write release records');
   git('tag', '-a', 'v1.1.0', '-m', `Source: ${source}`, '-m', 'Mode: all');
 
   git('checkout', '--quiet', 'main');
-  const canonical = { ...released, title: 'fix(cli): Keep the recorded title' };
-  json('.git/event.json', { pull_request: canonical });
+  const branchRecord = {
+    ...released,
+    title: 'fix(cli): Keep the branch title',
+    labels: [{ name: 'changelog:skip' }],
+  };
+  json('.git/event.json', { pull_request: branchRecord });
   command(['record-event'], env);
   const before = read('changelog.d/pr-2026-12-10-42.json');
+  assert.equal(JSON.parse(before).visible, false);
   json('.git/event.json', { pull_request: released });
   command(['record-event'], env);
   assert.equal(read('changelog.d/pr-2026-12-10-42.json'), before);
@@ -197,10 +205,12 @@ exec "$RELEASE_TEST_GIT" "$@"
   git('merge-base', '--is-ancestor', current, 'HEAD');
   assert.equal(JSON.parse(read('package.json')).version, '1.1.0');
   const result = read('CHANGELOG.md');
-  const [unreleased, release] = result.split('## [1.1.0]');
+  const [unreleased, release] = result.split(releaseHeading);
   assert.match(unreleased, /Unreleased - Minor[\s\S]*#43/);
   assert.doesNotMatch(unreleased, /#42|Existing pending note/);
-  assert.match(release, /Existing pending note[\s\S]*Keep the recorded title \(#42/);
+  assert.match(release, /Existing pending note[\s\S]*Include this merge in the tag \(#42/);
+  assert.equal(release, publishedSection);
+  assert.equal(read('changelog.d/release-1.1.0.json'), releaseRecord);
   assert.equal(read('changelog.d/pr-2026-12-10-42.json'), before);
   assert.ok(result.endsWith(history));
   command(['replay-release', '1.1.0']);

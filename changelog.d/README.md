@@ -3,7 +3,8 @@
 Use the PR title as the change summary. When a PR merges into `main`, the
 Changelog workflow adds `pr-YYYY-MM-DD-NUMBER.json` with its title, author,
 merge timestamp and merge commit, then generates the root `CHANGELOG.md`.
-Open PRs should leave the generated file and existing records alone.
+GitHub checks reject direct edits to the generated file and changes to JSON
+records in PRs.
 
 Conventional titles like `feat(cli): …` and `fix(cli): …` set the changelog
 section and pending SemVer level. A breaking `!:` title or the
@@ -15,13 +16,14 @@ record for every merged PR.
 
 Released history predating this workflow is frozen in `legacy.md`.
 The existing pending text goes into the first stable CLI release after
-migration. Stable `all` and `main` publishes require a source commit already
-on `main` and add a `release-VERSION.json` record listing the PRs included in
-that release. The release workflow can
-recover PRs whose changelog job is still pending. It rebuilds the tagged
-changelog from the release source and rebuilds again on the branch after
-verification so newer merges stay pending. Prereleases and SDK-only releases
-leave these records alone.
+migration. A new stable `all` or `main` publish requires a source commit
+already on `main` with the latest finalized release records. It adds a
+`release-VERSION.json` record with the PR metadata used to render that
+release. The workflow can recover a PR whose changelog job is pending. The
+release record keeps the numbered section identical on the tag and on
+`main` even if the merge job recorded different metadata in the meantime.
+Newer merges stay pending after finalization. Prereleases and SDK-only
+releases leave these records alone.
 
 The renderer reads only the files in this directory and uses the stored merge
 and release dates. Run `node scripts/changelog.mjs check` to compare the
