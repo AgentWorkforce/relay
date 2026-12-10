@@ -1257,6 +1257,7 @@ jobs:
         if: github.event.inputs.dry_run != 'true' && steps.release_tag.outputs.release_exists != 'true' && needs.build.outputs.is_prerelease != 'true'
         uses: softprops/action-gh-release@v2
         with:
+          token: ${{ steps.create_github_app_token.outputs.token }}
           tag_name: v${{ needs.build.outputs.new_version }}
           name: v${{ needs.build.outputs.new_version }}
           make_latest: false
@@ -1266,13 +1267,12 @@ jobs:
           overwrite_files: false
           fail_on_unmatched_files: true
           generate_release_notes: true
-        env:
-          GITHUB_TOKEN: ${{ steps.create_github_app_token.outputs.token }}
 
       - name: Create GitHub Release (prerelease)
         if: github.event.inputs.dry_run != 'true' && steps.release_tag.outputs.release_exists != 'true' && needs.build.outputs.is_prerelease == 'true'
         uses: softprops/action-gh-release@v2
         with:
+          token: ${{ steps.create_github_app_token.outputs.token }}
           tag_name: v${{ needs.build.outputs.new_version }}
           name: v${{ needs.build.outputs.new_version }} (prerelease)
           prerelease: true
@@ -1283,8 +1283,6 @@ jobs:
           overwrite_files: false
           fail_on_unmatched_files: true
           generate_release_notes: true
-        env:
-          GITHUB_TOKEN: ${{ steps.create_github_app_token.outputs.token }}
 
       - name: Upload only missing assets on release retries
         if: github.event.inputs.dry_run != 'true' && steps.release_tag.outputs.release_exists == 'true'
