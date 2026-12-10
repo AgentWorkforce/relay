@@ -23,7 +23,6 @@ import { prepareWorkerAuthoredRuntime } from '../lib/cloud-worker-authored-runti
 import {
   readWorkerEnrollmentToken,
   type WorkerEnrollmentTokenOptions,
-  type WorkerEnrollmentTokenStream,
 } from '../lib/cloud-worker-enrollment-token.js';
 import { buildRelayflowsRunArgs, resolveAgentRelayCliChildCommand } from '../lib/agent-relay-cli-reentry.js';
 import { supportsHostedRuntime } from '../lib/cloud-worker-hosted-process.js';
@@ -37,20 +36,10 @@ import {
   type MaterializedCliCredentials,
 } from '../lib/cloud-worker-cli-credentials.js';
 
-type ExitFn = (code: number) => never;
+import { buildWorkerRuntimeEnv, type CloudWorkerDependencies } from '../lib/cloud-worker-runtime-env.js';
 
-export interface CloudWorkerDependencies {
-  log: (...args: unknown[]) => void;
-  error: (...args: unknown[]) => void;
-  exit: ExitFn;
-  env: NodeJS.ProcessEnv;
-  spawnProcess: typeof spawn;
-  now: () => Date;
-  cwd: () => string;
-  fetchImpl: typeof fetch;
-  stdin?: WorkerEnrollmentTokenStream;
-  resolveAgentRelayCliEntrypoint: () => string;
-}
+// Keep existing command-module imports compatible; runtime libraries use lib directly.
+export { buildWorkerRuntimeEnv, type CloudWorkerDependencies } from '../lib/cloud-worker-runtime-env.js';
 
 function withDefaults(overrides: Partial<CloudWorkerDependencies> = {}): CloudWorkerDependencies {
   return {
@@ -92,45 +81,6 @@ function safePathSegment(value: string): string {
   const cleaned = value.trim().replace(/\\/g, '/');
   const base = path.basename(cleaned || 'path');
   return base.replace(/[^A-Za-z0-9._-]/g, '_') || 'path';
-}
-
-/** Exported for tests. */
-export function buildWorkerRuntimeEnv(
-  payload: WorkerWorkflowPayload,
-  deps: CloudWorkerDependencies,
-  cliCredentialEnv: Record<string, string> = {}
-): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {
-    ...deps.env,
-    ...payload.envSecrets,
-    // Materialised subscription logins (CODEX_HOME/GROK_HOME pointing into the
-    // run dir) win over anything inherited or delivered under those names.
-    ...cliCredentialEnv,
-    AGENT_RELAY_CLOUD_WORKER_RUN_ID: payload.runId,
-    RELAY_WORKSPACE_ID: payload.relayWorkspaceId,
-    RELAY_API_KEY: payload.relaycastApiKey,
-    RELAYCAST_API_KEY: payload.relaycastApiKey,
-    ...(payload.relaycastBaseUrl ? { RELAYCAST_BASE_URL: payload.relaycastBaseUrl } : {}),
-  };
-  // Without a per-run Relayfile credential, set neither: an empty
-  // RELAYFILE_TOKEN would look configured to the SDK and fail its first call.
-  if (payload.relayfileUrl && payload.relayfileToken) {
-    env.RELAYFILE_URL = payload.relayfileUrl;
-    env.RELAYFILE_TOKEN = payload.relayfileToken;
-  } else {
-    delete env.RELAYFILE_URL;
-    delete env.RELAYFILE_TOKEN;
-  }
-  if (payload.fileType === 'ts') {
-    const [major, minor] = process.versions.node.split('.').map(Number);
-    if (!process.versions.bun && (major! < 22 || (major === 22 && minor! < 12))) {
-      throw new Error('Authored worker assignments require Node.js 22.12 or newer, or Bun.');
-    }
-    // Node 22.14 needs this opt-in to import .flow.ts. Keep it scoped to
-    // this assignment and inherited by the standalone Bun CLI's SDK Node child.
-    env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ''} --experimental-strip-types`.trim();
-  }
-  return env;
 }
 
 function assertFreshWorkerAssignment(payload: WorkerWorkflowPayload): void {

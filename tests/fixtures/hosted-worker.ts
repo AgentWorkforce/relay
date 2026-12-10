@@ -9,10 +9,8 @@ import {
   type WorkerWorkflowPayload,
   type ExecuteWorkerAssignment,
 } from '../../packages/cloud/src/worker.js';
-import {
-  createDefaultAssignmentRunner,
-  type CloudWorkerDependencies,
-} from '../../packages/cli/src/cli/commands/cloud-worker.js';
+import { createDefaultAssignmentRunner } from '../../packages/cli/src/cli/commands/cloud-worker.js';
+import type { CloudWorkerDependencies } from '../../packages/cli/src/cli/lib/cloud-worker-runtime-env.js';
 const roots: Array<{ root: string; stateRoot: string; children: Set<ChildProcess> }> = [];
 /** Stop fixture-owned handles after each case; never trust a persisted PID.
  * @returns Resolves after bounded child-handle teardown and private-path cleanup.

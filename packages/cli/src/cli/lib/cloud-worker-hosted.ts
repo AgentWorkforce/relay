@@ -3,8 +3,7 @@ import { mkdir, readFile, writeFile, rename, lstat, rm, open, chmod, readdir } f
 import path from 'node:path';
 import type { ExecuteWorkerAssignment, WorkerWorkflowPayload } from '@agent-relay/cloud';
 import { buildApiUrl, cloudWorkerStateDir } from '@agent-relay/cloud';
-import type { CloudWorkerDependencies } from '../commands/cloud-worker.js';
-import { buildWorkerRuntimeEnv } from '../commands/cloud-worker.js';
+import { buildWorkerRuntimeEnv, type CloudWorkerDependencies } from './cloud-worker-runtime-env.js';
 import {
   HostedCommandNotStartedError,
   supportsHostedRuntime,
