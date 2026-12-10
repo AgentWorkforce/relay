@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `agent-relay-node`: Antigravity turns finish promptly after a reply. Its synchronous Stop hook now waits at most five seconds for an incoming Relay message instead of keeping the chat showing Working for nearly an hour. Later messages remain queued for the chat's next turn.
+- `agent-relay-node`: Antigravity turns finish promptly after a reply. Its synchronous Stop hook now has a five-second idle window, with up to two more seconds for an in-flight response, instead of keeping the chat showing Working for nearly an hour. Later messages remain queued for the chat's next turn.
 
 - `agent-relay-node`: Claude Code and Copilot agents with Agent Relay MCP ask for decisions in the owner's inbox. They keep the request ID and poll for the result, avoiding duplicate DMs. Agents mark requests as blocking when work depends on the decision and report a blocker if the tools are unavailable.
 

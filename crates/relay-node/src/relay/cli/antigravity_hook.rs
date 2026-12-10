@@ -38,9 +38,9 @@ pub fn antigravity_hook(development: bool, event: &str) -> Result<()> {
         None
     };
     // Stop hooks are synchronous in Antigravity: a long poll leaves the chat
-    // showing "Working" after it has already answered. Bound both the whole
-    // wait and each socket call so even an unresponsive core cannot keep the
-    // turn open for minutes.
+    // showing "Working" after it has already answered. Keep a short idle
+    // window, while giving an in-flight poll enough time to return any
+    // message the core has already handed to this hook.
     let until = std::time::Instant::now() + Duration::from_secs(if wait { 5 } else { 0 });
     for poll in 0u64.. {
         if poll > 0 && std::time::Instant::now() >= until {
@@ -51,9 +51,9 @@ pub fn antigravity_hook(development: bool, event: &str) -> Result<()> {
         let body = serde_json::to_vec(&value)?;
         let timeout = match event {
             "start" => Duration::from_secs(18),
-            "stop" if wait => until
-                .saturating_duration_since(std::time::Instant::now())
-                .max(Duration::from_millis(1)),
+            "stop" if wait => {
+                stop_poll_timeout(until.saturating_duration_since(std::time::Instant::now()))
+            }
             "stop" => Duration::from_secs(5),
             _ => Duration::from_secs(8),
         };
@@ -95,6 +95,27 @@ pub fn antigravity_hook(development: bool, event: &str) -> Result<()> {
     }
     std::io::stdout().write_all(b"{}\n")?;
     Ok(())
+}
+
+fn stop_poll_timeout(remaining: Duration) -> Duration {
+    remaining.max(Duration::from_secs(2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_poll_near_the_deadline_can_receive_an_in_flight_message() {
+        assert_eq!(
+            stop_poll_timeout(Duration::from_millis(1)),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            stop_poll_timeout(Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
+    }
 }
 
 #[derive(Deserialize)]
