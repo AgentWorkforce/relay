@@ -28,6 +28,7 @@ type Receipt = {
   report?: Report;
   answer?: { waitId: string; answer: boolean; answeredBy: string };
   repositoryRemote?: string;
+  pendingRepositoryRemote?: string;
   loginFiles?: Array<{ credentialId: string; cli: string; name: string }>;
   loginWriteBackFailed?: string[];
 };
@@ -439,10 +440,15 @@ export function createHostedAssignmentRunner(
             // A continuation has a new run capability and proxy path. Only
             // rebind the exact prior trusted remote; never reset its checkout.
             if (
-              existingRemote !== receipt?.repositoryRemote ||
+              ![receipt?.repositoryRemote, receipt?.pendingRepositoryRemote].includes(existingRemote) ||
               new URL(existingRemote).origin !== base.origin
             )
               throw new Error('hosted_repository_checkout_changed');
+            // Publish both sides before changing git config. If the process
+            // fails before or after set-url, a later authorized continuation
+            // can recognize either exact remote without trusting arbitrary URLs.
+            receipt = { ...receipt!, repositoryRemote: existingRemote, pendingRepositoryRemote: remote };
+            await privateFile(receiptPath, JSON.stringify(receipt));
             await git(['remote', 'set-url', 'origin', remote]);
           }
           if (

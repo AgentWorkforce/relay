@@ -376,11 +376,53 @@ export default flow('approval-proof', async (f) => {
             },
           },
         };
-        expect((await f.runner(resumed)).exitCode).toBe(0);
+        const realSpawn = f.deps.spawnProcess;
+        let failAnswer = true;
+        f.deps.spawnProcess = ((command: string, args: string[], options: Parameters<typeof spawn>[2]) => {
+          if (failAnswer && args.includes('answer')) {
+            failAnswer = false;
+            return spawn(
+              process.execPath,
+              [
+                '-e',
+                `console.log(JSON.stringify({runId:${JSON.stringify(first.engineRunId)},diagnostics:[{kind:'fixture_failure'}]}));process.exitCode=1`,
+              ],
+              options
+            );
+          }
+          return realSpawn(command, args, options);
+        }) as typeof spawn;
+        await expect(f.runner(resumed)).rejects.toThrow('hosted_answer_not_recorded');
+        expect(
+          execFileSync('git', ['remote', 'get-url', 'origin'], {
+            cwd: path.join(f.stateRoot, 'repository'),
+            encoding: 'utf8',
+          }).trim()
+        ).toContain(prefix);
+        const failedPrefix = prefix;
+        const finalId = randomUUID();
+        const finalPath = `/api/v1/workflows/runs/${finalId}`;
+        prefix = `/cloud${finalPath}`;
+        proxyToken = 'sh_fp_after_failure';
+        const recovered = {
+          ...resumed,
+          payload: {
+            ...resumed.payload,
+            runId: finalId,
+            repository: { ...resumed.payload.repository, runId: finalId },
+            providerCredential: {
+              token: proxyToken,
+              credentialPath: `${finalPath}/repository/credential`,
+              gitlabPath: `${finalPath}/gitlab`,
+            },
+          },
+        };
+        expect((await f.runner(recovered)).exitCode).toBe(0);
         expect(await readFile(path.join(f.stateRoot, 'repository/remote-head'), 'utf8')).toContain(sha);
         const config = await readFile(path.join(f.stateRoot, 'repository/.git/config'), 'utf8');
         expect(config).toContain(prefix);
         expect(config).not.toContain(originalPrefix);
+        expect(config).not.toContain(failedPrefix);
         await expect(readFile(path.join(f.stateRoot, 'repository-token'))).rejects.toMatchObject({
           code: 'ENOENT',
         });
