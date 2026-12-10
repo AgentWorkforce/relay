@@ -144,7 +144,10 @@ async fn next(socket: &mut Socket) -> Value {
 }
 
 async fn send(socket: &mut Socket, frame: Value) {
-    socket.send(Message::Text(frame.to_string())).await.unwrap();
+    socket
+        .send(Message::Text(frame.to_string().into()))
+        .await
+        .unwrap();
 }
 
 /// Accepts the node's connection and its registration, answering both.

@@ -239,7 +239,7 @@ impl Connection {
         let id = format!("relay-{}", self.next);
         let frame = json!({ "type": "req", "id": id, "method": method, "params": params });
         self.socket
-            .send(tungstenite::Message::Text(frame.to_string()))
+            .send(tungstenite::Message::Text(frame.to_string().into()))
             .map_err(|_| GatewayError::Unreachable)?;
         let response = self
             .until(deadline, |frame| {

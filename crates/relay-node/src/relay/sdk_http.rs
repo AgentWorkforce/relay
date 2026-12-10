@@ -16,7 +16,7 @@ pub(crate) fn environment_is_safe() -> relaycast::Result<()> {
 
 fn transport(tls: Arc<rustls::ClientConfig>) -> relaycast::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
-        .use_preconfigured_tls((*tls).clone())
+        .tls_backend_preconfigured((*tls).clone())
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()?)
@@ -57,7 +57,7 @@ mod tests {
             ))
             .unwrap();
         Arc::new(
-            rustls::ClientConfig::builder()
+            crate::relay::websocket_tls::client_builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         )
@@ -70,7 +70,7 @@ mod tests {
             include_bytes!("../../tests/fixtures/platform-tls/localhost-key.der").to_vec(),
         );
         let config = Arc::new(
-            rustls::ServerConfig::builder()
+            crate::relay::websocket_tls::server_builder()
                 .with_no_client_auth()
                 .with_single_cert(vec![cert], key.into())
                 .unwrap(),
