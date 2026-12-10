@@ -575,8 +575,12 @@ describe('hosted command lifecycle', () => {
       const abort = new AbortController();
       const ready = path.join(f.root, 'ready');
       const effect = path.join(f.root, 'effect');
-      const grandchild = `const fs=require('node:fs'); process.on('SIGTERM',()=>{});fs.writeFileSync(${JSON.stringify(ready)},String(process.pid));setTimeout(()=>fs.writeFileSync(${JSON.stringify(effect)},'unexpected'),5000);setInterval(()=>{},1000);`;
-      const parent = `const {spawn}=require('node:child_process');spawn(process.execPath,['-e',${JSON.stringify(grandchild)}],{detached:true,stdio:'ignore'});setInterval(()=>{},1000);`;
+      await writeFile(
+        path.join(f.root, 'worker-child.cjs'),
+        "const fs=require('node:fs'); process.on('SIGTERM',()=>{});fs.writeFileSync('ready',String(process.pid));setTimeout(()=>fs.writeFileSync('effect','unexpected'),5000);setInterval(()=>{},1000);"
+      );
+      const parent =
+        "const {spawn}=require('node:child_process');spawn(process.execPath,['worker-child.cjs'],{detached:true,stdio:'ignore'});setInterval(()=>{},1000);";
       const running = runHostedCommand({
         command: process.execPath,
         args: ['-e', parent],
@@ -603,8 +607,13 @@ it.skipIf(!process.env.RELAYFLOWD_BIN)(
     const f = await fixture();
     const ready = path.join(f.stateRoot, 'effect-ready');
     const effect = path.join(f.stateRoot, 'unexpected-effect');
-    const command = `node -e ${JSON.stringify(`require('fs').writeFileSync(${JSON.stringify(ready)},'ready');process.on('SIGTERM',()=>{});setTimeout(()=>require('fs').writeFileSync(${JSON.stringify(effect)},'unexpected'),10000);setInterval(()=>{},1000);`)}`;
-    f.payload.workflow = `import { flow } from '@relayflows/surface';export default flow('cancel-proof',async f=>{await f.run(${JSON.stringify(command)});return f.done('success');});`;
+    await mkdir(f.stateRoot, { recursive: true });
+    await writeFile(
+      path.join(f.stateRoot, 'cancel-effect.cjs'),
+      "require('fs').writeFileSync('effect-ready','ready');process.on('SIGTERM',()=>{});setTimeout(()=>require('fs').writeFileSync('unexpected-effect','unexpected'),10000);setInterval(()=>{},1000);"
+    );
+    f.payload.workflow =
+      "import { flow } from '@relayflows/surface';export default flow('cancel-proof',async f=>{await f.run('node cancel-effect.cjs');return f.done('success');});";
     const controller = new AbortController();
     const running = f.runner({ ...f.input, signal: controller.signal });
     const refusal = expect(running).rejects.toThrow();
