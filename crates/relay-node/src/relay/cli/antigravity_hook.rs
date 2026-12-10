@@ -11,19 +11,14 @@ const MAX_INPUT: u64 = 16 << 20;
 /// Talks only to this user's session socket. On `stop` after normal turn
 /// completion (`NO_TOOL_CALL`), briefly waits for an incoming relay message.
 /// Later messages stay queued for the conversation's next hook invocation.
-pub fn antigravity_hook(development: bool, event: &str) -> Result<()> {
+pub fn antigravity_hook(development: bool, profile: Option<&str>, event: &str) -> Result<()> {
     let Some(mut value) = input(std::io::stdin().lock(), event) else {
         std::io::stdout().write_all(b"{}\n")?;
         return Ok(());
     };
-    let Some(socket) = session_hook_socket(
-        None,
-        &if development {
-            crate::relay::outbound::Build::Development
-        } else {
-            crate::relay::outbound::Build::Production
-        },
-    ) else {
+    let build =
+        crate::relay::outbound::Build::named(development, profile).map_err(anyhow::Error::msg)?;
+    let Some(socket) = session_hook_socket(None, &build) else {
         std::io::stdout().write_all(b"{}\n")?;
         return Ok(());
     };

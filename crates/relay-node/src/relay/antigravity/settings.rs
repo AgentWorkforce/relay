@@ -84,7 +84,7 @@ impl AntigravitySettings {
         if !root.contains_key(HOOK_KEY) {
             return Ok(());
         }
-        let expected = managed_entry(&self.config.helper());
+        let expected = managed_for(&self.config);
         if root.get(HOOK_KEY) == Some(&expected) {
             return Ok(());
         }
@@ -149,7 +149,7 @@ impl AntigravitySettings {
             return crate::platform::fs::write_atomic(&path, &bytes)
                 .map_err(|_| "Could not save Antigravity hooks.".into());
         }
-        let expected = managed_entry(&self.config.helper());
+        let expected = managed_for(&self.config);
         if root.get(HOOK_KEY) == Some(&expected) {
             return Ok(());
         }
@@ -204,6 +204,24 @@ fn managed_entry(executable: &Path) -> Value {
     managed_entry_with_dev(executable, false, 10)
 }
 
+fn managed_for(config: &AntigravityConfig) -> Value {
+    managed_entry_for(&config.helper(), &config.build())
+}
+
+fn managed_entry_for(executable: &Path, build: &crate::relay::outbound::Build) -> Value {
+    if matches!(build, crate::relay::outbound::Build::Production) {
+        return managed_entry(executable);
+    }
+    let mut entry = Map::new();
+    for (event, flag, timeout) in EVENTS {
+        entry.insert(
+            (*event).into(),
+            json!([{"type": "command", "command": hook_command_for(PLATFORM, executable, flag, build), "timeout": timeout}]),
+        );
+    }
+    Value::Object(entry)
+}
+
 fn managed_entry_with_dev(executable: &Path, legacy_dev: bool, stop_timeout: u64) -> Value {
     let mut entry = Map::new();
     for (event, flag, timeout) in EVENTS {
@@ -241,6 +259,20 @@ pub(super) fn hook_command(
             "exec {} antigravity-hook --event {flag}{dev}",
             crate::relay::outbound::shell_quote(&executable.to_string_lossy()),
         ),
+    }
+}
+
+fn hook_command_for(
+    platform: Platform,
+    executable: &Path,
+    flag: &str,
+    build: &crate::relay::outbound::Build,
+) -> String {
+    let base = hook_command(platform, executable, flag, false);
+    match build {
+        crate::relay::outbound::Build::Production => base,
+        crate::relay::outbound::Build::Development => format!("{base} --dev"),
+        crate::relay::outbound::Build::Profile(id) => format!("{base} --profile {id}"),
     }
 }
 
@@ -284,13 +316,14 @@ fn installed_entry(config: &AntigravityConfig) -> io::Result<Option<Value>> {
     let Some(entry) = root.remove(HOOK_KEY) else {
         return Ok(None);
     };
-    if entry == managed_entry(&config.helper()) {
+    if entry == managed_for(config) {
         return Ok(Some(entry));
     }
     let Some(helper) = managed_helper(&entry).filter(|p| helper_usable(PLATFORM, p)) else {
         return Ok(None);
     };
-    let installed = same_helper_file(&helper, &config.helper()) && entry == managed_entry(&helper);
+    let installed = same_helper_file(&helper, &config.helper())
+        && entry == managed_entry_for(&helper, &config.build());
     Ok(installed.then_some(entry))
 }
 
@@ -358,10 +391,17 @@ pub(super) fn caller_is_hook(
         return false;
     }
     let args = table.arguments(pid);
-    let expected = [
+    let mut expected = vec![
         "antigravity-hook".to_owned(),
         "--event".to_owned(),
         event.to_owned(),
     ];
+    match config.build() {
+        crate::relay::outbound::Build::Production => {}
+        crate::relay::outbound::Build::Development => expected.push("--dev".to_owned()),
+        crate::relay::outbound::Build::Profile(id) => {
+            expected.extend(["--profile".to_owned(), id]);
+        }
+    }
     args.len() == expected.len() + 1 && args[1..] == expected[..]
 }

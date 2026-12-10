@@ -315,6 +315,8 @@ pub enum RelayCommands {
     AntigravityHook {
         #[arg(long)]
         dev: bool,
+        #[arg(long)]
+        profile: Option<String>,
         #[arg(long, value_parser = ["start", "pre", "post", "stop"])]
         event: String,
     },
@@ -726,7 +728,11 @@ pub fn run(command: RelayCommands) -> Result<()> {
         } => relay::cli::codex_stop_hook(socket.as_deref(), &build(dev, profile)?),
         RelayCommands::DevinHook { dev } => relay::cli::devin_hook(dev),
         RelayCommands::CopilotHook { dev, event } => relay::cli::copilot_hook(dev, &event),
-        RelayCommands::AntigravityHook { dev, event } => relay::cli::antigravity_hook(dev, &event),
+        RelayCommands::AntigravityHook {
+            dev,
+            profile,
+            event,
+        } => relay::cli::antigravity_hook(dev, profile.as_deref(), &event),
         RelayCommands::AntigravitySidecar { dev, profile } => {
             relay::cli::antigravity_sidecar(dev, profile.as_deref())
         }

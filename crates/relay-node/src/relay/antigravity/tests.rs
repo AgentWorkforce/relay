@@ -209,6 +209,13 @@ fn profile_sidecar_targets_its_own_core_and_refresh_respects_off() {
     config.set_build(crate::relay::outbound::Build::Profile("wakeqa".into()));
     let settings = AntigravitySettings::new(&config, helper_at("agent-relay-probe"));
     settings.set_enabled(true).unwrap();
+    assert!(settings.enabled());
+    for event in ["start", "pre", "post", "stop"] {
+        let command = super::settings::installed_command(&config, event).unwrap();
+        assert!(command.ends_with(&format!(
+            "antigravity-hook --event {event} --profile wakeqa"
+        )));
+    }
     let definition = config
         .config_dir
         .join("sidecars/agent-relay-wake/sidecar.json");
