@@ -218,8 +218,8 @@ fn exact_hook_claim_survives_reopen_and_requires_native_acceptance() {
     assert!(answer["reason"].as_str().unwrap().contains("Hello Copilot"));
     assert_eq!(
         hook_answer(&config, &table, 501, 103, &payload),
-        Some(json!({})),
-        "a second hook cannot take the same claim"
+        None,
+        "a second stop is released and cannot take the same claim"
     );
     let reopened = CopilotConfig::from_env(&|_| None, &config.home);
     reopened.set_helper("/opt/agent-relay-desktop-probe".into());
