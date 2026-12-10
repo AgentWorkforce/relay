@@ -26,7 +26,7 @@ impl CopilotSettings {
     }
     pub fn set_enabled(&self, enabled: bool) -> Result<(), String> {
         if enabled && !proof::SUPPORTED {
-            return Err("Copilot chat delivery is currently available only in VS Code on macOS and Windows. Hosted MCP setup is available on this platform.".into());
+            return Err("Copilot chat delivery is currently available only in VS Code and the GitHub Copilot app on macOS and Windows. Hosted MCP setup is available on this platform.".into());
         }
         if enabled && !self.config.helper().is_absolute() {
             return Err("Copilot requires an absolute managed helper path.".into());
