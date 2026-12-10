@@ -639,7 +639,20 @@ pub fn hook_answer(
         return None;
     }
     observe(config, sid, runtime, payload)?;
-    take_answer(config, payload, sid, event, still_current)
+    let claim_deadline_ms = payload["relayClaimDeadlineMs"].as_u64();
+    let still_waiting = || {
+        still_current()
+            && table.process(pid) == Some(hook)
+            && !table.zombie(pid)
+            && table.process(runtime.pid) == Some(runtime)
+            && !table.zombie(runtime.pid)
+            && claim_deadline_ms.is_none_or(|deadline| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .is_ok_and(|now| now.as_millis() <= u128::from(deadline))
+            })
+    };
+    take_answer(config, payload, sid, event, still_current, &still_waiting)
 }
 
 fn take_answer(
@@ -648,6 +661,7 @@ fn take_answer(
     sid: &str,
     event: &str,
     still_current: &(dyn Fn() -> bool + Sync),
+    still_waiting: &dyn Fn() -> bool,
 ) -> Option<Value> {
     if !still_current() {
         return None;
@@ -686,14 +700,15 @@ fn take_answer(
     } else {
         crate::relay::codex::turn_hook::HookEvent::PostToolUse
     };
-    // Re-check workspace/generation immediately before claiming so we never
-    // consume an offer and then reject it upstream.
-    if !still_current() {
-        return None;
-    }
+    // Re-check workspace, generation and hook liveness under the journal
+    // lock. A blocked server task may run after its socket client exits.
     let Some(answer) = bindings
         .iter()
-        .map(|binding| config.inbox.answer(&format!("{sid}:{binding}"), kind))
+        .map(|binding| {
+            config
+                .inbox
+                .answer_if(&format!("{sid}:{binding}"), kind, still_waiting)
+        })
         .find(|answer| answer.as_object().is_some_and(|o| !o.is_empty()))
     else {
         return Some(idle());

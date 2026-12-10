@@ -1091,6 +1091,104 @@ fn unregistered_stop_signals_no_wait_and_stale_fence_does_not_strand_offers() {
 }
 
 #[test]
+fn stop_hook_exiting_while_claim_lock_waits_leaves_message_for_next_turn() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    use crate::relay::codex::turn_hook::Claimed;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, ls_pid) = setup_fake_antigravity(home.path(), &[SID_A]);
+    let helper = home.path().join("agent-relay-probe");
+    std::fs::write(&helper, b"bin").unwrap();
+    AntigravitySettings::new(&config, helper.clone())
+        .set_enabled(true)
+        .unwrap();
+    table
+        .trusted_relay_helpers
+        .lock()
+        .unwrap()
+        .insert(helper.clone());
+    let hook = FakeProcess {
+        parent: hook_launcher(proof::PLATFORM, &config, &table, ls_pid, "stop"),
+        uid: 501,
+        start: 40,
+        executable: Some(helper),
+        arguments: vec![
+            "agent-relay-probe".into(),
+            "antigravity-hook".into(),
+            "--event".into(),
+            "stop".into(),
+        ],
+        cwd: Some(config.config_dir.clone()),
+        ..Default::default()
+    };
+    table.insert(200, hook.clone());
+    let binding = "agent-1:100";
+    let msg_ref = crate::relay::delivery::policy::MessageRef::of("msg-late-claim");
+    let text = format!("[via Agent Relay ref {msg_ref}]\nStill queued");
+    let _ = send(
+        &config,
+        &table,
+        501,
+        SID_A,
+        binding,
+        "msg-late-claim",
+        &text,
+    );
+    let payload = json!({
+        "conversationId": SID_A,
+        "relayEvent": "stop",
+        "terminationReason": "NO_TOOL_CALL",
+        "relayBinding": binding,
+    });
+
+    // The server has authenticated the first hook but stalls waiting for the
+    // journal lock. Its client times out and exits before the claim can commit.
+    let lock = crate::platform::fs::lock_exclusive_migrating_legacy(
+        &config.state().join("claims.json").with_extension("lock"),
+    )
+    .unwrap();
+    let checks = AtomicUsize::new(0);
+    let (ready, reached) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            hook_answer(&config, &table, 501, 200, &payload, &|| {
+                if checks.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ready.send(()).unwrap();
+                }
+                true
+            })
+        });
+        reached.recv_timeout(Duration::from_secs(2)).unwrap();
+        table.remove(200);
+        drop(lock);
+        assert!(first.join().unwrap().is_some());
+    });
+    let claim_id = format!("{SID_A}:msg-late-claim");
+    assert_eq!(config.inbox.claimed(&claim_id), Claimed::Offered);
+
+    let mut next = hook;
+    next.start = 41;
+    table.insert(201, next);
+    let mut expired = payload.clone();
+    expired["relayClaimDeadlineMs"] = json!(0);
+    let timed_out = hook_answer(&config, &table, 501, 201, &expired, &|| true).unwrap();
+    assert!(timed_out.get("decision").is_none());
+    assert_eq!(config.inbox.claimed(&claim_id), Claimed::Offered);
+    let answer = hook_answer(&config, &table, 501, 201, &payload, &|| true).unwrap();
+    assert_eq!(answer["decision"], "continue");
+    assert!(answer["reason"].as_str().unwrap().contains("Still queued"));
+    assert!(matches!(
+        config.inbox.claimed(&claim_id),
+        Claimed::Hook { .. }
+    ));
+    let duplicate = hook_answer(&config, &table, 501, 201, &payload, &|| true).unwrap();
+    assert!(duplicate.get("decision").is_none());
+}
+
+#[test]
 fn receipts_match_exact_refs_ignore_tool_steps_and_respect_turn_boundaries() {
     let home = tempfile::tempdir().unwrap();
     let config = AntigravityConfig::from_env(&|_| None, home.path());

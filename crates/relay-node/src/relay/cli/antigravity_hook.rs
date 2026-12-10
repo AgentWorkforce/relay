@@ -48,7 +48,6 @@ pub fn antigravity_hook(development: bool, event: &str) -> Result<()> {
         }
         // The core logs a waiting stop hook's decision on its first poll only.
         value["relayPoll"] = json!(poll);
-        let body = serde_json::to_vec(&value)?;
         let timeout = match event {
             "start" => Duration::from_secs(18),
             "stop" if wait => {
@@ -57,6 +56,19 @@ pub fn antigravity_hook(development: bool, event: &str) -> Result<()> {
             "stop" => Duration::from_secs(5),
             _ => Duration::from_secs(8),
         };
+        // The server's blocking claim may resume after this socket poll has
+        // timed out. Leave a small response margin and fence the claim on the
+        // server while its journal lock is held.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis();
+        value["relayClaimDeadlineMs"] = json!(
+            now_ms
+                + timeout
+                    .saturating_sub(Duration::from_millis(500))
+                    .as_millis()
+        );
+        let body = serde_json::to_vec(&value)?;
         let Ok((status, bytes)) =
             socket_response(&socket, "POST", "/antigravity/hook", &body, timeout)
         else {

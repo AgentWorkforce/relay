@@ -532,10 +532,22 @@ impl TurnInbox {
     /// offers, once its claim is on disk; `None` when nothing waits or the
     /// claim cannot be written.
     fn take(&self, thread: &str) -> Option<(String, String)> {
+        self.take_if(thread, &|| true)
+    }
+
+    /// Check the caller while holding the claim lock, immediately before the
+    /// route changes. A blocking hook task may outlive its socket client.
+    fn take_if(&self, thread: &str, still_waiting: &dyn Fn() -> bool) -> Option<(String, String)> {
         let thread = thread.to_lowercase();
         let mut offers = self.offers();
+        if offers.is_empty() {
+            return None;
+        }
         let taken = self
             .edit(|journal, now| {
+                if !still_waiting() {
+                    return (None, false);
+                }
                 let first = journal
                     .claims
                     .iter()
@@ -597,6 +609,20 @@ impl TurnInbox {
     /// PostToolUse context or a Stop continuation, else `{}`.
     pub fn answer(&self, thread: &str, event: HookEvent) -> Value {
         self.answer_with_note(thread, event, PEER_AUTHORITY_NOTE)
+    }
+
+    /// Answer only while the authenticated hook caller is still alive. The
+    /// check runs under the claim lock, after any wait for another writer.
+    pub fn answer_if(
+        &self,
+        thread: &str,
+        event: HookEvent,
+        still_waiting: &dyn Fn() -> bool,
+    ) -> Value {
+        match self.take_if(thread, still_waiting) {
+            Some((_, text)) => output(event, &framed_with_note(&text, PEER_AUTHORITY_NOTE)),
+            None => json!({}),
+        }
     }
 
     /// A harness may use a shorter authority note when hook context is
