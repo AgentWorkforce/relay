@@ -452,28 +452,51 @@ it.skipIf(!process.env.RELAYFLOWD_BIN)(
   10000
 );
 
-it('keeps cleaned running receipts uncertain without recovering removed login files', async () => {
-  const f = await fixture();
-  await fsp.mkdir(f.stateRoot, { recursive: true });
-  const receiptPath = path.join(f.stateRoot, 'receipt.json');
-  await fsp.writeFile(
-    receiptPath,
-    JSON.stringify({
-      identity: validateHostedPayload(f.payload),
-      phase: 'running',
-      runtimeStopped: true,
-      cleanupPending: false,
-      loginFiles: [{ credentialId: 'codex-fixture', cli: 'codex', name: '.codex/auth.json' }],
-    })
-  );
-  const fetchMock = vi.fn();
-  f.deps.fetchImpl = fetchMock;
-  await expect(f.runner(f.input)).rejects.toThrow('hosted_execution_outcome_unconfirmed');
-  expect(fetchMock).not.toHaveBeenCalled();
-  const receipt = JSON.parse(await fsp.readFile(receiptPath, 'utf8'));
-  expect(receipt.cleanupPending).toBe(false);
-  expect(receipt.loginWriteBackFailed).toBeUndefined();
-});
+it.each([false, true])(
+  'retains the uncertain running quarantine lock and refuses redelivery before work (cleanup pending: %s)',
+  async (cleanupPending) => {
+    const f = await fixture();
+    f.payload.workflow =
+      "import {flow} from '@relayflows/surface';export default flow('must-not-run',async f=>{await f.run(\"printf unexpected >> effects\");return f.done('success');});";
+    await fsp.mkdir(f.stateRoot, { recursive: true });
+    const receiptPath = path.join(f.stateRoot, 'receipt.json');
+    await fsp.writeFile(
+      receiptPath,
+      JSON.stringify({
+        identity: validateHostedPayload(f.payload),
+        phase: 'running',
+        runtimeStopped: true,
+        cleanupPending,
+        ...(!cleanupPending
+          ? { loginFiles: [{ credentialId: 'codex-fixture', cli: 'codex', name: '.codex/auth.json' }] }
+          : {}),
+      })
+    );
+    const fetchMock = vi.fn();
+    const spawnMock = vi.fn();
+    f.deps.fetchImpl = fetchMock;
+    f.deps.spawnProcess = spawnMock as typeof spawn;
+    await expect(f.runner(f.input)).rejects.toThrow('hosted_execution_outcome_unconfirmed');
+    const lockState = await fsp.stat(path.join(f.stateRoot, 'execution.lock')).catch(() => undefined);
+    // Invoke the real runner again before assertions: the retained lock must
+    // refuse delivery before even the running-receipt recovery is entered.
+    const redelivery = await f.runner(f.input).then(
+      () => 'unexpected success',
+      (error: Error) => error.message
+    );
+    expect(lockState?.isFile()).toBe(true);
+    expect(redelivery).toBe('hosted_execution_locked');
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(spawnMock).not.toHaveBeenCalled();
+    await expect(fsp.stat(path.join(f.stateRoot, 'workflow.flow.ts'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    await expect(fsp.stat(path.join(f.stateRoot, 'effects'))).rejects.toMatchObject({ code: 'ENOENT' });
+    const receipt = JSON.parse(await fsp.readFile(receiptPath, 'utf8'));
+    expect(receipt.cleanupPending).toBe(false);
+    expect(receipt.loginWriteBackFailed).toBeUndefined();
+  }
+);
 
 it('best-effort kills its live direct child when process probes fail but still refuses confirmation', async () => {
   const f = await fixture();

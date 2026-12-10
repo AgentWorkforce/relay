@@ -288,6 +288,7 @@ export function createHostedAssignmentRunner(
         return written.failed.map((file) => file.cli);
       };
       if (receipt?.phase === 'running') {
+        retainLock = true;
         // A crash may leave a live runtime. A lock cleared by age alone is
         // insufficient evidence to write back or delete its private files.
         if (receipt.runtimeStopped !== true) {
