@@ -1669,7 +1669,7 @@ fn settings_extension_refresh_and_legacy_dev_cleanup() {
         "SessionStart": [{"type": "command", "command": dev("start"), "timeout": 20}],
         "PreInvocation": [{"type": "command", "command": dev("pre"), "timeout": 10}],
         "PostInvocation": [{"type": "command", "command": dev("post"), "timeout": 10}],
-        "Stop": [{"type": "command", "command": dev("stop"), "timeout": 3600}],
+        "Stop": [{"type": "command", "command": dev("stop"), "timeout": 10}],
     });
     doc.as_object_mut()
         .unwrap()

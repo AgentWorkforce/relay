@@ -9,8 +9,8 @@ const MAX_INPUT: u64 = 16 << 20;
 
 /// Antigravity lifecycle hook client (`antigravity-hook --event start|pre|post|stop`).
 /// Talks only to this user's session socket. On `stop` after normal turn
-/// completion (`NO_TOOL_CALL`), waits for incoming relay messages until a
-/// message arrives, the socket rejects/closes, or the timeout approaches.
+/// completion (`NO_TOOL_CALL`), briefly waits for an incoming relay message.
+/// Later messages stay queued for the conversation's next hook invocation.
 pub fn antigravity_hook(development: bool, event: &str) -> Result<()> {
     let Some(mut value) = input(std::io::stdin().lock(), event) else {
         std::io::stdout().write_all(b"{}\n")?;
@@ -37,16 +37,26 @@ pub fn antigravity_hook(development: bool, event: &str) -> Result<()> {
     } else {
         None
     };
-    let until = std::time::Instant::now() + Duration::from_secs(if wait { 3540 } else { 0 });
+    // Stop hooks are synchronous in Antigravity: a long poll leaves the chat
+    // showing "Working" after it has already answered. Bound both the whole
+    // wait and each socket call so even an unresponsive core cannot keep the
+    // turn open for minutes.
+    let until = std::time::Instant::now() + Duration::from_secs(if wait { 5 } else { 0 });
     for poll in 0u64.. {
+        if poll > 0 && std::time::Instant::now() >= until {
+            break;
+        }
         // The core logs a waiting stop hook's decision on its first poll only.
         value["relayPoll"] = json!(poll);
         let body = serde_json::to_vec(&value)?;
-        let timeout = Duration::from_secs(match event {
-            "start" => 18,
-            "stop" => 30,
-            _ => 8,
-        });
+        let timeout = match event {
+            "start" => Duration::from_secs(18),
+            "stop" if wait => until
+                .saturating_duration_since(std::time::Instant::now())
+                .max(Duration::from_millis(1)),
+            "stop" => Duration::from_secs(5),
+            _ => Duration::from_secs(8),
+        };
         let Ok((status, bytes)) =
             socket_response(&socket, "POST", "/antigravity/hook", &body, timeout)
         else {
@@ -78,7 +88,10 @@ pub fn antigravity_hook(development: bool, event: &str) -> Result<()> {
                 break;
             }
         }
-        std::thread::sleep(Duration::from_millis(1000));
+        std::thread::sleep(
+            Duration::from_millis(1000)
+                .min(until.saturating_duration_since(std::time::Instant::now())),
+        );
     }
     std::io::stdout().write_all(b"{}\n")?;
     Ok(())

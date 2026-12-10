@@ -15,7 +15,7 @@ const EVENTS: &[(&str, &str, u64)] = &[
     ("SessionStart", "start", 20),
     ("PreInvocation", "pre", 10),
     ("PostInvocation", "post", 10),
-    ("Stop", "stop", 3600),
+    ("Stop", "stop", 10),
 ];
 
 pub struct AntigravitySettings {
