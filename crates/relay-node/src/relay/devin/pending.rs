@@ -19,6 +19,7 @@ const PER_REGISTRATION: usize = 8;
 const PER_REGISTRATION_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OFFERS: usize = 256;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
+const MAX_POLICY_BYTES: usize = 2048;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PendingMessage {
@@ -31,6 +32,9 @@ struct Offer {
     revision: u64,
     registration: Registration,
     message: PendingMessage,
+    // Only fields used by the shared delivery policy. Never a second copy of
+    // a message body, attachment payload or provider credential.
+    policy: Delivery,
 }
 #[derive(Default)]
 pub(crate) struct Offers {
@@ -39,15 +43,57 @@ pub(crate) struct Offers {
 }
 
 impl Offers {
+    #[cfg(test)]
     fn publish(&mut self, registration: &Registration, message: PendingMessage) -> bool {
+        let policy = Delivery {
+            id: message.delivery_id.clone(),
+            message_id: message.message_id.clone(),
+            ..Default::default()
+        };
+        self.publish_with_policy(registration, message, &policy)
+    }
+    fn publish_with_policy(
+        &mut self,
+        registration: &Registration,
+        message: PendingMessage,
+        delivery: &Delivery,
+    ) -> bool {
+        // Bound the additional policy metadata independently of rendered text.
+        if delivery.sender.as_ref().map_or(0, String::len)
+            + delivery.sender_address.as_ref().map_or(0, String::len)
+            > MAX_POLICY_BYTES
+        {
+            return false;
+        }
         self.entries.retain(|o| {
             o.registration == *registration
                 || (o.registration.target != registration.target
                     && o.registration.agent_id != registration.agent_id)
         });
-        if self.entries.iter().any(|o| {
+        let policy = Delivery {
+            id: delivery.id.clone(),
+            message_id: delivery.message_id.clone(),
+            sender: delivery.sender.clone(),
+            sender_address: delivery.sender_address.clone(),
+            ..Default::default()
+        };
+        if let Some(index) = self.entries.iter().position(|o| {
             o.registration == *registration && o.message.delivery_id == message.delivery_id
         }) {
+            if self.entries[index].message.message_id != message.message_id {
+                return false;
+            }
+            // A canonical queue read may supply a sender address omitted by a
+            // push frame. Keep the original text, but judge the current policy
+            // evidence. Revision-fence snapshots taken before this refresh.
+            if self.entries[index].policy != policy {
+                let Some(revision) = self.revision.checked_add(1) else {
+                    return false;
+                };
+                self.revision = revision;
+                self.entries[index].revision = revision;
+                self.entries[index].policy = policy;
+            }
             return true;
         }
         let bytes = |m: &PendingMessage| m.text.len() + m.message_id.len() + m.delivery_id.len();
@@ -78,9 +124,11 @@ impl Offers {
             revision,
             registration: registration.clone(),
             message,
+            policy,
         });
         true
     }
+    #[cfg(test)]
     fn read(&self, registration: &Registration) -> Vec<PendingMessage> {
         self.entries
             .iter()
@@ -149,7 +197,7 @@ impl Core {
         self.prune_devin_offers(&self.devin_inbox_config());
         // Store -> delivery is Core's existing lock order. No filesystem I/O
         // runs here, and a stale store snapshot cannot erase a newer offer.
-        self.store.read(|store| {
+        let offers = self.store.read(|store| {
             let mut state = self.delivery.lock().unwrap_or_else(PoisonError::into_inner);
             state
                 .devin_offers
@@ -158,8 +206,26 @@ impl Core {
             if !store.registrations.contains(registration) {
                 return vec![];
             }
-            state.devin_offers.read(registration)
-        })
+            state
+                .devin_offers
+                .entries
+                .iter()
+                .filter(|o| o.registration == *registration)
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        // Do not take the policy lock under the store or delivery locks. This
+        // runs again at the managed handoff, after its process/signature work.
+        offers
+            .into_iter()
+            .filter(|o| {
+                matches!(
+                    self.claude_delivery.decide(&o.registration, &o.policy),
+                    crate::relay::claude_delivery_policy::Decision::Deliver
+                )
+            })
+            .map(|o| o.message)
+            .collect()
     }
     pub(crate) fn record_devin_offer(
         &self,
@@ -179,13 +245,14 @@ impl Core {
         if !is_staged {
             return;
         }
-        if !state.devin_offers.publish(
+        if !state.devin_offers.publish_with_policy(
             registration,
             PendingMessage {
                 delivery_id: delivery.id.clone(),
                 message_id: delivery.message_id.clone(),
                 text: text.into(),
             },
+            delivery,
         ) {
             crate::relay::diagnostics::write(format_args!(
                 "[devin] pending offer view is full; delivery remains queued"

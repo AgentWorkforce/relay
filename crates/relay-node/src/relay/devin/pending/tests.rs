@@ -83,6 +83,82 @@ fn read_is_non_consuming_ordered_and_scoped_to_the_full_current_registration() {
     assert_eq!(core.pending_devin_for(&r), first);
     assert!(!core.devin_inbox_config().inbox().join("claimed").exists());
 }
+#[test]
+fn a_new_organization_hold_blocks_staged_mail_but_preserves_approved_and_admin_messages() {
+    let root = tempfile::tempdir().unwrap();
+    let core = fixture(root.path());
+    let r = registration();
+    register(&core, &r);
+    offer(&core, &r, "ordinary", "held text");
+    core.claude_delivery
+        .set_organization_hold(Some(std::collections::BTreeSet::from(
+            ["admin@host".into()],
+        )));
+    assert!(core.pending_devin_for(&r).is_empty());
+    let delivery = Delivery {
+        id: "delivery-ordinary".into(),
+        message_id: "ordinary".into(),
+        ..Default::default()
+    };
+    core.claude_delivery.hold(&r, &delivery).unwrap();
+    core.claude_delivery.approve(&delivery.id).unwrap();
+    assert_eq!(core.pending_devin_for(&r)[0].message_id, "ordinary");
+    core.claude_delivery
+        .consume(
+            &delivery.id,
+            &r.name,
+            crate::relay::claude_delivery_policy::PriorOutcome::Delivered,
+        )
+        .unwrap();
+    assert!(core.pending_devin_for(&r).is_empty());
+    let config = core.devin_inbox_config();
+    crate::platform::fs::write_private(
+        &config
+            .inbox()
+            .join(inbox::message_file(&r.target.id, "admin")),
+        b"admin text",
+    )
+    .unwrap();
+    core.record_devin_offer(
+        &r,
+        &Delivery {
+            id: "delivery-admin".into(),
+            message_id: "admin".into(),
+            sender: Some("Admin".into()),
+            ..Default::default()
+        },
+        "admin text",
+        &InjectOutcome::Accepted("push omitted the address".into()),
+    );
+    assert!(core.pending_devin_for(&r).is_empty());
+    core.record_devin_offer(
+        &r,
+        &Delivery {
+            id: "delivery-admin".into(),
+            message_id: "admin".into(),
+            sender: Some("Admin".into()),
+            sender_address: Some("admin@host".into()),
+            ..Default::default()
+        },
+        "admin text",
+        &InjectOutcome::Accepted("staged".into()),
+    );
+    assert_eq!(
+        core.pending_devin_for(&r)
+            .iter()
+            .map(|o| o.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["admin"]
+    );
+    core.claude_delivery.set_organization_hold(None);
+    assert_eq!(
+        core.pending_devin_for(&r)
+            .iter()
+            .map(|o| o.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["admin"]
+    );
+}
 
 #[test]
 fn stale_generation_is_not_carried_into_a_new_binding() {
