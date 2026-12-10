@@ -116,14 +116,15 @@ pub fn runtime(table: &dyn ProcessTable, pid: i32, uid: u32) -> Option<ProcessIn
         return super::desktop::runtime(table, process, &exe);
     };
     let relative = exe
-        .strip_prefix(root.join("Resources/app/node_modules.asar.unpacked/@github"))
+        .strip_prefix(root.join("Resources/app/node_modules.asar.unpacked"))
         .ok()?;
     let parts: Vec<_> = relative.iter().map(|s| s.to_string_lossy()).collect();
-    if parts.len() != 4
-        || !parts[0].starts_with("copilot-sdk-darwin-")
-        || parts[1] != "prebuilds"
-        || !parts[2].starts_with("darwin-")
-        || parts[3] != "copilot-runtime"
+    if parts.len() != 5
+        || !matches!(parts[0].as_ref(), "@github" | "@microsoft")
+        || !parts[1].starts_with("copilot-sdk-darwin-")
+        || parts[2] != "prebuilds"
+        || !parts[3].starts_with("darwin-")
+        || parts[4] != "copilot-runtime"
     {
         return None;
     }
@@ -441,6 +442,58 @@ pub(crate) mod tests {
         );
         (home, config, table, lock)
     }
+    #[cfg(not(windows))]
+    #[test]
+    fn mac_vscode_accepts_both_signed_sdk_package_roots() {
+        for package in ["@github", "@microsoft"] {
+            let (_home, config, table, _) = fixture();
+            let runtime = Path::new(ROOT).join(format!(
+                "Resources/app/node_modules.asar.unpacked/{package}/copilot-sdk-darwin-arm64/prebuilds/darwin-arm64/copilot-runtime"
+            ));
+            table.trusted_vscode.lock().unwrap().insert(runtime.clone());
+            table
+                .processes
+                .lock()
+                .unwrap()
+                .get_mut(&102)
+                .unwrap()
+                .executable = Some(runtime.clone());
+            assert_eq!(held(&config, &table, 102, 501), [SID], "{package}");
+
+            table.trusted_vscode.lock().unwrap().remove(&runtime);
+            assert!(
+                held(&config, &table, 102, 501).is_empty(),
+                "unsigned {package}"
+            );
+            table.trusted_vscode.lock().unwrap().insert(runtime);
+            table
+                .processes
+                .lock()
+                .unwrap()
+                .get_mut(&102)
+                .unwrap()
+                .parent = 100;
+            assert!(
+                held(&config, &table, 102, 501).is_empty(),
+                "wrong parent {package}"
+            );
+        }
+
+        let (_home, config, table, _) = fixture();
+        let other = Path::new(ROOT).join(
+            "Resources/app/node_modules.asar.unpacked/@other/copilot-sdk-darwin-arm64/prebuilds/darwin-arm64/copilot-runtime",
+        );
+        table.trusted_vscode.lock().unwrap().insert(other.clone());
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&102)
+            .unwrap()
+            .executable = Some(other);
+        assert!(held(&config, &table, 102, 501).is_empty());
+    }
+
     #[test]
     fn native_held_descriptor_proves_exact_session_only_to_direct_hook() {
         let (_home, config, table, _) = fixture();
