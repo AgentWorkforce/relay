@@ -259,10 +259,22 @@ export function createHostedAssignmentRunner(
       };
       const recoverLogins = async () => {
         if (!receipt?.loginFiles?.length) return [] as string[];
-        if (!payload.cliCredentials) return receipt.loginFiles.map((file) => file.cli);
         const home = cliLoginHome(root);
+        const pending: NonNullable<Receipt['loginFiles']> = [];
+        for (const file of receipt.loginFiles) {
+          const status = await lstat(path.join(home, file.name)).catch((error: NodeJS.ErrnoException) => {
+            if (error.code === 'ENOENT') return undefined;
+            throw error;
+          });
+          if (!status) continue;
+          if (!status.isFile() || status.isSymbolicLink())
+            throw new Error('hosted_login_receipt_binding_changed');
+          pending.push(file);
+        }
+        if (!pending.length) return [] as string[];
+        if (!payload.cliCredentials) return pending.map((file) => file.cli);
         if (
-          !receipt.loginFiles.every((file) =>
+          !pending.every((file) =>
             payload.cliCredentials?.credentials?.some(
               (offered) => offered.credentialId === file.credentialId && offered.cli === file.cli
             )
@@ -275,7 +287,7 @@ export function createHostedAssignmentRunner(
           materialized: {
             home,
             env: {},
-            files: receipt.loginFiles.map((file) => ({
+            files: pending.map((file) => ({
               credentialId: file.credentialId,
               cli: file.cli,
               filePath: path.join(home, file.name),
@@ -284,7 +296,7 @@ export function createHostedAssignmentRunner(
           },
           fetchImpl: deps.fetchImpl,
           log: deps.log,
-        }).catch(() => ({ written: 0, failed: receipt!.loginFiles! }));
+        }).catch(() => ({ written: 0, failed: pending }));
         return written.failed.map((file) => file.cli);
       };
       if (receipt?.phase === 'running') {
@@ -522,7 +534,7 @@ export function createHostedAssignmentRunner(
             if (!refreshing)
               refreshing = refresh('refresh')
                 .catch(async () => {
-                  if (refreshAbort.signal.aborted) return;
+                  if (refreshAbort.signal.aborted || signal.aborted) return;
                   const removed = await Promise.allSettled([
                     rm(tokenFile, { force: true }),
                     rm(path.join(root, 'gh'), { recursive: true, force: true }),

@@ -779,21 +779,35 @@ export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promi
   ): Promise<void> => {
     const existing = inFlightReports.get(runId);
     if (existing) return existing;
+    const firstDeadline = new AbortController();
+    let graceSignal: AbortSignal | undefined;
+    const expireGrace = () => firstDeadline.abort();
+    const shutdown = () => {
+      if (graceSignal) return;
+      graceSignal = AbortSignal.timeout(3000);
+      graceSignal.addEventListener('abort', expireGrace, { once: true });
+    };
+    if (firstSend) {
+      statusSignal.addEventListener('abort', shutdown, { once: true });
+      if (statusSignal.aborted) shutdown();
+    }
     const sending = reportCloudWorkerAssignmentStatus({
       worker: options.worker,
       runId,
       fetchImpl,
       status,
-      // A committed first report gets a short grace even after SIGTERM.
-      // Heartbeat retries remain abortable and cannot extend shutdown.
-      signal: firstSend ? undefined : statusSignal,
-      timeoutMs: firstSend && statusSignal.aborted ? 3000 : timeoutMs,
+      // Keep the normal deadline until SIGTERM starts a separate3s grace.
+      // Heartbeat retries remain immediately abortable.
+      signal: firstSend ? firstDeadline.signal : statusSignal,
+      timeoutMs,
     });
     inFlightReports.set(runId, sending);
     try {
       await sending;
       if (pendingReports.get(runId) === status) pendingReports.delete(runId);
     } finally {
+      statusSignal.removeEventListener('abort', shutdown);
+      graceSignal?.removeEventListener('abort', expireGrace);
       if (inFlightReports.get(runId) === sending) inFlightReports.delete(runId);
     }
   };
@@ -944,7 +958,7 @@ export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promi
             };
             // Only failed sends enter the retry queue; heartbeats cannot
             // duplicate the normal first send while it is still in flight.
-            await sendTerminal(assignment.runId, terminal, 3000, true);
+            await sendTerminal(assignment.runId, terminal, options.once ? 3000 : 30_000, true);
             if (runtimeUnsafe(terminal)) throw new WorkerRuntimeSafetyError();
             options.log?.(`Assignment ${assignment.runId} completed.`);
           } catch (error) {

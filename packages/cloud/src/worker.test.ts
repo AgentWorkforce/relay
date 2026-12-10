@@ -31,6 +31,16 @@ afterEach(() => {
   fs.rmSync(tmpHome, { recursive: true, force: true });
 });
 
+async function onSupportedHost(run: () => Promise<void>): Promise<void> {
+  const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  try {
+    Object.defineProperty(process, 'platform', { ...descriptor, value: 'linux' });
+    await run();
+  } finally {
+    Object.defineProperty(process, 'platform', descriptor);
+  }
+}
+
 function jsonResponse(body: unknown, init: ResponseInit = {}): Response {
   return new Response(JSON.stringify(body), {
     ...init,
@@ -310,97 +320,99 @@ describe('cloud worker store and API client', () => {
     });
   });
 
-  it('advertises the hosted runtime on heartbeat without losing worker authentication or its API base path', async () => {
-    const worker: CloudWorkerRecord = {
-      baseUrl: 'https://cloud.test/cloud',
-      workerId: 'wrk_1',
-      workerToken: 'fixture-worker',
-      name: 'fixture',
-      heartbeatIntervalMs: 30000,
-      registeredAt: '',
-      updatedAt: '',
-    };
-    const fetchImpl = vi.fn(async (url: URL | RequestInfo, init?: RequestInit) => {
-      expect(String(url)).toBe('https://cloud.test/cloud/api/v1/workers/wrk_1/heartbeat');
-      const headers = new Headers(init?.headers);
-      expect(headers.get('authorization')).toBe('Bearer fixture-worker');
-      expect(headers.get('x-agent-relay-flow-runtime')).toBe('v2');
-      return jsonResponse({ nextHeartbeatMs: 30000 });
-    }) as unknown as typeof fetch;
-    await sendCloudWorkerHeartbeat({ worker, fetchImpl, flowRuntimeV2: true });
-  });
-
-  it('runs the worker control loop with ack, running, completed, duplicate suppression, and revoke', async () => {
-    const worker: CloudWorkerRecord = {
-      baseUrl: 'https://cloud.test',
-      workerId: 'wrk_1',
-      workerToken: 'ocl_wrk_secret',
-      name: 'demo-worker',
-      heartbeatIntervalMs: 60_000,
-      registeredAt: '2026-06-13T00:00:00.000Z',
-      updatedAt: '2026-06-13T00:00:00.000Z',
-    };
-    const asn = assignment(payload);
-    const requests: Array<{ url: string; method: string; body?: unknown }> = [];
-    const heartbeatHeaders: Headers[] = [];
-    const fetchImpl = vi.fn(async (url: URL | RequestInfo, init?: RequestInit) => {
-      const requestUrl = String(url);
-      const method = init?.method ?? 'GET';
-      requests.push({
-        url: requestUrl,
-        method,
-        ...(init?.body ? { body: JSON.parse(String(init.body)) as unknown } : {}),
-      });
-
-      if (requestUrl.endsWith('/heartbeat')) {
-        heartbeatHeaders.push(new Headers(init?.headers));
-        return jsonResponse({ ok: true, nextHeartbeatMs: 60_000 });
-      }
-      if (requestUrl.endsWith('/queue')) {
-        return sseResponse([
-          `event: assignment\ndata: ${JSON.stringify(asn)}\n\n`,
-          `event: assignment\ndata: ${JSON.stringify(asn)}\n\n`,
-          'event: revoke\ndata: {}\n\n',
-        ]);
-      }
-      if (requestUrl.endsWith('/ack')) {
-        return jsonResponse({ ok: true, status: 'assigned' });
-      }
-      if (requestUrl.endsWith('/status')) {
-        return jsonResponse({ ok: true, status: 'running' });
-      }
-      return jsonResponse({ error: 'unexpected' }, { status: 500 });
-    }) as unknown as typeof fetch;
-    const executeAssignment = vi.fn(async () => ({
-      exitCode: 0,
-      durationMs: 15,
-      summary: 'done',
+  it('advertises the hosted runtime on heartbeat without losing worker authentication or its API base path', async () =>
+    onSupportedHost(async () => {
+      const worker: CloudWorkerRecord = {
+        baseUrl: 'https://cloud.test/cloud',
+        workerId: 'wrk_1',
+        workerToken: 'fixture-worker',
+        name: 'fixture',
+        heartbeatIntervalMs: 30000,
+        registeredAt: '',
+        updatedAt: '',
+      };
+      const fetchImpl = vi.fn(async (url: URL | RequestInfo, init?: RequestInit) => {
+        expect(String(url)).toBe('https://cloud.test/cloud/api/v1/workers/wrk_1/heartbeat');
+        const headers = new Headers(init?.headers);
+        expect(headers.get('authorization')).toBe('Bearer fixture-worker');
+        expect(headers.get('x-agent-relay-flow-runtime')).toBe('v2');
+        return jsonResponse({ nextHeartbeatMs: 30000 });
+      }) as unknown as typeof fetch;
+      await sendCloudWorkerHeartbeat({ worker, fetchImpl, flowRuntimeV2: true });
     }));
 
-    await runCloudWorkerLoop({
-      worker,
-      flowRuntimeV2: true,
-      fetchImpl,
-      executeAssignment,
-      log: () => undefined,
-    });
+  it('runs the worker control loop with ack, running, completed, duplicate suppression, and revoke', async () =>
+    onSupportedHost(async () => {
+      const worker: CloudWorkerRecord = {
+        baseUrl: 'https://cloud.test',
+        workerId: 'wrk_1',
+        workerToken: 'ocl_wrk_secret',
+        name: 'demo-worker',
+        heartbeatIntervalMs: 60_000,
+        registeredAt: '2026-06-13T00:00:00.000Z',
+        updatedAt: '2026-06-13T00:00:00.000Z',
+      };
+      const asn = assignment(payload);
+      const requests: Array<{ url: string; method: string; body?: unknown }> = [];
+      const heartbeatHeaders: Headers[] = [];
+      const fetchImpl = vi.fn(async (url: URL | RequestInfo, init?: RequestInit) => {
+        const requestUrl = String(url);
+        const method = init?.method ?? 'GET';
+        requests.push({
+          url: requestUrl,
+          method,
+          ...(init?.body ? { body: JSON.parse(String(init.body)) as unknown } : {}),
+        });
 
-    expect(executeAssignment).toHaveBeenCalledTimes(1);
-    expect(heartbeatHeaders.length).toBeGreaterThan(0);
-    for (const headers of heartbeatHeaders) {
-      expect(headers.get('x-agent-relay-flow-runtime')).toBe('v2');
-      expect(headers.get('authorization')).toBe('Bearer ocl_wrk_secret');
-    }
-    expect(executeAssignment).toHaveBeenCalledWith(
-      expect.objectContaining({
+        if (requestUrl.endsWith('/heartbeat')) {
+          heartbeatHeaders.push(new Headers(init?.headers));
+          return jsonResponse({ ok: true, nextHeartbeatMs: 60_000 });
+        }
+        if (requestUrl.endsWith('/queue')) {
+          return sseResponse([
+            `event: assignment\ndata: ${JSON.stringify(asn)}\n\n`,
+            `event: assignment\ndata: ${JSON.stringify(asn)}\n\n`,
+            'event: revoke\ndata: {}\n\n',
+          ]);
+        }
+        if (requestUrl.endsWith('/ack')) {
+          return jsonResponse({ ok: true, status: 'assigned' });
+        }
+        if (requestUrl.endsWith('/status')) {
+          return jsonResponse({ ok: true, status: 'running' });
+        }
+        return jsonResponse({ error: 'unexpected' }, { status: 500 });
+      }) as unknown as typeof fetch;
+      const executeAssignment = vi.fn(async () => ({
+        exitCode: 0,
+        durationMs: 15,
+        summary: 'done',
+      }));
+
+      await runCloudWorkerLoop({
         worker,
-      })
-    );
-    expect(requests.filter((request) => request.url.endsWith('/ack'))).toHaveLength(1);
-    expect(
-      requests.filter((request) => request.url.endsWith('/status')).map((request) => request.body)
-    ).toEqual([{ phase: 'running' }, { phase: 'completed', exitCode: 0, durationMs: 15, summary: 'done' }]);
-  });
+        flowRuntimeV2: true,
+        fetchImpl,
+        executeAssignment,
+        log: () => undefined,
+      });
+
+      expect(executeAssignment).toHaveBeenCalledTimes(1);
+      expect(heartbeatHeaders.length).toBeGreaterThan(0);
+      for (const headers of heartbeatHeaders) {
+        expect(headers.get('x-agent-relay-flow-runtime')).toBe('v2');
+        expect(headers.get('authorization')).toBe('Bearer ocl_wrk_secret');
+      }
+      expect(executeAssignment).toHaveBeenCalledWith(
+        expect.objectContaining({
+          worker,
+        })
+      );
+      expect(requests.filter((request) => request.url.endsWith('/ack'))).toHaveLength(1);
+      expect(
+        requests.filter((request) => request.url.endsWith('/status')).map((request) => request.body)
+      ).toEqual([{ phase: 'running' }, { phase: 'completed', exitCode: 0, durationMs: 15, summary: 'done' }]);
+    }));
 
   it('does not suppress redelivered assignments when ack fails first', async () => {
     const worker: CloudWorkerRecord = {
@@ -837,7 +849,7 @@ it.each([false, true])(
       await vi.advanceTimersByTimeAsync(0);
       expect(statuses.map((s) => s.phase)).toEqual(['running', 'completed']);
       expect(statuses[1]?.result).toEqual(parkedResult.result);
-      expect(timeoutValues).toEqual([30000, 3000]);
+      expect(timeoutValues).toEqual([30000, 3000, 30000]);
       expect(signals[0]?.aborted).toBe(false);
       if (stalled) {
         await vi.advanceTimersByTimeAsync(2999);
@@ -882,3 +894,72 @@ it('suppresses hosted capability on unsupported hosts even when SDK callers requ
   expect(JSON.parse(String(requests[0]?.init?.body)).hostInfo.flowRuntimeV2).toBe(false);
   expect(new Headers(requests[1]?.init?.headers).has('x-agent-relay-flow-runtime')).toBe(false);
 });
+
+it.each([false, true])(
+  'keeps normal first-report30s deadline and adds grace only after shutdown (shutdown: %s)',
+  async (shutdown) => {
+    vi.useFakeTimers();
+    const timeoutValues: number[] = [];
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+      timeoutValues.push(ms);
+      const c = new AbortController();
+      setTimeout(() => c.abort(), ms);
+      return c.signal;
+    });
+    const abort = new AbortController();
+    let terminalSignal: AbortSignal | undefined;
+    let complete: ((r: Response) => void) | undefined;
+    const statuses: WorkerStatusDetail[] = [];
+    const fetchImpl = vi.fn(async (url: URL | RequestInfo, init?: RequestInit) => {
+      const target = String(url);
+      if (target.endsWith('/queue'))
+        return sseResponse([
+          `event: assignment\ndata: ${JSON.stringify(assignment(payload))}\n\n`,
+          'event: revoke\ndata: {}\n\n',
+        ]);
+      if (target.endsWith('/heartbeat')) return jsonResponse({ nextHeartbeatMs: 60000 });
+      if (target.endsWith('/status')) {
+        const status = JSON.parse(String(init?.body)) as WorkerStatusDetail;
+        statuses.push(status);
+        if (status.phase === 'completed') {
+          terminalSignal = init!.signal!;
+          return await new Promise<Response>((resolve, reject) => {
+            complete = resolve;
+            terminalSignal!.addEventListener('abort', () => reject(new Error('fixture timeout')), {
+              once: true,
+            });
+          });
+        }
+      }
+      return jsonResponse({ ok: true });
+    }) as typeof fetch;
+    try {
+      const running = runCloudWorkerLoop({
+        worker: reportingWorker(),
+        fetchImpl,
+        signal: abort.signal,
+        executeAssignment: async () => parkedResult,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(timeoutValues).toEqual([30000, 30000]);
+      await vi.advanceTimersByTimeAsync(1000);
+      if (shutdown) {
+        abort.abort();
+        expect(timeoutValues).toEqual([30000, 30000, 3000]);
+        await vi.advanceTimersByTimeAsync(2999);
+        expect(terminalSignal?.aborted).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(terminalSignal?.aborted).toBe(true);
+      } else {
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(terminalSignal?.aborted).toBe(false);
+        complete!(jsonResponse({ ok: true }));
+      }
+      await running;
+      expect(statuses.map((v) => v.phase)).toEqual(['running', 'completed']);
+    } finally {
+      timeoutSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  }
+);

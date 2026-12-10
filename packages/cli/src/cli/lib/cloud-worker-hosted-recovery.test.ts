@@ -525,3 +525,81 @@ it('best-effort kills its live direct child when process probes fail but still r
     syncBuiltinESMExports();
   }
 });
+
+it('quarantines a known live group whose observed ownership anchors have disappeared', async () => {
+  const f = await fixture();
+  let pid = 0;
+  let probes = 0;
+  const originalSpawn = f.deps.spawnProcess;
+  f.deps.spawnProcess = ((...args: Parameters<typeof spawn>) => {
+    const child = originalSpawn(...args);
+    pid = child.pid!;
+    return child;
+  }) as typeof spawn;
+  const probe = vi.spyOn(childProcess, 'execFileSync').mockImplementation((() => {
+    probes++;
+    const child = [...f.children][0];
+    return child?.exitCode !== null
+      ? `${pid + 200} 1 ${pid} S new-member\n`
+      : `${pid} 1 ${pid} S original-root\n${pid + 100} ${pid} ${pid} S old-member\n`;
+  }) as typeof childProcess.execFileSync);
+  const signals: number[] = [];
+  const kill = vi.spyOn(process, 'kill').mockImplementation(((id) => {
+    signals.push(id);
+    return true;
+  }) as typeof process.kill);
+  syncBuiltinESMExports();
+  const running = runHostedCommand({
+    command: process.execPath,
+    args: [
+      '-e',
+      "const fs=require('node:fs');const t=setInterval(()=>{if(fs.existsSync('finish')){clearInterval(t);process.exit(0);}},25);",
+    ],
+    cwd: f.root,
+    env: f.deps.env,
+    signal: f.input.signal,
+    deps: f.deps,
+  });
+  const refusal = expect(running).rejects.toBeInstanceOf(HostedStopUnconfirmedError);
+  try {
+    await vi.waitFor(() => expect(probes).toBeGreaterThan(0), { timeout: 2000 });
+    await fsp.writeFile(path.join(f.root, 'finish'), 'exit');
+    await refusal;
+    expect(signals).toEqual([]);
+  } finally {
+    probe.mockRestore();
+    kill.mockRestore();
+    syncBuiltinESMExports();
+  }
+});
+
+it('finishes provider cleanup without login authority when bound login files were already removed', async () => {
+  const f = await fixture();
+  await fsp.mkdir(path.join(f.stateRoot, 'gh'), { recursive: true });
+  await fsp.writeFile(path.join(f.stateRoot, 'gh/hosts.yml'), 'fixture-stale-provider');
+  await fsp.writeFile(
+    path.join(f.stateRoot, 'receipt.json'),
+    JSON.stringify({
+      identity: validateHostedPayload(f.payload),
+      phase: 'settled',
+      runtimeStopped: true,
+      cleanupPending: true,
+      loginFiles: [{ credentialId: 'codex-fixture', cli: 'codex', name: '.codex/auth.json' }],
+      report: {
+        runId: 'engine-original',
+        humanWait: { waitId: 'human-1', question: 'Approve?', to: 'slack:U0APPROVER' },
+      },
+    })
+  );
+  f.payload.hostedRuntime!.engineRunId = 'engine-original';
+  f.payload.hostedRuntime!.answer = { waitId: 'human-1', answer: true, answeredBy: 'slack:U0APPROVER' };
+  f.deps.env.RELAYFLOWD_BIN = path.join(f.root, 'unavailable-runtime');
+  const fetchMock = vi.fn();
+  f.deps.fetchImpl = fetchMock;
+  await expect(f.runner(f.input)).rejects.toThrow('hosted_journal_runtime_unavailable');
+  expect(fetchMock).not.toHaveBeenCalled();
+  await expect(fsp.stat(path.join(f.stateRoot, 'gh'))).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(
+    JSON.parse(await fsp.readFile(path.join(f.stateRoot, 'receipt.json'), 'utf8')).loginWriteBackFailed
+  ).toBeUndefined();
+});

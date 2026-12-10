@@ -69,10 +69,23 @@ proof. Preserve `receipt.json`: deleting it while the journal remains refuses
 recovery. A `running` journal still requires reconciliation before continuation. Keep the
 state volume private while it is quarantined.
 
+For a settled receipt with `runtimeStopped: false`, clearing the lock alone
+cannot recover it. With the worker stopped, back up both receipt and journal;
+prove all old processes quiescent and confirm the receipt's engine/outcome
+matches the authoritative journal. An operator may then atomically reconcile
+only the projection receipt: set `runtimeStopped: true`, set `cleanupPending:
+true`, and remove the stale `worker_runtime_stop_unconfirmed` cleanup warning.
+Preserve the identity, phase, report, answer and login/repository bindings, as
+well as any other warnings. Clear the stale execution lock only after that
+reconciliation, then redeliver. This is manual recovery, not a supported
+operator CLI or permission to alter the journal. A running/ambiguous journal
+still requires separate outcome reconciliation; do not turn it into settled.
+
 Terminal callbacks have one send in flight per run. Only a failed first send
 enters the heartbeat retry queue. Shutdown aborts active retries and starts no new retries. The first committed
-terminal report has a separate three-second grace even when shutdown has
-already started, so SIGTERM does not discard a reachable parked outcome. A one-shot worker makes bounded retries of the exact saved report;
+terminal report retains its normal30-second deadline until shutdown starts,
+then receives at most three additional seconds (or three seconds from its
+start if shutdown was already requested), so SIGTERM does not discard a reachable parked outcome. A one-shot worker makes bounded retries of the exact saved report;
 if those fail, it exits nonzero with `worker_terminal_report_unconfirmed`, not
 with a fabricated failed workflow result. The journal receipt remains available
 for operator recovery.
@@ -92,6 +105,11 @@ Hosted v2 currently requires Linux or macOS process-group ownership. Windows
 workers refuse hosted v2 before private source or credential materialization and do
 not advertise that capability; legacy assignments keep their existing runner.
 The queue may resolve a payload into worker memory before the runner refuses it.
+The built-in CLI also resolves an executable journal daemon before registration
+or worker startup advertises hosted v2. An unavailable/invalid override emits an
+operator diagnostic and leaves legacy execution available. Custom SDK executors
+remain responsible for their own runtime capability; the SDK does not require
+the CLI's local daemon binary.
 Node's public process API does not provide a held-handle Windows tree-containment
 primitive, so the hosted path does not attempt raw-PID taskkill.
 

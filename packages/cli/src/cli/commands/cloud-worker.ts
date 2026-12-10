@@ -25,7 +25,7 @@ import {
   type WorkerEnrollmentTokenOptions,
 } from '../lib/cloud-worker-enrollment-token.js';
 import { buildRelayflowsRunArgs, resolveAgentRelayCliChildCommand } from '../lib/agent-relay-cli-reentry.js';
-import { supportsHostedRuntime } from '../lib/cloud-worker-hosted-process.js';
+import { canHostRuntime } from '../lib/cloud-worker-hosted-process.js';
 import { createHostedAssignmentRunner } from '../lib/cloud-worker-hosted.js';
 import {
   isCliCredentialsPayload,
@@ -419,7 +419,7 @@ export function registerCloudWorkerCommands(
           env: deps.env,
           fetchImpl: deps.fetchImpl,
           hostInfo: {
-            flowRuntimeV2: supportsHostedRuntime(),
+            flowRuntimeV2: await canHostRuntime(deps),
             hostname: os.hostname(),
             platform: os.platform(),
             arch: os.arch(),
@@ -482,7 +482,7 @@ export function registerCloudWorkerCommands(
         process.once('SIGTERM', stop);
         try {
           await runCloudWorkerLoop({
-            flowRuntimeV2: supportsHostedRuntime(),
+            flowRuntimeV2: await canHostRuntime(deps),
             worker,
             once: options.once,
             signal: controller.signal,

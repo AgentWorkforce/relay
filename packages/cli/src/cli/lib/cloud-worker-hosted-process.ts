@@ -64,6 +64,7 @@ function ownedProcesses(child: ChildProcess) {
   });
   const observed = new Map<number, string>();
   const groups = new Map<number, Map<number, string>>();
+  const uncertainGroups = new Set<number>();
   let started = false;
   let rootBirth: string | undefined;
   let identityChanged = false;
@@ -107,6 +108,7 @@ function ownedProcesses(child: ChildProcess) {
     // An absent/reused group is never re-adopted merely because its number matches.
     for (const [group, anchors] of groups) {
       if (!rows.some((row) => row.group === group && anchors.get(row.pid) === row.birth)) {
+        if (rows.some((row) => row.group === group && !row.state.startsWith('Z'))) uncertainGroups.add(group);
         groups.delete(group);
       } else {
         for (const row of rows) if (row.group === group) anchors.set(row.pid, row.birth);
@@ -118,6 +120,9 @@ function ownedProcesses(child: ChildProcess) {
         if (!groups.has(row.group)) groups.set(row.group, new Map());
         groups.get(row.group)!.set(row.pid, row.birth);
       }
+    for (const group of uncertainGroups)
+      if (!rows.some((row) => row.group === group && !row.state.startsWith('Z')))
+        uncertainGroups.delete(group);
     return rows;
   };
   const monitor =
@@ -175,7 +180,7 @@ function ownedProcesses(child: ChildProcess) {
       } catch {
         return await refuse();
       }
-      if (identityChanged) throw new HostedStopUnconfirmedError();
+      if (identityChanged || uncertainGroups.size) return await refuse();
       const alive = () => rows.some((row) => groups.has(row.group) && !row.state.startsWith('Z'));
       if (exited && !alive()) return;
       const signal = (name: NodeJS.Signals) => {
@@ -193,6 +198,7 @@ function ownedProcesses(child: ChildProcess) {
       } catch {
         return await refuse();
       }
+      if (uncertainGroups.size) return await refuse();
       if (exited && !alive()) return;
       signal('SIGKILL');
       const deadline = Date.now() + 1000;
@@ -202,6 +208,7 @@ function ownedProcesses(child: ChildProcess) {
         } catch {
           return await refuse();
         }
+        if (uncertainGroups.size) return await refuse();
         if (exited && !alive()) return;
         await delay(25);
       } while (Date.now() < deadline);
@@ -353,6 +360,24 @@ async function kernelBinary(deps: CloudWorkerDependencies): Promise<string> {
   );
   for (const candidate of candidates) if (await executable(candidate)) return path.resolve(candidate);
   throw new Error('hosted_journal_runtime_unavailable');
+}
+
+/**
+ * Resolve the built-in CLI daemon before advertising hosted v2 capability.
+ * @param deps - Host environment, installation anchors and operator diagnostics.
+ * @returns True only when this host can resolve an executable journal daemon.
+ */
+export async function canHostRuntime(deps: CloudWorkerDependencies): Promise<boolean> {
+  if (!supportsHostedRuntime()) return false;
+  try {
+    await kernelBinary(deps);
+    return true;
+  } catch {
+    deps.error(
+      'Hosted Flows v2 is unavailable: install relayflowd or configure an executable RELAYFLOWD_BIN. Legacy assignments remain available.'
+    );
+    return false;
+  }
 }
 
 /**
