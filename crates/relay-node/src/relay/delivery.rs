@@ -239,6 +239,20 @@ impl DeliveryState {
     }
 }
 
+impl Core {
+    /// A peer inbox handoff that the provider already accepted must stay on
+    /// that route when a retry checks for its final turn. Native input is
+    /// selected separately and durably before it can be handed over.
+    pub(crate) fn peer_handoff_selected(&self, delivery: &Delivery) -> bool {
+        self.delivery
+            .lock()
+            .unwrap()
+            .retries
+            .get(&delivery.id)
+            .is_some_and(|retry| retry.handed_over)
+    }
+}
+
 /// What a direct message waits behind.
 pub(crate) const BEHIND_EARLIER: &str =
     "Waiting — behind an earlier message to this session that has not gone in yet";

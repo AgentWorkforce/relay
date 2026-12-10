@@ -149,11 +149,16 @@ impl SessionDirectory for LocalSessions {
         codex::processes::codex_app_executable(&*self.table, self.config.uid, &target.id)?;
         // Older Codex app builds can still expose a native window owner. Its
         // exact route takes precedence over the app server's queue route.
+        let thread = codex::recent_threads(&self.config.codex, 500)
+            .into_iter()
+            .find(|thread| thread.id.eq_ignore_ascii_case(&target.id))
+            .map(|thread| thread.id)
+            .unwrap_or_else(|| target.id.clone());
         let owners = codex::ipc::open_threads(
             &self.config.codex.ipc_socket,
-            std::slice::from_ref(&target.id),
+            std::slice::from_ref(&thread),
         );
-        Some(!owners.contains_key(&target.id))
+        Some(!owners.contains_key(&thread))
     }
 
     fn mobile_claude_idle(&self, target: &Target) -> Option<bool> {

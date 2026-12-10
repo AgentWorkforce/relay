@@ -1075,6 +1075,15 @@ impl Core {
         if self.native_input_selected(registration, delivery) {
             return Ok(NativeSelection::Required);
         }
+        // Once a peer inbox route has accepted this message, a retry must
+        // observe that handoff. It cannot become native input if the app
+        // window or the mobile-continuation setting changes in the meantime.
+        if registration.target.kind == crate::relay::store::SessionKind::Codex
+            && registration.spawn.is_none()
+            && self.peer_handoff_selected(delivery)
+        {
+            return Ok(NativeSelection::Peer);
+        }
         if !direct_from(delivery, delivery.sender_id.as_deref()) {
             return Ok(NativeSelection::Peer);
         }
