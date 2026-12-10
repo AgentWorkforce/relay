@@ -1,4 +1,4 @@
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fsp from 'node:fs/promises';
 import { mkdtemp, readFile, writeFile, mkdir, rm, chmod, stat } from 'node:fs/promises';
@@ -592,9 +592,27 @@ describe('hosted command lifecycle', () => {
       const refusal = expect(running).rejects.toThrow('hosted_execution_cancelled');
       await vi.waitFor(async () => expect(await readFile(ready, 'utf8')).toMatch(/^\d+$/), { timeout: 3000 });
       const pid = Number(await readFile(ready, 'utf8'));
+      const effectDeadline = Date.now() + 5250;
       abort.abort();
       await refusal;
-      await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 });
+      await vi.waitFor(
+        () => {
+          const processState = spawnSync('ps', ['-p', String(pid), '-o', 'stat='], { encoding: 'utf8' });
+          expect(processState.error).toBeUndefined();
+          if (
+            processState.status === 1 &&
+            processState.stdout.trim() === '' &&
+            processState.stderr.trim() === ''
+          )
+            return;
+          expect(processState.status).toBe(0);
+          // Container PID1 may not reap an orphan. Z cannot execute again;
+          // stopped/sleeping/runnable processes are deliberately rejected.
+          expect(processState.stdout.trim()).toMatch(/^Z/);
+        },
+        { timeout: 3000 }
+      );
+      await new Promise((resolve) => setTimeout(resolve, Math.max(0, effectDeadline - Date.now())));
       await expect(stat(effect)).rejects.toMatchObject({ code: 'ENOENT' });
     },
     10000
