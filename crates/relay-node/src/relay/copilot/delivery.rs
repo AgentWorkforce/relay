@@ -18,7 +18,7 @@ pub fn send(
 ) -> InjectOutcome {
     if !super::proof::SUPPORTED {
         return InjectOutcome::Refused(
-            "Copilot chat delivery is currently available only in VS Code on macOS and Windows."
+            "Copilot chat delivery is currently available only in VS Code and the GitHub Copilot app on macOS and Windows."
                 .into(),
         );
     }
@@ -48,7 +48,7 @@ pub fn send(
         _ => {}
     }
     if sessions::session(config, table, uid, sid).is_none() {
-        return InjectOutcome::Waiting("That Copilot chat has no verified live VS Code hook. Start a new Copilot chat after connecting it.".into());
+        return InjectOutcome::Waiting("That Copilot chat has no verified live hook. Start a new Copilot chat after connecting it.".into());
     }
     if config
         .prepare()

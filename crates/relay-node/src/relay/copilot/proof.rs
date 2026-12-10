@@ -109,7 +109,8 @@ pub fn runtime(table: &dyn ProcessTable, pid: i32, uid: u32) -> Option<ProcessIn
     }
     let exe = table.executable(pid)?;
     if cfg!(windows) {
-        return trusted_runtime(table, process, &exe, &windows_installs(&exe));
+        return trusted_runtime(table, process, &exe, &windows_installs(&exe))
+            .or_else(|| super::desktop::runtime(table, process, &exe));
     }
     let Some(root) = contents(&exe) else {
         return super::desktop::runtime(table, process, &exe);

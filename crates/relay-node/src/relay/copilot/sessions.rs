@@ -248,10 +248,15 @@ fn observe(
         pid: runtime.pid,
         start: runtime.start,
         host: Some(
-            if table
-                .executable(runtime.parent)
-                .is_some_and(|exe| exe.ends_with("GitHub Copilot.app/Contents/MacOS/github"))
-            {
+            if table.executable(runtime.parent).is_some_and(|exe| {
+                exe.ends_with("GitHub Copilot.app/Contents/MacOS/github")
+                    || (cfg!(windows)
+                        && exe.file_name().is_some_and(|name| name == "github.exe")
+                        && exe.parent().is_some_and(|path| {
+                            path.file_name()
+                                .is_some_and(|name| name == "GitHub Copilot")
+                        }))
+            }) {
                 "GitHub Copilot".into()
             } else {
                 "VS Code".into()
