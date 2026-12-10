@@ -142,6 +142,8 @@ export type ExecuteWorkerAssignment = (input: {
 }>;
 
 export type CloudWorkerLoopOptions = {
+  /** Only runners implementing the hosted v2 journal contract advertise this. */
+  flowRuntimeV2?: boolean;
   worker: CloudWorkerRecord;
   executeAssignment: ExecuteWorkerAssignment;
   once?: boolean;
@@ -413,6 +415,7 @@ export async function registerCloudWorker(input: {
 }
 
 export async function sendCloudWorkerHeartbeat(input: {
+  flowRuntimeV2?: boolean;
   worker: CloudWorkerRecord;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
@@ -425,7 +428,10 @@ export async function sendCloudWorkerHeartbeat(input: {
     ),
     {
       method: 'POST',
-      headers: workerHeaders(input.worker.workerToken),
+      headers: workerHeaders(
+        input.worker.workerToken,
+        input.flowRuntimeV2 ? { 'x-agent-relay-flow-runtime': 'v2' } : undefined
+      ),
       signal: input.signal,
     }
   );
@@ -741,6 +747,7 @@ export async function runCloudWorkerLoop(options: CloudWorkerLoopOptions): Promi
     while (!stopped && !options.signal?.aborted) {
       try {
         const result = await sendCloudWorkerHeartbeat({
+          flowRuntimeV2: options.flowRuntimeV2,
           worker: options.worker,
           fetchImpl,
           signal: heartbeatAbort.signal,

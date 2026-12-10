@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile, rename, lstat, rm, open } from 'node:fs/promises';
 import path from 'node:path';
 import type { ExecuteWorkerAssignment, WorkerWorkflowPayload } from '@agent-relay/cloud';
-import { cloudWorkerStateDir } from '@agent-relay/cloud';
+import { buildApiUrl, cloudWorkerStateDir } from '@agent-relay/cloud';
 import type { CloudWorkerDependencies } from '../commands/cloud-worker.js';
 import { buildWorkerRuntimeEnv } from '../commands/cloud-worker.js';
 import { prepareWorkerAuthoredRuntime } from './cloud-worker-authored-runtime.js';
@@ -26,6 +26,7 @@ type Receipt = {
   phase: 'prepared' | 'running' | 'settled';
   report?: Report;
   answer?: { waitId: string; answer: boolean; answeredBy: string };
+  repositoryRemote?: string;
 };
 const record = (v: unknown): Record<string, unknown> =>
   v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
@@ -75,7 +76,8 @@ export function validateHostedPayload(payload: WorkerWorkflowPayload): string {
       !/^relayflow\/[A-Za-z0-9_./-]+$/.test(authority.repository.branch) ||
       authority.repository.branch.includes('..') ||
       !/^[A-Za-z0-9_-]+(?:[./-][A-Za-z0-9_-]+)*$/.test(authority.repository.owner) ||
-      !/^[A-Za-z0-9_-]+(?:[.-][A-Za-z0-9_-]+)*$/.test(authority.repository.repo))
+      !/^[A-Za-z0-9_.-]+$/.test(authority.repository.repo) ||
+      ['.', '..'].includes(authority.repository.repo))
   )
     throw new Error('hosted_repository_binding_invalid');
   if (
@@ -205,6 +207,7 @@ export function createHostedAssignmentRunner(
       await privateFile(flowPath, payload.workflow);
       if (payload.fileType === 'ts') await prepareWorkerAuthoredRuntime(flowPath);
       const dataDir = path.join(root, 'journal');
+      let repositoryRemote = receipt?.repositoryRemote;
       let materialized: MaterializedCliCredentials | null = null;
       let refreshTimer: ReturnType<typeof setInterval> | undefined;
       const refreshAbort = new AbortController();
@@ -248,7 +251,7 @@ export function createHostedAssignmentRunner(
           });
           const base = new URL(worker.baseUrl);
           const proxy = payload.providerCredential!;
-          const credentialUrl = new URL(proxy.credentialPath, base.origin);
+          const credentialUrl = buildApiUrl(worker.baseUrl, proxy.credentialPath);
           if (credentialUrl.origin !== base.origin || credentialUrl.username || credentialUrl.password)
             throw new Error('hosted_provider_origin_invalid');
           const refresh = async (phase: 'launch' | 'refresh') => {
@@ -310,7 +313,7 @@ export function createHostedAssignmentRunner(
           const remote =
             repository.host === 'github'
               ? `https://github.com/${repository.owner}/${repository.repo}.git`
-              : new URL(proxy.gitlabPath, base.origin).toString();
+              : buildApiUrl(worker.baseUrl, proxy.gitlabPath).toString();
           cwd = path.join(root, 'repository');
           const git = async (args: string[], directory = cwd) => {
             const result = await runHostedCommand({
@@ -343,11 +346,23 @@ export function createHostedAssignmentRunner(
             await git(['fetch', '--no-tags', '--depth=1', 'origin', repository.baseSha]);
             await git(['checkout', '-b', repository.branch, 'FETCH_HEAD']);
           }
+          const existingRemote = await git(['remote', 'get-url', 'origin']);
+          if (repository.host === 'gitlab' && state.engineRunId && existingRemote !== remote) {
+            // A continuation has a new run capability and proxy path. Only
+            // rebind the exact prior trusted remote; never reset its checkout.
+            if (
+              existingRemote !== receipt?.repositoryRemote ||
+              new URL(existingRemote).origin !== base.origin
+            )
+              throw new Error('hosted_repository_checkout_changed');
+            await git(['remote', 'set-url', 'origin', remote]);
+          }
           if (
             (await git(['remote', 'get-url', 'origin'])) !== remote ||
             (await git(['branch', '--show-current'])) !== repository.branch
           )
             throw new Error('hosted_repository_checkout_changed');
+          repositoryRemote = remote;
           await git(['merge-base', '--is-ancestor', repository.baseSha, 'HEAD']);
           env.RELAYFLOW_V2_REPOSITORY_DIR = cwd;
           env.RELAYFLOW_V2_REPOSITORY_JSON = JSON.stringify(payload.repository);
@@ -398,7 +413,12 @@ export function createHostedAssignmentRunner(
         }
         await privateFile(
           receiptPath,
-          JSON.stringify({ identity, phase: 'running', answer: state.answer } satisfies Receipt)
+          JSON.stringify({
+            identity,
+            phase: 'running',
+            answer: state.answer,
+            repositoryRemote,
+          } satisfies Receipt)
         );
         let args: string[];
         if (state.engineRunId)
@@ -437,7 +457,13 @@ export function createHostedAssignmentRunner(
           throw new Error('hosted_workflow_failed');
         await privateFile(
           receiptPath,
-          JSON.stringify({ identity, phase: 'settled', report, answer: state.answer } satisfies Receipt)
+          JSON.stringify({
+            identity,
+            phase: 'settled',
+            report,
+            answer: state.answer,
+            repositoryRemote,
+          } satisfies Receipt)
         );
         return outcome(report);
       } finally {

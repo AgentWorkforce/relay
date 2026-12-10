@@ -308,6 +308,26 @@ describe('cloud worker store and API client', () => {
     });
   });
 
+  it('advertises the hosted runtime on heartbeat without losing worker authentication or its API base path', async () => {
+    const worker: CloudWorkerRecord = {
+      baseUrl: 'https://cloud.test/cloud',
+      workerId: 'wrk_1',
+      workerToken: 'fixture-worker',
+      name: 'fixture',
+      heartbeatIntervalMs: 30000,
+      registeredAt: '',
+      updatedAt: '',
+    };
+    const fetchImpl = vi.fn(async (url: URL | RequestInfo, init?: RequestInit) => {
+      expect(String(url)).toBe('https://cloud.test/cloud/api/v1/workers/wrk_1/heartbeat');
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBe('Bearer fixture-worker');
+      expect(headers.get('x-agent-relay-flow-runtime')).toBe('v2');
+      return jsonResponse({ nextHeartbeatMs: 30000 });
+    }) as unknown as typeof fetch;
+    await sendCloudWorkerHeartbeat({ worker, fetchImpl, flowRuntimeV2: true });
+  });
+
   it('runs the worker control loop with ack, running, completed, duplicate suppression, and revoke', async () => {
     const worker: CloudWorkerRecord = {
       baseUrl: 'https://cloud.test',

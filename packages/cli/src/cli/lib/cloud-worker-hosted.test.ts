@@ -237,8 +237,9 @@ export default flow('approval-proof', async (f) => {
       );
       const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: seed, encoding: 'utf8' }).trim();
       execFileSync('git', ['clone', '--bare', seed, bare], { stdio: 'ignore' });
-      const prefix = `/api/v1/workflows/runs/${f.payload.runId}`;
-      const proxyToken = 'sh_fp_fixture';
+      const apiPath = `/api/v1/workflows/runs/${f.payload.runId}`;
+      let prefix = `/cloud${apiPath}`;
+      let proxyToken = 'sh_fp_fixture';
       const requests: string[] = [];
       const server = createServer(async (req, res) => {
         const url = req.url!;
@@ -279,7 +280,7 @@ export default flow('approval-proof', async (f) => {
       await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
       const address = server.address();
       if (!address || typeof address === 'string') throw new Error('fixture_listen_failed');
-      f.input.worker.baseUrl = `http://127.0.0.1:${address.port}`;
+      f.input.worker.baseUrl = `http://127.0.0.1:${address.port}/cloud`;
       f.payload.repository = {
         workspaceId: f.payload.workspaceId,
         organizationId: randomUUID(),
@@ -299,14 +300,45 @@ export default flow('approval-proof', async (f) => {
       };
       f.payload.providerCredential = {
         token: proxyToken,
-        credentialPath: `${prefix}/repository/credential`,
-        gitlabPath: `${prefix}/gitlab`,
+        credentialPath: `${apiPath}/repository/credential`,
+        gitlabPath: `${apiPath}/gitlab`,
       };
-      f.payload.workflow = `import { flow } from '@relayflows/surface'; export default flow('checkout-proof', async f => { await f.run('git rev-parse HEAD > checkout-head'); return f.done('success'); });`;
+      f.payload.workflow = `import { flow } from '@relayflows/surface'; export default flow('checkout-proof', async f => { await f.run('git rev-parse HEAD > checkout-head'); if (!(await f.human('Continue checkout?', { to: 'slack:@U0APPROVER' }))) return f.done('declined'); await f.run('git ls-remote origin HEAD > remote-head'); return f.done('success'); });`;
       try {
-        expect((await f.runner(f.input)).exitCode).toBe(0);
+        const parked = await f.runner(f.input);
+        expect(parked.exitCode).toBe(3);
+        const first = parked.result as { engineRunId: string; humanWait: { waitId: string } };
         expect((await readFile(path.join(f.stateRoot, 'repository/checkout-head'), 'utf8')).trim()).toBe(sha);
         expect(requests).toContain(`${prefix}/gitlab/git-upload-pack`);
+        const originalPrefix = prefix;
+        const nextId = randomUUID();
+        const nextPath = `/api/v1/workflows/runs/${nextId}`;
+        prefix = `/cloud${nextPath}`;
+        proxyToken = 'sh_fp_resume_fixture';
+        const resumed = {
+          ...f.input,
+          payload: {
+            ...f.payload,
+            runId: nextId,
+            repository: { ...f.payload.repository!, runId: nextId },
+            providerCredential: {
+              token: proxyToken,
+              credentialPath: `${nextPath}/repository/credential`,
+              gitlabPath: `${nextPath}/gitlab`,
+            },
+            hostedRuntime: {
+              version: 1 as const,
+              stateRunId: f.payload.runId,
+              engineRunId: first.engineRunId,
+              answer: { waitId: first.humanWait.waitId, answer: true, answeredBy: 'slack:U0APPROVER' },
+            },
+          },
+        };
+        expect((await f.runner(resumed)).exitCode).toBe(0);
+        expect(await readFile(path.join(f.stateRoot, 'repository/remote-head'), 'utf8')).toContain(sha);
+        const config = await readFile(path.join(f.stateRoot, 'repository/.git/config'), 'utf8');
+        expect(config).toContain(prefix);
+        expect(config).not.toContain(originalPrefix);
         await expect(readFile(path.join(f.stateRoot, 'repository-token'))).rejects.toMatchObject({
           code: 'ENOENT',
         });

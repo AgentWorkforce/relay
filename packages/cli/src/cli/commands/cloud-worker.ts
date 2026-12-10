@@ -531,6 +531,7 @@ export function registerCloudWorkerCommands(
         process.once('SIGTERM', stop);
         try {
           await runCloudWorkerLoop({
+            flowRuntimeV2: true,
             worker,
             once: options.once,
             signal: controller.signal,
