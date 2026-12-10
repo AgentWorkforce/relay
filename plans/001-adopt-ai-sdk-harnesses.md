@@ -197,7 +197,7 @@ Deep Agents currently supports active messages, live detach/attach, suspend/cont
 - Native harness attach routing, rendering, and input in `packages/cli`.
 - PTY observability translators and capability declarations for existing harnesses.
 - Contract and soak tests under `tests/integration/ai-sdk-harnesses/`.
-- Harness documentation, root runtime documentation, `CHANGELOG.md`, and `plans/README.md`.
+- Harness documentation, root runtime documentation, and `plans/README.md`.
 
 ### Stable boundaries
 
@@ -556,7 +556,7 @@ Expected: all commands pass; modified files are in scope plus project-required t
 - [ ] Each default adapter has passed deterministic contracts and its promotion soak.
 - [ ] Deep Agents exposes only its tested lifecycle subset.
 - [ ] Full typecheck, test, lint, format, and broker suites pass.
-- [ ] `[Unreleased - Major]` contains the Node 22 break and AI SDK runtime addition.
+- [ ] The rollout PR uses the combined breaking title from Step 9 so the generated changelog records the Node 22 upgrade and AI SDK runtime.
 - [ ] `plans/README.md` is updated.
 
 ## STOP conditions
