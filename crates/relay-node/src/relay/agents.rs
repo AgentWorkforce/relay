@@ -257,6 +257,13 @@ fn busy() -> RpcError {
     )
 }
 
+fn codex_owner_pending() -> RpcError {
+    RpcError::new(
+        ErrorKind::NotSignedIn,
+        "Agent Relay is still verifying the owner of this Cloud workspace. Complete Desktop sign-in and retry.",
+    )
+}
+
 /// Add operation context without hiding the safe, actionable failure reason.
 fn relaycast_error(error: &relaycast::RelayError, message: String) -> RpcError {
     let mut mapped = RpcError::from_relaycast(error);
@@ -363,10 +370,45 @@ impl Core {
         self.plugins.cloud.agent_owner()
     }
 
-    /// Account changes never transfer ownership of an existing agent. Older
-    /// registrations with no binding remain unknown until re-registered.
+    /// Account changes never transfer ownership of an existing agent.
     pub async fn credit_agents(&self) {
         self.agents_changed();
+    }
+
+    /// A Codex chat on a Cloud-linked workspace must be able to sync as its
+    /// owner. Wait for that workspace's account binding before creating an
+    /// agent: sign-in can make the workspace available before its owner is
+    /// attached. A later sign-in cannot prove who created an ownerless agent.
+    fn codex_registration_owner(
+        &self,
+        workspace: &workspace::Workspace,
+    ) -> Result<Option<AgentOwner>, RpcError> {
+        let owner = self.agent_owner();
+        if !workspace.source.is_cloud() {
+            return Ok(owner);
+        }
+        let cloud = self.store.read(|store| store.cloud.clone());
+        let Some(cloud) = cloud else {
+            return Err(codex_owner_pending());
+        };
+        let gate_url = cloud
+            .gate_url
+            .as_deref()
+            .and_then(workspace::validated_base_url);
+        if cloud.workspace_id != workspace.workspace_id
+            || gate_url != workspace.gate_url
+            || (!workspace.is_gate_only() && cloud.key != workspace.key)
+        {
+            return Err(codex_owner_pending());
+        }
+        let Some(workspace_id) = cloud.account_workspace_id.as_deref() else {
+            // A legacy workspace key need not have an attached Cloud account.
+            return Ok(owner);
+        };
+        let owner = owner.filter(|owner| {
+            !owner.user_id.is_empty() && owner.workspace_id.as_deref() == Some(workspace_id)
+        });
+        Ok(Some(owner.ok_or_else(codex_owner_pending)?))
     }
 
     fn metadata(
@@ -799,7 +841,11 @@ impl Core {
         workspace: &workspace::Workspace,
         route_binding: Option<String>,
     ) -> Result<Registration, RpcError> {
-        let owner = self.agent_owner();
+        let owner = if session.target.kind == SessionKind::Codex {
+            self.codex_registration_owner(workspace)?
+        } else {
+            self.agent_owner()
+        };
         let repository = self.repository_label(session.directory.as_deref());
         let (agent, gate) = match workspace.gate_url.as_deref() {
             // A gate-only install enrols at relaygate with the device token;
@@ -894,7 +940,7 @@ impl Core {
                     format!("@{} is already used by another session here. Turn that one off first, or choose another name.", agent.name),
                 ));
             }
-            if let Some(owner) = owner.as_ref().filter(|owner| owner.workspace_id.is_some()) {
+            if let Some(owner) = &owner {
                 store.agent_owners.insert(registration.agent_id.clone(), owner.clone());
             }
             if let Some(repository) = &repository {
