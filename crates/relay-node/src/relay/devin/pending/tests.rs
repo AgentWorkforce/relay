@@ -1144,3 +1144,107 @@ fn a_late_deferral_commit_error_never_advertises_a_still_claimed_stage() {
             .is_empty()
     );
 }
+
+#[test]
+fn a_full_journal_preserves_original_offer_bytes_through_canonical_header_refresh_and_retry() {
+    use crate::relay::delivery::policy::injected_text;
+    let root = tempfile::tempdir().unwrap();
+    let core = fixture(root.path());
+    let r = registration();
+    register(&core, &r);
+    let push = Delivery {
+        id: "delivery-header-backpressure".into(),
+        message_id: "header-backpressure".into(),
+        sender: Some("Peer".into()),
+        text: Some("original sender body".into()),
+        ..Default::default()
+    };
+    let original = injected_text(&push, &r.name, false, Some("[reply: original hint]"));
+    let config = core.devin_inbox_config();
+    std::fs::create_dir_all(config.inbox()).unwrap();
+    let path = config
+        .inbox()
+        .join(inbox::message_file(&r.target.id, &push.message_id));
+    crate::platform::fs::write_private(&path, original.as_bytes()).unwrap();
+    core.record_devin_offer(
+        &r,
+        &push,
+        &original,
+        &InjectOutcome::Accepted("push staged".into()),
+    );
+    let directory = config.inbox().join("claimed");
+    std::fs::create_dir_all(&directory).unwrap();
+    crate::platform::fs::set_mode(&directory, 0o700).unwrap();
+    // Fill the real 4096-record replay-fence budget, not an injected error.
+    // The new stage has no record; none of the old fences may be evicted.
+    let fences: Vec<_> = (0..4096)
+        .map(|n| directory.join(inbox::message_file(&r.target.id, &format!("fence-{n}"))))
+        .collect();
+    for fence in &fences {
+        std::fs::write(fence, b"retained replay fence").unwrap();
+    }
+    let error = core
+        .claim_devin_offer_if(
+            &r,
+            &push.id,
+            &push.message_id,
+            &original,
+            &test_consumer("own"),
+            || true,
+        )
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), fences.len());
+    assert_eq!(core.pending_devin_for(&r)[0].text, original);
+    assert!(inbox::pending_exact(&config, &r.target.id, &push.message_id).unwrap());
+    let canonical = Delivery {
+        sender_address: Some("peer@example.test".into()),
+        ..push.clone()
+    };
+    let refreshed = injected_text(&canonical, &r.name, false, Some("[reply: refreshed hint]"));
+    assert_ne!(
+        refreshed, original,
+        "the canonical sender address changes the actual header"
+    );
+    core.record_devin_offer(
+        &r,
+        &canonical,
+        &refreshed,
+        &InjectOutcome::Accepted("canonical queue acceptance".into()),
+    );
+    assert_eq!(core.pending_devin_for(&r)[0].text, original);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    {
+        let state = core.delivery.lock().unwrap();
+        assert_eq!(
+            state
+                .devin_offers
+                .entries
+                .front()
+                .unwrap()
+                .policy
+                .sender_address
+                .as_deref(),
+            Some("peer@example.test")
+        );
+    }
+    std::fs::remove_file(&fences[0]).unwrap();
+    let claim = core
+        .claim_devin_offer_if(
+            &r,
+            &push.id,
+            &push.message_id,
+            &original,
+            &test_consumer("retry"),
+            || true,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.text, original);
+    assert!(!path.exists());
+    assert!(core.pending_devin_for(&r).is_empty());
+    core.defer_devin_offer(&r, &push.id, &push.message_id, &original, &claim.receipt)
+        .unwrap();
+    assert_eq!(core.pending_devin_for(&r)[0].text, original);
+}

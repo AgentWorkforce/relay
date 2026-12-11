@@ -149,8 +149,21 @@ impl Core {
         let origin = match &result {
             Ok(Some(claim)) => Some(Origin::Claimed(claim.receipt.clone())),
             Ok(None) => Some(Origin::Staged(stage)),
-            // A failed claim may already have published an InDoubt journal
-            // record. Never reinterpret that unknown handoff as staged mail.
+            // Error kinds do not prove whether a claim escaped. Preserve
+            // queued work only after a fresh journal-locked proof of this
+            // exact original stage and the absence of any claim record.
+            Err(_)
+                if inbox::retained_exact(
+                    &config,
+                    &registration.target.id,
+                    message,
+                    text,
+                    Some(&stage),
+                    None,
+                ) =>
+            {
+                Some(Origin::Staged(stage))
+            }
             Err(_) => None,
         };
         if !self.finish_origin(operation, origin) {
