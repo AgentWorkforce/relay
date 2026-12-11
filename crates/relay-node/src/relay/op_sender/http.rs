@@ -114,7 +114,9 @@ impl Client {
         };
         let server = response.header("server").map(str::to_owned);
         let location = response.header("location").map(str::to_owned);
-        let bytes = read_bytes(response);
+        // The bytes come back even when the read stops part way, so an
+        // Access page whose connection closes early is still recognized.
+        let (bytes, complete) = read_body(response);
         // Cloudflare Access turning the request away is not the Engine
         // refusing the bearer: the log names the setting to fix, and the
         // request is no answer, never a refusal. The journal would keep a
@@ -125,12 +127,15 @@ impl Client {
             status,
             location.as_deref(),
             server.as_deref(),
-            bytes.as_deref().unwrap_or_default(),
+            &bytes,
         ) {
             crate::relay::cf_access::report_block(&url);
             return Err(TransportError::Unavailable);
         }
-        let value: Option<Value> = bytes.and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        // Only a complete body within the cap can be an answer.
+        let value: Option<Value> = complete
+            .then(|| serde_json::from_slice(&bytes).ok())
+            .flatten();
         if expected.contains(&status) {
             return match value.as_ref().map(|v| (v.get("ok"), v.get("data"))) {
                 Some((Some(Value::Bool(true)), Some(Value::Object(data)))) => Ok(data.clone()),
@@ -159,15 +164,18 @@ impl Client {
     }
 }
 
-/// Reads at most `MAX_BODY` bytes; more, or a failed read, is `None`.
-fn read_bytes(response: ureq::Response) -> Option<Vec<u8>> {
+/// Reads at most `MAX_BODY + 1` bytes. Returns what was read, even when the
+/// read failed part way, and whether the body is complete: read to its end
+/// and no larger than `MAX_BODY`.
+fn read_body(response: ureq::Response) -> (Vec<u8>, bool) {
     let mut bytes = Vec::new();
-    response
+    // `read_to_end` keeps the bytes it read before an error.
+    let read = response
         .into_reader()
         .take(MAX_BODY + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() as u64 <= MAX_BODY).then_some(bytes)
+        .read_to_end(&mut bytes);
+    let complete = read.is_ok() && bytes.len() as u64 <= MAX_BODY;
+    (bytes, complete)
 }
 
 /// A non-success answer as a fixed category. Only the documented code in
@@ -1070,6 +1078,12 @@ pub(crate) mod tests {
                 page.len()
             ),
             "HTTP/1.1 302 Found\r\nLocation: https://team.cloudflareaccess.com/cdn-cgi/access/login/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            // The page's start, then the connection closes before its
+            // declared length: the block is still recognized.
+            format!(
+                "HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                page.len() + 4096
+            ),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());

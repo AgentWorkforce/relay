@@ -119,8 +119,11 @@ pub fn get(
             .call()
             .map_err(|error| failure(target.as_str(), error))?;
         // Only the statuses ureq itself follows; any other answer, other
-        // 3xx included, is the response.
-        if !is_followed_redirect(response.status()) {
+        // 3xx included, is the response. Without a token, a redirect with
+        // no `Location` is the response too, as ureq returned it.
+        if !is_followed_redirect(response.status())
+            || (access.is_none() && response.header("location").is_none())
+        {
             return Ok(response);
         }
         let next = next_hop(&target, &response, access.is_some())?;

@@ -1174,4 +1174,19 @@ mod tests {
         server.join().unwrap();
         assert_eq!(bytes, b"mc");
     }
+
+    /// Without a token, a redirect with no `Location` is the answer, as
+    /// ureq returned it.
+    #[test]
+    fn without_a_token_a_redirect_without_a_location_is_the_answer() {
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/files/one", site.local_addr().unwrap());
+        let server = answer_once(
+            site,
+            "HTTP/1.1 302 Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi".into(),
+        );
+        let bytes = fetch_with_access(None, &url, 1024, Duration::from_secs(3)).unwrap();
+        server.join().unwrap();
+        assert_eq!(bytes, b"hi");
+    }
 }

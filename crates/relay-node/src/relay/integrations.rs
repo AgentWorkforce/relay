@@ -78,6 +78,9 @@ fn relaycast(error: &relaycast::RelayError, what: &str) -> RpcError {
     mapped
 }
 
+/// The most of a relayfile error body read (ureq's own `into_string` cap).
+const RELAYFILE_ERROR_BODY: u64 = 10 * 1024 * 1024;
+
 /// relayfile-cloud for one workspace, with a delegated credential. Requests
 /// never follow a redirect, so the credential stays with its origin.
 struct Relayfile {
@@ -154,18 +157,31 @@ impl Relayfile {
                 Err(ureq::Error::Status(status, response)) => {
                     let retry_after = response.header("Retry-After").map(str::to_owned);
                     let server = response.header("server").map(str::to_owned);
-                    let body = response.into_string().unwrap_or_default();
+                    // `read_to_end` keeps the bytes read before an error, so
+                    // an Access page whose connection closes early is still
+                    // recognized.
+                    let mut bytes = Vec::new();
+                    let read = std::io::Read::read_to_end(
+                        &mut std::io::Read::take(response.into_reader(), RELAYFILE_ERROR_BODY),
+                        &mut bytes,
+                    );
                     // Access's 403 page names what to set, not a relayfile error.
                     if crate::relay::cf_access::is_access_block(
                         &url,
                         status,
                         None,
                         server.as_deref(),
-                        body.as_bytes(),
+                        &bytes,
                     ) {
                         crate::relay::cf_access::report_block(&url);
                         return Err(failed(crate::relay::cf_access::blocked_message(&url)));
                     }
+                    // An answer cut off part way says nothing definite:
+                    // retryable, so cleanup keeps what it could not remove.
+                    if read.is_err() {
+                        return Err(failed("relayfile could not be reached."));
+                    }
+                    let body = String::from_utf8_lossy(&bytes);
                     Err(relayfile_error::relayfile_status_error(
                         status,
                         retry_after.as_deref(),
@@ -977,6 +993,12 @@ mod tests {
             format!(
                 "HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
                 page.len()
+            ),
+            // The page's start, then the connection closes before its
+            // declared length: the block is still recognized.
+            format!(
+                "HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                page.len() + 4096
             ),
         ] {
             let (base, server) = answer_once(reply);
