@@ -29,8 +29,16 @@ pub async fn connect(
             "file-selected TLS roots are unsupported; use the operating system trust store",
         )));
     }
+    connect_with_access(crate::relay::cf_access::config(), request, config).await
+}
+
+/// [`connect`] with the Cloudflare Access configuration given.
+async fn connect_with_access(
+    access: Option<&crate::relay::cf_access::Config>,
+    request: impl IntoClientRequest + Unpin,
+    config: Option<WebSocketConfig>,
+) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Response), Error> {
     let mut request = request.into_client_request()?;
-    let access = crate::relay::cf_access::config();
     crate::relay::cf_access::apply_to_websocket(access, &mut request);
     let url = request.uri().to_string();
     match tokio_tungstenite::connect_async_tls_with_config(
@@ -45,7 +53,7 @@ pub async fn connect(
             crate::relay::cf_access::report_block(&url);
             Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                crate::relay::cf_access::blocked_message(&url),
+                crate::relay::cf_access::blocked_message_with(access, &url),
             )))
         }
         result => result,
@@ -336,6 +344,61 @@ mod tests {
             "{message}"
         );
         assert!(!message.contains("synthetic"), "{message}");
+    }
+
+    /// The upgrade to the site carries the token; one to another origin
+    /// does not.
+    #[tokio::test]
+    async fn the_upgrade_carries_the_access_token_only_to_the_site() {
+        use std::io::{Read, Write};
+        let refuse = |listener: std::net::TcpListener| {
+            std::thread::spawn(move || {
+                let (mut tcp, _) = listener.accept().unwrap();
+                let mut bytes = [0; 8192];
+                let n = tcp.read(&mut bytes).unwrap();
+                tcp.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+                String::from_utf8_lossy(&bytes[..n]).to_ascii_lowercase()
+            })
+        };
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site_address = site.local_addr().unwrap();
+        let access = crate::relay::cf_access::Config::load(
+            |name| match name {
+                "AGENT_RELAY_CF_ACCESS_CLIENT_ID" => Some("synthetic-id.access".into()),
+                "AGENT_RELAY_CF_ACCESS_CLIENT_SECRET" => Some("synthetic-secret".into()),
+                _ => None,
+            },
+            |_| unreachable!(),
+            Some(&format!("http://{site_address}")),
+        )
+        .unwrap()
+        .unwrap();
+        let server = refuse(site);
+        let _ = connect_with_access(
+            Some(&access),
+            format!("ws://{site_address}/v1/node/ws"),
+            None,
+        )
+        .await;
+        let request = server.join().unwrap();
+        assert!(
+            request.contains("cf-access-client-id: synthetic-id.access"),
+            "{request}"
+        );
+        assert!(request.contains("cf-access-client-secret: synthetic-secret"));
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let other_address = other.local_addr().unwrap();
+        let server = refuse(other);
+        let _ = connect_with_access(
+            Some(&access),
+            format!("ws://{other_address}/v1/node/ws"),
+            None,
+        )
+        .await;
+        assert!(!server.join().unwrap().contains("cf-access-client"));
     }
 
     #[test]

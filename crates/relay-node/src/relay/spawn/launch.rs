@@ -832,6 +832,42 @@ mod tests {
         assert!(!child.contains_key("CLOUD_API_ACCESS_TOKEN"));
     }
 
+    /// No spawned agent inherits the Cloudflare Access service token or the
+    /// path of its secret file; the origins list, which is not secret, stays.
+    #[cfg(unix)]
+    #[test]
+    fn spawned_agents_never_inherit_the_cloudflare_access_token() {
+        let environment: BTreeMap<String, String> = [
+            ("AGENT_RELAY_CF_ACCESS_CLIENT_ID", "fixture-id.access"),
+            ("AGENT_RELAY_CF_ACCESS_CLIENT_SECRET", "fixture-cf-secret"),
+            (
+                "AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE",
+                "/fixture/secret",
+            ),
+            ("AGENT_RELAY_CF_ACCESS_ORIGINS", "https://api.example.test"),
+            ("KEPT_VARIABLE", "kept"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+        let output = Command::new("/usr/bin/env")
+            .env_clear()
+            .envs(child_environment(&environment))
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(printed.contains("KEPT_VARIABLE=kept"));
+        assert!(printed.contains("AGENT_RELAY_CF_ACCESS_ORIGINS="));
+        for name in [
+            "AGENT_RELAY_CF_ACCESS_CLIENT_ID=",
+            "AGENT_RELAY_CF_ACCESS_CLIENT_SECRET=",
+            "AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE=",
+        ] {
+            assert!(!printed.contains(name), "{name} reached the child");
+        }
+        assert!(!printed.contains("fixture-cf-secret"));
+    }
+
     use std::time::{Duration, Instant};
 
     #[test]

@@ -242,8 +242,13 @@ impl DeviceLogin {
                 Duration::from_secs(30),
             )
         };
-        let unreachable =
-            |_: cloud_http::Unreachable| LoginError::error("Could not reach Agent Relay Cloud.");
+        let unreachable = |error: cloud_http::Unreachable| {
+            LoginError::error(
+                error
+                    .access_blocked()
+                    .unwrap_or("Could not reach Agent Relay Cloud."),
+            )
+        };
         let mut answer = start(bound).await.map_err(unreachable)?;
         let mut web_session = web_session_id.as_deref().map(web_session_hash);
         if bound && answer.status == 400 {

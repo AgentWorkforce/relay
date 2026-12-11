@@ -80,11 +80,20 @@ anything else stops the core at startup with an error naming the variable.
 
 The token goes only to the site's origins, never to another host, and never
 across a redirect to another origin. A core built for your site (with
-`AGENT_RELAY_SITE_URL`) sends it to that site and its subdomains on the same
-scheme and port, plus any origins in `AGENT_RELAY_CF_ACCESS_ORIGINS`. The
-standard build has no site of its own, so it needs `AGENT_RELAY_CF_ACCESS_ORIGINS`
-listing every origin it reaches behind Access, and refuses to start with a
-token but no origins. Neither value is ever logged.
+`AGENT_RELAY_SITE_URL`) sends it to that site and its `api.`, `cast.` and
+`history.` hosts on the same scheme and port, plus any origins in
+`AGENT_RELAY_CF_ACCESS_ORIGINS`. No other subdomain gets it, because a message
+sender chooses attachment addresses. The standard build has no site of its own,
+so it needs `AGENT_RELAY_CF_ACCESS_ORIGINS` listing every origin it reaches
+behind Access, and refuses to start with a token but no origins. Neither value
+is ever logged.
+
+Agents the core starts do not inherit `AGENT_RELAY_CF_ACCESS_CLIENT_ID`,
+`AGENT_RELAY_CF_ACCESS_CLIENT_SECRET` or `AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE`.
+Agents run as the same operating-system user as the core, though, so an agent
+can read any file the core can, including the secret file. `agent-relay-node`
+reads the file once when it starts, so if your agents must not see the secret,
+remove the file after the core is up or run the agents under another account.
 
 When Access still turns the core away, the error says so and names what to
 check, for example `blocked by Cloudflare Access at https://api.example.com:443:

@@ -256,6 +256,40 @@ mod tests {
         assert!(rpc.message.contains("Cloudflare Access"), "{}", rpc.message);
     }
 
+    /// The real Access 403 page (its captured head, then a long body) is
+    /// recognized from the SDK's 512-character non-JSON body excerpt.
+    #[tokio::test]
+    async fn a_real_access_block_page_is_an_actionable_sdk_error() {
+        let page = format!(
+            "{}<style>{}</style></head><body></body></html>",
+            include_str!("../../tests/fixtures/cloudflare-access/403-head.html"),
+            "a".repeat(60_000)
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = answer_once(
+            listener,
+            format!("HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len()),
+        );
+        let http = HttpClient::with_http_client(
+            ClientOptions::new("test-only").with_base_url(&origin),
+            transport_for(test_tls(), None, &origin).unwrap(),
+        );
+        let error = http.get::<Value>("/one", None, None).await.unwrap_err();
+        server.join().unwrap();
+        let message = super::super::cf_access::relay_error_block(&error).unwrap();
+        assert!(
+            message.starts_with("blocked by Cloudflare Access"),
+            "{message}"
+        );
+        let rpc = super::super::protocol::RpcError::from_relaycast(&error);
+        assert!(
+            rpc.message.starts_with("blocked by Cloudflare Access"),
+            "{}",
+            rpc.message
+        );
+    }
+
     #[tokio::test]
     async fn injected_core_transport_never_follows_redirects_after_key_change() {
         let target = TcpListener::bind("127.0.0.1:0").unwrap();

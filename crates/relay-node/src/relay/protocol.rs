@@ -293,6 +293,7 @@ impl RpcError {
                 ErrorKind::CloudRefused
             }
             CloudError::Status { .. } | CloudError::Unreachable => ErrorKind::CloudFailed,
+            CloudError::AccessBlocked(_) => ErrorKind::CloudRefused,
         };
         RpcError::new(kind, error.to_string())
     }

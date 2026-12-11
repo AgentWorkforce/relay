@@ -48,9 +48,38 @@ impl Answer {
 }
 
 /// Cloud could not be reached, or the address is not one a credential may
-/// be sent to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Unreachable;
+/// be sent to. When Cloudflare Access turned the request away, it carries
+/// the message saying what to set ([`super::cf_access::blocked_message`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unreachable {
+    access_blocked: Option<String>,
+}
+
+impl Unreachable {
+    /// Why Cloudflare Access refused the request, when that is why.
+    pub fn access_blocked(&self) -> Option<&str> {
+        self.access_blocked.as_deref()
+    }
+
+    /// The error for a request to `url` that failed with `error`.
+    pub fn from_raw(url: &str, error: RawError) -> Unreachable {
+        Unreachable {
+            access_blocked: (error == RawError::AccessBlocked)
+                .then(|| super::cf_access::blocked_message(url)),
+        }
+    }
+}
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            self.access_blocked()
+                .unwrap_or("Agent Relay Cloud could not be reached."),
+        )
+    }
+}
+
+impl Error for Unreachable {}
 
 /// Whether `url` may carry a credential: https, or http on loopback.
 pub fn sendable(url: &str) -> bool {
@@ -271,7 +300,8 @@ pub fn send_blocking(
     body: Option<&Value>,
     timeout: Duration,
 ) -> Result<Answer, Unreachable> {
-    send_blocking_with_headers(method, url, bearer, &[], body, timeout).map_err(|_| Unreachable)
+    send_blocking_with_headers(method, url, bearer, &[], body, timeout)
+        .map_err(|error| Unreachable::from_raw(url, error))
 }
 
 /// Sends one JSON request with additional headers. Blocking.
@@ -312,7 +342,7 @@ pub async fn send(
         send_blocking(method, &url, bearer.as_deref(), body.as_ref(), timeout)
     })
     .await
-    .unwrap_or(Err(Unreachable))
+    .unwrap_or_else(|_| Err(Unreachable::default()))
 }
 
 #[cfg(test)]
@@ -882,5 +912,39 @@ mod tests {
             assert_eq!(error, Some(RawError::AccessBlocked));
         }
         assert_eq!(RawError::AccessBlocked.cause(), "cloudflare_access");
+    }
+
+    /// Callers of `send_blocking` (sign-in, refresh, whoami) see what to
+    /// set, not a bare "unreachable".
+    #[test]
+    fn a_blocked_json_request_carries_the_access_message() {
+        let page = include_str!("../../tests/fixtures/cloudflare-access/403-head.html");
+        let reply: &'static [u8] = Box::leak(
+            format!("HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len())
+                .into_bytes()
+                .into_boxed_slice(),
+        );
+        let site = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://{}/cloud/api/v1/auth/whoami",
+            site.local_addr().unwrap()
+        );
+        let server = answer_get(site, reply);
+        let error = send_blocking("GET", &url, None, None, Duration::from_secs(3)).unwrap_err();
+        server.join().unwrap();
+        let message = error.access_blocked().unwrap();
+        assert!(
+            message.starts_with("blocked by Cloudflare Access"),
+            "{message}"
+        );
+        assert_eq!(error.to_string(), message);
+        let cloud = crate::relay::cloud_session::CloudError::from(error);
+        assert!(cloud
+            .to_string()
+            .starts_with("blocked by Cloudflare Access"));
+        assert_eq!(
+            Unreachable::from_raw(&url, RawError::TimedOut).access_blocked(),
+            None
+        );
     }
 }

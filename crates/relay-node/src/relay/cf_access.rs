@@ -16,8 +16,9 @@
 //! - Set the id and a secret together, or neither: one alone, or both the
 //!   secret and the secret file, is a startup error ([`check`]).
 //! - The headers go only to the site's origins: in a build made for its own
-//!   site, that site and its subdomains (`api.`, `cast.`, `history.`) on the
-//!   same scheme and port; in every build, the exact origins listed in
+//!   site, that site and its `api.`, `cast.` and `history.` hosts (no other
+//!   subdomain: a message sender controls attachment addresses) on the same
+//!   scheme and port; in every build, the exact origins listed in
 //!   `AGENT_RELAY_CF_ACCESS_ORIGINS`. The default build has no site of its
 //!   own to send them to, so it needs that list. Every client that carries
 //!   them follows no redirect, so they never reach another origin.
@@ -61,9 +62,14 @@ struct Allowed {
     scheme: String,
     host: String,
     port: u16,
-    /// The site's own entry also admits its subdomains.
+    /// The site's own entry also admits its service hosts ([`SITE_HOSTS`]).
     subdomains: bool,
 }
+
+/// The site's own service hosts, the only subdomains of the site that get
+/// the token: Cloud's API, Relaycast and History. Any other subdomain may
+/// be a third party's, and a message sender chooses attachment addresses.
+const SITE_HOSTS: [&str; 3] = ["api", "cast", "history"];
 
 impl Allowed {
     fn from_origin(url: &Url, subdomains: bool) -> Option<Allowed> {
@@ -82,7 +88,8 @@ impl Allowed {
                 || (self.subdomains
                     && host
                         .strip_suffix(self.host.as_str())
-                        .is_some_and(|label| label.len() > 1 && label.ends_with('.'))))
+                        .and_then(|label| label.strip_suffix('.'))
+                        .is_some_and(|label| SITE_HOSTS.contains(&label))))
     }
 }
 
@@ -289,7 +296,15 @@ fn configured() -> &'static Result<Option<Config>, ConfigError> {
 /// Fails when the environment's service token cannot be used: call before
 /// anything connects, so a half-set token is a startup error.
 pub fn check() -> Result<(), ConfigError> {
-    configured().as_ref().map(|_| ()).map_err(Clone::clone)
+    let config = configured().as_ref().map_err(Clone::clone)?;
+    if config.is_none()
+        && std::env::var(ORIGINS_ENV).is_ok_and(|origins| !origins.trim().is_empty())
+    {
+        crate::relay::diagnostics::write(format_args!(
+            "relay: {ORIGINS_ENV} is set but no Cloudflare Access service token is: set {CLIENT_ID_ENV} and {CLIENT_SECRET_ENV} too, or unset {ORIGINS_ENV}"
+        ));
+    }
+    Ok(())
 }
 
 /// The configured token, when it is valid. An unusable configuration sends
@@ -386,7 +401,8 @@ pub fn blocked_message(url: &str) -> String {
     blocked_message_with(config(), url)
 }
 
-fn blocked_message_with(config: Option<&Config>, url: &str) -> String {
+/// [`blocked_message`] for the configuration given.
+pub(crate) fn blocked_message_with(config: Option<&Config>, url: &str) -> String {
     let origin = Url::parse(url)
         .ok()
         .and_then(|url| origin_parts(&url))
@@ -642,7 +658,7 @@ mod tests {
     }
 
     #[test]
-    fn headers_go_only_to_the_site_and_its_subdomains() {
+    fn headers_go_only_to_the_site_and_its_service_hosts() {
         let config = site_config();
         for same in [
             "https://relay.example.test/cloud/api/v1/auth/whoami",
@@ -660,6 +676,10 @@ mod tests {
         }
         for other in [
             "https://example.test/",
+            "https://files.relay.example.test/upload/one",
+            "https://customer-blog.relay.example.test/",
+            "https://x.api.relay.example.test/",
+            "https://apicast.relay.example.test/",
             "https://evilrelay.example.test/",
             "https://relay.example.test.evil.test/",
             "https://relay.example.test:8443/",
@@ -777,6 +797,38 @@ mod tests {
         ));
         assert!(!is_access_block(url, 200, None, Some("cloudflare"), page));
         assert!(!is_access_block(url, 401, None, Some("cloudflare"), page));
+    }
+
+    /// The head of a real Access 403 page, captured live (identifiers
+    /// removed by keeping only the head up to its title).
+    const REAL_PAGE_HEAD: &str =
+        include_str!("../../tests/fixtures/cloudflare-access/403-head.html");
+
+    #[test]
+    fn a_real_access_page_is_recognized() {
+        let page = format!("{REAL_PAGE_HEAD}<style>{}</style>", "a".repeat(60_000));
+        let url = "https://api.relay.example.test/x";
+        assert!(is_access_block(
+            url,
+            403,
+            None,
+            Some("cloudflare"),
+            page.as_bytes()
+        ));
+        assert!(!is_access_block(
+            url,
+            403,
+            None,
+            Some("nginx"),
+            page.as_bytes()
+        ));
+        assert!(!is_access_block(
+            url,
+            200,
+            None,
+            Some("cloudflare"),
+            page.as_bytes()
+        ));
     }
 
     #[test]
