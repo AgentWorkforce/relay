@@ -1,7 +1,6 @@
-# Fast path: run the release-gating checks and build every release artifact
-# on Blacksmith runners, outside the shared GitHub-hosted queue. Anyone with
-# write access (people or agents) may start it; nothing runs until Khaliq
-# approves the fast-path environment.
+# Fast path: run the release-gating checks and build every release artifact on
+# GitHub-hosted runners. Anyone with write access (people or agents) may start
+# it; nothing runs until Khaliq approves the fast-path environment.
 #
 # It publishes nothing. npm publishing uses trusted publishing (OIDC bound to
 # publish.yml), so the fast path builds the workspace at the checked-in
@@ -35,7 +34,7 @@ jobs:
   gate:
     name: Approve and resolve ref
     environment: fast-path
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     outputs:
       sha: ${{ steps.sha.outputs.sha }}
       version: ${{ steps.sha.outputs.version }}
@@ -57,7 +56,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [blacksmith-8vcpu-ubuntu-2404, blacksmith-6vcpu-macos-15]
+        os: [ubuntu-24.04, macos-15]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -74,7 +73,7 @@ jobs:
   windows-credential-acl:
     name: Windows credential ACL validation
     needs: gate
-    runs-on: blacksmith-4vcpu-windows-2025
+    runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4
         with:
@@ -99,7 +98,7 @@ jobs:
 
   lint:
     needs: gate
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -118,7 +117,7 @@ jobs:
   relay-node-checks:
     name: relay-node public source + contract drift
     needs: gate
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
       run:
@@ -151,15 +150,15 @@ jobs:
       matrix:
         include:
           - name: Linux x64 build + test
-            os: blacksmith-8vcpu-ubuntu-2404
+            os: ubuntu-24.04
             features: ''
             cache_key: ''
           - name: Linux x64 library build + test
-            os: blacksmith-8vcpu-ubuntu-2404
+            os: ubuntu-24.04
             features: --no-default-features
             cache_key: library
           - name: macOS arm64 build + test
-            os: blacksmith-6vcpu-macos-15
+            os: macos-15
             features: ''
             cache_key: ''
     defaults:
@@ -222,7 +221,7 @@ jobs:
   relay-node-windows:
     name: relay-node Windows x64 build
     needs: gate
-    runs-on: blacksmith-4vcpu-windows-2025
+    runs-on: windows-2025
     timeout-minutes: 60
     defaults:
       run:
@@ -263,27 +262,27 @@ jobs:
         include:
           # Ubuntu 22.04 keeps the glibc floor at 2.35, as in publish.yml.
           - suffix: linux-x64
-            os: blacksmith-4vcpu-ubuntu-2204
+            os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             ext: ''
             smoke: true
           - suffix: linux-arm64
-            os: blacksmith-4vcpu-ubuntu-2204-arm
+            os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             ext: ''
             smoke: true
           - suffix: darwin-arm64
-            os: blacksmith-6vcpu-macos-15
+            os: macos-15
             target: aarch64-apple-darwin
             ext: ''
             smoke: true
           - suffix: darwin-x64
-            os: blacksmith-6vcpu-macos-15
+            os: macos-15
             target: x86_64-apple-darwin
             ext: ''
             smoke: false
           - suffix: windows-x64
-            os: blacksmith-4vcpu-windows-2025
+            os: windows-2025
             target: x86_64-pc-windows-msvc
             ext: .exe
             smoke: true
@@ -355,18 +354,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: blacksmith-6vcpu-macos-15
+          - os: macos-15
             target: bun-darwin-arm64
             binary_name: agent-relay-darwin-arm64
             expected_arch: arm64
-          - os: blacksmith-6vcpu-macos-15
+          - os: macos-15
             target: bun-darwin-x64
             binary_name: agent-relay-darwin-x64
             expected_arch: x86_64
-          - os: blacksmith-4vcpu-ubuntu-2404
+          - os: ubuntu-24.04
             target: bun-linux-x64
             binary_name: agent-relay-linux-x64
-          - os: blacksmith-4vcpu-ubuntu-2404
+          - os: ubuntu-24.04
             target: bun-linux-arm64
             binary_name: agent-relay-linux-arm64
     env:
@@ -441,7 +440,7 @@ jobs:
   pack:
     name: Pack npm packages
     needs: [gate, test, windows-credential-acl, lint]
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -495,7 +494,7 @@ jobs:
   summary:
     name: Summary
     needs: [gate, pack, build-node, build-standalone, relay-node-windows]
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
       - name: Summary
         env:
