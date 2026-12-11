@@ -11,6 +11,12 @@ pub(super) enum Origin {
     Committing,
 }
 impl Origin {
+    pub(super) fn allows_policy(&self) -> bool {
+        matches!(
+            self,
+            Self::Staged(_) | Self::Reserving | Self::Claimed(_) | Self::Deferring
+        )
+    }
     pub(super) fn retained(&self, config: &DevinConfig, offer: &Offer) -> io::Result<bool> {
         let (stage, receipt) = match self {
             Self::Staged(stage) => (Some(stage), None),
@@ -64,10 +70,14 @@ impl Core {
         let Some(Origin::Staged(stage)) = offers.entries[index].origin.as_ref() else {
             return None;
         };
+        if offers.entries[index].deferred_policy.is_some() {
+            return None;
+        }
         let stage = stage.clone();
         let revision = offers.revision.checked_add(1)?;
         offers.revision = revision;
         offers.entries[index].revision = revision;
+        offers.entries[index].deferred_policy = None;
         offers.entries[index].origin = Some(Origin::Reserving);
         offers.entries[index].operation = Some(revision);
         Some((revision, stage))
@@ -93,11 +103,22 @@ impl Core {
         let revision = offers.revision.checked_add(1)?;
         offers.revision = revision;
         offers.entries[index].revision = revision;
+        if let Some((operation, _)) = &mut offers.entries[index].deferred_policy {
+            *operation = revision;
+        }
         offers.entries[index].origin = Some(Origin::Deferring);
         offers.entries[index].operation = Some(revision);
         Some(revision)
     }
     pub(super) fn finish_origin(&self, operation: u64, origin: Option<Origin>) -> bool {
+        self.finish_origin_with_policy(operation, origin, None)
+    }
+    fn finish_origin_with_policy(
+        &self,
+        operation: u64,
+        origin: Option<Origin>,
+        verified: Option<u64>,
+    ) -> bool {
         let mut state = self.delivery.lock().unwrap_or_else(PoisonError::into_inner);
         let offers = &mut state.devin_offers;
         // Policy refreshes change the prune revision, not the identity of
@@ -119,8 +140,17 @@ impl Core {
             return false;
         };
         offers.revision = revision;
-        offers.entries[index].revision = revision;
-        offers.entries[index].origin = Some(origin);
+        let offer = &mut offers.entries[index];
+        if verified == Some(offer.revision) {
+            if let Some((candidate_operation, mut policy)) = offer.deferred_policy.take() {
+                if candidate_operation == operation {
+                    preserve_address(&mut policy, &offer.policy);
+                    offer.policy = policy;
+                }
+            }
+        }
+        offer.revision = revision;
+        offer.origin = Some(origin);
         true
     }
     /// Reserve only this Core's original source-known file object. The current
@@ -148,6 +178,17 @@ impl Core {
             &stage,
             || self.devin_offer_allowed(registration, delivery, message, text) && admit(),
         );
+        #[cfg(test)]
+        let _ = inbox::test_sync::io_event("claim-result");
+        // The result belongs to this Core's exact reservation. Revalidate its
+        // receipt before elevating any source metadata accepted during the
+        // stage-removal/cache-publication interval. An I/O error never grants
+        // the candidate; a later canonical redrive can explicitly retry proof.
+        let verified = if let Ok(Some(claim)) = &result {
+            self.origin_policy_proof(operation, &Origin::Claimed(claim.receipt.clone()))
+        } else {
+            None
+        };
         let origin = match &result {
             Ok(Some(claim)) => Some(Origin::Claimed(claim.receipt.clone())),
             Ok(None) => Some(Origin::Staged(stage)),
@@ -165,7 +206,7 @@ impl Core {
                 Ok(false) => None,
             },
         };
-        if !self.finish_origin(operation, origin) {
+        if !self.finish_origin_with_policy(operation, origin, verified) {
             return match result {
                 Err(error) => Err(error),
                 Ok(Some(claim)) => {
@@ -177,6 +218,26 @@ impl Core {
             };
         }
         result
+    }
+    fn origin_policy_proof(&self, operation: u64, origin: &Origin) -> Option<u64> {
+        let offer = self
+            .delivery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .devin_offers
+            .entries
+            .iter()
+            .find(|o| o.operation == Some(operation))
+            .cloned()?;
+        #[cfg(test)]
+        if inbox::test_sync::io_event("operation-policy-proof").is_err() {
+            return None;
+        }
+        matches!(
+            origin.retained(&self.devin_inbox_config(), &offer),
+            Ok(true)
+        )
+        .then_some(offer.revision)
     }
     fn revalidate_defer_origin(
         &self,
@@ -239,7 +300,7 @@ impl Core {
                 Ok(true) | Err(_) => Some(Origin::Staged(stage.clone())),
                 Ok(false) => None,
             },
-            inbox::DeferralPhase::Removed => None,
+            inbox::DeferralPhase::Removed | inbox::DeferralPhase::TerminalCleanup => None,
         }
     }
     /// Only this Core's exact reservation can renew its staged file identity.
@@ -265,7 +326,9 @@ impl Core {
         let _ = inbox::test_sync::io_event("defer-result");
         match &result {
             Ok(stage) => {
-                self.finish_origin(operation, Some(Origin::Staged(stage.clone())));
+                let origin = Origin::Staged(stage.clone());
+                let verified = self.origin_policy_proof(operation, &origin);
+                self.finish_origin_with_policy(operation, Some(origin), verified);
             }
             Err(error) => {
                 let origin = self.failed_defer_origin(registration, message, text, receipt, error);

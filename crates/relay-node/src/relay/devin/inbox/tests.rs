@@ -1809,3 +1809,245 @@ fn orphan_recovery_removes_only_reserved_private_regular_files() {
     }
     assert_eq!(std::fs::read(&claim.path).unwrap(), exact);
 }
+
+#[cfg(unix)]
+#[test]
+fn an_orphan_unlink_permission_error_keeps_it_counted_without_blocking_free_capacity() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    stage(&config, MESSAGE, TEXT);
+    let directory = config.inbox().join(CLAIMED);
+    private_dir(&directory).unwrap();
+    let orphan = directory.join(format!(
+        "{ROLLBACK_TEMP_PREFIX}abcdefghijklmnop{ROLLBACK_TEMP_SUFFIX}"
+    ));
+    private_fs::write_private(&orphan, b"abandoned temporary").unwrap();
+    test_sync::set_io_event(|event| {
+        if event == "rollback_orphan_remove" {
+            Err(io::Error::from_raw_os_error(libc::EACCES))
+        } else {
+            Ok(())
+        }
+    });
+    {
+        let _journal = route_lock(&config.inbox()).unwrap();
+        assert!(capacity_locked(&config.inbox()).unwrap());
+        assert!(capacity_outcome(&config.inbox()).is_none());
+    }
+    let claim = claim_exact(
+        &config,
+        SESSION,
+        MESSAGE,
+        TEXT,
+        &consumer(&processes(), "one"),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(orphan.exists());
+    assert_eq!(claim.text, TEXT);
+    // The orphan still consumes one slot alongside the live claim. Unknown
+    // entries count too; none may be evicted to manufacture free capacity.
+    for index in 0..MAX_CLAIMS - 2 {
+        private_fs::write_private(&directory.join(format!("foreign-{index}")), b"foreign").unwrap();
+    }
+    {
+        let _journal = route_lock(&config.inbox()).unwrap();
+        assert_eq!(claim_count(&directory).unwrap(), MAX_CLAIMS);
+        assert!(!capacity_locked(&config.inbox()).unwrap());
+        assert!(matches!(
+            capacity_outcome(&config.inbox()),
+            Some(InjectOutcome::Waiting(_))
+        ));
+    }
+    test_sync::set_io_event(|_| Ok(()));
+    assert!(orphan.exists());
+    assert!(claim.path.exists());
+}
+
+fn veto_with_cleanup_failure(
+    event: &'static str,
+) -> (tempfile::TempDir, DevinConfig, Claim, PathBuf) {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let staged = stage(&config, MESSAGE, TEXT);
+    let claim = claim_exact(
+        &config,
+        SESSION,
+        MESSAGE,
+        TEXT,
+        &consumer(&processes(), "one"),
+    )
+    .unwrap()
+    .unwrap();
+    test_sync::set_io_event(move |at| {
+        if at == event {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected terminal cleanup EACCES",
+            ))
+        } else {
+            Ok(())
+        }
+    });
+    let error = defer_origin_if(&config, &claim.receipt, |_| false).unwrap_err();
+    test_sync::set_io_event(|_| Ok(()));
+    assert!(matches!(error.phase, DeferralPhase::TerminalCleanup));
+    assert!(error.to_string().contains("terminal claim remains fenced"));
+    let record = read_record(
+        &mut open_record(&claim.path, false).unwrap(),
+        SESSION,
+        &message_file(SESSION, MESSAGE),
+    )
+    .unwrap();
+    assert_eq!(record.state, State::Undelivered);
+    assert_eq!(record.receipt, claim.receipt);
+    assert!(record.text.is_none());
+    (home, config, claim, staged)
+}
+fn age_receipt(path: &Path) {
+    File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - TOMBSTONE_FOR - Duration::from_secs(1))
+        .unwrap();
+}
+#[test]
+fn vetoed_stage_cleanup_is_terminal_and_retries_on_ordinary_capacity_before_tombstone_age() {
+    let (_home, config, claim, staged) = veto_with_cleanup_failure("terminal_stage_remove");
+    assert_eq!(std::fs::read_to_string(&staged).unwrap(), TEXT);
+    assert!(claim.path.exists());
+    assert!(!pending_exact(&config, SESSION, MESSAGE).unwrap());
+    assert!(defer_unsubmitted(&config, &claim.receipt).is_err());
+    assert!(matches!(
+        observe_claim(&config, &processes(), SESSION, MESSAGE, TEXT),
+        Some(InjectOutcome::Refused(_))
+    ));
+    {
+        let _journal = route_lock(&config.inbox()).unwrap();
+        assert!(capacity_locked(&config.inbox()).unwrap());
+    }
+    assert!(
+        !staged.exists(),
+        "ordinary young-record recovery must retry exact terminal bytes"
+    );
+    assert!(
+        claim.path.exists(),
+        "the replay-horizon fence stays after successful cleanup"
+    );
+    assert!(claim_in(
+        &config.inbox(),
+        SESSION,
+        &Consumer::Hook {
+            process: processes().process(40).unwrap().into()
+        },
+        1
+    )
+    .unwrap()
+    .is_empty());
+    age_receipt(&claim.path);
+    {
+        let _journal = route_lock(&config.inbox()).unwrap();
+        assert!(capacity_locked(&config.inbox()).unwrap());
+    }
+    assert!(!claim.path.exists());
+}
+#[test]
+fn terminal_fence_cannot_retire_until_stage_directory_removal_is_durable() {
+    let (_home, config, claim, staged) = veto_with_cleanup_failure("terminal_stage_sync");
+    assert!(
+        !staged.exists(),
+        "unlink precedes the injected sync failure"
+    );
+    age_receipt(&claim.path);
+    test_sync::set_io_event(|event| {
+        if event == "terminal_stage_sync" {
+            Err(io::Error::other("inbox directory sync unavailable"))
+        } else {
+            Ok(())
+        }
+    });
+    {
+        let _journal = route_lock(&config.inbox()).unwrap();
+        assert!(capacity_locked(&config.inbox()).unwrap());
+        assert_eq!(claim_count(&config.inbox().join(CLAIMED)).unwrap(), 1);
+    }
+    assert!(
+        claim.path.exists(),
+        "an absent but unconfirmed stage must remain fenced"
+    );
+    test_sync::set_io_event(|_| Ok(()));
+    {
+        let _journal = route_lock(&config.inbox()).unwrap();
+        assert!(capacity_locked(&config.inbox()).unwrap());
+    }
+    assert!(!claim.path.exists());
+}
+#[test]
+fn ordinary_terminal_recovery_preserves_different_message_bytes() {
+    let (_home, config, claim, staged) = veto_with_cleanup_failure("terminal_stage_remove");
+    private_fs::write_private(&staged, b"different body").unwrap();
+    let other = stage(&config, "another-message", TEXT);
+    age_receipt(&claim.path);
+    {
+        let _journal = route_lock(&config.inbox()).unwrap();
+        assert!(capacity_locked(&config.inbox()).unwrap());
+    }
+    assert_eq!(std::fs::read(&staged).unwrap(), b"different body");
+    assert_eq!(std::fs::read_to_string(other).unwrap(), TEXT);
+    assert!(claim.path.exists());
+}
+#[cfg(unix)]
+#[test]
+fn ordinary_terminal_recovery_never_deletes_symlink_or_nonprivate_stage_objects() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    for link in [false, true] {
+        let (home, config, claim, staged) = veto_with_cleanup_failure("terminal_stage_remove");
+        let target = home.path().join("unrelated-target");
+        private_fs::write_private(&target, TEXT.as_bytes()).unwrap();
+        if link {
+            std::fs::remove_file(&staged).unwrap();
+            symlink(&target, &staged).unwrap();
+        } else {
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        age_receipt(&claim.path);
+        {
+            let _journal = route_lock(&config.inbox()).unwrap();
+            assert!(capacity_locked(&config.inbox()).unwrap());
+        }
+        assert!(claim.path.exists());
+        assert!(std::fs::symlink_metadata(&staged).is_ok());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), TEXT);
+    }
+}
+#[test]
+fn ordinary_terminal_recovery_never_cleans_uncertain_or_invalid_receipts() {
+    for invalid_record in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let config = config(home.path());
+        stage(&config, MESSAGE, TEXT);
+        let claim = claim_exact(
+            &config,
+            SESSION,
+            MESSAGE,
+            TEXT,
+            &consumer(&processes(), "one"),
+        )
+        .unwrap()
+        .unwrap();
+        if invalid_record {
+            private_fs::write_private(&claim.path, b"unreadable receipt").unwrap();
+        } else {
+            in_doubt(&config, &claim.receipt).unwrap();
+        }
+        let staged = stage(&config, MESSAGE, TEXT);
+        age_receipt(&claim.path);
+        {
+            let _journal = route_lock(&config.inbox()).unwrap();
+            assert!(capacity_locked(&config.inbox()).unwrap());
+        }
+        assert!(claim.path.exists());
+        assert_eq!(std::fs::read_to_string(staged).unwrap(), TEXT);
+    }
+}

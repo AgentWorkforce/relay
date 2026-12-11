@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 mod origin;
 pub(super) mod recovery;
+mod terminal_cleanup;
 pub(super) use origin::{retained_exact, staged_origin, StagedOrigin};
 #[cfg(test)]
 pub(super) mod test_sync;
@@ -508,42 +509,24 @@ fn recover_rollback_temporaries(directory: &Path) -> io::Result<()> {
             && private_fs::owned_by_current_user(&metadata)
             && private_fs::private_to_owner(&metadata, 0o077)
         {
-            std::fs::remove_file(entry.path())?;
+            // A failed unlink remains counted by the capacity check. It must
+            // not prevent unrelated work while other journal slots are free.
+            let _ = remove_rollback_temporary(&entry.path());
         }
     }
     Ok(())
 }
 
+fn remove_rollback_temporary(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    test_sync::io_event("rollback_orphan_remove")?;
+    std::fs::remove_file(path)
+}
+
 fn prune_settled(directory: &Path) -> io::Result<()> {
     recover_rollback_temporaries(directory)?;
     for entry in std::fs::read_dir(directory)?.take(MAX_CLAIMS) {
-        let path = entry?.path();
-        let old = std::fs::symlink_metadata(&path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|at| SystemTime::now().duration_since(at).ok())
-            .is_some_and(|age| age >= TOMBSTONE_FOR);
-        if !old {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Some(session) = name.split('.').next() else {
-            continue;
-        };
-        let record = open_record(&path, false).and_then(|mut f| read_record(&mut f, session, name));
-        let staged_gone = directory.parent().is_some_and(|inbox| {
-            std::fs::symlink_metadata(inbox.join(name))
-                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-        });
-        if staged_gone
-            && record.is_ok_and(|r| matches!(r.state, State::Delivered | State::Undelivered))
-        {
-            // A tombstone that cannot be removed still fences replay. It
-            // must not prevent unrelated messages from being claimed.
-            let _ = std::fs::remove_file(path);
-        }
+        terminal_cleanup::recover(directory, &entry?.path());
     }
     private_fs::sync_dir(directory)
 }
@@ -988,11 +971,7 @@ fn transition_if(
 }
 
 fn cleanup_staged(inbox: &Path, receipt: &Receipt) {
-    let staged = inbox.join(&receipt.file);
-    if staged_text(&staged).is_ok_and(|text| hash(&text) == receipt.digest) {
-        let _ = std::fs::remove_file(staged);
-        let _ = private_fs::sync_dir(inbox);
-    }
+    let _ = terminal_cleanup::stage(inbox, receipt);
 }
 
 /// Persist immediately before provider submission, after current authorization
@@ -1024,6 +1003,7 @@ pub(super) enum DeferralPhase {
     FenceRestored,
     FenceAwaitingSync,
     VisibleUnknown(StagedOrigin),
+    TerminalCleanup,
     Removed,
 }
 #[derive(Debug)]
@@ -1049,6 +1029,9 @@ impl std::fmt::Display for DeferralFailure {
             }
             DeferralPhase::VisibleUnknown(_) => {
                 "commit uncertain; restored message may already be queued; do not repeat"
+            }
+            DeferralPhase::TerminalCleanup => {
+                "terminal claim remains fenced; staged cleanup awaits retry"
             }
             DeferralPhase::Removed => "offer removed; original claim remains fenced",
         };
@@ -1104,10 +1087,10 @@ pub(super) fn defer_origin_if(
         file.seek(SeekFrom::Start(0))?;
         file.set_len(0)?;
         publish_record(&mut file, &terminal, &inbox.join(CLAIMED))?;
-        if origin.matches(&staged) {
-            std::fs::remove_file(&staged)?;
-            private_fs::sync_dir(&inbox)?;
-        }
+        terminal_cleanup::stage(&inbox, receipt).map_err(|error| DeferralFailure {
+            phase: DeferralPhase::TerminalCleanup,
+            error,
+        })?;
         return Err(DeferralFailure {
             phase: DeferralPhase::Removed,
             error: invalid("Devin offer was removed before deferral completed"),

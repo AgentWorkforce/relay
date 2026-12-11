@@ -94,8 +94,47 @@ pub(in crate::relay::devin) fn set_io_event(
     IO_EVENT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 pub(in crate::relay::devin) fn io_event(event: &str) -> std::io::Result<()> {
-    IO_EVENT.with(|slot| match slot.borrow_mut().as_mut() {
-        Some(hook) => hook(event),
-        None => Ok(()),
+    IO_EVENT.with(|slot| {
+        // A hook may inspect state through another instrumented operation.
+        // Skip only that recursive call, retaining the outer FnMut and its
+        // result for subsequent non-nested events on this test thread.
+        let Ok(mut slot) = slot.try_borrow_mut() else {
+            return Ok(());
+        };
+        match slot.as_mut() {
+            Some(hook) => hook(event),
+            None => Ok(()),
+        }
     })
+}
+
+#[test]
+fn nested_io_instrumentation_preserves_outer_errors_and_later_hook_calls() {
+    use std::{cell::RefCell, io, rc::Rc};
+    let observed = Rc::new(RefCell::new(Vec::new()));
+    let calls = observed.clone();
+    let mut count = 0;
+    set_io_event(move |event| {
+        count += 1;
+        calls.borrow_mut().push((event.to_string(), count));
+        assert!(io_event("nested inspection").is_ok());
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("outer error {count}"),
+        ))
+    });
+    let first = io_event("first outer call").unwrap_err();
+    assert_eq!(first.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(first.to_string(), "outer error 1");
+    let next = io_event("next outer call").unwrap_err();
+    assert_eq!(next.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(next.to_string(), "outer error 2");
+    assert_eq!(
+        *observed.borrow(),
+        [
+            ("first outer call".into(), 1),
+            ("next outer call".into(), 2)
+        ]
+    );
+    set_io_event(|_| Ok(()));
 }

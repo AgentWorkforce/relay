@@ -1726,3 +1726,6 @@ fn committing_survives_a_pending_read_and_policy_refresh_before_final_recovery_p
         );
     }
 }
+
+#[path = "policy_race_tests.rs"]
+mod policy_race_tests;
