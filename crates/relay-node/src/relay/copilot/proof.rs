@@ -115,9 +115,15 @@ pub fn runtime(table: &dyn ProcessTable, pid: i32, uid: u32) -> Option<ProcessIn
     let Some(root) = contents(&exe) else {
         return super::desktop::runtime(table, process, &exe);
     };
-    let relative = exe
-        .strip_prefix(root.join("Resources/app/node_modules.asar.unpacked/@github"))
-        .ok()?;
+    // The bundled SDK moved from @github to @microsoft in newer VS Code
+    // builds. Keep both exact scopes under the signed VS Code bundle.
+    let relative = ["@github", "@microsoft"].into_iter().find_map(|scope| {
+        exe.strip_prefix(
+            root.join("Resources/app/node_modules.asar.unpacked")
+                .join(scope),
+        )
+        .ok()
+    })?;
     let parts: Vec<_> = relative.iter().map(|s| s.to_string_lossy()).collect();
     if parts.len() != 4
         || !parts[0].starts_with("copilot-sdk-darwin-")
@@ -464,6 +470,36 @@ pub(crate) mod tests {
             },
         );
         assert!(!hook_holds(&config, &table, 104, 501, SID));
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_runtime_accepts_both_signed_sdk_scopes() {
+        let (_home, config, table, _) = fixture();
+        assert_eq!(held(&config, &table, 102, 501), [SID]);
+        let newer = Path::new(ROOT).join(
+            "Resources/app/node_modules.asar.unpacked/@microsoft/copilot-sdk-darwin-arm64/prebuilds/darwin-arm64/copilot-runtime",
+        );
+        table.trusted_vscode.lock().unwrap().insert(newer.clone());
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&102)
+            .unwrap()
+            .executable = Some(newer);
+        assert_eq!(held(&config, &table, 102, 501), [SID]);
+        let wrong = Path::new(ROOT).join(
+            "Resources/app/node_modules.asar.unpacked/@other/copilot-sdk-darwin-arm64/prebuilds/darwin-arm64/copilot-runtime",
+        );
+        table.trusted_vscode.lock().unwrap().insert(wrong.clone());
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&102)
+            .unwrap()
+            .executable = Some(wrong);
+        assert!(held(&config, &table, 102, 501).is_empty());
     }
     #[test]
     fn a_named_lock_or_replaced_inode_is_not_a_live_hold() {
