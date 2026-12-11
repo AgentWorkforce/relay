@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `agent-relay-node`: VS Code Copilot chats on macOS using the SDK's `@microsoft` runtime package can join and receive Relay messages again. The existing `@github` package path and signed process, host and held-chat checks remain supported.
+
 - `agent-relay-node`: a Relay message a GitHub Copilot app chat's stop hook continues with is no longer held for up to an hour and reported failed. Copilot 1.6.2 starts that turn only after its next stop hook returns, which waited for the next Relay message; while the handed-over message has no Copilot receipt, that next stop now returns at once, and the delivery's 30 s proof window restarts from that release, for at most 2 minutes after the handoff. Nothing is handed over or sent twice.
 - `agent-relay-node`: Devin inbox messages are protected against duplicate delivery, and uncertain deliveries are reported instead of replayed.
 - `agent-relay-node`: GitHub Copilot app chats on Windows using the observed direct-host runtime can join and receive Relay messages through their native hooks. The core verifies the app's GitHub-signed running host and versioned CLI, exact per-user paths, direct process relationship and held chat before accepting a hook; VS Code's Windows route remains separate.
