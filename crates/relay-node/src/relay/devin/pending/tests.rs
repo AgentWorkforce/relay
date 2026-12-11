@@ -469,3 +469,44 @@ fn filesystem_validation_never_holds_the_global_delivery_lock_or_erases_a_new_of
     let state = core.delivery.lock().unwrap();
     assert_eq!(state.devin_offers.read(&r)[0].text, "replacement");
 }
+
+#[test]
+fn a_claim_hides_the_retained_offer_and_zero_write_deferral_exposes_it_again() {
+    use crate::relay::process::ProcessInfo;
+    let root = tempfile::tempdir().unwrap();
+    let core = fixture(root.path());
+    let r = registration();
+    register(&core, &r);
+    offer(&core, &r, "one", "exact retained body");
+    let expected = core.pending_devin_for(&r);
+    assert_eq!(expected.len(), 1);
+    let config = core.devin_inbox_config();
+    let owner = inbox::Consumer::Hook {
+        process: ProcessInfo {
+            pid: 40,
+            uid: crate::relay::peer::current_uid(),
+            parent: 0,
+            start: 1,
+        }
+        .into(),
+    };
+    let claim = inbox::claim_exact_if(
+        &config,
+        &r.target.id,
+        "one",
+        "exact retained body",
+        &owner,
+        || core.devin_offer_allowed(&r, "delivery-one", "exact retained body"),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(core.pending_devin_for(&r).is_empty());
+    assert!(core.devin_offer_allowed(&r, "delivery-one", "exact retained body"));
+    inbox::submitted_if(&config, &claim.receipt, || {
+        core.devin_offer_allowed(&r, "delivery-one", "exact retained body")
+    })
+    .unwrap();
+    assert!(core.pending_devin_for(&r).is_empty());
+    inbox::defer_unsubmitted(&config, &claim.receipt).unwrap();
+    assert_eq!(core.pending_devin_for(&r), expected);
+}

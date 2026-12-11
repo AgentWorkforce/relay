@@ -1321,3 +1321,190 @@ fn a_shorter_hint_does_not_bypass_retained_oversized_legacy_mail() {
             .is_some()
     );
 }
+
+#[test]
+fn current_policy_claim_check_waits_for_the_journal_and_denial_preserves_staged_bytes() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let staged = stage(&config, MESSAGE, TEXT);
+    let owner = consumer(&processes(), "one");
+    let journal = journal_lock(&config.inbox(), true).unwrap();
+    let allowed = Arc::new(AtomicBool::new(true));
+    let (started_tx, started_rx) = mpsc::channel();
+    let (checked_tx, checked_rx) = mpsc::channel();
+    let job = {
+        let (config, allowed) = (config.clone(), allowed.clone());
+        std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            claim_exact_if(&config, SESSION, MESSAGE, TEXT, &owner, || {
+                checked_tx.send(()).unwrap();
+                allowed.load(Ordering::SeqCst)
+            })
+        })
+    };
+    started_rx.recv().unwrap();
+    assert!(
+        checked_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+        "policy must not be snapshotted before the journal wait"
+    );
+    allowed.store(false, Ordering::SeqCst);
+    drop(journal);
+    assert!(job.join().unwrap().unwrap().is_none());
+    checked_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(std::fs::read_to_string(&staged).unwrap(), TEXT);
+    assert!(!config
+        .inbox()
+        .join(CLAIMED)
+        .join(message_file(SESSION, MESSAGE))
+        .exists());
+    assert!(pending_exact(&config, SESSION, MESSAGE).unwrap());
+}
+
+#[test]
+fn current_policy_submit_check_waits_for_the_journal_and_denial_keeps_claimed_state() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    stage(&config, MESSAGE, TEXT);
+    let claim = claim_exact(
+        &config,
+        SESSION,
+        MESSAGE,
+        TEXT,
+        &consumer(&processes(), "one"),
+    )
+    .unwrap()
+    .unwrap();
+    let before = std::fs::read(&claim.path).unwrap();
+    let journal = journal_lock(&config.inbox(), true).unwrap();
+    let allowed = Arc::new(AtomicBool::new(true));
+    let (started_tx, started_rx) = mpsc::channel();
+    let (checked_tx, checked_rx) = mpsc::channel();
+    let job = {
+        let (config, allowed, receipt) = (config.clone(), allowed.clone(), claim.receipt.clone());
+        std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            submitted_if(&config, &receipt, || {
+                checked_tx.send(()).unwrap();
+                allowed.load(Ordering::SeqCst)
+            })
+        })
+    };
+    started_rx.recv().unwrap();
+    assert!(
+        checked_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+        "submission must not snapshot approval before the journal wait"
+    );
+    allowed.store(false, Ordering::SeqCst);
+    drop(journal);
+    assert_eq!(
+        job.join().unwrap().unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    checked_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(std::fs::read(&claim.path).unwrap(), before);
+    let record = read_record(
+        &mut open_record(&claim.path, false).unwrap(),
+        SESSION,
+        &message_file(SESSION, MESSAGE),
+    )
+    .unwrap();
+    assert_eq!(record.state, State::Claimed);
+    assert_eq!(record.text.as_deref(), Some(TEXT));
+}
+
+#[test]
+fn zero_write_deferral_preserves_exact_body_and_old_receipt_cannot_touch_the_retry() {
+    for begun in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let config = config(home.path());
+        let staged = stage(&config, MESSAGE, TEXT);
+        let owner = consumer(&processes(), "one");
+        let first = claim_exact(&config, SESSION, MESSAGE, TEXT, &owner)
+            .unwrap()
+            .unwrap();
+        if begun {
+            submitted(&config, &first.receipt).unwrap();
+        }
+        assert!(!staged.exists());
+        defer_unsubmitted(&config, &first.receipt).unwrap();
+        assert_eq!(std::fs::read_to_string(&staged).unwrap(), TEXT);
+        assert!(!first.path.exists());
+        assert!(pending_exact(&config, SESSION, MESSAGE).unwrap());
+        let retry = claim_exact(&config, SESSION, MESSAGE, TEXT, &owner)
+            .unwrap()
+            .unwrap();
+        assert_ne!(first.receipt.nonce, retry.receipt.nonce);
+        assert_eq!(first.receipt.consumer, retry.receipt.consumer);
+        let retained = std::fs::read(&retry.path).unwrap();
+        assert!(submitted(&config, &first.receipt).is_err());
+        assert!(defer_unsubmitted(&config, &first.receipt).is_err());
+        assert!(in_doubt(&config, &first.receipt).is_err());
+        assert!(delivered(&config, &first.receipt).is_err());
+        assert!(undelivered(&config, &first.receipt).is_err());
+        assert_eq!(std::fs::read(&retry.path).unwrap(), retained);
+        submitted(&config, &retry.receipt).unwrap();
+        delivered(&config, &retry.receipt).unwrap();
+    }
+}
+
+#[test]
+fn zero_write_deferral_never_requeues_settled_or_uncertain_receipts() {
+    for outcome in [State::Delivered, State::Undelivered, State::InDoubt] {
+        let home = tempfile::tempdir().unwrap();
+        let config = config(home.path());
+        let staged = stage(&config, MESSAGE, TEXT);
+        let claim = claim_exact(
+            &config,
+            SESSION,
+            MESSAGE,
+            TEXT,
+            &consumer(&processes(), "one"),
+        )
+        .unwrap()
+        .unwrap();
+        submitted(&config, &claim.receipt).unwrap();
+        transition(&config.inbox(), &claim.receipt, outcome).unwrap();
+        let before = std::fs::read(&claim.path).unwrap();
+        assert!(defer_unsubmitted(&config, &claim.receipt).is_err());
+        assert_eq!(std::fs::read(&claim.path).unwrap(), before);
+        assert!(!staged.exists());
+        assert!(!pending_exact(&config, SESSION, MESSAGE).unwrap());
+    }
+}
+
+#[test]
+fn a_repeated_submission_still_requires_current_policy_without_rewriting_the_record() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    stage(&config, MESSAGE, TEXT);
+    let claim = claim_exact(
+        &config,
+        SESSION,
+        MESSAGE,
+        TEXT,
+        &consumer(&processes(), "one"),
+    )
+    .unwrap()
+    .unwrap();
+    submitted(&config, &claim.receipt).unwrap();
+    let before = std::fs::read(&claim.path).unwrap();
+    let mut checked = false;
+    let denied = submitted_if(&config, &claim.receipt, || {
+        checked = true;
+        false
+    });
+    assert!(
+        checked,
+        "an existing submission must not bypass the current policy check"
+    );
+    assert_eq!(denied.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(std::fs::read(&claim.path).unwrap(), before);
+}

@@ -153,6 +153,10 @@ fn valid_generation(value: &str) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
+    /// Distinguishes retries by the same still-live consumer. Older records
+    /// have no nonce and remain readable, but every new claim gets one.
+    #[serde(default)]
+    nonce: String,
     session: String,
     file: String,
     digest: String,
@@ -548,18 +552,36 @@ pub fn claim_exact(
     expected_text: &str,
     consumer: &Consumer,
 ) -> io::Result<Option<Claim>> {
+    claim_exact_if(config, session, message_id, expected_text, consumer, || {
+        true
+    })
+}
+
+/// Like `claim_exact`, but rechecks the caller's current authority after
+/// acquiring the journal lock, immediately before the claim is created.
+/// `admit` must use memory-only policy reads and never enter this journal.
+pub fn claim_exact_if(
+    config: &DevinConfig,
+    session: &str,
+    message_id: &str,
+    expected_text: &str,
+    consumer: &Consumer,
+    mut admit: impl FnMut() -> bool,
+) -> io::Result<Option<Claim>> {
     if message_id.is_empty() {
         return Err(invalid("missing Devin message ID"));
     }
     let inbox = config.inbox();
     let path = inbox.join(message_file(session, message_id));
-    let mut claims = claim_selected(
+    let mut claims = claim_using_checked(
         &inbox,
         session,
         consumer,
         vec![path],
         Some(expected_text),
         1,
+        &mut publish_record,
+        &mut admit,
     )?;
     Ok(claims.pop())
 }
@@ -636,6 +658,29 @@ fn claim_using(
     limit: usize,
     publish: &mut impl FnMut(&mut File, &Record, &Path) -> io::Result<()>,
 ) -> io::Result<Vec<Claim>> {
+    claim_using_checked(
+        inbox,
+        session,
+        consumer,
+        paths,
+        expected,
+        limit,
+        publish,
+        &mut || true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn claim_using_checked(
+    inbox: &Path,
+    session: &str,
+    consumer: &Consumer,
+    paths: Vec<PathBuf>,
+    expected: Option<&str>,
+    limit: usize,
+    publish: &mut impl FnMut(&mut File, &Record, &Path) -> io::Result<()>,
+    admit: &mut impl FnMut() -> bool,
+) -> io::Result<Vec<Claim>> {
     if !is_session_id(session) {
         return Err(invalid("invalid Devin session"));
     }
@@ -685,6 +730,9 @@ fn claim_using(
                 "Devin staged content does not match the controller's delivery",
             ));
         }
+        if !admit() {
+            return Ok(claimed);
+        }
         let path = directory.join(name);
         // create_new provides exclusive ownership on Unix AND Windows. Never
         // use an overwriting rename or a check-then-rename as the claim.
@@ -696,6 +744,7 @@ fn claim_using(
         };
         slots -= 1;
         let receipt = Receipt {
+            nonce: crate::relay::store::random_uuid(),
             session: session.into(),
             file: name.into(),
             digest: hash(&text),
@@ -768,6 +817,15 @@ fn claim_using(
 }
 
 fn transition(inbox: &Path, receipt: &Receipt, state: State) -> io::Result<()> {
+    transition_if(inbox, receipt, state, || true)
+}
+
+fn transition_if(
+    inbox: &Path,
+    receipt: &Receipt,
+    state: State,
+    admit: impl FnOnce() -> bool,
+) -> io::Result<()> {
     if !name_matches(&receipt.session, &receipt.file) {
         return Err(invalid("invalid Devin receipt"));
     }
@@ -778,6 +836,12 @@ fn transition(inbox: &Path, receipt: &Receipt, state: State) -> io::Result<()> {
     let mut record = read_record(&mut file, &receipt.session, &receipt.file)?;
     if record.receipt != *receipt {
         return Err(invalid("Devin claim generation changed"));
+    }
+    if !admit() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Devin admission was revoked",
+        ));
     }
     if record.state == state {
         file.sync_all()?;
@@ -836,6 +900,78 @@ fn cleanup_staged(inbox: &Path, receipt: &Receipt) {
 /// and held-child checks. A lost response or child disconnect must not replay it.
 pub fn submitted(config: &DevinConfig, receipt: &Receipt) -> io::Result<()> {
     transition(&config.inbox(), receipt, State::Submitted)
+}
+
+/// Final current-policy check under the acquired journal and claim locks.
+/// An already-issued submission is not re-authorized by this operation.
+pub fn submitted_if(
+    config: &DevinConfig,
+    receipt: &Receipt,
+    admit: impl FnOnce() -> bool,
+) -> io::Result<()> {
+    transition_if(&config.inbox(), receipt, State::Submitted, admit)
+}
+
+/// Return an exact claim only when the authenticated controller proves no
+/// provider write was attempted. Uncertain/lost grants must use `in_doubt`.
+/// Staged bytes are durable before the old claim disappears. A crash before
+/// that removal leaves the old claim authoritative and cannot replay it.
+pub fn defer_unsubmitted(config: &DevinConfig, receipt: &Receipt) -> io::Result<()> {
+    let inbox = config.inbox();
+    if !name_matches(&receipt.session, &receipt.file) {
+        return Err(invalid("invalid Devin receipt"));
+    }
+    let _journal = journal_lock(&inbox, true)?;
+    let path = inbox.join(CLAIMED).join(&receipt.file);
+    let mut file = open_record(&path, true)?;
+    file.lock_exclusive()?;
+    let record = read_record(&mut file, &receipt.session, &receipt.file)?;
+    if record.receipt != *receipt || !matches!(record.state, State::Claimed | State::Submitted) {
+        return Err(invalid("Devin claim cannot be deferred"));
+    }
+    let text = record
+        .text
+        .as_deref()
+        .ok_or_else(|| invalid("Devin claim has no retained text"))?;
+    let staged = inbox.join(&receipt.file);
+    match staged_text(&staged) {
+        Ok(previous) if previous != text => return Err(invalid("Devin staged content changed")),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            private_fs::write_atomic(&staged, text.as_bytes())?;
+        }
+        Err(error) => return Err(error),
+    }
+    private_fs::sync_dir(&inbox)?;
+    std::fs::remove_file(&path)?;
+    private_fs::sync_dir(&inbox.join(CLAIMED))?;
+    Ok(())
+}
+
+/// Keep only this Core's in-memory offer while its exact text has a live
+/// reservation. This does not expose that reservation as pending work.
+pub(super) fn retained_exact(
+    config: &DevinConfig,
+    session: &str,
+    message_id: &str,
+    text: &str,
+) -> bool {
+    if staged_exact(config, session, message_id, text) {
+        return true;
+    }
+    let inbox = config.inbox();
+    let name = message_file(session, message_id);
+    let Ok(_journal) = journal_lock(&inbox, false) else {
+        return false;
+    };
+    let Ok(mut file) = open_record(&inbox.join(CLAIMED).join(&name), false) else {
+        return false;
+    };
+    read_record(&mut file, session, &name).is_ok_and(|record| {
+        matches!(record.state, State::Claimed | State::Submitted)
+            && record.receipt.digest == hash(text)
+            && record.text.as_deref() == Some(text)
+    })
 }
 
 /// The caller must hold a correlated positive provider insertion confirmation.

@@ -181,7 +181,7 @@ impl Core {
     }
     fn prune_devin_offers(&self, config: &DevinConfig) {
         self.prune_devin_with(|o| {
-            inbox::staged_exact(
+            inbox::retained_exact(
                 config,
                 &o.registration.target.id,
                 &o.message.message_id,
@@ -227,6 +227,14 @@ impl Core {
         offers
             .into_iter()
             .filter(|o| {
+                inbox::staged_exact(
+                    &self.devin_inbox_config(),
+                    &o.registration.target.id,
+                    &o.message.message_id,
+                    &o.message.text,
+                )
+            })
+            .filter(|o| {
                 matches!(
                     self.claude_delivery.decide(&o.registration, &o.policy),
                     crate::relay::claude_delivery_policy::Decision::Deliver
@@ -235,6 +243,39 @@ impl Core {
             .map(|o| o.message)
             .collect()
     }
+    /// Memory-only current registration/policy check for a controller already
+    /// holding the exact journal lock. Never scans or discovers inbox files.
+    pub fn devin_offer_allowed(
+        &self,
+        registration: &Registration,
+        delivery_id: &str,
+        text: &str,
+    ) -> bool {
+        let offer = self.store.read(|store| {
+            if !store.registrations.contains(registration) {
+                return None;
+            }
+            self.delivery
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .devin_offers
+                .entries
+                .iter()
+                .find(|o| {
+                    o.registration == *registration
+                        && o.message.delivery_id == delivery_id
+                        && o.message.text == text
+                })
+                .cloned()
+        });
+        offer.is_some_and(|o| {
+            matches!(
+                self.claude_delivery.decide(registration, &o.policy),
+                crate::relay::claude_delivery_policy::Decision::Deliver
+            )
+        })
+    }
+
     pub(crate) fn record_devin_offer(
         &self,
         registration: &Registration,
