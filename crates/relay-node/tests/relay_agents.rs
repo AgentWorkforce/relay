@@ -4258,6 +4258,95 @@ async fn agents_name_their_owner_and_keep_it_when_another_person_attaches() {
 }
 
 #[tokio::test]
+async fn codex_cloud_registration_waits_for_the_bound_workspace_owner() {
+    let h = Harness::signed_in().await;
+    let cloud = h.cloud.as_ref().unwrap();
+    let mut account = cloud.account.lock().unwrap().clone().unwrap();
+    h.core
+        .store
+        .update(|store| {
+            store.cloud.as_mut().unwrap().account_workspace_id = Some(account.workspace_id.clone());
+        })
+        .unwrap();
+    let mut client = h.client().await;
+    let params = json!({"target": {"kind": "codex", "id": CODEX}, "name": "codex-api"});
+
+    cloud.account.lock().unwrap().as_mut().unwrap().user_id = None;
+    let (kind, _) = client.error("agents.register", params.clone()).await;
+    assert_eq!(kind, "not_signed_in");
+
+    cloud.account.lock().unwrap().as_mut().unwrap().workspace_id = "other-cloud-workspace".into();
+    cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("other-user".into());
+    let (kind, _) = client.error("agents.register", params.clone()).await;
+    assert_eq!(kind, "not_signed_in");
+    assert!(h.fake.calls("POST", "/v1/agents").is_empty());
+    assert!(h.store()["registrations"].as_array().unwrap().is_empty());
+
+    account.user_id = Some("bound-user".into());
+    *cloud.account.lock().unwrap() = Some(account.clone());
+    let registered = client.ok("agents.register", params.clone()).await;
+    let agent = h.fake.agent("codex-api").unwrap();
+    assert_eq!(agent.metadata["cloud_user_id"], "bound-user");
+    assert_eq!(agent.metadata["cloud_workspace_id"], account.workspace_id);
+    assert_eq!(
+        agent.metadata["owner_hash"],
+        agent_relay_node::relay::people::identity_hash("bound-user")
+    );
+    assert_eq!(h.store()["agentOwners"][&agent.id]["user_id"], "bound-user");
+
+    // A reconnect of the already-bound session keeps its registration even
+    // if the account has not loaded yet, so the session's history survives.
+    *cloud.account.lock().unwrap() = None;
+    let resumed = client.ok("agents.register", params).await;
+    assert_eq!(resumed["already_registered"], true);
+    assert_eq!(resumed["address"], registered["address"]);
+    assert_eq!(h.fake.agent("codex-api").unwrap().id, agent.id);
+    assert_eq!(h.fake.calls("POST", "/v1/agents").len(), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_workspace_key_alias_inherits_only_the_registrations_bound_owner() {
+    let h = Harness::signed_in().await;
+    let cloud = h.cloud.as_ref().unwrap();
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    let original = h.fake.agent("codex-api").unwrap();
+
+    cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("other-user".into());
+    client
+        .ok(
+            "agents.rename",
+            json!({"name": "codex-api", "new_name": "codex-review"}),
+        )
+        .await;
+    let alias = h.fake.agent("codex-review").unwrap();
+    for field in ["owner_hash", "cloud_user_id", "cloud_workspace_id"] {
+        assert_eq!(alias.metadata[field], original.metadata[field]);
+    }
+    assert_eq!(h.fake.agent("codex-api").unwrap().id, original.id);
+
+    // A legacy registration lacks durable ownership evidence. Signing in and
+    // choosing a new name never assigns it to that day's signed-in user.
+    let account = cloud.account.lock().unwrap().take();
+    h.register(&mut client, "claude-terminal", CLAUDE, Some("legacy-agent"))
+        .await;
+    *cloud.account.lock().unwrap() = account;
+    client
+        .ok(
+            "agents.rename",
+            json!({"name": "legacy-agent", "new_name": "legacy-review"}),
+        )
+        .await;
+    let alias = h.fake.agent("legacy-review").unwrap();
+    for field in ["owner_hash", "cloud_user_id", "cloud_workspace_id"] {
+        assert!(alias.metadata.get(field).is_none());
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_stored_registration_is_never_credited_after_the_fact() {
     let h = Harness::start_with(
         |fake| Some(signed_in(fake)),

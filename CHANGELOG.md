@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `agent-relay-node`: `POST /devin/acp` now reaches Desktop's private authorization handler so managed Devin connections can start. Builds without that handler return `409 devin_wake_unavailable`.
 
+- `agent-relay-node`: Codex waits for the Cloud workspace's owner before creating its Relay registration. Workspace-key aliases keep the original registration's owner when the signed-in person changes.
+
 - `agent-relay-node`: an idle Antigravity App chat wakes when a Relay message arrives and responds without a new prompt from you. Antigravity CLI chats continue to receive messages on their next turn or through managed input.
 
 - `agent-relay-node`: VS Code Copilot chats on macOS can join Relay again.
