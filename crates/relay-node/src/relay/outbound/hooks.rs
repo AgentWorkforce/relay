@@ -1,5 +1,6 @@
 //! The session-socket routes Agent Relay's own agent hooks ask: the Codex
-//! stop hook, native Copilot hooks and MCP transport, and Claude attestation.
+//! stop hook, native Copilot hooks and MCP transport, managed Devin ACP,
+//! and Claude attestation.
 use super::{payload, Outbound, OutboundError, Purpose, Request};
 use serde_json::Value;
 
