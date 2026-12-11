@@ -325,8 +325,7 @@ fn configured() -> &'static Result<Option<Config>, ConfigError> {
 /// anything connects, so a half-set token is a startup error.
 pub fn check() -> Result<(), ConfigError> {
     let config = configured().as_ref().map_err(Clone::clone)?;
-    if config.is_none()
-        && std::env::var(ORIGINS_ENV).is_ok_and(|origins| !origins.trim().is_empty())
+    if config.is_none() && env_value(ORIGINS_ENV).is_some_and(|origins| !origins.trim().is_empty())
     {
         crate::relay::diagnostics::write(format_args!(
             "relay: {ORIGINS_ENV} is set but no Cloudflare Access service token is: set {CLIENT_ID_ENV} and {CLIENT_SECRET_ENV} too, or unset {ORIGINS_ENV}"
