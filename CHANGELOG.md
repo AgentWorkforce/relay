@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `agent-relay-node`: your direct messages from the Relay phone app reach an Antigravity chat you opened yourself, through its hooks like other agents' messages. Before, Relay refused each one for good because Antigravity owns that chat's input and it cannot take them as your own turns. A message already chosen for native input still never falls back to the inbox, and a chat Relay spawned through `agy` keeps its native route.
+
 - `agent-relay-node`: `POST /devin/acp` now reaches Desktop's private authorization handler so managed Devin connections can start. Builds without that handler return `409 devin_wake_unavailable`.
 
 - `agent-relay-node`: an idle Antigravity App chat wakes when a Relay message arrives and responds without a new prompt from you. Antigravity CLI chats continue to receive messages on their next turn or through managed input.
