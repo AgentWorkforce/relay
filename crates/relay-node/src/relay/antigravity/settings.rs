@@ -106,7 +106,11 @@ impl AntigravitySettings {
             self.set_hooks_enabled(true)?;
             if let Err(error) = super::sidecar_settings::enable(&self.config, true) {
                 if !was_enabled {
-                    self.set_hooks_enabled(false)?;
+                    if let Err(rollback_error) = self.set_hooks_enabled(false) {
+                        return Err(format!(
+                            "{error}; could not remove newly installed Antigravity hooks: {rollback_error}"
+                        ));
+                    }
                 }
                 return Err(error);
             }
