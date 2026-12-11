@@ -67,9 +67,10 @@ impl Core {
         offers.revision = revision;
         offers.entries[index].revision = revision;
         offers.entries[index].origin = Some(Origin::Reserving);
+        offers.entries[index].operation = Some(revision);
         Some((revision, stage))
     }
-    fn defer_origin(
+    pub(super) fn defer_origin(
         &self,
         registration: &Registration,
         delivery: &str,
@@ -91,13 +92,25 @@ impl Core {
         offers.revision = revision;
         offers.entries[index].revision = revision;
         offers.entries[index].origin = Some(Origin::Deferring);
+        offers.entries[index].operation = Some(revision);
         Some(revision)
     }
-    fn finish_origin(&self, operation: u64, origin: Origin) -> bool {
+    pub(super) fn finish_origin(&self, operation: u64, origin: Option<Origin>) -> bool {
         let mut state = self.delivery.lock().unwrap_or_else(PoisonError::into_inner);
         let offers = &mut state.devin_offers;
-        let Some(index) = offers.entries.iter().position(|o| o.revision == operation) else {
+        // Policy refreshes change the prune revision, not the identity of
+        // the in-flight filesystem operation. Removed/replaced offers cannot
+        // inherit this token, even when their text and delivery IDs match.
+        let Some(index) = offers
+            .entries
+            .iter()
+            .position(|o| o.operation == Some(operation))
+        else {
             return false;
+        };
+        let Some(origin) = origin else {
+            offers.entries.remove(index);
+            return true;
         };
         let Some(revision) = offers.revision.checked_add(1) else {
             offers.entries.remove(index);
@@ -134,14 +147,18 @@ impl Core {
             || self.devin_offer_allowed(registration, delivery, message, text) && admit(),
         );
         let origin = match &result {
-            Ok(Some(claim)) => Origin::Claimed(claim.receipt.clone()),
-            _ => Origin::Staged(stage),
+            Ok(Some(claim)) => Some(Origin::Claimed(claim.receipt.clone())),
+            Ok(None) => Some(Origin::Staged(stage)),
+            // A failed claim may already have published an InDoubt journal
+            // record. Never reinterpret that unknown handoff as staged mail.
+            Err(_) => None,
         };
         if !self.finish_origin(operation, origin) {
             if let Ok(Some(claim)) = result {
-                // The caller has received no grant or body: zero-write is
-                // known here, so return bytes without reviving the old offer.
-                inbox::defer_unsubmitted(&config, &claim.receipt)?;
+                // Settlement/removal won before any body or grant escaped.
+                // Retire this exact zero-write claim; restoring its stage
+                // would let the normal hook replay a removed delivery.
+                inbox::undelivered(&config, &claim.receipt)?;
             }
             return Ok(None);
         }
@@ -160,13 +177,15 @@ impl Core {
         let operation = self
             .defer_origin(registration, delivery, message, text, receipt)
             .ok_or_else(unavailable)?;
-        let result = inbox::defer_origin(&self.devin_inbox_config(), receipt);
-        let origin = match &result {
-            Ok(stage) => Origin::Staged(stage.clone()),
-            Err(_) => Origin::Claimed(receipt.clone()),
-        };
-        if !self.finish_origin(operation, origin) {
-            return Err(unavailable());
+        let result = inbox::defer_origin_if(&self.devin_inbox_config(), receipt, |stage| {
+            // Complete while the journal is still held. A normal hook cannot
+            // consume a restored stage before removed authority is noticed.
+            self.finish_origin(operation, Some(Origin::Staged(stage.clone())))
+        });
+        if result.is_err() {
+            // Before a successful publication, keep genuine I/O uncertainty
+            // hidden. A newer operation/policy offer is never discarded.
+            self.finish_origin(operation, None);
         }
         result.map(|_| ())
     }

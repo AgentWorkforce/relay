@@ -33,6 +33,9 @@ pub struct PendingMessage {
 #[derive(Clone)]
 struct Offer {
     revision: u64,
+    // Last I/O operation identity, independent of policy/prune revisions.
+    // Retained through completion to fence rollback of a late commit error.
+    operation: Option<u64>,
     registration: Registration,
     message: PendingMessage,
     // Only fields used by the shared delivery policy. Never a second copy of
@@ -135,6 +138,7 @@ impl Offers {
         self.revision = revision;
         self.entries.push_back(Offer {
             revision,
+            operation: None,
             registration: registration.clone(),
             message,
             policy,

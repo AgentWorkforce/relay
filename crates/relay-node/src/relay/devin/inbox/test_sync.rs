@@ -13,3 +13,47 @@ pub(super) fn journal_event(acquired: bool) {
         }
     });
 }
+
+thread_local! {
+    static REMOVE_STAGE: RefCell<Option<Box<dyn FnMut(&std::path::Path) -> std::io::Result<()>>>> = RefCell::new(None);
+}
+pub(in crate::relay::devin) fn set_remove_stage(
+    hook: impl FnMut(&std::path::Path) -> std::io::Result<()> + 'static,
+) {
+    REMOVE_STAGE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+pub(super) fn remove_stage(path: &std::path::Path) -> std::io::Result<()> {
+    REMOVE_STAGE.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(hook) => hook(path),
+        None => Ok(()),
+    })
+}
+
+thread_local! {
+    static DEFER_RESTORED: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+}
+pub(in crate::relay::devin) fn set_defer_restored(hook: impl FnMut() + 'static) {
+    DEFER_RESTORED.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+pub(super) fn defer_restored() {
+    DEFER_RESTORED.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+thread_local! {
+    static DEFER_COMMIT: RefCell<Option<Box<dyn FnMut() -> std::io::Result<()>>>> = RefCell::new(None);
+}
+pub(in crate::relay::devin) fn set_defer_commit(
+    hook: impl FnMut() -> std::io::Result<()> + 'static,
+) {
+    DEFER_COMMIT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+pub(super) fn defer_commit() -> std::io::Result<()> {
+    DEFER_COMMIT.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(hook) => hook(),
+        None => Ok(()),
+    })
+}

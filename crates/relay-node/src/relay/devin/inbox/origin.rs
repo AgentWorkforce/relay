@@ -53,6 +53,12 @@ pub(in crate::relay::devin) fn retained_exact(
     };
     let name = message_file(session, message);
     if let Some(origin) = staged {
+        // Any existing claim, including unreadable/uncertain/terminal records,
+        // outranks a leftover stage object. Permission errors are uncertainty.
+        match std::fs::symlink_metadata(inbox.join(CLAIMED).join(&name)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => return false,
+        }
         return origin.matches(&inbox.join(&name)) && staged_exact(config, session, message, text);
     }
     let Some(expected) = receipt else {

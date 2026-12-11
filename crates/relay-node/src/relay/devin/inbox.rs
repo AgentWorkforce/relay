@@ -811,7 +811,11 @@ fn claim_using_checked(
         // An older hook binary does not understand claims. If its staged
         // bytes cannot be removed, withhold this new handoff rather than
         // giving both versions the text. The durable claim stays uncertain.
-        if let Err(error) = std::fs::remove_file(&staged) {
+        #[cfg(test)]
+        let removed = test_sync::remove_stage(&staged).and_then(|_| std::fs::remove_file(&staged));
+        #[cfg(not(test))]
+        let removed = std::fs::remove_file(&staged);
+        if let Err(error) = removed {
             let uncertain = Record {
                 state: State::InDoubt,
                 text: None,
@@ -945,6 +949,16 @@ pub fn defer_unsubmitted(config: &DevinConfig, receipt: &Receipt) -> io::Result<
     defer_origin(config, receipt).map(|_| ())
 }
 pub(super) fn defer_origin(config: &DevinConfig, receipt: &Receipt) -> io::Result<StagedOrigin> {
+    defer_origin_if(config, receipt, |_| true)
+}
+/// Publish Core's renewed source identity while the journal still excludes
+/// normal hooks. Removed authority discards the exact restored object instead
+/// of exposing a stage that no longer belongs to a queued delivery.
+pub(super) fn defer_origin_if(
+    config: &DevinConfig,
+    receipt: &Receipt,
+    complete: impl FnOnce(&StagedOrigin) -> bool,
+) -> io::Result<StagedOrigin> {
     let inbox = config.inbox();
     if !name_matches(&receipt.session, &receipt.file) {
         return Err(invalid("invalid Devin receipt"));
@@ -957,6 +971,40 @@ pub(super) fn defer_origin(config: &DevinConfig, receipt: &Receipt) -> io::Resul
     if record.receipt != *receipt || !matches!(record.state, State::Claimed | State::Submitted) {
         return Err(invalid("Devin claim cannot be deferred"));
     }
+    let staged = inbox.join(&receipt.file);
+    let origin = restore_deferred_stage(&inbox, receipt, &record)?;
+    #[cfg(test)]
+    test_sync::defer_restored();
+    // Linearization point: the durable claim remains authoritative through
+    // Core's completion decision. A later ordinary removal follows a deferral
+    // that already won; no global delivery mutex spans the filesystem commit.
+    if !complete(&origin) {
+        let terminal = Record {
+            state: State::Undelivered,
+            text: None,
+            ..record
+        };
+        file.seek(SeekFrom::Start(0))?;
+        file.set_len(0)?;
+        publish_record(&mut file, &terminal, &inbox.join(CLAIMED))?;
+        if origin.matches(&staged) {
+            std::fs::remove_file(&staged)?;
+            private_fs::sync_dir(&inbox)?;
+        }
+        return Err(invalid("Devin offer was removed before deferral completed"));
+    }
+    #[cfg(test)]
+    test_sync::defer_commit()?;
+    std::fs::remove_file(&path)?;
+    private_fs::sync_dir(&inbox.join(CLAIMED))?;
+    Ok(origin)
+}
+
+fn restore_deferred_stage(
+    inbox: &Path,
+    receipt: &Receipt,
+    record: &Record,
+) -> io::Result<StagedOrigin> {
     let text = record
         .text
         .as_deref()
@@ -970,11 +1018,8 @@ pub(super) fn defer_origin(config: &DevinConfig, receipt: &Receipt) -> io::Resul
         }
         Err(error) => return Err(error),
     }
-    private_fs::sync_dir(&inbox)?;
-    let origin = StagedOrigin::at(&staged)?;
-    std::fs::remove_file(&path)?;
-    private_fs::sync_dir(&inbox.join(CLAIMED))?;
-    Ok(origin)
+    private_fs::sync_dir(inbox)?;
+    StagedOrigin::at(&staged)
 }
 
 /// The caller must hold a correlated positive provider insertion confirmation.

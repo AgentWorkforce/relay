@@ -756,3 +756,391 @@ fn an_old_own_claim_cannot_be_retained_by_a_foreign_retry_receipt() {
     inbox::defer_unsubmitted(&config, &foreign.receipt).unwrap();
     assert!(core.pending_devin_for(&r).is_empty());
 }
+
+fn refresh_policy(core: &Core, registration: &Registration) {
+    core.record_devin_offer(
+        registration,
+        &Delivery {
+            id: "delivery-one".into(),
+            message_id: "one".into(),
+            sender: Some("canonical-peer".into()),
+            sender_address: Some("peer@example.test".into()),
+            ..Default::default()
+        },
+        "body with original reply hint",
+        &InjectOutcome::Accepted("canonical queue acceptance".into()),
+    );
+}
+fn hook_consumer() -> inbox::Consumer {
+    inbox::Consumer::Hook {
+        process: crate::relay::process::ProcessInfo {
+            pid: 40,
+            uid: crate::relay::peer::current_uid(),
+            parent: 0,
+            start: 40,
+        }
+        .into(),
+    }
+}
+fn remove_offer(core: &Core, r: &Registration, removal: &str) {
+    let mut state = core.delivery.lock().unwrap();
+    match removal {
+        "settled" => state.devin_offers.settled("delivery-one"),
+        "forgotten" => state.devin_offers.forget_agent(&r.name),
+        "unqueued" => state.devin_offers.keep_queued(&r.name, &HashSet::new()),
+        _ => panic!("unknown test removal {removal}"),
+    }
+}
+
+#[test]
+fn source_policy_refresh_during_reserving_does_not_lose_the_operation() {
+    use std::sync::mpsc;
+    let root = tempfile::tempdir().unwrap();
+    let core = fixture(root.path());
+    let r = registration();
+    register(&core, &r);
+    offer(&core, &r, "one", "body with original reply hint");
+    let (waiting_tx, waiting_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let job = {
+        let (core, r) = (core.clone(), r.clone());
+        std::thread::spawn(move || {
+            let mut first = true;
+            inbox::test_sync::set_journal(move |acquired| {
+                if !acquired && first {
+                    first = false;
+                    waiting_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                }
+            });
+            core.claim_devin_offer_if(
+                &r,
+                "delivery-one",
+                "one",
+                "body with original reply hint",
+                &test_consumer("own"),
+                || true,
+            )
+        })
+    };
+    waiting_rx.recv().unwrap();
+    refresh_policy(&core, &r);
+    {
+        let state = core.delivery.lock().unwrap();
+        let offer = state.devin_offers.entries.front().unwrap();
+        assert!(matches!(offer.origin, Some(Origin::Reserving)));
+        assert_ne!(offer.operation, Some(offer.revision));
+        assert_eq!(
+            offer.policy.sender_address.as_deref(),
+            Some("peer@example.test")
+        );
+    }
+    release_tx.send(()).unwrap();
+    let claim = job.join().unwrap().unwrap().unwrap();
+    core.defer_devin_offer(
+        &r,
+        "delivery-one",
+        "one",
+        "body with original reply hint",
+        &claim.receipt,
+    )
+    .unwrap();
+    assert_eq!(
+        core.pending_devin_for(&r)[0].text,
+        "body with original reply hint"
+    );
+}
+
+#[test]
+fn source_policy_refresh_during_deferring_preserves_its_distinct_operation_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let core = fixture(root.path());
+    let r = registration();
+    register(&core, &r);
+    offer(&core, &r, "one", "body with original reply hint");
+    let claim = core
+        .claim_devin_offer_if(
+            &r,
+            "delivery-one",
+            "one",
+            "body with original reply hint",
+            &test_consumer("own"),
+            || true,
+        )
+        .unwrap()
+        .unwrap();
+    // Explicit transition phases reproduce the source-publication ordering at
+    // the operation boundary without scheduler delays or a policy-only fake.
+    let operation = core
+        .defer_origin(
+            &r,
+            "delivery-one",
+            "one",
+            "body with original reply hint",
+            &claim.receipt,
+        )
+        .unwrap();
+    inbox::defer_unsubmitted(&core.devin_inbox_config(), &claim.receipt).unwrap();
+    refresh_policy(&core, &r);
+    {
+        let state = core.delivery.lock().unwrap();
+        let offer = state.devin_offers.entries.front().unwrap();
+        assert_ne!(offer.revision, operation);
+        assert!(matches!(offer.origin, Some(Origin::Deferring)));
+        assert_eq!(offer.operation, Some(operation));
+    }
+    let stage = inbox::staged_origin(
+        &core.devin_inbox_config(),
+        &r.target.id,
+        "one",
+        "body with original reply hint",
+    )
+    .unwrap();
+    assert!(core.finish_origin(operation, Some(Origin::Staged(stage))));
+    assert_eq!(
+        core.pending_devin_for(&r)[0].text,
+        "body with original reply hint"
+    );
+}
+
+#[test]
+fn a_failed_claim_with_an_in_doubt_record_never_advertises_its_leftover_stage() {
+    let root = tempfile::tempdir().unwrap();
+    let core = fixture(root.path());
+    let r = registration();
+    register(&core, &r);
+    offer(&core, &r, "one", "body with original reply hint");
+    inbox::test_sync::set_remove_stage(|_| {
+        Err(std::io::Error::other("injected stage unlink failure"))
+    });
+    let result = core.claim_devin_offer_if(
+        &r,
+        "delivery-one",
+        "one",
+        "body with original reply hint",
+        &test_consumer("own"),
+        || true,
+    );
+    inbox::test_sync::set_remove_stage(|_| Ok(()));
+    assert!(result.is_err());
+    let config = core.devin_inbox_config();
+    assert!(config
+        .inbox()
+        .join(inbox::message_file(&r.target.id, "one"))
+        .exists());
+    assert!(core.pending_devin_for(&r).is_empty());
+    assert!(!core.devin_offer_allowed(&r, "delivery-one", "one", "body with original reply hint"));
+    refresh_policy(&core, &r);
+    assert!(core.pending_devin_for(&r).is_empty());
+    assert!(
+        inbox::claim_in(&config.inbox(), &r.target.id, &hook_consumer(), 1)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn an_existing_uncertain_claim_wins_over_an_original_staged_file_on_empty_claim_result() {
+    let root = tempfile::tempdir().unwrap();
+    let core = fixture(root.path());
+    let r = registration();
+    register(&core, &r);
+    offer(&core, &r, "one", "body with original reply hint");
+    let config = core.devin_inbox_config();
+    inbox::test_sync::set_remove_stage(|_| {
+        Err(std::io::Error::other("injected stage unlink failure"))
+    });
+    assert!(inbox::claim_exact(
+        &config,
+        &r.target.id,
+        "one",
+        "body with original reply hint",
+        &test_consumer("foreign")
+    )
+    .is_err());
+    inbox::test_sync::set_remove_stage(|_| Ok(()));
+    assert!(core
+        .claim_devin_offer_if(
+            &r,
+            "delivery-one",
+            "one",
+            "body with original reply hint",
+            &test_consumer("own"),
+            || true
+        )
+        .unwrap()
+        .is_none());
+    assert!(core.pending_devin_for(&r).is_empty());
+    assert!(
+        inbox::claim_in(&config.inbox(), &r.target.id, &hook_consumer(), 1)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn removal_during_claim_never_restages_mail_for_a_normal_hook() {
+    for removal in ["settled", "forgotten", "unqueued"] {
+        for after_publish in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let core = fixture(root.path());
+            let r = registration();
+            register(&core, &r);
+            offer(&core, &r, "one", "body with original reply hint");
+            let (later_core, later_r) = (core.clone(), r.clone());
+            inbox::test_sync::set_remove_stage(move |_| {
+                if after_publish {
+                    remove_offer(&later_core, &later_r, removal);
+                }
+                Ok(())
+            });
+            let result = core
+                .claim_devin_offer_if(
+                    &r,
+                    "delivery-one",
+                    "one",
+                    "body with original reply hint",
+                    &test_consumer("own"),
+                    || {
+                        if !after_publish {
+                            remove_offer(&core, &r, removal);
+                        }
+                        true
+                    },
+                )
+                .unwrap();
+            inbox::test_sync::set_remove_stage(|_| Ok(()));
+            assert!(result.is_none(), "{removal}");
+            let config = core.devin_inbox_config();
+            assert!(
+                !config
+                    .inbox()
+                    .join(inbox::message_file(&r.target.id, "one"))
+                    .exists(),
+                "{removal}"
+            );
+            assert!(core.pending_devin_for(&r).is_empty());
+            assert!(
+                inbox::claim_in(&config.inbox(), &r.target.id, &hook_consumer(), 1)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[test]
+fn removal_during_deferral_discards_stage_before_a_normal_hook_can_claim_it() {
+    for removal in ["settled", "forgotten", "unqueued"] {
+        for after_restore in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let core = fixture(root.path());
+            let r = registration();
+            register(&core, &r);
+            offer(&core, &r, "one", "body with original reply hint");
+            let claim = core
+                .claim_devin_offer_if(
+                    &r,
+                    "delivery-one",
+                    "one",
+                    "body with original reply hint",
+                    &test_consumer("own"),
+                    || true,
+                )
+                .unwrap()
+                .unwrap();
+            let (early_core, early_r) = (core.clone(), r.clone());
+            inbox::test_sync::set_journal(move |acquired| {
+                if acquired && !after_restore {
+                    remove_offer(&early_core, &early_r, removal);
+                }
+            });
+            let (checked_core, checked_r) = (core.clone(), r.clone());
+            inbox::test_sync::set_defer_restored(move || {
+                let config = checked_core.devin_inbox_config();
+                // This is the crash-safe completion boundary: source bytes are
+                // restored but the old durable claim still excludes normal hooks.
+                assert!(config
+                    .inbox()
+                    .join(inbox::message_file(&checked_r.target.id, "one"))
+                    .exists());
+                assert!(!inbox::pending_exact(&config, &checked_r.target.id, "one").unwrap());
+                if after_restore {
+                    remove_offer(&checked_core, &checked_r, removal);
+                }
+            });
+            let result = core.defer_devin_offer(
+                &r,
+                "delivery-one",
+                "one",
+                "body with original reply hint",
+                &claim.receipt,
+            );
+            inbox::test_sync::set_defer_restored(|| {});
+            inbox::test_sync::set_journal(|_| {});
+            assert!(result.is_err(), "{removal}");
+            let config = core.devin_inbox_config();
+            assert!(
+                !config
+                    .inbox()
+                    .join(inbox::message_file(&r.target.id, "one"))
+                    .exists(),
+                "{removal}"
+            );
+            assert!(core.pending_devin_for(&r).is_empty());
+            assert!(
+                inbox::claim_in(&config.inbox(), &r.target.id, &hook_consumer(), 1)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_late_deferral_commit_error_never_advertises_a_still_claimed_stage() {
+    let root = tempfile::tempdir().unwrap();
+    let core = fixture(root.path());
+    let r = registration();
+    register(&core, &r);
+    offer(&core, &r, "one", "body with original reply hint");
+    let claim = core
+        .claim_devin_offer_if(
+            &r,
+            "delivery-one",
+            "one",
+            "body with original reply hint",
+            &test_consumer("own"),
+            || true,
+        )
+        .unwrap()
+        .unwrap();
+    inbox::test_sync::set_defer_commit(|| {
+        Err(std::io::Error::other(
+            "injected late deferral commit failure",
+        ))
+    });
+    let result = core.defer_devin_offer(
+        &r,
+        "delivery-one",
+        "one",
+        "body with original reply hint",
+        &claim.receipt,
+    );
+    inbox::test_sync::set_defer_commit(|| Ok(()));
+    assert!(result.is_err());
+    let config = core.devin_inbox_config();
+    assert!(config
+        .inbox()
+        .join(inbox::message_file(&r.target.id, "one"))
+        .exists());
+    assert!(!inbox::pending_exact(&config, &r.target.id, "one").unwrap());
+    assert!(core.pending_devin_for(&r).is_empty());
+    refresh_policy(&core, &r);
+    assert!(core.pending_devin_for(&r).is_empty());
+    assert!(
+        inbox::claim_in(&config.inbox(), &r.target.id, &hook_consumer(), 1)
+            .unwrap()
+            .is_empty()
+    );
+}
