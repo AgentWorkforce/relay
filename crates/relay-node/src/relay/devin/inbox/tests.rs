@@ -1335,26 +1335,37 @@ fn current_policy_claim_check_waits_for_the_journal_and_denial_preserves_staged_
     let journal = journal_lock(&config.inbox(), true).unwrap();
     let allowed = Arc::new(AtomicBool::new(true));
     let (started_tx, started_rx) = mpsc::channel();
+    let (continue_tx, continue_rx) = mpsc::channel();
     let (checked_tx, checked_rx) = mpsc::channel();
     let job = {
         let (config, allowed) = (config.clone(), allowed.clone());
         std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
+            let acquired = Arc::new(AtomicBool::new(false));
+            let observed = acquired.clone();
+            test_sync::set_journal(move |locked| {
+                if locked {
+                    observed.store(true, Ordering::SeqCst);
+                } else {
+                    started_tx.send(()).unwrap();
+                    continue_rx.recv().unwrap();
+                }
+            });
             claim_exact_if(&config, SESSION, MESSAGE, TEXT, &owner, || {
+                assert!(
+                    acquired.load(Ordering::SeqCst),
+                    "policy callback ran before journal acquisition"
+                );
                 checked_tx.send(()).unwrap();
                 allowed.load(Ordering::SeqCst)
             })
         })
     };
     started_rx.recv().unwrap();
-    assert!(
-        checked_rx.recv_timeout(Duration::from_millis(50)).is_err(),
-        "policy must not be snapshotted before the journal wait"
-    );
     allowed.store(false, Ordering::SeqCst);
     drop(journal);
+    continue_tx.send(()).unwrap();
     assert!(job.join().unwrap().unwrap().is_none());
-    checked_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    checked_rx.recv().unwrap();
     assert_eq!(std::fs::read_to_string(&staged).unwrap(), TEXT);
     assert!(!config
         .inbox()
@@ -1386,29 +1397,40 @@ fn current_policy_submit_check_waits_for_the_journal_and_denial_keeps_claimed_st
     let journal = journal_lock(&config.inbox(), true).unwrap();
     let allowed = Arc::new(AtomicBool::new(true));
     let (started_tx, started_rx) = mpsc::channel();
+    let (continue_tx, continue_rx) = mpsc::channel();
     let (checked_tx, checked_rx) = mpsc::channel();
     let job = {
         let (config, allowed, receipt) = (config.clone(), allowed.clone(), claim.receipt.clone());
         std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
+            let acquired = Arc::new(AtomicBool::new(false));
+            let observed = acquired.clone();
+            test_sync::set_journal(move |locked| {
+                if locked {
+                    observed.store(true, Ordering::SeqCst);
+                } else {
+                    started_tx.send(()).unwrap();
+                    continue_rx.recv().unwrap();
+                }
+            });
             submitted_if(&config, &receipt, || {
+                assert!(
+                    acquired.load(Ordering::SeqCst),
+                    "policy callback ran before journal acquisition"
+                );
                 checked_tx.send(()).unwrap();
                 allowed.load(Ordering::SeqCst)
             })
         })
     };
     started_rx.recv().unwrap();
-    assert!(
-        checked_rx.recv_timeout(Duration::from_millis(50)).is_err(),
-        "submission must not snapshot approval before the journal wait"
-    );
     allowed.store(false, Ordering::SeqCst);
     drop(journal);
+    continue_tx.send(()).unwrap();
     assert_eq!(
         job.join().unwrap().unwrap_err().kind(),
         io::ErrorKind::PermissionDenied
     );
-    checked_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    checked_rx.recv().unwrap();
     assert_eq!(std::fs::read(&claim.path).unwrap(), before);
     let record = read_record(
         &mut open_record(&claim.path, false).unwrap(),

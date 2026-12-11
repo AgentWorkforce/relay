@@ -9,7 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `agent-relay-node`: managed Devin controllers can recheck admission after a journal wait and return proven unwritten work to its queue. Retried claims get distinct receipts so an older attempt cannot settle them.
+- `agent-relay-node`: Devin messages remain queued when a managed connection confirms it did not send them, so a foreground change does not discard them.
+
+- `agent-relay-node`: an earlier Devin delivery attempt cannot overwrite the result of a later retry.
 
 - `agent-relay-node`: `POST /devin/acp` now reaches Desktop's private authorization handler so managed Devin connections can start. Builds without that handler return `409 devin_wake_unavailable`.
 

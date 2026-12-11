@@ -10,12 +10,19 @@ fn registration() -> Registration {
     serde_json::from_value(json!({"name":"native", "agentID":"agent-one", "target":{"kind":"devin","id":"native-test"}, "baseURL":"https://relay.invalid", "workspaceKey":"workspace-one", "registeredAt":"2026-12-09T00:00:00Z", "owner_input_generation":"generation-one"})).unwrap()
 }
 fn fixture(root: &std::path::Path) -> std::sync::Arc<Core> {
+    fixture_env(root, Default::default())
+}
+fn fixture_env(
+    root: &std::path::Path,
+    env: std::collections::BTreeMap<String, String>,
+) -> std::sync::Arc<Core> {
+    std::fs::create_dir_all(root).unwrap();
     let (core, _) = Core::with_plugins(
         Config {
             paths: CorePaths::for_socket(root.join("core.sock")).unwrap(),
             home: root.into(),
             app_data_dir: root.join("app-data"),
-            env: Default::default(),
+            env,
             version: "test".into(),
             host_name: "test".into(),
             rediscover_every: std::time::Duration::from_secs(3600),
@@ -312,6 +319,8 @@ fn view_caps_leave_every_original_delivery_staged() {
     assert_eq!(
         std::fs::read_dir(core.devin_inbox_config().inbox())
             .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "msg"))
             .count(),
         PER_REGISTRATION + 1
     );
@@ -490,23 +499,260 @@ fn a_claim_hides_the_retained_offer_and_zero_write_deferral_exposes_it_again() {
         }
         .into(),
     };
-    let claim = inbox::claim_exact_if(
-        &config,
-        &r.target.id,
-        "one",
-        "exact retained body",
-        &owner,
-        || core.devin_offer_allowed(&r, "delivery-one", "exact retained body"),
-    )
-    .unwrap()
-    .unwrap();
+    let claim = core
+        .claim_devin_offer_if(
+            &r,
+            "delivery-one",
+            "one",
+            "exact retained body",
+            &owner,
+            || true,
+        )
+        .unwrap()
+        .unwrap();
     assert!(core.pending_devin_for(&r).is_empty());
-    assert!(core.devin_offer_allowed(&r, "delivery-one", "exact retained body"));
+    assert!(core.devin_offer_allowed(&r, "delivery-one", "one", "exact retained body"));
     inbox::submitted_if(&config, &claim.receipt, || {
-        core.devin_offer_allowed(&r, "delivery-one", "exact retained body")
+        core.devin_offer_allowed(&r, "delivery-one", "one", "exact retained body")
     })
     .unwrap();
     assert!(core.pending_devin_for(&r).is_empty());
-    inbox::defer_unsubmitted(&config, &claim.receipt).unwrap();
+    core.defer_devin_offer(
+        &r,
+        "delivery-one",
+        "one",
+        "exact retained body",
+        &claim.receipt,
+    )
+    .unwrap();
     assert_eq!(core.pending_devin_for(&r), expected);
+}
+
+fn test_consumer(generation: &str) -> inbox::Consumer {
+    use crate::relay::process::ProcessInfo;
+    let process = |pid, parent| ProcessInfo {
+        pid,
+        parent,
+        uid: crate::relay::peer::current_uid(),
+        start: pid as u64,
+    };
+    inbox::Consumer::acp(process(40, 0), process(41, 0), process(42, 40), generation).unwrap()
+}
+#[test]
+fn admission_binds_both_ids_even_when_a_delivery_id_and_body_are_reused() {
+    let root = tempfile::tempdir().unwrap();
+    let core = fixture(root.path());
+    let r = registration();
+    register(&core, &r);
+    offer(&core, &r, "one", "same body");
+    let config = core.devin_inbox_config();
+    let other = config
+        .inbox()
+        .join(inbox::message_file(&r.target.id, "two"));
+    crate::platform::fs::write_private(&other, b"same body").unwrap();
+    core.record_devin_offer(
+        &r,
+        &Delivery {
+            id: "delivery-one".into(),
+            message_id: "two".into(),
+            ..Default::default()
+        },
+        "same body",
+        &InjectOutcome::Accepted("another source ID".into()),
+    );
+    assert!(core.devin_offer_allowed(&r, "delivery-one", "one", "same body"));
+    assert!(!core.devin_offer_allowed(&r, "delivery-one", "two", "same body"));
+    assert!(core
+        .claim_devin_offer_if(
+            &r,
+            "delivery-one",
+            "two",
+            "same body",
+            &test_consumer("one"),
+            || true
+        )
+        .unwrap()
+        .is_none());
+    assert_eq!(std::fs::read_to_string(other).unwrap(), "same body");
+}
+#[test]
+fn two_installations_cannot_revive_each_others_cached_offer_after_claim_and_deferral() {
+    let root = tempfile::tempdir().unwrap();
+    let shared = root.path().join("shared-data");
+    let env = || {
+        std::collections::BTreeMap::from([(
+            "XDG_DATA_HOME".into(),
+            shared.to_string_lossy().into_owned(),
+        )])
+    };
+    let first = fixture_env(&root.path().join("first"), env());
+    let second = fixture_env(&root.path().join("second"), env());
+    let r = registration();
+    let mut foreign = r.clone();
+    foreign.workspace_key = Some(Secret::new("foreign-workspace"));
+    foreign.agent_id = "foreign-agent".into();
+    register(&first, &r);
+    register(&second, &foreign);
+    offer(&first, &r, "one", "identical body");
+    // This second Core has its own authenticated source acceptance, initially
+    // naming the same shared stage. Its later reservation must remain its own.
+    second.record_devin_offer(
+        &foreign,
+        &Delivery {
+            id: "delivery-one".into(),
+            message_id: "one".into(),
+            ..Default::default()
+        },
+        "identical body",
+        &InjectOutcome::Accepted("foreign source".into()),
+    );
+    assert_eq!(first.pending_devin_for(&r).len(), 1);
+    assert_eq!(second.pending_devin_for(&foreign).len(), 1);
+    let claim = second
+        .claim_devin_offer_if(
+            &foreign,
+            "delivery-one",
+            "one",
+            "identical body",
+            &test_consumer("foreign"),
+            || true,
+        )
+        .unwrap()
+        .unwrap();
+    second
+        .defer_devin_offer(
+            &foreign,
+            "delivery-one",
+            "one",
+            "identical body",
+            &claim.receipt,
+        )
+        .unwrap();
+    // No intermediate first-Core poll may be needed to retire the old object.
+    assert!(first.pending_devin_for(&r).is_empty());
+    assert_eq!(second.pending_devin_for(&foreign)[0].text, "identical body");
+    assert!(first
+        .defer_devin_offer(&r, "delivery-one", "one", "identical body", &claim.receipt)
+        .is_err());
+    assert!(first.pending_devin_for(&r).is_empty());
+}
+#[test]
+fn foreign_generic_claim_defer_and_identical_restage_cannot_renew_old_origin() {
+    for defer in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let core = fixture(root.path());
+        let r = registration();
+        register(&core, &r);
+        offer(&core, &r, "one", "identical body");
+        let config = core.devin_inbox_config();
+        if defer {
+            let claim = inbox::claim_exact(
+                &config,
+                &r.target.id,
+                "one",
+                "identical body",
+                &test_consumer("foreign"),
+            )
+            .unwrap()
+            .unwrap();
+            inbox::defer_unsubmitted(&config, &claim.receipt).unwrap();
+        } else {
+            let path = config
+                .inbox()
+                .join(inbox::message_file(&r.target.id, "one"));
+            std::fs::remove_file(&path).unwrap();
+            crate::platform::fs::write_private(&path, b"identical body").unwrap();
+        }
+        assert!(core.pending_devin_for(&r).is_empty());
+        assert!(!core.devin_offer_allowed(&r, "delivery-one", "one", "identical body"));
+    }
+}
+#[test]
+fn a_prune_waiting_for_the_journal_cannot_erase_a_completed_own_deferral() {
+    use std::sync::mpsc;
+    let root = tempfile::tempdir().unwrap();
+    let core = fixture(root.path());
+    let r = registration();
+    register(&core, &r);
+    offer(&core, &r, "one", "body plus original reply hint");
+    let claim = core
+        .claim_devin_offer_if(
+            &r,
+            "delivery-one",
+            "one",
+            "body plus original reply hint",
+            &test_consumer("own"),
+            || true,
+        )
+        .unwrap()
+        .unwrap();
+    let (waiting_tx, waiting_rx) = mpsc::channel();
+    let (continue_tx, continue_rx) = mpsc::channel();
+    let job = {
+        let (core, r) = (core.clone(), r.clone());
+        std::thread::spawn(move || {
+            let mut first = true;
+            inbox::test_sync::set_journal(move |acquired| {
+                if !acquired && first {
+                    first = false;
+                    waiting_tx.send(()).unwrap();
+                    continue_rx.recv().unwrap();
+                }
+            });
+            core.pending_devin_for(&r)
+        })
+    };
+    waiting_rx.recv().unwrap();
+    core.defer_devin_offer(
+        &r,
+        "delivery-one",
+        "one",
+        "body plus original reply hint",
+        &claim.receipt,
+    )
+    .unwrap();
+    continue_tx.send(()).unwrap();
+    let pending = job.join().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].text, "body plus original reply hint");
+    assert_eq!(core.pending_devin_for(&r), pending);
+}
+
+#[test]
+fn an_old_own_claim_cannot_be_retained_by_a_foreign_retry_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let core = fixture(root.path());
+    let r = registration();
+    register(&core, &r);
+    offer(&core, &r, "one", "identical body");
+    let owner = test_consumer("own");
+    let own = core
+        .claim_devin_offer_if(&r, "delivery-one", "one", "identical body", &owner, || true)
+        .unwrap()
+        .unwrap();
+    let config = core.devin_inbox_config();
+    // Simulate another caller's direct generic operation; it cannot update
+    // this Core's cached Origin::Claimed receipt or authorize its new stage.
+    inbox::defer_unsubmitted(&config, &own.receipt).unwrap();
+    let foreign = inbox::claim_exact(
+        &config,
+        &r.target.id,
+        "one",
+        "identical body",
+        &test_consumer("foreign"),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(core
+        .defer_devin_offer(
+            &r,
+            "delivery-one",
+            "one",
+            "identical body",
+            &foreign.receipt
+        )
+        .is_err());
+    assert!(core.pending_devin_for(&r).is_empty());
+    inbox::defer_unsubmitted(&config, &foreign.receipt).unwrap();
+    assert!(core.pending_devin_for(&r).is_empty());
 }

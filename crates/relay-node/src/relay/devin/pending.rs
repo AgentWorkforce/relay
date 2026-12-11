@@ -15,6 +15,9 @@ use std::{
     sync::PoisonError,
 };
 
+mod reservation;
+use reservation::Origin;
+
 const PER_REGISTRATION: usize = 8;
 const PER_REGISTRATION_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OFFERS: usize = 256;
@@ -35,6 +38,7 @@ struct Offer {
     // Only fields used by the shared delivery policy. Never a second copy of
     // a message body, attachment payload or provider credential.
     policy: Delivery,
+    origin: Option<Origin>,
 }
 #[derive(Default)]
 pub(crate) struct Offers {
@@ -50,13 +54,14 @@ impl Offers {
             message_id: message.message_id.clone(),
             ..Default::default()
         };
-        self.publish_with_policy(registration, message, &policy)
+        self.publish_with_policy(registration, message, &policy, None)
     }
     fn publish_with_policy(
         &mut self,
         registration: &Registration,
         message: PendingMessage,
         delivery: &Delivery,
+        origin: Option<Origin>,
     ) -> bool {
         // Bound the additional policy metadata independently of rendered text.
         if delivery.sender.as_ref().map_or(0, String::len)
@@ -133,6 +138,7 @@ impl Offers {
             registration: registration.clone(),
             message,
             policy,
+            origin,
         });
         true
     }
@@ -181,12 +187,9 @@ impl Core {
     }
     fn prune_devin_offers(&self, config: &DevinConfig) {
         self.prune_devin_with(|o| {
-            inbox::retained_exact(
-                config,
-                &o.registration.target.id,
-                &o.message.message_id,
-                &o.message.text,
-            )
+            o.origin
+                .as_ref()
+                .is_some_and(|origin| origin.retained(config, o))
         });
     }
     fn devin_inbox_config(&self) -> DevinConfig {
@@ -227,12 +230,9 @@ impl Core {
         offers
             .into_iter()
             .filter(|o| {
-                inbox::staged_exact(
-                    &self.devin_inbox_config(),
-                    &o.registration.target.id,
-                    &o.message.message_id,
-                    &o.message.text,
-                )
+                o.origin
+                    .as_ref()
+                    .is_some_and(|origin| origin.pending(&self.devin_inbox_config(), o))
             })
             .filter(|o| {
                 matches!(
@@ -249,6 +249,7 @@ impl Core {
         &self,
         registration: &Registration,
         delivery_id: &str,
+        message_id: &str,
         text: &str,
     ) -> bool {
         let offer = self.store.read(|store| {
@@ -264,6 +265,7 @@ impl Core {
                 .find(|o| {
                     o.registration == *registration
                         && o.message.delivery_id == delivery_id
+                        && o.message.message_id == message_id
                         && o.message.text == text
                 })
                 .cloned()
@@ -321,14 +323,14 @@ impl Core {
             }
         };
         // Journal/filesystem checks stay outside Core's global delivery lock.
-        if !inbox::staged_exact(
+        let Some(origin) = inbox::staged_origin(
             &config,
             &registration.target.id,
             &delivery.message_id,
             &message.text,
-        ) {
+        ) else {
             return;
-        }
+        };
         let mut state = self.delivery.lock().unwrap_or_else(PoisonError::into_inner);
         // Settlement, queue removal or a newer refresh wins over this snapshot.
         if previous.as_ref().is_some_and(|old| {
@@ -340,10 +342,12 @@ impl Core {
         }) {
             return;
         }
-        if !state
-            .devin_offers
-            .publish_with_policy(registration, message, delivery)
-        {
+        if !state.devin_offers.publish_with_policy(
+            registration,
+            message,
+            delivery,
+            Some(Origin::Staged(origin)),
+        ) {
             crate::relay::diagnostics::write(format_args!(
                 "[devin] pending offer view is full; delivery remains queued"
             ));

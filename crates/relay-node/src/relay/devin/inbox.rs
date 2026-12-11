@@ -16,7 +16,11 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+mod origin;
 pub(super) mod recovery;
+pub(super) use origin::{retained_exact, staged_origin, StagedOrigin};
+#[cfg(test)]
+pub(super) mod test_sync;
 
 const CLAIMED: &str = "claimed";
 pub(super) const MAX_TEXT: u64 = 512 * 1024;
@@ -367,11 +371,15 @@ fn journal_lock(inbox: &Path, exclusive: bool) -> io::Result<File> {
     options.read(true).write(true).create(true);
     let file =
         private_fs::no_follow(private_fs::private(&mut options)).open(inbox.join(".claim.lock"))?;
+    #[cfg(test)]
+    test_sync::journal_event(false);
     if exclusive {
         file.lock_exclusive()?;
     } else {
         FileExt::lock_shared(&file)?;
     }
+    #[cfg(test)]
+    test_sync::journal_event(true);
     Ok(file)
 }
 
@@ -584,6 +592,23 @@ pub fn claim_exact_if(
         &mut admit,
     )?;
     Ok(claims.pop())
+}
+
+/// Pins the exact source-stage object in addition to the caller's policy.
+/// This private guard performs no recursive journal acquisition.
+pub(super) fn claim_origin_if(
+    config: &DevinConfig,
+    session: &str,
+    message_id: &str,
+    text: &str,
+    consumer: &Consumer,
+    origin: &StagedOrigin,
+    mut admit: impl FnMut() -> bool,
+) -> io::Result<Option<Claim>> {
+    let path = config.inbox().join(message_file(session, message_id));
+    claim_exact_if(config, session, message_id, text, consumer, || {
+        origin.matches(&path) && admit()
+    })
 }
 
 pub(super) fn claim_in(
@@ -917,6 +942,9 @@ pub fn submitted_if(
 /// Staged bytes are durable before the old claim disappears. A crash before
 /// that removal leaves the old claim authoritative and cannot replay it.
 pub fn defer_unsubmitted(config: &DevinConfig, receipt: &Receipt) -> io::Result<()> {
+    defer_origin(config, receipt).map(|_| ())
+}
+pub(super) fn defer_origin(config: &DevinConfig, receipt: &Receipt) -> io::Result<StagedOrigin> {
     let inbox = config.inbox();
     if !name_matches(&receipt.session, &receipt.file) {
         return Err(invalid("invalid Devin receipt"));
@@ -943,35 +971,10 @@ pub fn defer_unsubmitted(config: &DevinConfig, receipt: &Receipt) -> io::Result<
         Err(error) => return Err(error),
     }
     private_fs::sync_dir(&inbox)?;
+    let origin = StagedOrigin::at(&staged)?;
     std::fs::remove_file(&path)?;
     private_fs::sync_dir(&inbox.join(CLAIMED))?;
-    Ok(())
-}
-
-/// Keep only this Core's in-memory offer while its exact text has a live
-/// reservation. This does not expose that reservation as pending work.
-pub(super) fn retained_exact(
-    config: &DevinConfig,
-    session: &str,
-    message_id: &str,
-    text: &str,
-) -> bool {
-    if staged_exact(config, session, message_id, text) {
-        return true;
-    }
-    let inbox = config.inbox();
-    let name = message_file(session, message_id);
-    let Ok(_journal) = journal_lock(&inbox, false) else {
-        return false;
-    };
-    let Ok(mut file) = open_record(&inbox.join(CLAIMED).join(&name), false) else {
-        return false;
-    };
-    read_record(&mut file, session, &name).is_ok_and(|record| {
-        matches!(record.state, State::Claimed | State::Submitted)
-            && record.receipt.digest == hash(text)
-            && record.text.as_deref() == Some(text)
-    })
+    Ok(origin)
 }
 
 /// The caller must hold a correlated positive provider insertion confirmation.
