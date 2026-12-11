@@ -174,6 +174,11 @@ fn join_transport_error(error: cloud_http::RawError) -> OutboundError {
             "connect_join_timeout",
             "Relay Connect join timed out. Retry the same join; it is safe to retry.",
         ),
+        cloud_http::RawError::AccessBlocked => OutboundError::new(
+            403,
+            "cloudflare_access_blocked",
+            crate::relay::cf_access::blocked_message(""),
+        ),
         _ => OutboundError::new(
             503,
             "connect_unreachable",

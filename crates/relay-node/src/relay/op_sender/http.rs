@@ -92,11 +92,18 @@ impl Client {
         headers: &[(&str, &str)],
         expected: &[u16],
     ) -> Result<serde_json::Map<String, Value>, TransportError> {
+        let url = format!("{}{path}", self.base_url);
         let mut request = self
             .agent
-            .post(&format!("{}{path}", self.base_url))
+            .post(&url)
             .set("Authorization", &format!("Bearer {}", self.bearer))
             .set("Content-Type", "application/json");
+        // The agent follows no redirect, so these stay with the site's origin.
+        request = crate::relay::cf_access::hops::with_headers(
+            request,
+            crate::relay::cf_access::config(),
+            &url,
+        );
         for (name, value) in headers {
             request = request.set(name, value);
         }

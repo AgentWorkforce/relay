@@ -111,6 +111,12 @@ impl Relayfile {
                     "User-Agent",
                     &format!("AgentRelayDesktop/{}", crate::VERSION),
                 );
+            // Follows no redirect, so the headers stay with the site's origin.
+            let request = crate::relay::cf_access::hops::with_headers(
+                request,
+                crate::relay::cf_access::config(),
+                &url,
+            );
             let response = match body {
                 Some(body) => request.send_json(body),
                 None => request.call(),

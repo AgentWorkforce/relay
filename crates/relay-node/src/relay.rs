@@ -62,6 +62,7 @@ pub mod antigravity;
 pub mod app_store;
 pub mod automatic_edit;
 pub mod backoff;
+pub mod cf_access;
 pub mod claude;
 pub mod claude_delivery_policy;
 pub mod claude_dirs;

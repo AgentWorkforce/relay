@@ -309,6 +309,9 @@ impl RpcError {
         error: &relaycast::RelayError,
     ) -> RpcError {
         use crate::relay::node_credential::{is_node_mismatch, is_scope_denied};
+        if let Some(message) = crate::relay::cf_access::relay_error_block(error) {
+            return RpcError::new(ErrorKind::RelaycastRefused, message);
+        }
         match error {
             relaycast::RelayError::Api {
                 code,
@@ -331,6 +334,10 @@ impl RpcError {
     /// Maps an SDK failure to a safe error. The SDK's own message can carry a
     /// response body, so it is never forwarded.
     pub fn from_relaycast(error: &relaycast::RelayError) -> RpcError {
+        // Cloudflare Access in front of the site: say which variables to set.
+        if let Some(message) = crate::relay::cf_access::relay_error_block(error) {
+            return RpcError::new(ErrorKind::RelaycastRefused, message);
+        }
         match error {
             // A billing-period quota is also HTTP 429, but immediate retries
             // cannot recover it like a short-lived request-rate limit.

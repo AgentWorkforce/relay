@@ -14,10 +14,25 @@ pub(crate) fn environment_is_safe() -> relaycast::Result<()> {
     }
 }
 
+#[cfg(test)]
 fn transport(tls: Arc<rustls::ClientConfig>) -> relaycast::Result<reqwest::Client> {
+    transport_for(tls, None, "")
+}
+
+/// A client for requests to `base_url` only (the SDK joins every path to
+/// it): it carries the Cloudflare Access service-token headers when
+/// `base_url` is one of the site's origins, and follows no redirect, so
+/// neither those headers nor the bearer reach another origin. Access's
+/// login redirect becomes an actionable error.
+fn transport_for(
+    tls: Arc<rustls::ClientConfig>,
+    access: Option<&super::cf_access::Config>,
+    base_url: &str,
+) -> relaycast::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .use_preconfigured_tls((*tls).clone())
-        .redirect(reqwest::redirect::Policy::none())
+        .default_headers(super::cf_access::reqwest_headers(access, base_url))
+        .redirect(super::cf_access::reqwest_redirect_policy())
         .timeout(Duration::from_secs(30))
         .build()?)
 }
@@ -38,7 +53,11 @@ pub fn client(options: ClientOptions) -> relaycast::Result<HttpClient> {
 pub(crate) fn guarded_transport(options: &ClientOptions) -> relaycast::Result<reqwest::Client> {
     super::node_credential::check_destination(options)?;
     environment_is_safe()?;
-    transport(super::websocket_tls::client_config())
+    transport_for(
+        super::websocket_tls::client_config(),
+        super::cf_access::config(),
+        options.base_url.as_deref().unwrap_or_default(),
+    )
 }
 
 #[cfg(test)]
@@ -145,6 +164,98 @@ mod tests {
             "untrusted CA must receive no HTTP credential"
         );
     }
+    fn access_for(origin: &str) -> super::super::cf_access::Config {
+        super::super::cf_access::Config::load(
+            |name| match name {
+                "AGENT_RELAY_CF_ACCESS_CLIENT_ID" => Some("synthetic-id.access".into()),
+                "AGENT_RELAY_CF_ACCESS_CLIENT_SECRET" => Some("synthetic-secret".into()),
+                _ => None,
+            },
+            |_| unreachable!(),
+            Some(origin),
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    /// One plain HTTP answer; returns the request it read.
+    fn answer_once(listener: TcpListener, head: String) -> thread::JoinHandle<String> {
+        thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let mut bytes = [0; 8192];
+            let n = tcp.read(&mut bytes).unwrap();
+            tcp.write_all(head.as_bytes()).unwrap();
+            String::from_utf8_lossy(&bytes[..n]).to_ascii_lowercase()
+        })
+    }
+
+    #[tokio::test]
+    async fn site_requests_carry_the_access_token_and_redirects_drop_it() {
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let destination = format!("http://{}/elsewhere", target.local_addr().unwrap());
+        let body = "{\"ok\":true,\"data\":null}";
+        let server = answer_once(
+            listener,
+            format!("HTTP/1.1 302 Found\r\nLocation: {destination}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()),
+        );
+        let access = access_for(&origin);
+        let http = HttpClient::with_http_client(
+            ClientOptions::new("test-only").with_base_url(&origin),
+            transport_for(test_tls(), Some(&access), &origin).unwrap(),
+        );
+        let _ = http.get::<Value>("/one", None, None).await;
+        let request = server.join().unwrap();
+        assert!(request.contains("cf-access-client-id: synthetic-id.access"));
+        assert!(request.contains("cf-access-client-secret: synthetic-secret"));
+        // The redirect to another origin is never followed.
+        assert_eq!(
+            target.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        // A client for another origin never carries them.
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        let other_origin = format!("http://{}", other.local_addr().unwrap());
+        let server = answer_once(
+            other,
+            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()),
+        );
+        let http = HttpClient::with_http_client(
+            ClientOptions::new("test-only").with_base_url(&other_origin),
+            transport_for(test_tls(), Some(&access), &other_origin).unwrap(),
+        );
+        let _ = http.get::<Value>("/one", None, None).await;
+        let request = server.join().unwrap();
+        assert!(!request.contains("cf-access-client"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn an_access_login_redirect_is_an_actionable_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = answer_once(
+            listener,
+            "HTTP/1.1 302 Found\r\nLocation: https://team.cloudflareaccess.com/cdn-cgi/access/login/site\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        );
+        let http = HttpClient::with_http_client(
+            ClientOptions::new("test-only").with_base_url(&origin),
+            transport_for(test_tls(), None, &origin).unwrap(),
+        );
+        let error = http.get::<Value>("/one", None, None).await.unwrap_err();
+        server.join().unwrap();
+        let message = super::super::cf_access::relay_error_block(&error).unwrap();
+        assert!(
+            message.starts_with("blocked by Cloudflare Access"),
+            "{message}"
+        );
+        assert!(message.contains("AGENT_RELAY_CF_ACCESS_CLIENT_ID"));
+        let rpc = super::super::protocol::RpcError::from_relaycast(&error);
+        assert!(rpc.message.contains("Cloudflare Access"), "{}", rpc.message);
+    }
+
     #[tokio::test]
     async fn injected_core_transport_never_follows_redirects_after_key_change() {
         let target = TcpListener::bind("127.0.0.1:0").unwrap();

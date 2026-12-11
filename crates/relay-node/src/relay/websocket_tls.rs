@@ -29,8 +29,47 @@ pub async fn connect(
             "file-selected TLS roots are unsupported; use the operating system trust store",
         )));
     }
-    tokio_tungstenite::connect_async_tls_with_config(request, config, false, Some(connector()))
-        .await
+    let mut request = request.into_client_request()?;
+    let access = crate::relay::cf_access::config();
+    crate::relay::cf_access::apply_to_websocket(access, &mut request);
+    let url = request.uri().to_string();
+    match tokio_tungstenite::connect_async_tls_with_config(
+        request,
+        config,
+        false,
+        Some(connector()),
+    )
+    .await
+    {
+        Err(Error::Http(response)) if access_block(&url, &response) => {
+            crate::relay::cf_access::report_block(&url);
+            Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                crate::relay::cf_access::blocked_message(&url),
+            )))
+        }
+        result => result,
+    }
+}
+
+/// Whether a refused upgrade is Cloudflare Access's login redirect or block page.
+fn access_block(
+    url: &str,
+    response: &tokio_tungstenite::tungstenite::http::Response<Option<Vec<u8>>>,
+) -> bool {
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+    };
+    crate::relay::cf_access::is_access_block(
+        url,
+        response.status().as_u16(),
+        header("location"),
+        header("server"),
+        response.body().as_deref().unwrap_or_default(),
+    )
 }
 
 /// How long one read of the platform's roots is kept.
@@ -272,6 +311,31 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_access_refused_upgrade_is_an_actionable_error() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let mut bytes = [0; 4096];
+            let _ = tcp.read(&mut bytes).unwrap();
+            tcp.write_all(b"HTTP/1.1 302 Found\r\nLocation: https://team.cloudflareaccess.com/cdn-cgi/access/login/site\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let result = connect(format!("ws://{address}/v1/node/ws?token=synthetic"), None).await;
+        server.join().unwrap();
+        let Err(Error::Io(error)) = result else {
+            panic!("an Access refusal is an I/O error");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        let message = error.to_string();
+        assert!(
+            message.starts_with("blocked by Cloudflare Access"),
+            "{message}"
+        );
+        assert!(!message.contains("synthetic"), "{message}");
     }
 
     #[test]

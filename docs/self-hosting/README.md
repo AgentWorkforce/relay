@@ -59,6 +59,41 @@ HTTP clients; it does not claim private-CA support for those transfers.
 - `RELAY_WORKSPACE_KEY` is the workspace key. `AGENT_RELAY_WORKSPACE_KEY` and
   the legacy `RELAY_API_KEY` are accepted as fallbacks.
 
+### A site behind Cloudflare Access
+
+When the site sits behind Cloudflare Access, a headless core (on a cloud VM or
+a CI runner) cannot complete Access's browser sign-in. Create an Access
+**service token**, add a **Service Auth** policy for it to each Access
+application of the site, and give the token to the core:
+
+| Variable                                   | Meaning                                                                                                                                              |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AGENT_RELAY_CF_ACCESS_CLIENT_ID`          | The service token's client id (`<id>.access`)                                                                                                        |
+| `AGENT_RELAY_CF_ACCESS_CLIENT_SECRET`      | The service token's client secret                                                                                                                    |
+| `AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE` | Instead of the secret itself: a file holding it, so it stays off the command line and out of the environment                                         |
+| `AGENT_RELAY_CF_ACCESS_ORIGINS`            | Comma-separated origins to send the token to, for example `https://api.example.com,https://cast.example.com,https://history.example.com` (see below) |
+
+The core then sends `CF-Access-Client-Id` and `CF-Access-Client-Secret` on
+every HTTPS request and WebSocket upgrade to the site, and Access passes the
+request on. Set the id and one form of the secret together, or none of them:
+anything else stops the core at startup with an error naming the variable.
+
+The token goes only to the site's origins, never to another host, and never
+across a redirect to another origin. A core built for your site (with
+`AGENT_RELAY_SITE_URL`) sends it to that site and its subdomains on the same
+scheme and port, plus any origins in `AGENT_RELAY_CF_ACCESS_ORIGINS`. The
+standard build has no site of its own, so it needs `AGENT_RELAY_CF_ACCESS_ORIGINS`
+listing every origin it reaches behind Access, and refuses to start with a
+token but no origins. Neither value is ever logged.
+
+When Access still turns the core away, the error says so and names what to
+check, for example `blocked by Cloudflare Access at https://api.example.com:443:
+set AGENT_RELAY_CF_ACCESS_CLIENT_ID and AGENT_RELAY_CF_ACCESS_CLIENT_SECRET …`,
+instead of a generic connection failure.
+
+These variables apply to the Rust core (`agent-relay-node`). The Node.js
+`agent-relay` CLI's own requests do not send the token yet.
+
 SDK clients take the same origin directly, for example
 `createWorkspaceClient({ workspaceKey, baseUrl: 'https://relay.example.com' })`
 from `@agent-relay/sdk/messaging`.
