@@ -4347,6 +4347,38 @@ async fn a_workspace_key_alias_inherits_only_the_registrations_bound_owner() {
 }
 
 #[tokio::test]
+async fn a_workspace_key_alias_keeps_an_owner_whose_cloud_workspace_is_unknown() {
+    let h = Harness::signed_in().await;
+    let cloud = h.cloud.as_ref().unwrap();
+    cloud.owner_has_workspace.store(false, Ordering::SeqCst);
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    let original = h.fake.agent("codex-api").unwrap();
+    assert_eq!(original.metadata["cloud_workspace_id"], Value::Null);
+    assert_eq!(original.metadata["cloud_user_id"], "user-1");
+    assert_eq!(h.store()["agentOwners"][&original.id]["user_id"], "user-1");
+
+    cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("other-user".into());
+    cloud.owner_has_workspace.store(true, Ordering::SeqCst);
+    client
+        .ok(
+            "agents.rename",
+            json!({"name": "codex-api", "new_name": "codex-review"}),
+        )
+        .await;
+    let alias = h.fake.agent("codex-review").unwrap();
+    for field in ["owner_hash", "cloud_user_id", "cloud_workspace_id"] {
+        assert_eq!(
+            alias.metadata.get(field),
+            original.metadata.get(field),
+            "{field}"
+        );
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_stored_registration_is_never_credited_after_the_fact() {
     let h = Harness::start_with(
         |fake| Some(signed_in(fake)),
@@ -6171,8 +6203,25 @@ fn gate_registers(fake: &FakeRelaycast) -> Vec<support::fake_relaycast::Recorded
 }
 
 #[tokio::test]
-async fn a_gate_only_install_registers_its_agents_through_the_gate() {
+async fn a_gate_install_uses_its_bound_owner_and_ignores_a_leftover_workspace_key() {
     let h = gate_harness(true).await;
+    let cloud = h.cloud.as_ref().unwrap();
+    let workspace_id = cloud
+        .account
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .workspace_id
+        .clone();
+    h.core
+        .store
+        .update(|store| {
+            let binding = store.cloud.as_mut().unwrap();
+            binding.key = agent_relay_node::relay::workspace::Secret::new(WORKSPACE_KEY);
+            binding.account_workspace_id = Some(workspace_id.clone());
+        })
+        .unwrap();
     let mut client = h.client().await;
     client.ok("status.get", json!({})).await;
 
@@ -6192,6 +6241,8 @@ async fn a_gate_only_install_registers_its_agents_through_the_gate() {
 
     let agent = h.fake.agent("codex-api").unwrap();
     assert!(agent.token.starts_with("rg_"));
+    assert_eq!(agent.metadata["cloud_workspace_id"], workspace_id);
+    assert_eq!(agent.metadata["cloud_user_id"], "user-1");
     let store = h.store();
     let saved = &store["registrations"][0];
     assert_eq!(saved["agentID"], agent.id);

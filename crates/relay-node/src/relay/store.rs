@@ -920,8 +920,9 @@ pub struct Store {
     /// Forward-only, local binding of an immutable Relaycast agent id to the
     /// signed-in person present when this desktop registered it, or, for a
     /// spawned agent, the person its spawn node was claimed for once the
-    /// agent's record names them (`spawn::credit`). Older agents have no
-    /// entry and remain unknown.
+    /// agent's record names them (`spawn::credit`). A person without a
+    /// Cloud workspace can still be the registration's owner for aliases.
+    /// Registrations created without known ownership have no entry.
     #[serde(
         rename = "agentOwners",
         default,
