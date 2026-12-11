@@ -31,6 +31,7 @@ pub const SESSION_ROUTES: &[(&str, &str)] = &[
     ("POST", "/codex/stop-hook"),
     ("POST", "/copilot/hook"),
     ("POST", "/copilot/mcp"),
+    ("POST", "/devin/acp"),
     ("POST", "/antigravity/hook"),
     ("POST", "/antigravity/wake"),
     ("POST", "/turn-end/take"),
