@@ -73,6 +73,12 @@ pub fn failure(url: &str, error: ureq::Error) -> HopError {
     }
 }
 
+/// Whether `status` is a redirect a download follows: 301, 302, 303, 307
+/// or 308, as ureq's own redirect handling does.
+fn is_followed_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
 /// The next hop of a redirect `response` from `from`, or why there is none.
 /// With a service token configured, an https request never follows a
 /// redirect to plain http; without one, ureq's old behaviour is kept.
@@ -112,7 +118,9 @@ pub fn get(
         let response = with_headers(request, access, target.as_str())
             .call()
             .map_err(|error| failure(target.as_str(), error))?;
-        if !(300..400).contains(&response.status()) {
+        // Only the statuses ureq itself follows; any other answer, other
+        // 3xx included, is the response.
+        if !is_followed_redirect(response.status()) {
             return Ok(response);
         }
         let next = next_hop(&target, &response, access.is_some())?;

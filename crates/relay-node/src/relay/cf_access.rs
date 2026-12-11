@@ -236,12 +236,14 @@ impl Config {
             let subdomains = site.host_str().is_some_and(|host| !loopback(host));
             origins.extend(Allowed::from_origin(&site, subdomains));
         }
+        // Positions count every comma-separated item, empty ones too, so
+        // they match the operator's list.
         for (index, entry) in get(ORIGINS_ENV)
             .unwrap_or_default()
             .split(',')
             .map(str::trim)
-            .filter(|entry| !entry.is_empty())
             .enumerate()
+            .filter(|(_, entry)| !entry.is_empty())
         {
             let url = parse_origin(entry).ok_or(ConfigError::InvalidOrigin(index + 1))?;
             origins.extend(Allowed::from_origin(&url, false));
@@ -694,13 +696,14 @@ mod tests {
                 (CLIENT_SECRET_ENV, SECRET),
                 (
                     ORIGINS_ENV,
-                    "https://api.example.test, https://user:synthetic-pw@cast.example.test",
+                    "https://api.example.test,, https://user:synthetic-pw@cast.example.test",
                 ),
             ],
             None,
         )
         .unwrap_err();
-        assert_eq!(error, ConfigError::InvalidOrigin(2));
+        // The empty item counts, so the position matches the list as written.
+        assert_eq!(error, ConfigError::InvalidOrigin(3));
         for shown in [error.to_string(), format!("{error:?}")] {
             assert!(!shown.contains("synthetic-pw"), "{shown}");
             assert!(!shown.contains("user"), "{shown}");

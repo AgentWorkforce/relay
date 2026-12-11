@@ -2665,6 +2665,43 @@ mod tests {
         assert!(!error.message.contains("secret-room"), "{}", error.message);
     }
 
+    /// The availability check reports an Access block as Access's, with the
+    /// origin only, not as `connect_unreachable`.
+    #[test]
+    fn an_access_blocked_availability_check_names_the_origin() {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 302 Found\r\nLocation: https://team.cloudflareaccess.com/cdn-cgi/access/login/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        let error = CloudJoinClient
+            .availability(&site, "secret-room")
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error.status, 403);
+        assert_eq!(error.code, "cloudflare_access_blocked");
+        assert!(
+            error
+                .message
+                .starts_with(&format!("blocked by Cloudflare Access at {site}")),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("secret-room"), "{}", error.message);
+    }
+
     #[test]
     fn an_ambiguous_join_attempt_survives_restart_without_its_claim() {
         let temp = tempfile::tempdir().unwrap();

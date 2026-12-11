@@ -1160,4 +1160,18 @@ mod tests {
         server.join().unwrap();
         assert!(error.starts_with("blocked by Cloudflare Access"), "{error}");
     }
+
+    /// A 3xx that ureq never followed (here 300) is the answer, not a hop.
+    #[test]
+    fn only_the_redirects_ureq_follows_are_followed() {
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/files/one", site.local_addr().unwrap());
+        let server = answer_once(
+            site,
+            "HTTP/1.1 300 Multiple Choices\r\nLocation: /files/two\r\nContent-Length: 2\r\nConnection: close\r\n\r\nmc".into(),
+        );
+        let bytes = fetch_with_access(None, &url, 1024, Duration::from_secs(3)).unwrap();
+        server.join().unwrap();
+        assert_eq!(bytes, b"mc");
+    }
 }

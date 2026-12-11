@@ -116,9 +116,10 @@ impl Client {
         let location = response.header("location").map(str::to_owned);
         let bytes = read_bytes(response);
         // Cloudflare Access turning the request away is not the Engine
-        // refusing the bearer: the log names the setting to fix. The
-        // category stays as it was (a login redirect is no answer, the 403
-        // page is unauthorized), so retries and the journal are unchanged.
+        // refusing the bearer: the log names the setting to fix, and the
+        // request is no answer, never a refusal. The journal would keep a
+        // refusal as final, so the same request key would never be sent
+        // again once the token is fixed; `Unavailable` keeps it pending.
         if crate::relay::cf_access::is_access_block(
             &url,
             status,
@@ -127,6 +128,7 @@ impl Client {
             bytes.as_deref().unwrap_or_default(),
         ) {
             crate::relay::cf_access::report_block(&url);
+            return Err(TransportError::Unavailable);
         }
         let value: Option<Value> = bytes.and_then(|bytes| serde_json::from_slice(&bytes).ok());
         if expected.contains(&status) {
@@ -1054,5 +1056,45 @@ pub(crate) mod tests {
             ),
             Err(SendError::Proof(ProofError::UnsupportedPath))
         ));
+    }
+
+    /// Access's 403 page and its login redirect leave the request pending
+    /// (`Unavailable`), never a stored refusal, so it is sent again once the
+    /// service token is fixed.
+    #[test]
+    fn an_access_block_is_no_answer_not_a_refusal() {
+        let page = include_str!("../../../tests/fixtures/cloudflare-access/403-head.html");
+        for reply in [
+            format!(
+                "HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                page.len()
+            ),
+            "HTTP/1.1 302 Found\r\nLocation: https://team.cloudflareaccess.com/cdn-cgi/access/login/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                stream.write_all(reply.as_bytes()).unwrap();
+            });
+            let client = Client::loopback_for_tests(&url, "synthetic-bearer");
+            let result = client.post_json("/v1/dm", &serde_json::json!({}), &[200]);
+            server.join().unwrap();
+            assert_eq!(result, Err(TransportError::Unavailable));
+        }
     }
 }

@@ -123,19 +123,20 @@ impl Relayfile {
             };
             match response {
                 // With redirects off, a redirect arrives here. Access's login
-                // redirect names what to set; any other is no answer. Both
-                // are retryable, so cleanup keeps the remote subscription.
-                Ok(response) if (300..400).contains(&response.status()) => {
-                    let status = response.status();
-                    let location = response.header("location");
-                    if crate::relay::cf_access::is_access_block(&url, status, location, None, b"") {
-                        crate::relay::cf_access::report_block(&url);
-                        Err(failed(crate::relay::cf_access::blocked_message(&url)))
-                    } else {
-                        Err(failed(format!(
-                            "relayfile redirected the request (HTTP {status})."
-                        )))
-                    }
+                // redirect names what to set and is retryable, so cleanup
+                // keeps the remote subscription. Any other redirect is read
+                // as an answer, as before.
+                Ok(response)
+                    if crate::relay::cf_access::is_access_block(
+                        &url,
+                        response.status(),
+                        response.header("location"),
+                        None,
+                        b"",
+                    ) =>
+                {
+                    crate::relay::cf_access::report_block(&url);
+                    Err(failed(crate::relay::cf_access::blocked_message(&url)))
                 }
                 Ok(response) => {
                     let text = response.into_string().unwrap_or_default();
@@ -930,5 +931,77 @@ mod tests {
         assert!(needs_cleanup(
             &registration.integrations.as_ref().unwrap()[0]
         ));
+    }
+
+    /// Answers one request with `reply`.
+    fn answer_once(reply: String) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            use std::io::{BufRead, Read, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+        (base, server)
+    }
+
+    fn relayfile(base_url: String) -> Relayfile {
+        Relayfile {
+            base_url,
+            token: Secret::new("synthetic-token"),
+            workspace: "ws_1".into(),
+        }
+    }
+
+    /// An Access login redirect or block page stops a subscription delete
+    /// with a retryable error naming Access, so cleanup keeps it.
+    #[tokio::test]
+    async fn an_access_block_keeps_the_relayfile_subscription_for_retry() {
+        let page = include_str!("../../tests/fixtures/cloudflare-access/403-head.html");
+        for reply in [
+            "HTTP/1.1 302 Found\r\nLocation: /cdn-cgi/access/login/site\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            format!(
+                "HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                page.len()
+            ),
+        ] {
+            let (base, server) = answer_once(reply);
+            let error = relayfile(base).delete_subscription("sub_1").await.unwrap_err();
+            server.join().unwrap();
+            assert_eq!(error.data.kind, ErrorKind::CloudFailed);
+            assert!(error.data.retryable);
+            assert!(
+                error.message.starts_with("blocked by Cloudflare Access"),
+                "{}",
+                error.message
+            );
+        }
+    }
+
+    /// A redirect that is not Access's is read as an answer, as before.
+    #[tokio::test]
+    async fn another_redirect_is_read_as_an_answer_as_before() {
+        let (base, server) = answer_once(
+            "HTTP/1.1 302 Found\r\nLocation: https://elsewhere.example.test/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        );
+        let result = relayfile(base)
+            .call("DELETE", "/webhooks/sub_1".into(), None)
+            .await;
+        server.join().unwrap();
+        assert_eq!(result.unwrap(), Value::Null);
     }
 }

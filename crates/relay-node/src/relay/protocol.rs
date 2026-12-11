@@ -180,7 +180,10 @@ pub enum ErrorKind {
     NotSignedIn,
     /// A value the daemon refuses on principle (for example a non-https origin).
     Refused,
-    /// Relaycast could not be reached, or failed on its side (5xx).
+    /// Relaycast could not be reached, failed on its side (5xx), or
+    /// Cloudflare Access in front of the site turned the request away (its
+    /// login redirect or block page). All are retryable; an Access block's
+    /// message names the service-token setting or policy to fix.
     RelaycastUnreachable,
     /// Relaycast refused the request as made (a 4xx other than those below);
     /// repeating it unchanged cannot succeed.
