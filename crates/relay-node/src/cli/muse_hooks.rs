@@ -345,7 +345,8 @@ async fn serve(root: &Path, path: PathBuf, spool: &Spool<'_>) -> Result<()> {
                     if cloud::needs_setup(&error) {
                         let _ = invalid.try_send(());
                     }
-                    if !cloud::transient(&error) {
+                    // An Access block is retried, but its message says what to fix.
+                    if !cloud::transient(&error) || matches!(error, CloudError::AccessBlocked(_)) {
                         eprintln!("Muse receiver setup: {error}");
                     }
                     let status = match error {
@@ -402,10 +403,19 @@ async fn serve(root: &Path, path: PathBuf, spool: &Spool<'_>) -> Result<()> {
 
 async fn describe(root: &Path, cloud: &Cloud) -> Result<Binding> {
     let mut delay = Duration::from_secs(2);
+    let mut access_reported = false;
     loop {
         match cloud.describe().await {
             Ok(binding) => return Ok(binding),
             Err(error) if cloud::transient(&error) => {
+                // Retried without a new sign-in; the Access message (which
+                // names the setting to fix) is printed once.
+                if let CloudError::AccessBlocked(message) = &error {
+                    if !access_reported {
+                        eprintln!("Muse receiver: {message}");
+                        access_reported = true;
+                    }
+                }
                 status(root, "cloud-unavailable");
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(60));
