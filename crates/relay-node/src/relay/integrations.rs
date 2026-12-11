@@ -122,6 +122,21 @@ impl Relayfile {
                 None => request.call(),
             };
             match response {
+                // With redirects off, a redirect arrives here. Access's login
+                // redirect names what to set; any other is no answer. Both
+                // are retryable, so cleanup keeps the remote subscription.
+                Ok(response) if (300..400).contains(&response.status()) => {
+                    let status = response.status();
+                    let location = response.header("location");
+                    if crate::relay::cf_access::is_access_block(&url, status, location, None, b"") {
+                        crate::relay::cf_access::report_block(&url);
+                        Err(failed(crate::relay::cf_access::blocked_message(&url)))
+                    } else {
+                        Err(failed(format!(
+                            "relayfile redirected the request (HTTP {status})."
+                        )))
+                    }
+                }
                 Ok(response) => {
                     let text = response.into_string().unwrap_or_default();
                     if text.trim().is_empty() {
@@ -137,7 +152,19 @@ impl Relayfile {
                 )),
                 Err(ureq::Error::Status(status, response)) => {
                     let retry_after = response.header("Retry-After").map(str::to_owned);
+                    let server = response.header("server").map(str::to_owned);
                     let body = response.into_string().unwrap_or_default();
+                    // Access's 403 page names what to set, not a relayfile error.
+                    if crate::relay::cf_access::is_access_block(
+                        &url,
+                        status,
+                        None,
+                        server.as_deref(),
+                        body.as_bytes(),
+                    ) {
+                        crate::relay::cf_access::report_block(&url);
+                        return Err(failed(crate::relay::cf_access::blocked_message(&url)));
+                    }
                     Err(relayfile_error::relayfile_status_error(
                         status,
                         retry_after.as_deref(),

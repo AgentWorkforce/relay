@@ -112,7 +112,23 @@ impl Client {
             Err(ureq::Error::Status(status, response)) => (status, response),
             Err(ureq::Error::Transport(_)) => return Err(TransportError::Unavailable),
         };
-        let value = read_capped(response);
+        let server = response.header("server").map(str::to_owned);
+        let location = response.header("location").map(str::to_owned);
+        let bytes = read_bytes(response);
+        // Cloudflare Access turning the request away is not the Engine
+        // refusing the bearer: the log names the setting to fix. The
+        // category stays as it was (a login redirect is no answer, the 403
+        // page is unauthorized), so retries and the journal are unchanged.
+        if crate::relay::cf_access::is_access_block(
+            &url,
+            status,
+            location.as_deref(),
+            server.as_deref(),
+            bytes.as_deref().unwrap_or_default(),
+        ) {
+            crate::relay::cf_access::report_block(&url);
+        }
+        let value: Option<Value> = bytes.and_then(|bytes| serde_json::from_slice(&bytes).ok());
         if expected.contains(&status) {
             return match value.as_ref().map(|v| (v.get("ok"), v.get("data"))) {
                 Some((Some(Value::Bool(true)), Some(Value::Object(data)))) => Ok(data.clone()),
@@ -141,18 +157,15 @@ impl Client {
     }
 }
 
-/// Reads at most `MAX_BODY` bytes of JSON; more, or not JSON, is `None`.
-fn read_capped(response: ureq::Response) -> Option<Value> {
+/// Reads at most `MAX_BODY` bytes; more, or a failed read, is `None`.
+fn read_bytes(response: ureq::Response) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     response
         .into_reader()
         .take(MAX_BODY + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    if bytes.len() as u64 > MAX_BODY {
-        return None;
-    }
-    serde_json::from_slice(&bytes).ok()
+    (bytes.len() as u64 <= MAX_BODY).then_some(bytes)
 }
 
 /// A non-success answer as a fixed category. Only the documented code in

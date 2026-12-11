@@ -332,7 +332,15 @@ mod tests {
             let _ = tcp.read(&mut bytes).unwrap();
             tcp.write_all(b"HTTP/1.1 302 Found\r\nLocation: https://team.cloudflareaccess.com/cdn-cgi/access/login/site\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
         });
-        let result = connect(format!("ws://{address}/v1/node/ws?token=synthetic"), None).await;
+        // Not `connect`: it refuses before opening a socket when the test
+        // environment sets SSL_CERT_FILE or SSL_CERT_DIR, and the server
+        // thread would then wait in `accept` forever.
+        let result = connect_with_access(
+            None,
+            format!("ws://{address}/v1/node/ws?token=synthetic"),
+            None,
+        )
+        .await;
         server.join().unwrap();
         let Err(Error::Io(error)) = result else {
             panic!("an Access refusal is an I/O error");

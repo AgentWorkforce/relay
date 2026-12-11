@@ -78,8 +78,11 @@ every HTTPS request and WebSocket upgrade to the site, and Access passes the
 request on. Set the id and one form of the secret together, or none of them:
 anything else stops the core at startup with an error naming the variable.
 
-The token goes only to the site's origins, never to another host, and never
-across a redirect to another origin. A core built for your site (with
+The token goes only to the site's origins, never to another host. Requests
+that carry it follow no redirect, with one exception: an attachment download
+follows redirects one hop at a time and sends the token on a hop only when that
+hop's origin is itself one of the site's origins, so a redirect to a storage
+provider never carries it. A core built for your site (with
 `AGENT_RELAY_SITE_URL`) sends it to that site and its `api.`, `cast.` and
 `history.` hosts on the same scheme and port, plus any origins in
 `AGENT_RELAY_CF_ACCESS_ORIGINS`. No other subdomain gets it, because a message
@@ -94,6 +97,9 @@ Agents run as the same operating-system user as the core, though, so an agent
 can read any file the core can, including the secret file. `agent-relay-node`
 reads the file once when it starts, so if your agents must not see the secret,
 remove the file after the core is up or run the agents under another account.
+The core reads the file at every start and refuses to start without it, so
+restore the file before the core restarts, or unset
+`AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE` and the id together.
 
 When Access still turns the core away, the error says so and names what to
 check, for example `blocked by Cloudflare Access at https://api.example.com:443:
@@ -101,9 +107,10 @@ set AGENT_RELAY_CF_ACCESS_CLIENT_ID and AGENT_RELAY_CF_ACCESS_CLIENT_SECRET …`
 instead of a generic connection failure.
 
 These variables apply to the Rust core (`agent-relay-node`). The Node.js
-`agent-relay` CLI's own requests do not send the token yet.
+`agent-relay` CLI and the `@agent-relay/sdk` clients do not send the token yet,
+so they cannot reach a site behind Access.
 
-SDK clients take the same origin directly, for example
+For a site not behind Access, SDK clients take the same origin directly, for example
 `createWorkspaceClient({ workspaceKey, baseUrl: 'https://relay.example.com' })`
 from `@agent-relay/sdk/messaging`.
 

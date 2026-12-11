@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `agent-relay-node`: a headless core can reach a self-hosted site behind Cloudflare Access with an Access service token. Set `AGENT_RELAY_CF_ACCESS_CLIENT_ID` and `AGENT_RELAY_CF_ACCESS_CLIENT_SECRET` (or `AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE`), and in the standard build `AGENT_RELAY_CF_ACCESS_ORIGINS`. The core sends the token only to the site's origins and never across a redirect. Setting only one of the id and secret is a startup error. When Access refuses the core, the error says it was blocked by Cloudflare Access and names the variables to set.
+- `agent-relay-node`: a headless core can reach a self-hosted site behind Cloudflare Access with an Access service token. Set `AGENT_RELAY_CF_ACCESS_CLIENT_ID` and `AGENT_RELAY_CF_ACCESS_CLIENT_SECRET` (or `AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE`), and in the standard build `AGENT_RELAY_CF_ACCESS_ORIGINS`. The core sends the token only to the site's origins; an attachment download that redirects sends it on a hop only when that hop is one of those origins. Setting only one of the id and secret is a startup error. When Access refuses the core, the error says it was blocked by Cloudflare Access and names the variables to set.
 
 ### Fixed
 

@@ -98,6 +98,12 @@ fn scrub_text(value: &str, secret: &str) -> String {
     } else {
         value.replace(secret, "[redacted]")
     };
+    // Every request to the site also carries the Cloudflare Access service
+    // token, which an error may echo.
+    let value = match crate::relay::cf_access::config() {
+        Some(access) => access.redact(&value),
+        None => value,
+    };
     // Also redact credentials echoed by a service in otherwise unstructured errors.
     value
         .split_inclusive(char::is_whitespace)

@@ -167,18 +167,24 @@ pub(crate) fn connect_internal_error(operation: &str, connect_id: &str) -> Outbo
     )
 }
 
-fn join_transport_error(error: cloud_http::RawError) -> OutboundError {
+/// Cloudflare Access turned a Connect request to `url` away: the message
+/// names the origin and the setting to check.
+pub(crate) fn access_blocked_error(url: &str) -> OutboundError {
+    OutboundError::new(
+        403,
+        "cloudflare_access_blocked",
+        crate::relay::cf_access::blocked_message(url),
+    )
+}
+
+fn join_transport_error(url: &str, error: cloud_http::RawError) -> OutboundError {
     match error {
         cloud_http::RawError::TimedOut => OutboundError::new(
             504,
             "connect_join_timeout",
             "Relay Connect join timed out. Retry the same join; it is safe to retry.",
         ),
-        cloud_http::RawError::AccessBlocked => OutboundError::new(
-            403,
-            "cloudflare_access_blocked",
-            crate::relay::cf_access::blocked_message(""),
-        ),
+        cloud_http::RawError::AccessBlocked => access_blocked_error(url),
         _ => OutboundError::new(
             503,
             "connect_unreachable",
@@ -303,7 +309,7 @@ fn join_at(
         CONNECT_JOIN_TIMEOUT,
     )
     .map_err(|error| {
-        let mapped = join_transport_error(error);
+        let mapped = join_transport_error(url, error);
         log_connect_failure("join", id, &mapped.code, error.cause());
         mapped
     })?;
@@ -390,6 +396,11 @@ impl ConnectJoinClient for CloudJoinClient {
             Duration::from_secs(12),
         )
         .map_err(|error| {
+            if error == cloud_http::RawError::AccessBlocked {
+                let mapped = access_blocked_error(&url);
+                log_connect_failure("availability", connect_id, &mapped.code, error.cause());
+                return mapped;
+            }
             log_connect_failure("availability", connect_id, "connect_unreachable", error.cause());
             OutboundError::new(
                 503,
@@ -2628,10 +2639,30 @@ mod tests {
     #[test]
     fn join_timeouts_are_explicitly_safe_to_retry() {
         assert_eq!(CONNECT_JOIN_TIMEOUT, Duration::from_secs(45));
-        let error = join_transport_error(cloud_http::RawError::TimedOut);
+        let error =
+            join_transport_error("https://api.example.test/x", cloud_http::RawError::TimedOut);
         assert_eq!(error.status, 504);
         assert_eq!(error.code, "connect_join_timeout");
         assert!(error.message.contains("safe to retry"));
+    }
+
+    /// An Access block names the origin the join went to, never its path.
+    #[test]
+    fn an_access_blocked_join_names_the_origin() {
+        let error = join_transport_error(
+            "https://api.example.test/api/v1/connect/secret-room/join",
+            cloud_http::RawError::AccessBlocked,
+        );
+        assert_eq!(error.status, 403);
+        assert_eq!(error.code, "cloudflare_access_blocked");
+        assert!(
+            error
+                .message
+                .starts_with("blocked by Cloudflare Access at https://api.example.test:443"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("secret-room"), "{}", error.message);
     }
 
     #[test]

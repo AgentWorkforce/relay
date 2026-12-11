@@ -21,7 +21,9 @@
 //!   scheme and port; in every build, the exact origins listed in
 //!   `AGENT_RELAY_CF_ACCESS_ORIGINS`. The default build has no site of its
 //!   own to send them to, so it needs that list. Every client that carries
-//!   them follows no redirect, so they never reach another origin.
+//!   them follows no redirect, except an attachment download, which follows
+//!   redirects one hop at a time and sends them on a hop only when that
+//!   hop's origin is itself one of these ([`hops`]).
 //! - Neither value is ever printed: `Debug` redacts both, errors name the
 //!   variable rather than the value, and the reqwest header is sensitive.
 //! - Access's login redirect and block page become an actionable error
@@ -108,7 +110,9 @@ pub enum ConfigError {
     SecretAndSecretFile,
     SecretFileUnreadable,
     InvalidValue(&'static str),
-    InvalidOrigin(String),
+    /// The 1-based position of the bad entry in the origins list. The entry
+    /// itself is never kept: it may carry a credential (`https://user:pw@…`).
+    InvalidOrigin(usize),
     NoOrigins,
 }
 
@@ -135,9 +139,9 @@ impl fmt::Display for ConfigError {
                 f,
                 "{name} must be printable ASCII with no spaces (the value is not shown)"
             ),
-            ConfigError::InvalidOrigin(origin) => write!(
+            ConfigError::InvalidOrigin(position) => write!(
                 f,
-                "{ORIGINS_ENV} entry `{origin}` is not an origin: use https://host[:port] (http only for localhost or 127.0.0.1), with no path"
+                "{ORIGINS_ENV} entry {position} is not an origin (the value is not shown): use https://host[:port] (http only for localhost or 127.0.0.1), with no credentials or path"
             ),
             ConfigError::NoOrigins => write!(
                 f,
@@ -232,14 +236,14 @@ impl Config {
             let subdomains = site.host_str().is_some_and(|host| !loopback(host));
             origins.extend(Allowed::from_origin(&site, subdomains));
         }
-        for entry in get(ORIGINS_ENV)
+        for (index, entry) in get(ORIGINS_ENV)
             .unwrap_or_default()
             .split(',')
             .map(str::trim)
             .filter(|entry| !entry.is_empty())
+            .enumerate()
         {
-            let url =
-                parse_origin(entry).ok_or_else(|| ConfigError::InvalidOrigin(entry.to_string()))?;
+            let url = parse_origin(entry).ok_or(ConfigError::InvalidOrigin(index + 1))?;
             origins.extend(Allowed::from_origin(&url, false));
         }
         if origins.is_empty() {
@@ -252,6 +256,12 @@ impl Config {
             },
             origins,
         }))
+    }
+
+    /// `text` with both token values replaced, for anything logged.
+    pub fn redact(&self, text: &str) -> String {
+        text.replace(self.token.client_secret.expose(), "[redacted]")
+            .replace(self.token.client_id.expose(), "[redacted]")
     }
 
     /// Whether `url` (http, https, ws or wss) is one of the site's origins.
@@ -280,13 +290,28 @@ impl Config {
     }
 }
 
+/// A variable's value for [`Config::load`]. A value that is not Unicode is
+/// set, not absent: it becomes a value no check accepts, so startup fails
+/// naming the variable instead of running without the token.
+fn env_value(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => Some(NOT_UNICODE.to_string()),
+    }
+}
+
+/// What [`env_value`] reads a non-Unicode value as: not header-safe, not a
+/// path that exists, not an origin.
+const NOT_UNICODE: &str = "\u{fffd}";
+
 /// The process's configuration, read once from the environment.
 fn configured() -> &'static Result<Option<Config>, ConfigError> {
     static CONFIG: OnceLock<Result<Option<Config>, ConfigError>> = OnceLock::new();
     CONFIG.get_or_init(|| {
         let site = crate::relay::links::built_in_site_url();
         Config::load(
-            |name| std::env::var(name).ok(),
+            env_value,
             |path| std::fs::read_to_string(path),
             crate::relay::links::is_site_build().then_some(site),
         )
@@ -352,7 +377,9 @@ pub fn apply_to_websocket(
 }
 
 /// Whether a redirect target is Access's login: a `*.cloudflareaccess.com`
-/// host, or the site's own `/cdn-cgi/access/login` path.
+/// host, or a `/cdn-cgi/access/login` path on any host. `/cdn-cgi/` is
+/// reserved by Cloudflare on every host it serves, so the host is not
+/// checked: a redirect there is reported as an Access block, never followed.
 pub fn is_access_login(target: &Url) -> bool {
     let host = target.host_str().unwrap_or_default().to_ascii_lowercase();
     host == "cloudflareaccess.com"
@@ -652,9 +679,64 @@ mod tests {
                     ],
                     None
                 ),
-                Err(ConfigError::InvalidOrigin(bad.into()))
+                Err(ConfigError::InvalidOrigin(1))
             );
         }
+    }
+
+    /// A rejected entry is named by position; its value, which may carry
+    /// a credential, is never printed.
+    #[test]
+    fn a_bad_origin_is_never_printed() {
+        let error = load(
+            &[
+                (CLIENT_ID_ENV, ID),
+                (CLIENT_SECRET_ENV, SECRET),
+                (
+                    ORIGINS_ENV,
+                    "https://api.example.test, https://user:synthetic-pw@cast.example.test",
+                ),
+            ],
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error, ConfigError::InvalidOrigin(2));
+        for shown in [error.to_string(), format!("{error:?}")] {
+            assert!(!shown.contains("synthetic-pw"), "{shown}");
+            assert!(!shown.contains("user"), "{shown}");
+        }
+    }
+
+    /// A non-Unicode value is invalid configuration, not an unset variable.
+    #[test]
+    fn a_non_unicode_value_is_an_error_not_unset() {
+        assert_eq!(
+            load(&[(CLIENT_ID_ENV, NOT_UNICODE)], None),
+            Err(ConfigError::IdWithoutSecret)
+        );
+        assert_eq!(
+            load(
+                &[(CLIENT_ID_ENV, NOT_UNICODE), (CLIENT_SECRET_ENV, SECRET)],
+                None
+            ),
+            Err(ConfigError::InvalidValue(CLIENT_ID_ENV))
+        );
+        assert_eq!(
+            load(
+                &[(CLIENT_ID_ENV, ID), (CLIENT_SECRET_FILE_ENV, NOT_UNICODE)],
+                None
+            ),
+            Err(ConfigError::SecretFileUnreadable)
+        );
+    }
+
+    #[test]
+    fn redact_hides_both_values() {
+        let redacted = site_config().redact(&format!("echo {ID} and {SECRET}"));
+        assert!(
+            !redacted.contains(ID) && !redacted.contains(SECRET),
+            "{redacted}"
+        );
     }
 
     #[test]

@@ -61,7 +61,9 @@ pub fn main() {
     // connects, naming the variable (never a value).
     if let Err(error) = relay::cf_access::check() {
         eprintln!("Agent Relay cannot start: {error}.");
-        std::process::exit(2);
+        // Not 2: hook commands share this entry, and Claude Code reads a
+        // hook's exit status 2 as a blocking error.
+        std::process::exit(1);
     }
     if let Err(error) = run(cli) {
         // Provider errors can contain bodies or credentials; never print them.

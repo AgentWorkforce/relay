@@ -332,7 +332,7 @@ impl DeviceLogin {
             if crate::relay::state::now_ms() >= self.expires_at_ms {
                 break;
             }
-            let Ok(answer) = cloud_http::send(
+            let answer = match cloud_http::send(
                 "POST",
                 format!("{}/auth/device/token", api_base(&self.site_url)),
                 None,
@@ -340,8 +340,15 @@ impl DeviceLogin {
                 Duration::from_secs(30),
             )
             .await
-            else {
-                continue;
+            {
+                Ok(answer) => answer,
+                // Access turning the poll away does not pass by itself:
+                // say which setting to check instead of polling until the
+                // sign-in expires.
+                Err(error) => match error.access_blocked() {
+                    Some(blocked) => return Err(LoginError::error(blocked)),
+                    None => continue,
+                },
             };
             let value = inner(&answer.body);
             if answer.status == 200 {
