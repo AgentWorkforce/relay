@@ -60,6 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `agent-relay-node`: Codex waits for the Cloud workspace's owner before creating its Relay registration. Workspace-key aliases keep the original registration's owner when the signed-in person changes.
+
 - fix(core-bridge): send spawn.invoke task&#95;id to match relay-node&#39;s contract (#2506, khaliqgant, 2026-12-20)
 - fix(relay-node): name gated merges, not every merge to main, in relayed approval limits (#2504, replicas-connector&#91;bot&#93;, 2026-12-20)
 - fix(core): offer and admit spawns for a usable alternate Codex home (#2498, replicas-connector&#91;bot&#93;, 2026-12-20)
@@ -91,6 +93,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - feat(delegation): accept the push action class (#2462, khaliqgant, 2026-12-16)
 
 ### Changed
+
 
 - ci(fast-path): run on the owner&#39;s recorded instruction, not an environment (#2477, agent-relay-code&#91;bot&#93;, 2026-12-17)
 - ci(relay-node): upload the Windows x64 release binary from PR CI (#2476, agent-relay-code&#91;bot&#93;, 2026-12-17)
