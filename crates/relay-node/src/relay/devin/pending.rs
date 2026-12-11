@@ -189,12 +189,23 @@ impl Core {
             .entries
             .retain(|o| !stale.contains(&o.revision));
     }
-    fn prune_devin_offers(&self, config: &DevinConfig) {
+    fn prune_devin_offers(&self, config: &DevinConfig) -> HashSet<u64> {
+        let mut hidden = HashSet::new();
         self.prune_devin_with(|o| {
-            o.origin
-                .as_ref()
-                .is_some_and(|origin| origin.retained(config, o))
+            let Some(origin) = o.origin.as_ref() else {
+                return false;
+            };
+            match origin.retained(config, o) {
+                Ok(retained) => retained,
+                Err(_) => {
+                    // Retain the identity for later validation, but exclude
+                    // this revision for the entire current pending read.
+                    hidden.insert(o.revision);
+                    true
+                }
+            }
         });
+        hidden
     }
     fn devin_inbox_config(&self) -> DevinConfig {
         DevinConfig::from_env(&|key| self.config.env.get(key).cloned(), &self.config.home)
@@ -209,7 +220,7 @@ impl Core {
         if registration.target.kind != SessionKind::Devin {
             return vec![];
         }
-        self.prune_devin_offers(&self.devin_inbox_config());
+        let hidden = self.prune_devin_offers(&self.devin_inbox_config());
         // Store -> delivery is Core's existing lock order. No filesystem I/O
         // runs here, and a stale store snapshot cannot erase a newer offer.
         let offers = self.store.read(|store| {
@@ -233,6 +244,7 @@ impl Core {
         // runs again at the managed handoff, after its process/signature work.
         offers
             .into_iter()
+            .filter(|o| !hidden.contains(&o.revision))
             .filter(|o| {
                 o.origin
                     .as_ref()
@@ -271,6 +283,7 @@ impl Core {
                         && o.message.delivery_id == delivery_id
                         && o.message.message_id == message_id
                         && o.message.text == text
+                        && !matches!(o.origin, Some(Origin::UnverifiedClaim(_)))
                 })
                 .cloned()
         });
@@ -327,12 +340,8 @@ impl Core {
             }
         };
         // Journal/filesystem checks stay outside Core's global delivery lock.
-        let Some(origin) = inbox::staged_origin(
-            &config,
-            &registration.target.id,
-            &delivery.message_id,
-            &message.text,
-        ) else {
+        let Some(origin) = refresh_origin(&config, registration, &message, previous.as_ref())
+        else {
             return;
         };
         let mut state = self.delivery.lock().unwrap_or_else(PoisonError::into_inner);
@@ -346,17 +355,55 @@ impl Core {
         }) {
             return;
         }
-        if !state.devin_offers.publish_with_policy(
-            registration,
-            message,
-            delivery,
-            Some(Origin::Staged(origin)),
-        ) {
+        if !state
+            .devin_offers
+            .publish_with_policy(registration, message, delivery, Some(origin))
+        {
             crate::relay::diagnostics::write(format_args!(
                 "[devin] pending offer view is full; delivery remains queued"
             ));
         }
     }
+}
+
+fn refresh_origin(
+    config: &DevinConfig,
+    registration: &Registration,
+    message: &PendingMessage,
+    previous: Option<&Offer>,
+) -> Option<Origin> {
+    if let Some(old) = previous {
+        let origin = old.origin.as_ref()?;
+        // A canonical source retry may refine policy for an exact own claim
+        // whose stage was removed. An in-progress operation may still refresh
+        // from its source-known stage; this changes policy, never its origin
+        // or operation token, and does not manufacture a new reservation.
+        let verified = match origin {
+            Origin::Staged(_) | Origin::Claimed(_) => {
+                matches!(origin.retained(config, old), Ok(true))
+            }
+            Origin::UnverifiedClaim(_) => false,
+            Origin::Reserving | Origin::Deferring => inbox::staged_origin(
+                config,
+                &registration.target.id,
+                &message.message_id,
+                &message.text,
+            )
+            .is_some(),
+        };
+        if !verified {
+            return None;
+        }
+        return Some(origin.clone());
+    }
+    // Creating a new offer still requires the exact source-known stage.
+    inbox::staged_origin(
+        config,
+        &registration.target.id,
+        &message.message_id,
+        &message.text,
+    )
+    .map(Origin::Staged)
 }
 
 #[cfg(test)]

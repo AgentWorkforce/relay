@@ -1323,7 +1323,7 @@ fn a_shorter_hint_does_not_bypass_retained_oversized_legacy_mail() {
 }
 
 #[test]
-fn current_policy_claim_check_waits_for_the_journal_and_denial_preserves_staged_bytes() {
+fn current_policy_claim_check_follows_journal_acquisition_and_denial_preserves_staged_bytes() {
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         mpsc,
@@ -1376,7 +1376,7 @@ fn current_policy_claim_check_waits_for_the_journal_and_denial_preserves_staged_
 }
 
 #[test]
-fn current_policy_submit_check_waits_for_the_journal_and_denial_keeps_claimed_state() {
+fn current_policy_submit_check_follows_journal_acquisition_and_denial_keeps_claimed_state() {
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         mpsc,

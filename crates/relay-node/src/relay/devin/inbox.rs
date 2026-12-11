@@ -948,8 +948,51 @@ pub fn submitted_if(
 pub fn defer_unsubmitted(config: &DevinConfig, receipt: &Receipt) -> io::Result<()> {
     defer_origin(config, receipt).map(|_| ())
 }
+#[derive(Clone, Debug)]
+pub(super) enum DeferralPhase {
+    BeforeUnlink,
+    FenceRestored,
+    VisibleUnknown(StagedOrigin),
+    Removed,
+}
+#[derive(Debug)]
+pub(super) struct DeferralFailure {
+    pub(super) phase: DeferralPhase,
+    error: io::Error,
+}
+impl From<io::Error> for DeferralFailure {
+    fn from(error: io::Error) -> Self {
+        Self {
+            phase: DeferralPhase::BeforeUnlink,
+            error,
+        }
+    }
+}
+impl std::fmt::Display for DeferralFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let phase = match self.phase {
+            DeferralPhase::BeforeUnlink => "before claim unlink",
+            DeferralPhase::FenceRestored => "original claim fence restored",
+            DeferralPhase::VisibleUnknown(_) => {
+                "commit uncertain; restored message may already be queued; do not repeat"
+            }
+            DeferralPhase::Removed => "offer removed; original claim remains fenced",
+        };
+        write!(f, "Devin deferral failed ({phase}): {}", self.error)
+    }
+}
+impl std::error::Error for DeferralFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+impl DeferralFailure {
+    pub(super) fn into_io(self) -> io::Error {
+        io::Error::new(self.error.kind(), self)
+    }
+}
 pub(super) fn defer_origin(config: &DevinConfig, receipt: &Receipt) -> io::Result<StagedOrigin> {
-    defer_origin_if(config, receipt, |_| true)
+    defer_origin_if(config, receipt, |_| true).map_err(DeferralFailure::into_io)
 }
 /// Publish Core's renewed source identity while the journal still excludes
 /// normal hooks. Removed authority discards the exact restored object instead
@@ -958,10 +1001,10 @@ pub(super) fn defer_origin_if(
     config: &DevinConfig,
     receipt: &Receipt,
     complete: impl FnOnce(&StagedOrigin) -> bool,
-) -> io::Result<StagedOrigin> {
+) -> Result<StagedOrigin, DeferralFailure> {
     let inbox = config.inbox();
     if !name_matches(&receipt.session, &receipt.file) {
-        return Err(invalid("invalid Devin receipt"));
+        return Err(invalid("invalid Devin receipt").into());
     }
     let _journal = journal_lock(&inbox, true)?;
     let path = inbox.join(CLAIMED).join(&receipt.file);
@@ -969,7 +1012,7 @@ pub(super) fn defer_origin_if(
     file.lock_exclusive()?;
     let record = read_record(&mut file, &receipt.session, &receipt.file)?;
     if record.receipt != *receipt || !matches!(record.state, State::Claimed | State::Submitted) {
-        return Err(invalid("Devin claim cannot be deferred"));
+        return Err(invalid("Devin claim cannot be deferred").into());
     }
     let staged = inbox.join(&receipt.file);
     let origin = restore_deferred_stage(&inbox, receipt, &record)?;
@@ -991,13 +1034,70 @@ pub(super) fn defer_origin_if(
             std::fs::remove_file(&staged)?;
             private_fs::sync_dir(&inbox)?;
         }
-        return Err(invalid("Devin offer was removed before deferral completed"));
+        return Err(DeferralFailure {
+            phase: DeferralPhase::Removed,
+            error: invalid("Devin offer was removed before deferral completed"),
+        });
     }
     #[cfg(test)]
     test_sync::defer_commit()?;
     std::fs::remove_file(&path)?;
-    private_fs::sync_dir(&inbox.join(CLAIMED))?;
+    let committed = sync_deferred_unlink(&inbox.join(CLAIMED));
+    if let Err(error) = committed {
+        // Still under the journal: recreate and durably sync the exact old
+        // fence before touching the stage. A failed rollback is explicit,
+        // never confused with a pre-unlink failure or a positive deferral.
+        let restored = restore_claim_fence(&path, &record, &inbox.join(CLAIMED));
+        let phase = if restored.is_ok() {
+            if origin.matches(&staged) {
+                let _ = std::fs::remove_file(&staged).and_then(|_| private_fs::sync_dir(&inbox));
+            }
+            DeferralPhase::FenceRestored
+        } else {
+            DeferralPhase::VisibleUnknown(origin)
+        };
+        return Err(DeferralFailure { phase, error });
+    }
     Ok(origin)
+}
+
+fn sync_deferred_unlink(directory: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    test_sync::defer_unlinked()?;
+    private_fs::sync_dir(directory)
+}
+fn restore_claim_fence(path: &Path, record: &Record, directory: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    test_sync::defer_rollback()?;
+    let mut file = create_claim_file(path)?;
+    publish_record(&mut file, record, directory)
+}
+/// Operational uncertainty cannot become authority by a plain cache restore.
+/// A later caller may re-establish this exact known-zero-write receipt only
+/// after both its record and directory have been synced under the journal.
+pub(super) fn confirm_unwritten_claim(
+    config: &DevinConfig,
+    receipt: &Receipt,
+    text: &str,
+) -> io::Result<bool> {
+    let inbox = config.inbox();
+    let _journal = journal_lock(&inbox, true)?;
+    let mut file = match open_record(&inbox.join(CLAIMED).join(&receipt.file), true) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    file.lock_exclusive()?;
+    let record = read_record(&mut file, &receipt.session, &receipt.file)?;
+    if record.receipt != *receipt
+        || !matches!(record.state, State::Claimed | State::Submitted)
+        || record.text.as_deref() != Some(text)
+    {
+        return Ok(false);
+    }
+    file.sync_all()?;
+    private_fs::sync_dir(&inbox.join(CLAIMED))?;
+    Ok(true)
 }
 
 fn restore_deferred_stage(

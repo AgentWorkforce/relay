@@ -57,3 +57,30 @@ pub(super) fn defer_commit() -> std::io::Result<()> {
         None => Ok(()),
     })
 }
+
+thread_local! {
+    static DEFER_UNLINKED: RefCell<Option<Box<dyn FnMut() -> std::io::Result<()>>>> = RefCell::new(None);
+    static DEFER_ROLLBACK: RefCell<Option<Box<dyn FnMut() -> std::io::Result<()>>>> = RefCell::new(None);
+}
+pub(in crate::relay::devin) fn set_defer_unlinked(
+    hook: impl FnMut() -> std::io::Result<()> + 'static,
+) {
+    DEFER_UNLINKED.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+pub(super) fn defer_unlinked() -> std::io::Result<()> {
+    DEFER_UNLINKED.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(hook) => hook(),
+        None => Ok(()),
+    })
+}
+pub(in crate::relay::devin) fn set_defer_rollback(
+    hook: impl FnMut() -> std::io::Result<()> + 'static,
+) {
+    DEFER_ROLLBACK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+pub(super) fn defer_rollback() -> std::io::Result<()> {
+    DEFER_ROLLBACK.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(hook) => hook(),
+        None => Ok(()),
+    })
+}

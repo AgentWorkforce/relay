@@ -6,16 +6,17 @@ pub(super) enum Origin {
     Staged(inbox::StagedOrigin),
     Reserving,
     Claimed(inbox::Receipt),
+    UnverifiedClaim(inbox::Receipt),
     Deferring,
 }
 impl Origin {
-    pub(super) fn retained(&self, config: &DevinConfig, offer: &Offer) -> bool {
+    pub(super) fn retained(&self, config: &DevinConfig, offer: &Offer) -> io::Result<bool> {
         let (stage, receipt) = match self {
             Self::Staged(stage) => (Some(stage), None),
-            Self::Claimed(receipt) => (None, Some(receipt)),
+            Self::Claimed(receipt) | Self::UnverifiedClaim(receipt) => (None, Some(receipt)),
             // Completion changes revision, so an older prune snapshot cannot
             // discard a reservation while its journal I/O is in progress.
-            Self::Reserving | Self::Deferring => return true,
+            Self::Reserving | Self::Deferring => return Ok(true),
         };
         inbox::retained_exact(
             config,
@@ -27,7 +28,7 @@ impl Origin {
         )
     }
     pub(super) fn pending(&self, config: &DevinConfig, offer: &Offer) -> bool {
-        matches!(self, Self::Staged(_)) && self.retained(config, offer)
+        matches!(self, Self::Staged(_)) && matches!(self.retained(config, offer), Ok(true))
     }
 }
 fn matches(
@@ -149,33 +150,93 @@ impl Core {
         let origin = match &result {
             Ok(Some(claim)) => Some(Origin::Claimed(claim.receipt.clone())),
             Ok(None) => Some(Origin::Staged(stage)),
-            // Error kinds do not prove whether a claim escaped. Preserve
-            // queued work only after a fresh journal-locked proof of this
-            // exact original stage and the absence of any claim record.
-            Err(_)
-                if inbox::retained_exact(
+            Err(_) => match inbox::retained_exact(
+                &config,
+                &registration.target.id,
+                message,
+                text,
+                Some(&stage),
+                None,
+            ) {
+                // Keep provenance on operational uncertainty, but pending
+                // reads and future claims require a fresh positive proof.
+                Ok(true) | Err(_) => Some(Origin::Staged(stage)),
+                Ok(false) => None,
+            },
+        };
+        if !self.finish_origin(operation, origin) {
+            return match result {
+                Err(error) => Err(error),
+                Ok(Some(claim)) => {
+                    // No body/grant escaped. Never restage removed authority.
+                    inbox::undelivered(&config, &claim.receipt)?;
+                    Ok(None)
+                }
+                Ok(None) => Ok(None),
+            };
+        }
+        result
+    }
+    fn revalidate_defer_origin(
+        &self,
+        registration: &Registration,
+        delivery: &str,
+        message: &str,
+        text: &str,
+        receipt: &inbox::Receipt,
+    ) -> io::Result<()> {
+        let suspended = self.delivery.lock().unwrap_or_else(PoisonError::into_inner).devin_offers.entries.iter()
+            .find(|o| matches(o, registration, delivery, message, text)
+                && matches!(o.origin.as_ref(), Some(Origin::UnverifiedClaim(own)) if own == receipt))
+            .and_then(|o| o.operation);
+        if let Some(operation) = suspended {
+            if !inbox::confirm_unwritten_claim(&self.devin_inbox_config(), receipt, text)?
+                || !self.finish_origin(operation, Some(Origin::Claimed(receipt.clone())))
+            {
+                return Err(unavailable());
+            }
+        }
+        Ok(())
+    }
+    fn failed_defer_origin(
+        &self,
+        registration: &Registration,
+        message: &str,
+        text: &str,
+        receipt: &inbox::Receipt,
+        failure: &inbox::DeferralFailure,
+    ) -> Option<Origin> {
+        let config = self.devin_inbox_config();
+        match &failure.phase {
+            inbox::DeferralPhase::BeforeUnlink | inbox::DeferralPhase::FenceRestored => {
+                match inbox::retained_exact(
                     &config,
                     &registration.target.id,
                     message,
                     text,
-                    Some(&stage),
                     None,
-                ) =>
-            {
-                Some(Origin::Staged(stage))
+                    Some(receipt),
+                ) {
+                    Ok(true) => Some(Origin::Claimed(receipt.clone())),
+                    Err(_) => Some(Origin::UnverifiedClaim(receipt.clone())),
+                    Ok(false) => None,
+                }
             }
-            Err(_) => None,
-        };
-        if !self.finish_origin(operation, origin) {
-            if let Ok(Some(claim)) = result {
-                // Settlement/removal won before any body or grant escaped.
-                // Retire this exact zero-write claim; restoring its stage
-                // would let the normal hook replay a removed delivery.
-                inbox::undelivered(&config, &claim.receipt)?;
-            }
-            return Ok(None);
+            inbox::DeferralPhase::VisibleUnknown(stage) => match inbox::retained_exact(
+                &config,
+                &registration.target.id,
+                message,
+                text,
+                Some(stage),
+                None,
+            ) {
+                // This is source identity, not a successful deferral result.
+                // Every pending read/claim still needs a fresh positive proof.
+                Ok(true) | Err(_) => Some(Origin::Staged(stage.clone())),
+                Ok(false) => None,
+            },
+            inbox::DeferralPhase::Removed => None,
         }
-        result
     }
     /// Only this Core's exact reservation can renew its staged file identity.
     /// The authenticated caller must positively establish zero provider writes.
@@ -187,6 +248,7 @@ impl Core {
         text: &str,
         receipt: &inbox::Receipt,
     ) -> io::Result<()> {
+        self.revalidate_defer_origin(registration, delivery, message, text, receipt)?;
         let operation = self
             .defer_origin(registration, delivery, message, text, receipt)
             .ok_or_else(unavailable)?;
@@ -195,11 +257,11 @@ impl Core {
             // consume a restored stage before removed authority is noticed.
             self.finish_origin(operation, Some(Origin::Staged(stage.clone())))
         });
-        if result.is_err() {
-            // Before a successful publication, keep genuine I/O uncertainty
-            // hidden. A newer operation/policy offer is never discarded.
-            self.finish_origin(operation, None);
+        if let Err(error) = &result {
+            let origin = self.failed_defer_origin(registration, message, text, receipt, error);
+            self.finish_origin(operation, origin);
+            crate::relay::diagnostics::write(format_args!("[devin] {error}"));
         }
-        result.map(|_| ())
+        result.map(|_| ()).map_err(inbox::DeferralFailure::into_io)
     }
 }

@@ -1249,3 +1249,250 @@ fn a_full_journal_preserves_original_offer_bytes_through_canonical_header_refres
         .unwrap();
     assert_eq!(core.pending_devin_for(&r)[0].text, original);
 }
+
+#[path = "validation_tests.rs"]
+mod validation_tests;
+
+#[test]
+fn a_removed_offer_preserves_the_original_claim_publication_io_error() {
+    let root = tempfile::tempdir().unwrap();
+    let core = fixture(root.path());
+    let r = registration();
+    register(&core, &r);
+    offer(&core, &r, "one", "body with original reply hint");
+    let (checked_core, checked_r) = (core.clone(), r.clone());
+    inbox::test_sync::set_remove_stage(move |_| {
+        remove_offer(&checked_core, &checked_r, "settled");
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "original publication failure",
+        ))
+    });
+    let result = core.claim_devin_offer_if(
+        &r,
+        "delivery-one",
+        "one",
+        "body with original reply hint",
+        &test_consumer("own"),
+        || true,
+    );
+    inbox::test_sync::set_remove_stage(|_| Ok(()));
+    let error = result.err().unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::Other);
+    assert_eq!(error.to_string(), "original publication failure");
+    assert!(core.pending_devin_for(&r).is_empty());
+    assert!(inbox::claim_in(
+        &core.devin_inbox_config().inbox(),
+        &r.target.id,
+        &hook_consumer(),
+        1
+    )
+    .unwrap()
+    .is_empty());
+}
+
+#[test]
+fn a_confirmed_pre_unlink_deferral_failure_keeps_the_exact_receipt_retryable() {
+    let root = tempfile::tempdir().unwrap();
+    let core = fixture(root.path());
+    let r = registration();
+    register(&core, &r);
+    offer(&core, &r, "one", "body with original reply hint");
+    let claim = core
+        .claim_devin_offer_if(
+            &r,
+            "delivery-one",
+            "one",
+            "body with original reply hint",
+            &test_consumer("own"),
+            || true,
+        )
+        .unwrap()
+        .unwrap();
+    inbox::test_sync::set_defer_commit(|| Err(std::io::Error::other("before unlink")));
+    let failed = core.defer_devin_offer(
+        &r,
+        "delivery-one",
+        "one",
+        "body with original reply hint",
+        &claim.receipt,
+    );
+    inbox::test_sync::set_defer_commit(|| Ok(()));
+    assert!(failed.is_err());
+    assert!(
+        matches!(core.delivery.lock().unwrap().devin_offers.entries.front().unwrap().origin.as_ref(), Some(Origin::Claimed(receipt)) if receipt == &claim.receipt)
+    );
+    assert!(core.pending_devin_for(&r).is_empty());
+    core.defer_devin_offer(
+        &r,
+        "delivery-one",
+        "one",
+        "body with original reply hint",
+        &claim.receipt,
+    )
+    .unwrap();
+    assert_eq!(
+        core.pending_devin_for(&r)[0].text,
+        "body with original reply hint"
+    );
+}
+
+#[test]
+fn a_post_unlink_sync_failure_restores_the_original_fence_before_returning_and_can_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let core = fixture(root.path());
+    let r = registration();
+    register(&core, &r);
+    offer(&core, &r, "one", "body with original reply hint");
+    let claim = core
+        .claim_devin_offer_if(
+            &r,
+            "delivery-one",
+            "one",
+            "body with original reply hint",
+            &test_consumer("own"),
+            || true,
+        )
+        .unwrap()
+        .unwrap();
+    let record = std::fs::read(&claim.path).unwrap();
+    let absent = claim.path.clone();
+    inbox::test_sync::set_defer_unlinked(move || {
+        assert!(
+            !absent.exists(),
+            "fault must occur AFTER actual claim unlink"
+        );
+        Err(std::io::Error::other("claimed directory sync failed"))
+    });
+    let result = core.defer_devin_offer(
+        &r,
+        "delivery-one",
+        "one",
+        "body with original reply hint",
+        &claim.receipt,
+    );
+    inbox::test_sync::set_defer_unlinked(|| Ok(()));
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("original claim fence restored"));
+    assert_eq!(std::fs::read(&claim.path).unwrap(), record);
+    let config = core.devin_inbox_config();
+    assert!(!config
+        .inbox()
+        .join(inbox::message_file(&r.target.id, "one"))
+        .exists());
+    assert!(core.pending_devin_for(&r).is_empty());
+    assert!(
+        inbox::claim_in(&config.inbox(), &r.target.id, &hook_consumer(), 1)
+            .unwrap()
+            .is_empty()
+    );
+    core.defer_devin_offer(
+        &r,
+        "delivery-one",
+        "one",
+        "body with original reply hint",
+        &claim.receipt,
+    )
+    .unwrap();
+    assert_eq!(
+        core.pending_devin_for(&r)[0].text,
+        "body with original reply hint"
+    );
+}
+
+#[test]
+fn failed_post_unlink_fence_recovery_reports_visible_uncertainty_without_claimed_authority() {
+    let root = tempfile::tempdir().unwrap();
+    let core = fixture(root.path());
+    let r = registration();
+    register(&core, &r);
+    offer(&core, &r, "one", "body with original reply hint");
+    let claim = core
+        .claim_devin_offer_if(
+            &r,
+            "delivery-one",
+            "one",
+            "body with original reply hint",
+            &test_consumer("own"),
+            || true,
+        )
+        .unwrap()
+        .unwrap();
+    inbox::test_sync::set_defer_unlinked(|| Err(std::io::Error::other("directory sync failed")));
+    inbox::test_sync::set_defer_rollback(|| Err(std::io::Error::other("fence restoration failed")));
+    let result = core.defer_devin_offer(
+        &r,
+        "delivery-one",
+        "one",
+        "body with original reply hint",
+        &claim.receipt,
+    );
+    inbox::test_sync::set_defer_unlinked(|| Ok(()));
+    inbox::test_sync::set_defer_rollback(|| Ok(()));
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("commit uncertain"));
+    assert!(error
+        .to_string()
+        .contains("may already be queued; do not repeat"));
+    assert!(!claim.path.exists());
+    assert!(!matches!(
+        core.delivery
+            .lock()
+            .unwrap()
+            .devin_offers
+            .entries
+            .front()
+            .unwrap()
+            .origin,
+        Some(Origin::Claimed(_))
+    ));
+    // The zero-write requeue won before the commit fault. A positive fresh
+    // source proof may expose that stage, but the caller still receives Err.
+    assert_eq!(
+        core.pending_devin_for(&r)[0].text,
+        "body with original reply hint"
+    );
+    assert!(inbox::submitted(&core.devin_inbox_config(), &claim.receipt).is_err());
+}
+
+#[test]
+fn an_unverified_receipt_requires_fresh_durable_confirmation_before_a_defer_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let core = fixture(root.path());
+    let r = registration();
+    register(&core, &r);
+    offer(&core, &r, "one", "body with original reply hint");
+    let claim = core
+        .claim_devin_offer_if(
+            &r,
+            "delivery-one",
+            "one",
+            "body with original reply hint",
+            &test_consumer("own"),
+            || true,
+        )
+        .unwrap()
+        .unwrap();
+    core.delivery
+        .lock()
+        .unwrap()
+        .devin_offers
+        .entries
+        .front_mut()
+        .unwrap()
+        .origin = Some(Origin::UnverifiedClaim(claim.receipt.clone()));
+    assert!(!core.devin_offer_allowed(&r, "delivery-one", "one", "body with original reply hint"));
+    assert!(core.pending_devin_for(&r).is_empty());
+    core.defer_devin_offer(
+        &r,
+        "delivery-one",
+        "one",
+        "body with original reply hint",
+        &claim.receipt,
+    )
+    .unwrap();
+    assert_eq!(
+        core.pending_devin_for(&r)[0].text,
+        "body with original reply hint"
+    );
+}
