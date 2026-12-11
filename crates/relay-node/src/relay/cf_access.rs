@@ -303,9 +303,10 @@ fn env_value(name: &str) -> Option<String> {
     }
 }
 
-/// What [`env_value`] reads a non-Unicode value as: not header-safe, not a
-/// path that exists, not an origin.
-const NOT_UNICODE: &str = "\u{fffd}";
+/// What [`env_value`] reads a non-Unicode value as: a NUL, which is not
+/// header-safe, not an origin, and not a path any file can have (opening it
+/// always fails), so a malformed secret-file variable can never load a file.
+const NOT_UNICODE: &str = "\0";
 
 /// The process's configuration, read once from the environment.
 fn configured() -> &'static Result<Option<Config>, ConfigError> {
@@ -731,6 +732,8 @@ mod tests {
             ),
             Err(ConfigError::SecretFileUnreadable)
         );
+        // Not even a real file of that name can be read.
+        assert!(std::fs::read_to_string(Path::new(NOT_UNICODE)).is_err());
     }
 
     #[test]

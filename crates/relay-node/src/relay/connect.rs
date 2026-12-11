@@ -2677,8 +2677,7 @@ mod tests {
             let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
             loop {
                 let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line == "\r\n" {
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
                     break;
                 }
             }

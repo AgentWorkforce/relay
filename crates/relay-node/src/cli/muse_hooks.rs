@@ -345,8 +345,8 @@ async fn serve(root: &Path, path: PathBuf, spool: &Spool<'_>) -> Result<()> {
                     if cloud::needs_setup(&error) {
                         let _ = invalid.try_send(());
                     }
-                    // An Access block is retried, but its message says what to fix.
-                    if !cloud::transient(&error) || matches!(error, CloudError::AccessBlocked(_)) {
+                    report_access_block(&error);
+                    if !cloud::transient(&error) {
                         eprintln!("Muse receiver setup: {error}");
                     }
                     let status = match error {
@@ -401,21 +401,25 @@ async fn serve(root: &Path, path: PathBuf, spool: &Spool<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Prints a Cloudflare Access block's message once per receiver process.
+/// The block is retried without a new sign-in (`cloud::transient`), and the
+/// message names the service-token setting or Access policy to fix.
+fn report_access_block(error: &CloudError) {
+    static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if let CloudError::AccessBlocked(message) = error {
+        if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("Muse receiver: {message}");
+        }
+    }
+}
+
 async fn describe(root: &Path, cloud: &Cloud) -> Result<Binding> {
     let mut delay = Duration::from_secs(2);
-    let mut access_reported = false;
     loop {
         match cloud.describe().await {
             Ok(binding) => return Ok(binding),
             Err(error) if cloud::transient(&error) => {
-                // Retried without a new sign-in; the Access message (which
-                // names the setting to fix) is printed once.
-                if let CloudError::AccessBlocked(message) = &error {
-                    if !access_reported {
-                        eprintln!("Muse receiver: {message}");
-                        access_reported = true;
-                    }
-                }
+                report_access_block(&error);
                 status(root, "cloud-unavailable");
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(60));
@@ -450,6 +454,20 @@ async fn drain_wakes(cloud: &Cloud, spool: &Spool<'_>, mut wake: mpsc::Receiver<
                         "Muse queue refused. Check the approved inbox and its delivery settings."
                     );
                     break;
+                }
+                // Access is retried like an outage, but its own message
+                // (once) says which setting to fix.
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<CloudError>(),
+                        Some(CloudError::AccessBlocked(_))
+                    ) =>
+                {
+                    if let Some(error) = error.downcast_ref::<CloudError>() {
+                        report_access_block(error);
+                    }
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(60));
                 }
                 Err(_) => {
                     eprintln!(
