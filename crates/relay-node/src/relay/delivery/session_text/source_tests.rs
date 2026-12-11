@@ -150,6 +150,7 @@ impl Spawner for Routes {
                 | SessionKind::Grok
                 | SessionKind::Devin
                 | SessionKind::OpenCode
+                | SessionKind::Antigravity
         )
     }
     fn deliver_checked(
@@ -219,6 +220,7 @@ async fn fixture(kind: SessionKind, mobile: bool) -> Fixture {
         SessionKind::Codex => "codex",
         SessionKind::Grok => "grok",
         SessionKind::Devin => "devin",
+        SessionKind::Antigravity => "agy",
         _ => "opencode",
     };
     let mut registration: Registration = serde_json::from_value(json!({
@@ -304,6 +306,38 @@ async fn codex_app_host_uses_peer_inbox_before_native_selection() {
     assert!(f.routes.owner.lock().unwrap().is_empty());
 
     // An older choice stays native even if the app host is recognized later.
+    let pinned = again(&f.owner, "previous-native");
+    assert!(f.core.pin_native_input(&f.registration, &pinned));
+    let (_, _, source) = f
+        .core
+        .session_text(&f.registration, (&pinned, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Owner);
+}
+
+// A phone DM to an Antigravity chat the person opened was refused as
+// unsupported native owner input; it must take the hook inbox instead.
+#[tokio::test]
+async fn person_started_antigravity_takes_the_owner_dm_on_its_hook_inbox() {
+    let mut f = fixture(SessionKind::Antigravity, true).await;
+    f.registration.spawn = None;
+
+    let (text, _, source) = f
+        .core
+        .session_text(&f.registration, (&f.owner, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Peer);
+    assert!(!f.core.native_input_selected(&f.registration, &f.owner));
+    assert_eq!(
+        f.core
+            .deliver_session_text(&f.registration, &f.owner, text, source)
+            .await,
+        InjectOutcome::Delivered
+    );
+    assert_eq!(f.routes.peer.lock().unwrap().len(), 1);
+    assert!(f.routes.owner.lock().unwrap().is_empty());
+
+    // An older native choice never falls back to the inbox.
     let pinned = again(&f.owner, "previous-native");
     assert!(f.core.pin_native_input(&f.registration, &pinned));
     let (_, _, source) = f
@@ -554,6 +588,8 @@ async fn owner_messages_to_every_spawned_harness_are_native() {
         SessionKind::OpenCode,
         SessionKind::Codex,
         SessionKind::ClaudeTerminal,
+        // A spawned `agy` keeps its native owner route and never the inbox.
+        SessionKind::Antigravity,
     ] {
         let threaded = |f: &Fixture| Delivery {
             id: "delivery-owner-thread".into(),
