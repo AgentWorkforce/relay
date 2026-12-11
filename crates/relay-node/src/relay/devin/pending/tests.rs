@@ -1532,6 +1532,14 @@ fn managed_claim_propagates_origin_io_errors_but_keeps_refusals_and_mismatches_e
         )
         .unwrap()
         .is_none());
+    assert_eq!(
+        core.pending_devin_for(&r),
+        vec![PendingMessage {
+            delivery_id: "delivery-one".into(),
+            message_id: "one".into(),
+            text: "body with original reply hint".into(),
+        }]
+    );
     let config = core.devin_inbox_config();
     let path = config
         .inbox()

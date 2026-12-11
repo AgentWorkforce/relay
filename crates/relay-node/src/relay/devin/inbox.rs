@@ -27,6 +27,9 @@ pub(super) const MAX_TEXT: u64 = 512 * 1024;
 const MAX_RECORD: u64 = MAX_TEXT * 6 + 4096;
 const MAX_BATCH: usize = 32;
 const MAX_CLAIMS: usize = 4096;
+const ROLLBACK_TEMP_PREFIX: &str = ".devin-rollback-v1-";
+const ROLLBACK_TEMP_SUFFIX: &str = ".tmp";
+const ROLLBACK_TEMP_RANDOM: usize = 16;
 // Cursor's inbox uses the same replay horizon: Relaycast redrives for an hour.
 // Only settled tombstones age out; an ambiguous or active claim never does.
 const TOMBSTONE_FOR: Duration = Duration::from_secs(24 * 60 * 60);
@@ -476,7 +479,43 @@ fn staged_text(path: &Path) -> io::Result<String> {
     Ok(text)
 }
 
+fn rollback_temporary_name(name: &str) -> bool {
+    name.strip_prefix(ROLLBACK_TEMP_PREFIX)
+        .and_then(|tail| tail.strip_suffix(ROLLBACK_TEMP_SUFFIX))
+        .is_some_and(|random| {
+            random.len() == ROLLBACK_TEMP_RANDOM
+                && random.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+}
+// The caller holds the exclusive journal, so no conforming rollback writer
+// can still own a temporary entry. Claim names start with a native session ID
+// and cannot use this reserved dot-prefixed namespace. Unlink only: a temp may
+// be a hard link to the complete published receipt, whose bytes must survive.
+fn recover_rollback_temporaries(directory: &Path) -> io::Result<()> {
+    // At most MAX_CLAIMS records plus one publishing temp fit the protocol.
+    // Unknown/foreign entries are retained, never evicted to create capacity.
+    for entry in std::fs::read_dir(directory)?.take(MAX_CLAIMS + 1) {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(rollback_temporary_name)
+        {
+            continue;
+        }
+        let metadata = std::fs::symlink_metadata(entry.path())?;
+        if metadata.file_type().is_file()
+            && private_fs::owned_by_current_user(&metadata)
+            && private_fs::private_to_owner(&metadata, 0o077)
+        {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 fn prune_settled(directory: &Path) -> io::Result<()> {
+    recover_rollback_temporaries(directory)?;
     for entry in std::fs::read_dir(directory)?.take(MAX_CLAIMS) {
         let path = entry?.path();
         let old = std::fs::symlink_metadata(&path)
@@ -1139,7 +1178,11 @@ fn restore_claim_fence_using(
     directory: &Path,
     write: impl FnOnce(&mut File, &Record) -> io::Result<()>,
 ) -> Result<(), RollbackFailure> {
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(ROLLBACK_TEMP_PREFIX)
+        .suffix(ROLLBACK_TEMP_SUFFIX)
+        .rand_bytes(ROLLBACK_TEMP_RANDOM)
+        .tempfile_in(directory)?;
     private_fs::set_mode(temporary.path(), 0o600)?;
     write(temporary.as_file_mut(), record)?;
     // Same-filesystem hard-link publication is atomic and never replaces a

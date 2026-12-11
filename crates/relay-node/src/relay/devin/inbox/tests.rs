@@ -1648,3 +1648,164 @@ fn atomic_rollback_publication_never_overwrites_a_foreign_final_path() {
         1
     );
 }
+
+// This test entry is invoked in its own process only by the parent below.
+// Exit after the real hard-link publication skips every Rust destructor.
+#[test]
+fn rollback_orphan_crash_child() {
+    let Some(home) = std::env::var_os("AGENT_RELAY_DEVIN_ROLLBACK_ORPHAN_TEST") else {
+        return;
+    };
+    let config = config(Path::new(&home));
+    let _journal = journal_lock(&config.inbox(), true).unwrap();
+    let path = config
+        .inbox()
+        .join(CLAIMED)
+        .join(message_file(SESSION, MESSAGE));
+    let record = read_record(
+        &mut open_record(&path, false).unwrap(),
+        SESSION,
+        &message_file(SESSION, MESSAGE),
+    )
+    .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    test_sync::set_io_event(|event| {
+        if event == "rollback-dir-sync" {
+            std::process::exit(86);
+        }
+        Ok(())
+    });
+    let _ = restore_claim_fence(&path, &record, &config.inbox().join(CLAIMED));
+    panic!("crash child did not reach post-hard-link publication");
+}
+
+#[test]
+fn an_abrupt_post_publication_rollback_orphan_is_recovered_without_changing_the_final_receipt() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    stage(&config, MESSAGE, TEXT);
+    let claim = claim_exact(
+        &config,
+        SESSION,
+        MESSAGE,
+        TEXT,
+        &consumer(&processes(), "own"),
+    )
+    .unwrap()
+    .unwrap();
+    let exact = std::fs::read(&claim.path).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "relay::devin::inbox::tests::rollback_orphan_crash_child",
+            "--nocapture",
+        ])
+        .env("AGENT_RELAY_DEVIN_ROLLBACK_ORPHAN_TEST", home.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() >= Duration::from_secs(30) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("owned rollback crash-test child exceeded deadline");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(86));
+    let directory = config.inbox().join(CLAIMED);
+    let orphans: Vec<_> = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_str()
+                .is_some_and(rollback_temporary_name)
+        })
+        .collect();
+    assert_eq!(
+        orphans.len(),
+        1,
+        "no-Drop process exit must leave an actual orphan"
+    );
+    assert!(same_file::is_same_file(&orphans[0], &claim.path).unwrap());
+    assert_eq!(claim_count(&directory).unwrap(), 2);
+    {
+        let _route = route_lock(&config.inbox()).unwrap();
+        assert!(capacity_locked(&config.inbox()).unwrap());
+    }
+    assert!(!orphans[0].exists());
+    assert_eq!(claim_count(&directory).unwrap(), 1);
+    assert_eq!(std::fs::read(&claim.path).unwrap(), exact);
+    let retained = read_record(
+        &mut open_record(&claim.path, false).unwrap(),
+        SESSION,
+        &claim.receipt.file,
+    )
+    .unwrap();
+    assert_eq!(retained.receipt, claim.receipt);
+    assert_eq!(retained.text.as_deref(), Some(TEXT));
+}
+
+#[test]
+fn orphan_recovery_removes_only_reserved_private_regular_files() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    stage(&config, MESSAGE, TEXT);
+    let claim = claim_exact(
+        &config,
+        SESSION,
+        MESSAGE,
+        TEXT,
+        &consumer(&processes(), "own"),
+    )
+    .unwrap()
+    .unwrap();
+    let exact = std::fs::read(&claim.path).unwrap();
+    let directory = config.inbox().join(CLAIMED);
+    let ours = directory.join(format!(
+        "{ROLLBACK_TEMP_PREFIX}abcdefghijklmnop{ROLLBACK_TEMP_SUFFIX}"
+    ));
+    private_fs::write_private(&ours, b"partial abandoned rollback body").unwrap();
+    let foreign = directory.join("foreign-rollback.tmp");
+    private_fs::write_private(&foreign, b"foreign file").unwrap();
+    let malformed = directory.join(format!("{ROLLBACK_TEMP_PREFIX}short{ROLLBACK_TEMP_SUFFIX}"));
+    private_fs::write_private(&malformed, b"not our reserved pattern").unwrap();
+    let folder = directory.join(format!(
+        "{ROLLBACK_TEMP_PREFIX}qrstuvwxyzABCDEF{ROLLBACK_TEMP_SUFFIX}"
+    ));
+    std::fs::create_dir(&folder).unwrap();
+    #[cfg(unix)]
+    let (link, target) = {
+        let link = directory.join(format!(
+            "{ROLLBACK_TEMP_PREFIX}GHIJKLMNOPQRSTUV{ROLLBACK_TEMP_SUFFIX}"
+        ));
+        let target = home.path().join("foreign-target");
+        private_fs::write_private(&target, b"do not delete through symlink").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        (link, target)
+    };
+    {
+        let _route = route_lock(&config.inbox()).unwrap();
+        assert!(capacity_locked(&config.inbox()).unwrap());
+    }
+    assert!(!ours.exists());
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign file");
+    assert!(malformed.exists());
+    assert!(folder.is_dir());
+    #[cfg(unix)]
+    {
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(
+            std::fs::read(target).unwrap(),
+            b"do not delete through symlink"
+        );
+    }
+    assert_eq!(std::fs::read(&claim.path).unwrap(), exact);
+}
