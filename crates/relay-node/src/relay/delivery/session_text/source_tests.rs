@@ -150,6 +150,7 @@ impl Spawner for Routes {
                 | SessionKind::Grok
                 | SessionKind::Devin
                 | SessionKind::OpenCode
+                | SessionKind::Antigravity
         )
     }
     fn deliver_checked(
@@ -219,6 +220,7 @@ async fn fixture(kind: SessionKind, mobile: bool) -> Fixture {
         SessionKind::Codex => "codex",
         SessionKind::Grok => "grok",
         SessionKind::Devin => "devin",
+        SessionKind::Antigravity => "agy",
         _ => "opencode",
     };
     let mut registration: Registration = serde_json::from_value(json!({
@@ -343,18 +345,6 @@ async fn person_started_antigravity_takes_the_owner_dm_on_its_hook_inbox() {
         .session_text(&f.registration, (&pinned, None), false, false)
         .await;
     assert_eq!(source, InputSource::Owner);
-}
-
-// A spawned `agy` keeps its owner traffic off the peer inbox.
-#[tokio::test]
-async fn spawned_antigravity_owner_dm_never_takes_the_inbox() {
-    let f = fixture(SessionKind::Antigravity, false).await;
-    let (_, _, source) = f
-        .core
-        .session_text(&f.registration, (&f.owner, None), false, false)
-        .await;
-    assert_eq!(source, InputSource::Owner);
-    assert!(f.routes.peer.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -598,6 +588,8 @@ async fn owner_messages_to_every_spawned_harness_are_native() {
         SessionKind::OpenCode,
         SessionKind::Codex,
         SessionKind::ClaudeTerminal,
+        // A spawned `agy` keeps its native owner route and never the inbox.
+        SessionKind::Antigravity,
     ] {
         let threaded = |f: &Fixture| Delivery {
             id: "delivery-owner-thread".into(),
