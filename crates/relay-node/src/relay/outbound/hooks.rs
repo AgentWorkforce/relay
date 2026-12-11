@@ -1,5 +1,6 @@
 //! The session-socket routes Agent Relay's own agent hooks ask: the Codex
-//! stop hook, native Copilot hooks and MCP transport, and Claude attestation.
+//! stop hook, native Copilot hooks and MCP transport, managed Devin ACP,
+//! and Claude attestation.
 use super::{payload, Outbound, OutboundError, Purpose, Request};
 use serde_json::Value;
 
@@ -27,6 +28,13 @@ impl Outbound {
                 "This core does not provide the managed Copilot MCP transport.",
             ));
         }
+        if request.path == "/devin/acp" {
+            return Err(OutboundError::new(
+                409,
+                "devin_wake_unavailable",
+                "This core does not provide the managed Devin ACP transport.",
+            ));
+        }
         if request.path == "/claude/attestation" {
             return Err(OutboundError::new(
                 409,
@@ -47,3 +55,6 @@ impl Outbound {
         self.codex_stop_hook(pid, uid, &fields).await
     }
 }
+
+#[cfg(test)]
+mod devin_acp_tests;

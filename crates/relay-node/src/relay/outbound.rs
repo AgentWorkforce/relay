@@ -527,6 +527,7 @@ impl Outbound {
             ("POST", "/antigravity/hook") => self.hook_route(pid, uid, request).await,
             ("POST", "/antigravity/wake") => self.hook_route(pid, uid, request).await,
             ("POST", "/copilot/mcp") => self.hook_route(pid, uid, request).await,
+            ("POST", "/devin/acp") => self.hook_route(pid, uid, request).await,
             ("POST", "/turn-end/take" | "/turn-end/shown") => {
                 self.turn_end_route(pid, uid, request).await
             }
