@@ -1196,6 +1196,7 @@ fn a_full_journal_preserves_original_offer_bytes_through_canonical_header_refres
         .unwrap();
     assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     assert_eq!(std::fs::read_dir(&directory).unwrap().count(), fences.len());
+    assert!(fences.iter().all(|fence| fence.exists()));
     assert_eq!(core.pending_devin_for(&r)[0].text, original);
     assert!(inbox::pending_exact(&config, &r.target.id, &push.message_id).unwrap());
     let canonical = Delivery {
