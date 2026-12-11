@@ -391,13 +391,13 @@ impl Core {
         let Some(cloud) = cloud else {
             return Err(codex_owner_pending());
         };
-        if cloud.key != workspace.key
-            || cloud.workspace_id != workspace.workspace_id
-            || cloud
-                .gate_url
-                .as_deref()
-                .and_then(workspace::validated_base_url)
-                != workspace.gate_url
+        let gate_url = cloud
+            .gate_url
+            .as_deref()
+            .and_then(workspace::validated_base_url);
+        if cloud.workspace_id != workspace.workspace_id
+            || gate_url != workspace.gate_url
+            || (!workspace.is_gate_only() && cloud.key != workspace.key)
         {
             return Err(codex_owner_pending());
         }
@@ -940,7 +940,7 @@ impl Core {
                     format!("@{} is already used by another session here. Turn that one off first, or choose another name.", agent.name),
                 ));
             }
-            if let Some(owner) = owner.as_ref().filter(|owner| owner.workspace_id.is_some()) {
+            if let Some(owner) = &owner {
                 store.agent_owners.insert(registration.agent_id.clone(), owner.clone());
             }
             if let Some(repository) = &repository {
