@@ -1530,3 +1530,121 @@ fn a_repeated_submission_still_requires_current_policy_without_rewriting_the_rec
     assert_eq!(denied.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(std::fs::read(&claim.path).unwrap(), before);
 }
+
+#[test]
+fn a_nonce_source_failure_leaves_no_empty_claim_and_the_original_stage_can_retry() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let staged = stage(&config, MESSAGE, TEXT);
+    test_sync::set_io_event(|event| {
+        if event == "claim-nonce" {
+            Err(io::Error::other("nonce source failed"))
+        } else {
+            Ok(())
+        }
+    });
+    let failed = claim_exact(
+        &config,
+        SESSION,
+        MESSAGE,
+        TEXT,
+        &consumer(&processes(), "own"),
+    );
+    test_sync::set_io_event(|_| Ok(()));
+    assert_eq!(failed.err().unwrap().to_string(), "nonce source failed");
+    assert_eq!(std::fs::read_to_string(&staged).unwrap(), TEXT);
+    assert!(!config
+        .inbox()
+        .join(CLAIMED)
+        .join(message_file(SESSION, MESSAGE))
+        .exists());
+    let claim = claim_exact(
+        &config,
+        SESSION,
+        MESSAGE,
+        TEXT,
+        &consumer(&processes(), "retry"),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(claim.receipt.nonce.len(), 36);
+    assert_eq!(claim.text, TEXT);
+}
+
+#[test]
+fn a_partial_rollback_temp_write_never_publishes_an_unreadable_final_fence() {
+    use std::io::Write;
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    stage(&config, MESSAGE, TEXT);
+    let claim = claim_exact(
+        &config,
+        SESSION,
+        MESSAGE,
+        TEXT,
+        &consumer(&processes(), "own"),
+    )
+    .unwrap()
+    .unwrap();
+    let _journal = journal_lock(&config.inbox(), true).unwrap();
+    let record = read_record(
+        &mut open_record(&claim.path, false).unwrap(),
+        SESSION,
+        &claim.receipt.file,
+    )
+    .unwrap();
+    std::fs::remove_file(&claim.path).unwrap();
+    let result = restore_claim_fence_using(
+        &claim.path,
+        &record,
+        &config.inbox().join(CLAIMED),
+        |file, _| {
+            file.write_all(b"{\"")?;
+            Err(io::Error::other("partial rollback write"))
+        },
+    );
+    assert!(matches!(result, Err(RollbackFailure::Unpublished(_))));
+    assert!(!claim.path.exists());
+    assert_eq!(
+        std::fs::read_dir(config.inbox().join(CLAIMED))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn atomic_rollback_publication_never_overwrites_a_foreign_final_path() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    stage(&config, MESSAGE, TEXT);
+    let claim = claim_exact(
+        &config,
+        SESSION,
+        MESSAGE,
+        TEXT,
+        &consumer(&processes(), "own"),
+    )
+    .unwrap()
+    .unwrap();
+    let _journal = journal_lock(&config.inbox(), true).unwrap();
+    let record = read_record(
+        &mut open_record(&claim.path, false).unwrap(),
+        SESSION,
+        &claim.receipt.file,
+    )
+    .unwrap();
+    std::fs::remove_file(&claim.path).unwrap();
+    private_fs::write_private(&claim.path, b"foreign claim bytes").unwrap();
+    let result = restore_claim_fence(&claim.path, &record, &config.inbox().join(CLAIMED));
+    assert!(
+        matches!(result, Err(RollbackFailure::Unpublished(ref error)) if error.kind() == io::ErrorKind::AlreadyExists)
+    );
+    assert_eq!(std::fs::read(&claim.path).unwrap(), b"foreign claim bytes");
+    assert_eq!(
+        std::fs::read_dir(config.inbox().join(CLAIMED))
+            .unwrap()
+            .count(),
+        1
+    );
+}

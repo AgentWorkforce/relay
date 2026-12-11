@@ -283,7 +283,10 @@ impl Core {
                         && o.message.delivery_id == delivery_id
                         && o.message.message_id == message_id
                         && o.message.text == text
-                        && !matches!(o.origin, Some(Origin::UnverifiedClaim(_)))
+                        && !matches!(
+                            o.origin,
+                            Some(Origin::UnverifiedClaim(_) | Origin::Committing)
+                        )
                 })
                 .cloned()
         });
@@ -383,7 +386,7 @@ fn refresh_origin(
                 matches!(origin.retained(config, old), Ok(true))
             }
             Origin::UnverifiedClaim(_) => false,
-            Origin::Reserving | Origin::Deferring => inbox::staged_origin(
+            Origin::Reserving | Origin::Deferring | Origin::Committing => inbox::staged_origin(
                 config,
                 &registration.target.id,
                 &message.message_id,

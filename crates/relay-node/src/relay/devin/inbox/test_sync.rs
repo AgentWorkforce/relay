@@ -84,3 +84,18 @@ pub(super) fn defer_rollback() -> std::io::Result<()> {
         None => Ok(()),
     })
 }
+
+thread_local! {
+    static IO_EVENT: RefCell<Option<Box<dyn FnMut(&str) -> std::io::Result<()>>>> = RefCell::new(None);
+}
+pub(in crate::relay::devin) fn set_io_event(
+    hook: impl FnMut(&str) -> std::io::Result<()> + 'static,
+) {
+    IO_EVENT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+pub(in crate::relay::devin) fn io_event(event: &str) -> std::io::Result<()> {
+    IO_EVENT.with(|slot| match slot.borrow_mut().as_mut() {
+        Some(hook) => hook(event),
+        None => Ok(()),
+    })
+}

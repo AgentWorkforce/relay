@@ -1496,3 +1496,225 @@ fn an_unverified_receipt_requires_fresh_durable_confirmation_before_a_defer_retr
         "body with original reply hint"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn managed_claim_propagates_origin_io_errors_but_keeps_refusals_and_mismatches_empty() {
+    let root = tempfile::tempdir().unwrap();
+    let core = fixture(root.path());
+    let r = registration();
+    register(&core, &r);
+    offer(&core, &r, "one", "body with original reply hint");
+    inbox::StagedOrigin::with_validation_error(libc::EMFILE, || {
+        let result = core.claim_devin_offer_if(
+            &r,
+            "delivery-one",
+            "one",
+            "body with original reply hint",
+            &test_consumer("own"),
+            || true,
+        );
+        assert_eq!(result.err().unwrap().raw_os_error(), Some(libc::EMFILE));
+        assert!(core.pending_devin_for(&r).is_empty());
+    });
+    assert_eq!(
+        core.pending_devin_for(&r)[0].text,
+        "body with original reply hint"
+    );
+    assert!(core
+        .claim_devin_offer_if(
+            &r,
+            "delivery-one",
+            "one",
+            "body with original reply hint",
+            &test_consumer("own"),
+            || false
+        )
+        .unwrap()
+        .is_none());
+    let config = core.devin_inbox_config();
+    let path = config
+        .inbox()
+        .join(inbox::message_file(&r.target.id, "one"));
+    std::fs::remove_file(&path).unwrap();
+    crate::platform::fs::write_private(&path, b"body with original reply hint").unwrap();
+    assert!(core
+        .claim_devin_offer_if(
+            &r,
+            "delivery-one",
+            "one",
+            "body with original reply hint",
+            &test_consumer("own"),
+            || true
+        )
+        .unwrap()
+        .is_none());
+    assert!(inbox::pending_exact(&config, &r.target.id, "one").unwrap());
+}
+
+#[test]
+fn a_complete_rollback_awaiting_directory_sync_retains_unverified_receipt_for_durable_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let core = fixture(root.path());
+    let r = registration();
+    register(&core, &r);
+    offer(&core, &r, "one", "body with original reply hint");
+    let claim = core
+        .claim_devin_offer_if(
+            &r,
+            "delivery-one",
+            "one",
+            "body with original reply hint",
+            &test_consumer("own"),
+            || true,
+        )
+        .unwrap()
+        .unwrap();
+    let original = std::fs::read(&claim.path).unwrap();
+    inbox::test_sync::set_defer_unlinked(|| Err(std::io::Error::other("unlink sync failed")));
+    inbox::test_sync::set_io_event(|event| {
+        if event == "rollback-dir-sync" {
+            Err(std::io::Error::other("rollback directory sync failed"))
+        } else {
+            Ok(())
+        }
+    });
+    let result = core.defer_devin_offer(
+        &r,
+        "delivery-one",
+        "one",
+        "body with original reply hint",
+        &claim.receipt,
+    );
+    inbox::test_sync::set_defer_unlinked(|| Ok(()));
+    inbox::test_sync::set_io_event(|_| Ok(()));
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("authority unverified"));
+    assert_eq!(std::fs::read(&claim.path).unwrap(), original);
+    assert!(
+        matches!(core.delivery.lock().unwrap().devin_offers.entries.front().unwrap().origin.as_ref(), Some(Origin::UnverifiedClaim(receipt)) if receipt == &claim.receipt)
+    );
+    assert!(!core.devin_offer_allowed(&r, "delivery-one", "one", "body with original reply hint"));
+    assert!(core.pending_devin_for(&r).is_empty());
+    core.defer_devin_offer(
+        &r,
+        "delivery-one",
+        "one",
+        "body with original reply hint",
+        &claim.receipt,
+    )
+    .unwrap();
+    assert_eq!(
+        core.pending_devin_for(&r)[0].text,
+        "body with original reply hint"
+    );
+}
+
+#[test]
+fn committing_survives_a_pending_read_and_policy_refresh_before_final_recovery_publication() {
+    for phase in ["before-unlink", "rollback", "success"] {
+        let root = tempfile::tempdir().unwrap();
+        let core = fixture(root.path());
+        let r = registration();
+        register(&core, &r);
+        offer(&core, &r, "one", "body with original reply hint");
+        let claim = core
+            .claim_devin_offer_if(
+                &r,
+                "delivery-one",
+                "one",
+                "body with original reply hint",
+                &test_consumer("own"),
+                || true,
+            )
+            .unwrap()
+            .unwrap();
+        inbox::test_sync::set_defer_commit(move || {
+            if phase == "before-unlink" {
+                Err(std::io::Error::other("before unlink"))
+            } else {
+                Ok(())
+            }
+        });
+        inbox::test_sync::set_defer_unlinked(move || {
+            if phase == "rollback" {
+                Err(std::io::Error::other("after unlink"))
+            } else {
+                Ok(())
+            }
+        });
+        let (checked_core, checked_r) = (core.clone(), r.clone());
+        inbox::test_sync::set_io_event(move |event| {
+            if event == "defer-result" {
+                assert!(checked_core.pending_devin_for(&checked_r).is_empty());
+                assert!(matches!(
+                    checked_core
+                        .delivery
+                        .lock()
+                        .unwrap()
+                        .devin_offers
+                        .entries
+                        .front()
+                        .unwrap()
+                        .origin,
+                    Some(Origin::Committing)
+                ));
+                assert!(!checked_core.devin_offer_allowed(
+                    &checked_r,
+                    "delivery-one",
+                    "one",
+                    "body with original reply hint"
+                ));
+                if phase == "success" {
+                    refresh_policy(&checked_core, &checked_r);
+                }
+            }
+            Ok(())
+        });
+        let result = core.defer_devin_offer(
+            &r,
+            "delivery-one",
+            "one",
+            "body with original reply hint",
+            &claim.receipt,
+        );
+        inbox::test_sync::set_defer_commit(|| Ok(()));
+        inbox::test_sync::set_defer_unlinked(|| Ok(()));
+        inbox::test_sync::set_io_event(|_| Ok(()));
+        if phase == "success" {
+            result.unwrap();
+            assert_eq!(
+                core.delivery
+                    .lock()
+                    .unwrap()
+                    .devin_offers
+                    .entries
+                    .front()
+                    .unwrap()
+                    .policy
+                    .sender_address
+                    .as_deref(),
+                Some("peer@example.test")
+            );
+        } else {
+            assert!(result.is_err());
+            assert!(
+                matches!(core.delivery.lock().unwrap().devin_offers.entries.front().unwrap().origin.as_ref(), Some(Origin::Claimed(receipt)) if receipt == &claim.receipt)
+            );
+            core.defer_devin_offer(
+                &r,
+                "delivery-one",
+                "one",
+                "body with original reply hint",
+                &claim.receipt,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            core.pending_devin_for(&r)[0].text,
+            "body with original reply hint"
+        );
+    }
+}

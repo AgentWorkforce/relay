@@ -8,6 +8,7 @@ pub(super) enum Origin {
     Claimed(inbox::Receipt),
     UnverifiedClaim(inbox::Receipt),
     Deferring,
+    Committing,
 }
 impl Origin {
     pub(super) fn retained(&self, config: &DevinConfig, offer: &Offer) -> io::Result<bool> {
@@ -16,7 +17,7 @@ impl Origin {
             Self::Claimed(receipt) | Self::UnverifiedClaim(receipt) => (None, Some(receipt)),
             // Completion changes revision, so an older prune snapshot cannot
             // discard a reservation while its journal I/O is in progress.
-            Self::Reserving | Self::Deferring => return Ok(true),
+            Self::Reserving | Self::Deferring | Self::Committing => return Ok(true),
         };
         inbox::retained_exact(
             config,
@@ -222,6 +223,9 @@ impl Core {
                     Ok(false) => None,
                 }
             }
+            inbox::DeferralPhase::FenceAwaitingSync => {
+                Some(Origin::UnverifiedClaim(receipt.clone()))
+            }
             inbox::DeferralPhase::VisibleUnknown(stage) => match inbox::retained_exact(
                 &config,
                 &registration.target.id,
@@ -252,15 +256,22 @@ impl Core {
         let operation = self
             .defer_origin(registration, delivery, message, text, receipt)
             .ok_or_else(unavailable)?;
-        let result = inbox::defer_origin_if(&self.devin_inbox_config(), receipt, |stage| {
-            // Complete while the journal is still held. A normal hook cannot
-            // consume a restored stage before removed authority is noticed.
-            self.finish_origin(operation, Some(Origin::Staged(stage.clone())))
+        let result = inbox::defer_origin_if(&self.devin_inbox_config(), receipt, |_| {
+            // The removal veto is the zero-write linearization point, but
+            // origin stays hidden and non-prunable through commit/recovery.
+            self.finish_origin(operation, Some(Origin::Committing))
         });
-        if let Err(error) = &result {
-            let origin = self.failed_defer_origin(registration, message, text, receipt, error);
-            self.finish_origin(operation, origin);
-            crate::relay::diagnostics::write(format_args!("[devin] {error}"));
+        #[cfg(test)]
+        let _ = inbox::test_sync::io_event("defer-result");
+        match &result {
+            Ok(stage) => {
+                self.finish_origin(operation, Some(Origin::Staged(stage.clone())));
+            }
+            Err(error) => {
+                let origin = self.failed_defer_origin(registration, message, text, receipt, error);
+                self.finish_origin(operation, origin);
+                crate::relay::diagnostics::write(format_args!("[devin] {error}"));
+            }
         }
         result.map(|_| ()).map_err(inbox::DeferralFailure::into_io)
     }

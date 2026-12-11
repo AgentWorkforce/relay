@@ -589,7 +589,7 @@ pub fn claim_exact_if(
         Some(expected_text),
         1,
         &mut publish_record,
-        &mut admit,
+        &mut || Ok(admit()),
     )?;
     Ok(claims.pop())
 }
@@ -605,10 +605,19 @@ pub(super) fn claim_origin_if(
     origin: &StagedOrigin,
     mut admit: impl FnMut() -> bool,
 ) -> io::Result<Option<Claim>> {
-    let path = config.inbox().join(message_file(session, message_id));
-    claim_exact_if(config, session, message_id, text, consumer, || {
-        origin.matches(&path) && admit()
-    })
+    let inbox = config.inbox();
+    let path = inbox.join(message_file(session, message_id));
+    let mut claims = claim_using_checked(
+        &inbox,
+        session,
+        consumer,
+        vec![path.clone()],
+        Some(text),
+        1,
+        &mut publish_record,
+        &mut || Ok(origin.matches_checked(&path)? && admit()),
+    )?;
+    Ok(claims.pop())
 }
 
 pub(super) fn claim_in(
@@ -668,6 +677,23 @@ fn publish_record(file: &mut File, record: &Record, directory: &Path) -> io::Res
     private_fs::sync_dir(directory)
 }
 
+fn claim_nonce() -> io::Result<String> {
+    #[cfg(test)]
+    test_sync::io_event("claim-nonce")?;
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut nonce = String::with_capacity(36);
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            nonce.push('-');
+        }
+        nonce.push_str(&format!("{byte:02x}"));
+    }
+    Ok(nonce)
+}
+
 fn create_claim_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -691,7 +717,7 @@ fn claim_using(
         expected,
         limit,
         publish,
-        &mut || true,
+        &mut || Ok(true),
     )
 }
 
@@ -704,7 +730,7 @@ fn claim_using_checked(
     expected: Option<&str>,
     limit: usize,
     publish: &mut impl FnMut(&mut File, &Record, &Path) -> io::Result<()>,
-    admit: &mut impl FnMut() -> bool,
+    admit: &mut impl FnMut() -> io::Result<bool>,
 ) -> io::Result<Vec<Claim>> {
     if !is_session_id(session) {
         return Err(invalid("invalid Devin session"));
@@ -755,9 +781,14 @@ fn claim_using_checked(
                 "Devin staged content does not match the controller's delivery",
             ));
         }
-        if !admit() {
+        if !admit()? {
             return Ok(claimed);
         }
+        let nonce = match claim_nonce() {
+            Ok(nonce) => nonce,
+            Err(_) if hook => continue,
+            Err(error) => return Err(error),
+        };
         let path = directory.join(name);
         // create_new provides exclusive ownership on Unix AND Windows. Never
         // use an overwriting rename or a check-then-rename as the claim.
@@ -769,7 +800,7 @@ fn claim_using_checked(
         };
         slots -= 1;
         let receipt = Receipt {
-            nonce: crate::relay::store::random_uuid(),
+            nonce,
             session: session.into(),
             file: name.into(),
             digest: hash(&text),
@@ -952,6 +983,7 @@ pub fn defer_unsubmitted(config: &DevinConfig, receipt: &Receipt) -> io::Result<
 pub(super) enum DeferralPhase {
     BeforeUnlink,
     FenceRestored,
+    FenceAwaitingSync,
     VisibleUnknown(StagedOrigin),
     Removed,
 }
@@ -973,6 +1005,9 @@ impl std::fmt::Display for DeferralFailure {
         let phase = match self.phase {
             DeferralPhase::BeforeUnlink => "before claim unlink",
             DeferralPhase::FenceRestored => "original claim fence restored",
+            DeferralPhase::FenceAwaitingSync => {
+                "complete original fence awaits directory sync; authority unverified"
+            }
             DeferralPhase::VisibleUnknown(_) => {
                 "commit uncertain; restored message may already be queued; do not repeat"
             }
@@ -1048,13 +1083,22 @@ pub(super) fn defer_origin_if(
         // fence before touching the stage. A failed rollback is explicit,
         // never confused with a pre-unlink failure or a positive deferral.
         let restored = restore_claim_fence(&path, &record, &inbox.join(CLAIMED));
-        let phase = if restored.is_ok() {
-            if origin.matches(&staged) {
-                let _ = std::fs::remove_file(&staged).and_then(|_| private_fs::sync_dir(&inbox));
+        let (phase, error) = match restored {
+            Ok(()) => {
+                if origin.matches(&staged) {
+                    let _ =
+                        std::fs::remove_file(&staged).and_then(|_| private_fs::sync_dir(&inbox));
+                }
+                (DeferralPhase::FenceRestored, error)
             }
-            DeferralPhase::FenceRestored
-        } else {
-            DeferralPhase::VisibleUnknown(origin)
+            Err(RollbackFailure::AwaitingSync(rollback)) => (
+                DeferralPhase::FenceAwaitingSync,
+                io::Error::new(error.kind(), format!("{error}; rollback: {rollback}")),
+            ),
+            Err(RollbackFailure::Unpublished(rollback)) => (
+                DeferralPhase::VisibleUnknown(origin),
+                io::Error::new(error.kind(), format!("{error}; rollback: {rollback}")),
+            ),
         };
         return Err(DeferralFailure { phase, error });
     }
@@ -1066,11 +1110,44 @@ fn sync_deferred_unlink(directory: &Path) -> io::Result<()> {
     test_sync::defer_unlinked()?;
     private_fs::sync_dir(directory)
 }
-fn restore_claim_fence(path: &Path, record: &Record, directory: &Path) -> io::Result<()> {
+#[derive(Debug)]
+enum RollbackFailure {
+    Unpublished(io::Error),
+    AwaitingSync(io::Error),
+}
+impl From<io::Error> for RollbackFailure {
+    fn from(error: io::Error) -> Self {
+        Self::Unpublished(error)
+    }
+}
+fn restore_claim_fence(
+    path: &Path,
+    record: &Record,
+    directory: &Path,
+) -> Result<(), RollbackFailure> {
     #[cfg(test)]
     test_sync::defer_rollback()?;
-    let mut file = create_claim_file(path)?;
-    publish_record(&mut file, record, directory)
+    restore_claim_fence_using(path, record, directory, |file, record| {
+        serde_json::to_writer(&mut *file, record)
+            .map_err(|_| invalid("could not write rollback claim"))?;
+        file.sync_all()
+    })
+}
+fn restore_claim_fence_using(
+    path: &Path,
+    record: &Record,
+    directory: &Path,
+    write: impl FnOnce(&mut File, &Record) -> io::Result<()>,
+) -> Result<(), RollbackFailure> {
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    private_fs::set_mode(temporary.path(), 0o600)?;
+    write(temporary.as_file_mut(), record)?;
+    // Same-filesystem hard-link publication is atomic and never replaces a
+    // foreign final path. Only a complete, synced private record can appear.
+    std::fs::hard_link(temporary.path(), path)?;
+    #[cfg(test)]
+    test_sync::io_event("rollback-dir-sync").map_err(RollbackFailure::AwaitingSync)?;
+    private_fs::sync_dir(directory).map_err(RollbackFailure::AwaitingSync)
 }
 /// Operational uncertainty cannot become authority by a plain cache restore.
 /// A later caller may re-establish this exact known-zero-write receipt only
