@@ -32,6 +32,7 @@ pub const SESSION_ROUTES: &[(&str, &str)] = &[
     ("POST", "/copilot/hook"),
     ("POST", "/copilot/mcp"),
     ("POST", "/antigravity/hook"),
+    ("POST", "/antigravity/wake"),
     ("POST", "/turn-end/take"),
     ("POST", "/turn-end/shown"),
     ("POST", "/claude/attestation"),

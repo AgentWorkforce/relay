@@ -43,6 +43,11 @@ impl AntigravitySettings {
         self.config.enabled()
     }
 
+    /// Whether the App's managed idle-wake sidecar is configured and on.
+    pub fn wake_enabled(&self) -> bool {
+        super::sidecar_settings::active(&self.config)
+    }
+
     fn hooks_lock(&self) -> Result<std::fs::File, String> {
         let path = self
             .config
@@ -55,14 +60,22 @@ impl AntigravitySettings {
     /// Bring an already-installed managed entry up to date with the current
     /// helper path and event timeouts without re-enabling after an explicit Off.
     pub fn refresh(&self) -> Result<(), String> {
-        if !proof::SUPPORTED || !helper_usable(PLATFORM, &self.config.helper()) {
-            return Ok(());
-        }
         let _held = self
             .lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let _file_lock = self.hooks_lock()?;
+        self.refresh_hooks()?;
+        if self.enabled() && !super::sidecar_settings::opted_out(&self.config)? {
+            super::sidecar_settings::enable(&self.config, false)?;
+        }
+        Ok(())
+    }
+
+    fn refresh_hooks(&self) -> Result<(), String> {
+        if !proof::SUPPORTED || !helper_usable(PLATFORM, &self.config.helper()) {
+            return Ok(());
+        }
         let Some(Value::Object(mut root)) =
             document(&self.config).map_err(|_| "Could not read Antigravity hooks.")?
         else {
@@ -71,7 +84,7 @@ impl AntigravitySettings {
         if !root.contains_key(HOOK_KEY) {
             return Ok(());
         }
-        let expected = managed_entry(&self.config.helper());
+        let expected = managed_for(&self.config);
         if root.get(HOOK_KEY) == Some(&expected) {
             return Ok(());
         }
@@ -83,6 +96,33 @@ impl AntigravitySettings {
     }
 
     pub fn set_enabled(&self, enabled: bool) -> Result<(), String> {
+        let _held = self
+            .lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let _file_lock = self.hooks_lock()?;
+        if enabled {
+            let was_enabled = self.enabled();
+            self.set_hooks_enabled(true)?;
+            if let Err(error) = super::sidecar_settings::enable(&self.config, true) {
+                if !was_enabled {
+                    if let Err(rollback_error) = self.set_hooks_enabled(false) {
+                        return Err(format!(
+                            "{error}; could not remove newly installed Antigravity hooks: {rollback_error}"
+                        ));
+                    }
+                }
+                return Err(error);
+            }
+            Ok(())
+        } else {
+            let sidecar = super::sidecar_settings::disable(&self.config);
+            let hooks = self.set_hooks_enabled(false);
+            sidecar.and(hooks)
+        }
+    }
+
+    fn set_hooks_enabled(&self, enabled: bool) -> Result<(), String> {
         if enabled && !proof::SUPPORTED {
             return Err(proof::UNSUPPORTED.into());
         }
@@ -94,11 +134,6 @@ impl AntigravitySettings {
             }
             .into());
         }
-        let _held = self
-            .lock
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let _file_lock = self.hooks_lock()?;
         let path = self.config.hooks_file();
         let mut root = match document(&self.config)
             .map_err(|_| "Could not read Antigravity hooks.")?
@@ -125,7 +160,7 @@ impl AntigravitySettings {
             return crate::platform::fs::write_atomic(&path, &bytes)
                 .map_err(|_| "Could not save Antigravity hooks.".into());
         }
-        let expected = managed_entry(&self.config.helper());
+        let expected = managed_for(&self.config);
         if root.get(HOOK_KEY) == Some(&expected) {
             return Ok(());
         }
@@ -180,6 +215,24 @@ fn managed_entry(executable: &Path) -> Value {
     managed_entry_with_dev(executable, false, 10)
 }
 
+fn managed_for(config: &AntigravityConfig) -> Value {
+    managed_entry_for(&config.helper(), &config.build())
+}
+
+fn managed_entry_for(executable: &Path, build: &crate::relay::outbound::Build) -> Value {
+    if matches!(build, crate::relay::outbound::Build::Production) {
+        return managed_entry(executable);
+    }
+    let mut entry = Map::new();
+    for (event, flag, timeout) in EVENTS {
+        entry.insert(
+            (*event).into(),
+            json!([{"type": "command", "command": hook_command_for(PLATFORM, executable, flag, build), "timeout": timeout}]),
+        );
+    }
+    Value::Object(entry)
+}
+
 fn managed_entry_with_dev(executable: &Path, legacy_dev: bool, stop_timeout: u64) -> Value {
     let mut entry = Map::new();
     for (event, flag, timeout) in EVENTS {
@@ -217,6 +270,20 @@ pub(super) fn hook_command(
             "exec {} antigravity-hook --event {flag}{dev}",
             crate::relay::outbound::shell_quote(&executable.to_string_lossy()),
         ),
+    }
+}
+
+fn hook_command_for(
+    platform: Platform,
+    executable: &Path,
+    flag: &str,
+    build: &crate::relay::outbound::Build,
+) -> String {
+    let base = hook_command(platform, executable, flag, false);
+    match build {
+        crate::relay::outbound::Build::Production => base,
+        crate::relay::outbound::Build::Development => format!("{base} --dev"),
+        crate::relay::outbound::Build::Profile(id) => format!("{base} --profile={id}"),
     }
 }
 
@@ -260,13 +327,14 @@ fn installed_entry(config: &AntigravityConfig) -> io::Result<Option<Value>> {
     let Some(entry) = root.remove(HOOK_KEY) else {
         return Ok(None);
     };
-    if entry == managed_entry(&config.helper()) {
+    if entry == managed_for(config) {
         return Ok(Some(entry));
     }
     let Some(helper) = managed_helper(&entry).filter(|p| helper_usable(PLATFORM, p)) else {
         return Ok(None);
     };
-    let installed = same_helper_file(&helper, &config.helper()) && entry == managed_entry(&helper);
+    let installed = same_helper_file(&helper, &config.helper())
+        && entry == managed_entry_for(&helper, &config.build());
     Ok(installed.then_some(entry))
 }
 
@@ -334,10 +402,17 @@ pub(super) fn caller_is_hook(
         return false;
     }
     let args = table.arguments(pid);
-    let expected = [
+    let mut expected = vec![
         "antigravity-hook".to_owned(),
         "--event".to_owned(),
         event.to_owned(),
     ];
+    match config.build() {
+        crate::relay::outbound::Build::Production => {}
+        crate::relay::outbound::Build::Development => expected.push("--dev".to_owned()),
+        crate::relay::outbound::Build::Profile(id) => {
+            expected.push(format!("--profile={id}"));
+        }
+    }
     args.len() == expected.len() + 1 && args[1..] == expected[..]
 }
