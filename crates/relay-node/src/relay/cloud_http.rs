@@ -125,6 +125,21 @@ fn http_agent(timeout: Duration, tls: std::sync::Arc<rustls::ClientConfig>) -> u
         .build()
 }
 
+const DELEGATION_TRACE_HEADER: &str = "x-agent-relay-attestation-trace";
+
+fn delegation_message_id<'a>(method: &str, url: &str, body: &'a Value) -> Option<&'a str> {
+    if method != "POST"
+        || !url::Url::parse(url)
+            .ok()?
+            .path()
+            .ends_with("/messaging/delegation")
+    {
+        return None;
+    }
+    let id = body["message_id"].as_str()?;
+    (id.len() <= 24 && !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())).then_some(id)
+}
+
 /// Sends one request with `headers` and a raw body. Blocking.
 pub fn send_raw_blocking(
     method: &str,
@@ -139,6 +154,11 @@ pub fn send_raw_blocking(
         .unwrap_or(Value::Null);
     let mut capture =
         super::request_log::Capture::start("Cloud", method, url, &request, bearer.unwrap_or(""));
+    let delegation_trace = delegation_message_id(method, url, &request).and_then(|message_id| {
+        let mut nonce = [0; 16];
+        getrandom::getrandom(&mut nonce).ok()?;
+        Some((message_id, format!("{:032x}", u128::from_be_bytes(nonce))))
+    });
     let mut received_status = None;
     let result = (|| {
         if !sendable(url) {
@@ -161,6 +181,9 @@ pub fn send_raw_blocking(
         for (name, value) in headers {
             request = request.set(name, value);
         }
+        if let Some((_, trace_id)) = &delegation_trace {
+            request = request.set(DELEGATION_TRACE_HEADER, trace_id);
+        }
         let response = match body {
             Some(body) => request.send_bytes(body),
             None => request.call(),
@@ -177,6 +200,11 @@ pub fn send_raw_blocking(
         };
         let status = response.status();
         received_status = Some(status);
+        if let Some((message_id, trace_id)) = &delegation_trace {
+            super::diagnostics::write(format_args!(
+                "relay: delegate approval: message {message_id}: attestation trace {trace_id} HTTP {status}"
+            ));
+        }
         let mut bytes = Vec::new();
         response
             .into_reader()
@@ -264,6 +292,34 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
+
+    #[test]
+    fn delegation_trace_only_correlates_numeric_ids_on_the_attestation_route() {
+        let route = "https://app.example.test/cloud/api/v1/workspaces/w/messaging/delegation";
+        let body =
+            json!({"message_id": "257290336214073344", "recipient_token": "synthetic-secret"});
+        assert_eq!(
+            delegation_message_id("POST", route, &body),
+            Some("257290336214073344")
+        );
+        assert_eq!(delegation_message_id("GET", route, &body), None);
+        assert_eq!(
+            delegation_message_id("POST", &format!("{route}/redeem"), &body),
+            None
+        );
+        assert_eq!(
+            delegation_message_id(
+                "POST",
+                &format!("{route}/redeem?other=/messaging/delegation"),
+                &body
+            ),
+            None
+        );
+        assert_eq!(
+            delegation_message_id("POST", route, &json!({"message_id": "raw-text"})),
+            None
+        );
+    }
 
     fn test_tls() -> std::sync::Arc<rustls::ClientConfig> {
         let mut roots = rustls::RootCertStore::empty();
@@ -597,6 +653,8 @@ mod tests {
     fn json_requests_carry_additional_headers() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        let body = json!({"message_id": "257290336214073344"});
+        let expected_body = serde_json::to_vec(&body).unwrap();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             // TCP can split headers and body across reads. Consume the full
@@ -614,10 +672,15 @@ mod tests {
             }
             let request = request.to_ascii_lowercase();
             assert!(request.contains("idempotency-key: retry-key-123456"));
-            assert!(request.contains("content-length: 2\r\n"));
-            let mut body = [0; 2];
-            reader.read_exact(&mut body).unwrap();
-            assert_eq!(&body, b"{}");
+            let trace_id = request
+                .lines()
+                .find_map(|line| line.strip_prefix("x-agent-relay-attestation-trace: "))
+                .expect("attestation request trace header");
+            assert_eq!(trace_id.len(), 32);
+            assert!(trace_id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            let mut received_body = vec![0; expected_body.len()];
+            reader.read_exact(&mut received_body).unwrap();
+            assert_eq!(received_body, expected_body);
             drop(reader);
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
@@ -625,10 +688,10 @@ mod tests {
         });
         let answer = send_blocking_with_headers(
             "POST",
-            &format!("http://{address}/join"),
+            &format!("http://{address}/messaging/delegation"),
             None,
             &[("Idempotency-Key", "retry-key-123456")],
-            Some(&json!({})),
+            Some(&body),
             Duration::from_secs(1),
         )
         .unwrap();
@@ -637,7 +700,7 @@ mod tests {
         let entry = super::super::request_log::snapshot()
             .entries
             .into_iter()
-            .find(|entry| entry.endpoint == format!("http://{address}/join"))
+            .find(|entry| entry.endpoint == format!("http://{address}/messaging/delegation"))
             .unwrap();
         assert_eq!(entry.status, Some(200));
         assert!(!entry.failed);
