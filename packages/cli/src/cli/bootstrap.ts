@@ -489,9 +489,10 @@ export async function runCli(argv: string[] = process.argv): Promise<Command> {
   assertSupportedNodeVersion();
   ensureWebSocketGlobal();
   // Before anything connects: a half-set Cloudflare Access token stops the
-  // CLI here, as it stops agent-relay-node, instead of failing later. Exit 1,
-  // not 2: hook commands run through this entry, and Claude Code reads a
-  // hook's exit status 2 as a blocking error.
+  // CLI here, as it stops agent-relay-node, instead of failing later. Exit 1
+  // with relay-node's wording, so both clients fail alike (relay-node avoids
+  // 2 because its hook commands share its entry, and Claude Code reads a
+  // hook's exit status 2 as a blocking error).
   try {
     installCfAccess();
   } catch (err) {

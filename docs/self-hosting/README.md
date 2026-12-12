@@ -111,9 +111,9 @@ variables with the same rules: it sends the token on its HTTPS requests and
 WebSocket upgrades to the listed origins, follows no redirect on a request that
 carries it, stops with `Agent Relay cannot start: …` and exit code 1 on a
 half-set or invalid configuration, and reports a block the same way. Workflow
-scripts and cloud-worker assignments the CLI starts do not inherit
-`AGENT_RELAY_CF_ACCESS_CLIENT_ID`, `AGENT_RELAY_CF_ACCESS_CLIENT_SECRET` or
-`AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE`. The published CLI is a standard build with no site
+runs and cloud-worker assignments the CLI starts inherit the variables, because
+they run the CLI (and through it the core) again; the core still strips them
+from the agents it spawns. The published CLI is a standard build with no site
 of its own, so whenever a token is set it also needs
 `AGENT_RELAY_CF_ACCESS_ORIGINS`, and refuses to start without it. With none of the variables set,
 the CLI behaves exactly as before. The `@agent-relay/sdk` and `@relaycast/sdk`

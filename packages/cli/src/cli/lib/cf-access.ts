@@ -461,25 +461,33 @@ function requestUrl(input: string | URL | Request): string {
 }
 
 /**
- * Reads at most `limit` bytes of `response`'s body.
+ * Reads at most `limit` bytes of `response`'s body, for at most `readMs`,
+ * so a page that never finishes cannot hold the request.
  * @param response - A clone (tee branch) of the response being checked.
  * @param limit - The most bytes to read.
+ * @param readMs - How long to read.
  * @returns The bytes read, decoded as UTF-8.
  */
-async function readPrefix(response: Response, limit: number): Promise<string> {
+async function readPrefix(response: Response, limit: number, readMs: number): Promise<string> {
   const body = response.body;
   if (!body) return '';
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let length = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<{ done: true; value: undefined }>((resolve) => {
+    timer = setTimeout(() => resolve({ done: true, value: undefined }), readMs);
+    timer.unref?.();
+  });
   try {
     while (length < limit) {
-      const { done, value } = await reader.read();
+      const { done, value } = await Promise.race([reader.read(), expired]);
       if (done) break;
       chunks.push(value);
       length += value.byteLength;
     }
   } finally {
+    clearTimeout(timer);
     // Not awaited: cancelling one branch of a tee settles only once the
     // other branch is consumed too, and the caller still holds that one.
     void reader.cancel().catch(() => undefined);
@@ -487,7 +495,7 @@ async function readPrefix(response: Response, limit: number): Promise<string> {
   return new TextDecoder().decode(Buffer.concat(chunks).subarray(0, limit));
 }
 
-async function responseIsBlock(url: string, response: Response): Promise<boolean> {
+async function responseIsBlock(url: string, response: Response, readMs: number): Promise<boolean> {
   if (response.redirected && response.url) {
     // Followed to Access's login (a request that carries no token follows
     // redirects as before).
@@ -496,7 +504,7 @@ async function responseIsBlock(url: string, response: Response): Promise<boolean
   }
   const server = response.headers.get('server');
   if (response.status === 403 && fromCloudflare(server)) {
-    const page = await readPrefix(response.clone(), BLOCK_PAGE_LIMIT);
+    const page = await readPrefix(response.clone(), BLOCK_PAGE_LIMIT, readMs);
     return isAccessBlock(url, 403, null, server, page);
   }
   return isAccessBlock(url, response.status, response.headers.get('location'), server, '');
@@ -534,12 +542,14 @@ async function sendWithToken(
  * @param baseFetch - The `fetch` to wrap.
  * @param config - The configured token.
  * @param report - Called with the message when Access blocks a request.
+ * @param blockPageReadMs - How long a Cloudflare 403 page is read for Access's title.
  * @returns The wrapping `fetch`.
  */
 export function createCfAccessFetch(
   baseFetch: typeof globalThis.fetch,
   config: CfAccessConfig,
-  report: BlockReporter = () => undefined
+  report: BlockReporter = () => undefined,
+  blockPageReadMs: number = REFUSED_UPGRADE_READ_MS
 ): typeof globalThis.fetch {
   const cfAccessFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = requestUrl(input);
@@ -548,7 +558,7 @@ export function createCfAccessFetch(
       token.length === 0
         ? { response: await baseFetch(input, init), requestedRedirect: undefined }
         : await sendWithToken(baseFetch, input, init, token);
-    if (await responseIsBlock(url, response)) {
+    if (await responseIsBlock(url, response, blockPageReadMs)) {
       // Not awaited, for the same reason as in readPrefix.
       void response.body?.cancel().catch(() => undefined);
       const message = blockedMessage(config, url);
@@ -573,8 +583,14 @@ type WebSocketSecondArgument =
 
 type WebSocketConstructor = new (url: string | URL, protocols?: WebSocketSecondArgument) => WebSocket;
 
-/** How long a refused upgrade's body is read while looking for Access's page. */
+/** How long a refused upgrade's body, or a 403 page, is read while looking for Access's title. */
 const REFUSED_UPGRADE_READ_MS = 5_000;
+
+/**
+ * How long a WebSocket upgrade to the site may take before it fails, in the
+ * range of the built-in WebSocket's own connect limits.
+ */
+const HANDSHAKE_TIMEOUT_MS = 30_000;
 
 /**
  * Splits the second `WebSocket` argument into protocols and extra headers.
@@ -633,6 +649,7 @@ export function createCfAccessWebSocket(
       const socket = new Ws(target, protocols, {
         headers: { ...headers, ...Object.fromEntries(token) },
         followRedirects: false,
+        handshakeTimeout: HANDSHAKE_TIMEOUT_MS,
       });
       // A browser-style WebSocket reports errors as events and never throws
       // one; `ws` throws an error nobody listens for. Keep the global's
@@ -699,25 +716,6 @@ export async function classifyRefusedUpgrade(
     });
   }
   return isAccessBlock(url, status, header('location'), server, page);
-}
-
-/** The token's variables a child process must not inherit (relay-node's `AGENT_SECRET_ENV`). */
-export const CF_ACCESS_SECRET_ENV = [CLIENT_ID_ENV, CLIENT_SECRET_ENV, CLIENT_SECRET_FILE_ENV] as const;
-
-/**
- * A copy of `env` without the service token's variables, in any spelling
- * (Windows names are case-insensitive). `AGENT_RELAY_CF_ACCESS_ORIGINS` is
- * not secret and is kept.
- * @param env - The environment a child would inherit.
- * @returns The same environment without the token's id, secret or secret file.
- */
-export function withoutCfAccessSecrets<T extends Record<string, string | undefined>>(env: T): T {
-  const secret = new Set<string>(CF_ACCESS_SECRET_ENV);
-  const copy = { ...env };
-  for (const name of Object.keys(copy)) {
-    if (secret.has(name.toUpperCase())) delete copy[name];
-  }
-  return copy;
 }
 
 const INSTALLED = Symbol.for('agent-relay.cf-access.installed');

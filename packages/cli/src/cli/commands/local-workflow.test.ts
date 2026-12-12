@@ -176,7 +176,7 @@ describe('registerLocalWorkflowCommands', () => {
     );
   });
 
-  it('does not pass the Cloudflare Access token to the workflow monitor', async () => {
+  it('passes the Cloudflare Access token on to the workflow monitor, which may run this CLI again', async () => {
     const spawnProcess = vi.fn(() => ({
       pid: 4242,
       unref: vi.fn(),
@@ -199,9 +199,9 @@ describe('registerLocalWorkflowCommands', () => {
       .env as NodeJS.ProcessEnv;
     expect(env.PATH).toBe(process.env.PATH);
     expect(env.AGENT_RELAY_CF_ACCESS_ORIGINS).toBe('https://api.example.test');
-    expect(env).not.toHaveProperty('AGENT_RELAY_CF_ACCESS_CLIENT_ID');
-    expect(env).not.toHaveProperty('AGENT_RELAY_CF_ACCESS_CLIENT_SECRET');
-    expect(env).not.toHaveProperty('AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE');
+    expect(env.AGENT_RELAY_CF_ACCESS_CLIENT_ID).toBe('synthetic-id.access');
+    expect(env.AGENT_RELAY_CF_ACCESS_CLIENT_SECRET).toBe('synthetic-secret');
+    expect(env.AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE).toBe('/synthetic/secret');
   });
 
   it.each([

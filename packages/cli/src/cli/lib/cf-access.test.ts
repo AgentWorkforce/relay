@@ -24,7 +24,6 @@ import {
   isAccessBlock,
   ORIGINS_ENV,
   redactCfAccess,
-  withoutCfAccessSecrets,
 } from './cf-access.js';
 
 const ID = 'synthetic-id.access';
@@ -377,6 +376,20 @@ describe('createCfAccessFetch', () => {
     );
   });
 
+  it('gives up reading a short Cloudflare 403 page that never finishes', async () => {
+    const site = await serve((_req, res) => {
+      res.writeHead(403, { server: 'cloudflare', 'content-type': 'text/html' });
+      res.write('<html><head>');
+      // Never ends.
+    });
+    const config = load(TOKEN, site.origin)!;
+    const started = Date.now();
+    const response = await createCfAccessFetch(globalThis.fetch, config, undefined, 100)(`${site.origin}/v1`);
+    expect(response.status).toBe(403);
+    expect(Date.now() - started).toBeLessThan(2_000);
+    void response.body?.cancel();
+  });
+
   it("takes Request and URL inputs, keeping a Request's own headers", async () => {
     const site = await serve((_req, res) => res.end('ok'));
     const config = load(TOKEN, site.origin)!;
@@ -492,20 +505,6 @@ describe('createCfAccessWebSocket', () => {
     });
     expect(other.upgrades).toHaveLength(0);
     expect(report).not.toHaveBeenCalled();
-  });
-});
-
-describe('withoutCfAccessSecrets', () => {
-  it('drops the id, secret and secret file in any spelling, and keeps the origins', () => {
-    expect(
-      withoutCfAccessSecrets({
-        PATH: '/bin',
-        [CLIENT_ID_ENV]: ID,
-        [CLIENT_SECRET_ENV.toLowerCase()]: SECRET,
-        [CLIENT_SECRET_FILE_ENV]: '/synthetic/secret',
-        [ORIGINS_ENV]: 'https://api.example.test',
-      })
-    ).toEqual({ PATH: '/bin', [ORIGINS_ENV]: 'https://api.example.test' });
   });
 });
 

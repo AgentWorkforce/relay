@@ -46,18 +46,18 @@ describe('buildWorkerRuntimeEnv Relayfile settings', () => {
 });
 
 describe('buildWorkerRuntimeEnv Cloudflare Access token', () => {
-  it("does not pass the host's token to the assignment", () => {
+  it("passes the host's token to the assignment, which runs this CLI again", () => {
     const env = buildWorkerRuntimeEnv(base, {
       env: {
         BASE_ENV: 'kept',
         AGENT_RELAY_CF_ACCESS_CLIENT_ID: 'synthetic-id.access',
         AGENT_RELAY_CF_ACCESS_CLIENT_SECRET: 'synthetic-secret',
-        AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE: '/synthetic/secret',
+        AGENT_RELAY_CF_ACCESS_ORIGINS: 'https://api.example.test',
       },
     } as unknown as CloudWorkerDependencies);
     expect(env.BASE_ENV).toBe('kept');
-    expect(env).not.toHaveProperty('AGENT_RELAY_CF_ACCESS_CLIENT_ID');
-    expect(env).not.toHaveProperty('AGENT_RELAY_CF_ACCESS_CLIENT_SECRET');
-    expect(env).not.toHaveProperty('AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE');
+    expect(env.AGENT_RELAY_CF_ACCESS_CLIENT_ID).toBe('synthetic-id.access');
+    expect(env.AGENT_RELAY_CF_ACCESS_CLIENT_SECRET).toBe('synthetic-secret');
+    expect(env.AGENT_RELAY_CF_ACCESS_ORIGINS).toBe('https://api.example.test');
   });
 });
