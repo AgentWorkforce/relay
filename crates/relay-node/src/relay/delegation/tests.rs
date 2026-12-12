@@ -792,6 +792,50 @@ async fn a_redeem_passes_on_cloud_s_approver_claim() {
     );
 }
 
+/// Unicode's format characters (`Cf`), the same in Unicode 16 and 17. The SDK
+/// test "matches the node's format-character table" checks this list against
+/// `\p{Cf}`, so the node's table and the SDK cannot drift apart unnoticed.
+const FORMAT_CHAR_RANGES: [(u32, u32); 21] = [
+    (0xAD, 0xAD),
+    (0x600, 0x605),
+    (0x61C, 0x61C),
+    (0x6DD, 0x6DD),
+    (0x70F, 0x70F),
+    (0x890, 0x891),
+    (0x8E2, 0x8E2),
+    (0x180E, 0x180E),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x2064),
+    (0x2066, 0x206F),
+    (0xFEFF, 0xFEFF),
+    (0xFFF9, 0xFFFB),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0001, 0xE0001),
+    (0xE0020, 0xE007F),
+];
+
+#[test]
+fn the_format_character_table_matches_unicode_cf_at_every_boundary() {
+    let listed = |c: u32| {
+        FORMAT_CHAR_RANGES
+            .iter()
+            .any(|&(a, b)| (a..=b).contains(&c))
+    };
+    for &(first, last) in &FORMAT_CHAR_RANGES {
+        for c in [first.saturating_sub(1), first, last, last + 1] {
+            let Some(ch) = char::from_u32(c) else {
+                continue;
+            };
+            assert_eq!(is_format_char(ch), listed(c), "U+{c:04X}");
+        }
+    }
+}
+
 #[test]
 fn an_approver_claim_is_rebuilt_or_dropped_whole() {
     let full = json!({"grant_id": "dgr_1", "agent_id": "agent_sender", "address": "sender@host",
