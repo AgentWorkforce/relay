@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `agent-relay-node`: your direct messages, from the Relay phone app or elsewhere, now reach an Antigravity chat you opened yourself instead of being refused. They arrive like other agents' messages. Antigravity chats Relay started through `agy` still take your messages as your own turns.
+
+- `agent-relay-node`: `POST /devin/acp` now reaches Desktop's private authorization handler so managed Devin connections can start. Builds without that handler return `409 devin_wake_unavailable`.
+
+- `agent-relay-node`: an idle Antigravity App chat wakes when a Relay message arrives and responds without a new prompt from you. Antigravity CLI chats continue to receive messages on their next turn or through managed input.
+
+- `agent-relay-node`: VS Code Copilot chats on macOS can join Relay again.
+
 - Windows: T3 Code chats installed in the vendor's `t3code` directory are recognized with the current packaged compile-cache path. Relay also recognizes their live loopback listener on Windows versions that return an incorrect TCP row state, so their existing Codex and Claude conversations can receive messages. Codex delivery receipts also accept T3's percent-escaped message IDs instead of reporting a successful handoff as uncertain, and recognize the tool-origin notice T3 adds when recording a delivered message.
 
 ## [18.22.0] - 2026-12-10

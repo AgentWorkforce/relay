@@ -1765,5 +1765,7 @@ mod tests {
 
 mod antigravity_hook;
 pub use antigravity_hook::antigravity_hook;
+mod antigravity_sidecar;
+pub use antigravity_sidecar::antigravity_sidecar;
 mod copilot_hook;
 pub use copilot_hook::copilot_hook;

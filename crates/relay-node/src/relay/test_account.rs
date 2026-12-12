@@ -11,6 +11,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 pub struct TestAccount {
+    /// Optional stand-in for a private build's session route.
+    pub session_route: Option<fn(i32, u32, &Request) -> Option<Result<Value, OutboundError>>>,
     /// Every usage report, in order.
     pub usage: Arc<std::sync::Mutex<Vec<UsageEvent>>>,
     /// The account's automatic-activation default
@@ -30,6 +32,7 @@ pub struct TestAccount {
 impl TestAccount {
     pub fn new() -> TestAccount {
         TestAccount {
+            session_route: None,
             usage: Default::default(),
             auto_activate_by_default: false,
             cursor_calls_attested: false,
@@ -91,11 +94,12 @@ impl AccountPlugin for TestAccount {
     fn session_route<'a>(
         &'a self,
         _outbound: &'a Outbound,
-        _pid: i32,
-        _uid: u32,
-        _request: &'a Request,
+        pid: i32,
+        uid: u32,
+        request: &'a Request,
     ) -> Option<BoxFuture<'a, Result<Value, OutboundError>>> {
-        None
+        let answer = (self.session_route?)(pid, uid, request)?;
+        Some(Box::pin(async move { answer }))
     }
 
     fn site_url(&self) -> String {

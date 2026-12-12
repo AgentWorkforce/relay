@@ -57,6 +57,22 @@ impl SessionDirectory for LocalSessions {
         )
     }
 
+    fn antigravity_wake_candidate(
+        &self,
+        pid: i32,
+        allowed: &(dyn Fn(&str, &str) -> bool + Sync),
+        still_current: &(dyn Fn() -> bool + Sync),
+    ) -> Option<String> {
+        crate::relay::antigravity::wake_candidate(
+            &self.config.antigravity,
+            &*self.table,
+            self.config.uid,
+            pid,
+            allowed,
+            still_current,
+        )
+    }
+
     fn mobile_claude_config_roots(&self) -> std::collections::BTreeMap<Target, PathBuf> {
         mobile_claude_roots::read(&self.config.claude, &*self.table)
     }
@@ -154,10 +170,8 @@ impl SessionDirectory for LocalSessions {
             .find(|thread| thread.id.eq_ignore_ascii_case(&target.id))
             .map(|thread| thread.id)
             .unwrap_or_else(|| target.id.clone());
-        let owners = codex::ipc::open_threads(
-            &self.config.codex.ipc_socket,
-            std::slice::from_ref(&thread),
-        );
+        let owners =
+            codex::ipc::open_threads(&self.config.codex.ipc_socket, std::slice::from_ref(&thread));
         Some(!owners.contains_key(&thread))
     }
 

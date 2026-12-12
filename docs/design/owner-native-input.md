@@ -26,6 +26,13 @@ terminal alone is not evidence, nor is an ambiguous registry entry; each
 keeps today's classification. A delivery already selected (a pin, a
 write-ahead fence or an unsaved selection) never takes this branch.
 
+An Antigravity conversation the person opened themselves, not spawned
+through `agy`, has no owner route either: Antigravity's `language_server`
+owns its input, and Relay reaches it only through its lifecycle hooks' inbox.
+A fresh owner message to it is likewise a peer's and takes that inbox, under
+the same rule that a delivery already selected never does. A spawned `agy`
+conversation keeps its native owner route.
+
 ## Owner-operated bots
 
 `CloudAccess::attest_owner_input` is an internal account-adapter boundary,

@@ -154,6 +154,16 @@ fn settings_install_and_remove_preserves_other_hooks() {
         .unwrap(),
     )
     .unwrap();
+    let global = config.config_dir.join("config.json");
+    std::fs::write(
+        &global,
+        serde_json::to_vec_pretty(&json!({
+            "theme": "dark",
+            "sidecars": {"user-sidecar": {"enabled": true}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let settings = AntigravitySettings::new(&config, helper_at("agent-relay-probe"));
     if !proof::SUPPORTED {
         assert!(settings.set_enabled(true).is_err());
@@ -166,12 +176,101 @@ fn settings_install_and_remove_preserves_other_hooks() {
         serde_json::from_slice(&std::fs::read(config.hooks_file()).unwrap()).unwrap();
     assert!(doc.get("user-linter").is_some());
     assert!(doc.get("agent-relay").is_some());
+    let sidecar = config
+        .config_dir
+        .join("sidecars/agent-relay-wake/sidecar.json");
+    let entry: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+    assert_eq!(entry["args"], json!(["antigravity-sidecar"]));
+    let global_doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&global).unwrap()).unwrap();
+    assert_eq!(global_doc["sidecars"]["agent-relay-wake"]["enabled"], true);
+    assert_eq!(global_doc["sidecars"]["user-sidecar"]["enabled"], true);
     settings.set_enabled(false).unwrap();
     assert!(!settings.enabled());
     let doc: serde_json::Value =
         serde_json::from_slice(&std::fs::read(config.hooks_file()).unwrap()).unwrap();
     assert!(doc.get("user-linter").is_some());
     assert!(doc.get("agent-relay").is_none());
+    assert!(!sidecar.exists());
+    let global_doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&global).unwrap()).unwrap();
+    assert!(global_doc["sidecars"].get("agent-relay-wake").is_none());
+    assert_eq!(global_doc["sidecars"]["user-sidecar"]["enabled"], true);
+}
+
+#[test]
+fn profile_sidecar_targets_its_own_core_and_refresh_respects_off() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let config = AntigravityConfig::from_env(&|_| None, home.path());
+    config.set_build(crate::relay::outbound::Build::Profile("-wakeqa".into()));
+    let settings = AntigravitySettings::new(&config, helper_at("agent-relay-probe"));
+    settings.set_enabled(true).unwrap();
+    assert!(settings.enabled());
+    for event in ["start", "pre", "post", "stop"] {
+        let command = super::settings::installed_command(&config, event).unwrap();
+        assert!(command.ends_with(&format!(
+            "antigravity-hook --event {event} --profile=-wakeqa"
+        )));
+    }
+    let definition = config
+        .config_dir
+        .join("sidecars/agent-relay-wake/sidecar.json");
+    let entry: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&definition).unwrap()).unwrap();
+    assert_eq!(
+        entry["args"],
+        json!(["antigravity-sidecar", "--profile=-wakeqa"])
+    );
+    let global = config.config_dir.join("config.json");
+    let mut root: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&global).unwrap()).unwrap();
+    root["sidecars"]["agent-relay-wake"]["enabled"] = json!(false);
+    root["theme"] = json!("dark");
+    std::fs::write(&global, serde_json::to_vec(&root).unwrap()).unwrap();
+    settings.refresh().unwrap();
+    let after: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&global).unwrap()).unwrap();
+    assert_eq!(after, root);
+    assert!(!settings.wake_enabled());
+}
+
+#[test]
+fn broken_sidecar_config_does_not_block_hook_disable() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let config = AntigravityConfig::from_env(&|_| None, home.path());
+    let settings = AntigravitySettings::new(&config, helper_at("agent-relay-probe"));
+    settings.set_enabled(true).unwrap();
+    let global = config.config_dir.join("config.json");
+    std::fs::write(&global, b"not json").unwrap();
+    assert!(settings.set_enabled(false).is_err());
+    assert!(!settings.enabled());
+}
+
+#[test]
+fn failed_sidecar_setup_rolls_back_only_a_new_hook() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let config = AntigravityConfig::from_env(&|_| None, home.path());
+    let settings = AntigravitySettings::new(&config, helper_at("agent-relay-probe"));
+    std::fs::create_dir_all(&config.config_dir).unwrap();
+    std::fs::write(config.config_dir.join("config.json"), b"not json").unwrap();
+    assert!(settings.set_enabled(true).is_err());
+    assert!(!settings.enabled());
+
+    std::fs::write(config.config_dir.join("config.json"), b"{}").unwrap();
+    settings.set_enabled(true).unwrap();
+    std::fs::write(config.config_dir.join("config.json"), b"not json").unwrap();
+    assert!(settings.set_enabled(true).is_err());
+    assert!(settings.enabled());
 }
 
 #[test]
@@ -541,6 +640,127 @@ fn an_idle_desktop_chat_held_only_by_its_presence_lock_still_takes_stop_messages
         .as_str()
         .unwrap()
         .contains("Hello while idle"));
+}
+
+#[test]
+fn the_owned_sidecar_nudges_only_an_idle_chat_with_an_offered_message() {
+    if !proof::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, runtime) = setup_fake_antigravity(home.path(), &[]);
+    let db = config.conversations().join(format!("{SID_A}.db"));
+    std::fs::write(&db, b"sqlite").unwrap();
+    let presence = config.presence_of(Host::Desktop).unwrap();
+    std::fs::create_dir_all(&presence).unwrap();
+    let lock = presence.join(format!("{SID_A}.lock"));
+    std::fs::write(&lock, b"").unwrap();
+    let mut host = table.process_record(runtime).unwrap();
+    host.opened_files = Some(vec![OpenedFile {
+        birth_ns: crate::relay::process::file_birth_ns(&lock),
+        path: lock,
+    }]);
+    table.insert(runtime, host.clone());
+
+    let helper = home.path().join("agent-relay-probe");
+    std::fs::write(&helper, b"bin").unwrap();
+    AntigravitySettings::new(&config, helper.clone())
+        .set_enabled(true)
+        .unwrap();
+    table
+        .trusted_relay_helpers
+        .lock()
+        .unwrap()
+        .insert(helper.clone());
+    table.insert(
+        210,
+        FakeProcess {
+            parent: runtime,
+            uid: 501,
+            start: 70,
+            executable: Some(helper),
+            arguments: vec!["agent-relay-probe".into(), "antigravity-sidecar".into()],
+            ..Default::default()
+        },
+    );
+    let binding = "agent-1:100";
+    assert!(matches!(
+        send(&config, &table, 501, SID_A, binding, "msg-1", "Hello"),
+        crate::relay::inject::InjectOutcome::Waiting(_)
+    ));
+    let allowed = |sid: &str, thread: &str| sid == SID_A && thread == binding;
+    let sidecar_config = config.config_dir.join("config.json");
+    std::fs::write(
+        &sidecar_config,
+        r#"{"sidecars":{"agent-relay-wake":{"enabled":false}}}"#,
+    )
+    .unwrap();
+    assert!(wake_candidate(&config, &table, 501, 210, &allowed, &|| true).is_none());
+    AntigravitySettings::new(&config, home.path().join("agent-relay-probe"))
+        .set_enabled(true)
+        .unwrap();
+    assert!(wake_candidate(&config, &table, 501, 210, &|_, _| false, &|| true).is_none());
+    assert!(wake_candidate(&config, &table, 501, 210, &allowed, &|| false).is_none());
+    assert!(wake_candidate(&config, &table, 501, 210, &allowed, &|| true).is_some());
+    assert!(wake_candidate(&config, &table, 501, 210, &allowed, &|| true).is_none());
+
+    let launcher = hook_launcher(proof::PLATFORM, &config, &table, runtime, "stop");
+    table.insert(
+        211,
+        FakeProcess {
+            parent: launcher,
+            uid: 501,
+            start: 71,
+            executable: Some(home.path().join("agent-relay-probe")),
+            arguments: vec![
+                "agent-relay-probe".into(),
+                "antigravity-hook".into(),
+                "--event".into(),
+                "stop".into(),
+            ],
+            cwd: Some(config.config_dir.clone()),
+            ..Default::default()
+        },
+    );
+    let answer = hook_answer(
+        &config,
+        &table,
+        501,
+        211,
+        &json!({
+            "conversationId": SID_A,
+            "relayEvent": "stop",
+            "terminationReason": "NO_TOOL_CALL",
+            "relayBinding": binding,
+            "cwd": "/work/relay",
+        }),
+        &|| true,
+    )
+    .unwrap();
+    assert_eq!(answer["decision"], "continue");
+    assert!(answer["reason"].as_str().unwrap().contains("Hello"));
+    assert!(config.inbox.pending_offers().is_empty());
+
+    // While the desktop holds the database open for a running turn, its
+    // lifecycle hook takes the message; a sidecar must not start another.
+    host.opened_files.as_mut().unwrap().push(OpenedFile {
+        birth_ns: crate::relay::process::file_birth_ns(&db),
+        path: db,
+    });
+    table.insert(runtime, host);
+    assert!(matches!(
+        send(
+            &config,
+            &table,
+            501,
+            SID_A,
+            binding,
+            "msg-2",
+            "Another message"
+        ),
+        crate::relay::inject::InjectOutcome::Waiting(_)
+    ));
+    assert!(wake_candidate(&config, &table, 501, 210, &allowed, &|| true).is_none());
 }
 
 /// A Relay Connect message for an Antigravity conversation is offered on the

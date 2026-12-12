@@ -201,6 +201,7 @@ pub fn plugins_with_options(
     // Agent Relay's Antigravity hooks in ~/.gemini/config/hooks.json hand
     // staged messages to the session at its next tool call or turn end. An
     // installed copy is brought up to date off the start path in production.
+    local.antigravity.set_build(build.clone());
     let antigravity_settings = Arc::new(crate::relay::antigravity::AntigravitySettings::new(
         &local.antigravity,
         std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-relay-node")),
