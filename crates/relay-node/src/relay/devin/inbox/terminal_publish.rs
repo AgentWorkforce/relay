@@ -40,6 +40,8 @@ pub(super) fn publish_using(
     #[cfg(test)]
     test_sync::io_event("veto-before-publish")?;
     verify_current(path, held, expected)?;
+    #[cfg(test)]
+    test_sync::io_event("veto-after-verify")?;
     // NamedTempFile::persist atomically replaces on Unix and Windows. The
     // journal serializes conforming writers; the identity check above is not
     // a kernel CAS against a nonconforming external path mutation.

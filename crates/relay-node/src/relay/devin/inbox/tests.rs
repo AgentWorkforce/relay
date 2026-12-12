@@ -2054,3 +2054,6 @@ fn ordinary_terminal_recovery_never_cleans_uncertain_or_invalid_receipts() {
 
 #[path = "batched_cleanup_tests.rs"]
 mod batched_cleanup_tests;
+
+#[path = "writer_audit_tests.rs"]
+mod writer_audit_tests;

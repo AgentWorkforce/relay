@@ -35,7 +35,7 @@ impl ClaimWorker {
                     inbox::test_sync::set_journal(move |acquired| {
                         if !acquired && first {
                             first = false;
-                            waiting.send(()).unwrap();
+                            let _ = waiting.send(());
                             resume.recv_timeout(WAIT).unwrap();
                         }
                     });
@@ -43,7 +43,7 @@ impl ClaimWorker {
                 #[cfg(unix)]
                 Boundary::ClaimResult => inbox::test_sync::set_io_event(move |event| {
                     if event == "claim-result" {
-                        waiting.send(()).unwrap();
+                        let _ = waiting.send(());
                         resume.recv_timeout(WAIT).unwrap();
                     }
                     Ok(())
@@ -120,4 +120,48 @@ fn an_early_claim_exit_disconnects_readiness_and_the_owned_worker_is_joined() {
         Err(mpsc::RecvTimeoutError::Disconnected)
     );
     assert!(worker.finish().unwrap().is_none());
+}
+
+fn assert_drop_before_boundary_does_not_panic(boundary: Boundary) {
+    let root = tempfile::tempdir().unwrap();
+    let core = fixture(root.path());
+    let r = registration();
+    register(&core, &r);
+    offer(&core, &r, "one", "original body");
+    // reserve_origin takes this mutex before either actual boundary. Holding
+    // it guarantees owner cancellation precedes notification, independently
+    // of whether the new thread has started running yet.
+    let blocked = core.delivery.lock().unwrap();
+    let mut worker = ClaimWorker::spawn(
+        core.clone(),
+        r,
+        "original body".into(),
+        test_consumer("own"),
+        boundary,
+    );
+    let owned = worker.handle.take().unwrap();
+    drop(worker); // Drops readiness receiver and queues the release signal.
+    drop(blocked);
+    let deadline = Instant::now() + WAIT;
+    while !owned.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(owned.is_finished(), "cancelled owned worker did not finish");
+    let claim = owned
+        .join()
+        .expect("owner cancellation must not panic the worker")
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.text, "original body");
+}
+
+#[test]
+fn dropping_the_owner_before_the_journal_boundary_does_not_panic_the_worker() {
+    assert_drop_before_boundary_does_not_panic(Boundary::Journal);
+}
+
+#[cfg(unix)]
+#[test]
+fn dropping_the_owner_before_the_claim_result_boundary_does_not_panic_the_worker() {
+    assert_drop_before_boundary_does_not_panic(Boundary::ClaimResult);
 }
