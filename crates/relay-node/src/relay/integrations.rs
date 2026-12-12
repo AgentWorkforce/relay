@@ -162,7 +162,7 @@ impl Relayfile {
                     // recognized.
                     let mut bytes = Vec::new();
                     let read = std::io::Read::read_to_end(
-                        &mut std::io::Read::take(response.into_reader(), RELAYFILE_ERROR_BODY),
+                        &mut std::io::Read::take(response.into_reader(), RELAYFILE_ERROR_BODY + 1),
                         &mut bytes,
                     );
                     // Access's 403 page names what to set, not a relayfile error.
@@ -176,9 +176,10 @@ impl Relayfile {
                         crate::relay::cf_access::report_block(&url);
                         return Err(failed(crate::relay::cf_access::blocked_message(&url)));
                     }
-                    // An answer cut off part way says nothing definite:
+                    // An answer cut off part way, or larger than the cap (one
+                    // byte past it is read to tell), says nothing definite:
                     // retryable, so cleanup keeps what it could not remove.
-                    if read.is_err() {
+                    if read.is_err() || bytes.len() as u64 > RELAYFILE_ERROR_BODY {
                         return Err(failed("relayfile could not be reached."));
                     }
                     let body = String::from_utf8_lossy(&bytes);
