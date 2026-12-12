@@ -14,6 +14,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `agent-relay-node`: setting only one of the Cloudflare Access id and secret stops the core at startup with an error naming the variable, and so does an invalid `AGENT_RELAY_CF_ACCESS_ORIGINS` entry when a token is configured.
 - `agent-relay-node`: when Cloudflare Access refuses the core, the error says it was blocked by Cloudflare Access and names the setting to check, instead of a generic connection failure.
 
+### Changed
+
+- `agent-relay cloud connect`: sandbox provider login starts a login shell, so the sandbox profile (including its nvm `PATH`) loads, and prefers `mlkem768x25519-sha256`. This session does not reuse a multiplexed SSH connection, so that key exchange is negotiated here.
+- `agent-relay cloud connect`: sandbox-backed provider login is refused before a sandbox is requested when OpenSSH is unavailable or does not offer `mlkem768x25519-sha256`. The local Daytona login does not use OpenSSH.
+- `agent-relay cloud connect`: the local SSH agent is not forwarded into the sandbox.
+- `agent-relay cloud connect`: host-key checking stays disabled for ephemeral sandbox hosts (`StrictHostKeyChecking=no`).
+- `agent-relay cloud connect`: login still completes when a Daytona sandbox resolves `localhost` to `::1`, because the OAuth callback is forwarded to `127.0.0.1`.
+- `agent-relay cloud connect`: an SSH banner such as "Last successful login" is not treated as the provider signing in. "Login was successful" still is.
+- `agent-relay cloud connect`: the sandbox password is protected from other Windows users during provider login.
+- `agent-relay cloud connect`: provider login still recognizes the provider's success text when this build cannot open a local terminal. The window size is not forwarded in that case.
+- `agent-relay cloud connect`: a provider success message is recognized even when the SSH session closes immediately afterward.
+- `agent-relay cloud connect`: installing on Linux does not require a compiler.
+- `agent-relay cloud connect`: provider login ignores success-like text printed before the provider starts.
+- `agent-relay cloud connect`: after the provider signs in, Escape or Ctrl+C leaves the session. Arrow keys are typed into the provider.
+- `agent-relay cloud connect`: a finished provider login is not then reported as a timeout.
+- `agent-relay cloud connect`: the OAuth callback is reachable only from this computer.
+- `agent-relay cloud connect`: a rejected request to mark the sandbox session failed is reported, and the original SSH error is still the one raised.
+
 ### Fixed
 
 - `agent-relay-node`: Devin messages remain queued when a managed connection confirms it did not send them, so a foreground change does not discard them.

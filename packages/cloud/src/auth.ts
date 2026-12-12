@@ -918,6 +918,13 @@ export async function authorizedApiFetch(
     env?: NodeJS.ProcessEnv;
     /** Validate every host before a bearer-authenticated request uses it. */
     validateApiUrl?: (apiUrl: string) => void;
+    /**
+     * After interactive login only, retry with a new timeout of this many
+     * milliseconds. Omitted, the retry keeps the caller's signal, including
+     * no deadline when the caller passed none. The first POST and the token
+     * refresh are not affected.
+     */
+    retryAfterLoginTimeoutMs?: number;
   } = {}
 ): Promise<{ response: Response; auth: StoredAuth }> {
   let activeAuth = auth;
@@ -930,6 +937,7 @@ export async function authorizedApiFetch(
   }
 
   let refreshableAuth: StoredAuth = activeAuth;
+  let signedInInteractively = false;
   try {
     refreshableAuth = await refreshStoredAuth(refreshableAuth, {
       force: true,
@@ -964,9 +972,20 @@ export async function authorizedApiFetch(
       env: options.env,
       validateApiUrl: options.validateApiUrl,
     });
+    signedInInteractively = true;
   }
 
   options.validateApiUrl?.(activeAuth.apiUrl);
-  response = await apiFetch(activeAuth.apiUrl, activeAuth.accessToken, requestPath, policyInit);
+  // Only a caller that asked for a post-login budget gets a new signal.
+  // Sandbox creation passes none, and provisioning can outlast a refresh budget.
+  const retryBudget = options.retryAfterLoginTimeoutMs;
+  const retryInit: RequestInit =
+    signedInInteractively &&
+    typeof retryBudget === 'number' &&
+    Number.isFinite(retryBudget) &&
+    retryBudget > 0
+      ? { ...policyInit, signal: AbortSignal.timeout(retryBudget) }
+      : policyInit;
+  response = await apiFetch(activeAuth.apiUrl, activeAuth.accessToken, requestPath, retryInit);
   return { response, auth: activeAuth };
 }
