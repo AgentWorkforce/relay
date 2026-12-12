@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `agent-relay-node`: setting only one of the Cloudflare Access id and secret stops the core at startup with an error naming the variable, and so does an invalid `AGENT_RELAY_CF_ACCESS_ORIGINS` entry when a token is configured.
 - `agent-relay-node`: when Cloudflare Access refuses the core, the error says it was blocked by Cloudflare Access and names the setting to check, instead of a generic connection failure.
 
+### Changed
+
+- Existing Antigravity sessions require Cloud to verify the sender and recipient belong to the same person before delivering a Relay message.
+- `relay init` now explains that users are responsible for their agents’ actions and that Relay content delivered through Antigravity goes to Google.
+
 ### Fixed
 
 - `agent-relay-node`: Devin messages remain queued when a managed connection confirms it did not send them, so a foreground change does not discard them.

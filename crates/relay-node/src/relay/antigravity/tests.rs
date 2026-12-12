@@ -405,7 +405,7 @@ fn hook_delivery_claims_offers_and_settles_from_transcript() {
     let outcome = send(&config, &table, 501, SID_A, binding, "msg-42", &text);
     assert!(matches!(
         outcome,
-        crate::relay::inject::InjectOutcome::Waiting(_)
+        crate::relay::inject::InjectOutcome::WaitingForTurn(_)
     ));
     let payload = json!({
         "conversationId": SID_A,
@@ -443,6 +443,72 @@ fn hook_delivery_claims_offers_and_settles_from_transcript() {
     assert_eq!(
         final_answer(&config, SID_A, &msg_ref).as_deref(),
         Some("Got it, handled.")
+    );
+}
+
+#[test]
+fn ownership_withdrawal_removes_only_unclaimed_offers() {
+    use crate::relay::codex::turn_hook::HookEvent;
+    use crate::relay::inject::InjectOutcome;
+
+    let home = tempfile::tempdir().unwrap();
+    let config = AntigravityConfig::from_env(&|_| None, home.path());
+    config.prepare().unwrap();
+    let thread = format!("{SID_A}:agent-1:100");
+    let msg_ref = crate::relay::delivery::policy::MessageRef::of("claimed");
+    let text = format!("[via Agent Relay ref {msg_ref}]\nSynthetic message");
+
+    config
+        .inbox
+        .offer(&thread, &format!("{SID_A}:offered"), &text)
+        .unwrap();
+    assert!(matches!(
+        withdraw(&config, SID_A, "offered"),
+        InjectOutcome::Refused(_)
+    ));
+    assert_eq!(config.inbox.answer(&thread, HookEvent::Stop), json!({}));
+
+    config
+        .inbox
+        .offer(&thread, &format!("{SID_A}:write-failed"), &text)
+        .unwrap();
+    config.inbox.fail_journal_writes(true);
+    assert!(matches!(
+        withdraw(&config, SID_A, "write-failed"),
+        InjectOutcome::WaitingForTurn(_)
+    ));
+    config.inbox.fail_journal_writes(false);
+    assert_eq!(config.inbox.answer(&thread, HookEvent::Stop), json!({}));
+    assert!(matches!(
+        withdraw(&config, SID_A, "write-failed"),
+        InjectOutcome::Refused(_)
+    ));
+
+    config
+        .inbox
+        .offer(&thread, &format!("{SID_A}:claimed"), &text)
+        .unwrap();
+    assert_ne!(config.inbox.answer(&thread, HookEvent::Stop), json!({}));
+    assert!(matches!(
+        withdraw(&config, SID_A, "claimed"),
+        InjectOutcome::Accepted(_)
+    ));
+    let logs = config.brain().join(SID_A).join(".system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(
+        logs.join("transcript_full.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "step_index":0, "source":"SYSTEM", "type":"SYSTEM_MESSAGE",
+                "status":"DONE", "content":text
+            })
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        withdraw(&config, SID_A, "claimed"),
+        InjectOutcome::Delivered
     );
 }
 
@@ -632,7 +698,7 @@ fn an_idle_desktop_chat_held_only_by_its_presence_lock_still_takes_stop_messages
     let text = "[via Agent Relay ref r1]\nHello while idle";
     assert!(matches!(
         send(&config, &table, 501, SID_A, binding, "msg-idle", text),
-        crate::relay::inject::InjectOutcome::Waiting(_)
+        crate::relay::inject::InjectOutcome::WaitingForTurn(_)
     ));
     let answer = hook_answer(&config, &table, 501, 200, &payload, &|| true).unwrap();
     assert_eq!(answer["decision"], "continue");
@@ -3275,7 +3341,7 @@ fn agy_hooks_deliver_at_the_waiting_stop_and_settle_from_the_cli_transcript() {
     let text = format!("[via Agent Relay ref {msg_ref}]\nHello, agy");
     assert!(matches!(
         send(&config, &table, 501, SID_A, binding, "msg-77", &text),
-        crate::relay::inject::InjectOutcome::Waiting(_)
+        crate::relay::inject::InjectOutcome::WaitingForTurn(_)
     ));
     let transcript = config
         .brain_of(Host::Cli)

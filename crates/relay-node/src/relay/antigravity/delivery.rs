@@ -21,18 +21,11 @@ pub fn send(
     message_id: &str,
     text: &str,
 ) -> InjectOutcome {
-    offer(config, table, uid, sid, binding, message_id, text, false).unwrap_or_else(|| {
-        InjectOutcome::Waiting(
-            "Waiting for this Antigravity conversation's next invocation or waiting stop hook."
-                .into(),
-        )
-    })
+    offer(config, table, uid, sid, binding, message_id, text, false)
 }
 
 /// A Relay Connect message for `sid`: offered to its hooks on the
-/// conversation's Connect thread. Once offered it is accepted, waiting for
-/// the conversation's next hook (`WaitingForTurn`), and later passes observe
-/// it here until the hook's handover is recorded in its transcript.
+/// conversation's Connect thread and observed until the handover is recorded.
 pub fn send_connect(
     config: &AntigravityConfig,
     table: &dyn ProcessTable,
@@ -51,18 +44,11 @@ pub fn send_connect(
         text,
         true,
     )
-    .unwrap_or_else(|| {
-        InjectOutcome::WaitingForTurn(
-            "Waiting for this Antigravity conversation's next invocation or waiting stop hook."
-                .into(),
-        )
-    })
 }
 
-/// The outcome of offering `message_id` to `sid`'s hooks on `binding`'s
-/// thread, or `None` once it is offered and waits for a hook. With
-/// `first_text`, the offer keeps the text it was first made with, until a
-/// hook takes it or its claim's lifetime ends (`TurnInbox::offer_kept`).
+/// Observes an existing claim or offers the message to the next hook. With
+/// `first_text`, retries keep the initial text until the claim expires or
+/// the hook takes it.
 #[allow(clippy::too_many_arguments)]
 fn offer(
     config: &AntigravityConfig,
@@ -73,31 +59,85 @@ fn offer(
     message_id: &str,
     text: &str,
     first_text: bool,
-) -> Option<InjectOutcome> {
+) -> InjectOutcome {
     if !super::proof::SUPPORTED {
-        return Some(InjectOutcome::Refused(super::proof::UNSUPPORTED.into()));
+        return InjectOutcome::Refused(super::proof::UNSUPPORTED.into());
     }
     if !crate::relay::store::is_uuid(sid) {
-        return Some(InjectOutcome::Refused(
-            "Invalid Antigravity conversation id.".into(),
-        ));
+        return InjectOutcome::Refused("Invalid Antigravity conversation id.".into());
     }
     let thread = format!("{sid}:{binding}");
     let claim_id = format!("{sid}:{message_id}");
     if config.prepare().is_err() {
-        return Some(InjectOutcome::Retry(
+        return InjectOutcome::Retry(
             "Could not open the Antigravity delivery state directory.".into(),
-        ));
+        );
     }
-    // An input claim (`claim_input`) whose release was not recorded is
-    // finished first, so a message never written to agy's input is not
-    // taken for one that may have been.
+    // Finish a pending input release before interpreting its claim. The
+    // previous attempt may have proved it never wrote to agy's input.
     if finish_input_release(config, &claim_id).is_err() {
-        return Some(InjectOutcome::Retry(
-            "Could not record the Antigravity delivery claim.".into(),
-        ));
+        return InjectOutcome::Retry("Could not record the Antigravity delivery claim.".into());
     }
-    match config.inbox.claimed(&claim_id) {
+    if let Some(outcome) = receipt(config, sid, message_id, config.inbox.claimed(&claim_id)) {
+        return outcome;
+    }
+    if !config.enabled() {
+        return InjectOutcome::Waiting(
+            "Enable Antigravity hooks in ~/.gemini/config/hooks.json to receive Agent Relay messages."
+                .into(),
+        );
+    }
+    if sessions::session(config, table, uid, sid).is_none() {
+        return InjectOutcome::Waiting(
+            "That Antigravity conversation is not open in a live Antigravity runtime.".into(),
+        );
+    }
+    let offered = if first_text {
+        config.inbox.offer_kept(&thread, &claim_id, text)
+    } else {
+        config.inbox.offer(&thread, &claim_id, text)
+    };
+    if offered.is_err() {
+        return InjectOutcome::Retry("Could not record the Antigravity delivery offer.".into());
+    }
+    InjectOutcome::WaitingForTurn(
+        "Waiting for this Antigravity conversation's next invocation or waiting stop hook.".into(),
+    )
+}
+
+/// Takes back an unclaimed offer or reports what an existing claim proves.
+pub(crate) fn withdraw(config: &AntigravityConfig, sid: &str, message_id: &str) -> InjectOutcome {
+    if !crate::relay::store::is_uuid(sid) {
+        return InjectOutcome::Refused("Invalid Antigravity conversation id.".into());
+    }
+    let claim_id = format!("{sid}:{message_id}");
+    let mut claim = config.inbox.revoke_offer(&claim_id);
+    if claim == Claimed::Elsewhere {
+        // An input attempt may have proved it never wrote the turn. Keep
+        // waiting if that release is still pending, rather than settle it
+        // as an uncertain handoff.
+        claim = if finish_input_release(config, &claim_id).is_ok() {
+            config.inbox.revoke_offer(&claim_id)
+        } else {
+            Claimed::Unknown
+        };
+    }
+    if claim == Claimed::Unknown {
+        return InjectOutcome::WaitingForTurn(
+            "Could not confirm withdrawal of the Antigravity delivery offer.".into(),
+        );
+    }
+    receipt(config, sid, message_id, claim)
+        .unwrap_or_else(|| InjectOutcome::Refused(super::ownership::REFUSAL.into()))
+}
+
+fn receipt(
+    config: &AntigravityConfig,
+    sid: &str,
+    message_id: &str,
+    claim: Claimed,
+) -> Option<InjectOutcome> {
+    match claim {
         Claimed::Hook { at_ms } => {
             if recorded(config, sid, message_id) {
                 return Some(InjectOutcome::Delivered);
@@ -107,48 +147,17 @@ fn offer(
                     "Antigravity is accepting the hook message.".into(),
                 ));
             }
-            return Some(InjectOutcome::InDoubt(
+            Some(InjectOutcome::InDoubt(
                 "The Antigravity hook claimed this message, but transcript acceptance is unconfirmed; it will not be submitted again."
                     .into(),
-            ));
+            ))
         }
-        Claimed::Unknown | Claimed::Elsewhere => {
-            return Some(InjectOutcome::InDoubt(
-                "The Antigravity delivery claim is unavailable or belongs to another route.".into(),
-            ));
-        }
-        Claimed::Free if recorded(config, sid, message_id) => {
-            return Some(InjectOutcome::Delivered)
-        }
-        _ => {}
+        Claimed::Unknown | Claimed::Elsewhere => Some(InjectOutcome::InDoubt(
+            "The Antigravity delivery claim is unavailable or belongs to another route.".into(),
+        )),
+        Claimed::Free if recorded(config, sid, message_id) => Some(InjectOutcome::Delivered),
+        _ => None,
     }
-    if !config.enabled() {
-        return Some(InjectOutcome::Waiting(
-            "Enable Antigravity hooks in ~/.gemini/config/hooks.json to receive Agent Relay messages."
-                .into(),
-        ));
-    }
-    if sessions::session(config, table, uid, sid).is_none() {
-        return Some(InjectOutcome::Waiting(
-            "That Antigravity conversation is not open in a live Antigravity runtime.".into(),
-        ));
-    }
-    if config
-        .prepare()
-        .and_then(|()| {
-            if first_text {
-                config.inbox.offer_kept(&thread, &claim_id, text)
-            } else {
-                config.inbox.offer(&thread, &claim_id, text)
-            }
-        })
-        .is_err()
-    {
-        return Some(InjectOutcome::Retry(
-            "Could not record the Antigravity delivery offer.".into(),
-        ));
-    }
-    None
 }
 
 /// A message of a conversation claimed for the conversation's own input (a
@@ -238,6 +247,69 @@ mod tests {
 
     fn open(home: &std::path::Path) -> AntigravityConfig {
         AntigravityConfig::from_env(&|_| None, home)
+    }
+
+    #[test]
+    fn withdrawing_a_registered_message_preserves_the_connect_offer() {
+        let home = tempfile::tempdir().unwrap();
+        let config = open(home.path());
+        config.prepare().unwrap();
+        let registered_thread = format!("{SID}:agent-1:100");
+        let connect_thread = format!("{SID}:{CONNECT_BINDING}");
+        config
+            .inbox
+            .offer(&registered_thread, &format!("{SID}:registered"), "Relay")
+            .unwrap();
+        config
+            .inbox
+            .offer_kept(&connect_thread, &format!("{SID}:room"), "Connect")
+            .unwrap();
+        assert!(matches!(
+            withdraw(&config, SID, "registered"),
+            InjectOutcome::Refused(_)
+        ));
+        assert!(!config.inbox.has_offered(&registered_thread));
+        assert!(config.inbox.has_offered(&connect_thread));
+    }
+
+    #[test]
+    fn withdrawal_finishes_an_unrecorded_agy_input_release_and_keeps_other_offers() {
+        let home = tempfile::tempdir().unwrap();
+        let config = open(home.path());
+        let claim = claim_input(&config, SID, "m1").unwrap();
+        let thread = format!("{SID}:binding");
+        config
+            .inbox
+            .offer(&thread, &format!("{SID}:m2"), "another pending message")
+            .unwrap();
+        config.inbox.fail_journal_writes(true);
+        release_input(&config, claim);
+        assert!(matches!(
+            withdraw(&config, SID, "m1"),
+            InjectOutcome::WaitingForTurn(_)
+        ));
+        config.inbox.fail_journal_writes(false);
+        assert!(matches!(
+            withdraw(&config, SID, "m1"),
+            InjectOutcome::Refused(_)
+        ));
+        assert_eq!(config.inbox.claimed(&format!("{SID}:m1")), Claimed::Free);
+        assert!(config.inbox.has_offered(&thread));
+    }
+
+    #[test]
+    fn withdrawal_preserves_an_agy_input_claim_with_unknown_handoff() {
+        let home = tempfile::tempdir().unwrap();
+        let config = open(home.path());
+        let _claim = claim_input(&config, SID, "m1").unwrap();
+        assert!(matches!(
+            withdraw(&config, SID, "m1"),
+            InjectOutcome::InDoubt(_)
+        ));
+        assert_eq!(
+            claim_input(&config, SID, "m1").err(),
+            Some(InputTaken::Claimed)
+        );
     }
 
     #[test]

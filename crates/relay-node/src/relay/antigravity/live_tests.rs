@@ -372,7 +372,7 @@ fn a_print_mode_agy_turn_receives_a_relay_message_through_its_stop_hook() {
             "live-msg-1",
             &text
         ),
-        crate::relay::inject::InjectOutcome::Waiting(_)
+        crate::relay::inject::InjectOutcome::WaitingForTurn(_)
     ));
     let answer = hook_answer(
         &live.config,
@@ -508,7 +508,7 @@ fn a_long_lived_headless_agy_chat_takes_a_message_while_idle_and_goes_offline_on
             "live-msg-2",
             &text
         ),
-        crate::relay::inject::InjectOutcome::Waiting(_)
+        crate::relay::inject::InjectOutcome::WaitingForTurn(_)
     ));
     let answer = hook_answer(&live.config, &live.table, live.uid, hook, &payload, &|| {
         true
