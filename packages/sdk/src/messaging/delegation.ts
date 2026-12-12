@@ -378,12 +378,11 @@ export type RelayRedeemResult =
   | { ok: false; reason: string; unmet?: unknown[] };
 
 /**
- * Control, line-separator and invisible format characters: the set the
- * node's `is_control_or_newline` refuses, so both drop the same claims.
+ * Control characters, line and paragraph separators, and every Unicode
+ * format character (`Cf`, such as U+061C or a tag character): the set the
+ * node's approver claim check refuses, so both drop the same claims.
  */
-// eslint-disable-next-line no-control-regex
-const INVISIBLE_OR_CONTROL =
-  /[\u0000-\u001f\u007f-\u009f\u00ad\u2028\u2029\ufeff\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]/u;
+const INVISIBLE_OR_CONTROL = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
 
 /**
  * Whether `text` has at most `max` code points, without materializing them:

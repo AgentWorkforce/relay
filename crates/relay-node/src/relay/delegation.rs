@@ -863,9 +863,9 @@ impl Redeemed {
 /// approver counts (the approval rules require it, with
 /// `granted_by_standing: "code_owner"`), so a malformed claim is dropped
 /// whole, never repaired: a missing or empty id, a field that is not a
-/// string of at most 256 characters, a control, line-separator or invisible
-/// format character (as [`is_control_or_newline`]), or a standing other than
-/// `code_owner` or `none`.
+/// string of at most 256 characters, a control or line-separator character
+/// ([`is_control_or_newline`]) or any Unicode format character
+/// ([`is_format_char`]), or a standing other than `code_owner` or `none`.
 /// An absent standing stays absent; it is not a code owner's OK.
 pub(crate) fn approver_claim(answer: &Value) -> Option<Value> {
     let claim = answer.get("approver")?.as_object()?;
@@ -876,7 +876,9 @@ pub(crate) fn approver_claim(answer: &Value) -> Option<Value> {
             .filter(|value| {
                 !value.is_empty()
                     && value.chars().nth(256).is_none()
-                    && !value.chars().any(is_control_or_newline)
+                    && !value
+                        .chars()
+                        .any(|c| is_control_or_newline(c) || is_format_char(c))
             })
             .map(str::to_string)
     };
@@ -895,6 +897,21 @@ pub(crate) fn approver_claim(answer: &Value) -> Option<Value> {
         Some(_) => return None,
     }
     Some(Value::Object(rebuilt))
+}
+
+/// Whether `c` is a Unicode format character (general category `Cf`; the same
+/// set in Unicode 16 and 17), such as U+061C ARABIC LETTER MARK or a tag
+/// character. [`is_control_or_newline`] covers only some of them, and
+/// `char::is_control` none, so an approver claim checks the whole category, as
+/// the SDK does with `\p{Cf}`.
+fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{AD}' | '\u{600}'..='\u{605}' | '\u{61C}' | '\u{6DD}' | '\u{70F}'
+        | '\u{890}'..='\u{891}' | '\u{8E2}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}'
+        | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{110BD}' | '\u{110CD}'
+        | '\u{13430}'..='\u{1343F}' | '\u{1BCA0}'..='\u{1BCA3}'
+        | '\u{1D173}'..='\u{1D17A}' | '\u{E0001}' | '\u{E0020}'..='\u{E007F}')
 }
 
 /// An approval id as Cloud issues them: `apv_` and 8 to 64 letters and

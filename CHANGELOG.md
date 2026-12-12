@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `agent-relay-node` and SDK: redeeming an approval from a granted approver (`POST /delegation/redeem`, `approvals.redeem`) now passes on Cloud's `approver` claim (`grant_id`, `agent_id`, `address`, `granted_by`, `granted_by_standing`), so a session can check who approved and whether a code owner granted it. A malformed claim is dropped.
+- `agent-relay-node` and SDK: a session that redeems an approval with `POST /delegation/redeem` or `approvals.redeem` can now see who approved it and whether a code owner granted that approver, from Cloud's `approver` claim. A malformed claim is dropped.
 
 ### Fixed
 

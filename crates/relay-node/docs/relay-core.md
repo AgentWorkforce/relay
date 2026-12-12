@@ -1662,8 +1662,10 @@ the full commit Cloud checked for a pull request: a merge passes exactly
 that commit to GitHub, and does not merge when the redeem names none; and
 `"approver":{grant_id, agent_id, address, granted_by, granted_by_standing?}`
 when the approval came from a granted approver, rebuilt with only those
-fields and dropped whole when any is malformed or the standing is not
-`code_owner` or `none`; an absent standing stays absent) or `{"ok":false,"reason":<Cloud's reason code>}`; with `condition_unmet` it adds `unmet`, the conditions that
+fields and dropped whole, while the redeem still answers `"ok":true`, when
+any field is missing, not a string, empty, over 256 characters, or holds a
+control, line-separator or Unicode format (`Cf`) character, or when the
+standing is not `code_owner` or `none`; an absent standing stays absent) or `{"ok":false,"reason":<Cloud's reason code>}`; with `condition_unmet` it adds `unmet`, the conditions that
 do not hold yet (the approval is not consumed: redeem again later). The
 reason is `unavailable` when Cloud cannot be asked (gate-only, signed out,
 unreachable) and `refused` for a 4xx or a reason that is not a plain code. A
