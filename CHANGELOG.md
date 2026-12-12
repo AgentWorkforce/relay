@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `agent-relay-node` and SDK: a session that redeems an approval with `POST /delegation/redeem` or `approvals.redeem` can now see who approved it and whether a code owner granted that approver, from Cloud's `approver` claim. A malformed claim is left out while the redeem still succeeds, and the approver is then not treated as a code owner.
+
 ### Fixed
 
 - `agent-relay-node`: Devin messages remain queued when a managed connection confirms it did not send them, so a foreground change does not discard them.

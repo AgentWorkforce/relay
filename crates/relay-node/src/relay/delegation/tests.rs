@@ -705,7 +705,8 @@ async fn a_session_redeems_as_its_own_agent() {
         ok,
         Redeemed::Ok {
             consumed: true,
-            checked: None
+            checked: None,
+            approver: None
         }
     );
     assert_eq!(ok.to_value(), json!({"ok": true, "consumed": true}));
@@ -753,6 +754,145 @@ async fn a_session_redeems_as_its_own_agent() {
         .redeem_delegation(&f.registration, &token, "apv_7Q2abcdEF", &action)
         .await;
     assert_eq!(unreachable, Redeemed::refused("unavailable"));
+}
+
+#[tokio::test]
+async fn a_redeem_passes_on_cloud_s_approver_claim() {
+    let f = fixture_with(true);
+    let action = Action {
+        class: "release".into(),
+        target: format!("AgentWorkforce/cloud:land:main:{}", "a".repeat(40)),
+        conditions: Vec::new(),
+        note: None,
+    };
+    let token = Secret::new("at_relay");
+    let claim = json!({"grant_id": "dgr_1", "agent_id": "agent_sender",
+        "address": "sender@host", "granted_by": "user_owner", "granted_by_standing": "code_owner"});
+    *f.cloud.redeem.lock().unwrap() = json!({"ok": true, "consumed": true,
+        "approver": claim.clone(), "extra": "ignored"});
+    let ok = f
+        .core
+        .redeem_delegation(&f.registration, &token, "apv_7Q2abcdEF", &action)
+        .await;
+    assert_eq!(
+        ok.to_value(),
+        json!({"ok": true, "consumed": true, "approver": claim})
+    );
+    // With `checked` too, both are passed on.
+    let sha = "b".repeat(40);
+    *f.cloud.redeem.lock().unwrap() = json!({"ok": true, "consumed": true,
+        "checked": {"head_sha": sha}, "approver": claim.clone()});
+    let both = f
+        .core
+        .redeem_delegation(&f.registration, &token, "apv_7Q2abcdEF", &action)
+        .await;
+    assert_eq!(
+        both.to_value(),
+        json!({"ok": true, "consumed": true, "checked": {"head_sha": sha}, "approver": claim})
+    );
+}
+
+/// Unicode's format characters (`Cf`), the same in Unicode 16 and 17. The SDK
+/// test "matches the node's format-character table" checks this list against
+/// `\p{Cf}`, so the node's table and the SDK cannot drift apart unnoticed.
+const FORMAT_CHAR_RANGES: [(u32, u32); 21] = [
+    (0xAD, 0xAD),
+    (0x600, 0x605),
+    (0x61C, 0x61C),
+    (0x6DD, 0x6DD),
+    (0x70F, 0x70F),
+    (0x890, 0x891),
+    (0x8E2, 0x8E2),
+    (0x180E, 0x180E),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x2064),
+    (0x2066, 0x206F),
+    (0xFEFF, 0xFEFF),
+    (0xFFF9, 0xFFFB),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0001, 0xE0001),
+    (0xE0020, 0xE007F),
+];
+
+#[test]
+fn the_format_character_table_matches_unicode_cf_at_every_boundary() {
+    let listed = |c: u32| {
+        FORMAT_CHAR_RANGES
+            .iter()
+            .any(|&(a, b)| (a..=b).contains(&c))
+    };
+    for &(first, last) in &FORMAT_CHAR_RANGES {
+        for c in [first.saturating_sub(1), first, last, last + 1] {
+            let Some(ch) = char::from_u32(c) else {
+                continue;
+            };
+            assert_eq!(is_format_char(ch), listed(c), "U+{c:04X}");
+        }
+    }
+}
+
+#[test]
+fn an_approver_claim_is_rebuilt_or_dropped_whole() {
+    let full = json!({"grant_id": "dgr_1", "agent_id": "agent_sender", "address": "sender@host",
+        "granted_by": "user_owner", "granted_by_standing": "none", "note": "<b>x</b>"});
+    // Only the known fields are kept.
+    assert_eq!(
+        approver_claim(&json!({"approver": full})),
+        Some(
+            json!({"grant_id": "dgr_1", "agent_id": "agent_sender", "address": "sender@host",
+            "granted_by": "user_owner", "granted_by_standing": "none"})
+        )
+    );
+    // An absent standing stays absent.
+    let unjudged = json!({"grant_id": "dgr_1", "agent_id": "agent_sender",
+        "address": "sender@host", "granted_by": "user_owner"});
+    assert_eq!(
+        approver_claim(&json!({"approver": unjudged})),
+        Some(unjudged.clone())
+    );
+    // Anything malformed drops the whole claim.
+    let mut malformed = Vec::new();
+    for (name, value) in [
+        ("granted_by_standing", json!("owner")),
+        ("granted_by_standing", json!(true)),
+        ("grant_id", json!("")),
+        ("agent_id", json!(7)),
+        ("address", json!("a\nb")),
+        ("address", json!("a\u{2028}b")),
+        ("agent_id", json!("agent\u{202E}x")),
+        ("grant_id", json!("dgr\u{200B}1")),
+        ("agent_id", json!("agent\u{061C}_sender")),
+        ("address", json!("sender\u{180E}@host")),
+        ("granted_by", json!("user\u{FFF9}owner")),
+        ("grant_id", json!("dgr\u{E0041}1")),
+        ("granted_by", json!("x".repeat(257))),
+        ("granted_by", json!("é".repeat(257))),
+        ("granted_by", json!("😀".repeat(257))),
+    ] {
+        let mut claim = unjudged.clone();
+        claim[name] = value;
+        malformed.push(claim);
+    }
+    let mut missing = unjudged.clone();
+    missing.as_object_mut().unwrap().remove("address");
+    malformed.push(missing);
+    malformed.push(json!("dgr_1"));
+    for claim in malformed {
+        assert_eq!(approver_claim(&json!({"approver": claim})), None, "{claim}");
+    }
+    assert_eq!(approver_claim(&json!({"ok": true})), None);
+    // The limit is 256 characters, not bytes: as the SDK counts.
+    let mut wide = unjudged.clone();
+    wide["granted_by"] = json!("😀".repeat(256));
+    assert_eq!(
+        approver_claim(&json!({"approver": wide.clone()})),
+        Some(wide)
+    );
 }
 
 #[test]

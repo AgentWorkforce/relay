@@ -32,7 +32,7 @@
 
 use crate::relay::cloud_session::{segment, CloudError};
 use crate::relay::daemon::Core;
-use crate::relay::delivery::policy::Delivery;
+use crate::relay::delivery::policy::{is_control_or_newline, Delivery};
 use crate::relay::store::{Registration, Store};
 use crate::relay::workspace::Secret;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -810,10 +810,13 @@ pub fn owner_approval_json(raw: &str) -> Result<serde_json::Map<String, Value>, 
 pub enum Redeemed {
     /// Met: `consumed` when a single-use approval was used up by it;
     /// `checked`, for a pull request, the commit Cloud checked
-    /// (`{head_sha}`), to pin the merge to.
+    /// (`{head_sha}`), to pin the merge to; `approver`, when the approval
+    /// came from a granted approver, who it is and who granted it
+    /// (see [`approver_claim`]).
     Ok {
         consumed: bool,
         checked: Option<Value>,
+        approver: Option<Value>,
     },
     /// Cloud's reason code, or `unavailable`; with `condition_unmet`, the
     /// conditions that do not hold yet (the approval is not consumed).
@@ -832,9 +835,18 @@ impl Redeemed {
         match self {
             Redeemed::Ok {
                 consumed,
-                checked: Some(checked),
-            } => json!({"ok": true, "consumed": consumed, "checked": checked}),
-            Redeemed::Ok { consumed, .. } => json!({"ok": true, "consumed": consumed}),
+                checked,
+                approver,
+            } => {
+                let mut value = json!({"ok": true, "consumed": consumed});
+                if let Some(checked) = checked {
+                    value["checked"] = checked.clone();
+                }
+                if let Some(approver) = approver {
+                    value["approver"] = approver.clone();
+                }
+                value
+            }
             Redeemed::Refused { reason, unmet } if unmet.is_empty() => {
                 json!({"ok": false, "reason": reason})
             }
@@ -843,6 +855,63 @@ impl Redeemed {
             }
         }
     }
+}
+
+/// Cloud's `approver` claim on a redeemed approval from a granted approver
+/// (`{grant_id, agent_id, address, granted_by, granted_by_standing?}`),
+/// rebuilt with only those fields. Agents read it to tell whether an
+/// approver counts (the approval rules require it, with
+/// `granted_by_standing: "code_owner"`), so a malformed claim is dropped
+/// whole, never repaired: a missing or empty id, a field that is not a
+/// string of at most 256 characters, a control or line-separator character
+/// ([`is_control_or_newline`]) or any Unicode format character
+/// ([`is_format_char`]), or a standing other than `code_owner` or `none`.
+/// An absent standing stays absent; it is not a code owner's OK.
+pub(crate) fn approver_claim(answer: &Value) -> Option<Value> {
+    let claim = answer.get("approver")?.as_object()?;
+    let field = |name: &str| {
+        claim
+            .get(name)?
+            .as_str()
+            .filter(|value| {
+                !value.is_empty()
+                    && value.chars().nth(256).is_none()
+                    && !value
+                        .chars()
+                        .any(|c| is_control_or_newline(c) || is_format_char(c))
+            })
+            .map(str::to_string)
+    };
+    let mut rebuilt = serde_json::Map::new();
+    for name in ["grant_id", "agent_id", "address", "granted_by"] {
+        rebuilt.insert(name.into(), Value::String(field(name)?));
+    }
+    match claim.get("granted_by_standing") {
+        None => {}
+        Some(Value::String(standing)) if standing == "code_owner" || standing == "none" => {
+            rebuilt.insert(
+                "granted_by_standing".into(),
+                Value::String(standing.clone()),
+            );
+        }
+        Some(_) => return None,
+    }
+    Some(Value::Object(rebuilt))
+}
+
+/// Whether `c` is a Unicode format character (general category `Cf`; the same
+/// set in Unicode 16 and 17), such as U+061C ARABIC LETTER MARK or a tag
+/// character. [`is_control_or_newline`] covers only some of them, and
+/// `char::is_control` none, so an approver claim checks the whole category, as
+/// the SDK does with `\p{Cf}`.
+fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{AD}' | '\u{600}'..='\u{605}' | '\u{61C}' | '\u{6DD}' | '\u{70F}'
+        | '\u{890}'..='\u{891}' | '\u{8E2}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}'
+        | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{110BD}' | '\u{110CD}'
+        | '\u{13430}'..='\u{1343F}' | '\u{1BCA0}'..='\u{1BCA3}'
+        | '\u{1D173}'..='\u{1D17A}' | '\u{E0001}' | '\u{E0020}'..='\u{E007F}')
 }
 
 /// An approval id as Cloud issues them: `apv_` and 8 to 64 letters and
@@ -1053,6 +1122,7 @@ impl Core {
                 Redeemed::Ok {
                     consumed: answer["consumed"].as_bool() == Some(true),
                     checked,
+                    approver: approver_claim(&answer),
                 }
             }
             Ok(answer) => {
