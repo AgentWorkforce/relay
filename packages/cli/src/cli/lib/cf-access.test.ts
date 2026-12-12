@@ -531,6 +531,19 @@ describe('installCfAccess', () => {
     );
   });
 
+  it('reports a block once per process', async () => {
+    const site = await serve((_req, res) => {
+      res.writeHead(403, { server: 'cloudflare', 'content-type': 'text/html' }).end(ACCESS_PAGE);
+    });
+    const target: { fetch?: typeof fetch } = { fetch: globalThis.fetch };
+    const writeErr = vi.fn();
+    installCfAccess({ env: { ...TOKEN, [ORIGINS_ENV]: site.origin }, target, writeErr });
+    await expect(target.fetch!(`${site.origin}/a`)).rejects.toBeInstanceOf(CloudflareAccessBlockedError);
+    await expect(target.fetch!(`${site.origin}/b`)).rejects.toBeInstanceOf(CloudflareAccessBlockedError);
+    expect(writeErr).toHaveBeenCalledTimes(1);
+    expect(writeErr.mock.calls[0]![0]).toContain('blocked by Cloudflare Access at');
+  });
+
   it('throws on an unusable configuration', () => {
     expect(() => installCfAccess({ env: { [CLIENT_ID_ENV]: ID }, target: {} })).toThrow(CfAccessConfigError);
   });

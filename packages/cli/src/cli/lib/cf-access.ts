@@ -688,6 +688,7 @@ export async function classifyRefusedUpgrade(
       const timer = setTimeout(done, readMs);
       timer.unref?.();
       response.on('data', (chunk: Buffer) => {
+        if (settled) return;
         chunks.push(chunk);
         length += chunk.length;
         if (length >= BLOCK_PAGE_LIMIT) done();

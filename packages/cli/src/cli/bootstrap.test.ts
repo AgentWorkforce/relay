@@ -6,7 +6,7 @@ import path from 'node:path';
 import { Command } from 'commander';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { createProgram, propagateTelemetryContextToChildren } from './bootstrap.js';
+import { createProgram, propagateTelemetryContextToChildren, runCli } from './bootstrap.js';
 
 const expectedLeafCommands = [
   // `node workflow run|logs|sync` run on relayflows v1 and are deprecated in
@@ -186,6 +186,34 @@ describe('createProgram output redaction', () => {
     const stderr = writes.join('');
     expect(stderr).toContain('rk_live_…cdef');
     expect(stderr).not.toContain('rk_live_0123456789abcdef');
+  });
+});
+
+describe('runCli Cloudflare Access configuration', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it('stops with exit 1 before anything runs, naming the variable and never the value', async () => {
+    vi.stubEnv('AGENT_RELAY_CF_ACCESS_CLIENT_ID', 'synthetic-id.access');
+    vi.stubEnv('AGENT_RELAY_CF_ACCESS_CLIENT_SECRET', '');
+    vi.stubEnv('AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE', '');
+    const writes: string[] = [];
+    vi.spyOn(process.stderr, 'write').mockImplementation(((chunk: unknown) => {
+      writes.push(String(chunk));
+      return true;
+    }) as never);
+    vi.spyOn(process, 'exit').mockImplementation(((code: number) => {
+      throw new Error(`exit:${code}`);
+    }) as never);
+
+    await expect(runCli(['node', 'agent-relay', '--version'])).rejects.toThrow('exit:1');
+    const stderr = writes.join('');
+    expect(stderr).toContain(
+      'Agent Relay cannot start: AGENT_RELAY_CF_ACCESS_CLIENT_ID is set without a secret'
+    );
+    expect(stderr).not.toContain('synthetic-id.access');
   });
 });
 
