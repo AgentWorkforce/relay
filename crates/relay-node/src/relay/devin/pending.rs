@@ -15,7 +15,9 @@ use std::{
     sync::PoisonError,
 };
 
+mod policy;
 mod reservation;
+use policy::{policy_metadata, preserve_address, refresh_origin};
 use reservation::Origin;
 
 const PER_REGISTRATION: usize = 8;
@@ -33,6 +35,8 @@ pub struct PendingMessage {
 #[derive(Clone)]
 struct Offer {
     revision: u64,
+    // Source evidence is independent of origin publication, including ABA.
+    source_revision: u64,
     // Last I/O operation identity, independent of policy/prune revisions.
     // Retained through completion to fence rollback of a late commit error.
     operation: Option<u64>,
@@ -51,27 +55,6 @@ pub(crate) struct Offers {
     revision: u64,
 }
 
-fn policy_metadata(delivery: &Delivery) -> Option<Delivery> {
-    if delivery.sender.as_ref().map_or(0, String::len)
-        + delivery.sender_address.as_ref().map_or(0, String::len)
-        > MAX_POLICY_BYTES
-    {
-        return None;
-    }
-    Some(Delivery {
-        id: delivery.id.clone(),
-        message_id: delivery.message_id.clone(),
-        sender: delivery.sender.clone(),
-        sender_address: delivery.sender_address.clone(),
-        ..Default::default()
-    })
-}
-fn preserve_address(policy: &mut Delivery, previous: &Delivery) {
-    if policy.sender_address.is_none() && previous.sender_address.is_some() {
-        policy.sender_address = previous.sender_address.clone();
-        policy.sender = previous.sender.clone();
-    }
-}
 impl Offers {
     #[cfg(test)]
     fn publish(&mut self, registration: &Registration, message: PendingMessage) -> bool {
@@ -109,18 +92,15 @@ impl Offers {
                 preserve_address(&mut policy, previous);
             }
             preserve_address(&mut policy, &self.entries[index].policy);
-            self.entries[index].deferred_policy = None;
-            // A canonical queue read may supply a sender address omitted by a
-            // push frame. Keep the original text, but judge the current policy
-            // evidence. Revision-fence snapshots taken before this refresh.
-            if self.entries[index].policy != policy {
-                let Some(revision) = self.revision.checked_add(1) else {
-                    return false;
-                };
-                self.revision = revision;
-                self.entries[index].revision = revision;
-                self.entries[index].policy = policy;
-            }
+            let Some(revision) = self.revision.checked_add(1) else {
+                return false;
+            };
+            self.revision = revision;
+            let offer = &mut self.entries[index];
+            offer.revision = revision;
+            offer.source_revision = revision;
+            offer.deferred_policy = None;
+            offer.policy = policy;
             return true;
         }
         let bytes = |m: &PendingMessage| m.text.len() + m.message_id.len() + m.delivery_id.len();
@@ -149,6 +129,7 @@ impl Offers {
         self.revision = revision;
         self.entries.push_back(Offer {
             revision,
+            source_revision: revision,
             operation: None,
             registration: registration.clone(),
             message,
@@ -394,6 +375,10 @@ impl Core {
                     && o.message.delivery_id == old.message.delivery_id
             })
         }) {
+            drop(state);
+            if let Some(old) = previous.as_ref() {
+                self.defer_devin_policy(old, delivery);
+            }
             return;
         }
         if !state
@@ -405,83 +390,6 @@ impl Core {
             ));
         }
     }
-    fn defer_devin_policy(&self, old: &Offer, delivery: &Delivery) {
-        let Some(operation) = old.operation else {
-            return;
-        };
-        if !matches!(
-            old.origin,
-            Some(Origin::Reserving | Origin::Deferring | Origin::Committing)
-        ) {
-            return;
-        }
-        let Some(mut policy) = policy_metadata(delivery) else {
-            return;
-        };
-        let mut state = self.delivery.lock().unwrap_or_else(PoisonError::into_inner);
-        let offers = &mut state.devin_offers;
-        let Some(index) = offers.entries.iter().position(|o| {
-            o.revision == old.revision
-                && o.operation == Some(operation)
-                && o.registration == old.registration
-                && o.message == old.message
-        }) else {
-            return;
-        };
-        let Some(revision) = offers.revision.checked_add(1) else {
-            return;
-        };
-        let offer = &mut offers.entries[index];
-        if let Some((_, previous)) = &offer.deferred_policy {
-            preserve_address(&mut policy, previous);
-        }
-        preserve_address(&mut policy, &offer.policy);
-        // A candidate never changes active policy, origin or rendered bytes.
-        // Its operation and revision cannot survive removal/replacement.
-        offer.deferred_policy = Some((operation, policy));
-        offer.revision = revision;
-        offers.revision = revision;
-    }
-}
-
-fn refresh_origin(
-    config: &DevinConfig,
-    registration: &Registration,
-    message: &PendingMessage,
-    previous: Option<&Offer>,
-) -> Option<Origin> {
-    if let Some(old) = previous {
-        let origin = old.origin.as_ref()?;
-        // A canonical source retry may refine policy for an exact own claim
-        // whose stage was removed. An in-progress operation may still refresh
-        // from its source-known stage; this changes policy, never its origin
-        // or operation token, and does not manufacture a new reservation.
-        let verified = match origin {
-            Origin::Staged(_) | Origin::Claimed(_) => {
-                matches!(origin.retained(config, old), Ok(true))
-            }
-            Origin::UnverifiedClaim(_) => false,
-            Origin::Reserving | Origin::Deferring | Origin::Committing => inbox::staged_origin(
-                config,
-                &registration.target.id,
-                &message.message_id,
-                &message.text,
-            )
-            .is_some(),
-        };
-        if !verified {
-            return None;
-        }
-        return Some(origin.clone());
-    }
-    // Creating a new offer still requires the exact source-known stage.
-    inbox::staged_origin(
-        config,
-        &registration.target.id,
-        &message.message_id,
-        &message.text,
-    )
-    .map(Origin::Staged)
 }
 
 #[cfg(test)]

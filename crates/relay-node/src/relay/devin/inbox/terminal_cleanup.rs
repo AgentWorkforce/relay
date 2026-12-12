@@ -4,17 +4,29 @@ use super::*;
 // This keeps young-record recovery from reading every large active body.
 const MAX_TERMINAL_RECORD: u64 = 4096;
 
+enum StageRemoval {
+    Absent,
+    Removed,
+    Foreign,
+}
+
 pub(super) fn stage(inbox: &Path, receipt: &Receipt) -> io::Result<bool> {
+    if matches!(remove_stage(inbox, receipt)?, StageRemoval::Foreign) {
+        return Ok(false);
+    }
+    // Explicit settlement/veto cleanup must durably establish absence before
+    // returning. Recovery below batches this same boundary across its pass.
+    sync_stage_directory(inbox)?;
+    Ok(true)
+}
+fn remove_stage(inbox: &Path, receipt: &Receipt) -> io::Result<StageRemoval> {
     if !name_matches(&receipt.session, &receipt.file) {
         return Err(invalid("invalid terminal Devin receipt"));
     }
     let path = inbox.join(&receipt.file);
     let metadata = match std::fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            sync_stage_directory(inbox)?;
-            return Ok(true);
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(StageRemoval::Absent),
         Err(error) => return Err(error),
     };
     if !metadata.file_type().is_file()
@@ -24,7 +36,7 @@ pub(super) fn stage(inbox: &Path, receipt: &Receipt) -> io::Result<bool> {
         return Err(invalid("unsafe terminal Devin stage"));
     }
     if hash(&staged_text(&path)?) != receipt.digest {
-        return Ok(false);
+        return Ok(StageRemoval::Foreign);
     }
     // A byte-identical file at the same globally unique message name denotes
     // this terminal message. This is the existing receipt/digest cleanup
@@ -32,8 +44,7 @@ pub(super) fn stage(inbox: &Path, receipt: &Receipt) -> io::Result<bool> {
     #[cfg(test)]
     test_sync::io_event("terminal_stage_remove")?;
     std::fs::remove_file(&path)?;
-    sync_stage_directory(inbox)?;
-    Ok(true)
+    Ok(StageRemoval::Removed)
 }
 fn sync_stage_directory(inbox: &Path) -> io::Result<()> {
     #[cfg(test)]
@@ -41,44 +52,69 @@ fn sync_stage_directory(inbox: &Path) -> io::Result<()> {
     private_fs::sync_dir(inbox)
 }
 
-pub(super) fn recover(directory: &Path, path: &Path) {
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return;
-    };
-    if metadata.len() > MAX_TERMINAL_RECORD {
-        return;
+#[derive(Default)]
+struct Recovery {
+    sync_inbox: bool,
+    retire: Vec<PathBuf>,
+}
+impl Recovery {
+    fn consider(&mut self, inbox: &Path, path: &Path) {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if metadata.len() > MAX_TERMINAL_RECORD {
+            return;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        let Some(session) = name.split('.').next() else {
+            return;
+        };
+        let Ok(record) =
+            open_record(path, false).and_then(|mut file| read_record(&mut file, session, name))
+        else {
+            return;
+        };
+        let old = metadata
+            .modified()
+            .ok()
+            .and_then(|stamp| SystemTime::now().duration_since(stamp).ok())
+            .is_some_and(|age| age >= TOMBSTONE_FOR);
+        match record.state {
+            State::Undelivered => match remove_stage(inbox, &record.receipt) {
+                Ok(StageRemoval::Removed) => self.sync_inbox = true,
+                Ok(StageRemoval::Absent) => {}
+                _ => return,
+            },
+            State::Delivered
+                if old
+                    && std::fs::symlink_metadata(inbox.join(name))
+                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound) => {}
+            _ => return,
+        }
+        if old {
+            self.sync_inbox = true;
+            self.retire.push(path.into());
+        }
     }
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return;
-    };
-    let Some(session) = name.split('.').next() else {
-        return;
-    };
-    let Ok(record) =
-        open_record(path, false).and_then(|mut file| read_record(&mut file, session, name))
-    else {
-        return;
-    };
+}
+/// The caller holds the exclusive journal throughout this bounded pass.
+/// Remove matching stages first, then sync their directory once before any
+/// aged fence is retired. Young, already-absent stages need no sync at all.
+pub(super) fn recover(directory: &Path) -> io::Result<()> {
     let Some(inbox) = directory.parent() else {
-        return;
+        return Ok(());
     };
-    match record.state {
-        // A veto may already have published its durable terminal fence before
-        // unlink failed. Retry exact-byte cleanup while retaining that fence.
-        State::Undelivered if !matches!(stage(inbox, &record.receipt), Ok(true)) => return,
-        State::Undelivered | State::Delivered => {}
-        _ => return,
+    let mut recovery = Recovery::default();
+    for entry in std::fs::read_dir(directory)?.take(MAX_CLAIMS) {
+        recovery.consider(inbox, &entry?.path());
     }
-    let old = metadata
-        .modified()
-        .ok()
-        .and_then(|stamp| SystemTime::now().duration_since(stamp).ok())
-        .is_some_and(|age| age >= TOMBSTONE_FOR);
-    let absent = std::fs::symlink_metadata(inbox.join(name))
-        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
-    if old && absent {
-        // Undelivered cleanup synced the stage directory before reaching here.
-        // Failed receipt removal stays counted and fences replay as before.
+    if recovery.sync_inbox && sync_stage_directory(inbox).is_err() {
+        return Ok(()); // All candidate fences remain authoritative/countable.
+    }
+    for path in recovery.retire {
         let _ = std::fs::remove_file(path);
     }
+    Ok(())
 }

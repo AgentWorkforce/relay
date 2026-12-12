@@ -1,6 +1,10 @@
 //! Source policy and operation publication have distinct proof boundaries.
 use super::*;
+#[cfg(unix)]
 use crate::relay::{delivery::policy::injected_text, process::SystemProcesses};
+#[path = "policy_worker.rs"]
+mod worker;
+use worker::{Boundary, ClaimWorker};
 
 fn snapshot(core: &Core) -> Offer {
     core.delivery
@@ -31,36 +35,26 @@ fn pending_rechecks_live_reservation_after_the_hold_lifts() {
     offer(&core, &r, "one", "original body");
     held(&core);
     let (job, registration) = (core.clone(), r.clone());
-    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
     let worker = std::sync::Arc::new(std::sync::Mutex::new(None));
     let saved = worker.clone();
-    let mut release_rx = Some(release_rx);
     inbox::test_sync::set_io_event(move |event| {
         if event == "pending-snapshot" {
-            let (claim_core, claim_registration, waiting) =
-                (job.clone(), registration.clone(), waiting_tx.clone());
-            let release = release_rx.take().unwrap();
-            *saved.lock().unwrap() = Some(std::thread::spawn(move || {
-                let mut first = true;
-                inbox::test_sync::set_journal(move |acquired| {
-                    if !acquired && first {
-                        first = false;
-                        waiting.send(()).unwrap();
-                        release.recv().unwrap();
-                    }
-                });
-                claim_core.claim_devin_offer_if(
-                    &claim_registration,
-                    "delivery-one",
-                    "one",
-                    "original body",
-                    &test_consumer("own"),
-                    || true,
-                )
-            }));
-            // Actual claim has published Reserving, before its journal wait.
-            waiting_rx.recv().unwrap();
+            let claim = ClaimWorker::spawn(
+                job.clone(),
+                registration.clone(),
+                "original body".into(),
+                test_consumer("own"),
+                Boundary::Journal,
+            );
+            if let Err(error) = claim.wait_ready() {
+                let result = claim.finish();
+                panic!(
+                    "claim readiness failed: {error:?}; worker: {}",
+                    result.is_ok()
+                );
+            }
+            // Readiness is a positive signal after real Reserving publication.
+            *saved.lock().unwrap() = Some(claim);
             job.claude_delivery.set_organization_hold(None);
         }
         Ok(())
@@ -68,14 +62,12 @@ fn pending_rechecks_live_reservation_after_the_hold_lifts() {
     assert!(core.pending_devin_for(&r).is_empty());
     reset_hook();
     assert!(matches!(snapshot(&core).origin, Some(Origin::Reserving)));
-    release_tx.send(()).unwrap();
     assert!(worker
         .lock()
         .unwrap()
         .take()
         .unwrap()
-        .join()
-        .unwrap()
+        .finish()
         .unwrap()
         .is_some());
 }
@@ -125,6 +117,7 @@ fn submission_rechecks_removed_offer_after_the_hold_lifts() {
     assert!(!core.devin_offer_allowed(&r, "delivery-one", "one", "original body"));
 }
 
+#[cfg(unix)]
 fn canonical_fixture(
     root: &std::path::Path,
 ) -> (std::sync::Arc<Core>, Registration, Delivery, String) {
@@ -156,6 +149,7 @@ fn canonical_fixture(
     );
     (core, r, push, original)
 }
+#[cfg(unix)]
 fn accept_canonical(core: &Core, r: &Registration, delivery: &Delivery) {
     let rendered = injected_text(delivery, &r.name, false, None);
     let outcome = crate::relay::devin::send(
@@ -169,6 +163,7 @@ fn accept_canonical(core: &Core, r: &Registration, delivery: &Delivery) {
     assert!(matches!(outcome, InjectOutcome::Accepted(_)), "{outcome:?}");
     core.record_devin_offer(r, delivery, &rendered, &outcome);
 }
+#[cfg(unix)]
 fn admin(push: &Delivery) -> Delivery {
     Delivery {
         sender_address: Some("admin@host".into()),
@@ -176,6 +171,7 @@ fn admin(push: &Delivery) -> Delivery {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn canonical_admin_during_claim_publication_waits_for_own_receipt_proof() {
     let root = tempfile::tempdir().unwrap();
@@ -259,6 +255,7 @@ fn canonical_admin_during_claim_publication_waits_for_own_receipt_proof() {
     assert!(core.pending_devin_for(&r).is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn failed_own_receipt_proof_cannot_promote_canonical_policy_and_redrive_retries_explicitly() {
     for failure in ["io", "uncertain"] {
@@ -321,6 +318,7 @@ fn failed_own_receipt_proof_cannot_promote_canonical_policy_and_redrive_retries_
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn removing_the_operation_discards_its_canonical_candidate_without_returning_a_grant() {
     let root = tempfile::tempdir().unwrap();
@@ -362,6 +360,7 @@ fn removing_the_operation_discards_its_canonical_candidate_without_returning_a_g
         .is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_newer_verified_policy_clears_an_older_candidate_before_completion() {
     let root = tempfile::tempdir().unwrap();
@@ -412,5 +411,10 @@ fn a_newer_verified_policy_clears_an_older_candidate_before_completion() {
     assert!(!core.devin_offer_allowed(&r, &push.id, &push.message_id, &original));
 }
 
+#[cfg(unix)]
 #[path = "policy_downgrade_tests.rs"]
 mod downgrade;
+
+#[cfg(unix)]
+#[path = "policy_publication_tests.rs"]
+mod publication;

@@ -2051,3 +2051,6 @@ fn ordinary_terminal_recovery_never_cleans_uncertain_or_invalid_receipts() {
         assert_eq!(std::fs::read_to_string(staged).unwrap(), TEXT);
     }
 }
+
+#[path = "batched_cleanup_tests.rs"]
+mod batched_cleanup_tests;

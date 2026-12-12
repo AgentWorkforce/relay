@@ -19,6 +19,7 @@ use std::time::{Duration, SystemTime};
 mod origin;
 pub(super) mod recovery;
 mod terminal_cleanup;
+mod terminal_publish;
 pub(super) use origin::{retained_exact, staged_origin, StagedOrigin};
 #[cfg(test)]
 pub(super) mod test_sync;
@@ -525,9 +526,7 @@ fn remove_rollback_temporary(path: &Path) -> io::Result<()> {
 
 fn prune_settled(directory: &Path) -> io::Result<()> {
     recover_rollback_temporaries(directory)?;
-    for entry in std::fs::read_dir(directory)?.take(MAX_CLAIMS) {
-        terminal_cleanup::recover(directory, &entry?.path());
-    }
+    terminal_cleanup::recover(directory)?;
     private_fs::sync_dir(directory)
 }
 
@@ -1079,14 +1078,7 @@ pub(super) fn defer_origin_if(
     // Core's completion decision. A later ordinary removal follows a deferral
     // that already won; no global delivery mutex spans the filesystem commit.
     if !complete(&origin) {
-        let terminal = Record {
-            state: State::Undelivered,
-            text: None,
-            ..record
-        };
-        file.seek(SeekFrom::Start(0))?;
-        file.set_len(0)?;
-        publish_record(&mut file, &terminal, &inbox.join(CLAIMED))?;
+        terminal_publish::publish(&path, &file, &record, &inbox.join(CLAIMED))?;
         terminal_cleanup::stage(&inbox, receipt).map_err(|error| DeferralFailure {
             phase: DeferralPhase::TerminalCleanup,
             error,
