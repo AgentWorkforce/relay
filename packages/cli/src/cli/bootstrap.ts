@@ -6,7 +6,6 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 import { Command } from 'commander';
-import { config as dotenvConfig } from 'dotenv';
 
 import { checkForUpdatesInBackground } from '@agent-relay/utils';
 import { redactCredentialValues } from '@agent-relay/cloud';
@@ -29,6 +28,7 @@ import {
 
 import { ensureWebSocketGlobal } from './lib/ensure-websocket.js';
 import { assertSupportedNodeVersion } from './lib/node-version.js';
+import { loadRepoDotenv } from './lib/repo-dotenv.js';
 import { CliExit } from './lib/exit.js';
 import { exitAfterFlush } from './lib/flush-stdio.js';
 import { errorClassName } from './lib/telemetry-helpers.js';
@@ -51,7 +51,7 @@ import { registerFleetCommands } from './commands/fleet.js';
 import { registerSkillsCommands } from './commands/skills.js';
 import { registerProductSurfaceCommands } from './commands/product-surfaces.js';
 
-dotenvConfig({ quiet: true });
+loadRepoDotenv();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

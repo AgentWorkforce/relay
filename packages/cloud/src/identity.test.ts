@@ -81,6 +81,19 @@ describe('identityFilePath', () => {
     expect(identityFilePath(env)).toBe(path.join(dataDir, 'cloud-identity.json'));
   });
 
+  it('honors AGENT_RELAY_HOME when AGENT_RELAY_DATA_DIR is unset and keeps AGENT_RELAY_DATA_DIR higher precedence', () => {
+    const relayHome = path.join(os.tmpdir(), 'relay-identity-home');
+    expect(identityFilePath({ AGENT_RELAY_HOME: relayHome })).toBe(
+      path.join(relayHome, 'cloud-identity.json')
+    );
+    expect(
+      identityFilePath({
+        AGENT_RELAY_DATA_DIR: dataDir,
+        AGENT_RELAY_HOME: relayHome,
+      })
+    ).toBe(path.join(dataDir, 'cloud-identity.json'));
+  });
+
   it('falls back to the shared relay data dir', () => {
     expect(identityFilePath({})).toBe(
       path.join(os.homedir(), '.agentworkforce/relay', 'cloud-identity.json')
