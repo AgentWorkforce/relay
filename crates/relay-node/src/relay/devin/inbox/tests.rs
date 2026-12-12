@@ -1321,3 +1321,739 @@ fn a_shorter_hint_does_not_bypass_retained_oversized_legacy_mail() {
             .is_some()
     );
 }
+
+#[test]
+fn current_policy_claim_check_follows_journal_acquisition_and_denial_preserves_staged_bytes() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let staged = stage(&config, MESSAGE, TEXT);
+    let owner = consumer(&processes(), "one");
+    let journal = journal_lock(&config.inbox(), true).unwrap();
+    let allowed = Arc::new(AtomicBool::new(true));
+    let (started_tx, started_rx) = mpsc::channel();
+    let (continue_tx, continue_rx) = mpsc::channel();
+    let (checked_tx, checked_rx) = mpsc::channel();
+    let job = {
+        let (config, allowed) = (config.clone(), allowed.clone());
+        std::thread::spawn(move || {
+            let acquired = Arc::new(AtomicBool::new(false));
+            let observed = acquired.clone();
+            test_sync::set_journal(move |locked| {
+                if locked {
+                    observed.store(true, Ordering::SeqCst);
+                } else {
+                    started_tx.send(()).unwrap();
+                    continue_rx.recv().unwrap();
+                }
+            });
+            claim_exact_if(&config, SESSION, MESSAGE, TEXT, &owner, || {
+                assert!(
+                    acquired.load(Ordering::SeqCst),
+                    "policy callback ran before journal acquisition"
+                );
+                checked_tx.send(()).unwrap();
+                allowed.load(Ordering::SeqCst)
+            })
+        })
+    };
+    started_rx.recv().unwrap();
+    allowed.store(false, Ordering::SeqCst);
+    drop(journal);
+    continue_tx.send(()).unwrap();
+    assert!(job.join().unwrap().unwrap().is_none());
+    checked_rx.recv().unwrap();
+    assert_eq!(std::fs::read_to_string(&staged).unwrap(), TEXT);
+    assert!(!config
+        .inbox()
+        .join(CLAIMED)
+        .join(message_file(SESSION, MESSAGE))
+        .exists());
+    assert!(pending_exact(&config, SESSION, MESSAGE).unwrap());
+}
+
+#[test]
+fn current_policy_submit_check_follows_journal_acquisition_and_denial_keeps_claimed_state() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    stage(&config, MESSAGE, TEXT);
+    let claim = claim_exact(
+        &config,
+        SESSION,
+        MESSAGE,
+        TEXT,
+        &consumer(&processes(), "one"),
+    )
+    .unwrap()
+    .unwrap();
+    let before = std::fs::read(&claim.path).unwrap();
+    let journal = journal_lock(&config.inbox(), true).unwrap();
+    let allowed = Arc::new(AtomicBool::new(true));
+    let (started_tx, started_rx) = mpsc::channel();
+    let (continue_tx, continue_rx) = mpsc::channel();
+    let (checked_tx, checked_rx) = mpsc::channel();
+    let job = {
+        let (config, allowed, receipt) = (config.clone(), allowed.clone(), claim.receipt.clone());
+        std::thread::spawn(move || {
+            let acquired = Arc::new(AtomicBool::new(false));
+            let observed = acquired.clone();
+            test_sync::set_journal(move |locked| {
+                if locked {
+                    observed.store(true, Ordering::SeqCst);
+                } else {
+                    started_tx.send(()).unwrap();
+                    continue_rx.recv().unwrap();
+                }
+            });
+            submitted_if(&config, &receipt, || {
+                assert!(
+                    acquired.load(Ordering::SeqCst),
+                    "policy callback ran before journal acquisition"
+                );
+                checked_tx.send(()).unwrap();
+                allowed.load(Ordering::SeqCst)
+            })
+        })
+    };
+    started_rx.recv().unwrap();
+    allowed.store(false, Ordering::SeqCst);
+    drop(journal);
+    continue_tx.send(()).unwrap();
+    assert_eq!(
+        job.join().unwrap().unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    checked_rx.recv().unwrap();
+    assert_eq!(std::fs::read(&claim.path).unwrap(), before);
+    let record = read_record(
+        &mut open_record(&claim.path, false).unwrap(),
+        SESSION,
+        &message_file(SESSION, MESSAGE),
+    )
+    .unwrap();
+    assert_eq!(record.state, State::Claimed);
+    assert_eq!(record.text.as_deref(), Some(TEXT));
+}
+
+#[test]
+fn zero_write_deferral_preserves_exact_body_and_old_receipt_cannot_touch_the_retry() {
+    for begun in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let config = config(home.path());
+        let staged = stage(&config, MESSAGE, TEXT);
+        let owner = consumer(&processes(), "one");
+        let first = claim_exact(&config, SESSION, MESSAGE, TEXT, &owner)
+            .unwrap()
+            .unwrap();
+        if begun {
+            submitted(&config, &first.receipt).unwrap();
+        }
+        assert!(!staged.exists());
+        defer_unsubmitted(&config, &first.receipt).unwrap();
+        assert_eq!(std::fs::read_to_string(&staged).unwrap(), TEXT);
+        assert!(!first.path.exists());
+        assert!(pending_exact(&config, SESSION, MESSAGE).unwrap());
+        let retry = claim_exact(&config, SESSION, MESSAGE, TEXT, &owner)
+            .unwrap()
+            .unwrap();
+        assert_ne!(first.receipt.nonce, retry.receipt.nonce);
+        assert_eq!(first.receipt.consumer, retry.receipt.consumer);
+        let retained = std::fs::read(&retry.path).unwrap();
+        assert!(submitted(&config, &first.receipt).is_err());
+        assert!(defer_unsubmitted(&config, &first.receipt).is_err());
+        assert!(in_doubt(&config, &first.receipt).is_err());
+        assert!(delivered(&config, &first.receipt).is_err());
+        assert!(undelivered(&config, &first.receipt).is_err());
+        assert_eq!(std::fs::read(&retry.path).unwrap(), retained);
+        submitted(&config, &retry.receipt).unwrap();
+        delivered(&config, &retry.receipt).unwrap();
+    }
+}
+
+#[test]
+fn zero_write_deferral_never_requeues_settled_or_uncertain_receipts() {
+    for outcome in [State::Delivered, State::Undelivered, State::InDoubt] {
+        let home = tempfile::tempdir().unwrap();
+        let config = config(home.path());
+        let staged = stage(&config, MESSAGE, TEXT);
+        let claim = claim_exact(
+            &config,
+            SESSION,
+            MESSAGE,
+            TEXT,
+            &consumer(&processes(), "one"),
+        )
+        .unwrap()
+        .unwrap();
+        submitted(&config, &claim.receipt).unwrap();
+        transition(&config.inbox(), &claim.receipt, outcome).unwrap();
+        let before = std::fs::read(&claim.path).unwrap();
+        assert!(defer_unsubmitted(&config, &claim.receipt).is_err());
+        assert_eq!(std::fs::read(&claim.path).unwrap(), before);
+        assert!(!staged.exists());
+        assert!(!pending_exact(&config, SESSION, MESSAGE).unwrap());
+    }
+}
+
+#[test]
+fn a_repeated_submission_still_requires_current_policy_without_rewriting_the_record() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    stage(&config, MESSAGE, TEXT);
+    let claim = claim_exact(
+        &config,
+        SESSION,
+        MESSAGE,
+        TEXT,
+        &consumer(&processes(), "one"),
+    )
+    .unwrap()
+    .unwrap();
+    submitted(&config, &claim.receipt).unwrap();
+    let before = std::fs::read(&claim.path).unwrap();
+    let mut checked = false;
+    let denied = submitted_if(&config, &claim.receipt, || {
+        checked = true;
+        false
+    });
+    assert!(
+        checked,
+        "an existing submission must not bypass the current policy check"
+    );
+    assert_eq!(denied.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(std::fs::read(&claim.path).unwrap(), before);
+}
+
+#[test]
+fn a_nonce_source_failure_leaves_no_empty_claim_and_the_original_stage_can_retry() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let staged = stage(&config, MESSAGE, TEXT);
+    test_sync::set_io_event(|event| {
+        if event == "claim-nonce" {
+            Err(io::Error::other("nonce source failed"))
+        } else {
+            Ok(())
+        }
+    });
+    let failed = claim_exact(
+        &config,
+        SESSION,
+        MESSAGE,
+        TEXT,
+        &consumer(&processes(), "own"),
+    );
+    test_sync::set_io_event(|_| Ok(()));
+    assert_eq!(failed.err().unwrap().to_string(), "nonce source failed");
+    assert_eq!(std::fs::read_to_string(&staged).unwrap(), TEXT);
+    assert!(!config
+        .inbox()
+        .join(CLAIMED)
+        .join(message_file(SESSION, MESSAGE))
+        .exists());
+    let claim = claim_exact(
+        &config,
+        SESSION,
+        MESSAGE,
+        TEXT,
+        &consumer(&processes(), "retry"),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(claim.receipt.nonce.len(), 36);
+    assert_eq!(claim.text, TEXT);
+}
+
+#[test]
+fn a_partial_rollback_temp_write_never_publishes_an_unreadable_final_fence() {
+    use std::io::Write;
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    stage(&config, MESSAGE, TEXT);
+    let claim = claim_exact(
+        &config,
+        SESSION,
+        MESSAGE,
+        TEXT,
+        &consumer(&processes(), "own"),
+    )
+    .unwrap()
+    .unwrap();
+    let _journal = journal_lock(&config.inbox(), true).unwrap();
+    let record = read_record(
+        &mut open_record(&claim.path, false).unwrap(),
+        SESSION,
+        &claim.receipt.file,
+    )
+    .unwrap();
+    std::fs::remove_file(&claim.path).unwrap();
+    let result = restore_claim_fence_using(
+        &claim.path,
+        &record,
+        &config.inbox().join(CLAIMED),
+        |file, _| {
+            file.write_all(b"{\"")?;
+            Err(io::Error::other("partial rollback write"))
+        },
+    );
+    assert!(matches!(result, Err(RollbackFailure::Unpublished(_))));
+    assert!(!claim.path.exists());
+    assert_eq!(
+        std::fs::read_dir(config.inbox().join(CLAIMED))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn atomic_rollback_publication_never_overwrites_a_foreign_final_path() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    stage(&config, MESSAGE, TEXT);
+    let claim = claim_exact(
+        &config,
+        SESSION,
+        MESSAGE,
+        TEXT,
+        &consumer(&processes(), "own"),
+    )
+    .unwrap()
+    .unwrap();
+    let _journal = journal_lock(&config.inbox(), true).unwrap();
+    let record = read_record(
+        &mut open_record(&claim.path, false).unwrap(),
+        SESSION,
+        &claim.receipt.file,
+    )
+    .unwrap();
+    std::fs::remove_file(&claim.path).unwrap();
+    private_fs::write_private(&claim.path, b"foreign claim bytes").unwrap();
+    let result = restore_claim_fence(&claim.path, &record, &config.inbox().join(CLAIMED));
+    assert!(
+        matches!(result, Err(RollbackFailure::Unpublished(ref error)) if error.kind() == io::ErrorKind::AlreadyExists)
+    );
+    assert_eq!(std::fs::read(&claim.path).unwrap(), b"foreign claim bytes");
+    assert_eq!(
+        std::fs::read_dir(config.inbox().join(CLAIMED))
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+// This test entry is invoked in its own process only by the parent below.
+// Exit after the real hard-link publication skips every Rust destructor.
+#[test]
+fn rollback_orphan_crash_child() {
+    let Some(home) = std::env::var_os("AGENT_RELAY_DEVIN_ROLLBACK_ORPHAN_TEST") else {
+        return;
+    };
+    let config = config(Path::new(&home));
+    let _journal = journal_lock(&config.inbox(), true).unwrap();
+    let path = config
+        .inbox()
+        .join(CLAIMED)
+        .join(message_file(SESSION, MESSAGE));
+    let record = read_record(
+        &mut open_record(&path, false).unwrap(),
+        SESSION,
+        &message_file(SESSION, MESSAGE),
+    )
+    .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    test_sync::set_io_event(|event| {
+        if event == "rollback-dir-sync" {
+            std::process::exit(86);
+        }
+        Ok(())
+    });
+    let _ = restore_claim_fence(&path, &record, &config.inbox().join(CLAIMED));
+    panic!("crash child did not reach post-hard-link publication");
+}
+
+#[test]
+fn an_abrupt_post_publication_rollback_orphan_is_recovered_without_changing_the_final_receipt() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    stage(&config, MESSAGE, TEXT);
+    let claim = claim_exact(
+        &config,
+        SESSION,
+        MESSAGE,
+        TEXT,
+        &consumer(&processes(), "own"),
+    )
+    .unwrap()
+    .unwrap();
+    let exact = std::fs::read(&claim.path).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "relay::devin::inbox::tests::rollback_orphan_crash_child",
+            "--nocapture",
+        ])
+        .env("AGENT_RELAY_DEVIN_ROLLBACK_ORPHAN_TEST", home.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() >= Duration::from_secs(30) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("owned rollback crash-test child exceeded deadline");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(86));
+    let directory = config.inbox().join(CLAIMED);
+    let orphans: Vec<_> = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_str()
+                .is_some_and(rollback_temporary_name)
+        })
+        .collect();
+    assert_eq!(
+        orphans.len(),
+        1,
+        "no-Drop process exit must leave an actual orphan"
+    );
+    assert!(same_file::is_same_file(&orphans[0], &claim.path).unwrap());
+    assert_eq!(claim_count(&directory).unwrap(), 2);
+    {
+        let _route = route_lock(&config.inbox()).unwrap();
+        assert!(capacity_locked(&config.inbox()).unwrap());
+    }
+    assert!(!orphans[0].exists());
+    assert_eq!(claim_count(&directory).unwrap(), 1);
+    assert_eq!(std::fs::read(&claim.path).unwrap(), exact);
+    let retained = read_record(
+        &mut open_record(&claim.path, false).unwrap(),
+        SESSION,
+        &claim.receipt.file,
+    )
+    .unwrap();
+    assert_eq!(retained.receipt, claim.receipt);
+    assert_eq!(retained.text.as_deref(), Some(TEXT));
+}
+
+#[test]
+fn orphan_recovery_removes_only_reserved_private_regular_files() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    stage(&config, MESSAGE, TEXT);
+    let claim = claim_exact(
+        &config,
+        SESSION,
+        MESSAGE,
+        TEXT,
+        &consumer(&processes(), "own"),
+    )
+    .unwrap()
+    .unwrap();
+    let exact = std::fs::read(&claim.path).unwrap();
+    let directory = config.inbox().join(CLAIMED);
+    let ours = directory.join(format!(
+        "{ROLLBACK_TEMP_PREFIX}abcdefghijklmnop{ROLLBACK_TEMP_SUFFIX}"
+    ));
+    private_fs::write_private(&ours, b"partial abandoned rollback body").unwrap();
+    let foreign = directory.join("foreign-rollback.tmp");
+    private_fs::write_private(&foreign, b"foreign file").unwrap();
+    let malformed = directory.join(format!("{ROLLBACK_TEMP_PREFIX}short{ROLLBACK_TEMP_SUFFIX}"));
+    private_fs::write_private(&malformed, b"not our reserved pattern").unwrap();
+    let folder = directory.join(format!(
+        "{ROLLBACK_TEMP_PREFIX}qrstuvwxyzABCDEF{ROLLBACK_TEMP_SUFFIX}"
+    ));
+    std::fs::create_dir(&folder).unwrap();
+    #[cfg(unix)]
+    let (link, target) = {
+        let link = directory.join(format!(
+            "{ROLLBACK_TEMP_PREFIX}GHIJKLMNOPQRSTUV{ROLLBACK_TEMP_SUFFIX}"
+        ));
+        let target = home.path().join("foreign-target");
+        private_fs::write_private(&target, b"do not delete through symlink").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        (link, target)
+    };
+    {
+        let _route = route_lock(&config.inbox()).unwrap();
+        assert!(capacity_locked(&config.inbox()).unwrap());
+    }
+    assert!(!ours.exists());
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign file");
+    assert!(malformed.exists());
+    assert!(folder.is_dir());
+    #[cfg(unix)]
+    {
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(
+            std::fs::read(target).unwrap(),
+            b"do not delete through symlink"
+        );
+    }
+    assert_eq!(std::fs::read(&claim.path).unwrap(), exact);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_orphan_unlink_permission_error_keeps_it_counted_without_blocking_free_capacity() {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    stage(&config, MESSAGE, TEXT);
+    let directory = config.inbox().join(CLAIMED);
+    private_dir(&directory).unwrap();
+    let orphan = directory.join(format!(
+        "{ROLLBACK_TEMP_PREFIX}abcdefghijklmnop{ROLLBACK_TEMP_SUFFIX}"
+    ));
+    private_fs::write_private(&orphan, b"abandoned temporary").unwrap();
+    test_sync::set_io_event(|event| {
+        if event == "rollback_orphan_remove" {
+            Err(io::Error::from_raw_os_error(libc::EACCES))
+        } else {
+            Ok(())
+        }
+    });
+    {
+        let _journal = route_lock(&config.inbox()).unwrap();
+        assert!(capacity_locked(&config.inbox()).unwrap());
+        assert!(capacity_outcome(&config.inbox()).is_none());
+    }
+    let claim = claim_exact(
+        &config,
+        SESSION,
+        MESSAGE,
+        TEXT,
+        &consumer(&processes(), "one"),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(orphan.exists());
+    assert_eq!(claim.text, TEXT);
+    // The orphan still consumes one slot alongside the live claim. Unknown
+    // entries count too; none may be evicted to manufacture free capacity.
+    for index in 0..MAX_CLAIMS - 2 {
+        private_fs::write_private(&directory.join(format!("foreign-{index}")), b"foreign").unwrap();
+    }
+    {
+        let _journal = route_lock(&config.inbox()).unwrap();
+        assert_eq!(claim_count(&directory).unwrap(), MAX_CLAIMS);
+        assert!(!capacity_locked(&config.inbox()).unwrap());
+        assert!(matches!(
+            capacity_outcome(&config.inbox()),
+            Some(InjectOutcome::Waiting(_))
+        ));
+    }
+    test_sync::set_io_event(|_| Ok(()));
+    assert!(orphan.exists());
+    assert!(claim.path.exists());
+}
+
+fn veto_with_cleanup_failure(
+    event: &'static str,
+) -> (tempfile::TempDir, DevinConfig, Claim, PathBuf) {
+    let home = tempfile::tempdir().unwrap();
+    let config = config(home.path());
+    let staged = stage(&config, MESSAGE, TEXT);
+    let claim = claim_exact(
+        &config,
+        SESSION,
+        MESSAGE,
+        TEXT,
+        &consumer(&processes(), "one"),
+    )
+    .unwrap()
+    .unwrap();
+    test_sync::set_io_event(move |at| {
+        if at == event {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected terminal cleanup EACCES",
+            ))
+        } else {
+            Ok(())
+        }
+    });
+    let error = defer_origin_if(&config, &claim.receipt, |_| false).unwrap_err();
+    test_sync::set_io_event(|_| Ok(()));
+    assert!(matches!(error.phase, DeferralPhase::TerminalCleanup));
+    assert!(error.to_string().contains("terminal claim remains fenced"));
+    let record = read_record(
+        &mut open_record(&claim.path, false).unwrap(),
+        SESSION,
+        &message_file(SESSION, MESSAGE),
+    )
+    .unwrap();
+    assert_eq!(record.state, State::Undelivered);
+    assert_eq!(record.receipt, claim.receipt);
+    assert!(record.text.is_none());
+    (home, config, claim, staged)
+}
+fn age_receipt(path: &Path) {
+    File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - TOMBSTONE_FOR - Duration::from_secs(1))
+        .unwrap();
+}
+#[test]
+fn vetoed_stage_cleanup_is_terminal_and_retries_on_ordinary_capacity_before_tombstone_age() {
+    let (_home, config, claim, staged) = veto_with_cleanup_failure("terminal_stage_remove");
+    assert_eq!(std::fs::read_to_string(&staged).unwrap(), TEXT);
+    assert!(claim.path.exists());
+    assert!(!pending_exact(&config, SESSION, MESSAGE).unwrap());
+    assert!(defer_unsubmitted(&config, &claim.receipt).is_err());
+    assert!(matches!(
+        observe_claim(&config, &processes(), SESSION, MESSAGE, TEXT),
+        Some(InjectOutcome::Refused(_))
+    ));
+    {
+        let _journal = route_lock(&config.inbox()).unwrap();
+        assert!(capacity_locked(&config.inbox()).unwrap());
+    }
+    assert!(
+        !staged.exists(),
+        "ordinary young-record recovery must retry exact terminal bytes"
+    );
+    assert!(
+        claim.path.exists(),
+        "the replay-horizon fence stays after successful cleanup"
+    );
+    assert!(claim_in(
+        &config.inbox(),
+        SESSION,
+        &Consumer::Hook {
+            process: processes().process(40).unwrap().into()
+        },
+        1
+    )
+    .unwrap()
+    .is_empty());
+    age_receipt(&claim.path);
+    {
+        let _journal = route_lock(&config.inbox()).unwrap();
+        assert!(capacity_locked(&config.inbox()).unwrap());
+    }
+    assert!(!claim.path.exists());
+}
+#[test]
+fn terminal_fence_cannot_retire_until_stage_directory_removal_is_durable() {
+    let (_home, config, claim, staged) = veto_with_cleanup_failure("terminal_stage_sync");
+    assert!(
+        !staged.exists(),
+        "unlink precedes the injected sync failure"
+    );
+    age_receipt(&claim.path);
+    test_sync::set_io_event(|event| {
+        if event == "terminal_stage_sync" {
+            Err(io::Error::other("inbox directory sync unavailable"))
+        } else {
+            Ok(())
+        }
+    });
+    {
+        let _journal = route_lock(&config.inbox()).unwrap();
+        assert!(capacity_locked(&config.inbox()).unwrap());
+        assert_eq!(claim_count(&config.inbox().join(CLAIMED)).unwrap(), 1);
+    }
+    assert!(
+        claim.path.exists(),
+        "an absent but unconfirmed stage must remain fenced"
+    );
+    test_sync::set_io_event(|_| Ok(()));
+    {
+        let _journal = route_lock(&config.inbox()).unwrap();
+        assert!(capacity_locked(&config.inbox()).unwrap());
+    }
+    assert!(!claim.path.exists());
+}
+#[test]
+fn ordinary_terminal_recovery_preserves_different_message_bytes() {
+    let (_home, config, claim, staged) = veto_with_cleanup_failure("terminal_stage_remove");
+    private_fs::write_private(&staged, b"different body").unwrap();
+    let other = stage(&config, "another-message", TEXT);
+    age_receipt(&claim.path);
+    {
+        let _journal = route_lock(&config.inbox()).unwrap();
+        assert!(capacity_locked(&config.inbox()).unwrap());
+    }
+    assert_eq!(std::fs::read(&staged).unwrap(), b"different body");
+    assert_eq!(std::fs::read_to_string(other).unwrap(), TEXT);
+    assert!(claim.path.exists());
+}
+#[cfg(unix)]
+#[test]
+fn ordinary_terminal_recovery_never_deletes_symlink_or_nonprivate_stage_objects() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    for link in [false, true] {
+        let (home, config, claim, staged) = veto_with_cleanup_failure("terminal_stage_remove");
+        let target = home.path().join("unrelated-target");
+        private_fs::write_private(&target, TEXT.as_bytes()).unwrap();
+        if link {
+            std::fs::remove_file(&staged).unwrap();
+            symlink(&target, &staged).unwrap();
+        } else {
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        age_receipt(&claim.path);
+        {
+            let _journal = route_lock(&config.inbox()).unwrap();
+            assert!(capacity_locked(&config.inbox()).unwrap());
+        }
+        assert!(claim.path.exists());
+        assert!(std::fs::symlink_metadata(&staged).is_ok());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), TEXT);
+    }
+}
+#[test]
+fn ordinary_terminal_recovery_never_cleans_uncertain_or_invalid_receipts() {
+    for invalid_record in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let config = config(home.path());
+        stage(&config, MESSAGE, TEXT);
+        let claim = claim_exact(
+            &config,
+            SESSION,
+            MESSAGE,
+            TEXT,
+            &consumer(&processes(), "one"),
+        )
+        .unwrap()
+        .unwrap();
+        if invalid_record {
+            private_fs::write_private(&claim.path, b"unreadable receipt").unwrap();
+        } else {
+            in_doubt(&config, &claim.receipt).unwrap();
+        }
+        let staged = stage(&config, MESSAGE, TEXT);
+        age_receipt(&claim.path);
+        {
+            let _journal = route_lock(&config.inbox()).unwrap();
+            assert!(capacity_locked(&config.inbox()).unwrap());
+        }
+        assert!(claim.path.exists());
+        assert_eq!(std::fs::read_to_string(staged).unwrap(), TEXT);
+    }
+}
+
+#[path = "batched_cleanup_tests.rs"]
+mod batched_cleanup_tests;
+
+#[path = "writer_audit_tests.rs"]
+mod writer_audit_tests;

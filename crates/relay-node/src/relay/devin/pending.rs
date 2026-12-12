@@ -15,6 +15,11 @@ use std::{
     sync::PoisonError,
 };
 
+mod policy;
+mod reservation;
+use policy::{policy_metadata, preserve_address, refresh_origin};
+use reservation::Origin;
+
 const PER_REGISTRATION: usize = 8;
 const PER_REGISTRATION_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OFFERS: usize = 256;
@@ -30,11 +35,19 @@ pub struct PendingMessage {
 #[derive(Clone)]
 struct Offer {
     revision: u64,
+    // Source evidence is independent of origin publication, including ABA.
+    source_revision: u64,
+    // Last I/O operation identity, independent of policy/prune revisions.
+    // Retained through completion to fence rollback of a late commit error.
+    operation: Option<u64>,
     registration: Registration,
     message: PendingMessage,
     // Only fields used by the shared delivery policy. Never a second copy of
     // a message body, attachment payload or provider credential.
     policy: Delivery,
+    // Sanitized source evidence waiting for this exact operation's own proof.
+    deferred_policy: Option<(u64, Delivery)>,
+    origin: Option<Origin>,
 }
 #[derive(Default)]
 pub(crate) struct Offers {
@@ -50,33 +63,23 @@ impl Offers {
             message_id: message.message_id.clone(),
             ..Default::default()
         };
-        self.publish_with_policy(registration, message, &policy)
+        self.publish_with_policy(registration, message, &policy, None)
     }
     fn publish_with_policy(
         &mut self,
         registration: &Registration,
         message: PendingMessage,
         delivery: &Delivery,
+        origin: Option<Origin>,
     ) -> bool {
-        // Bound the additional policy metadata independently of rendered text.
-        if delivery.sender.as_ref().map_or(0, String::len)
-            + delivery.sender_address.as_ref().map_or(0, String::len)
-            > MAX_POLICY_BYTES
-        {
+        let Some(mut policy) = policy_metadata(delivery) else {
             return false;
-        }
+        };
         self.entries.retain(|o| {
             o.registration == *registration
                 || (o.registration.target != registration.target
                     && o.registration.agent_id != registration.agent_id)
         });
-        let mut policy = Delivery {
-            id: delivery.id.clone(),
-            message_id: delivery.message_id.clone(),
-            sender: delivery.sender.clone(),
-            sender_address: delivery.sender_address.clone(),
-            ..Default::default()
-        };
         if let Some(index) = self.entries.iter().position(|o| {
             o.registration == *registration && o.message.delivery_id == message.delivery_id
         }) {
@@ -85,23 +88,19 @@ impl Offers {
             }
             // A delayed push can omit the address a canonical queue read has
             // already established. It cannot erase that verified attribution.
-            if policy.sender_address.is_none()
-                && self.entries[index].policy.sender_address.is_some()
-            {
-                policy.sender_address = self.entries[index].policy.sender_address.clone();
-                policy.sender = self.entries[index].policy.sender.clone();
+            if let Some((_, previous)) = &self.entries[index].deferred_policy {
+                preserve_address(&mut policy, previous);
             }
-            // A canonical queue read may supply a sender address omitted by a
-            // push frame. Keep the original text, but judge the current policy
-            // evidence. Revision-fence snapshots taken before this refresh.
-            if self.entries[index].policy != policy {
-                let Some(revision) = self.revision.checked_add(1) else {
-                    return false;
-                };
-                self.revision = revision;
-                self.entries[index].revision = revision;
-                self.entries[index].policy = policy;
-            }
+            preserve_address(&mut policy, &self.entries[index].policy);
+            let Some(revision) = self.revision.checked_add(1) else {
+                return false;
+            };
+            self.revision = revision;
+            let offer = &mut self.entries[index];
+            offer.revision = revision;
+            offer.source_revision = revision;
+            offer.deferred_policy = None;
+            offer.policy = policy;
             return true;
         }
         let bytes = |m: &PendingMessage| m.text.len() + m.message_id.len() + m.delivery_id.len();
@@ -130,9 +129,13 @@ impl Offers {
         self.revision = revision;
         self.entries.push_back(Offer {
             revision,
+            source_revision: revision,
+            operation: None,
             registration: registration.clone(),
             message,
             policy,
+            deferred_policy: None,
+            origin,
         });
         true
     }
@@ -179,15 +182,23 @@ impl Core {
             .entries
             .retain(|o| !stale.contains(&o.revision));
     }
-    fn prune_devin_offers(&self, config: &DevinConfig) {
+    fn prune_devin_offers(&self, config: &DevinConfig) -> HashSet<u64> {
+        let mut hidden = HashSet::new();
         self.prune_devin_with(|o| {
-            inbox::staged_exact(
-                config,
-                &o.registration.target.id,
-                &o.message.message_id,
-                &o.message.text,
-            )
+            let Some(origin) = o.origin.as_ref() else {
+                return false;
+            };
+            match origin.retained(config, o) {
+                Ok(retained) => retained,
+                Err(_) => {
+                    // Retain the identity for later validation, but exclude
+                    // this revision for the entire current pending read.
+                    hidden.insert(o.revision);
+                    true
+                }
+            }
         });
+        hidden
     }
     fn devin_inbox_config(&self) -> DevinConfig {
         DevinConfig::from_env(&|key| self.config.env.get(key).cloned(), &self.config.home)
@@ -202,7 +213,7 @@ impl Core {
         if registration.target.kind != SessionKind::Devin {
             return vec![];
         }
-        self.prune_devin_offers(&self.devin_inbox_config());
+        let hidden = self.prune_devin_offers(&self.devin_inbox_config());
         // Store -> delivery is Core's existing lock order. No filesystem I/O
         // runs here, and a stale store snapshot cannot erase a newer offer.
         let offers = self.store.read(|store| {
@@ -222,19 +233,87 @@ impl Core {
                 .cloned()
                 .collect::<Vec<_>>()
         });
+        #[cfg(test)]
+        let _ = inbox::test_sync::io_event("pending-snapshot");
         // Do not take the policy lock under the store or delivery locks. This
         // runs again at the managed handoff, after its process/signature work.
         offers
             .into_iter()
+            .filter(|o| !hidden.contains(&o.revision) && o.deferred_policy.is_none())
+            .filter(|o| {
+                o.origin
+                    .as_ref()
+                    .is_some_and(|origin| origin.pending(&self.devin_inbox_config(), o))
+            })
             .filter(|o| {
                 matches!(
                     self.claude_delivery.decide(&o.registration, &o.policy),
                     crate::relay::claude_delivery_policy::Decision::Deliver
                 )
             })
+            .filter(|o| self.live_devin_offer(o, |origin| matches!(origin, Origin::Staged(_))))
             .map(|o| o.message)
             .collect()
     }
+    /// Memory-only current registration/policy check for a controller already
+    /// holding the exact journal lock. Never scans or discovers inbox files.
+    pub fn devin_offer_allowed(
+        &self,
+        registration: &Registration,
+        delivery_id: &str,
+        message_id: &str,
+        text: &str,
+    ) -> bool {
+        let offer = self.store.read(|store| {
+            if !store.registrations.contains(registration) {
+                return None;
+            }
+            self.delivery
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .devin_offers
+                .entries
+                .iter()
+                .find(|o| {
+                    o.registration == *registration
+                        && o.message.delivery_id == delivery_id
+                        && o.message.message_id == message_id
+                        && o.message.text == text
+                        && o.deferred_policy.is_none()
+                        && o.origin.as_ref().is_some_and(Origin::allows_policy)
+                })
+                .cloned()
+        });
+        #[cfg(test)]
+        let _ = inbox::test_sync::io_event("allowed-snapshot");
+        offer.is_some_and(|o| {
+            matches!(
+                self.claude_delivery.decide(registration, &o.policy),
+                crate::relay::claude_delivery_policy::Decision::Deliver
+            ) && self.live_devin_offer(&o, Origin::allows_policy)
+        })
+    }
+    // Final memory-only linearization after filesystem and policy decisions.
+    // No policy mutex or filesystem operation runs under store -> delivery.
+    fn live_devin_offer(&self, snapshot: &Offer, eligible: impl Fn(&Origin) -> bool) -> bool {
+        self.store.read(|store| {
+            store.registrations.contains(&snapshot.registration)
+                && self
+                    .delivery
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .devin_offers
+                    .entries
+                    .iter()
+                    .any(|live| {
+                        live.revision == snapshot.revision
+                            && live.registration == snapshot.registration
+                            && live.message == snapshot.message
+                            && live.origin.as_ref().is_some_and(&eligible)
+                    })
+        })
+    }
+
     pub(crate) fn record_devin_offer(
         &self,
         registration: &Registration,
@@ -280,14 +359,13 @@ impl Core {
             }
         };
         // Journal/filesystem checks stay outside Core's global delivery lock.
-        if !inbox::staged_exact(
-            &config,
-            &registration.target.id,
-            &delivery.message_id,
-            &message.text,
-        ) {
+        let Some(origin) = refresh_origin(&config, registration, &message, previous.as_ref())
+        else {
+            if let Some(old) = previous.as_ref() {
+                self.defer_devin_policy(old, delivery);
+            }
             return;
-        }
+        };
         let mut state = self.delivery.lock().unwrap_or_else(PoisonError::into_inner);
         // Settlement, queue removal or a newer refresh wins over this snapshot.
         if previous.as_ref().is_some_and(|old| {
@@ -297,11 +375,15 @@ impl Core {
                     && o.message.delivery_id == old.message.delivery_id
             })
         }) {
+            drop(state);
+            if let Some(old) = previous.as_ref() {
+                self.defer_devin_policy(old, delivery);
+            }
             return;
         }
         if !state
             .devin_offers
-            .publish_with_policy(registration, message, delivery)
+            .publish_with_policy(registration, message, delivery, Some(origin))
         {
             crate::relay::diagnostics::write(format_args!(
                 "[devin] pending offer view is full; delivery remains queued"

@@ -16,13 +16,22 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+mod origin;
 pub(super) mod recovery;
+mod terminal_cleanup;
+mod terminal_publish;
+pub(super) use origin::{retained_exact, staged_origin, StagedOrigin};
+#[cfg(test)]
+pub(super) mod test_sync;
 
 const CLAIMED: &str = "claimed";
 pub(super) const MAX_TEXT: u64 = 512 * 1024;
 const MAX_RECORD: u64 = MAX_TEXT * 6 + 4096;
 const MAX_BATCH: usize = 32;
 const MAX_CLAIMS: usize = 4096;
+const ROLLBACK_TEMP_PREFIX: &str = ".devin-rollback-v1-";
+const ROLLBACK_TEMP_SUFFIX: &str = ".tmp";
+const ROLLBACK_TEMP_RANDOM: usize = 16;
 // Cursor's inbox uses the same replay horizon: Relaycast redrives for an hour.
 // Only settled tombstones age out; an ambiguous or active claim never does.
 const TOMBSTONE_FOR: Duration = Duration::from_secs(24 * 60 * 60);
@@ -153,6 +162,10 @@ fn valid_generation(value: &str) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
+    /// Distinguishes retries by the same still-live consumer. Older records
+    /// have no nonce and remain readable, but every new claim gets one.
+    #[serde(default)]
+    nonce: String,
     session: String,
     file: String,
     digest: String,
@@ -363,11 +376,15 @@ fn journal_lock(inbox: &Path, exclusive: bool) -> io::Result<File> {
     options.read(true).write(true).create(true);
     let file =
         private_fs::no_follow(private_fs::private(&mut options)).open(inbox.join(".claim.lock"))?;
+    #[cfg(test)]
+    test_sync::journal_event(false);
     if exclusive {
         file.lock_exclusive()?;
     } else {
         FileExt::lock_shared(&file)?;
     }
+    #[cfg(test)]
+    test_sync::journal_event(true);
     Ok(file)
 }
 
@@ -464,36 +481,52 @@ fn staged_text(path: &Path) -> io::Result<String> {
     Ok(text)
 }
 
-fn prune_settled(directory: &Path) -> io::Result<()> {
-    for entry in std::fs::read_dir(directory)?.take(MAX_CLAIMS) {
-        let path = entry?.path();
-        let old = std::fs::symlink_metadata(&path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|at| SystemTime::now().duration_since(at).ok())
-            .is_some_and(|age| age >= TOMBSTONE_FOR);
-        if !old {
+fn rollback_temporary_name(name: &str) -> bool {
+    name.strip_prefix(ROLLBACK_TEMP_PREFIX)
+        .and_then(|tail| tail.strip_suffix(ROLLBACK_TEMP_SUFFIX))
+        .is_some_and(|random| {
+            random.len() == ROLLBACK_TEMP_RANDOM
+                && random.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+}
+// The caller holds the exclusive journal, so no conforming rollback writer
+// can still own a temporary entry. Claim names start with a native session ID
+// and cannot use this reserved dot-prefixed namespace. Unlink only: a temp may
+// be a hard link to the complete published receipt, whose bytes must survive.
+fn recover_rollback_temporaries(directory: &Path) -> io::Result<()> {
+    // At most MAX_CLAIMS records plus one publishing temp fit the protocol.
+    // Unknown/foreign entries are retained, never evicted to create capacity.
+    for entry in std::fs::read_dir(directory)?.take(MAX_CLAIMS + 1) {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(rollback_temporary_name)
+        {
             continue;
         }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Some(session) = name.split('.').next() else {
-            continue;
-        };
-        let record = open_record(&path, false).and_then(|mut f| read_record(&mut f, session, name));
-        let staged_gone = directory.parent().is_some_and(|inbox| {
-            std::fs::symlink_metadata(inbox.join(name))
-                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-        });
-        if staged_gone
-            && record.is_ok_and(|r| matches!(r.state, State::Delivered | State::Undelivered))
+        let metadata = std::fs::symlink_metadata(entry.path())?;
+        if metadata.file_type().is_file()
+            && private_fs::owned_by_current_user(&metadata)
+            && private_fs::private_to_owner(&metadata, 0o077)
         {
-            // A tombstone that cannot be removed still fences replay. It
-            // must not prevent unrelated messages from being claimed.
-            let _ = std::fs::remove_file(path);
+            // A failed unlink remains counted by the capacity check. It must
+            // not prevent unrelated work while other journal slots are free.
+            let _ = remove_rollback_temporary(&entry.path());
         }
     }
+    Ok(())
+}
+
+fn remove_rollback_temporary(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    test_sync::io_event("rollback_orphan_remove")?;
+    std::fs::remove_file(path)
+}
+
+fn prune_settled(directory: &Path) -> io::Result<()> {
+    recover_rollback_temporaries(directory)?;
+    terminal_cleanup::recover(directory)?;
     private_fs::sync_dir(directory)
 }
 
@@ -548,18 +581,62 @@ pub fn claim_exact(
     expected_text: &str,
     consumer: &Consumer,
 ) -> io::Result<Option<Claim>> {
+    claim_exact_if(config, session, message_id, expected_text, consumer, || {
+        true
+    })
+}
+
+/// Like `claim_exact`, but rechecks the caller's current authority after
+/// acquiring the journal lock, immediately before the claim is created.
+/// `admit` must use memory-only policy reads and never enter this journal.
+pub fn claim_exact_if(
+    config: &DevinConfig,
+    session: &str,
+    message_id: &str,
+    expected_text: &str,
+    consumer: &Consumer,
+    mut admit: impl FnMut() -> bool,
+) -> io::Result<Option<Claim>> {
     if message_id.is_empty() {
         return Err(invalid("missing Devin message ID"));
     }
     let inbox = config.inbox();
     let path = inbox.join(message_file(session, message_id));
-    let mut claims = claim_selected(
+    let mut claims = claim_using_checked(
         &inbox,
         session,
         consumer,
         vec![path],
         Some(expected_text),
         1,
+        &mut publish_record,
+        &mut || Ok(admit()),
+    )?;
+    Ok(claims.pop())
+}
+
+/// Pins the exact source-stage object in addition to the caller's policy.
+/// This private guard performs no recursive journal acquisition.
+pub(super) fn claim_origin_if(
+    config: &DevinConfig,
+    session: &str,
+    message_id: &str,
+    text: &str,
+    consumer: &Consumer,
+    origin: &StagedOrigin,
+    mut admit: impl FnMut() -> bool,
+) -> io::Result<Option<Claim>> {
+    let inbox = config.inbox();
+    let path = inbox.join(message_file(session, message_id));
+    let mut claims = claim_using_checked(
+        &inbox,
+        session,
+        consumer,
+        vec![path.clone()],
+        Some(text),
+        1,
+        &mut publish_record,
+        &mut || Ok(origin.matches_checked(&path)? && admit()),
     )?;
     Ok(claims.pop())
 }
@@ -621,6 +698,23 @@ fn publish_record(file: &mut File, record: &Record, directory: &Path) -> io::Res
     private_fs::sync_dir(directory)
 }
 
+fn claim_nonce() -> io::Result<String> {
+    #[cfg(test)]
+    test_sync::io_event("claim-nonce")?;
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut nonce = String::with_capacity(36);
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            nonce.push('-');
+        }
+        nonce.push_str(&format!("{byte:02x}"));
+    }
+    Ok(nonce)
+}
+
 fn create_claim_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -635,6 +729,29 @@ fn claim_using(
     expected: Option<&str>,
     limit: usize,
     publish: &mut impl FnMut(&mut File, &Record, &Path) -> io::Result<()>,
+) -> io::Result<Vec<Claim>> {
+    claim_using_checked(
+        inbox,
+        session,
+        consumer,
+        paths,
+        expected,
+        limit,
+        publish,
+        &mut || Ok(true),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn claim_using_checked(
+    inbox: &Path,
+    session: &str,
+    consumer: &Consumer,
+    paths: Vec<PathBuf>,
+    expected: Option<&str>,
+    limit: usize,
+    publish: &mut impl FnMut(&mut File, &Record, &Path) -> io::Result<()>,
+    admit: &mut impl FnMut() -> io::Result<bool>,
 ) -> io::Result<Vec<Claim>> {
     if !is_session_id(session) {
         return Err(invalid("invalid Devin session"));
@@ -685,6 +802,14 @@ fn claim_using(
                 "Devin staged content does not match the controller's delivery",
             ));
         }
+        if !admit()? {
+            return Ok(claimed);
+        }
+        let nonce = match claim_nonce() {
+            Ok(nonce) => nonce,
+            Err(_) if hook => continue,
+            Err(error) => return Err(error),
+        };
         let path = directory.join(name);
         // create_new provides exclusive ownership on Unix AND Windows. Never
         // use an overwriting rename or a check-then-rename as the claim.
@@ -696,6 +821,7 @@ fn claim_using(
         };
         slots -= 1;
         let receipt = Receipt {
+            nonce,
             session: session.into(),
             file: name.into(),
             digest: hash(&text),
@@ -737,7 +863,11 @@ fn claim_using(
         // An older hook binary does not understand claims. If its staged
         // bytes cannot be removed, withhold this new handoff rather than
         // giving both versions the text. The durable claim stays uncertain.
-        if let Err(error) = std::fs::remove_file(&staged) {
+        #[cfg(test)]
+        let removed = test_sync::remove_stage(&staged).and_then(|_| std::fs::remove_file(&staged));
+        #[cfg(not(test))]
+        let removed = std::fs::remove_file(&staged);
+        if let Err(error) = removed {
             let uncertain = Record {
                 state: State::InDoubt,
                 text: None,
@@ -768,6 +898,15 @@ fn claim_using(
 }
 
 fn transition(inbox: &Path, receipt: &Receipt, state: State) -> io::Result<()> {
+    transition_if(inbox, receipt, state, || true)
+}
+
+fn transition_if(
+    inbox: &Path,
+    receipt: &Receipt,
+    state: State,
+    admit: impl FnOnce() -> bool,
+) -> io::Result<()> {
     if !name_matches(&receipt.session, &receipt.file) {
         return Err(invalid("invalid Devin receipt"));
     }
@@ -778,6 +917,12 @@ fn transition(inbox: &Path, receipt: &Receipt, state: State) -> io::Result<()> {
     let mut record = read_record(&mut file, &receipt.session, &receipt.file)?;
     if record.receipt != *receipt {
         return Err(invalid("Devin claim generation changed"));
+    }
+    if !admit() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Devin admission was revoked",
+        ));
     }
     if record.state == state {
         file.sync_all()?;
@@ -825,17 +970,251 @@ fn transition(inbox: &Path, receipt: &Receipt, state: State) -> io::Result<()> {
 }
 
 fn cleanup_staged(inbox: &Path, receipt: &Receipt) {
-    let staged = inbox.join(&receipt.file);
-    if staged_text(&staged).is_ok_and(|text| hash(&text) == receipt.digest) {
-        let _ = std::fs::remove_file(staged);
-        let _ = private_fs::sync_dir(inbox);
-    }
+    let _ = terminal_cleanup::stage(inbox, receipt);
 }
 
 /// Persist immediately before provider submission, after current authorization
 /// and held-child checks. A lost response or child disconnect must not replay it.
 pub fn submitted(config: &DevinConfig, receipt: &Receipt) -> io::Result<()> {
     transition(&config.inbox(), receipt, State::Submitted)
+}
+
+/// Final current-policy check under the acquired journal and claim locks.
+/// An already-issued submission is not re-authorized by this operation.
+pub fn submitted_if(
+    config: &DevinConfig,
+    receipt: &Receipt,
+    admit: impl FnOnce() -> bool,
+) -> io::Result<()> {
+    transition_if(&config.inbox(), receipt, State::Submitted, admit)
+}
+
+/// Return an exact claim only when the authenticated controller proves no
+/// provider write was attempted. Uncertain/lost grants must use `in_doubt`.
+/// Staged bytes are durable before the old claim disappears. A crash before
+/// that removal leaves the old claim authoritative and cannot replay it.
+pub fn defer_unsubmitted(config: &DevinConfig, receipt: &Receipt) -> io::Result<()> {
+    defer_origin(config, receipt).map(|_| ())
+}
+#[derive(Clone, Debug)]
+pub(super) enum DeferralPhase {
+    BeforeUnlink,
+    FenceRestored,
+    FenceAwaitingSync,
+    VisibleUnknown(StagedOrigin),
+    TerminalCleanup,
+    Removed,
+}
+#[derive(Debug)]
+pub(super) struct DeferralFailure {
+    pub(super) phase: DeferralPhase,
+    error: io::Error,
+}
+impl From<io::Error> for DeferralFailure {
+    fn from(error: io::Error) -> Self {
+        Self {
+            phase: DeferralPhase::BeforeUnlink,
+            error,
+        }
+    }
+}
+impl std::fmt::Display for DeferralFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let phase = match self.phase {
+            DeferralPhase::BeforeUnlink => "before claim unlink",
+            DeferralPhase::FenceRestored => "original claim fence restored",
+            DeferralPhase::FenceAwaitingSync => {
+                "complete original fence awaits directory sync; authority unverified"
+            }
+            DeferralPhase::VisibleUnknown(_) => {
+                "commit uncertain; restored message may already be queued; do not repeat"
+            }
+            DeferralPhase::TerminalCleanup => {
+                "terminal claim remains fenced; staged cleanup awaits retry"
+            }
+            DeferralPhase::Removed => "offer removed; original claim remains fenced",
+        };
+        write!(f, "Devin deferral failed ({phase}): {}", self.error)
+    }
+}
+impl std::error::Error for DeferralFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+impl DeferralFailure {
+    pub(super) fn into_io(self) -> io::Error {
+        io::Error::new(self.error.kind(), self)
+    }
+}
+pub(super) fn defer_origin(config: &DevinConfig, receipt: &Receipt) -> io::Result<StagedOrigin> {
+    defer_origin_if(config, receipt, |_| true).map_err(DeferralFailure::into_io)
+}
+/// Publish Core's renewed source identity while the journal still excludes
+/// normal hooks. Removed authority discards the exact restored object instead
+/// of exposing a stage that no longer belongs to a queued delivery.
+pub(super) fn defer_origin_if(
+    config: &DevinConfig,
+    receipt: &Receipt,
+    complete: impl FnOnce(&StagedOrigin) -> bool,
+) -> Result<StagedOrigin, DeferralFailure> {
+    let inbox = config.inbox();
+    if !name_matches(&receipt.session, &receipt.file) {
+        return Err(invalid("invalid Devin receipt").into());
+    }
+    let _journal = journal_lock(&inbox, true)?;
+    let path = inbox.join(CLAIMED).join(&receipt.file);
+    let mut file = open_record(&path, true)?;
+    file.lock_exclusive()?;
+    let record = read_record(&mut file, &receipt.session, &receipt.file)?;
+    if record.receipt != *receipt || !matches!(record.state, State::Claimed | State::Submitted) {
+        return Err(invalid("Devin claim cannot be deferred").into());
+    }
+    let staged = inbox.join(&receipt.file);
+    let origin = restore_deferred_stage(&inbox, receipt, &record)?;
+    #[cfg(test)]
+    test_sync::defer_restored();
+    // Linearization point: the durable claim remains authoritative through
+    // Core's completion decision. A later ordinary removal follows a deferral
+    // that already won; no global delivery mutex spans the filesystem commit.
+    if !complete(&origin) {
+        terminal_publish::publish(&path, &file, &record, &inbox.join(CLAIMED))?;
+        terminal_cleanup::stage(&inbox, receipt).map_err(|error| DeferralFailure {
+            phase: DeferralPhase::TerminalCleanup,
+            error,
+        })?;
+        return Err(DeferralFailure {
+            phase: DeferralPhase::Removed,
+            error: invalid("Devin offer was removed before deferral completed"),
+        });
+    }
+    #[cfg(test)]
+    test_sync::defer_commit()?;
+    std::fs::remove_file(&path)?;
+    let committed = sync_deferred_unlink(&inbox.join(CLAIMED));
+    if let Err(error) = committed {
+        // Still under the journal: recreate and durably sync the exact old
+        // fence before touching the stage. A failed rollback is explicit,
+        // never confused with a pre-unlink failure or a positive deferral.
+        let restored = restore_claim_fence(&path, &record, &inbox.join(CLAIMED));
+        let (phase, error) = match restored {
+            Ok(()) => {
+                if origin.matches(&staged) {
+                    let _ =
+                        std::fs::remove_file(&staged).and_then(|_| private_fs::sync_dir(&inbox));
+                }
+                (DeferralPhase::FenceRestored, error)
+            }
+            Err(RollbackFailure::AwaitingSync(rollback)) => (
+                DeferralPhase::FenceAwaitingSync,
+                io::Error::new(error.kind(), format!("{error}; rollback: {rollback}")),
+            ),
+            Err(RollbackFailure::Unpublished(rollback)) => (
+                DeferralPhase::VisibleUnknown(origin),
+                io::Error::new(error.kind(), format!("{error}; rollback: {rollback}")),
+            ),
+        };
+        return Err(DeferralFailure { phase, error });
+    }
+    Ok(origin)
+}
+
+fn sync_deferred_unlink(directory: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    test_sync::defer_unlinked()?;
+    private_fs::sync_dir(directory)
+}
+#[derive(Debug)]
+enum RollbackFailure {
+    Unpublished(io::Error),
+    AwaitingSync(io::Error),
+}
+impl From<io::Error> for RollbackFailure {
+    fn from(error: io::Error) -> Self {
+        Self::Unpublished(error)
+    }
+}
+fn restore_claim_fence(
+    path: &Path,
+    record: &Record,
+    directory: &Path,
+) -> Result<(), RollbackFailure> {
+    #[cfg(test)]
+    test_sync::defer_rollback()?;
+    restore_claim_fence_using(path, record, directory, |file, record| {
+        serde_json::to_writer(&mut *file, record)
+            .map_err(|_| invalid("could not write rollback claim"))?;
+        file.sync_all()
+    })
+}
+fn restore_claim_fence_using(
+    path: &Path,
+    record: &Record,
+    directory: &Path,
+    write: impl FnOnce(&mut File, &Record) -> io::Result<()>,
+) -> Result<(), RollbackFailure> {
+    let mut temporary = tempfile::Builder::new()
+        .prefix(ROLLBACK_TEMP_PREFIX)
+        .suffix(ROLLBACK_TEMP_SUFFIX)
+        .rand_bytes(ROLLBACK_TEMP_RANDOM)
+        .tempfile_in(directory)?;
+    private_fs::set_mode(temporary.path(), 0o600)?;
+    write(temporary.as_file_mut(), record)?;
+    // Same-filesystem hard-link publication is atomic and never replaces a
+    // foreign final path. Only a complete, synced private record can appear.
+    std::fs::hard_link(temporary.path(), path)?;
+    #[cfg(test)]
+    test_sync::io_event("rollback-dir-sync").map_err(RollbackFailure::AwaitingSync)?;
+    private_fs::sync_dir(directory).map_err(RollbackFailure::AwaitingSync)
+}
+/// Operational uncertainty cannot become authority by a plain cache restore.
+/// A later caller may re-establish this exact known-zero-write receipt only
+/// after both its record and directory have been synced under the journal.
+pub(super) fn confirm_unwritten_claim(
+    config: &DevinConfig,
+    receipt: &Receipt,
+    text: &str,
+) -> io::Result<bool> {
+    let inbox = config.inbox();
+    let _journal = journal_lock(&inbox, true)?;
+    let mut file = match open_record(&inbox.join(CLAIMED).join(&receipt.file), true) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    file.lock_exclusive()?;
+    let record = read_record(&mut file, &receipt.session, &receipt.file)?;
+    if record.receipt != *receipt
+        || !matches!(record.state, State::Claimed | State::Submitted)
+        || record.text.as_deref() != Some(text)
+    {
+        return Ok(false);
+    }
+    file.sync_all()?;
+    private_fs::sync_dir(&inbox.join(CLAIMED))?;
+    Ok(true)
+}
+
+fn restore_deferred_stage(
+    inbox: &Path,
+    receipt: &Receipt,
+    record: &Record,
+) -> io::Result<StagedOrigin> {
+    let text = record
+        .text
+        .as_deref()
+        .ok_or_else(|| invalid("Devin claim has no retained text"))?;
+    let staged = inbox.join(&receipt.file);
+    match staged_text(&staged) {
+        Ok(previous) if previous != text => return Err(invalid("Devin staged content changed")),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            private_fs::write_atomic(&staged, text.as_bytes())?;
+        }
+        Err(error) => return Err(error),
+    }
+    private_fs::sync_dir(inbox)?;
+    StagedOrigin::at(&staged)
 }
 
 /// The caller must hold a correlated positive provider insertion confirmation.
