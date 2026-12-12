@@ -75,11 +75,7 @@ mod tests {
                 include_bytes!("../../tests/fixtures/platform-tls/ca.der").to_vec(),
             ))
             .unwrap();
-        Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        )
+        Arc::new(crate::relay::websocket_tls::client_config_with_roots(roots))
     }
     fn tls_server() -> (std::net::SocketAddr, thread::JoinHandle<bool>) {
         let cert = rustls::pki_types::CertificateDer::from(
@@ -88,12 +84,10 @@ mod tests {
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(
             include_bytes!("../../tests/fixtures/platform-tls/localhost-key.der").to_vec(),
         );
-        let config = Arc::new(
-            rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert], key.into())
-                .unwrap(),
-        );
+        let config = Arc::new(crate::relay::websocket_tls::server_config_with_single_cert(
+            cert,
+            key.into(),
+        ));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {

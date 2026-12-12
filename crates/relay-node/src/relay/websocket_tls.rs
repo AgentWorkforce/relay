@@ -170,6 +170,40 @@ struct Roots {
     complete: bool,
 }
 
+/// aws-lc-rs's own default provider: `X25519MLKEM768` first, then the
+/// classical groups. Not installed as rustls's process default.
+fn aws_lc_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    rustls::crypto::aws_lc_rs::default_provider().into()
+}
+
+/// A client config for `store` that names aws-lc-rs explicitly.
+///
+/// `ClientConfig::builder()` will not choose a provider: ureq and reqwest
+/// still compile rustls's ring feature, so both providers are enabled.
+/// Passing this provider leaves every other crate's process default alone.
+pub(crate) fn client_config_with_roots(store: rustls::RootCertStore) -> rustls::ClientConfig {
+    rustls::ClientConfig::builder_with_provider(aws_lc_provider())
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs default provider supports TLS 1.2 and TLS 1.3")
+        .with_root_certificates(store)
+        .with_no_client_auth()
+}
+
+/// A local test server on the same provider. `ServerConfig::builder()` would
+/// install or panic on the process default while ring is also compiled.
+#[cfg(test)]
+pub(crate) fn server_config_with_single_cert(
+    cert: rustls::pki_types::CertificateDer<'static>,
+    key: rustls::pki_types::PrivateKeyDer<'static>,
+) -> rustls::ServerConfig {
+    rustls::ServerConfig::builder_with_provider(aws_lc_provider())
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs default provider supports TLS 1.2 and TLS 1.3")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .expect("test certificate")
+}
+
 /// One configuration, built by the first connect while later ones wait for
 /// it, and read again once it is `REFRESH_AFTER` old (`PARTIAL_REFRESH_AFTER`
 /// for a read that reported errors). A platform that offered no roots is
@@ -199,11 +233,7 @@ impl Shared {
         } else {
             PARTIAL_REFRESH_AFTER
         };
-        let config = Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(store)
-                .with_no_client_auth(),
-        );
+        let config = Arc::new(client_config_with_roots(store));
         if keep {
             *shared = Some((now, keep_for, config.clone()));
         }
@@ -235,6 +265,34 @@ mod tests {
             store: rustls::RootCertStore::empty(),
             complete: true,
         }
+    }
+
+    #[test]
+    fn the_advertised_groups_start_with_x25519mlkem768() {
+        let config = client_config();
+        let groups: Vec<rustls::NamedGroup> = config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(
+            groups.first().copied(),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        // Preferred, not required: current peers still negotiate these.
+        assert!(groups.contains(&rustls::NamedGroup::X25519));
+        assert!(groups.contains(&rustls::NamedGroup::secp256r1));
+        assert!(groups.contains(&rustls::NamedGroup::secp384r1));
+        assert!(config
+            .crypto_provider()
+            .cipher_suites
+            .iter()
+            .any(|suite| { suite.version().version == rustls::ProtocolVersion::TLSv1_2 }));
+        assert!(
+            rustls::crypto::CryptoProvider::get_default().is_none(),
+            "the shared client must not install a process-wide CryptoProvider"
+        );
     }
 
     #[test]
