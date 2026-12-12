@@ -1012,6 +1012,10 @@ jobs:
     name: Create Release
     needs: [build, build-node, build-standalone, verify-binaries]
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
     # Standalone checks are absent for sdk and cli-prerelease. The node
     # binaries are always built, including during dry runs.
     if: |
@@ -1060,6 +1064,23 @@ jobs:
                 exit 1
               fi
             fi
+          fi
+
+      - name: Verify stable CLI release source
+        if: github.event.inputs.dry_run != 'true' && needs.build.outputs.is_prerelease != 'true' && (github.event.inputs.package == 'all' || github.event.inputs.package == 'main')
+        env:
+          RELEASE_TAG_EXISTS: ${{ steps.release_tag.outputs.exists }}
+        run: |
+          set -euo pipefail
+          git fetch origin refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "::error::Stable CLI release source must already be on main." >&2
+            exit 1
+          fi
+          if [ "$RELEASE_TAG_EXISTS" != "true" ] &&
+            ! git diff --quiet "$GITHUB_SHA" refs/remotes/origin/main -- ':(glob)changelog.d/release-*.json'; then
+            echo "::error::The finalized changelog releases have changed. Redispatch the release from current main." >&2
+            exit 1
           fi
 
       - name: Download build artifacts
@@ -1138,184 +1159,6 @@ jobs:
         with:
           node-version: '22.14.0'
 
-      - name: Generate changelog entry
-        if: github.event.inputs.dry_run != 'true' && steps.release_tag.outputs.exists != 'true' && (github.event.inputs.package == 'all' || github.event.inputs.package == 'main')
-        run: |
-          NEW_VERSION="${{ needs.build.outputs.new_version }}"
-          IS_PRERELEASE="${{ needs.build.outputs.is_prerelease }}"
-          TODAY=$(date -u +%Y-%m-%d)
-
-          # Skip changelog generation for prereleases
-          if [ "$IS_PRERELEASE" = "true" ]; then
-            echo "Skipping changelog generation for prerelease v${NEW_VERSION}"
-            exit 0
-          fi
-
-          # Get last published stable tag (semver only, excluding prerelease
-          # tags like v2.1.0-beta.1 and withdrawn stable tags).
-          LAST_TAG=$(
-            git tag -l --sort=-v:refname |
-              grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' |
-              grep -Ev "$WITHDRAWN_STABLE_TAG_PATTERN" |
-              head -n1
-          )
-          if [ -z "$LAST_TAG" ]; then
-            echo "No previous tag found, skipping changelog generation"
-            exit 0
-          fi
-
-          echo "Generating changelog from ${LAST_TAG} to HEAD for v${NEW_VERSION}"
-
-          cat > /tmp/gen-changelog.mjs << 'GENEOF'
-          import { execSync } from 'node:child_process';
-          import { readFileSync, writeFileSync } from 'node:fs';
-
-          const [,, lastTag, newVersion, today] = process.argv;
-
-          const log = execSync(
-            `git log ${lastTag}..HEAD --pretty=format:"%s%x00" --no-merges`,
-            { encoding: 'utf-8' }
-          ).trim();
-
-          if (!log) {
-            console.log('No commits since last tag, skipping changelog');
-            process.exit(0);
-          }
-
-          function parseSubject(subject) {
-            const conventional = subject.match(
-              /^(feat|fix|refactor|perf|chore|test|ci|docs|build|style|security|deprecate|deprecated|remove|removed)(\(([^)]+)\))?(!)?:\s*(.*)$/i
-            );
-
-            if (!conventional) {
-              return {
-                type: 'changed',
-                scope: '',
-                title: cleanTitle(subject),
-                breaking: false,
-              };
-            }
-
-            const [, typeRaw, , scopeRaw = '', bang = '', titleRaw] = conventional;
-            const type = typeRaw.toLowerCase();
-            return {
-              type,
-              scope: scopeRaw.toLowerCase(),
-              title: cleanTitle(titleRaw),
-              breaking: bang === '!',
-            };
-          }
-
-          function cleanTitle(title) {
-            const cleaned = title
-              .replace(/\s*\(#[0-9]+(?:[^)]*)?\)/g, '')
-              .replace(/\s+#\d+\b/g, '')
-              .replace(/\s+/g, ' ')
-              .trim();
-            return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
-          }
-
-          function shouldSkip({ type, scope, title }) {
-            const text = title.toLowerCase();
-            if (type === 'chore' && (scope === 'release' || scope === 'prerelease')) return true;
-            if (scope === 'trajectories' || scope === 'comments') return true;
-            if (text.includes('compact trajectories')) return true;
-            if (text.includes('record ') && text.includes('trajectory')) return true;
-            if (text.includes('address pr review')) return true;
-            if (text.includes('review feedback')) return true;
-            if (text.includes('retrigger flaky')) return true;
-            if (text === 'clean up skills' || text === 'bump skills') return true;
-            if (
-              (type === 'chore' || type === 'style') &&
-              (text.startsWith('auto-format ') || text.startsWith('format '))
-            ) {
-              return true;
-            }
-            if (text.startsWith('revert version bump')) return true;
-            return title.length === 0;
-          }
-
-          function sectionFor(commit) {
-            if (commit.breaking) return 'Breaking Changes';
-            if (commit.type === 'feat') return 'Added';
-            if (commit.type === 'fix') return 'Fixed';
-            if (commit.type === 'security') return 'Security';
-            if (commit.type === 'deprecate' || commit.type === 'deprecated') return 'Deprecated';
-            if (commit.type === 'remove' || commit.type === 'removed') return 'Removed';
-            return 'Changed';
-          }
-
-          const sections = new Map([
-            ['Breaking Changes', []],
-            ['Added', []],
-            ['Changed', []],
-            ['Deprecated', []],
-            ['Removed', []],
-            ['Fixed', []],
-            ['Security', []],
-          ]);
-
-          for (const subject of log.split('\0').map(subject => subject.trim()).filter(Boolean)) {
-            const parsed = parseSubject(subject);
-            if (shouldSkip(parsed)) continue;
-            const section = sectionFor(parsed);
-            const entries = sections.get(section);
-            if (!entries.includes(parsed.title)) entries.push(parsed.title);
-          }
-
-          const changelog = readFileSync('CHANGELOG.md', 'utf-8');
-
-          // Curated [Unreleased] entries are authoritative (AGENTS.md "Changelog"):
-          // move them under the new version and restore a bare, empty [Unreleased]
-          // heading. Commit subjects are only the fallback for an empty block.
-          const unreleased = changelog.match(
-            /^## \[Unreleased(?: - (?:Patch|Minor|Major))?\][ \t]*\n([\s\S]*?)(?=^## \[|(?![\s\S]))/m
-          );
-          const curated = unreleased ? unreleased[1].trim() : '';
-
-          let body = curated;
-          if (!body) {
-            if ([...sections.values()].every(entries => entries.length === 0)) {
-              console.log('No curated entries and no changelog-worthy commits since last tag, skipping changelog');
-              process.exit(0);
-            }
-            const lines = [];
-            for (const [section, entries] of sections) {
-              if (entries.length === 0) continue;
-              lines.push(`### ${section}`);
-              lines.push('');
-              for (const entry of entries) lines.push(`- ${entry}`);
-              lines.push('');
-            }
-            body = lines.join('\n').trimEnd();
-          }
-
-          const newEntry = `## [${newVersion}] - ${today}\n\n${body}\n\n`;
-
-          if (unreleased) {
-            const start = unreleased.index;
-            const end = start + unreleased[0].length;
-            writeFileSync(
-              'CHANGELOG.md',
-              changelog.slice(0, start) + '## [Unreleased]\n\n' + newEntry + changelog.slice(end)
-            );
-          } else {
-            // No [Unreleased] heading: insert before the first versioned entry
-            // Use \d to match versioned headings (e.g. ## [2.1.5])
-            const match = changelog.match(/\n## \[\d/);
-            const insertAt = match ? match.index : -1;
-            if (insertAt === -1) {
-              writeFileSync('CHANGELOG.md', changelog.trimEnd() + '\n\n' + newEntry);
-            } else {
-              writeFileSync('CHANGELOG.md', changelog.slice(0, insertAt + 1) + newEntry + changelog.slice(insertAt + 1));
-            }
-          }
-
-          console.log(`Changelog updated for v${newVersion}`);
-          GENEOF
-
-          node /tmp/gen-changelog.mjs "$LAST_TAG" "$NEW_VERSION" "$TODAY"
-
       - name: Compact trajectories
         if: github.event.inputs.dry_run != 'true' && steps.release_tag.outputs.exists != 'true' && (github.event.inputs.package == 'all' || github.event.inputs.package == 'main')
         run: |
@@ -1346,6 +1189,13 @@ jobs:
           # Restore the versioned lockfile after any npx side effects.
           cp /tmp/release-package-lock.json package-lock.json
 
+      - name: Prepare stable changelog records
+        if: github.event.inputs.dry_run != 'true' && steps.release_tag.outputs.exists != 'true' && needs.build.outputs.is_prerelease != 'true' && (github.event.inputs.package == 'all' || github.event.inputs.package == 'main')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.new_version }}
+        run: node scripts/changelog.mjs release "$VERSION" "$GITHUB_SHA"
+
       - name: Commit and tag
         if: github.event.inputs.dry_run != 'true' && steps.release_tag.outputs.exists != 'true'
         env:
@@ -1360,7 +1210,7 @@ jobs:
 
           # Stage version-bumped files (must be separate from optional paths
           # because git add fails entirely if any path doesn't exist)
-          git add package.json package-lock.json packages/*/package.json CHANGELOG.md
+          git add package.json package-lock.json packages/*/package.json
           # Stage optional paths that may not exist (trajectories already committed in prior step)
           git add .trajectories/ 2>/dev/null || true
           # Keep generated version/compaction commits on the immutable tag.
@@ -1371,6 +1221,14 @@ jobs:
             else
               git commit -m "chore(release): v${NEW_VERSION}"
             fi
+          fi
+
+          # Keep changelog artifacts on the tag in their own commit. Finalize
+          # can replay the version bumps and regenerate against current main.
+          if [[ "$IS_PRERELEASE" != true && ( "$PACKAGE_MODE" == all || "$PACKAGE_MODE" == main ) ]]; then
+            node scripts/changelog.mjs render
+            git add changelog.d CHANGELOG.md
+            git commit -m "chore(changelog): record v${NEW_VERSION}"
           fi
 
           TAG_TARGET=$(git rev-parse HEAD)
@@ -1416,6 +1274,7 @@ jobs:
         if: github.event.inputs.dry_run != 'true' && steps.release_tag.outputs.release_exists != 'true' && needs.build.outputs.is_prerelease != 'true'
         uses: softprops/action-gh-release@v2
         with:
+          token: ${{ steps.create_github_app_token.outputs.token }}
           tag_name: v${{ needs.build.outputs.new_version }}
           name: v${{ needs.build.outputs.new_version }}
           make_latest: false
@@ -1425,13 +1284,12 @@ jobs:
           overwrite_files: false
           fail_on_unmatched_files: true
           generate_release_notes: true
-        env:
-          GITHUB_TOKEN: ${{ steps.create_github_app_token.outputs.token }}
 
       - name: Create GitHub Release (prerelease)
         if: github.event.inputs.dry_run != 'true' && steps.release_tag.outputs.release_exists != 'true' && needs.build.outputs.is_prerelease == 'true'
         uses: softprops/action-gh-release@v2
         with:
+          token: ${{ steps.create_github_app_token.outputs.token }}
           tag_name: v${{ needs.build.outputs.new_version }}
           name: v${{ needs.build.outputs.new_version }} (prerelease)
           prerelease: true
@@ -1442,8 +1300,6 @@ jobs:
           overwrite_files: false
           fail_on_unmatched_files: true
           generate_release_notes: true
-        env:
-          GITHUB_TOKEN: ${{ steps.create_github_app_token.outputs.token }}
 
       - name: Upload only missing assets on release retries
         if: github.event.inputs.dry_run != 'true' && steps.release_tag.outputs.release_exists == 'true'
@@ -1545,42 +1401,7 @@ jobs:
           VERSION: ${{ needs.build.outputs.new_version }}
           PACKAGE_MODE: ${{ github.event.inputs.package }}
           IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
-        run: |
-          set -euo pipefail
-          git config user.name "GitHub Actions"
-          git config user.email "actions@github.com"
-          TAG="v${VERSION}"
-          annotation=$(git for-each-ref --format='%(contents)' "refs/tags/${TAG}")
-          grep -Fxq "Source: ${GITHUB_SHA}" <<<"$annotation"
-          grep -Fxq "Mode: ${PACKAGE_MODE}" <<<"$annotation"
-          git merge-base --is-ancestor "$GITHUB_SHA" "$TAG"
-          BRANCH=main
-          if [ "$IS_PRERELEASE" = "true" ]; then BRANCH=staging; fi
-          BASE="$GITHUB_SHA"
-          if git ls-remote --exit-code --heads origin "refs/heads/${BRANCH}" >/dev/null; then
-            git fetch origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}"
-            BASE="origin/${BRANCH}"
-          else
-            status=$?
-            # A first prerelease can create staging. Network/authentication
-            # errors must fail instead of being treated as an absent branch.
-            if [ "$status" -ne 2 ] || [ "$BRANCH" != "staging" ]; then exit "$status"; fi
-          fi
-          # Staging can still point at an earlier prerelease's source. Include
-          # this release's source before replaying generated metadata. Merge
-          # conflicts fail safely rather than losing either branch's changes.
-          git checkout --detach "$BASE"
-          git merge --no-edit "$GITHUB_SHA"
-          BASE=$(git rev-parse HEAD)
-          # Replay only generated release commits, including optional trajectory
-          # compaction, onto the current branch. Already applied patches are
-          # skipped on retries. The immutable tag continues to identify what
-          # was built; newer source commits on the branch are preserved.
-          git rebase --onto "$BASE" "$GITHUB_SHA" "$TAG"
-          test "$(node -p "require('./package.json').version")" = "$VERSION"
-          # A concurrent branch advance causes a safe non-fast-forward failure;
-          # retrying fetches the newer branch. Never force-push a release branch.
-          git push origin "HEAD:refs/heads/${BRANCH}"
+        run: bash scripts/advance-release-branch.sh
 
       - name: Promote verified stable release to latest
         if: needs.build.outputs.is_prerelease != 'true'
