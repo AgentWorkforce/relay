@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `agent-relay-node`: VS Code Copilot chats on macOS can join Relay again.
 
+- Windows: T3 Code chats installed in the vendor's `t3code` directory are recognized with the current packaged compile-cache path. Relay also recognizes their live loopback listener on Windows versions that return an incorrect TCP row state, so their existing Codex and Claude conversations can receive messages. Codex delivery receipts also accept T3's percent-escaped message IDs instead of reporting a successful handoff as uncertain, and recognize the tool-origin notice T3 adds when recording a delivered message.
+
 ## [18.22.0] - 2026-12-10
 
 ### Added

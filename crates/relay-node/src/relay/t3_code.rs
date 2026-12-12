@@ -17,9 +17,9 @@ pub(super) fn windows_path(path: &Path) -> String {
     }
 }
 
-/// Default Electron installer layouts, with the Windows product name as both
-/// the install directory and the image name. A portable binary or one copied
-/// into a project directory does not identify the desktop host.
+/// Default Electron installer layouts: the product directory used by older
+/// installers, or the vendor's `t3code` directory. A portable binary or one
+/// copied into a project directory does not identify the desktop host.
 pub(super) fn windows_app(executable: &Path) -> bool {
     let path = windows_path(executable);
     let mut components = path.split('/');
@@ -30,7 +30,7 @@ pub(super) fn windows_app(executable: &Path) -> bool {
         return false;
     }
     let components: Vec<_> = components.collect();
-    let (product, image) = match components.as_slice() {
+    let (directory, image) = match components.as_slice() {
         ["users", user, "appdata", "local", "programs", product, image]
             if !matches!(*user, "" | "." | "..") =>
         {
@@ -39,8 +39,11 @@ pub(super) fn windows_app(executable: &Path) -> bool {
         ["program files" | "program files (x86)", product, image] => (product, image),
         _ => return false,
     };
-    image.strip_suffix(".exe") == Some(*product)
-        && (*product == "t3 code"
+    let Some(product) = image.strip_suffix(".exe") else {
+        return false;
+    };
+    (*directory == product || *directory == "t3code")
+        && (product == "t3 code"
             || product
                 .strip_prefix("t3 code (")
                 .and_then(|channel| channel.strip_suffix(')'))
@@ -79,8 +82,13 @@ pub(super) fn windows_backend(table: &dyn ProcessTable, uid: u32, pid: i32) -> O
     let argv = arguments.get(1..)?;
     let packaged = if let [flag, preload, remaining @ ..] = argv {
         if flag == "--require" {
-            if windows_path(Path::new(preload))
-                != format!("{directory}/resources/app.asar/dist-electron/compilecache.cjs")
+            let preload = windows_path(Path::new(preload));
+            if ![
+                "dist-electron/compilecache.cjs",
+                "apps/desktop/dist-electron/compilecache.cjs",
+            ]
+            .iter()
+            .any(|entry| preload == format!("{directory}/resources/app.asar/{entry}"))
             {
                 return None;
             }
@@ -110,4 +118,86 @@ pub(super) fn windows_backend(table: &dyn ProcessTable, uid: u32, pid: i32) -> O
         executable,
         entry: PathBuf::from(first),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::relay::process::{FakeProcess, FakeProcesses};
+
+    #[test]
+    fn recognizes_installer_layouts_but_not_portable_or_mismatched_images() {
+        for path in [
+            r"C:\Users\me\AppData\Local\Programs\t3code\T3 Code (Beta).exe",
+            r"C:\Users\me\AppData\Local\Programs\t3code\T3 Code.exe",
+            r"C:\Program Files\t3code\T3 Code (Beta).exe",
+            r"C:\Users\me\AppData\Local\Programs\T3 Code (Beta)\T3 Code (Beta).exe",
+            r"C:\Program Files\T3 Code\T3 Code.exe",
+        ] {
+            assert!(windows_app(Path::new(path)), "{path}");
+        }
+        for path in [
+            r"C:\scratch\t3code\T3 Code (Beta).exe",
+            r"C:\Users\me\AppData\Local\Programs\other\T3 Code (Beta).exe",
+            r"C:\Users\me\AppData\Local\Programs\t3code\other.exe",
+            r"C:\Users\me\AppData\Local\Programs\T3 Code\T3 Code (Beta).exe",
+            r"C:\Users\me\AppData\Local\Programs\t3code\T3 Code ().exe",
+        ] {
+            assert!(!windows_app(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn backend_accepts_both_packaged_preloads_and_rejects_foreign_paths() {
+        let host = r"C:\Users\me\AppData\Local\Programs\t3code\T3 Code (Beta).exe";
+        let entry = r"C:\Users\me\AppData\Local\Programs\t3code\resources\server.asar\apps\server\dist\bin.mjs";
+        let table = FakeProcesses {
+            clock: Some(StartClock::Windows),
+            ..Default::default()
+        };
+        table.insert(
+            10,
+            FakeProcess {
+                parent: 1,
+                start: 10,
+                uid: 42,
+                executable: Some(host.into()),
+                ..Default::default()
+            },
+        );
+        for (preload, accepted) in [
+            (
+                r"C:\Users\me\AppData\Local\Programs\t3code\resources\app.asar\dist-electron\compileCache.cjs",
+                true,
+            ),
+            (
+                r"C:\Users\me\AppData\Local\Programs\t3code\resources\app.asar\apps\desktop\dist-electron\compileCache.cjs",
+                true,
+            ),
+            (r"C:\scratch\compileCache.cjs", false),
+            (
+                r"C:\Users\me\AppData\Local\Programs\other\resources\app.asar\apps\desktop\dist-electron\compileCache.cjs",
+                false,
+            ),
+        ] {
+            table.insert(
+                11,
+                FakeProcess {
+                    parent: 10,
+                    start: 11,
+                    uid: 42,
+                    executable: Some(host.into()),
+                    arguments: [host, "--require", preload, entry, "--bootstrap-fd", "3"]
+                        .map(str::to_owned)
+                        .to_vec(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                windows_backend(&table, 42, 11).is_some(),
+                accepted,
+                "{preload}"
+            );
+        }
+    }
 }
