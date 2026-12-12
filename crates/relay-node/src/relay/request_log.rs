@@ -93,10 +93,25 @@ fn bounded(value: &str, limit: usize) -> String {
     result
 }
 fn scrub_text(value: &str, secret: &str) -> String {
+    scrub_text_with(value, secret, crate::relay::cf_access::config())
+}
+
+/// [`scrub_text`] with the Cloudflare Access configuration given.
+fn scrub_text_with(
+    value: &str,
+    secret: &str,
+    access: Option<&crate::relay::cf_access::Config>,
+) -> String {
     let value = if secret.is_empty() {
         value.to_owned()
     } else {
         value.replace(secret, "[redacted]")
+    };
+    // Every request to the site also carries the Cloudflare Access service
+    // token, which an error may echo.
+    let value = match access {
+        Some(access) => access.redact(&value),
+        None => value,
     };
     // Also redact credentials echoed by a service in otherwise unstructured errors.
     value
@@ -429,6 +444,29 @@ mod tests {
         assert!(logged.contains("desk"), "{logged}");
     }
     static TEST_LOCK: Mutex<()> = Mutex::new(());
+    #[test]
+    fn removes_the_cloudflare_access_token_echoed_in_an_error() {
+        let access = crate::relay::cf_access::Config::load(
+            |name| match name {
+                "AGENT_RELAY_CF_ACCESS_CLIENT_ID" => Some("synthetic-id.access".into()),
+                "AGENT_RELAY_CF_ACCESS_CLIENT_SECRET" => Some("synthetic-cf-secret".into()),
+                _ => None,
+            },
+            |_| unreachable!(),
+            Some("https://relay.example.test"),
+        )
+        .unwrap()
+        .unwrap();
+        let text = scrub_text_with(
+            "denied: token synthetic-cf-secret for synthetic-id.access",
+            "",
+            Some(&access),
+        );
+        assert!(!text.contains("synthetic-cf-secret"), "{text}");
+        assert!(!text.contains("synthetic-id.access"), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+    }
+
     #[test]
     fn removes_secrets_and_bounds_bodies() {
         let rendered = body(

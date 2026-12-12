@@ -185,12 +185,19 @@ pub const LAUNCH_CREDENTIAL_ENV: &str = "RELAY_LAUNCH_CREDENTIAL";
 
 /// Other credential variables no child process the core starts inherits,
 /// in production builds too: the Cloud access and refresh tokens the core
-/// may run with (the refresh token alone gets a new access token), and a
-/// launch credential left in the node's environment.
-pub const AGENT_SECRET_ENV: [&str; 3] = [
+/// may run with (the refresh token alone gets a new access token), a
+/// launch credential left in the node's environment, and the Cloudflare
+/// Access service token ([`crate::relay::cf_access`]) with the path of its
+/// secret file. Removing the path only keeps the child from being pointed
+/// at the file: a child running as the same user can still read the file
+/// itself (`docs/self-hosting/README.md` says how to avoid that).
+pub const AGENT_SECRET_ENV: [&str; 6] = [
     "CLOUD_API_ACCESS_TOKEN",
     "CLOUD_API_REFRESH_TOKEN",
     LAUNCH_CREDENTIAL_ENV,
+    crate::relay::cf_access::CLIENT_ID_ENV,
+    crate::relay::cf_access::CLIENT_SECRET_ENV,
+    crate::relay::cf_access::CLIENT_SECRET_FILE_ENV,
 ];
 
 /// Removes [`AGENT_SECRET_ENV`] from a child `command` that inherits the
@@ -1375,6 +1382,12 @@ mod tests {
                 "RELAY_LAUNCH_CREDENTIAL",
                 "sh_lt_fixture_from_an_earlier_spawn",
             ),
+            ("AGENT_RELAY_CF_ACCESS_CLIENT_ID", "fixture-id.access"),
+            ("AGENT_RELAY_CF_ACCESS_CLIENT_SECRET", "fixture-cf-secret"),
+            (
+                "agent_relay_cf_access_client_secret_file",
+                "/fixture/secret",
+            ),
         ]
         .into_iter()
         .map(|(name, value)| (name.to_string(), value.to_string()))
@@ -1395,6 +1408,7 @@ mod tests {
             "Cloud_Api_Access_Token",
             "cloud_api_refresh_token",
             "Relay_Launch_Credential",
+            "Agent_Relay_Cf_Access_Client_Secret",
             "KEPT",
         ]
         .map(std::ffi::OsString::from);
@@ -1419,6 +1433,10 @@ mod tests {
             "Cloud_Api_Access_Token",
             "cloud_api_refresh_token",
             "Relay_Launch_Credential",
+            "AGENT_RELAY_CF_ACCESS_CLIENT_ID",
+            "AGENT_RELAY_CF_ACCESS_CLIENT_SECRET",
+            "AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE",
+            "Agent_Relay_Cf_Access_Client_Secret",
         ] {
             assert!(removed.iter().any(|r| same(r, name)), "{name}: {removed:?}");
         }

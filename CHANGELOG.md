@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `agent-relay-node`: a headless core can reach a self-hosted site behind Cloudflare Access with an Access service token. Set `AGENT_RELAY_CF_ACCESS_CLIENT_ID` and `AGENT_RELAY_CF_ACCESS_CLIENT_SECRET` (or `AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE`), and in the standard build `AGENT_RELAY_CF_ACCESS_ORIGINS`.
+- `agent-relay-node`: the Cloudflare Access token goes only to the site's origins. An attachment download that redirects sends it on a hop only when that hop is one of those origins.
+- `agent-relay-node`: setting only one of the Cloudflare Access id and secret stops the core at startup with an error naming the variable, and so does an invalid `AGENT_RELAY_CF_ACCESS_ORIGINS` entry when a token is configured.
+- `agent-relay-node`: when Cloudflare Access refuses the core, the error says it was blocked by Cloudflare Access and names the setting to check, instead of a generic connection failure.
+
 ### Fixed
 
 - `agent-relay-node`: Devin messages remain queued when a managed connection confirms it did not send them, so a foreground change does not discard them.

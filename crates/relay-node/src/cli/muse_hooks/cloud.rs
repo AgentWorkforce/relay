@@ -147,10 +147,14 @@ pub(super) struct Binding {
     pub base_url: String,
 }
 
+/// Worth retrying as is. A Cloudflare Access block is: it comes from the
+/// service-token configuration or the Access policy, which the operator can
+/// fix without a new device sign-in.
 pub(super) fn transient(error: &CloudError) -> bool {
     matches!(
         error,
         CloudError::Unreachable
+            | CloudError::AccessBlocked(_)
             | CloudError::Status {
                 status: 429 | 500..=599,
                 ..
@@ -168,4 +172,18 @@ pub(super) fn needs_setup(error: &CloudError) -> bool {
                 ..
             }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An Access block is fixed by configuration, not a device sign-in, so
+    /// the receiver retries it instead of writing `setup-required`.
+    #[test]
+    fn an_access_block_is_retried_without_a_new_sign_in() {
+        let blocked = CloudError::AccessBlocked("blocked by Cloudflare Access".into());
+        assert!(transient(&blocked));
+        assert!(!needs_setup(&blocked));
+    }
 }

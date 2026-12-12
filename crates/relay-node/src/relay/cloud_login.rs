@@ -242,8 +242,13 @@ impl DeviceLogin {
                 Duration::from_secs(30),
             )
         };
-        let unreachable =
-            |_: cloud_http::Unreachable| LoginError::error("Could not reach Agent Relay Cloud.");
+        let unreachable = |error: cloud_http::Unreachable| {
+            LoginError::error(
+                error
+                    .access_blocked()
+                    .unwrap_or("Could not reach Agent Relay Cloud."),
+            )
+        };
         let mut answer = start(bound).await.map_err(unreachable)?;
         let mut web_session = web_session_id.as_deref().map(web_session_hash);
         if bound && answer.status == 400 {
@@ -327,7 +332,7 @@ impl DeviceLogin {
             if crate::relay::state::now_ms() >= self.expires_at_ms {
                 break;
             }
-            let Ok(answer) = cloud_http::send(
+            let answer = match cloud_http::send(
                 "POST",
                 format!("{}/auth/device/token", api_base(&self.site_url)),
                 None,
@@ -335,8 +340,15 @@ impl DeviceLogin {
                 Duration::from_secs(30),
             )
             .await
-            else {
-                continue;
+            {
+                Ok(answer) => answer,
+                // Access turning the poll away does not pass by itself:
+                // say which setting to check instead of polling until the
+                // sign-in expires.
+                Err(error) => match error.access_blocked() {
+                    Some(blocked) => return Err(LoginError::error(blocked)),
+                    None => continue,
+                },
             };
             let value = inner(&answer.body);
             if answer.status == 200 {
