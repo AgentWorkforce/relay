@@ -106,9 +106,14 @@ check, for example `blocked by Cloudflare Access at https://api.example.com:443:
 set AGENT_RELAY_CF_ACCESS_CLIENT_ID and AGENT_RELAY_CF_ACCESS_CLIENT_SECRET …`,
 instead of a generic connection failure.
 
-These variables apply to the Rust core (`agent-relay-node`). The Node.js
-`agent-relay` CLI and the `@agent-relay/sdk` clients do not send the token yet,
-so they cannot reach a site behind Access.
+The Node.js `agent-relay` CLI (including `agent-relay mcp`) reads the same
+variables with the same rules: it sends the token on its HTTPS requests and
+WebSocket upgrades to the listed origins, follows no redirect on a request that
+carries it, exits with code 2 on a half-set or invalid configuration, and
+reports a block the same way. The published CLI is a standard build, so it
+always needs `AGENT_RELAY_CF_ACCESS_ORIGINS`. With none of the variables set,
+the CLI behaves exactly as before. The `@agent-relay/sdk` and `@relaycast/sdk`
+clients used as libraries in your own code do not read these variables.
 
 For a site not behind Access, SDK clients take the same origin directly, for example
 `createWorkspaceClient({ workspaceKey, baseUrl: 'https://relay.example.com' })`

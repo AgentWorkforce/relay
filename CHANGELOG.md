@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `agent-relay-node`: the Cloudflare Access token goes only to the site's origins. An attachment download that redirects sends it on a hop only when that hop is one of those origins.
 - `agent-relay-node`: setting only one of the Cloudflare Access id and secret stops the core at startup with an error naming the variable, and so does an invalid `AGENT_RELAY_CF_ACCESS_ORIGINS` entry when a token is configured.
 - `agent-relay-node`: when Cloudflare Access refuses the core, the error says it was blocked by Cloudflare Access and names the setting to check, instead of a generic connection failure.
+- `agent-relay` CLI: reaches a self-hosted site behind Cloudflare Access with the same service-token variables as `agent-relay-node` (`AGENT_RELAY_CF_ACCESS_CLIENT_ID`, `AGENT_RELAY_CF_ACCESS_CLIENT_SECRET` or `AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE`, and `AGENT_RELAY_CF_ACCESS_ORIGINS`). The token goes only to the listed origins, a request carrying it follows no redirect, a half-set or invalid configuration exits with code 2, and an Access block names the setting to check. Nothing changes when none of the variables is set.
 
 ### Fixed
 
