@@ -379,6 +379,9 @@ async function runLocalWorkflow(
       cwd,
       detached: true,
       stdio: ['ignore', logFd, logFd],
+      // The full environment, Cloudflare Access token included: the workflow
+      // runner is often this CLI again, and it and the core it starts need
+      // the token. The core strips it from the agents it spawns.
       env: deps.env,
     });
   } finally {

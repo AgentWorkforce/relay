@@ -28,6 +28,7 @@ import {
 } from './telemetry/index.js';
 
 import { ensureWebSocketGlobal } from './lib/ensure-websocket.js';
+import { CfAccessConfigError, installCfAccess, redactCfAccess } from './lib/cf-access.js';
 import { assertSupportedNodeVersion } from './lib/node-version.js';
 import { CliExit } from './lib/exit.js';
 import { exitAfterFlush } from './lib/flush-stdio.js';
@@ -381,7 +382,7 @@ export function createProgram(options: { name?: string } = {}): Command {
   // live key in stderr, scrollback, and CI logs. Redact at the output
   // boundary; subcommands inherit this via copyInheritedSettings.
   program.configureOutput({
-    writeErr: (str) => process.stderr.write(redactCredentialValues(str)),
+    writeErr: (str) => process.stderr.write(redactCfAccess(redactCredentialValues(str))),
   });
 
   program
@@ -487,6 +488,20 @@ function collectTopLevelVerbs(program: Command): Set<string> {
 export async function runCli(argv: string[] = process.argv): Promise<Command> {
   assertSupportedNodeVersion();
   ensureWebSocketGlobal();
+  // Before anything connects: a half-set Cloudflare Access token stops the
+  // CLI here, as it stops agent-relay-node, instead of failing later. Exit 1
+  // with relay-node's wording, so both clients fail alike (relay-node avoids
+  // 2 because its hook commands share its entry, and Claude Code reads a
+  // hook's exit status 2 as a blocking error).
+  try {
+    installCfAccess();
+  } catch (err) {
+    if (err instanceof CfAccessConfigError) {
+      process.stderr.write(`Agent Relay cannot start: ${err.message}.\n`);
+      return exitAfterFlush(1);
+    }
+    throw err;
+  }
   maybeRunUpdateCheck(VERSION, argv);
   const orchestratorHarness = propagateTelemetryContextToChildren();
 
