@@ -489,13 +489,15 @@ export async function runCli(argv: string[] = process.argv): Promise<Command> {
   assertSupportedNodeVersion();
   ensureWebSocketGlobal();
   // Before anything connects: a half-set Cloudflare Access token stops the
-  // CLI here (exit 2, as agent-relay-node does) instead of failing later.
+  // CLI here, as it stops agent-relay-node, instead of failing later. Exit 1,
+  // not 2: hook commands run through this entry, and Claude Code reads a
+  // hook's exit status 2 as a blocking error.
   try {
     installCfAccess();
   } catch (err) {
     if (err instanceof CfAccessConfigError) {
-      process.stderr.write(`agent-relay: ${err.message}\n`);
-      return exitAfterFlush(2);
+      process.stderr.write(`Agent Relay cannot start: ${err.message}.\n`);
+      return exitAfterFlush(1);
     }
     throw err;
   }

@@ -109,8 +109,11 @@ instead of a generic connection failure.
 The Node.js `agent-relay` CLI (including `agent-relay mcp`) reads the same
 variables with the same rules: it sends the token on its HTTPS requests and
 WebSocket upgrades to the listed origins, follows no redirect on a request that
-carries it, exits with code 2 on a half-set or invalid configuration, and
-reports a block the same way. The published CLI is a standard build, so it
+carries it, stops with `Agent Relay cannot start: …` and exit code 1 on a
+half-set or invalid configuration, and reports a block the same way. Workflow
+scripts and cloud-worker assignments the CLI starts do not inherit
+`AGENT_RELAY_CF_ACCESS_CLIENT_ID`, `AGENT_RELAY_CF_ACCESS_CLIENT_SECRET` or
+`AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE`. The published CLI is a standard build, so it
 always needs `AGENT_RELAY_CF_ACCESS_ORIGINS`. With none of the variables set,
 the CLI behaves exactly as before. The `@agent-relay/sdk` and `@relaycast/sdk`
 clients used as libraries in your own code do not read these variables.

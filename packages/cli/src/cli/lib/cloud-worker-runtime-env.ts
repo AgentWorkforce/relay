@@ -1,5 +1,6 @@
 import type { spawn } from 'node:child_process';
 import type { WorkerWorkflowPayload } from '@agent-relay/cloud';
+import { withoutCfAccessSecrets } from './cf-access.js';
 import type { WorkerEnrollmentTokenStream } from './cloud-worker-enrollment-token.js';
 
 type ExitFn = (code: number) => never;
@@ -31,7 +32,9 @@ export function buildWorkerRuntimeEnv(
   cliCredentialEnv: Record<string, string> = {}
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
-    ...deps.env,
+    // The host's Cloudflare Access token is the CLI's, not the assignment's
+    // (relay-node strips it from agents the same way).
+    ...withoutCfAccessSecrets(deps.env),
     ...payload.envSecrets,
     // Materialised subscription logins (CODEX_HOME/GROK_HOME pointing into the
     // run dir) win over anything inherited or delivered under those names.

@@ -5,6 +5,7 @@ import { spawn as spawnProcess, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { Command, InvalidArgumentError } from 'commander';
 
+import { withoutCfAccessSecrets } from '../lib/cf-access.js';
 import { defaultExit } from '../lib/exit.js';
 import {
   buildRelayflowsRunArgs,
@@ -379,7 +380,9 @@ async function runLocalWorkflow(
       cwd,
       detached: true,
       stdio: ['ignore', logFd, logFd],
-      env: deps.env,
+      // The monitor passes its environment on to the workflow script and the
+      // agents it starts; the CLI's Cloudflare Access token stays here.
+      env: withoutCfAccessSecrets(deps.env),
     });
   } finally {
     fs.closeSync(logFd);

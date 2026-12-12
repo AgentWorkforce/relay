@@ -262,6 +262,8 @@ export class CfAccessConfig {
    * Reads the configuration: `undefined` when no token is set, else the
    * token and its origins. Throws {@link CfAccessConfigError} when the
    * configuration cannot be used.
+   * @param options - The environment, the secret-file reader and the build's site.
+   * @returns The configuration, or `undefined` when no token is set.
    */
   static load(options: CfAccessLoadOptions): CfAccessConfig | undefined {
     const get = (name: string): string | undefined => nonBlank(options.env[name]);
@@ -278,12 +280,20 @@ export class CfAccessConfig {
     return new CfAccessConfig(clientId, secret, origins);
   }
 
-  /** `text` with both token values replaced, for anything printed. */
+  /**
+   * `text` with both token values replaced, for anything printed.
+   * @param text - Text that may contain a token value.
+   * @returns The text with each value replaced by `[redacted]`.
+   */
   redact(text: string): string {
     return text.split(this.#clientSecret).join('[redacted]').split(this.#clientId).join('[redacted]');
   }
 
-  /** Whether `url` (http, https, ws or wss) is one of the site's origins. */
+  /**
+   * Whether `url` (http, https, ws or wss) is one of the site's origins.
+   * @param url - The request or upgrade URL.
+   * @returns True when the token may be sent there.
+   */
   admits(url: string): boolean {
     const parsed = parseUrl(url);
     const parts = parsed && originParts(parsed);
@@ -291,7 +301,11 @@ export class CfAccessConfig {
     return this.#origins.some((allowed) => allowedAdmits(allowed, parts.scheme, parts.host, parts.port));
   }
 
-  /** The two headers for a request to `url`, or none when `url` is not one of the site's origins. */
+  /**
+   * The two headers for a request to `url`.
+   * @param url - The request or upgrade URL.
+   * @returns Both header pairs, or none when `url` is not one of the site's origins.
+   */
   headersFor(url: string): Array<[string, string]> {
     if (!this.admits(url)) return [];
     return [
@@ -318,6 +332,8 @@ export class CfAccessConfig {
  * Whether a redirect target is Access's login: a `*.cloudflareaccess.com`
  * host, or a `/cdn-cgi/access/login` path on any host (`/cdn-cgi/` is
  * reserved by Cloudflare on every host it serves).
+ * @param target - The redirect target.
+ * @returns True when it is Access's login.
  */
 export function isAccessLogin(target: URL): boolean {
   const host = target.hostname.toLowerCase();
@@ -328,7 +344,11 @@ export function isAccessLogin(target: URL): boolean {
   );
 }
 
-/** Whether `html` has a `<title>` naming Cloudflare Access. */
+/**
+ * Whether `html` has a `<title>` naming Cloudflare Access.
+ * @param html - The start of a page.
+ * @returns True when the title names Cloudflare Access.
+ */
 export function hasAccessTitle(html: string): boolean {
   const lower = html.toLowerCase();
   const start = lower.indexOf('<title');
@@ -346,6 +366,12 @@ function fromCloudflare(server: string | null | undefined): boolean {
  * Whether an answer is Access refusing the client: a redirect to its login
  * (`location` resolved against `url`), or its 403 page (`Server:
  * cloudflare` and a title naming Cloudflare Access).
+ * @param url - The request URL.
+ * @param status - The answer's status.
+ * @param location - Its `Location` header.
+ * @param server - Its `Server` header.
+ * @param body - The start of its body.
+ * @returns True when Access refused the client.
  */
 export function isAccessBlock(
   url: string,
@@ -370,6 +396,9 @@ export function isAccessBlock(
 /**
  * The error for a request to `url` that Access refused. Names the origin
  * only, never a path or query (a socket URL can carry a credential).
+ * @param config - The configured token, if any.
+ * @param url - The refused request's URL.
+ * @returns The message, with the hint that fits the configuration.
  */
 export function blockedMessage(config: CfAccessConfig | undefined, url: string): string {
   const parsed = parseUrl(url);
@@ -411,12 +440,32 @@ function onceReporter(write: (line: string) => void): BlockReporter {
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
-function requestUrl(input: string | URL | Request): string {
-  if (typeof input === 'string') return input;
-  if ('href' in input) return input.href;
-  return input.url;
+/**
+ * Whether `input` is a `Request`, from this or another copy of undici.
+ * @param input - The first argument given to `fetch`.
+ * @returns True for a Request-shaped object.
+ */
+function isRequestLike(input: string | URL | Request): input is Request {
+  return typeof input === 'object' && typeof (input as Request).url === 'string' && 'headers' in input;
 }
 
+/**
+ * The URL a `fetch` call goes to.
+ * @param input - The first argument given to `fetch`.
+ * @returns The absolute URL as a string.
+ */
+function requestUrl(input: string | URL | Request): string {
+  if (typeof input === 'string') return input;
+  if (isRequestLike(input)) return input.url;
+  return input.href;
+}
+
+/**
+ * Reads at most `limit` bytes of `response`'s body.
+ * @param response - A clone (tee branch) of the response being checked.
+ * @param limit - The most bytes to read.
+ * @returns The bytes read, decoded as UTF-8.
+ */
 async function readPrefix(response: Response, limit: number): Promise<string> {
   const body = response.body;
   if (!body) return '';
@@ -431,7 +480,9 @@ async function readPrefix(response: Response, limit: number): Promise<string> {
       length += value.byteLength;
     }
   } finally {
-    await reader.cancel().catch(() => undefined);
+    // Not awaited: cancelling one branch of a tee settles only once the
+    // other branch is consumed too, and the caller still holds that one.
+    void reader.cancel().catch(() => undefined);
   }
   return new TextDecoder().decode(Buffer.concat(chunks).subarray(0, limit));
 }
@@ -452,12 +503,38 @@ async function responseIsBlock(url: string, response: Response): Promise<boolean
 }
 
 /**
+ * Sends a request that carries the token: headers added, no redirect followed.
+ * @param baseFetch - The wrapped `fetch`.
+ * @param input - The caller's first argument.
+ * @param init - The caller's options.
+ * @param token - The two header pairs.
+ * @returns The response, and the redirect mode the caller asked for.
+ */
+async function sendWithToken(
+  baseFetch: typeof globalThis.fetch,
+  input: string | URL | Request,
+  init: RequestInit | undefined,
+  token: Array<[string, string]>
+): Promise<{ response: Response; requestedRedirect: RequestInit['redirect'] }> {
+  const request = isRequestLike(input) ? input : undefined;
+  const headers = new Headers(init?.headers ?? request?.headers);
+  for (const [name, value] of token) headers.set(name, value);
+  const requestedRedirect = init?.redirect ?? request?.redirect ?? 'follow';
+  const response = await baseFetch(input, { ...init, headers, redirect: 'manual' });
+  return { response, requestedRedirect };
+}
+
+/**
  * `fetch` that sends the service token to the site's origins. A request
  * that carries it follows no redirect: a 3xx is returned as the response
  * (or fails, when the caller asked for `redirect: 'error'`), so neither the
  * token nor a bearer ever reaches another origin. Every other request is
  * sent unchanged. Either way, Access's login redirect or block page throws
  * {@link CloudflareAccessBlockedError}.
+ * @param baseFetch - The `fetch` to wrap.
+ * @param config - The configured token.
+ * @param report - Called with the message when Access blocks a request.
+ * @returns The wrapping `fetch`.
  */
 export function createCfAccessFetch(
   baseFetch: typeof globalThis.fetch,
@@ -467,24 +544,19 @@ export function createCfAccessFetch(
   const cfAccessFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = requestUrl(input);
     const token = config.headersFor(url);
-    let response: Response;
-    let requestedRedirect: RequestInit['redirect'] = 'follow';
-    if (token.length === 0) {
-      response = await baseFetch(input, init);
-    } else {
-      const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-      for (const [name, value] of token) headers.set(name, value);
-      requestedRedirect = init?.redirect ?? (input instanceof Request ? input.redirect : 'follow');
-      response = await baseFetch(input, { ...init, headers, redirect: 'manual' });
-    }
+    const { response, requestedRedirect } =
+      token.length === 0
+        ? { response: await baseFetch(input, init), requestedRedirect: undefined }
+        : await sendWithToken(baseFetch, input, init, token);
     if (await responseIsBlock(url, response)) {
-      await response.body?.cancel().catch(() => undefined);
+      // Not awaited, for the same reason as in readPrefix.
+      void response.body?.cancel().catch(() => undefined);
       const message = blockedMessage(config, url);
       report(message);
       throw new CloudflareAccessBlockedError(message);
     }
-    if (token.length > 0 && requestedRedirect === 'error' && REDIRECT_STATUSES.has(response.status)) {
-      await response.body?.cancel().catch(() => undefined);
+    if (requestedRedirect === 'error' && REDIRECT_STATUSES.has(response.status)) {
+      void response.body?.cancel().catch(() => undefined);
       throw new TypeError('fetch failed', { cause: new Error('unexpected redirect') });
     }
     return response;
@@ -492,7 +564,38 @@ export function createCfAccessFetch(
   return cfAccessFetch as typeof globalThis.fetch;
 }
 
-type WebSocketConstructor = new (url: string | URL, protocols?: string | string[]) => WebSocket;
+/**
+ * The second `WebSocket` argument: protocols, or (Node's undici extension,
+ * used by the observer source) an init object with `protocols` and `headers`.
+ */
+type WebSocketSecondArgument =
+  string | string[] | { protocols?: string | string[]; headers?: unknown } | undefined;
+
+type WebSocketConstructor = new (url: string | URL, protocols?: WebSocketSecondArgument) => WebSocket;
+
+/** How long a refused upgrade's body is read while looking for Access's page. */
+const REFUSED_UPGRADE_READ_MS = 5_000;
+
+/**
+ * Splits the second `WebSocket` argument into protocols and extra headers.
+ * @param second - Protocols, or an init object with `protocols` and `headers`.
+ * @returns The protocols for `ws`, and the caller's headers as a plain record.
+ */
+function splitWebSocketArgument(second: WebSocketSecondArgument): {
+  protocols: string | string[] | undefined;
+  headers: Record<string, string>;
+} {
+  if (second === undefined || typeof second === 'string' || Array.isArray(second)) {
+    return { protocols: second, headers: {} };
+  }
+  const headers: Record<string, string> = {};
+  if (second.headers) {
+    new Headers(second.headers as ConstructorParameters<typeof Headers>[0]).forEach((value, name) => {
+      headers[name] = value;
+    });
+  }
+  return { protocols: second.protocols, headers };
+}
 
 /**
  * A `WebSocket` constructor that sends the service token on the upgrade to
@@ -500,6 +603,11 @@ type WebSocketConstructor = new (url: string | URL, protocols?: string | string[
  * headers) and follow no redirect; when Access refuses one, the block is
  * reported and the socket fails as any refused upgrade does. Every other
  * URL gets `Original` unchanged.
+ * @param Original - The `WebSocket` constructor for every other URL.
+ * @param config - The configured token.
+ * @param report - Called with the message when Access blocks an upgrade.
+ * @param Ws - The `ws` constructor used for the site's upgrades.
+ * @returns The wrapping constructor.
  */
 export function createCfAccessWebSocket(
   Original: WebSocketConstructor,
@@ -513,14 +621,17 @@ export function createCfAccessWebSocket(
     static readonly CLOSING = 2;
     static readonly CLOSED = 3;
 
-    constructor(url: string | URL, protocols?: string | string[]) {
+    constructor(url: string | URL, second?: WebSocketSecondArgument) {
       const target = typeof url === 'string' ? url : url.href;
       const token = config.headersFor(target);
       if (token.length === 0) {
-        return new Original(url, protocols);
+        return new Original(url, second);
       }
+      const { protocols, headers } = splitWebSocketArgument(second);
+      // The token headers last, so a caller's header of the same name cannot
+      // replace them; redirects stay off whatever the caller passed.
       const socket = new Ws(target, protocols, {
-        headers: Object.fromEntries(token),
+        headers: { ...headers, ...Object.fromEntries(token) },
         followRedirects: false,
       });
       // A browser-style WebSocket reports errors as events and never throws
@@ -541,7 +652,20 @@ export function createCfAccessWebSocket(
   return CfAccessWebSocket as unknown as WebSocketConstructor;
 }
 
-async function classifyRefusedUpgrade(url: string, response: IncomingMessage): Promise<boolean> {
+/**
+ * Whether a refused upgrade is Access's block. Reads at most 64 KiB of the
+ * body, for at most {@link REFUSED_UPGRADE_READ_MS}, so a body that never
+ * ends cannot hold the socket open.
+ * @param url - The upgrade URL.
+ * @param response - The non-101 answer.
+ * @param readMs - How long to read the body.
+ * @returns True when the answer is Access refusing the client.
+ */
+export async function classifyRefusedUpgrade(
+  url: string,
+  response: IncomingMessage,
+  readMs: number = REFUSED_UPGRADE_READ_MS
+): Promise<boolean> {
   const header = (name: string): string | undefined => {
     const value = response.headers[name];
     return Array.isArray(value) ? value[0] : value;
@@ -553,7 +677,16 @@ async function classifyRefusedUpgrade(url: string, response: IncomingMessage): P
     page = await new Promise<string>((resolve) => {
       const chunks: Buffer[] = [];
       let length = 0;
-      const done = () => resolve(Buffer.concat(chunks).subarray(0, BLOCK_PAGE_LIMIT).toString('utf8'));
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        response.destroy();
+        resolve(Buffer.concat(chunks).subarray(0, BLOCK_PAGE_LIMIT).toString('utf8'));
+      };
+      const timer = setTimeout(done, readMs);
+      timer.unref?.();
       response.on('data', (chunk: Buffer) => {
         chunks.push(chunk);
         length += chunk.length;
@@ -565,6 +698,25 @@ async function classifyRefusedUpgrade(url: string, response: IncomingMessage): P
     });
   }
   return isAccessBlock(url, status, header('location'), server, page);
+}
+
+/** The token's variables a child process must not inherit (relay-node's `AGENT_SECRET_ENV`). */
+export const CF_ACCESS_SECRET_ENV = [CLIENT_ID_ENV, CLIENT_SECRET_ENV, CLIENT_SECRET_FILE_ENV] as const;
+
+/**
+ * A copy of `env` without the service token's variables, in any spelling
+ * (Windows names are case-insensitive). `AGENT_RELAY_CF_ACCESS_ORIGINS` is
+ * not secret and is kept.
+ * @param env - The environment a child would inherit.
+ * @returns The same environment without the token's id, secret or secret file.
+ */
+export function withoutCfAccessSecrets<T extends Record<string, string | undefined>>(env: T): T {
+  const secret = new Set<string>(CF_ACCESS_SECRET_ENV);
+  const copy = { ...env };
+  for (const name of Object.keys(copy)) {
+    if (secret.has(name.toUpperCase())) delete copy[name];
+  }
+  return copy;
 }
 
 const INSTALLED = Symbol.for('agent-relay.cf-access.installed');
@@ -585,6 +737,8 @@ export interface InstallCfAccessOptions {
  * nothing is wrapped). Throws {@link CfAccessConfigError} when the
  * configuration cannot be used: call before anything connects, so a
  * half-set token is a startup error.
+ * @param options - The environment, globals and error writer (defaults: the process's).
+ * @returns The installed configuration, or `undefined` when no token is set.
  */
 export function installCfAccess(options: InstallCfAccessOptions = {}): CfAccessConfig | undefined {
   const env = options.env ?? process.env;
@@ -616,7 +770,12 @@ export function installCfAccess(options: InstallCfAccessOptions = {}): CfAccessC
   return config;
 }
 
-/** `text` with the installed token's values replaced (unchanged when none is installed). */
+/**
+ * `text` with the installed token's values replaced.
+ * @param text - Text about to be printed.
+ * @param target - The globals the token was installed on.
+ * @returns The redacted text (unchanged when no token is installed).
+ */
 export function redactCfAccess(text: string, target: object = globalThis): string {
   const config = (target as { [INSTALLED]?: CfAccessConfig })[INSTALLED];
   return config ? config.redact(text) : text;

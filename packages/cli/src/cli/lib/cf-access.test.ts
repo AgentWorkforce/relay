@@ -12,6 +12,7 @@ import {
   blockedMessage,
   CfAccessConfig,
   CfAccessConfigError,
+  classifyRefusedUpgrade,
   CLIENT_ID_ENV,
   CLIENT_SECRET_ENV,
   CLIENT_SECRET_FILE_ENV,
@@ -23,9 +24,11 @@ import {
   isAccessBlock,
   ORIGINS_ENV,
   redactCfAccess,
+  withoutCfAccessSecrets,
 } from './cf-access.js';
 
 const ID = 'synthetic-id.access';
+const CLIENT_ID_HEADER_LOWER = 'cf-access-client-id';
 const SECRET = 'synthetic-secret-value';
 
 /** A real Access 403 page head, shared with relay-node's tests. */
@@ -347,6 +350,44 @@ describe('createCfAccessFetch', () => {
     );
   });
 
+  it('a Cloudflare 403 with a body over 64 KiB does not hang, and stays readable', async () => {
+    const chunk = 'x'.repeat(16 * 1024);
+    const site = await serve((_req, res) => {
+      res.writeHead(403, { server: 'cloudflare', 'content-type': 'text/html' });
+      // Many chunks, 160 KiB in all, and no Access title.
+      for (let i = 0; i < 10; i += 1) res.write(chunk);
+      res.end();
+    });
+    const config = load(TOKEN, site.origin)!;
+    const response = await createCfAccessFetch(globalThis.fetch, config)(`${site.origin}/v1`);
+    expect(response.status).toBe(403);
+    expect((await response.text()).length).toBe(10 * chunk.length);
+  });
+
+  it('a large Access page is still recognized', async () => {
+    const site = await serve((_req, res) => {
+      res.writeHead(403, { server: 'cloudflare', 'content-type': 'text/html' });
+      res.write(ACCESS_PAGE);
+      for (let i = 0; i < 10; i += 1) res.write('y'.repeat(16 * 1024));
+      res.end();
+    });
+    const config = load(TOKEN, site.origin)!;
+    await expect(createCfAccessFetch(globalThis.fetch, config)(`${site.origin}/v1`)).rejects.toBeInstanceOf(
+      CloudflareAccessBlockedError
+    );
+  });
+
+  it("takes Request and URL inputs, keeping a Request's own headers", async () => {
+    const site = await serve((_req, res) => res.end('ok'));
+    const config = load(TOKEN, site.origin)!;
+    const cfFetch = createCfAccessFetch(globalThis.fetch, config);
+    await cfFetch(new URL('/from-url', site.origin));
+    await cfFetch(new Request(`${site.origin}/from-request`, { headers: { 'x-own': 'kept' } }));
+    expect(site.requests.map((req) => req.url)).toEqual(['/from-url', '/from-request']);
+    for (const req of site.requests) expect(req.headers['cf-access-client-id']).toBe(ID);
+    expect(site.requests[1]!.headers['x-own']).toBe('kept');
+  });
+
   it('a 403 that is not Access passes through', async () => {
     const site = await serve((_req, res) =>
       res.writeHead(403, { server: 'cloudflare' }).end('{"error":"no"}')
@@ -390,6 +431,37 @@ describe('createCfAccessWebSocket', () => {
     expect(Original).toHaveBeenCalledWith('wss://elsewhere.example.test/ws', ['p']);
   });
 
+  it("keeps the caller's headers and protocols from an init object, as the observer passes", async () => {
+    const { origin, upgrades } = await wsServer();
+    const config = load(TOKEN, origin.replace('ws:', 'http:'))!;
+    const Ws = createCfAccessWebSocket(vi.fn() as never, config);
+    const socket = new Ws(`${origin}/v1/observer`, {
+      protocols: ['relay'],
+      headers: { authorization: 'Bearer observer', [CLIENT_ID_HEADER_LOWER]: 'spoofed' },
+    });
+    await new Promise<void>((resolve, reject) => {
+      socket.onopen = () => resolve();
+      socket.onerror = () => reject(new Error('upgrade failed'));
+    });
+    socket.close();
+    expect(upgrades[0]!.headers.authorization).toBe('Bearer observer');
+    expect(upgrades[0]!.headers['cf-access-client-id']).toBe(ID);
+    expect(upgrades[0]!.headers['cf-access-client-secret']).toBe(SECRET);
+    expect(upgrades[0]!.headers['sec-websocket-protocol']).toBe('relay');
+  });
+
+  it('gives up reading a refused upgrade body that never ends', async () => {
+    const { origin } = await serve((_req, res) => {
+      res.writeHead(403, { server: 'cloudflare', 'content-type': 'text/html' });
+      res.write('<html><head>');
+      // Never ends.
+    });
+    const response = await new Promise<http.IncomingMessage>((resolve) => http.get(`${origin}/ws`, resolve));
+    const started = Date.now();
+    await expect(classifyRefusedUpgrade(`${origin}/ws`, response, 100)).resolves.toBe(false);
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
   it('reports an Access block on the upgrade and fails the socket', async () => {
     const { origin } = await serve((_req, res) => {
       res.writeHead(403, { server: 'cloudflare', 'content-type': 'text/html' }).end(ACCESS_PAGE);
@@ -420,6 +492,20 @@ describe('createCfAccessWebSocket', () => {
     });
     expect(other.upgrades).toHaveLength(0);
     expect(report).not.toHaveBeenCalled();
+  });
+});
+
+describe('withoutCfAccessSecrets', () => {
+  it('drops the id, secret and secret file in any spelling, and keeps the origins', () => {
+    expect(
+      withoutCfAccessSecrets({
+        PATH: '/bin',
+        [CLIENT_ID_ENV]: ID,
+        [CLIENT_SECRET_ENV.toLowerCase()]: SECRET,
+        [CLIENT_SECRET_FILE_ENV]: '/synthetic/secret',
+        [ORIGINS_ENV]: 'https://api.example.test',
+      })
+    ).toEqual({ PATH: '/bin', [ORIGINS_ENV]: 'https://api.example.test' });
   });
 });
 
