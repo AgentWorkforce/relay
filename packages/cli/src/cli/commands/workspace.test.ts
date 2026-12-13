@@ -71,6 +71,15 @@ function createHarness() {
 }
 
 describe('registerWorkspaceCommands', () => {
+  it('rejects a refresh timeout with a unit suffix before refreshing', async () => {
+    const { program } = createHarness();
+
+    await expect(
+      program.parseAsync(['workspace', 'active', '--refresh-timeout', '30s'], { from: 'user' })
+    ).rejects.toMatchObject({ code: 'commander.invalidArgument' });
+    expect(resolveActiveWorkspace).not.toHaveBeenCalled();
+  });
+
   it('prints the active canonical workspace as JSON', async () => {
     const { program, deps } = createHarness();
     vi.mocked(resolveActiveWorkspace).mockResolvedValueOnce({

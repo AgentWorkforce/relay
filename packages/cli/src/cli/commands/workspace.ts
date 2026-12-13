@@ -1,8 +1,8 @@
 import type { Command } from 'commander';
-import { InvalidArgumentError } from 'commander';
 import { resolveActiveWorkspace } from '@agent-relay/cloud';
 
 import { shellWord } from '../lib/agent-registration.js';
+import { parsePositiveInteger } from '../lib/integer-options.js';
 import { maskSecret } from '../lib/redact.js';
 import { desktopPresent } from '../lib/desktop-presence.js';
 import { printJson, runSdk, withSdkDefaults, type SdkCommandDeps } from '../lib/sdk-command.js';
@@ -67,14 +67,6 @@ function joinServerFlag(key: string): string {
     // Not a URL: shown as given, for the person to correct.
   }
   return `--url ${shellWord(configured)} `;
-}
-
-function parsePositiveInteger(value: string): number {
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isInteger(parsed) || parsed <= 0) {
-    throw new InvalidArgumentError('Expected a positive integer.');
-  }
-  return parsed;
 }
 
 export function registerWorkspaceCommands(
