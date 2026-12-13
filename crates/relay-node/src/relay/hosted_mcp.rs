@@ -29,42 +29,47 @@ pub const SERVER_NAME: &str = "agent-relay-sessions";
 /// such as Codex's "Agent Relay in ChatGPT" connector, for this one.
 pub const MCP: &str = "agent-relay";
 
-/// The hosted MCP server name this core's build writes into Claude Code and
-/// Codex: [`MCP`] for the core on the default socket and for the
-/// development build, whose clients are private. A site profile build's core
-/// runs on `core.<bundle id>.sock` beside Agent Relay's, so its entry is
-/// `agent-relay-<profile id>`: the bundle id from that socket name, without
-/// Agent Relay's own `com.agentrelay.desktop.` prefix, in letters, digits and
-/// `-`. An id too long for Claude's tool names is a digest of it instead.
+/// The hosted MCP name a Desktop profile shares with its hooks. A stock
+/// core can use a custom socket without changing its MCP name. Packaged
+/// profiles have a named app data directory and a matching core socket.
 pub fn server_for(config: &crate::relay::daemon::Config) -> String {
-    use crate::relay::{local::is_development, paths};
+    use crate::relay::{app_store::APP_ID, local::is_development, paths};
     use sha2::{Digest, Sha256};
 
     const PROFILE_ID_MAX: usize = 20;
     if is_development(config) || config.paths.socket == paths::default_socket(&config.home) {
         return MCP.into();
     }
-    let name = config
-        .paths
-        .socket
+    let Some(bundle) = config
+        .app_data_dir
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let name = name.strip_prefix("core.").unwrap_or(&name);
-    let name = name.strip_suffix(".sock").unwrap_or(name);
-    let bundle = name.strip_prefix("com.agentrelay.desktop.").unwrap_or(name);
-    let id: String = bundle
-        .chars()
-        .map(|c| match c {
-            'a'..='z' | '0'..='9' | '-' => c,
-            'A'..='Z' => c.to_ascii_lowercase(),
-            _ => '-',
-        })
-        .collect();
-    let id = if id.is_empty() || id.len() > PROFILE_ID_MAX {
-        format!("{:x}", Sha256::digest(bundle.as_bytes()))[..12].to_string()
+        .and_then(|name| name.to_str())
+    else {
+        return MCP.into();
+    };
+    let prefix = "com.agentrelay.desktop.";
+    let qualified_socket = format!("core.{bundle}.sock");
+    if bundle == APP_ID
+        || (!bundle.starts_with(prefix)
+            && config
+                .paths
+                .socket
+                .file_name()
+                .and_then(|name| name.to_str())
+                != Some(&qualified_socket))
+    {
+        return MCP.into();
+    }
+    let profile = bundle.strip_prefix(prefix).unwrap_or(bundle);
+    let id = if !profile.is_empty()
+        && profile.len() <= PROFILE_ID_MAX
+        && profile
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        profile.to_string()
     } else {
-        id
+        format!("{:x}", Sha256::digest(profile.as_bytes()))[..12].to_string()
     };
     format!("{MCP}-{id}")
 }
@@ -1027,6 +1032,43 @@ mod tests {
         assert!(joining.contains("MCP join_relay with no arguments"));
         assert!(joining.contains("Do not ask for a name or check the local socket before joining"));
         assert!(joining.contains(ROUTE_RULE));
+    }
+
+    #[test]
+    fn only_a_profile_changes_the_mcp_server_name() {
+        use crate::relay::{daemon::Config, paths::CorePaths};
+        let config = |socket, directory| Config {
+            home: "/fixture".into(),
+            paths: CorePaths::for_socket(PathBuf::from(socket)).unwrap(),
+            app_data_dir: PathBuf::from(directory),
+            env: Default::default(),
+            version: "test".into(),
+            host_name: "test".into(),
+            rediscover_every: std::time::Duration::from_secs(3600),
+            push_timing: Default::default(),
+            delivery_timing: Default::default(),
+        };
+        for directory in ["/fixture/com.agentrelay.desktop", "/fixture/custom-data"] {
+            assert_eq!(
+                server_for(&config("/fixture/relay-custom.sock", directory)),
+                MCP
+            );
+        }
+        let alpha = config(
+            "/fixture/core.com.agentrelay.desktop.alpha.sock",
+            "/fixture/com.agentrelay.desktop.alpha",
+        );
+        assert_eq!(server_for(&alpha), "agent-relay-alpha");
+        let dotted = config(
+            "/fixture/core.com.agentrelay.desktop.acme.eu.sock",
+            "/fixture/com.agentrelay.desktop.acme.eu",
+        );
+        let hyphen = config(
+            "/fixture/core.com.agentrelay.desktop.acme-eu.sock",
+            "/fixture/com.agentrelay.desktop.acme-eu",
+        );
+        assert_eq!(server_for(&hyphen), "agent-relay-acme-eu");
+        assert_ne!(server_for(&dotted), server_for(&hyphen));
     }
 
     #[test]
