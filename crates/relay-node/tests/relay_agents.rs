@@ -6124,6 +6124,8 @@ async fn ending_a_spawned_agent_confirms_the_harness_before_removing_it() {
 #[path = "cases/pi_channel.rs"]
 mod pi_channel;
 
+#[path = "cases/codex_owner_recovery.rs"]
+mod codex_owner_recovery;
 #[path = "cases/spawner_native_input.rs"]
 mod spawner_native_input;
 

@@ -31,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `agent-relay-node`: Codex waits for the Cloud workspace's owner before creating its Relay registration. Workspace-key aliases keep the original registration's owner when the signed-in person changes.
 
+- `agent-relay-node`: when Relaycast supports owner recovery, signing back in as the original owner can restore a Codex registration's missing ownership without changing its address or message history. Recovery requires the owner binding saved when Desktop registered the chat.
+
 - `agent-relay-node`: an idle Antigravity App chat wakes when a Relay message arrives and responds without a new prompt from you. Antigravity CLI chats continue to receive messages on their next turn or through managed input.
 
 - `agent-relay-node`: VS Code Copilot chats on macOS can join Relay again.

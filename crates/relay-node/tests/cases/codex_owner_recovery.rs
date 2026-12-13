@@ -1,0 +1,163 @@
+use super::{eventually, json, Harness, CODEX, PERSON};
+use agent_relay_node::relay::{people::identity_hash, sdk_gaps, workspace::Secret};
+use serde_json::Value;
+
+const NAME: &str = "codex-incumbent";
+const RECOVER: &str = "/v1/agents/codex-incumbent/desktop-owner-recovery";
+
+async fn incumbent() -> Harness {
+    let harness = Harness::signed_in().await;
+    let cloud = harness.cloud.as_ref().unwrap();
+    let workspace_id = cloud
+        .account
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .workspace_id
+        .clone();
+    harness
+        .core
+        .store
+        .update(|store| {
+            store.cloud.as_mut().unwrap().account_workspace_id = Some(workspace_id);
+        })
+        .unwrap();
+    let mut client = harness.client().await;
+    harness
+        .register(&mut client, "codex", CODEX, Some(NAME))
+        .await;
+    harness.fake.change_agent_metadata(NAME, |metadata| {
+        let metadata = metadata.as_object_mut().unwrap();
+        for field in ["owner_hash", "cloud_user_id", "cloud_workspace_id"] {
+            metadata.remove(field);
+        }
+    });
+    harness
+}
+
+#[tokio::test]
+async fn restores_a_historical_owner_and_keeps_the_existing_address_and_history() {
+    let harness = incumbent().await;
+    let original = harness.fake.agent(NAME).unwrap();
+    let (_, old_message_id) = harness.fake.send_dm(PERSON, NAME, "prior message");
+    let agent =
+        sdk_gaps::http(&harness.fake.base_url, &Secret::new(original.token.clone())).unwrap();
+    // Read the same authority Cloud uses, through this exact agent token.
+    let authenticated = || agent.get::<Value>("/v1/agent", None, None);
+    assert!(authenticated().await.unwrap()["metadata"]["owner_hash"].is_null());
+
+    let cloud = harness.cloud.as_ref().unwrap();
+    let owner = cloud.account.lock().unwrap().take().unwrap();
+    harness.core.credit_agents().await;
+    assert!(harness.fake.calls("POST", RECOVER).is_empty());
+
+    *cloud.account.lock().unwrap() = Some(owner);
+    harness.core.credit_agents().await;
+    harness.core.credit_agents().await;
+    assert_eq!(harness.fake.calls("POST", RECOVER).len(), 1);
+    let recovered = authenticated().await.unwrap();
+    assert_eq!(recovered["metadata"]["owner_hash"], identity_hash("user-1"));
+    assert_eq!(recovered["id"], original.id);
+    assert_eq!(recovered["address"], original.address);
+    assert_eq!(recovered["metadata"]["session_id"], CODEX);
+    let conversations = sdk_gaps::dm_conversations(&agent).await.unwrap();
+    let conversation_id = conversations[0]["id"].as_str().unwrap();
+    let history = sdk_gaps::dm_messages(&agent, conversation_id, 10, None)
+        .await
+        .unwrap();
+    assert!(history
+        .iter()
+        .any(|message| message["id"] == old_message_id));
+    assert_eq!(harness.fake.calls("POST", "/v1/agents").len(), 1);
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn discovery_recovers_a_retained_codex_chat_that_reopens_after_sign_in() {
+    let harness = incumbent().await;
+    let original = harness.fake.agent(NAME).unwrap();
+    let cloud = harness.cloud.as_ref().unwrap();
+    let owner = cloud.account.lock().unwrap().take().unwrap();
+    harness.sessions.0.lock().unwrap()[0].live = false;
+    harness.core.poll_once().await;
+    assert!(harness.store()["registrations"][0]["missingSince"].is_string());
+
+    *cloud.account.lock().unwrap() = Some(owner);
+    harness.core.credit_agents().await;
+    assert!(harness.fake.calls("POST", RECOVER).is_empty());
+
+    harness.sessions.0.lock().unwrap()[0].live = true;
+    harness.core.poll_once().await;
+    eventually("reopened session owner recovered", || {
+        harness.fake.agent(NAME).unwrap().metadata["owner_hash"] == identity_hash("user-1")
+    })
+    .await;
+    assert_eq!(harness.fake.agent(NAME).unwrap().id, original.id);
+    assert_eq!(harness.fake.calls("POST", "/v1/agents").len(), 1);
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn refuses_unproven_or_conflicting_owner_and_mismatched_machine_or_workspace() {
+    let harness = incumbent().await;
+    let cloud = harness.cloud.as_ref().unwrap();
+    let owner = cloud.account.lock().unwrap().clone().unwrap();
+    let mut other_account = owner.clone();
+    other_account.user_id = Some("other-owner".into());
+    *cloud.account.lock().unwrap() = Some(other_account);
+    harness.core.credit_agents().await;
+
+    let mut other_workspace = owner.clone();
+    other_workspace.workspace_id = "other-workspace".into();
+    *cloud.account.lock().unwrap() = Some(other_workspace);
+    harness.core.credit_agents().await;
+    *cloud.account.lock().unwrap() = Some(owner);
+
+    let original = harness.fake.agent(NAME).unwrap();
+    harness.fake.change_agent_metadata(NAME, |metadata| {
+        metadata["owner_hash"] = json!(identity_hash("other-owner"));
+    });
+    harness.core.credit_agents().await;
+    assert_eq!(
+        harness.fake.agent(NAME).unwrap().metadata["owner_hash"],
+        identity_hash("other-owner")
+    );
+    harness.fake.change_agent_metadata(NAME, |metadata| {
+        metadata.as_object_mut().unwrap().remove("owner_hash");
+    });
+
+    let machine = harness
+        .core
+        .store
+        .update(|store| {
+            store
+                .registrations
+                .iter_mut()
+                .find(|row| row.name == NAME)
+                .unwrap()
+                .machine_prefix
+                .replace("different-machine".into())
+        })
+        .unwrap();
+    harness.core.credit_agents().await;
+    harness
+        .core
+        .store
+        .update(|store| {
+            store
+                .registrations
+                .iter_mut()
+                .find(|row| row.name == NAME)
+                .unwrap()
+                .machine_prefix = machine;
+            store.agent_owners.remove(&original.id);
+        })
+        .unwrap();
+    harness.core.credit_agents().await;
+
+    assert!(harness.fake.calls("POST", RECOVER).is_empty());
+    assert!(harness.fake.agent(NAME).unwrap().metadata["owner_hash"].is_null());
+    assert_eq!(harness.fake.calls("POST", "/v1/agents").len(), 1);
+    harness.stop().await;
+}

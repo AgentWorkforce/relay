@@ -11,6 +11,7 @@
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -422,6 +423,11 @@ impl FakeRelaycast {
             .keys()
             .cloned()
             .collect()
+    }
+
+    pub fn change_agent_metadata(&self, name: &str, change: impl FnOnce(&mut Value)) {
+        let mut shared = self.shared.lock().unwrap();
+        change(&mut shared.world.agents.get_mut(name).unwrap().metadata);
     }
 
     /// Adds an agent registered elsewhere (a teammate, a person).
@@ -1485,6 +1491,44 @@ fn route(
                 json!({"id": agent.id, "name": agent.name, "token": agent.token,
                 "status": "online", "created_at": CREATED_AT}),
             )
+        }
+        ("GET", ["v1", "agent"]) => match caller {
+            Some(agent) => ok(agent.record()),
+            None => error(401, "agent_token_invalid"),
+        },
+        ("POST", ["v1", "agents", name, "desktop-owner-recovery"]) if workspace_key => {
+            let Some(agent) = world.agents.get_mut(*name) else {
+                return error(404, "agent_not_found");
+            };
+            let metadata = &mut agent.metadata;
+            if body["expected_workspace_id"] != "rw_fake"
+                || body["expected_agent_id"] != agent.id
+                || body["expected_address"] != agent.address
+                || metadata["source"] != "relay-desktop"
+                || metadata["session_kind"] != "codex"
+                || metadata["session_id"] != body["expected_session_id"]
+            {
+                return error(409, "desktop_registration_changed");
+            }
+            let user_id = body["cloud_user_id"].as_str().unwrap();
+            let owner_hash = format!("{:x}", Sha256::digest(user_id.as_bytes()));
+            if metadata["owner_hash"] == owner_hash
+                && metadata["cloud_user_id"] == body["cloud_user_id"]
+                && metadata["cloud_workspace_id"] == body["cloud_workspace_id"]
+            {
+                return ok(json!({"agent_id": agent.id, "recovered": false}));
+            }
+            let unset = |field: &str| metadata[field].is_null() || metadata[field].as_str() == Some("");
+            if !unset("owner_hash")
+                || (!unset("cloud_user_id") && metadata["cloud_user_id"] != body["cloud_user_id"])
+                || (!unset("cloud_workspace_id") && metadata["cloud_workspace_id"] != body["cloud_workspace_id"])
+            {
+                return error(409, "desktop_owner_conflict");
+            }
+            metadata["owner_hash"] = json!(owner_hash);
+            metadata["cloud_user_id"] = body["cloud_user_id"].clone();
+            metadata["cloud_workspace_id"] = body["cloud_workspace_id"].clone();
+            ok(json!({"agent_id": agent.id, "recovered": true, "audit_id": "fixture-audit"}))
         }
         ("GET", ["v1", "agents"]) if workspace_key || caller.is_some() => {
             let wanted = query_value(query, "status").unwrap_or("all");
