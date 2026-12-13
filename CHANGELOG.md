@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `agent-relay-node`: `connect create` now checks for sign-in approval even when the browser stays open. On Linux without a display, use the printed link on another device.
+
 - `agent-relay-node`: Devin messages remain queued when a managed connection confirms it did not send them, so a foreground change does not discard them.
 
 - `agent-relay-node`: an earlier Devin delivery attempt cannot overwrite the result of a later retry.
