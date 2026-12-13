@@ -455,22 +455,22 @@ export function createObserverEventSource(options: ObserverEventSourceOptions): 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), backfillTimeoutMs);
     (timeout as { unref?: () => void }).unref?.();
-    let response: Response;
     try {
-      response = await fetchImpl(url, {
+      const response = await fetchImpl(url, {
         headers: { Authorization: `Bearer ${options.observerToken}` },
         signal: controller.signal,
       });
+      // Older engines have no durable event log; observer mode then works
+      // live-only and the cursor advances from seq-stamped live frames.
+      if (response.status === 404) return undefined;
+      if (!response.ok) {
+        throw new Error(`observer backfill failed: HTTP ${response.status} for GET /v1/workspace/events`);
+      }
+      // Keep the deadline active until the page body arrives, not just its headers.
+      return parseBackfillEvents(await response.json());
     } finally {
       clearTimeout(timeout);
     }
-    // Older engines have no durable event log; observer mode then works
-    // live-only and the cursor advances from seq-stamped live frames.
-    if (response.status === 404) return undefined;
-    if (!response.ok) {
-      throw new Error(`observer backfill failed: HTTP ${response.status} for GET /v1/workspace/events`);
-    }
-    return parseBackfillEvents(await response.json());
   };
 
   const runBackfill = async (): Promise<void> => {

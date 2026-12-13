@@ -390,18 +390,19 @@ describe('createObserverEventSource', () => {
     expect(String(onError.mock.calls[0][0])).toContain('observer backfill stopped early');
   });
 
-  it('degrades to live-only when a backfill page hangs past the timeout', async () => {
+  it.each(['request', 'body'])('falls back to live delivery if the backfill %s stalls', async (phase) => {
     vi.useFakeTimers();
     try {
       const live = createFakeLiveStream();
       const onError = vi.fn();
-      // Never resolves on its own; rejects when the source aborts the request.
-      const fetchImpl = vi.fn(
-        (_input: RequestInfo | URL, init?: RequestInit) =>
-          new Promise<Response>((_resolve, reject) => {
-            init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
-          })
-      ) as unknown as typeof fetch;
+      const fetchImpl = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+        const stalled = new Promise<never>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+        });
+        return phase === 'request'
+          ? stalled
+          : Promise.resolve({ ok: true, status: 200, json: () => stalled });
+      }) as unknown as typeof fetch;
 
       const source = createObserverEventSource({
         observerToken: 'ot_live_test',
@@ -418,8 +419,9 @@ describe('createObserverEventSource', () => {
       await vi.advanceTimersByTimeAsync(60);
 
       expect(onError).toHaveBeenCalledTimes(1);
-      // Buffer flushed to live-only delivery after the abort.
-      expect(messageIds(received)).toEqual(['m1']);
+      // Flush the buffer after the abort and continue delivering new frames.
+      live.emit(liveFrame('m2', 2));
+      expect(messageIds(received)).toEqual(['m1', 'm2']);
     } finally {
       vi.useRealTimers();
     }
