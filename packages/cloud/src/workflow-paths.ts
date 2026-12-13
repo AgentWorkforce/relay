@@ -20,17 +20,39 @@ export type WorkflowPathDefinition = {
   pushPrBody?: string;
 };
 
+// YAML single quotes escape an apostrophe by doubling it. Backslashes can
+// escape both kinds of quote in TypeScript, but only " in double-quoted YAML.
+function readQuotedValue(value: string, syntax: 'yaml' | 'ts'): string | null {
+  const quote = value[0];
+  const doubled = syntax === 'yaml' && quote === "'";
+  let result = '';
+  for (let i = 1; i < value.length; i++) {
+    const ch = value[i];
+    const next = value[i + 1];
+    const escapedQuote = next === '"' || (syntax === 'ts' && next === "'");
+    if (doubled && ch === "'" && next === "'") {
+      result += "'";
+      i++;
+    } else if (!doubled && ch === '\\' && (escapedQuote || next === '\\')) {
+      result += next;
+      i++;
+    } else if (ch === quote) {
+      return result;
+    } else {
+      result += ch;
+    }
+  }
+  return null;
+}
+
 function stripYamlScalar(raw: string): string {
   const value = raw.trim();
   // Quoted scalars: locate the matching closing quote and strip a trailing
   // comment only after the close. Avoids corrupting values like
   // `"Fix issue #123"` where `#` is part of the string, not a YAML comment.
   if (value.startsWith('"') || value.startsWith("'")) {
-    const quote = value[0];
-    const close = value.indexOf(quote, 1);
-    if (close !== -1) {
-      return value.slice(1, close);
-    }
+    const decoded = readQuotedValue(value, 'yaml');
+    if (decoded !== null) return decoded;
     // Unterminated quote — fall through and treat as a plain scalar.
   }
   // Unquoted scalar: a `#` preceded by whitespace starts a YAML comment.
@@ -344,9 +366,9 @@ function extractObjectLiterals(arrayLiteral: string): string[] {
 }
 
 function readStringProperty(objectLiteral: string, propertyName: string): string | null {
-  const pattern = new RegExp(`\\b${propertyName}\\s*:\\s*(['"])(.*?)\\1`, 's');
-  const match = objectLiteral.match(pattern);
-  return match?.[2] ?? null;
+  const pattern = new RegExp(`\\b${propertyName}\\s*:\\s*(?=['"])`);
+  const match = pattern.exec(objectLiteral);
+  return match ? readQuotedValue(objectLiteral.slice(match.index + match[0].length), 'ts') : null;
 }
 
 function parseTypeScriptWorkflowPaths(content: string): WorkflowPathDefinition[] {
