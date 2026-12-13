@@ -58,6 +58,12 @@ export function buildCloudSyncPatchExcludeArgs(): string {
   return CLOUD_SYNC_PATCH_EXCLUDES.map((pattern) => `--exclude=${JSON.stringify(pattern)}`).join(' ');
 }
 
+function assertSyncPatchData(patch: unknown): asserts patch is string {
+  if (typeof patch !== 'string' || !patch.trim()) {
+    throw new Error('Server reported changes but returned no patch data. The response may be malformed.');
+  }
+}
+
 // ── Types ────────────────────────────────────────────────────────────────────
 
 type ExitFn = (code: number) => never;
@@ -1309,6 +1315,8 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
           deps.log('No changes to sync — the workflow did not modify any files.');
           return;
         }
+        // Validate the entire download before printing even the first patch.
+        for (const [, p] of withChanges) assertSyncPatchData(p.patch);
         if (options.dryRun) {
           for (const [name, p] of withChanges) {
             deps.log(`\n--- Patch for "${name}" (dry run) ---`);
@@ -1326,14 +1334,12 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
         return;
       }
 
-      if (!result.hasChanges || !result.patch) {
+      if (!result.hasChanges) {
         deps.log('No changes to sync — the workflow did not modify any files.');
         return;
       }
 
-      if (typeof result.patch !== 'string' || !result.patch) {
-        throw new Error('Server reported changes but returned no patch data. The response may be malformed.');
-      }
+      assertSyncPatchData(result.patch);
 
       if (options.dryRun) {
         deps.log('\n--- Patch (dry run) ---');

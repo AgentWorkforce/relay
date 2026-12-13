@@ -1125,6 +1125,31 @@ describe('registerCloudCommands', () => {
     expect(deps.log).toHaveBeenCalledWith('  relay: push failed: base_branch_moved: Base branch moved');
   });
 
+  it.each([undefined, '', '   '])('cloud sync rejects missing patch data (%s)', async (patch) => {
+    const { program, deps } = createHarness();
+    cloudMocks.syncWorkflowPatch.mockResolvedValueOnce({ hasChanges: true, patch });
+
+    await expect(
+      program.parseAsync(['cloud', 'sync', 'run-42', '--dry-run'], { from: 'user' })
+    ).rejects.toThrow('Server reported changes but returned no patch data');
+    expect(deps.log).not.toHaveBeenCalledWith(expect.stringContaining('No changes to sync'));
+  });
+
+  it('cloud sync validates all changed paths before printing the first patch', async () => {
+    const { program, deps } = createHarness();
+    cloudMocks.syncWorkflowPatch.mockResolvedValueOnce({
+      patches: {
+        cloud: { patch: 'CLOUD_PATCH_BODY', hasChanges: true },
+        relay: { patch: '', hasChanges: true },
+      },
+    });
+
+    await expect(
+      program.parseAsync(['cloud', 'sync', 'run-42', '--dry-run'], { from: 'user' })
+    ).rejects.toThrow('Server reported changes but returned no patch data');
+    expect(deps.log).not.toHaveBeenCalledWith(expect.stringContaining('Patch for "cloud"'));
+  });
+
   it('cloud sync refuses to apply multi-path responses (no silent data loss)', async () => {
     const { program, deps } = createHarness();
     cloudMocks.syncWorkflowPatch.mockResolvedValueOnce({
