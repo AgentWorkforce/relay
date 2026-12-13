@@ -186,17 +186,20 @@ describe('fetchSkill', () => {
   });
 
   it('keeps the timeout active when headers arrive but the response body stalls', async () => {
-    vi.stubGlobal('fetch', async (_url: string, { signal }: { signal: AbortSignal }) => ({
-      ok: true,
-      text: () =>
-        new Promise<string>((resolve, reject) => {
-          const timer = setTimeout(() => resolve('late skill'), 50);
-          signal.addEventListener('abort', () => {
-            clearTimeout(timer);
-            reject(signal.reason);
-          });
-        }),
-    }));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, { signal }: { signal: AbortSignal }) => ({
+        ok: true,
+        text: () =>
+          new Promise<string>((resolve, reject) => {
+            const timer = setTimeout(() => resolve('late skill'), 50);
+            signal.addEventListener('abort', () => {
+              clearTimeout(timer);
+              reject(signal.reason);
+            });
+          }),
+      }))
+    );
 
     await expect(fetchSkill('https://example.com/skill.md', 10)).rejects.toThrow(/Timed out/);
   });
