@@ -1,0 +1,183 @@
+//! Restore an existing Codex registration's Relaycast owner from the owner
+//! captured when this Desktop registered the immutable agent ID.
+
+use crate::relay::cloud_session::{AgentOwner, CloudAccount};
+use crate::relay::daemon::Core;
+use crate::relay::sdk_gaps;
+use crate::relay::state::{Level, Verification};
+use crate::relay::store::{Registration, SessionKind, Store};
+use crate::relay::workspace::{Secret, Workspace};
+use serde_json::{json, Value};
+
+impl Core {
+    pub(super) async fn recover_codex_owners(&self) {
+        let registrations = self.store.read(|store| {
+            store
+                .registrations
+                .iter()
+                .filter(|row| {
+                    row.target.kind == SessionKind::Codex
+                        && store.agent_owners.contains_key(&row.agent_id)
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        for registration in registrations {
+            self.recover_codex_owner(&registration).await;
+        }
+    }
+
+    pub(super) fn recover_codex_owner_soon(&self, registration: &Registration) {
+        if registration.target.kind != SessionKind::Codex {
+            return;
+        }
+        let Some(core) = self.arc() else { return };
+        let registration = registration.clone();
+        tokio::spawn(async move {
+            if core.recover_codex_owner(&registration).await.is_some() {
+                core.agents_changed();
+            }
+        });
+    }
+
+    /// The token proves the exact agent and its address. The historical
+    /// owner, independent of the token, must match the current account.
+    /// Relaycast checks the row and its owner again in the same update.
+    async fn recover_codex_owner(&self, registration: &Registration) -> Option<()> {
+        let account = self.plugins.cloud.account()?;
+        let generation = self.plugins.cloud.identity_sync_generation();
+        let workspace = self.workspace()?;
+        let workspace_id = workspace.workspace_id.as_deref()?;
+        let status = self.status().workspace;
+        if status.verification != Verification::Verified
+            || status.workspace_id.as_deref() != Some(workspace_id)
+            || status.base_url.as_deref() != Some(workspace.base_url.as_str())
+            || !self.plugins.cloud.may_sync_identities()
+        {
+            return None;
+        }
+        let roster_lock = self.roster_locks.get(&registration.name);
+        let _publishing = roster_lock.lock().await;
+        let candidate = || {
+            self.store.read(|store| {
+                let row = store.registration_named(&registration.name)?;
+                if row.agent_id != registration.agent_id || row.target != registration.target {
+                    return None;
+                }
+                let (owner, token) =
+                    recoverable_owner(store, row, &account, &workspace, &self.machine_prefix)?;
+                Some((owner.clone(), token.clone()))
+            })
+        };
+        let (owner, token) = candidate()?;
+        let scope = self.relaycast_scope(&workspace.base_url, &workspace.key);
+        if !self.relaycast_poll_allowed(&scope) {
+            return None;
+        }
+        let agent = sdk_gaps::http(&workspace.base_url, &token).ok()?;
+        let result = agent.get::<Value>("/v1/agent", None, None).await;
+        self.observe_relaycast_result(&scope, &result);
+        let record = result.ok()?;
+        let address = registration.direct_address(&self.machine_prefix);
+        if !owner_missing(&record, registration, &address, &owner)
+            || !self.relaycast_write_allowed(&scope)
+            || self.workspace().as_ref() != Some(&workspace)
+            || self.plugins.cloud.account().as_ref() != Some(&account)
+            || self.plugins.cloud.identity_sync_generation() != generation
+            || !self.plugins.cloud.may_sync_identities()
+            || candidate().as_ref() != Some(&(owner.clone(), token))
+        {
+            return None;
+        }
+
+        let client = sdk_gaps::workspace_http(&workspace).ok()?;
+        let result = client
+            .post::<Value>(
+                &format!(
+                    "/v1/agents/{}/desktop-owner-recovery",
+                    crate::relay::cloud_session::segment(&registration.name)
+                ),
+                Some(json!({
+                    "expected_agent_id": registration.agent_id,
+                    "expected_address": address,
+                    "expected_session_id": registration.target.id,
+                    "expected_workspace_id": workspace_id,
+                    "cloud_user_id": owner.user_id,
+                    "cloud_workspace_id": account.workspace_id,
+                })),
+                None,
+            )
+            .await;
+        self.observe_relaycast_write_result(&scope, &result);
+        let receipt = result.ok()?;
+        if receipt["agent_id"].as_str() != Some(registration.agent_id.as_str()) {
+            return None;
+        }
+        if receipt["recovered"].as_bool()? {
+            receipt["audit_id"].as_str().filter(|id| !id.is_empty())?;
+            self.hub.activity(
+                Level::Info,
+                format!("Restored the registered owner of @{}.", registration.name),
+            );
+        }
+        Some(())
+    }
+}
+
+fn owner_missing(
+    record: &Value,
+    registration: &Registration,
+    address: &str,
+    owner: &AgentOwner,
+) -> bool {
+    let metadata = &record["metadata"];
+    let unset = |field: &str| metadata[field].is_null() || metadata[field].as_str() == Some("");
+    record["id"].as_str() == Some(registration.agent_id.as_str())
+        && record["name"].as_str() == Some(registration.name.as_str())
+        && record["address"].as_str() == Some(address)
+        && metadata["source"] == "relay-desktop"
+        && metadata["session_kind"] == "codex"
+        && metadata["session_id"].as_str() == Some(registration.target.id.as_str())
+        && unset("owner_hash")
+        && (unset("cloud_user_id") || metadata["cloud_user_id"].as_str() == Some(&owner.user_id))
+        && (unset("cloud_workspace_id")
+            || metadata["cloud_workspace_id"].as_str() == owner.workspace_id.as_deref())
+}
+
+fn recoverable_owner<'a>(
+    store: &'a Store,
+    registration: &Registration,
+    account: &CloudAccount,
+    workspace: &Workspace,
+    machine_prefix: &str,
+) -> Option<(&'a AgentOwner, &'a Secret)> {
+    let cloud = store.cloud.as_ref()?;
+    let owner = store.agent_owners.get(&registration.agent_id)?;
+    let cloud_workspace = Some(account.workspace_id.as_str());
+    let relay_workspace = workspace.workspace_id.as_deref();
+    if registration.target.kind != SessionKind::Codex
+        || registration.spawn.is_some()
+        || registration.gate.is_some()
+        || registration.archived_at.is_some()
+        || registration.missing_since.is_some()
+        || registration.machine_prefix.as_deref() != Some(machine_prefix)
+        || registration.base_url != workspace.base_url
+        || registration.workspace_key.as_ref() != Some(&workspace.key)
+        || workspace.is_gate_only()
+        || workspace.node_scoped()
+        || !workspace.source.is_cloud()
+        || cloud.gate_url.is_some()
+        || cloud.base_url != workspace.base_url
+        || cloud.key != workspace.key
+        || relay_workspace.is_none_or(str::is_empty)
+        || cloud.workspace_id.as_deref() != relay_workspace
+        || cloud.account_workspace_id.as_deref() != cloud_workspace
+        || owner.workspace_id.as_deref() != cloud_workspace
+        || owner.user_id.is_empty()
+        || Some(owner.user_id.as_str()) != account.user_id.as_deref()
+    {
+        return None;
+    }
+    let token = store.tokens.get(&registration.name)?;
+    (!token.expose().is_empty()).then_some((owner, token))
+}
