@@ -11,6 +11,7 @@
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1510,7 +1511,7 @@ fn route(
                 return error(409, "desktop_registration_changed");
             }
             let user_id = body["cloud_user_id"].as_str().unwrap();
-            let owner_hash = agent_relay_node::relay::people::identity_hash(user_id);
+            let owner_hash = format!("{:x}", Sha256::digest(user_id.as_bytes()));
             if metadata["owner_hash"] == owner_hash
                 && metadata["cloud_user_id"] == body["cloud_user_id"]
                 && metadata["cloud_workspace_id"] == body["cloud_workspace_id"]

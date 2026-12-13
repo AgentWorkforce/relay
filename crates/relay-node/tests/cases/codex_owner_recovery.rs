@@ -1,4 +1,4 @@
-use super::{json, Harness, CODEX, PERSON};
+use super::{eventually, json, Harness, CODEX, PERSON};
 use agent_relay_node::relay::{people::identity_hash, sdk_gaps, workspace::Secret};
 use serde_json::Value;
 
@@ -69,6 +69,31 @@ async fn restores_a_historical_owner_and_keeps_the_existing_address_and_history(
     assert!(history
         .iter()
         .any(|message| message["id"] == old_message_id));
+    assert_eq!(harness.fake.calls("POST", "/v1/agents").len(), 1);
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn discovery_recovers_a_retained_codex_chat_that_reopens_after_sign_in() {
+    let harness = incumbent().await;
+    let original = harness.fake.agent(NAME).unwrap();
+    let cloud = harness.cloud.as_ref().unwrap();
+    let owner = cloud.account.lock().unwrap().take().unwrap();
+    harness.sessions.0.lock().unwrap()[0].live = false;
+    harness.core.poll_once().await;
+    assert!(harness.store()["registrations"][0]["missingSince"].is_string());
+
+    *cloud.account.lock().unwrap() = Some(owner);
+    harness.core.credit_agents().await;
+    assert!(harness.fake.calls("POST", RECOVER).is_empty());
+
+    harness.sessions.0.lock().unwrap()[0].live = true;
+    harness.core.poll_once().await;
+    eventually("reopened session owner recovered", || {
+        harness.fake.agent(NAME).unwrap().metadata["owner_hash"] == identity_hash("user-1")
+    })
+    .await;
+    assert_eq!(harness.fake.agent(NAME).unwrap().id, original.id);
     assert_eq!(harness.fake.calls("POST", "/v1/agents").len(), 1);
     harness.stop().await;
 }
