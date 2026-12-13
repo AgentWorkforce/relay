@@ -254,11 +254,14 @@ export async function fetchSkill(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   let res: Response;
+  let text: string;
   try {
     res = await fetch(url, {
       headers: { accept: 'text/markdown, text/plain, */*' },
       signal: controller.signal,
     });
+    // fetch resolves at the headers. Keep the deadline active while reading the body.
+    text = res.ok ? await res.text() : '';
   } catch (err) {
     if (controller.signal.aborted) {
       throw new Error(`Timed out downloading skill from ${url} after ${timeoutMs}ms`);
@@ -271,7 +274,6 @@ export async function fetchSkill(
   if (!res.ok) {
     throw new Error(`Failed to download skill from ${url} (HTTP ${res.status})`);
   }
-  const text = await res.text();
   if (!text.trim()) {
     throw new Error(`Skill at ${url} was empty`);
   }

@@ -185,6 +185,22 @@ describe('fetchSkill', () => {
     await expect(fetchSkill('https://example.com/skill.md')).rejects.toThrow(/empty/);
   });
 
+  it('keeps the timeout active when headers arrive but the response body stalls', async () => {
+    vi.stubGlobal('fetch', async (_url: string, { signal }: { signal: AbortSignal }) => ({
+      ok: true,
+      text: () =>
+        new Promise<string>((resolve, reject) => {
+          const timer = setTimeout(() => resolve('late skill'), 50);
+          signal.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(signal.reason);
+          });
+        }),
+    }));
+
+    await expect(fetchSkill('https://example.com/skill.md', 10)).rejects.toThrow(/Timed out/);
+  });
+
   it('aborts and reports a timeout when the download stalls', async () => {
     // A fetch that never resolves until its signal aborts.
     vi.stubGlobal(
