@@ -69,6 +69,7 @@ import {
   ensureAuthenticated,
   ensureCloudSession,
   readStoredAuth,
+  upsertCloudWorkerRecord,
 } from '@agent-relay/cloud';
 import { track } from '../telemetry/index.js';
 
@@ -356,7 +357,7 @@ describe('registerCloudCommands', () => {
     };
     cloudMocks.resolveCloudWorkerRecord.mockReturnValueOnce(worker);
     const child = new EventEmitter() as EventEmitter & { pid: number; unref: ReturnType<typeof vi.fn> };
-    child.pid = 4242;
+    child.pid = process.pid;
     child.unref = vi.fn();
     const spawnProcess = vi.fn(() => child) as never;
     const program = new Command();
@@ -392,6 +393,73 @@ describe('registerCloudCommands', () => {
         expect.objectContaining({ detached: true })
       );
       expect(child.unref).toHaveBeenCalledOnce();
+      expect(upsertCloudWorkerRecord).toHaveBeenCalledWith(
+        expect.objectContaining({ pid: process.pid }),
+        expect.anything()
+      );
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    'spawn error',
+    'missing pid',
+    'exit code',
+    'signal',
+    'clean exit',
+    'completed once',
+    'once with live daemon',
+  ] as const)('checks daemon startup before saving the worker (%s)', async (outcome) => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-worker-start-'));
+    const log = vi.fn();
+    const child = Object.assign(new EventEmitter(), {
+      pid: outcome === 'missing pid' ? undefined : process.pid,
+      unref: vi.fn(),
+    });
+    cloudMocks.resolveCloudWorkerRecord.mockReturnValueOnce({
+      baseUrl: 'https://cloud.test',
+      workerId: 'wrk_1',
+      name: 'demo',
+      pid: outcome === 'once with live daemon' ? process.pid : undefined,
+    });
+    const program = new Command();
+    registerCloudWorkerCommands(program, {
+      env: { AGENT_RELAY_HOME: tmpHome },
+      log,
+      spawnProcess: vi.fn(() => {
+        queueMicrotask(() => {
+          if (outcome === 'missing pid') return;
+          if (outcome === 'spawn error') child.emit('error', new Error('spawn failed'));
+          else if (outcome === 'signal') child.emit('exit', null, 'SIGTERM');
+          else child.emit('exit', outcome === 'exit code' ? 1 : 0, null);
+        });
+        return child;
+      }) as never,
+    });
+    const args = ['worker', 'start', '--daemon'];
+    const once = outcome === 'completed once' || outcome === 'once with live daemon';
+    if (once) args.push('--once');
+    try {
+      const run = program.parseAsync(args, { from: 'user' });
+      if (once) {
+        await run;
+        if (outcome === 'once with live daemon') {
+          expect(upsertCloudWorkerRecord).not.toHaveBeenCalled();
+        } else {
+          expect(upsertCloudWorkerRecord).toHaveBeenCalledWith(
+            expect.objectContaining({ pid: undefined, logPath: expect.any(String) }),
+            expect.anything()
+          );
+        }
+        expect(log).toHaveBeenCalledWith(expect.stringContaining('completed'));
+      } else {
+        await expect(run).rejects.toThrow(/Cloud worker daemon.*[Ll]ogs/);
+        expect(upsertCloudWorkerRecord).not.toHaveBeenCalled();
+      }
+      expect(log).not.toHaveBeenCalledWith(expect.stringContaining('daemon started'));
+      expect(child.listenerCount('error')).toBe(0);
+      expect(child.listenerCount('exit')).toBe(0);
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }

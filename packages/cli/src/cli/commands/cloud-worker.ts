@@ -311,6 +311,52 @@ export function createDefaultAssignmentRunner(
   };
 }
 
+// Catch immediate startup failures without waiting for a long-running worker to finish.
+// This checks the local process only. Cloud liveness still depends on its heartbeat.
+const DAEMON_STARTUP_MS = 500;
+
+function checkDaemonStartup(
+  child: ChildProcess,
+  once: boolean,
+  logPath: string
+): Promise<number | undefined> {
+  return new Promise((resolve, reject) => {
+    function cleanup() {
+      clearTimeout(timer);
+      child.off('error', onError);
+      child.off('exit', onExit);
+    }
+
+    function onError() {
+      cleanup();
+      reject(new Error(`Cloud worker daemon failed to start. Logs: ${logPath}`));
+    }
+
+    function onExit(code: number | null, signal: NodeJS.Signals | null) {
+      cleanup();
+      if (once && code === 0) {
+        resolve(undefined);
+        return;
+      }
+      const reason = signal ?? `code ${code}`;
+      reject(new Error(`Cloud worker daemon exited during startup (${reason}). Logs: ${logPath}`));
+    }
+
+    const timer = setTimeout(() => {
+      if (child.exitCode != null || child.signalCode != null) {
+        onExit(child.exitCode, child.signalCode);
+      } else if (!isProcessRunning(child.pid)) {
+        onError();
+      } else {
+        cleanup();
+        resolve(child.pid);
+      }
+    }, DAEMON_STARTUP_MS);
+    child.once('error', onError);
+    child.once('exit', onExit);
+  });
+}
+
 async function startDaemon(input: {
   worker: CloudWorkerRecord;
   options: { baseUrl?: string; workerId?: string; name?: string; once?: boolean; localAgent?: boolean };
@@ -349,14 +395,18 @@ async function startDaemon(input: {
     fs.closeSync(logFd);
   }
 
+  const pid = await checkDaemonStartup(child, !!input.options.once, logPath);
   child.unref();
   const next: CloudWorkerRecord = {
     ...input.worker,
-    pid: child.pid,
+    pid,
     logPath,
     updatedAt: input.deps.now().toISOString(),
   };
-  upsertCloudWorkerRecord(next, input.deps.env);
+  // A quick --once run must not clear a separate daemon's live PID.
+  if (pid !== undefined || !isProcessRunning(input.worker.pid)) {
+    upsertCloudWorkerRecord(next, input.deps.env);
+  }
   return next;
 }
 
@@ -470,7 +520,11 @@ export function registerCloudWorkerCommands(
 
         if (options.daemon && !options.foregroundChild) {
           const daemonRecord = await startDaemon({ worker, options, deps });
-          deps.log(`Cloud worker daemon started: ${daemonRecord.pid}`);
+          if (daemonRecord.pid === undefined) {
+            deps.log('Cloud worker completed (--once).');
+          } else {
+            deps.log(`Cloud worker daemon started: ${daemonRecord.pid}`);
+          }
           deps.log(`Logs: ${daemonRecord.logPath}`);
           return;
         }
