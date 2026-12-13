@@ -315,25 +315,49 @@ export function createDefaultAssignmentRunner(
 // This checks the local process only. Cloud liveness still depends on its heartbeat.
 const DAEMON_STARTUP_MS = 500;
 
+function daemonLogPath(workerId: string, env: NodeJS.ProcessEnv): string {
+  return path.join(cloudWorkerStateDir(env), `${workerId}.log`);
+}
+
 function checkDaemonStartup(
   child: ChildProcess,
   once: boolean,
   logPath: string
 ): Promise<number | undefined> {
   return new Promise((resolve, reject) => {
+    let shutdownTimer: ReturnType<typeof setTimeout> | undefined;
+
+    // The detached worker does not receive signals sent to the parent's terminal.
+    // Wait for its exit before reporting cancellation, including for --once.
+    function cancel() {
+      if (shutdownTimer) return;
+      clearTimeout(timer);
+      shutdownTimer = setTimeout(() => {
+        if (child.exitCode == null && child.signalCode == null) child.kill('SIGKILL');
+      }, 3500);
+      child.kill('SIGTERM');
+    }
+
     function cleanup() {
       clearTimeout(timer);
+      clearTimeout(shutdownTimer);
+      process.off('SIGINT', cancel);
+      process.off('SIGTERM', cancel);
       child.off('error', onError);
       child.off('exit', onExit);
     }
 
-    function onError() {
+    function onError(error: Error) {
       cleanup();
-      reject(new Error(`Cloud worker daemon failed to start. Logs: ${logPath}`));
+      reject(new Error(`Cloud worker daemon failed to start: ${error.message}. Logs: ${logPath}`));
     }
 
     function onExit(code: number | null, signal: NodeJS.Signals | null) {
       cleanup();
+      if (shutdownTimer) {
+        reject(new Error(`Cloud worker daemon startup cancelled. Logs: ${logPath}`));
+        return;
+      }
       if (once && code === 0) {
         resolve(undefined);
         return;
@@ -346,12 +370,14 @@ function checkDaemonStartup(
       if (child.exitCode != null || child.signalCode != null) {
         onExit(child.exitCode, child.signalCode);
       } else if (!isProcessRunning(child.pid)) {
-        onError();
+        onError(new Error('no running process'));
       } else {
         cleanup();
         resolve(child.pid);
       }
     }, DAEMON_STARTUP_MS);
+    process.on('SIGINT', cancel);
+    process.on('SIGTERM', cancel);
     child.once('error', onError);
     child.once('exit', onExit);
   });
@@ -362,9 +388,8 @@ async function startDaemon(input: {
   options: { baseUrl?: string; workerId?: string; name?: string; once?: boolean; localAgent?: boolean };
   deps: CloudWorkerDependencies;
 }): Promise<CloudWorkerRecord> {
-  const stateDir = cloudWorkerStateDir(input.deps.env);
-  await fsp.mkdir(stateDir, { recursive: true, mode: 0o700 });
-  const logPath = path.join(stateDir, `${input.worker.workerId}.log`);
+  const logPath = daemonLogPath(input.worker.workerId, input.deps.env);
+  await fsp.mkdir(path.dirname(logPath), { recursive: true, mode: 0o700 });
   const logFd = fs.openSync(logPath, 'a');
   let child: ChildProcess;
   const launch = resolveAgentRelayCliChildCommand({
@@ -604,9 +629,11 @@ export function registerCloudWorkerCommands(
         name: options.name,
         env: deps.env,
       });
-      if (!record.logPath) {
+      // A first launch can fail before the worker record is updated.
+      const logPath = record.logPath ?? daemonLogPath(record.workerId, deps.env);
+      if (!record.logPath && !fs.existsSync(logPath)) {
         throw new Error('No local daemon log path is stored for this worker.');
       }
-      await tailLog(record.logPath, { follow: options.follow, deps });
+      await tailLog(logPath, { follow: options.follow, deps });
     });
 }

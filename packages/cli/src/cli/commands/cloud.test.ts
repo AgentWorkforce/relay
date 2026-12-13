@@ -402,6 +402,82 @@ describe('registerCloudCommands', () => {
     }
   });
 
+  it.each(['SIGINT', 'SIGTERM'] as const)(
+    'cancels a detached worker on %s during startup',
+    async (signal) => {
+      const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-worker-cancel-'));
+      const before = process.listeners(signal);
+      const child = Object.assign(new EventEmitter(), {
+        pid: process.pid,
+        kill: vi.fn(() => {
+          // A worker may exit cleanly after handling SIGTERM, even in --once mode.
+          queueMicrotask(() => child.emit('exit', 0, null));
+          return true;
+        }),
+        unref: vi.fn(),
+      });
+      cloudMocks.resolveCloudWorkerRecord.mockReturnValueOnce({
+        baseUrl: 'https://cloud.test',
+        workerId: 'wrk_1',
+        name: 'demo',
+      });
+      const program = new Command();
+      registerCloudWorkerCommands(program, {
+        env: { AGENT_RELAY_HOME: tmpHome },
+        log: vi.fn(),
+        spawnProcess: vi.fn(() => {
+          queueMicrotask(() => {
+            // Invoke only this command's listener, never signal the test runner.
+            for (const listener of process.listeners(signal)) {
+              if (!before.includes(listener)) listener(signal);
+            }
+          });
+          return child;
+        }) as never,
+      });
+      try {
+        await expect(
+          program.parseAsync(['worker', 'start', '--daemon', '--once'], { from: 'user' })
+        ).rejects.toThrow(/cancelled/);
+        expect(child.kill).toHaveBeenCalledWith('SIGTERM');
+        expect(child.unref).not.toHaveBeenCalled();
+        expect(upsertCloudWorkerRecord).not.toHaveBeenCalled();
+        expect(process.listeners(signal)).toEqual(before);
+      } finally {
+        fs.rmSync(tmpHome, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it('shows the first failed daemon log without a saved PID or log path', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-worker-logs-'));
+    const worker = { baseUrl: 'https://cloud.test', workerId: 'wrk_1', name: 'demo' };
+    cloudMocks.resolveCloudWorkerRecord.mockReturnValueOnce(worker).mockReturnValueOnce(worker);
+    const program = new Command();
+    registerCloudWorkerCommands(program, {
+      env: { AGENT_RELAY_HOME: tmpHome },
+      log: vi.fn(),
+      spawnProcess: vi.fn((_cmd, _args, options) => {
+        fs.writeSync(options.stdio[2], 'failed to bootstrap');
+        const child = new EventEmitter();
+        queueMicrotask(() => child.emit('exit', 1, null));
+        return child;
+      }) as never,
+    });
+    const write = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    try {
+      await expect(program.parseAsync(['worker', 'start', '--daemon'], { from: 'user' })).rejects.toThrow(
+        /code 1/
+      );
+      expect(upsertCloudWorkerRecord).not.toHaveBeenCalled();
+      await program.parseAsync(['worker', 'logs'], { from: 'user' });
+      expect(write).toHaveBeenCalledWith('failed to bootstrap');
+    } finally {
+      write.mockRestore();
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
   it.each([
     'spawn error',
     'missing pid',
@@ -454,7 +530,9 @@ describe('registerCloudCommands', () => {
         }
         expect(log).toHaveBeenCalledWith(expect.stringContaining('completed'));
       } else {
-        await expect(run).rejects.toThrow(/Cloud worker daemon.*[Ll]ogs/);
+        await expect(run).rejects.toThrow(
+          outcome === 'spawn error' ? /spawn failed.*Logs/ : /Cloud worker daemon.*[Ll]ogs/
+        );
         expect(upsertCloudWorkerRecord).not.toHaveBeenCalled();
       }
       expect(log).not.toHaveBeenCalledWith(expect.stringContaining('daemon started'));
