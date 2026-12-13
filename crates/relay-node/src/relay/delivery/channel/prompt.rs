@@ -190,7 +190,13 @@ impl Core {
                 &link_address,
             );
         }
-        hosted_mcp::dm_reply_hint(
+        let server = if registration.target.kind == SessionKind::Codex {
+            hosted_mcp::server_for(&self.config)
+        } else {
+            hosted_mcp::MCP.into()
+        };
+        hosted_mcp::dm_reply_hint_for(
+            &server,
             access,
             &recipient,
             &delivery.message_id,
