@@ -1037,10 +1037,15 @@ mod tests {
     #[test]
     fn only_a_profile_changes_the_mcp_server_name() {
         use crate::relay::{daemon::Config, paths::CorePaths};
+        let root = if cfg!(windows) {
+            Path::new(r"C:\fixture")
+        } else {
+            Path::new("/fixture")
+        };
         let config = |socket, directory| Config {
-            home: "/fixture".into(),
-            paths: CorePaths::for_socket(PathBuf::from(socket)).unwrap(),
-            app_data_dir: PathBuf::from(directory),
+            home: root.into(),
+            paths: CorePaths::for_socket(root.join(socket)).unwrap(),
+            app_data_dir: root.join(directory),
             env: Default::default(),
             version: "test".into(),
             host_name: "test".into(),
@@ -1048,24 +1053,21 @@ mod tests {
             push_timing: Default::default(),
             delivery_timing: Default::default(),
         };
-        for directory in ["/fixture/com.agentrelay.desktop", "/fixture/custom-data"] {
-            assert_eq!(
-                server_for(&config("/fixture/relay-custom.sock", directory)),
-                MCP
-            );
+        for directory in ["com.agentrelay.desktop", "custom-data"] {
+            assert_eq!(server_for(&config("relay-custom.sock", directory)), MCP);
         }
         let alpha = config(
-            "/fixture/core.com.agentrelay.desktop.alpha.sock",
-            "/fixture/com.agentrelay.desktop.alpha",
+            "core.com.agentrelay.desktop.alpha.sock",
+            "com.agentrelay.desktop.alpha",
         );
         assert_eq!(server_for(&alpha), "agent-relay-alpha");
         let dotted = config(
-            "/fixture/core.com.agentrelay.desktop.acme.eu.sock",
-            "/fixture/com.agentrelay.desktop.acme.eu",
+            "core.com.agentrelay.desktop.acme.eu.sock",
+            "com.agentrelay.desktop.acme.eu",
         );
         let hyphen = config(
-            "/fixture/core.com.agentrelay.desktop.acme-eu.sock",
-            "/fixture/com.agentrelay.desktop.acme-eu",
+            "core.com.agentrelay.desktop.acme-eu.sock",
+            "com.agentrelay.desktop.acme-eu",
         );
         assert_eq!(server_for(&hyphen), "agent-relay-acme-eu");
         assert_ne!(server_for(&dotted), server_for(&hyphen));
