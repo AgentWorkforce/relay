@@ -191,12 +191,17 @@ function validateString(
   path: string,
   state: ValidationState
 ): void {
-  if (schema.minLength !== undefined && value.length < schema.minLength) {
-    addIssue(state, path, `expected length >= ${schema.minLength}`);
-  }
+  if (schema.minLength !== undefined || schema.maxLength !== undefined) {
+    // JSON Schema counts Unicode code points. String.length counts UTF-16 code units.
+    let length = 0;
+    for (const _ of value) length++;
 
-  if (schema.maxLength !== undefined && value.length > schema.maxLength) {
-    addIssue(state, path, `expected length <= ${schema.maxLength}`);
+    if (schema.minLength !== undefined && length < schema.minLength) {
+      addIssue(state, path, `expected length >= ${schema.minLength}`);
+    }
+    if (schema.maxLength !== undefined && length > schema.maxLength) {
+      addIssue(state, path, `expected length <= ${schema.maxLength}`);
+    }
   }
 
   if (schema.pattern !== undefined) {

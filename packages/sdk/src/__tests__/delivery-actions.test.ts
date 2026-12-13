@@ -107,6 +107,20 @@ describe('JSON-schema-lite validation', () => {
     );
   });
 
+  it('counts Unicode code points for string length constraints', () => {
+    const schema: JsonSchemaLite = { type: 'string', minLength: 2, maxLength: 2 };
+
+    expect(validateJsonSchemaLite('🚀', schema).issues).toEqual([
+      { path: '$', message: 'expected length >= 2' },
+    ]);
+    expect(validateJsonSchemaLite('a🚀', schema).valid).toBe(true);
+    // A combining mark is a separate code point even when rendered with its base.
+    expect(validateJsonSchemaLite('e\u0301', schema).valid).toBe(true);
+    expect(validateJsonSchemaLite('abc', schema).issues).toEqual([
+      { path: '$', message: 'expected length <= 2' },
+    ]);
+  });
+
   it('supports enum and oneOf constraints', () => {
     const schema: JsonSchemaLite = {
       oneOf: [
