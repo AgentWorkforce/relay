@@ -479,15 +479,18 @@ the bridge socket is for UIs, the relay-send socket for sessions
   holding one chat's lock names that chat; one holding several names none
   (unattributed), since the tag is environment any process under it can
   set. An invalid ID is
-  refused rather than tried as anything else. Without it, the nearest
-  ancestor that is a live Claude Code session with its recorded start time
-  (and whose executable is Claude Code: a `claude`, a native installer's
-  `claude/versions/<version>`, npm's native
-  `@anthropic-ai/claude-code/bin/claude.exe`, or Node or Bun running a
-  script in that package, owned by root or the user and writable by no one
-  else), or a trusted Codex running
-  `resume <thread>` while holding that thread's writer lock; the walk ends
-  at the first Codex either way. On Linux a Codex is trusted only in the
+  refused rather than tried as anything else. Without it, Relay looks for
+  the nearest ancestor with a live Claude Code session and matching start
+  time, or a trusted Codex running `resume <thread>` while holding that
+  thread's writer lock. The walk ends at the first Codex either way.
+  Relay recognizes `claude`, a native installer's `claude/versions/<version>`,
+  npm's native binary resolving to `@anthropic-ai/claude-code/bin/claude.exe`,
+  or Node or Bun running a script under `node_modules/@anthropic-ai/claude-code`.
+  On Unix the executable and any such script must be regular files owned by
+  root or the user, with no group or other write bits. Windows also accepts
+  `claude.exe` and `claude.cmd` by name in any case and checks for regular
+  files without Unix ownership or mode checks.
+  On Linux a Codex is trusted only in the
   folders its installers use. Likewise an OpenCode process or managed
   OpenCode server holding several sessions, and a Cursor window with several
   live conversations, name none of them, and a Grok leader is recognised by

@@ -43,7 +43,7 @@ pub(crate) fn is_claude_name(name: &str) -> bool {
 
 /// Whether `path` ends in npm's native Claude Code binary,
 /// `@anthropic-ai/claude-code/bin/claude.exe`, the name the package gives it
-/// on every platform. Its postinstall links or copies the platform package's
+/// on every platform. Its postinstall hardlinks or copies the platform package's
 /// binary there, so the kernel reports that path as the executable. The
 /// components are compared as given: callers that trust the answer pass a
 /// canonical path.
@@ -54,20 +54,27 @@ pub(crate) fn is_npm_native_claude(path: &Path) -> bool {
         .all(|expected| components.next().is_some_and(|part| part == *expected))
 }
 
-/// A Claude Code process: `claude` by its first or second argument (the
-/// native binary, or `node …/claude`), or Anthropic's Node package.
-/// Whether `pid` runs Claude Code: its first or second argument is named
-/// `claude`, or is Anthropic's npm package path (`node .../claude-code/cli.js`,
-/// with either separator on Windows).
+/// Recognize Claude Code by its first two arguments. On Unix a bare
+/// `claude.exe` needs the kernel's package path or a resolved `claude`
+/// target. Only look it up for that candidate during a process scan.
 pub(crate) fn is_claude_code(table: &dyn ProcessTable, pid: i32) -> bool {
     let arguments = table.arguments(pid);
-    arguments.iter().take(2).any(|argument| {
-        let name = Path::new(argument)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        is_claude_name(&name)
-            || argument.contains("@anthropic-ai/claude-code/")
-            || (cfg!(windows) && argument.contains("@anthropic-ai\\claude-code\\"))
-    })
+    arguments
+        .iter()
+        .take(2)
+        .enumerate()
+        .any(|(index, argument)| {
+            let name = Path::new(argument)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            is_claude_name(name)
+                || argument.contains("@anthropic-ai/claude-code/")
+                || (cfg!(windows) && argument.contains("@anthropic-ai\\claude-code\\"))
+                || (index == 0
+                    && name == "claude.exe"
+                    && table.executable(pid).is_some_and(|path| {
+                        path.ends_with("claude") || is_npm_native_claude(&path)
+                    }))
+        })
 }

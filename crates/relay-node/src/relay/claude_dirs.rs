@@ -887,6 +887,39 @@ mod tests {
         assert!(dirs.recorded().running.is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn npm_native_claude_discovers_its_config_with_a_bare_program_name() {
+        let table = FakeProcesses::default();
+        let native = "/usr/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe";
+        let platform = "/usr/lib/node_modules/@anthropic-ai/claude-code-linux-x64/claude";
+        for (pid, argv0, executable, dir) in [
+            (10, native, native, "/home/me/full"),
+            (11, "claude.exe", native, "/home/me/bare"),
+            (12, "claude.exe", "/opt/bin/claude.exe", "/home/me/other"),
+            (13, "claude.exe", platform, "/home/me/linked"),
+        ] {
+            table.insert(
+                pid,
+                FakeProcess {
+                    uid: crate::relay::peer::current_uid(),
+                    arguments: vec![argv0.into(), "--resume".into()],
+                    executable: Some(executable.into()),
+                    environment: [("CLAUDE_CONFIG_DIR".into(), dir.into())].into(),
+                    ..FakeProcess::default()
+                },
+            );
+        }
+        assert_eq!(
+            running_config_dirs(&table),
+            [
+                PathBuf::from("/home/me/full"),
+                PathBuf::from("/home/me/bare"),
+                PathBuf::from("/home/me/linked"),
+            ]
+        );
+    }
+
     // Unix process fixtures: `/Users/…` folders are not absolute on Windows.
     #[cfg(unix)]
     #[test]
