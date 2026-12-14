@@ -151,7 +151,7 @@ pub fn socket_request(socket: &Path, method: &str, path: &str, body: Option<&str
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_route, normalize_route_with, socket_request_allowed};
+    use super::{is_msys_root, normalize_route, normalize_route_with, socket_request_allowed};
 
     const GIT: &str = "C:/Program Files/Git";
 
@@ -230,21 +230,20 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("msys-2.0.dll"), b"").unwrap();
         let root_text = root.path().to_str().unwrap().replace('\\', "/");
-        if !root_text
-            .as_bytes()
-            .get(1)
-            .is_some_and(|byte| *byte == b':')
-        {
-            // Drive-letter paths only exist on Windows.
-            return;
-        }
-        assert_eq!(
-            normalize_route(&format!("{root_text}/register")),
-            "/register"
-        );
         let other = tempfile::tempdir().unwrap();
         let other_text = other.path().to_str().unwrap().replace('\\', "/");
-        let unrewritten = format!("{other_text}/register");
-        assert_eq!(normalize_route(&unrewritten), unrewritten);
+        // The installation check itself is a plain file lookup, so it is
+        // asserted on every platform.
+        assert!(is_msys_root(&root_text), "{root_text}");
+        assert!(!is_msys_root(&other_text), "{other_text}");
+        // Git Bash rewrites into a drive-letter path, which only Windows has.
+        if cfg!(windows) {
+            assert_eq!(
+                normalize_route(&format!("{root_text}/register")),
+                "/register"
+            );
+            let unrewritten = format!("{other_text}/register");
+            assert_eq!(normalize_route(&unrewritten), unrewritten);
+        }
     }
 }
