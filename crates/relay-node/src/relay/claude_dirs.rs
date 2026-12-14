@@ -152,7 +152,7 @@ pub struct ClaudeDirs {
 mod development;
 mod process;
 pub use process::running_config_dirs;
-pub(crate) use process::{is_claude_code, is_claude_name};
+pub(crate) use process::{is_claude_code, is_claude_name, is_npm_native_claude};
 
 impl ClaudeDirs {
     /// Reads `AGENT_RELAY_CLAUDE_CONFIG_DIRS`; the file is in `relay_home`.

@@ -86,12 +86,13 @@ pub(super) fn nearest_leader(table: &dyn ProcessTable, pid: i32, uid: u32) -> Op
         }
         if crate::relay::muse::is_muse_process(table, current)
             || crate::relay::cursor_cli::is_cursor_process(table, current)
-            || table
-                .executable(current)
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .is_some_and(|n| {
-                    ["claude", "codex", "opencode", "muse", "devin"].contains(&n.as_str())
-                })
+            || table.executable(current).is_some_and(|p| {
+                crate::relay::claude_dirs::is_npm_native_claude(&p)
+                    || p.file_name().is_some_and(|n| {
+                        ["claude", "codex", "opencode", "muse", "devin"]
+                            .contains(&n.to_string_lossy().as_ref())
+                    })
+            })
         {
             return None;
         }
