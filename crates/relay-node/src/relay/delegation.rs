@@ -14,8 +14,8 @@
 //! delivery's, and that it has not expired; it then writes
 //! `policy::delegate_line` as the message's second line. Anything else
 //! (the setting off, a gate-only install, no sign-in, Cloud's `none`, an
-//! unreachable Cloud, a bad signature) adds a non-authoritative notice
-//! with the reason under the attribution and leaves the message deliverable.
+//! unreachable Cloud, a bad signature) leaves the message deliverable.
+//! Public staging adds a non-authoritative notice with the reason.
 //!
 //! The person chooses whose delegates count with
 //! [`SETTING`] (`delegated_approvals_from`): `off`, `own_owner` or
@@ -440,12 +440,18 @@ pub(crate) enum VerificationFailure {
     GateOnly,
     SignedOut,
     CloudRefusedSignIn,
+    DesktopCredentialRequired,
+    DesktopProofRequired,
+    DesktopProofUnavailable,
+    WorkspaceMembershipRequired,
+    WorkspaceMembershipUnavailable,
     CloudUnavailable,
     NoDelegateGrant,
     RecipientPolicy,
     ApprovalUnavailable,
     CloudRefused,
     KeysUnreadable,
+    NoPublishedKeys,
     UnknownKey,
     InvalidAttestation,
     UnsupportedSource,
@@ -469,17 +475,42 @@ impl VerificationFailure {
             Self::GateOnly => "this installation reaches Relay through relaygate only",
             Self::SignedOut => "desktop is not signed in to Agent Relay Cloud",
             Self::CloudRefusedSignIn => "Cloud refused the desktop sign-in for this workspace",
+            Self::DesktopCredentialRequired => {
+                "Cloud requires a desktop credential for this workspace"
+            }
+            Self::DesktopProofRequired => "Cloud requires verified desktop sign-in",
+            Self::DesktopProofUnavailable => "Cloud could not check desktop sign-in proof",
+            Self::WorkspaceMembershipRequired => "Cloud requires current workspace membership",
+            Self::WorkspaceMembershipUnavailable => "Cloud could not check workspace membership",
             Self::CloudUnavailable => "Cloud attestation is unavailable",
             Self::NoDelegateGrant => "Cloud found no eligible delegate grant for the sender",
             Self::RecipientPolicy => "recipient policy does not accept this approval",
             Self::ApprovalUnavailable => "Cloud could not retrieve the pending approval",
             Self::CloudRefused => "Cloud refused to attest the approval",
             Self::KeysUnreadable => "Cloud delegation keys could not be read",
+            Self::NoPublishedKeys => "Cloud publishes no usable delegation keys",
             Self::UnknownKey => "Cloud did not publish the attestation's signing key",
             Self::InvalidAttestation => "the signed attestation failed verification",
             Self::UnsupportedSource => "this delivery route does not verify delegated approvals",
         }
     }
+}
+
+const PUBLIC_STAGING_SITE: &str = "https://app.public-staging.agentrelay.com";
+
+pub(crate) fn approval_failure_notice(text: String, failure: VerificationFailure) -> String {
+    approval_failure_notice_for_site(text, failure, crate::relay::links::built_in_site_url())
+}
+
+fn approval_failure_notice_for_site(
+    text: String,
+    failure: VerificationFailure,
+    site: &str,
+) -> String {
+    if site == PUBLIC_STAGING_SITE {
+        return crate::relay::delivery::policy::with_unverified_approval_line(&text, failure);
+    }
+    text
 }
 
 /// What this delivery must match for an attestation to count.
@@ -753,13 +784,15 @@ impl Keys {
             None => fetch_site_keys().await,
         };
         let keys = jwks
-            .map(|jwks| KeySet::parse(&jwks))
-            .filter(|keys| !keys.keys.is_empty());
+            .filter(|jwks| jwks["keys"].is_array())
+            .map(|jwks| KeySet::parse(&jwks));
         *self
             .failed_at
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = keys.is_none().then(Instant::now);
         let keys = keys?;
+        // An empty JWKS is an authoritative answer. Replace the prior set
+        // so a refresh that withdraws all keys does not keep trusting them.
         *self.cached.lock().unwrap_or_else(PoisonError::into_inner) =
             Some((Instant::now(), keys.clone()));
         Some(keys)
@@ -954,8 +987,25 @@ impl Core {
         let answer = match self.plugins.cloud.request("POST", path, Some(body)).await {
             Ok(answer) => answer,
             Err(error) => {
-                let failure = match error {
+                let failure = match &error {
                     CloudError::SignedOut => VerificationFailure::SignedOut,
+                    CloudError::Status {
+                        status: 403,
+                        message: Some(message),
+                    } if account.site_url == PUBLIC_STAGING_SITE => match message.as_str() {
+                        "desktop_credential_required" => {
+                            VerificationFailure::DesktopCredentialRequired
+                        }
+                        "desktop_proof_required" => VerificationFailure::DesktopProofRequired,
+                        "desktop_proof_unavailable" => VerificationFailure::DesktopProofUnavailable,
+                        "workspace_membership_required" => {
+                            VerificationFailure::WorkspaceMembershipRequired
+                        }
+                        "workspace_membership_unavailable" => {
+                            VerificationFailure::WorkspaceMembershipUnavailable
+                        }
+                        _ => VerificationFailure::CloudRefusedSignIn,
+                    },
                     CloudError::Rejected
                     | CloudError::Status {
                         status: 401 | 403, ..
@@ -964,9 +1014,16 @@ impl Core {
                     _ => VerificationFailure::CloudUnavailable,
                 };
                 if let CloudError::Status { status, .. } = error {
-                    log(format_args!(
-                        "message {id}: Cloud did not attest: HTTP {status}"
-                    ));
+                    if account.site_url == PUBLIC_STAGING_SITE {
+                        log(format_args!(
+                            "message {id}: Cloud did not attest: HTTP {status} ({})",
+                            failure.description(),
+                        ));
+                    } else {
+                        log(format_args!(
+                            "message {id}: Cloud did not attest: HTTP {status}"
+                        ));
+                    }
                 } else {
                     log(format_args!(
                         "message {id}: Cloud did not attest: {}",
@@ -996,6 +1053,11 @@ impl Core {
             ));
             return Err(VerificationFailure::KeysUnreadable);
         };
+        if keys.keys.is_empty() {
+            let failure = VerificationFailure::NoPublishedKeys;
+            log(format_args!("message {id}: {}", failure.description()));
+            return Err(failure);
+        }
         let expected = Expected {
             workspace_id: &account.workspace_id,
             message_id: &delivery.message_id,
@@ -1043,9 +1105,25 @@ impl Core {
         token: &Secret,
         text: String,
     ) -> String {
-        use crate::relay::delivery::policy::{
-            delegate_framed, with_delegate_line, with_unverified_approval_line,
-        };
+        self.with_delegation_for_site(
+            registration,
+            delivery,
+            token,
+            text,
+            crate::relay::links::built_in_site_url(),
+        )
+        .await
+    }
+
+    async fn with_delegation_for_site(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+        token: &Secret,
+        text: String,
+        site: &str,
+    ) -> String {
+        use crate::relay::delivery::policy::{delegate_framed, with_delegate_line};
         // An owner or leader frame keeps its line; a verified delegate line
         // goes under it (design §9.1).
         if !delivery.has_owner_approval || delegate_framed(&text) {
@@ -1066,7 +1144,7 @@ impl Core {
                     "message {}: a config_change of another agent or of a delegation setting",
                     delivery.message_id
                 ));
-                with_unverified_approval_line(&text, VerificationFailure::RecipientPolicy)
+                approval_failure_notice_for_site(text, VerificationFailure::RecipientPolicy, site)
             }
             Ok(attestation) => {
                 self.delegation_recipients.remember(
@@ -1076,7 +1154,7 @@ impl Core {
                 let delegate = delivery.sender.as_deref().unwrap_or("a teammate");
                 with_delegate_line(&text, delegate, &attestation.claims)
             }
-            Err(failure) => with_unverified_approval_line(&text, failure),
+            Err(failure) => approval_failure_notice_for_site(text, failure, site),
         }
     }
 

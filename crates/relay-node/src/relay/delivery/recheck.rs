@@ -81,8 +81,8 @@ impl Core {
             let framed = match source {
                 crate::relay::delivery::session_text::InputSource::Owner => {
                     if delivery.has_owner_approval {
-                        super::policy::with_unverified_approval_line(
-                            &framed,
+                        crate::relay::delegation::approval_failure_notice(
+                            framed,
                             crate::relay::delegation::VerificationFailure::UnsupportedSource,
                         )
                     } else {

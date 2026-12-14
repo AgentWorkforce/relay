@@ -220,6 +220,34 @@ async fn keys_are_kept_and_read_again_for_an_unknown_kid() {
     assert_eq!(reads.load(Ordering::SeqCst), 2, "not again so soon");
 }
 
+#[tokio::test]
+async fn a_successful_empty_refresh_withdraws_the_previously_published_key() {
+    let signer = Signer::new();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let keys = Keys::default();
+    let jwks = json!({"keys": [signer.jwk(KID)]});
+    let counted = reads.clone();
+    keys.set_fetch(Arc::new(move || {
+        let jwks = if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+            jwks.clone()
+        } else {
+            json!({"keys": []})
+        };
+        Box::pin(async move { Some(jwks) })
+    }));
+    let signed = signer.sign(KID, &claims());
+    let published = keys.for_kid(KID).await.unwrap();
+    assert!(verify(&signed, &published, expected(now())).is_ok());
+
+    assert!(keys.for_kid("new-key").await.unwrap().keys.is_empty());
+    let withdrawn = keys.for_kid(KID).await.unwrap();
+    assert_eq!(
+        verify(&signed, &withdrawn, expected(now())),
+        Err(Refusal::UnknownKey)
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+}
+
 #[test]
 fn the_delegate_line_reads_as_the_design_shows_it() {
     let plain: Claims = serde_json::from_value(claims()).unwrap();
@@ -381,7 +409,7 @@ struct FakeCloud {
 impl CloudAccess for FakeCloud {
     fn account(&self) -> Option<CloudAccount> {
         self.signed_in.then(|| CloudAccount {
-            site_url: "https://agentrelay.com".into(),
+            site_url: PUBLIC_STAGING_SITE.into(),
             workspace_id: WS.into(),
             user_id: Some("hum_owner".into()),
         })
@@ -489,7 +517,13 @@ impl Fixture {
     async fn framed(&self, delivery: &Delivery) -> String {
         let text = injected_text(delivery, "relay", false, None);
         self.core
-            .with_delegation(&self.registration, delivery, &Secret::new("at_relay"), text)
+            .with_delegation_for_site(
+                &self.registration,
+                delivery,
+                &Secret::new("at_relay"),
+                text,
+                PUBLIC_STAGING_SITE,
+            )
             .await
     }
 
@@ -627,7 +661,7 @@ async fn an_unverified_approval_adds_a_notice_without_changing_peer_framing() {
     assert_unverified(
         &f.framed(&delivery(true)).await,
         &peer,
-        "Cloud delegation keys could not be read",
+        "Cloud publishes no usable delegation keys",
     );
     assert!(f.core.delegation_recipients.of("apv_7Q2abcdEF").is_empty());
 }
@@ -660,6 +694,35 @@ async fn cloud_403_reports_refused_desktop_sign_in() {
         "Cloud refused the desktop sign-in for this workspace",
     );
     assert_eq!(f.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn only_public_staging_displays_the_desktop_proof_refusal() {
+    let f = fixture_with(true);
+    let delivery = delivery(true);
+    let peer = injected_text(&delivery, "relay", false, None);
+    *f.cloud.error.lock().unwrap() = Some(CloudError::Status {
+        status: 403,
+        message: Some("desktop_proof_required".into()),
+    });
+    assert_unverified(
+        &f.framed(&delivery).await,
+        &peer,
+        "Cloud requires verified desktop sign-in",
+    );
+    for site in ["https://agentrelay.com", "https://customer.example"] {
+        let text = f
+            .core
+            .with_delegation_for_site(
+                &f.registration,
+                &delivery,
+                &Secret::new("at_relay"),
+                peer.clone(),
+                site,
+            )
+            .await;
+        assert_eq!(text, peer);
+    }
 }
 
 #[tokio::test]
