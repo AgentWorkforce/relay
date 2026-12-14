@@ -26,6 +26,7 @@ use std::{
 
 const TIMEOUT: Duration = Duration::from_secs(90);
 
+mod browser;
 mod host_state;
 mod send;
 
@@ -670,16 +671,7 @@ fn login(path: &Path, state: &mut HostState) -> Result<()> {
     if let Some(code) = &grant.user_code {
         eprintln!("Check this code: {code}");
     }
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    let _ = Process::new(opener)
-        .arg(approval)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    browser::open(approval);
     state.auth = Some(
         rt.block_on(grant.poll())
             .map_err(|e| error(e.to_string()))?,
