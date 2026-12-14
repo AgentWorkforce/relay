@@ -6,6 +6,59 @@ use crate::relay::store::{SessionKind, Target};
 use serde_json::{json, Map, Value};
 
 impl Outbound {
+    pub(super) async fn antigravity_wake(
+        &self,
+        pid: i32,
+        uid: u32,
+    ) -> Result<Value, OutboundError> {
+        if uid != self.uid {
+            return Err(OutboundError::not_this_user());
+        }
+        let core = self.core.clone();
+        let directory = core.plugins.sessions.clone();
+        let workspace = core.workspace();
+        let expected_workspace = workspace.clone();
+        let generation = core.plugins.cloud.identity_sync_generation();
+        let sid = tokio::task::spawn_blocking(move || {
+            let current = || {
+                core.workspace() == workspace
+                    && core.plugins.cloud.identity_sync_generation() == generation
+            };
+            let allowed = |sid: &str, binding: &str| {
+                let target = Target::new(SessionKind::Antigravity, sid);
+                if binding == crate::relay::antigravity::CONNECT_BINDING {
+                    // Connect keeps accepted handoffs after a room closes or
+                    // this conversation leaves. The waiting offer itself is
+                    // the local proof; the hook drains that same thread.
+                    return true;
+                }
+                core.store.read(|store| {
+                    store.registration_for(&target).is_some_and(|registration| {
+                        workspace.as_ref().is_some_and(|workspace| {
+                            registration.base_url == workspace.base_url
+                                && core.key_for(registration).as_ref() == Some(&workspace.key)
+                                && matches_registration_binding(
+                                    binding,
+                                    &registration.agent_id,
+                                    &registration.registered_at,
+                                )
+                        })
+                    })
+                })
+            };
+            directory.antigravity_wake_candidate(pid, &allowed, &current)
+        })
+        .await
+        .ok()
+        .flatten();
+        let unchanged = self.core.workspace() == expected_workspace
+            && self.core.plugins.cloud.identity_sync_generation() == generation;
+        Ok(match sid.filter(|_| unchanged) {
+            Some(sid) => json!({"conversationId": sid}),
+            None => json!({}),
+        })
+    }
+
     pub(super) async fn antigravity_hook(
         &self,
         pid: i32,
@@ -151,6 +204,33 @@ impl Outbound {
             return Err(OutboundError::not_a_session());
         }
         Ok(answer)
+    }
+}
+
+fn matches_registration_binding(binding: &str, agent_id: &str, registered_at: &str) -> bool {
+    binding.eq_ignore_ascii_case(&format!("{agent_id}:{registered_at}"))
+}
+
+#[cfg(test)]
+mod wake_binding_tests {
+    use super::matches_registration_binding;
+    use crate::relay::codex::turn_hook::TurnInbox;
+
+    #[test]
+    fn a_lowercased_inbox_offer_matches_an_iso_registration() {
+        let home = tempfile::tempdir().unwrap();
+        let inbox = TurnInbox::open(home.path().join("claims.json"));
+        let sid = "1ff57e61-2624-4f40-adce-e3104f46e62d";
+        let registered_at = "2026-12-10T22:44:01Z";
+        let thread = format!("{sid}:256913877514240000:{registered_at}");
+        inbox.offer(&thread, "message-1", "hello").unwrap();
+        let stored = inbox.pending_offers().remove(0).0;
+        let binding = stored.split_once(':').unwrap().1;
+        assert!(matches_registration_binding(
+            binding,
+            "256913877514240000",
+            registered_at
+        ));
     }
 }
 

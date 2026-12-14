@@ -57,6 +57,14 @@ pub fn main() {
     crate::platform::adopt_profile_home();
     let cli = Cli::parse();
     output::set_json(cli.json);
+    // A half-set Cloudflare Access service token fails before anything
+    // connects, naming the variable (never a value).
+    if let Err(error) = relay::cf_access::check() {
+        eprintln!("Agent Relay cannot start: {error}.");
+        // Not 2: hook commands share this entry, and Claude Code reads a
+        // hook's exit status 2 as a blocking error.
+        std::process::exit(1);
+    }
     if let Err(error) = run(cli) {
         // Provider errors can contain bodies or credentials; never print them.
         if let Some(safe) = error.downcast_ref::<UserError>() {

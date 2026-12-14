@@ -528,14 +528,53 @@ impl TurnInbox {
         .unwrap_or(false)
     }
 
+    /// Threads and claim IDs still offered to a hook, in delivery order.
+    /// A native host may use this to nudge an idle conversation; the hook
+    /// remains the only route that can claim and hand over the message text.
+    pub fn pending_offers(&self) -> Vec<(String, String)> {
+        let offers = self.offers();
+        if offers.is_empty() {
+            return Vec::new();
+        }
+        self.edit(|journal, _| {
+            let mut pending: Vec<_> = journal
+                .claims
+                .iter()
+                .filter(|(id, claim)| claim.route == Route::Offered && offers.contains_key(*id))
+                .map(|(id, claim)| (claim.order, claim.thread.clone(), id.clone()))
+                .collect();
+            pending.sort_by_key(|(order, _, _)| *order);
+            (
+                pending
+                    .into_iter()
+                    .map(|(_, thread, id)| (thread, id))
+                    .collect(),
+                false,
+            )
+        })
+        .unwrap_or_default()
+    }
+
     /// Hands the hook `thread`'s first offered message that delivery still
     /// offers, once its claim is on disk; `None` when nothing waits or the
     /// claim cannot be written.
     fn take(&self, thread: &str) -> Option<(String, String)> {
+        self.take_if(thread, &|| true)
+    }
+
+    /// Check the caller while holding the claim lock, immediately before the
+    /// route changes. A blocking hook task may outlive its socket client.
+    fn take_if(&self, thread: &str, still_waiting: &dyn Fn() -> bool) -> Option<(String, String)> {
         let thread = thread.to_lowercase();
         let mut offers = self.offers();
+        if offers.is_empty() {
+            return None;
+        }
         let taken = self
             .edit(|journal, now| {
+                if !still_waiting() {
+                    return (None, false);
+                }
                 let first = journal
                     .claims
                     .iter()
@@ -597,6 +636,20 @@ impl TurnInbox {
     /// PostToolUse context or a Stop continuation, else `{}`.
     pub fn answer(&self, thread: &str, event: HookEvent) -> Value {
         self.answer_with_note(thread, event, PEER_AUTHORITY_NOTE)
+    }
+
+    /// Answer only while the authenticated hook caller is still alive. The
+    /// check runs under the claim lock, after any wait for another writer.
+    pub fn answer_if(
+        &self,
+        thread: &str,
+        event: HookEvent,
+        still_waiting: &dyn Fn() -> bool,
+    ) -> Value {
+        match self.take_if(thread, still_waiting) {
+            Some((_, text)) => output(event, &framed_with_note(&text, PEER_AUTHORITY_NOTE)),
+            None => json!({}),
+        }
     }
 
     /// A harness may use a shorter authority note when hook context is

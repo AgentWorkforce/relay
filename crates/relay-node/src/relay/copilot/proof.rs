@@ -115,16 +115,21 @@ pub fn runtime(table: &dyn ProcessTable, pid: i32, uid: u32) -> Option<ProcessIn
     let Some(root) = contents(&exe) else {
         return super::desktop::runtime(table, process, &exe);
     };
-    let relative = exe
-        .strip_prefix(root.join("Resources/app/node_modules.asar.unpacked"))
-        .ok()?;
+    // The bundled SDK moved from @github to @microsoft in newer VS Code
+    // builds. Keep both exact scopes under the signed VS Code bundle.
+    let relative = ["@github", "@microsoft"].into_iter().find_map(|scope| {
+        exe.strip_prefix(
+            root.join("Resources/app/node_modules.asar.unpacked")
+                .join(scope),
+        )
+        .ok()
+    })?;
     let parts: Vec<_> = relative.iter().map(|s| s.to_string_lossy()).collect();
-    if parts.len() != 5
-        || !matches!(parts[0].as_ref(), "@github" | "@microsoft")
-        || !parts[1].starts_with("copilot-sdk-darwin-")
-        || parts[2] != "prebuilds"
-        || !parts[3].starts_with("darwin-")
-        || parts[4] != "copilot-runtime"
+    if parts.len() != 4
+        || !parts[0].starts_with("copilot-sdk-darwin-")
+        || parts[1] != "prebuilds"
+        || !parts[2].starts_with("darwin-")
+        || parts[3] != "copilot-runtime"
     {
         return None;
     }
@@ -442,6 +447,30 @@ pub(crate) mod tests {
         );
         (home, config, table, lock)
     }
+    #[test]
+    fn native_held_descriptor_proves_exact_session_only_to_direct_hook() {
+        let (_home, config, table, _) = fixture();
+        assert_eq!(held(&config, &table, 102, 501), [SID]);
+        assert!(hook_holds(&config, &table, 103, 501, SID));
+        assert!(!hook_holds(&config, &table, 103, 999, SID));
+        assert!(!hook_holds(
+            &config,
+            &table,
+            103,
+            501,
+            "69e50b90-b873-4de0-a36d-c9152a45e772"
+        ));
+        table.insert(
+            104,
+            FakeProcess {
+                parent: 103,
+                uid: 501,
+                start: 104,
+                ..Default::default()
+            },
+        );
+        assert!(!hook_holds(&config, &table, 104, 501, SID));
+    }
     #[cfg(not(windows))]
     #[test]
     fn mac_vscode_accepts_both_signed_sdk_package_roots() {
@@ -494,30 +523,6 @@ pub(crate) mod tests {
         assert!(held(&config, &table, 102, 501).is_empty());
     }
 
-    #[test]
-    fn native_held_descriptor_proves_exact_session_only_to_direct_hook() {
-        let (_home, config, table, _) = fixture();
-        assert_eq!(held(&config, &table, 102, 501), [SID]);
-        assert!(hook_holds(&config, &table, 103, 501, SID));
-        assert!(!hook_holds(&config, &table, 103, 999, SID));
-        assert!(!hook_holds(
-            &config,
-            &table,
-            103,
-            501,
-            "69e50b90-b873-4de0-a36d-c9152a45e772"
-        ));
-        table.insert(
-            104,
-            FakeProcess {
-                parent: 103,
-                uid: 501,
-                start: 104,
-                ..Default::default()
-            },
-        );
-        assert!(!hook_holds(&config, &table, 104, 501, SID));
-    }
     #[test]
     fn a_named_lock_or_replaced_inode_is_not_a_live_hold() {
         let (_home, config, table, lock) = fixture();

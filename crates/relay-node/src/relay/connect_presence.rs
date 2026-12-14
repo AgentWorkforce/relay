@@ -51,6 +51,11 @@ pub fn read_cloud_roster(
         CONNECT_ROSTER_TIMEOUT,
     )
     .map_err(|error| {
+        if error == cloud_http::RawError::AccessBlocked {
+            let mapped = crate::relay::connect::access_blocked_error(url);
+            log_connect_failure("roster", connect_id, &mapped.code, error.cause());
+            return mapped;
+        }
         log_connect_failure("roster", connect_id, "connect_unreachable", error.cause());
         OutboundError::new(
             503,
@@ -97,6 +102,11 @@ pub fn read_cloud_expiry(
         CONNECT_ROSTER_TIMEOUT,
     )
     .map_err(|error| {
+        if error == cloud_http::RawError::AccessBlocked {
+            let mapped = crate::relay::connect::access_blocked_error(url);
+            log_connect_failure("expiry", connect_id, &mapped.code, error.cause());
+            return mapped;
+        }
         log_connect_failure("expiry", connect_id, "connect_unreachable", error.cause());
         OutboundError::new(
             503,

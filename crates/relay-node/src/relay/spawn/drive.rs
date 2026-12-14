@@ -1127,6 +1127,15 @@ impl Core {
     /// a previously pinned native message never changes framing. Unknown is
     /// never absent.
     pub(crate) async fn owner_route_absent(&self, registration: &Registration) -> bool {
+        // An Antigravity conversation the person opened themselves (not one
+        // Relay spawned through `agy`) never has an owner route: Antigravity
+        // owns its input, and Relay reaches it only through its lifecycle
+        // hooks' inbox. Refusing would lose the owner's message for good.
+        if registration.target.kind == crate::relay::store::SessionKind::Antigravity
+            && registration.spawn.is_none()
+        {
+            return true;
+        }
         if registration.target.kind == crate::relay::store::SessionKind::Codex
             && registration.spawn.is_none()
         {

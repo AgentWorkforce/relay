@@ -416,6 +416,7 @@ pub(crate) enum RetryCheckpoint {
 /// restart: what must is in the store.
 #[derive(Default)]
 pub struct DeliveryState {
+    pub(crate) devin_offers: crate::relay::devin::pending::Offers,
     pub(crate) codex_mobile: crate::relay::codex_mobile::Manager,
     pub(crate) native_continuation_capabilities: crate::relay::native_continuation::Capabilities,
     lines: HashMap<String, Line>,
@@ -1194,6 +1195,7 @@ impl Core {
         };
         let queue_error = {
             let mut state = self.delivery.lock().unwrap();
+            state.devin_offers.forget_agent(name);
             state.queue_errors.remove(name);
             state.integration_retries.remove(name);
             state.retries.retain(|_, retry| retry.agent != name);
@@ -1724,7 +1726,7 @@ impl Core {
         // A delegate's owner approval, attested by Cloud and verified here,
         // puts the delegate line under a peer's attribution
         // (`relay::delegation`), before the hand-over and so before the
-        // acknowledgement. Any failure leaves it a peer's message.
+        // acknowledgement. In public staging an unverified approval gets a notice.
         let text = match source {
             // Every relayed source but the verified owner's own message: the
             // spawning agent's or a leader's frame keeps its line, and the
@@ -1738,6 +1740,10 @@ impl Core {
                 self.with_delegation(registration, delivery, token, text)
                     .await
             }
+            _ if delivery.has_owner_approval => crate::relay::delegation::approval_failure_notice(
+                text,
+                crate::relay::delegation::VerificationFailure::UnsupportedSource,
+            ),
             _ => text,
         };
         let terminal = via_integration

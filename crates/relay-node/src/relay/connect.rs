@@ -167,13 +167,24 @@ pub(crate) fn connect_internal_error(operation: &str, connect_id: &str) -> Outbo
     )
 }
 
-fn join_transport_error(error: cloud_http::RawError) -> OutboundError {
+/// Cloudflare Access turned a Connect request to `url` away: the message
+/// names the origin and the setting to check.
+pub(crate) fn access_blocked_error(url: &str) -> OutboundError {
+    OutboundError::new(
+        403,
+        "cloudflare_access_blocked",
+        crate::relay::cf_access::blocked_message(url),
+    )
+}
+
+fn join_transport_error(url: &str, error: cloud_http::RawError) -> OutboundError {
     match error {
         cloud_http::RawError::TimedOut => OutboundError::new(
             504,
             "connect_join_timeout",
             "Relay Connect join timed out. Retry the same join; it is safe to retry.",
         ),
+        cloud_http::RawError::AccessBlocked => access_blocked_error(url),
         _ => OutboundError::new(
             503,
             "connect_unreachable",
@@ -298,7 +309,7 @@ fn join_at(
         CONNECT_JOIN_TIMEOUT,
     )
     .map_err(|error| {
-        let mapped = join_transport_error(error);
+        let mapped = join_transport_error(url, error);
         log_connect_failure("join", id, &mapped.code, error.cause());
         mapped
     })?;
@@ -385,6 +396,11 @@ impl ConnectJoinClient for CloudJoinClient {
             Duration::from_secs(12),
         )
         .map_err(|error| {
+            if error == cloud_http::RawError::AccessBlocked {
+                let mapped = access_blocked_error(&url);
+                log_connect_failure("availability", connect_id, &mapped.code, error.cause());
+                return mapped;
+            }
             log_connect_failure("availability", connect_id, "connect_unreachable", error.cause());
             OutboundError::new(
                 503,
@@ -2623,10 +2639,66 @@ mod tests {
     #[test]
     fn join_timeouts_are_explicitly_safe_to_retry() {
         assert_eq!(CONNECT_JOIN_TIMEOUT, Duration::from_secs(45));
-        let error = join_transport_error(cloud_http::RawError::TimedOut);
+        let error =
+            join_transport_error("https://api.example.test/x", cloud_http::RawError::TimedOut);
         assert_eq!(error.status, 504);
         assert_eq!(error.code, "connect_join_timeout");
         assert!(error.message.contains("safe to retry"));
+    }
+
+    /// An Access block names the origin the join went to, never its path.
+    #[test]
+    fn an_access_blocked_join_names_the_origin() {
+        let error = join_transport_error(
+            "https://api.example.test/api/v1/connect/secret-room/join",
+            cloud_http::RawError::AccessBlocked,
+        );
+        assert_eq!(error.status, 403);
+        assert_eq!(error.code, "cloudflare_access_blocked");
+        assert!(
+            error
+                .message
+                .starts_with("blocked by Cloudflare Access at https://api.example.test:443"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("secret-room"), "{}", error.message);
+    }
+
+    /// The availability check reports an Access block as Access's, with the
+    /// origin only, not as `connect_unreachable`.
+    #[test]
+    fn an_access_blocked_availability_check_names_the_origin() {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 302 Found\r\nLocation: https://team.cloudflareaccess.com/cdn-cgi/access/login/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        let error = CloudJoinClient
+            .availability(&site, "secret-room")
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error.status, 403);
+        assert_eq!(error.code, "cloudflare_access_blocked");
+        assert!(
+            error
+                .message
+                .starts_with(&format!("blocked by Cloudflare Access at {site}")),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("secret-room"), "{}", error.message);
     }
 
     #[test]
