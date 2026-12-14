@@ -16,10 +16,7 @@ import type { RelayMessaging, RelayMessagingEvent } from '../messaging/index.js'
 
 function createFakeLiveStream() {
   const handlers = new Set<(event: unknown) => void>();
-  const stream: ObserverLiveStream & {
-    connect: ReturnType<typeof vi.fn>;
-    disconnect: ReturnType<typeof vi.fn>;
-  } = {
+  const stream: ObserverLiveStream = {
     connect: vi.fn(),
     disconnect: vi.fn(),
     on: {
@@ -73,9 +70,16 @@ function jsonResponse(events: Record<string, unknown>[], latestSeq: number, next
   } as Response;
 }
 
-function notFoundResponse() {
-  return { ok: false, status: 404, json: async () => ({ ok: false }) } as Response;
-}
+/** Deliver headers immediately but keep the body open until the fetch is aborted. */
+const stalledBodyFetch: typeof fetch = async (_input, init) => {
+  const signal = init?.signal;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      signal?.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+    },
+  });
+  return new Response(body);
+};
 
 /** Serve pages of the given log rows keyed off the `since` query parameter. */
 function createBackfillFetch(rows: Record<string, unknown>[], latestSeq?: number) {
@@ -277,9 +281,10 @@ describe('createObserverEventSource', () => {
     expect(init.headers).toEqual({ Authorization: 'Bearer ot_live_secret' });
   });
 
-  it('degrades to live-only when the backfill endpoint 404s', async () => {
+  it.each([404, 503])('cancels the unread HTTP %i body and falls back to live delivery', async (status) => {
     const live = createFakeLiveStream();
-    const fetchImpl = vi.fn(async () => notFoundResponse()) as unknown as typeof fetch;
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({ cancel });
     const onError = vi.fn();
     const cursors: number[] = [];
 
@@ -287,20 +292,26 @@ describe('createObserverEventSource', () => {
       observerToken: 'ot_live_test',
       baseUrl: 'https://api.example.test',
       createLiveStream: () => live.stream,
-      fetch: fetchImpl,
+      fetch: async () => new Response(body, { status }),
       onError,
       onCursor: (seq) => cursors.push(seq),
     });
     const received = collect(source);
 
     source.connect();
-    live.emit(liveFrame('m1', 1)); // buffered until the 404 resolves
+    live.emit(liveFrame('m1', 1));
     await settle();
     live.emit(liveFrame('m2', 2));
 
     expect(messageIds(received)).toEqual(['m1', 'm2']);
-    // A missing endpoint is expected on older engines, not an error.
-    expect(onError).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledTimes(1);
+    if (status === 404) {
+      // A missing endpoint is expected on older engines.
+      expect(onError).not.toHaveBeenCalled();
+    } else {
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(String(onError.mock.calls[0][0])).toContain('HTTP 503');
+    }
     // The cursor still tracks live seq so callers can persist it.
     expect(cursors).toEqual([1, 2]);
   });
@@ -395,33 +406,80 @@ describe('createObserverEventSource', () => {
     try {
       const live = createFakeLiveStream();
       const onError = vi.fn();
-      const fetchImpl = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
-        const stalled = new Promise<never>((_resolve, reject) => {
-          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+      const cursors: number[] = [];
+      const stalledRequest: typeof fetch = (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
         });
-        return phase === 'request'
-          ? stalled
-          : Promise.resolve({ ok: true, status: 200, json: () => stalled });
-      }) as unknown as typeof fetch;
 
       const source = createObserverEventSource({
         observerToken: 'ot_live_test',
         baseUrl: 'https://api.example.test',
         createLiveStream: () => live.stream,
-        fetch: fetchImpl,
+        fetch: phase === 'request' ? stalledRequest : stalledBodyFetch,
         backfillTimeoutMs: 50,
         onError,
+        onCursor: (seq) => cursors.push(seq),
       });
       const received = collect(source);
 
       source.connect();
       live.emit(liveFrame('m1', 1)); // buffered while the backfill hangs
+      expect(received).toHaveLength(0);
       await vi.advanceTimersByTimeAsync(60);
 
       expect(onError).toHaveBeenCalledTimes(1);
-      // Flush the buffer after the abort and continue delivering new frames.
+      expect(onError.mock.calls[0][0]).toMatchObject({ name: 'AbortError' });
+      expect(messageIds(received)).toEqual(['m1']);
       live.emit(liveFrame('m2', 2));
       expect(messageIds(received)).toEqual(['m1', 'm2']);
+      expect(cursors).toEqual([1, 2]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not flush past a reconnect gap when the previous body times out', async () => {
+    vi.useFakeTimers();
+    try {
+      const live = createFakeLiveStream();
+      let open!: () => void;
+      live.stream.on.open = (handler) => {
+        open = handler;
+        return () => {};
+      };
+      const onError = vi.fn();
+      const cursors: number[] = [];
+      const fetchImpl = vi
+        .fn<typeof fetch>()
+        .mockImplementationOnce(stalledBodyFetch)
+        .mockImplementationOnce(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          return jsonResponse([logRow(1, 'm1'), logRow(2, 'm2')], 2);
+        });
+      const source = createObserverEventSource({
+        observerToken: 'ot_live_test',
+        createLiveStream: () => live.stream,
+        fetch: fetchImpl,
+        backfillTimeoutMs: 50,
+        onCursor: (seq) => cursors.push(seq),
+        onError,
+      });
+      const received = collect(source);
+      source.connect();
+      open();
+      live.emit(liveFrame('m1', 1));
+      await vi.advanceTimersByTimeAsync(20);
+      open(); // m2 was missed while the socket was down.
+      live.emit(liveFrame('m3', 3));
+      await vi.advanceTimersByTimeAsync(30);
+      expect(received).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(messageIds(received)).toEqual(['m1', 'm2', 'm3']);
+      expect(cursors).toEqual([1, 2, 3]);
+      expect(onError).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }
