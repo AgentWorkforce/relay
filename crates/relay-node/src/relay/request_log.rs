@@ -93,10 +93,25 @@ fn bounded(value: &str, limit: usize) -> String {
     result
 }
 fn scrub_text(value: &str, secret: &str) -> String {
+    scrub_text_with(value, secret, crate::relay::cf_access::config())
+}
+
+/// [`scrub_text`] with the Cloudflare Access configuration given.
+fn scrub_text_with(
+    value: &str,
+    secret: &str,
+    access: Option<&crate::relay::cf_access::Config>,
+) -> String {
     let value = if secret.is_empty() {
         value.to_owned()
     } else {
         value.replace(secret, "[redacted]")
+    };
+    // Every request to the site also carries the Cloudflare Access service
+    // token, which an error may echo.
+    let value = match access {
+        Some(access) => access.redact(&value),
+        None => value,
     };
     // Also redact credentials echoed by a service in otherwise unstructured errors.
     value
@@ -161,6 +176,10 @@ fn scrub(value: &Value, secret: &str, depth: usize) -> Value {
                                 | "quote"
                                 | "owner_approval"
                                 | "attestation"
+                                // The Claude Code on the web session a device
+                                // sign-in names: it is what lets that session
+                                // approve the code, so it is not kept in full.
+                                | "web_session_id"
                         );
                     (
                         key.clone(),
@@ -426,6 +445,29 @@ mod tests {
     }
     static TEST_LOCK: Mutex<()> = Mutex::new(());
     #[test]
+    fn removes_the_cloudflare_access_token_echoed_in_an_error() {
+        let access = crate::relay::cf_access::Config::load(
+            |name| match name {
+                "AGENT_RELAY_CF_ACCESS_CLIENT_ID" => Some("synthetic-id.access".into()),
+                "AGENT_RELAY_CF_ACCESS_CLIENT_SECRET" => Some("synthetic-cf-secret".into()),
+                _ => None,
+            },
+            |_| unreachable!(),
+            Some("https://relay.example.test"),
+        )
+        .unwrap()
+        .unwrap();
+        let text = scrub_text_with(
+            "denied: token synthetic-cf-secret for synthetic-id.access",
+            "",
+            Some(&access),
+        );
+        assert!(!text.contains("synthetic-cf-secret"), "{text}");
+        assert!(!text.contains("synthetic-id.access"), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+    }
+
+    #[test]
     fn removes_secrets_and_bounds_bodies() {
         let rendered = body(
             &json!({"access_token":"new-secret", "nested":{"api_key":"key"}, "message":"Bearer abc secret-value", "text":"private conversation", "large":"x".repeat(20000)}),
@@ -458,6 +500,18 @@ mod tests {
             assert!(!rendered.contains(private), "{rendered}");
         }
         assert!(rendered.contains("apv_1"), "{rendered}");
+    }
+
+    #[test]
+    fn a_device_start_keeps_its_web_session_out_of_the_log() {
+        let rendered = body(
+            &json!({"client_name": "Agent Relay for Linux", "web_session_id": "cse_01ABCDEFghijkl",
+                "workspace_id": "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b"}),
+            "",
+        );
+        assert!(!rendered.contains("cse_01ABCDEFghijkl"), "{rendered}");
+        assert!(rendered.contains("Agent Relay for Linux"), "{rendered}");
+        assert!(rendered.contains("6f1c2a3b-4d5e"), "{rendered}");
     }
 
     #[test]

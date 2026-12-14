@@ -1,7 +1,7 @@
 //! Transcript-based delivery receipts and final-answer reads for Antigravity.
 use super::caller::{read_tail, transcript_path};
 use super::AntigravityConfig;
-use crate::relay::delivery::policy::MessageRef;
+use crate::relay::delivery::policy::{MessageRef, AUTOMATED_NOTICE_PREFIX};
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -9,34 +9,70 @@ use std::path::Path;
 const RECEIPT_TAIL_BYTES: u64 = 1024 * 1024;
 const MAX_ANSWER_CHARS: usize = 10_000;
 
-fn attributed(text: &str, expected_ref: &str) -> bool {
-    if MessageRef::in_text(text).as_deref() == Some(expected_ref) {
-        return true;
+/// Antigravity 2.36+ prepends this explanatory notice (which itself mentions
+/// `<SYSTEM_MESSAGE>`) before the actual `<SYSTEM_MESSAGE>` envelope.
+const SYSTEM_MESSAGE_PREAMBLE: &str = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.";
+
+fn unwrap_system_message(text: &str) -> Option<&str> {
+    let rest = text
+        .strip_prefix(SYSTEM_MESSAGE_PREAMBLE)
+        .unwrap_or(text)
+        .trim_start_matches(['\r', '\n', ' ']);
+    let inner = rest
+        .strip_prefix("<SYSTEM_MESSAGE>")?
+        .trim_start_matches(['\r', '\n', ' ']);
+    Some(inner.split("</SYSTEM_MESSAGE>").next().unwrap_or(inner))
+}
+
+fn strip_hook_prefix(text: &str) -> &str {
+    if let Some(rest) = text.strip_prefix("Stop hook blocked termination:") {
+        return rest.trim_start_matches([' ', '\t', '\r', '\n']);
     }
-    // Antigravity may wrap injected system messages in <SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>.
-    if let Some((_, rest)) = text.split_once("<SYSTEM_MESSAGE>") {
-        let inner = rest.trim_start_matches(['\r', '\n', ' ']);
-        let inner = inner.split("</SYSTEM_MESSAGE>").next().unwrap_or(inner);
-        if MessageRef::in_text(inner).as_deref() == Some(expected_ref) {
-            return true;
+    for event in ["PreInvocation", "PostInvocation", "SessionStart", "Stop"] {
+        if let Some(rest) = text
+            .strip_prefix("The following system message was injected by a ")
+            .and_then(|s| s.strip_prefix(event))
+            .and_then(|s| s.strip_prefix(" hook:"))
+        {
+            return rest.trim_start_matches([' ', '\t', '\r', '\n']);
         }
     }
-    false
+    text
+}
+
+struct Receipt {
+    message_ref: String,
+    automated_notice: bool,
+}
+
+fn parse_receipt(candidate: &str, system_owned: bool) -> Option<Receipt> {
+    let message_ref = MessageRef::in_text(candidate)?;
+    Some(Receipt {
+        message_ref,
+        automated_notice: system_owned && candidate.starts_with(AUTOMATED_NOTICE_PREFIX),
+    })
+}
+
+fn receipt_in_row(row: &Value) -> Option<Receipt> {
+    if row["source"].as_str() == Some("MODEL") {
+        return None;
+    }
+    let kind = row["type"].as_str()?;
+    let content = row["content"].as_str()?;
+    match kind {
+        "SYSTEM_MESSAGE" | "EPHEMERAL_MESSAGE" => {
+            let payload = unwrap_system_message(content).unwrap_or(content);
+            parse_receipt(strip_hook_prefix(payload), true)
+        }
+        "USER_INPUT" => parse_receipt(content, false),
+        _ => None,
+    }
 }
 
 fn is_receipt_row(row: &Value, expected_ref: &str) -> bool {
-    if row["source"].as_str() == Some("MODEL") {
-        return false;
-    }
-    let Some(kind) = row["type"].as_str() else {
-        return false;
-    };
-    if !matches!(kind, "SYSTEM_MESSAGE" | "USER_INPUT" | "EPHEMERAL_MESSAGE") {
-        return false;
-    }
-    row["content"]
-        .as_str()
-        .is_some_and(|content| attributed(content, expected_ref))
+    receipt_in_row(row)
+        .as_ref()
+        .is_some_and(|receipt| receipt.message_ref == expected_ref)
 }
 
 fn has_tool_calls(row: &Value) -> bool {
@@ -108,9 +144,16 @@ impl AnswerScan {
         if self.stopped {
             return;
         }
-        if is_receipt_row(row, message_ref) {
-            self.seen = true;
-            self.answer = None;
+        if let Some(found) = receipt_in_row(row) {
+            if found.message_ref == message_ref {
+                self.seen = true;
+                self.answer = None;
+            } else if self.seen && !found.automated_notice {
+                // Another requester's relayed delivery started a new boundary;
+                // stop so its reply is never attributed to `message_ref`.
+                // Automated notices are advisory and do not open a requester turn.
+                self.stopped = true;
+            }
             return;
         }
         if !self.seen {

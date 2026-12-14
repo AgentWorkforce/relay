@@ -136,10 +136,18 @@ async fn connect_deliveries_are_injected_once_with_a_shell_safe_reply_command() 
     )));
     // The curl form; Windows hands sessions the probe client instead.
     #[cfg(not(windows))]
-    assert!(injected[0].text.contains(&format!(
-        "[reply: curl -s --unix-socket '{}' 'http://relay/connect/send?to=connect-host' --data-binary @-]",
-        h.relay_socket.to_string_lossy().replace('\'', "'\\''")
-    )));
+    {
+        let reply = format!(
+            "curl -s --unix-socket '{}' 'http://relay/connect/send?to=connect-host' --data-binary @-",
+            h.relay_socket.to_string_lossy().replace('\'', "'\"'\"'")
+        );
+        #[cfg(target_os = "linux")]
+        let reply = format!(
+            "eval {}",
+            agent_relay_node::relay::outbound::shell_quote(&reply)
+        );
+        assert!(injected[0].text.contains(&format!("[reply: {reply}]")));
+    }
     assert!(injected[0].text.ends_with(&format!(
         "\n\nPlease review this.\n[end of Agent Relay message · ref {message_ref}]"
     )));
@@ -1517,18 +1525,12 @@ async fn a_missing_accepted_handoff_settles_in_doubt_without_holding_back_later_
     )
     .await
     .unwrap();
-    h.injector.then(InjectOutcome::Accepted(
-        "the exact message entered the Codex queue".into(),
-    ));
-    h.injector.then(InjectOutcome::Accepted(
-        "the next message entered the queue behind it".into(),
-    ));
-    h.injector.then(InjectOutcome::InDoubt(
-        "the accepted item is no longer queued or recorded".into(),
-    ));
-    // Queued together: the scripted outcomes above are taken in call order,
-    // so a pass that saw only the first would hand them to the wrong
-    // message.
+    // Keep the provider accepted until both durable receipts are observed.
+    // A global outcome queue lets an early observation of either message
+    // consume a result meant for the other on a busy runner.
+    h.injector
+        .hold
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let mut queued = h
         .connect_fake
         .send_dms(
@@ -1542,6 +1544,15 @@ async fn a_missing_accepted_handoff_settles_in_doubt_without_holding_back_later_
         .into_iter();
     let (first_delivery, first_message) = queued.next().unwrap();
     let (second_delivery, second_message) = queued.next().unwrap();
+    for message in [&first_message, &second_message] {
+        h.injector.set_message_outcome(
+            message,
+            InjectOutcome::Accepted("the exact message entered the Codex queue".into()),
+        );
+    }
+    h.injector
+        .hold
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     eventually_for(
         "both handoffs in the provider's ordered queue",
         Duration::from_secs(30),
@@ -1562,6 +1573,12 @@ async fn a_missing_accepted_handoff_settles_in_doubt_without_holding_back_later_
 
     // The next observation finds the first gone from the queue without a
     // recorded turn, and the second recorded behind it.
+    h.injector.set_message_outcome(
+        &first_message,
+        InjectOutcome::InDoubt("the accepted item is no longer queued or recorded".into()),
+    );
+    h.injector
+        .set_message_outcome(&second_message, InjectOutcome::Delivered);
     eventually_for(
         "the uncertain head failed and the next item delivered",
         Duration::from_secs(30),
@@ -1582,14 +1599,18 @@ async fn a_missing_accepted_handoff_settles_in_doubt_without_holding_back_later_
         .map(|item| item.message_id)
         .collect();
     assert_eq!(
-        injected,
-        [
-            first_message.clone(),
-            second_message.clone(),
-            first_message,
-            second_message
-        ]
+        injected[..2],
+        [first_message.clone(), second_message.clone()]
     );
+    let observed = h.injector.connect_observed.lock().unwrap();
+    assert!(observed.contains(&first_message));
+    assert!(observed.contains(&second_message));
+    assert_eq!(
+        injected.len(),
+        observed.len() + 2,
+        "accepted handoffs are only observed, never submitted twice"
+    );
+    drop(observed);
     assert!(h
         .connect_fake
         .delivery_state(&first_delivery)
@@ -1985,7 +2006,7 @@ async fn an_expired_connect_is_never_adopted() {
 // ChatGPT" connector: until a relayed message arrived it knew no local
 // route. Agent Relay's Codex hook now gives it one as the session starts.
 #[tokio::test]
-async fn a_starting_codex_session_is_told_who_it_is_and_its_local_route() {
+async fn a_starting_codex_session_is_told_who_it_is_and_its_mcp_route() {
     let h = Harness::start().await;
     let start = json!({"session_id": CODEX, "hook_event_name": "SessionStart"});
     // Not on the relay, and not being put there: nothing to say.
@@ -2007,11 +2028,13 @@ async fn a_starting_codex_session_is_told_who_it_is_and_its_local_route() {
         text.starts_with("This session is on Agent Relay as @codex-api (codex-api@"),
         "{text}"
     );
-    // The probe's own client on this core's socket, which Agent Relay's
-    // Codex sandbox rules allow, never curl.
+    // MCP links this chat before sending. The socket remains a fallback
+    // for an already registered chat on an older client without MCP tools.
+    assert!(text.contains("join_relay desktop_address=\"codex-api@"));
+    assert!(text.contains("expected_sender_mode=verified_native"));
     let socket = format!("--socket '{}'", h.relay_socket.display());
     for command in [
-        format!("agents {socket};"),
+        format!("agents {socket}"),
         format!("send {socket} --to '<name>' --body 'your message'"),
     ] {
         assert!(text.contains(&command), "{command} in {text}");
@@ -2042,6 +2065,14 @@ async fn a_starting_codex_session_is_told_who_it_is_and_its_local_route() {
         text.starts_with(&format!(
             "This session is on Agent Relay as @reviewer ({address})."
         )),
+        "{text}"
+    );
+    assert!(
+        text.contains("join_relay desktop_address=\"codex-api@"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("join_relay desktop_address=\"reviewer@"),
         "{text}"
     );
 
@@ -2145,8 +2176,8 @@ async fn a_codex_startup_helper_confirms_its_received_identity() {
 }
 
 // Review on #2029: a Codex session starts before activation has put it on
-// the relay. The hook runs activation then, says the session is joining
-// while its registration is held, and names it once it is registered; the
+// the relay. The hook runs activation then, gives the session its MCP join
+// route while registration is held, and names it once it is registered; the
 // folder Codex names in the hook's input is what activation checks when
 // the directory does not know the thread yet.
 #[tokio::test]
@@ -2188,7 +2219,7 @@ async fn a_codex_session_starting_before_activation_is_put_on_the_relay() {
         json!({})
     );
     // With Codex's cwd it is admitted; registration is held, so after the
-    // wait the session is told it is joining, with the route.
+    // wait the session is told how to join through MCP.
     let with_cwd = json!({"session_id": NEW, "hook_event_name": "SessionStart",
                           "cwd": "/Users/me/Projects/new"});
     let joining = h
@@ -2199,11 +2230,16 @@ async fn a_codex_session_starting_before_activation_is_put_on_the_relay() {
         .as_str()
         .unwrap();
     assert!(
-        text.starts_with("This session is joining Agent Relay on this computer;"),
+        text.starts_with("This Codex chat is not on Agent Relay yet."),
         "{text}"
     );
-    assert!(text.contains(" whoami --socket "), "{text}");
-    assert!(text.contains(" agents --socket "), "{text}");
+    assert!(text.contains("MCP join_relay with no arguments"), "{text}");
+    assert!(
+        text.contains("expected_sender_mode=verified_native"),
+        "{text}"
+    );
+    assert!(!text.contains(" whoami --socket "), "{text}");
+    assert!(!text.contains(" agents --socket "), "{text}");
     assert!(!text.contains("socket-request"), "{text}");
     assert!(text.contains("never through any other Agent Relay connector or app"));
 
@@ -2334,6 +2370,111 @@ async fn malformed_sends_are_refused_before_relaycast() {
         assert_eq!((status, code.as_str()), (400, expected), "{body}");
     }
     assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn sent_deliveries_query_uses_the_calling_sessions_agent_token() {
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "sender"})).await;
+    let sender = h.fake.agent("sender").unwrap();
+    let upstream = "/v1/messages/missing/deliveries";
+
+    let bad = h
+        .call(IN_CODEX, "GET", "/messages?sent_message_id=..", Value::Null)
+        .await;
+    assert_eq!(code(bad), (400, "invalid_message_id".into()));
+    assert!(h.fake.calls("GET", upstream).is_empty());
+
+    let unknown = h
+        .call(
+            IN_CODEX,
+            "GET",
+            "/messages?sent_message_id=missing",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(code(unknown).0, 404);
+    let requests = h.fake.calls("GET", upstream);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].authorization.as_deref(),
+        Some(format!("Bearer {}", sender.token).as_str())
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn sent_deliveries_survive_renames_and_reconnect_without_foreign_access() {
+    let mut h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "original"})).await;
+    h.fake.seed_agent("peer", "agent", json!({}));
+    let (original_delivery, original) = h.fake.send_dm("original", "peer", "before rename");
+    h.register(IN_CODEX, json!({"name": "first-alias"})).await;
+    let (retired_delivery, retired) = h.fake.send_dm("first-alias", "peer", "before next rename");
+    h.register(IN_CODEX, json!({"name": "current"})).await;
+    let (current_delivery, current) = h.fake.send_dm("current", "peer", "after rename");
+    let (_, foreign) = h.fake.send_dm("peer", "current", "different author");
+
+    h.restart_after(|_| {}).await;
+    for (delivery, id) in [
+        (original_delivery, original),
+        (retired_delivery, retired),
+        (current_delivery, current),
+    ] {
+        let result = h
+            .call(
+                IN_CODEX,
+                "GET",
+                &format!("/messages?sent_message_id={id}"),
+                Value::Null,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["message_id"], id);
+        assert_eq!(result["deliveries"][0]["id"], delivery);
+    }
+    let result = h
+        .call(
+            IN_CODEX,
+            "GET",
+            &format!("/messages?sent_message_id={foreign}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(code(result), (404, "message_not_found".into()));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn sent_deliveries_recover_original_message_after_alias_token_expires() {
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "original"})).await;
+    h.fake.seed_agent("peer", "agent", json!({}));
+    let (delivery_id, message_id) = h.fake.send_dm("original", "peer", "before rename");
+    h.register(IN_CODEX, json!({"name": "current"})).await;
+    let expired = h.fake.agent("current").unwrap().token;
+    h.fake.expire_agent_token("current");
+
+    let result = h
+        .call(
+            IN_CODEX,
+            "GET",
+            &format!("/messages?sent_message_id={message_id}"),
+            Value::Null,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["deliveries"][0]["id"], delivery_id);
+    let requests = h
+        .fake
+        .calls("GET", &format!("/v1/messages/{message_id}/deliveries"));
+    let expired_bearer = format!("Bearer {expired}");
+    assert_eq!(
+        requests[0].authorization.as_deref(),
+        Some(expired_bearer.as_str())
+    );
+    assert_eq!(requests.len(), 2);
     h.stop().await;
 }
 
@@ -2590,7 +2731,7 @@ async fn a_renamed_session_sends_and_replies_only_as_its_new_name() {
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;
     h.fake.seed_agent("alice", "agent", json!({}));
     *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
-    let (delivery, message) = h.fake.send_dm("alice", "codex-api", "Still there?");
+    let (delivery, message) = h.fake.send_private_dm("alice", "codex-api", "Still there?");
     eventually("delivered to the old name", || {
         h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
     })
@@ -2812,7 +2953,7 @@ async fn files_on_a_reply_are_refused_before_anything_is_sent() {
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;
     h.fake.seed_agent("alice", "agent", json!({}));
     *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
-    let (delivery, message) = h.fake.send_dm("alice", "codex-api", "Screenshot?");
+    let (delivery, message) = h.fake.send_private_dm("alice", "codex-api", "Screenshot?");
     eventually("delivered", || {
         h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
     })
@@ -3069,7 +3210,7 @@ async fn a_session_replies_only_beneath_what_it_was_sent() {
     h.fake.seed_agent("alice", "agent", json!({}));
     // The session was told how to reply.
     *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
-    let (delivery, message) = h.fake.send_dm("alice", "codex-api", "What failed?");
+    let (delivery, message) = h.fake.send_private_dm("alice", "codex-api", "What failed?");
     eventually("delivered", || {
         h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
     })
@@ -3114,6 +3255,302 @@ async fn a_session_replies_only_beneath_what_it_was_sent() {
         .calls("POST", &format!("/v1/messages/{message}/replies"));
     assert_eq!(replies.len(), 1);
     assert_eq!(replies[0].body["text"], "The lint step.");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_reply_naming_another_recipient_is_refused_before_anything_is_sent() {
+    // relay#2331: Relaycast's reply call carries no recipient, so a reply
+    // beneath alice's message would reach alice's conversation, not bob.
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.fake.seed_agent("bob", "agent", json!({}));
+    *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
+    let (delivery, message) = h.fake.send_private_dm("alice", "codex-api", "What failed?");
+    eventually("delivered", || {
+        h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
+    })
+    .await;
+    let dms_before = h.fake.calls("POST", "/v1/dm").len();
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"to": "bob", "text": "x", "reply_to": message})
+            )
+            .await
+        ),
+        (409, "reply_target_mismatch".into())
+    );
+    assert!(h
+        .fake
+        .calls("POST", &format!("/v1/messages/{message}/replies"))
+        .is_empty());
+    assert_eq!(h.fake.calls("POST", "/v1/dm").len(), dms_before);
+
+    // The parent's own sender is answered, and the receipt says how.
+    let sent = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "The lint step.", "reply_to": message}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent["to"], "alice");
+    assert_eq!(sent["reply"]["parent"], message.as_str());
+    assert_eq!(sent["reply"]["requested_to"], "alice");
+    assert_eq!(sent["reply"]["destination"], "direct");
+    assert_eq!(sent["reply"]["recipient_checked"], true);
+    assert_eq!(
+        h.fake
+            .calls("POST", &format!("/v1/messages/{message}/replies"))
+            .len(),
+        1
+    );
+    // A plain message carries no reply section.
+    let plain = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "bob", "text": "Hi."}),
+        )
+        .await
+        .unwrap();
+    assert!(plain.get("reply").is_none());
+    h.stop().await;
+}
+
+/// Every reply-side effect a refused send must not have caused.
+fn reply_effects(h: &Harness, parent: &str) -> (usize, usize, usize) {
+    (
+        h.fake
+            .calls("POST", &format!("/v1/messages/{parent}/replies"))
+            .len(),
+        h.fake.calls("POST", "/v1/dm").len(),
+        h.fake.calls("POST", "/v1/files/upload").len(),
+    )
+}
+
+#[tokio::test]
+async fn a_reply_whose_parent_destination_is_unknown_is_refused_without_effects() {
+    // relay#2331: a parent saved before destinations were kept (or delivered
+    // without a sender) cannot establish where a named reply would go.
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    let alice = h.fake.seed_agent("alice", "agent", json!({}));
+    h.fake.seed_agent("bob", "agent", json!({}));
+    h.core
+        .store
+        .update(|store| {
+            let id = store
+                .registrations
+                .iter()
+                .find(|r| r.name == "codex-api")
+                .unwrap()
+                .agent_id
+                .clone();
+            store.record_reply_route(&id, "m_legacy");
+        })
+        .unwrap();
+    let claims = h.core.store.read(|s| s.replies.clone());
+    for body in [
+        json!({"to": "alice", "text": "x", "reply_to": "m_legacy"}),
+        json!({"to": "bob", "text": "x", "reply_to": "m_legacy"}),
+        json!({"address": alice.address, "text": "x", "reply_to": "m_legacy"}),
+    ] {
+        assert_eq!(
+            code(h.call(IN_CODEX, "POST", "/send", body).await),
+            (409, "reply_target_unknown".into())
+        );
+    }
+    assert_eq!(reply_effects(&h, "m_legacy"), (0, 0, 0));
+    assert_eq!(h.core.store.read(|s| s.replies.clone()), claims);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_reply_into_a_shared_or_group_conversation_is_never_a_direct_reply() {
+    // relay#2331: `dm` covers group conversations, and a third agent can
+    // join a 1:1. Matching the parent's sender does not make the reply go
+    // only to them.
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.fake.seed_agent("bob", "agent", json!({}));
+    *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
+
+    // A 1:1 that bob was added to.
+    let (delivery, shared) = h
+        .fake
+        .send_private_dm("alice", "codex-api", "Team question?");
+    eventually("delivered", || {
+        h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
+    })
+    .await;
+    h.fake.add_dm_participant("alice", "codex-api", "bob");
+    let before = reply_effects(&h, &shared);
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"to": "alice", "text": "x", "reply_to": shared})
+            )
+            .await
+        ),
+        (409, "reply_target_not_direct".into())
+    );
+    assert_eq!(reply_effects(&h, &shared), before);
+
+    // A group conversation's message: not a 1:1 channel, so never direct.
+    let (delivery, group) = h.fake.queue(
+        "codex-api",
+        "dm",
+        Some("gdmch_team"),
+        "alice",
+        "Group question?",
+    );
+    eventually("delivered", || {
+        h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
+    })
+    .await;
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"to": "alice", "text": "x", "reply_to": group})
+            )
+            .await
+        ),
+        (409, "reply_target_unverified".into())
+    );
+    assert_eq!(reply_effects(&h, &group), (0, before.1, before.2));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn another_relaycasts_private_conversation_never_permits_a_reply_here() {
+    // relay#2332 review: conversation and agent ids mean nothing across
+    // servers. A saved identity of this session at another Relaycast, whose
+    // private 1:1 happens to carry the same ids, must not let a reply out
+    // at this one.
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    let foreign = &h.connect_fake;
+    // The same alice id on both servers, by construction.
+    let number = |id: &str| id.trim_start_matches("agent_").parse::<u64>().unwrap();
+    let mut alice = h.fake.seed_agent("alice", "agent", json!({}));
+    let mut twin = foreign.seed_agent("alice", "agent", json!({}));
+    for _ in 0..100 {
+        match number(&twin.id).cmp(&number(&alice.id)) {
+            std::cmp::Ordering::Less => twin = foreign.seed_agent("alice", "agent", json!({})),
+            std::cmp::Ordering::Greater => alice = h.fake.seed_agent("alice", "agent", json!({})),
+            std::cmp::Ordering::Equal => break,
+        }
+    }
+    assert_eq!(twin.id, alice.id, "the fixture needs colliding ids");
+    *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
+    // The parent names a conversation this Relaycast does not list to the
+    // session (as when the lookup comes back empty).
+    let (delivery, parent) = h.fake.queue(
+        "codex-api",
+        "dm",
+        Some("dmch_alice_ghost"),
+        "alice",
+        "Question?",
+    );
+    eventually("delivered", || {
+        h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
+    })
+    .await;
+
+    // The other Relaycast: the same ids, a private 1:1 with alice.
+    let ghost = foreign.seed_agent("ghost", "agent", json!({}));
+    foreign.send_private_dm("alice", "ghost", "hi");
+    h.core
+        .store
+        .update(|store| {
+            let mut other = store
+                .registrations
+                .iter()
+                .find(|r| r.name == "codex-api")
+                .unwrap()
+                .clone();
+            other.name = "ghost".into();
+            other.agent_id = ghost.id.clone();
+            other.base_url = foreign.base_url.clone();
+            other.alias = None;
+            other.retired_aliases = None;
+            store.tokens.insert(
+                "ghost".into(),
+                agent_relay_node::relay::workspace::Secret::new(ghost.token.clone()),
+            );
+            store.registrations.push(other);
+        })
+        .unwrap();
+    let claims = h.core.store.read(|s| s.replies.clone());
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"to": "alice", "text": "x", "reply_to": parent})
+            )
+            .await
+        ),
+        (409, "reply_target_unverified".into())
+    );
+    assert_eq!(reply_effects(&h, &parent), (0, 0, 0));
+    assert!(foreign
+        .calls("POST", &format!("/v1/messages/{parent}/replies"))
+        .is_empty());
+    assert_eq!(h.core.store.read(|s| s.replies.clone()), claims);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_rate_limited_session_reply_asks_relaycast_nothing() {
+    // relay#2332 review: the session's limit applies before the named
+    // reply's conversation lookups, not after them.
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
+    let (delivery, parent) = h.fake.send_private_dm("alice", "codex-api", "Question?");
+    eventually("delivered", || {
+        h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
+    })
+    .await;
+    for _ in 0..29 {
+        h.call(IN_CODEX, "POST", "/register", json!({}))
+            .await
+            .unwrap();
+    }
+    let lookups = h.fake.calls("GET", "/v1/dm/conversations").len();
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"to": "alice", "text": "x", "reply_to": parent})
+            )
+            .await
+        ),
+        (429, "rate_limited".into())
+    );
+    assert_eq!(h.fake.calls("GET", "/v1/dm/conversations").len(), lookups);
+    assert_eq!(reply_effects(&h, &parent), (0, 0, 0));
     h.stop().await;
 }
 
@@ -3901,6 +4338,52 @@ async fn an_observing_status_read_does_not_apply_agent_led_defaults() {
         .unwrap();
     assert_eq!(applied["auto_activate"], true);
     assert_eq!(applied["allow_self_registration"], true);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn missing_codex_history_is_recoverable_but_never_admitted_as_another_identity() {
+    use agent_relay_node::relay::sessions::CallerMiss;
+    let h = Harness::start().await;
+    h.sessions
+        .15
+        .lock()
+        .unwrap()
+        .insert(IN_CODEX, CallerMiss::CodexHistoryUnavailable);
+
+    for (method, path) in [
+        ("GET", "/whoami"),
+        ("GET", "/agents"),
+        ("POST", "/register"),
+    ] {
+        let error = h
+            .call(IN_CODEX, method, path, Value::Null)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.status, error.code.as_str()),
+            (409, "codex_history_unavailable")
+        );
+        assert!(error.message.contains("Fully quit and reopen"));
+        assert!(error.message.contains("ChatGPT"));
+        assert!(
+            !error.message.contains(CODEX),
+            "no private thread identifiers in recovery text"
+        );
+    }
+    let error = h
+        .call_text(IN_CODEX, "POST", "/send?to=alice", "must not be delivered")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "codex_history_unavailable");
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+
+    // Once the provider supplies valid native evidence again, the same
+    // process uses its ordinary identity path; no credential or flag changed.
+    h.sessions.15.lock().unwrap().remove(&IN_CODEX);
+    h.call(IN_CODEX, "GET", "/setup/status", Value::Null)
+        .await
+        .unwrap();
     h.stop().await;
 }
 
@@ -5545,7 +6028,7 @@ async fn a_session_can_keep_messaging_one_peer_until_its_rate_limit() {
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;
     let alice = h.fake.seed_agent("alice", "agent", json!({}));
     *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
-    let (delivery, message) = h.fake.send_dm("alice", "codex-api", "Your turn.");
+    let (delivery, message) = h.fake.send_private_dm("alice", "codex-api", "Your turn.");
     eventually("delivered", || {
         h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
     })
@@ -5694,6 +6177,8 @@ async fn setup_status_answers_with_no_account() {
 
 #[tokio::test]
 async fn copilot_verified_hook_gets_late_identity_once_and_only_core_registration_binding() {
+    use agent_relay_node::relay::hosted_mcp;
+
     let h = Harness::start().await;
     h.core.rediscover_workspace();
     let sid = "1069773c-0824-4fad-b7f9-d3dc3c4ed148";
@@ -5741,6 +6226,7 @@ async fn copilot_verified_hook_gets_late_identity_once_and_only_core_registratio
     let context = answer["additionalContext"].as_str().unwrap();
     assert!(context.contains("copilot-proof@"));
     assert!(context.contains("join_relay"));
+    assert!(context.contains(hosted_mcp::OWNER_RULE_IF_AVAILABLE));
     let expected = h.core.store.read(|s| {
         let r = s.registration_for(&chat.target).unwrap();
         format!("{}:{}", r.agent_id, r.registered_at)
@@ -5772,6 +6258,41 @@ async fn copilot_verified_hook_gets_late_identity_once_and_only_core_registratio
             .unwrap(),
         json!({})
     );
+    for (declared_mcp, owner_rule) in [
+        (hosted_mcp::SERVER_NAME, Some(hosted_mcp::OWNER_RULE)),
+        (hosted_mcp::NO_SERVER, None),
+    ] {
+        h.core
+            .store
+            .update(|store| {
+                let mut registration = store.registration_for(&chat.target).unwrap().clone();
+                registration.mcp = Some(declared_mcp.into());
+                store.update(registration);
+            })
+            .unwrap();
+        let answer = h
+            .call(4500, "POST", "/copilot/hook", body.clone())
+            .await
+            .unwrap();
+        let context = answer["additionalContext"].as_str().unwrap();
+        assert!(!context.contains(hosted_mcp::OWNER_RULE_IF_AVAILABLE));
+        if let Some(owner_rule) = owner_rule {
+            assert!(context.contains(owner_rule));
+        } else {
+            assert!(!context.contains("ask_owner_question"));
+        }
+        h.sessions
+            .10
+            .lock()
+            .unwrap()
+            .insert((sid.into(), context.trim_end().to_owned()));
+        assert_eq!(
+            h.call(4500, "POST", "/copilot/hook", body.clone())
+                .await
+                .unwrap(),
+            json!({})
+        );
+    }
     // A newly verified start must re-send identity for a resumed chat/runtime.
     h.sessions.10.lock().unwrap().clear();
     body["relayEvent"] = json!("start");
@@ -5793,6 +6314,7 @@ async fn copilot_verified_hook_gets_late_identity_once_and_only_core_registratio
         .update(|store| {
             let mut registration = store.registration_for(&chat.target).unwrap().clone();
             registration.alias = Some(agent_relay_node::relay::store::AgentAlias {
+                owner_input_generation: None,
                 name: "copilot-renamed".into(),
                 agent_id: "renamed-agent".into(),
                 token: agent_relay_node::relay::workspace::Secret::new("test-alias-token"),
@@ -5873,6 +6395,7 @@ async fn copilot_claimed_message_survives_rename_and_same_workspace_replacement(
                         registration.registered_at = "2026-11-06T01:00:00Z".into();
                     } else {
                         registration.alias = Some(agent_relay_node::relay::store::AgentAlias {
+                            owner_input_generation: None,
                             name: "renamed-during-receipt".into(),
                             agent_id: "renamed-agent".into(),
                             token: Secret::new("test-alias-token"),
@@ -5970,6 +6493,132 @@ async fn a_gate_agent_send_with_an_expired_token_registers_once_and_sends() {
     );
     h.fake.set_api_error("GET /v1/deliveries", None);
     assert_no_workspace_key(&h.fake);
+    h.stop().await;
+}
+
+// relay#2332 review: a named reply's conversation check runs under the
+// renewal lock with the current gate token, and renews an expired one once
+// before refusing, so a valid private reply is not blocked by stale auth.
+#[tokio::test]
+async fn a_gate_agent_reply_with_an_expired_token_renews_before_the_privacy_check() {
+    let h = Harness::start_gate().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
+    let (delivery, parent) = h.fake.send_private_dm("alice", "codex-api", "Question?");
+    eventually("delivered", || {
+        h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
+    })
+    .await;
+    let stale = h.fake.agent("codex-api").unwrap().token;
+    h.fake.expire_gate_token("codex-api");
+    let registers = h.fake.calls("POST", "/v1/register").len();
+    let sent = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "Answer.", "reply_to": parent}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent["reply"]["recipient_checked"], true, "{sent}");
+    let renewed = h.fake.agent("codex-api").unwrap().token;
+    assert_ne!(renewed, stale);
+    assert_eq!(h.fake.calls("POST", "/v1/register").len(), registers + 1);
+    let lookups = h.fake.calls("GET", "/v1/dm/conversations");
+    assert_eq!(lookups.last().unwrap().authorization, gate_bearer(&renewed));
+    let replies = h
+        .fake
+        .calls("POST", &format!("/v1/messages/{parent}/replies"));
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].authorization, gate_bearer(&renewed));
+    h.stop().await;
+}
+
+// relay#2332 review: after a rename, the parent's private conversation is
+// the earlier identity's. Its expired gate token is renewed once (with its
+// own proof) before the check, and the reply goes out as the current name.
+#[tokio::test]
+async fn a_renamed_gate_agent_reply_renews_its_earlier_identitys_expired_token() {
+    let h = Harness::start_gate().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
+    let (delivery, parent) = h.fake.send_private_dm("alice", "codex-api", "Question?");
+    eventually("delivered", || {
+        h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
+    })
+    .await;
+    h.call(IN_CODEX, "POST", "/register", json!({"name": "reviewer"}))
+        .await
+        .unwrap();
+    let reviewer = h.fake.agent("reviewer").unwrap();
+    let stale = h.fake.agent("codex-api").unwrap().token;
+    h.fake.expire_gate_token("codex-api");
+    let sent = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"to": "alice", "text": "Answer.", "reply_to": parent}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent["from"], "reviewer");
+    assert_eq!(sent["reply"]["recipient_checked"], true, "{sent}");
+    let renewed = h.fake.agent("codex-api").unwrap().token;
+    assert_ne!(renewed, stale);
+    let lookups = h.fake.calls("GET", "/v1/dm/conversations");
+    assert!(lookups
+        .iter()
+        .any(|call| call.authorization == gate_bearer(&renewed)));
+    let replies = h
+        .fake
+        .calls("POST", &format!("/v1/messages/{parent}/replies"));
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].authorization,
+        gate_bearer(&h.fake.agent("reviewer").unwrap().token)
+    );
+    let _ = reviewer;
+    h.stop().await;
+}
+
+// An outage on the conversation lookup is not an expired token: the named
+// reply is refused without renewing the gate agent or sending anything.
+#[tokio::test]
+async fn a_gate_agent_reply_during_a_lookup_outage_is_refused_without_renewing() {
+    let h = Harness::start_gate().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    *h.injector.hint.lock().unwrap() = Some("[reply: curl relay]".into());
+    let (delivery, parent) = h.fake.send_private_dm("alice", "codex-api", "Question?");
+    eventually("delivered", || {
+        h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
+    })
+    .await;
+    h.fake
+        .set_api_error("GET /v1/dm/conversations", Some((503, "unavailable")));
+    let registers = h.fake.calls("POST", "/v1/register").len();
+    let lookups = h.fake.calls("GET", "/v1/dm/conversations").len();
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"to": "alice", "text": "x", "reply_to": parent})
+            )
+            .await
+        ),
+        (409, "reply_target_unverified".into())
+    );
+    // The failing lookup was made, and no renewal followed it.
+    assert!(h.fake.calls("GET", "/v1/dm/conversations").len() > lookups);
+    assert_eq!(h.fake.calls("POST", "/v1/register").len(), registers);
+    assert_eq!(reply_effects(&h, &parent), (0, 0, 0));
+    h.fake.set_api_error("GET /v1/dm/conversations", None);
     h.stop().await;
 }
 
@@ -6331,6 +6980,24 @@ async fn a_send_token_names_only_a_session_its_callers_host_holds() {
     assert_eq!(sent["from"], "codex-api");
     let sent = send(under_x, Some(second.clone())).await.unwrap();
     assert_eq!(sent["from"], "codex-web");
+
+    // An observed missing-history refusal keeps this same opt-in, host-scoped
+    // token path. It does not enable tokens or infer a session on its own.
+    h.sessions.15.lock().unwrap().insert(
+        under_x,
+        agent_relay_node::relay::sessions::CallerMiss::CodexHistoryUnavailable,
+    );
+    for token in [None, Some("0".repeat(64))] {
+        assert_eq!(
+            send(under_x, token).await.unwrap_err().code,
+            "codex_history_unavailable"
+        );
+    }
+    assert_eq!(
+        send(under_x, Some(first.clone())).await.unwrap()["from"],
+        "codex-api"
+    );
+    h.sessions.15.lock().unwrap().remove(&under_x);
 
     // A tool under host Y, which holds the second session and another one,
     // but not the first: the first session's token names nobody there.

@@ -678,6 +678,7 @@ fn a_restart_finds_the_session_by_its_record_and_ends_a_half_started_leader() {
         name: "g1".into(),
         harness: ID,
         approval_profile: None,
+        codex_full_access: false,
         node_id: "node-1".into(),
         node_name: "mac-desktop".into(),
         title: "fix the build".into(),
@@ -955,6 +956,7 @@ fn a_later_message_goes_through_the_proven_leader_once() {
         message_id: "m-1",
         text: "and the tests",
         native: false,
+        codex_full_access_cwd: None,
     };
     assert_eq!(
         grok.deliver(&target, &message),
@@ -1031,6 +1033,7 @@ fn the_leader_is_prompted_with_the_owner_framing() {
         message_id: "m-1",
         text: &owner,
         native: false,
+        codex_full_access_cwd: None,
     };
     let target = Target::new(SessionKind::Grok, SESSION);
     assert_eq!(
@@ -1080,6 +1083,7 @@ fn only_a_spawned_grok_takes_messages_through_its_leader() {
         name: "g1".into(),
         harness: ID,
         approval_profile: None,
+        codex_full_access: false,
         node_id: "node-1".into(),
         node_name: "mac-desktop".into(),
         title: "fix the build".into(),
@@ -1408,4 +1412,37 @@ fn a_failed_leader_leaves_its_real_exit_status_and_stderr() {
     assert!(std::fs::read_to_string(log)
         .unwrap()
         .contains("credentials-rejected"));
+}
+
+#[test]
+fn guarded_prompt_preserves_retryable_denial_after_initialization_without_sending_input() {
+    let world = World::new();
+    let executable = fake_acp_grok(world.path());
+    let mut client = crate::relay::existing_session::grok::LeaderClient::start(
+        &executable,
+        &world.path().join("leader.sock"),
+        &world.project(),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    assert!(client.initialize(deadline).unwrap().is_ok());
+    assert!(client
+        .request("session/new", serde_json::json!({}), deadline)
+        .unwrap()
+        .is_ok());
+    let guard = crate::relay::inject::CheckedAdmission(|| {
+        Err(InjectOutcome::Waiting("expired after preflight".into()))
+    });
+    assert_eq!(
+        client.prompt_checked(SESSION, "grok-4.7", "fix the build", deadline, &guard),
+        Outcome::Waiting(Failure::AuthenticationUnavailable)
+    );
+    assert!(!executable.with_extension("prompt").exists());
+    assert!(matches!(
+        client.prompt_checked(SESSION, "grok-4.7", "fix the build", deadline, &|| true),
+        Outcome::Delivered { .. }
+    ));
+    assert!(std::fs::read_to_string(executable.with_extension("prompt"))
+        .unwrap()
+        .contains("fix the build"));
 }

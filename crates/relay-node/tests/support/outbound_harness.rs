@@ -491,7 +491,19 @@ impl Harness {
     }
 
     async fn register(&self, pid: i32, body: Value) -> Value {
-        self.call(pid, "POST", "/register", body).await.unwrap()
+        let prior = self.fake.calls("POST", "/v1/agents").len();
+        self.call(pid, "POST", "/register", body)
+            .await
+            .unwrap_or_else(|error| {
+                let attempts = self.fake.calls("POST", "/v1/agents").len() - prior;
+                let file_root_override_present = ["SSL_CERT_FILE", "SSL_CERT_DIR"]
+                    .iter()
+                    .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
+                panic!(
+                    "registration failed: HTTP {} {}; fake POST /v1/agents attempts: {attempts}; file-root override present: {file_root_override_present}",
+                    error.status, error.code
+                );
+            })
     }
 
     async fn call_text(

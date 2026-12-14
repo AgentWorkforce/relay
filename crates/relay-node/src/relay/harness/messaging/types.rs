@@ -199,6 +199,8 @@ pub struct RouteMetadata {
     pub sender_id: Option<String>,
     pub sender_address: Option<String>,
     pub native: bool,
+    pub require_native: bool,
+    pub voice_fast_until: Option<std::time::Instant>,
 }
 
 impl RouteMetadata {
@@ -212,6 +214,8 @@ impl RouteMetadata {
             sender_id: route.sender_id.map(str::to_string),
             sender_address: route.sender_address.map(str::to_string),
             native: route.native,
+            require_native: route.require_native,
+            voice_fast_until: route.voice_fast_until,
         }
     }
 
@@ -225,6 +229,8 @@ impl RouteMetadata {
             sender_id: self.sender_id.as_deref(),
             sender_address: self.sender_address.as_deref(),
             native: self.native,
+            require_native: self.require_native,
+            voice_fast_until: self.voice_fast_until,
         }
     }
 }

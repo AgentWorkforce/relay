@@ -890,7 +890,11 @@ impl OpenCodeInjector {
             || !(Duration::from_secs(1)..=Duration::from_secs(120)).contains(&request.timeout))
     }
 
-    fn inject_locked(&self, request: &Request<'_>, admit: Option<&dyn Fn() -> bool>) -> Outcome {
+    fn inject_locked(
+        &self,
+        request: &Request<'_>,
+        admit: Option<&dyn crate::relay::inject::NativeAdmission>,
+    ) -> Outcome {
         match self.journal.claim(request) {
             Ok(Claim::Completed(receipt_id)) => return Outcome::Completed { receipt_id },
             Ok(Claim::Reconcile) => return self.reconcile(request),
@@ -919,8 +923,7 @@ impl OpenCodeInjector {
         let prompt = format!("{base}/session/{}/prompt_async", request.binding.session_id);
         // All provider reads are complete. Recheck the core's current owner,
         // scope and opt-in at the last boundary before mutating this session.
-        if !native::may_submit(request, admit) {
-            let outcome = Outcome::Refused(Failure::CancelledBeforeSend);
+        if let Err(outcome) = native::may_submit(request, admit) {
             return if self.journal.release(request).is_ok() {
                 outcome
             } else {

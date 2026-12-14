@@ -16,6 +16,8 @@ pub const RETIRED_FORWARDING: chrono::Duration = chrono::Duration::hours(24);
 /// is renamed again or leaves the relay.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentAlias {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_input_generation: Option<String>,
     pub name: String,
     #[serde(rename = "agentID")]
     pub agent_id: String,
@@ -121,6 +123,7 @@ impl Registration {
         let view = Registration {
             name: alias.name.clone(),
             agent_id: alias.agent_id.clone(),
+            owner_input_generation: alias.owner_input_generation.clone(),
             registered_at: alias.registered_at.clone(),
             webhook: None,
             integration_channel_id: None,

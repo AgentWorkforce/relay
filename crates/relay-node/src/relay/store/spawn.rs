@@ -35,6 +35,14 @@ pub struct SpawnOrigin {
         skip_serializing_if = "Option::is_none"
     )]
     pub approval_profile: Option<crate::relay::spawn::wire::ApprovalProfile>,
+    /// The launch enabled Codex full access for this spawn. A cold resume
+    /// reapplies that policy using this saved value and the worker's folder.
+    #[serde(
+        rename = "codexFullAccess",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub codex_full_access: bool,
     /// The agent that asked for the spawn, as Relaycast recorded it: its
     /// name and immutable id (`spawn::report_back`). A name alone is not
     /// enough, as another agent can take it later. When Cloud invokes the

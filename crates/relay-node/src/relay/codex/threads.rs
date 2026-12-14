@@ -208,8 +208,8 @@ fn rollout_sql() -> String {
 }
 
 /// Whether Codex has persisted none of these threads. An unreadable database
-/// is unknown, so a caller must not treat the threads as new empty chats.
-pub(crate) fn none_recorded(config: &CodexConfig, threads: &BTreeSet<String>) -> bool {
+/// is `None`, so a caller must not treat the threads as new empty chats.
+pub(crate) fn none_recorded(config: &CodexConfig, threads: &BTreeSet<String>) -> Option<bool> {
     with_connection(config, Duration::from_millis(250), |connection| {
         let mut statement = connection
             .prepare(&format!(
@@ -223,7 +223,7 @@ pub(crate) fn none_recorded(config: &CodexConfig, threads: &BTreeSet<String>) ->
             }
         }
         Some(true)
-    }) == Some(true)
+    })
 }
 
 /// [`read_recent`]'s statement: the newest `?1` of the person's threads.
@@ -347,6 +347,30 @@ pub fn created_since(config: &CodexConfig, since_ms: i64, scan: usize) -> Option
 /// found. `codex exec` threads count here.
 pub fn read_one(config: &CodexConfig, id: &str) -> Option<CodexThread> {
     read_thread(config, id, false)
+}
+
+/// Visible catalog rows matching a bounded set of already verified native IDs.
+pub(super) fn catalog_ids(
+    config: &CodexConfig,
+    ids: impl IntoIterator<Item = String>,
+) -> HashSet<String> {
+    let ids: Vec<_> = ids.into_iter().collect();
+    if ids.is_empty() {
+        return HashSet::new();
+    }
+    with_connection(config, Duration::from_secs(2), |connection| {
+        let mut statement = connection
+            .prepare_cached(
+                "SELECT lower(t.id) FROM json_each(?1) AS requested
+             JOIN threads t ON t.id IN (requested.value, upper(requested.value))
+             WHERE +t.archived = 0 AND +t.source IN ('cli', 'vscode', 'exec')",
+            )
+            .ok()?;
+        let ids = serde_json::to_string(&ids).ok()?;
+        let rows = statement.query_map([ids], |row| row.get(0)).ok()?;
+        rows.collect::<Result<HashSet<_>, _>>().ok()
+    })
+    .unwrap_or_default()
 }
 
 /// The unarchived thread `id` of any source, for forking: a session an app

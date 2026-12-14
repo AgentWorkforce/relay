@@ -64,6 +64,7 @@ pub enum SessionCommand {
     },
     /// `read <ref>`: `GET /messages?ref=<ref>`.
     Read { message_ref: String },
+    SentDeliveries { message_id: String },
     /// `fetch-attachment <file-id>`: `POST /attachments/fetch`.
     FetchAttachment { file_id: String },
     /// `connect-send [--to <name>]`: `POST /connect/send`.
@@ -163,6 +164,7 @@ impl SessionCommand {
             SessionCommand::Webhook { .. } => "webhook",
             SessionCommand::Register { .. } => "register",
             SessionCommand::Read { .. } => "read",
+            SessionCommand::SentDeliveries { .. } => "sent-deliveries",
             SessionCommand::FetchAttachment { .. } => "fetch-attachment",
             SessionCommand::ConnectSend { .. } => "connect-send",
             SessionCommand::SubscribeChannel { .. } | SessionCommand::CreateChannel { .. } => {
@@ -225,6 +227,15 @@ impl SessionCommand {
                 Ok(SessionRequest {
                     method: "GET",
                     path: format!("/messages?ref={message_ref}"),
+                })
+            }
+            SessionCommand::SentDeliveries { message_id } => {
+                if !crate::relay::delivery::policy::is_plain_id(message_id) {
+                    return Err(refuse("Use a sent message ID."));
+                }
+                Ok(SessionRequest {
+                    method: "GET",
+                    path: format!("/messages?sent_message_id={message_id}"),
                 })
             }
             SessionCommand::FetchAttachment { file_id } => {
@@ -375,6 +386,7 @@ impl SessionCommand {
                 parts
             }
             SessionCommand::Read { message_ref } => vec![message_ref.as_str()],
+            SessionCommand::SentDeliveries { message_id } => vec![message_id.as_str()],
             SessionCommand::FetchAttachment { file_id } => vec![file_id.as_str()],
             SessionCommand::ConnectSend { to } => match to {
                 Some(name) => vec!["--to", name.as_str()],

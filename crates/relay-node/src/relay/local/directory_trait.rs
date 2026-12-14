@@ -4,6 +4,15 @@ mod mobile_claude_roots;
 mod session_activity;
 
 impl SessionDirectory for LocalSessions {
+    fn native_read_turn(
+        &self,
+        pid: i32,
+        target: &Target,
+        message_ref: &str,
+        helper: &Path,
+    ) -> Option<crate::relay::native_consumption::ReadTurn> {
+        self.native_read_command(pid, target, message_ref, helper)
+    }
     fn cursor_hook_matches(&self, pid: i32, conversation: &str) -> bool {
         self.openclaw_caller(pid).is_none()
             && cursor_cli::hook_caller(&self.config.cursor, &*self.table, pid, conversation)
@@ -44,6 +53,22 @@ impl SessionDirectory for LocalSessions {
             self.config.uid,
             pid,
             payload,
+            still_current,
+        )
+    }
+
+    fn antigravity_wake_candidate(
+        &self,
+        pid: i32,
+        allowed: &(dyn Fn(&str, &str) -> bool + Sync),
+        still_current: &(dyn Fn() -> bool + Sync),
+    ) -> Option<String> {
+        crate::relay::antigravity::wake_candidate(
+            &self.config.antigravity,
+            &*self.table,
+            self.config.uid,
+            pid,
+            allowed,
             still_current,
         )
     }
@@ -104,6 +129,50 @@ impl SessionDirectory for LocalSessions {
             start: process.start,
             idle: session.is_idle(),
         })
+    }
+
+    fn claude_host_owns_input(&self, target: &Target) -> Option<bool> {
+        if target.kind != SessionKind::ClaudeTerminal {
+            return None;
+        }
+        let registry = claude::registry(&self.config.claude, &*self.table);
+        let mut matches = registry
+            .sessions
+            .iter()
+            .filter(|session| session.session_id == target.id);
+        let session = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        // The registry names the session; the live process must be its own.
+        let process = self.table.process(session.pid)?;
+        if process.uid != self.config.uid
+            || !claude_start_matches(
+                self.table.start_clock(),
+                session.proc_start.as_deref()?,
+                &process,
+            )
+        {
+            return None;
+        }
+        Some(claude::host_owns_input(&*self.table, session))
+    }
+
+    fn codex_app_host_owns_input(&self, target: &Target) -> Option<bool> {
+        if target.kind != SessionKind::Codex {
+            return None;
+        }
+        codex::processes::codex_app_executable(&*self.table, self.config.uid, &target.id)?;
+        // Older Codex app builds can still expose a native window owner. Its
+        // exact route takes precedence over the app server's queue route.
+        let thread = codex::recent_threads(&self.config.codex, 500)
+            .into_iter()
+            .find(|thread| thread.id.eq_ignore_ascii_case(&target.id))
+            .map(|thread| thread.id)
+            .unwrap_or_else(|| target.id.clone());
+        let owners =
+            codex::ipc::open_threads(&self.config.codex.ipc_socket, std::slice::from_ref(&thread));
+        Some(!owners.contains_key(&thread))
     }
 
     fn mobile_claude_idle(&self, target: &Target) -> Option<bool> {
@@ -366,7 +435,10 @@ impl SessionDirectory for LocalSessions {
         // Everything under an OpenClaw Gateway is the Gateway's agent, never
         // a session a host below it holds.
         if self.openclaw_caller(pid).is_some()
-            || !matches!(self.caller(pid), Err(CallerMiss::Unattributed))
+            || !matches!(
+                self.caller(pid),
+                Err(CallerMiss::Unattributed | CallerMiss::CodexHistoryUnavailable)
+            )
         {
             return None;
         }

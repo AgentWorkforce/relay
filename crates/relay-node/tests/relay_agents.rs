@@ -2824,11 +2824,20 @@ async fn a_session_that_can_reply_itself_is_told_how_and_gets_no_automatic_answe
     let text = &h.injector.injected()[0].text;
     assert!(
         text.contains(&format!(
-            "\n[reply: curl relay] to=- address={} reply_to={message}\n{}\n\nhi",
+            "\n[reply: curl relay] to=- address={} reply_to={message}\n{}\n",
             alice.address,
             agent_relay_node::relay::hosted_mcp::ROUTE_LINE
         )),
         "{text}"
+    );
+    assert!(
+        text.contains("\n\nhi\n[end of Agent Relay message"),
+        "{text}"
+    );
+    let (header, _) = text.split_once("\n\n").unwrap();
+    assert_eq!(
+        header.contains("shell set to /bin/bash and login set to false"),
+        cfg!(target_os = "macos")
     );
     let store = h.store();
     assert_eq!(store["replyRoutes"][0]["messageID"], message);
@@ -2886,11 +2895,16 @@ async fn a_host_note_follows_the_reply_hint_before_the_message() {
     let text = &h.injector.injected()[0].text;
     assert!(
         text.contains(&format!(
-            "reply_to={message}\n{}\n[conductor: quote it]\n\nhi",
+            "reply_to={message}\n{}\n",
             agent_relay_node::relay::hosted_mcp::ROUTE_LINE
         )),
         "{text}"
     );
+    let route = text
+        .find(agent_relay_node::relay::hosted_mcp::ROUTE_LINE)
+        .unwrap();
+    let note = text.find("[conductor: quote it]\n\nhi").unwrap();
+    assert!(route < note, "{text}");
     // Without a reply hint the note still precedes the message.
     *h.injector.hint.lock().unwrap() = None;
     let (delivery, _) = h.fake.send_dm("alice", "codex-api", "again");
@@ -3156,9 +3170,9 @@ async fn settings_round_trip_and_refuse_unknown_keys() {
             "question_escalation": "on", "question_escalation_inbox": "",
             "question_escalation_status": agent_relay_node::relay::question::coverage::status_text(),
             "question_escalation_coverage": agent_relay_node::relay::question::coverage::value(),
-            "accept_spawns": true, "spawn_max_agents": 0,
+            "accept_spawns": true, "spawn_max_agents": 0, "spawn_node_name": "",
             "spawn_full_access_codex": true, "spawn_full_access_claude": true,
-            "spawn_allow_teammates": false, "spawn_native_input": true, "spawn_requester_approvals": true, "spawn_leader_approvals": false, "delegated_approvals_from": "code_owners", "spawn_delegate_approvals": true,
+            "spawn_allow_teammates": false, "spawn_native_input": true, "spawn_requester_approvals": true, "spawn_leader_approvals": false, "spawn_share_usage": true, "delegated_approvals_from": "code_owners", "spawn_delegate_approvals": true,
             "spawn_billing_codex": "unspecified", "spawn_billing_claude": "unspecified",
             "spawn_repositories": [],
             "spawn_harnesses": {
@@ -3169,6 +3183,7 @@ async fn settings_round_trip_and_refuse_unknown_keys() {
                 "muse": {"full_access": false, "billing": "unspecified"},
                 "devin": {"full_access": false, "billing": "unspecified"},
                 "droid": {"billing": "unspecified"},
+                "agy": {"full_access": true, "billing": "unspecified"},
             },
         })
     );
@@ -7841,10 +7856,34 @@ async fn an_omp_answer_queued_under_the_old_default_is_not_sent() {
             json!({"name": "omp-b", "enabled": null}),
         )
         .await;
+    // Dropped by the setting change itself, before any reply pass: the
+    // queued answer is claimed at once.
+    let replies = h.store()["replies"].clone();
+    let queued = replies
+        .as_array()
+        .and_then(|replies| replies.iter().find(|r| r["messageID"] == message.as_str()));
+    assert_eq!(
+        queued.map(|reply| reply["claimed"].clone()),
+        Some(json!(true)),
+        "{replies}"
+    );
     h.injector.answers.lock().unwrap().insert(
         agent_relay_node::relay::delivery::policy::MessageRef::of(&message),
         "an invented answer".into(),
     );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(h
+        .fake
+        .calls("POST", &format!("/v1/messages/{message}/replies"))
+        .is_empty());
+    // Back at the default, the queued answer was dropped: turning answers
+    // on again does not send it.
+    client
+        .ok(
+            "agents.reply_setting",
+            json!({"name": "omp-b", "enabled": true}),
+        )
+        .await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(h
         .fake

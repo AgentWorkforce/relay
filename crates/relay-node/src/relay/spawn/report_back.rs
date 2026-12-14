@@ -53,6 +53,8 @@ pub struct ReportBack {
     /// Whether the agent's final answer is sent to the requester when it
     /// sends them nothing (`answers_finally`).
     pub final_answer: bool,
+    /// Whether the recipient needs Codex's macOS tool-shell guidance.
+    pub codex: bool,
 }
 
 impl ReportBack {
@@ -75,6 +77,7 @@ impl ReportBack {
             probe,
             message_ref: MessageRef::of(message_id),
             final_answer: harness_answers_finally(harness),
+            codex: harness == crate::relay::harness::codex::ID,
         }
     }
 
@@ -143,7 +146,12 @@ impl ReportBack {
                      in place of <name>; list agents with the agents command."
                 .to_string(),
         };
-        Some(format!("{report}\n{agents}\n{ask}"))
+        let lines = format!("{report}\n{agents}\n{ask}");
+        Some(if self.codex {
+            crate::relay::hosted_mcp::with_socket_shell_guidance(lines, SessionKind::Codex)
+        } else {
+            lines
+        })
     }
 
     /// The curl form of one socket request.
@@ -465,6 +473,7 @@ mod tests {
             probe: None,
             message_ref: "0123456789ab".into(),
             final_answer: true,
+            codex: false,
         }
     }
 
@@ -581,6 +590,13 @@ mod tests {
             false,
         );
         assert!(codex.lines().is_some());
+        assert_eq!(
+            codex
+                .lines()
+                .unwrap()
+                .contains(crate::relay::hosted_mcp::CODEX_MACOS_SHELL_RULE),
+            cfg!(target_os = "macos"),
+        );
     }
 
     #[test]
@@ -743,6 +759,7 @@ mod tests {
             probe: None,
             message_ref: MessageRef::of("spawn-inv_1"),
             final_answer: true,
+            codex: false,
         };
         let text =
             crate::relay::spawn::first_text("w1", "w1@mac-desktop", "Write the README", &report);

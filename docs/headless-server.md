@@ -6,6 +6,8 @@ spawns. It runs as `agent-relay.service`, a systemd user service over SSH; no
 desktop window, display server, local browser, or SSH port forwarding is required. The package includes
 the account-aware core, even when you never open its desktop UI.
 
+For the hosted Muse personal assistant, see [muse.ai push via hooks](muse-ai-hooks.md).
+
 ## Choose the right setup path
 
 | Path                                                        | What it does                                                                                                                                                                          |

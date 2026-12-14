@@ -1,5 +1,6 @@
 //! Copilot hook requests are kernel-authenticated before exposing any chat data.
 use super::{Outbound, OutboundError};
+use crate::relay::hosted_mcp::{self, McpAccess};
 use crate::relay::store::{SessionKind, Target};
 use serde_json::{json, Map, Value};
 impl Outbound {
@@ -204,10 +205,17 @@ impl Outbound {
         let Some((name, address, link, binding)) = identity else {
             return answer;
         };
-        let key = format!("{binding}:{address}:{link}:{name}");
+        let access = self.core.relay_mcp_access(target);
+        let owner_rule = match access {
+            McpAccess::Declared => hosted_mcp::OWNER_RULE,
+            McpAccess::Unknown => hosted_mcp::OWNER_RULE_IF_AVAILABLE,
+            McpAccess::SocketOnly => "",
+        };
+        let key = format!("{binding}:{address}:{link}:{name}:{access:?}");
         let context = format!(
-            "This Copilot chat is on Agent Relay as @{name}, desktop address {address}. Use the agent-relay MCP tools for messaging. First call join_relay with desktop_address=\"{link}\" and no hosted participant name. Then use send_relay_message and the other Relay tools as this chat. The runtime serves multiple chats: do not borrow another chat's address or use a separate terminal's identity. {}",
-            crate::relay::hosted_mcp::NORM
+            "This Copilot chat is on Agent Relay as @{name}, desktop address {address}. Use the agent-relay MCP tools for messaging. First call join_relay with desktop_address=\"{link}\" and no hosted participant name. Then use send_relay_message and the other Relay tools as this chat. The runtime serves multiple chats: do not borrow another chat's address or use a separate terminal's identity. {} {}",
+            owner_rule,
+            hosted_mcp::NORM
         );
         let cached = {
             let mut seen = self
@@ -251,11 +259,12 @@ impl Outbound {
                     )
                 })
         });
-        if current != Some((name, address, link, binding)) {
-            // The native hook already claimed this answer. A registration or
-            // display change cannot undo that handoff. Keep the message and
-            // let the next verified hook supply the current identity, without
-            // caching or appending the identity observed before the wait.
+        if current != Some((name, address, link, binding))
+            || self.core.relay_mcp_access(target) != access
+        {
+            // The native hook already claimed this answer. Keep its message,
+            // but let the next verified hook supply the current identity and
+            // guidance instead of caching or appending stale context.
             return answer;
         }
         if accepted {

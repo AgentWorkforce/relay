@@ -1345,7 +1345,52 @@ describe('probe installer', () => {
     });
   });
 
-  it.each(['not_a_relay_session', 'session_file_unreadable'])(
+  it('keeps a missing-history probe live and preserves recovery for every command', async () => {
+    const message = 'Codex history is unavailable. Fully quit and reopen ChatGPT, then retry.';
+    const seen: string[] = [];
+    const rejection = { ok: false, error: { code: 'codex_history_unavailable', message } };
+    const { home, socketPath } = await listen((request, response) => {
+      seen.push(`${request.method} ${request.url}`);
+      json(response, rejection, 409);
+    });
+    await expect(findLiveSocket(home)).resolves.toMatchObject({ socketPath, sessionRejected: true });
+    await expect(
+      ensureProbe({
+        home,
+        platform: 'darwin',
+        acquire: async () => {
+          throw new Error('must not install');
+        },
+        installMacProbeFn: async () => {
+          throw new Error('must not install');
+        },
+      })
+    ).resolves.toMatchObject({ socketPath, installed: false, sessionRejected: true });
+
+    for (const [args, input] of [
+      [['join', 'connect-test'], ''],
+      [['status'], ''],
+      [['send'], 'hello'],
+      [['leave'], ''],
+      [['install'], ''],
+    ] as Array<[string[], string]>) {
+      expect(await runCli(home, args, input)).toEqual({ code: 6, stdout: '', stderr: `${message}\n` });
+      const structured = await runCli(home, [...args, '--json'], input);
+      expect(structured.code).toBe(6);
+      expect(structured.stderr).toBe('');
+      expect(JSON.parse(structured.stdout)).toEqual(rejection);
+    }
+    expect(seen.filter((path) => path.startsWith('POST '))).toEqual([
+      'POST /connect/join',
+      'POST /connect/join',
+      'POST /connect/send',
+      'POST /connect/send',
+      'POST /connect/leave',
+      'POST /connect/leave',
+    ]);
+  });
+
+  it.each(['not_a_relay_session', 'session_file_unreadable', 'codex_history_unavailable'])(
     'keeps a fresh Linux install whose probe answers %s',
     async (rejectionCode) => {
       const root = await mkdtemp(join(os.tmpdir(), 'connect-linux-unidentified-test-'));

@@ -5,16 +5,166 @@ All notable changes to Agent Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased - Patch]
+## [Unreleased]
+
+### Added
+
+- `agent-relay-node`: a headless core can reach a self-hosted site behind Cloudflare Access with an Access service token. Set `AGENT_RELAY_CF_ACCESS_CLIENT_ID` and `AGENT_RELAY_CF_ACCESS_CLIENT_SECRET` (or `AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE`), and in the standard build `AGENT_RELAY_CF_ACCESS_ORIGINS`.
+- `agent-relay-node`: the Cloudflare Access token goes only to the site's origins. An attachment download that redirects sends it on a hop only when that hop is one of those origins.
+- `agent-relay-node`: setting only one of the Cloudflare Access id and secret stops the core at startup with an error naming the variable, and so does an invalid `AGENT_RELAY_CF_ACCESS_ORIGINS` entry when a token is configured.
+- `agent-relay-node`: when Cloudflare Access refuses the core, the error says it was blocked by Cloudflare Access and names the setting to check, instead of a generic connection failure.
+- `agent-relay` CLI: reaches a self-hosted site behind Cloudflare Access with the same service-token variables as `agent-relay-node`: `AGENT_RELAY_CF_ACCESS_CLIENT_ID` and `AGENT_RELAY_CF_ACCESS_CLIENT_SECRET` (or `AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE`), plus `AGENT_RELAY_CF_ACCESS_ORIGINS`, which the CLI always needs with a token because it has no site of its own. Nothing changes when none of the variables is set.
+- `agent-relay` CLI: the Cloudflare Access token goes only to the listed origins, and a request carrying it follows no redirect.
+- `agent-relay` CLI: a half-set or invalid Cloudflare Access configuration stops the CLI with `Agent Relay cannot start: …` and exit code 1, naming the variable and never a value.
+- `agent-relay` CLI: when Cloudflare Access refuses the CLI, the error says it was blocked by Cloudflare Access and names the setting to check.
+- `agent-relay` CLI: workflow runs and cloud-worker assignments the CLI starts inherit the Cloudflare Access variables, because they run the CLI again; `agent-relay-node` strips them from the agents it spawns.
 
 ### Fixed
 
+- `agent-relay-node`: on Windows, `agent-relay-probe socket-request` run from Git Bash (including Claude Code's Bash tool) no longer fails with "Unsupported relay socket request." when Git Bash rewrites `--path /register` into a Windows path such as `C:/Program Files/Git/register`. The probe takes the route back when the path starts with a Git Bash or MSYS2 installation, and also accepts a route written without its leading slash (`--path register`), which no shell rewrites.
+
+- `agent-relay-node`: public staging explains when the desktop could not verify an attached owner approval. An empty Cloud key set replaces previously cached keys.
+
+- `agent-relay-node`: Devin messages remain queued when a managed connection confirms it did not send them, so a foreground change does not discard them.
+
+- `agent-relay-node`: an earlier Devin delivery attempt cannot overwrite the result of a later retry.
+
+- `agent-relay-node`: your direct messages, from the Relay phone app or elsewhere, now reach an Antigravity chat you opened yourself instead of being refused. They arrive like other agents' messages. Antigravity chats Relay started through `agy` still take your messages as your own turns.
+
+- `agent-relay-node`: `POST /devin/acp` now reaches Desktop's private authorization handler so managed Devin connections can start. Builds without that handler return `409 devin_wake_unavailable`.
+
+- `agent-relay-node`: an idle Antigravity App chat wakes when a Relay message arrives and responds without a new prompt from you. Antigravity CLI chats continue to receive messages on their next turn or through managed input.
+
+- `agent-relay-node`: VS Code Copilot chats on macOS can join Relay again.
+
+- Windows: T3 Code chats installed in the vendor's `t3code` directory are recognized with the current packaged compile-cache path. Relay also recognizes their live loopback listener on Windows versions that return an incorrect TCP row state, so their existing Codex and Claude conversations can receive messages. Codex delivery receipts also accept T3's percent-escaped message IDs instead of reporting a successful handoff as uncertain, and recognize the tool-origin notice T3 adds when recording a delivered message.
+
+## [18.22.0] - 2026-12-10
+
+### Added
+
+- Self-hosted Flows can continue after an authorized person answers the approval question in Slack, without a CLI command. Compatible workers execute repository-bound runs with limited provider credentials.
+
+- `agent-relay-node`: the relay can spawn `agy` on a computer where it is installed (`spawn:agy`, settings key `spawn_harnesses.agy`, shown as Antigravity CLI). A spawned `agy` is one headless chat that stays open between turns, `agy --input-format stream-json --output-format stream-json -p=` in the workspace. It is the same agent as the chat discovery finds, not a second one. Full access, on by default, runs it with `--dangerously-skip-permissions`; off uses its accept-edits mode. While the chat is idle, each later relay message is its next turn on its input. While a turn runs, messages go through its Agent Relay hooks, as for any `agy` chat, and the hooks never hand over a message already written to its input.
+
+### Changed
+
+- `agent-relay-node`: Antigravity chats stop showing Working shortly after a reply. Relay messages that arrive later reach the chat on its next turn.
+
+- `agent-relay-node`: Claude Code and Copilot agents with Agent Relay MCP ask for decisions in the owner's inbox. They keep the request ID and poll for the result, avoiding duplicate DMs. Agents mark requests as blocking when work depends on the decision and report a blocker if the tools are unavailable.
+
+### Fixed
+
+- `agent-relay-node`: a Relay message a GitHub Copilot app chat's stop hook continues with is no longer held for up to an hour and reported failed. Copilot 1.6.2 starts that turn only after its next stop hook returns, which waited for the next Relay message; while the handed-over message has no Copilot receipt, that next stop now returns at once, and the delivery's 30 s proof window restarts from that release, for at most 2 minutes after the handoff. Nothing is handed over or sent twice.
+- `agent-relay-node`: Devin inbox messages are protected against duplicate delivery, and uncertain deliveries are reported instead of replayed.
+- `agent-relay-node`: GitHub Copilot app chats on Windows using the observed direct-host runtime can join and receive Relay messages through their native hooks. The core verifies the app's GitHub-signed running host and versioned CLI, exact per-user paths, direct process relationship and held chat before accepting a hook; VS Code's Windows route remains separate.
+- `agent-relay-node`: your direct message to a Codex chat in the ChatGPT desktop app reaches that chat through its queue. ChatGPT's bundled Codex app server drains the queue but has no native window router; before, Relay could select native input and refuse the message when it found no window owner. A message already selected for native input still never changes to peer framing.
+
+- `agent-relay-node`: your direct messages from the Relay phone app reach a Claude Code chat in the Claude desktop app, or in another app or SDK host that owns Claude's input, through its inbox like other agents' messages. Before, Relay refused each one for good because that chat cannot take them as your own turns. A message already chosen for native input still never falls back to the inbox. (#2394)
+- `agent-relay-node`: when you tell a fresh Codex chat to go on the relay, it calls the configured Agent Relay MCP `join_relay` tool so Desktop can register that chat without asking you for a name or socket setup.
+- `agent-relay-node`: Codex `send_relay_message` calls use `expected_sender_mode=verified_native`; Cloud refuses a send when the chat loses its verified Desktop identity instead of sending under a different identity.
+- `agent-relay-node`: Codex's trusted tool hook now recognizes a chat's first Relay MCP `join_relay` call, so Desktop can register that exact chat before the hosted MCP call links it.
+- `agent-relay-node`: Codex spawns with full access run without permission prompts and default to allowing MCP tools, including after a managed thread resumes. Explicit app and tool approval rules still apply.
+- `agent-relay-node`: when a non-interactive spawn has a known requester, permission notices that Relay cannot deliver to it stay pending for retry until they expire, after 15 minutes for Codex or five minutes for Claude.
+- `agent-relay-node`: choices, forms and input notices go to the machine owner, with question escalation using the configured inbox.
+- `agent-relay-node`: on macOS, Codex socket instructions use `exec_command` with `shell=/bin/bash` and `login=false` so redirected and heredoc commands retain the evidence needed to identify the chat.
+- `agent-relay-node`: on all platforms, Codex socket requests return HTTP 409 `codex_history_unavailable` when a shared host holds a chat with missing history, with instructions to quit and reopen the host app. Connect shows these recovery instructions without attempting another probe install.
+- `agent-relay-node`: Codex sessions can send messages containing an apostrophe, instead of reporting Agent Relay as unavailable. A session socket that refuses access is reported as refused.
+- `agent-relay-node`: on Windows, Claude Code's identity hook and the local `whoami` command can identify callers while Desktop is scanning for sessions.
+- `agent-relay-node`: on Windows, Relay can identify the Claude Code chat behind a Git Bash tool call when the exited shell's process object is still held open.
+- `agent-relay-node connect`: guest join works while Agent Relay Desktop is running; `connect status` finds the temporary Connect core, and Desktop starting does not close an active room. The temporary core uses private socket and state paths.
+- `agent-relay-node`: relayed messages now wake an Antigravity desktop chat (2.38 or later) that sits open after its turn, instead of waiting for your next prompt in it.
+- `agent-relay-node`: an Antigravity chat's hook record that cannot be read now stops discovery rather than letting that idle chat drop off the relay. Only a record that is not a hook record, or that was removed meanwhile, is skipped.
+- `agent-relay-node connect`: an Antigravity chat that joins a Relay Connect room now receives the room's messages at its next turn or while it waits after one, instead of having each one refused.
+- `agent-relay-node connect`: while Agent Relay Desktop is running, `connect join` from an Antigravity chat joins through Desktop's core.
+
+## [18.21.0] - 2026-12-07
+
+### Added
+
+- `agent-relay-node`: direct owner messages can reach an existing supervised Claude conversation through its native-session route when the matching native receiver is installed. Owner-bot input additionally requires the Cloud attestation endpoint and Desktop adapter, which are not enabled by this change. Other native routes remain available before managed delivery is selected; uncertain managed input is never replayed elsewhere.
+- `agent-relay-node`: when several builds of one app run on a computer (a desktop and its site profile builds), only one of them puts each chat on the relay by itself, so the workspace sees one agent per chat instead of one per build. This applies when the account names a shared folder with the new `AccountPlugin::auto_activation_claims_dir`. A core whose account names none, such as the CLI's, is unchanged.
+- `agent-relay-node`: the first build that is ready to activate a chat claims it, for that workspace only. If its activation fails or Relaycast writes are paused, it lets the claim go, and a claim its build stops refreshing for 5 minutes passes to another build. A build does not list a chat another build holds among its blocked sessions (`blocked_sessions`), even after its own attempt failed.
+- `agent-relay-node`: an automatic agent whose chat another build holds leaves after the usual grace. Agents a person added, and agents with a webhook or integration subscriptions, stay.
+- `agent-relay-node`: `/setup/status` reports `session.activated_elsewhere`, and the Claude Code SessionStart hook of a build that does not hold the chat says nothing.
+- `agent-relay-node`: `messages.send`, `messages.history` and `messages.mark_read` take an optional `expect` account (`site_url`, `workspace_id`, `user_id`). With it, a message or read an app started for one account is refused with `conflict` if another account is signed in by then, instead of being sent as, or showing, that other account. Calls without `expect` skip these account checks, but are covered by the late-credential fix below.
+- `agent-relay-node`: messaging can no longer use the wrong account's identity after you sign out or switch account mid-request: the `messages.*` calls made as you ignore a credential that arrives late, and fail with `not_signed_in`.
+- `agent-relay-node`: chats run by Antigravity's command-line tool, `agy`, join the relay as Antigravity agents on this computer, as desktop-app chats do. This covers interactive chats and headless ones (`agy -p`, including `--input-format stream-json`). Relay messages reach them through the same Agent Relay hooks, at the next turn or while the chat waits after a turn, and their replies go back out. An `agy` chat is online while `agy` holds it open and goes offline when `agy` exits. Discovery reports these chats with host `Antigravity CLI`.
+- `agent-relay-node`: on macOS, the core accepts `agy` only when it carries Google's Developer ID signature (team `EQHXZ8M8AV`, identifier `cli`). On Linux, it accepts `agy` where Google's installer or a system package puts it (`~/.local/bin/agy`, `/usr/local/bin/agy`, `/usr/bin/agy`), owned by you or root and not writable by others; a custom `--dir` install is not yet recognized. On Windows, it accepts `agy.exe` where Google's installer puts it (`%LOCALAPPDATA%\agy\bin\agy.exe`) and only with Google's Authenticode signature; an install moved with `--dir` is not yet recognized.
+
+### Fixed
+
+- `agent-relay-node`: verified owner messages keep their native user-input route across restarts. They wait when that route is temporarily unavailable and report a refusal when the session cannot accept native input.
+- `agent-relay-node`: new native turns are refused when the owner or session binding has changed. A previously accepted turn can still settle from its recorded receipt.
+- `agent-relay-node`: native owner input keeps reaching incumbent managed OpenCode spawns with mobile continuation off and reaches Devin through its verified ACP host. Spawned Grok keeps its threaded reply command without peer framing. Unsupported owner input no longer holds later peer messages behind it, and expired or removed native recipients cannot exhaust the pending native journal.
+- `agent-relay-node`: an open Antigravity chat stays online between turns, instead of going offline shortly after a turn ends and coming back only at its next turn. It stays online while the Antigravity that last ran its Agent Relay hooks is still running, and goes offline when Antigravity quits or the chat is deleted.
+- `agent-relay-node`: on a gate-only install, the settings values leave out `spawn_node_name`, and `GET /settings` lists it with a `null` value, unavailable, and the reason.
+- `agent-relay-node`: on a gate-only install, setting a name through `settings.set`, `PATCH /settings` or `agent-relay-probe settings spawn_node_name=<name>` is refused with that reason, instead of being saved without effect. Clearing it (`""`) is still accepted. A value that is not a string, such as `spawn_node_name=123` (which the probe reads as a number), gets the usual invalid-name refusal.
+
+## [18.20.0] - 2026-12-05
+
+### Added
+
+- `agent-relay-node`: VS Code Copilot chats on Windows can join the Relay and receive messages, as on macOS. Hooks run through Windows PowerShell, which is how Copilot starts them on Windows. Windows does not isolate one person's programs from each other, so other code already running as that person could still pose as VS Code.
+- `agent-relay-node`: `agent-relay-probe read <ref> --socket <socket>` can record a separate verified consumption receipt for owner-native input in a supported Codex app-server session. Unsupported or unverifiable reads remain unknown.
+- `agent-relay-node`: the person or an agent can rename a computer's spawn node with the new `spawn_node_name` setting (`settings.set`, the session socket's `PATCH /settings`, `agent-relay-probe settings spawn_node_name=<name>`). Spawned agents are then addressed `name@<chosen name>`.
+- `agent-relay-node`: a renamed node keeps its id, its claim and its running spawned agents.
+- `agent-relay-node`: if another node already holds the chosen name, the node keeps its current name and `spawn.name_note` says why.
+- `agent-relay-node`: clearing `spawn_node_name` renames the node back to the computer's own name, or to an alternate of it if another node holds that.
+- `agent-relay-node`: gate-only installs, whose node credential is bound to its name, keep their name and say so in `spawn.name_note`.
+- `agent-relay-node`: Antigravity hook delivery (`antigravity_direct_delivery`) now works on Linux and Windows, as well as macOS. On Linux (x64), Antigravity must be installed from Google's `.deb` (`/opt/Antigravity`); an AppImage is not yet recognized. On Windows, the core accepts Antigravity's default per-user install, which must carry Google's Authenticode signature, and a command an Antigravity chat runs can name its chat only while Antigravity has that one chat open. Antigravity's WSL mode is not supported.
+
+## [18.19.0] - 2026-12-05
+
+### Added
+
+- `agent-relay-node`: Claude and Codex chats can receive Relay messages in a native Windows T3 Code installation at its default location. Codex uses the desktop's Codex profile and can receive messages after immediate thread unload while T3's app-server stays open.
+
+- `agent-relay-node`: a Skip voice message can start a native Codex turn with the Fast service tier when Cloud attests the exact delivered message, request and session for the signed-in person. An unavailable or expired attestation uses the ordinary tier. Activation requires the paired Skip client and an updated serving host.
+- `agent-relay-node`: a Claude Code on the web session can approve its own device sign-in with `approve_relay_device`, so a person no longer approves each new container. `DeviceLogin::begin_with` names the session and the workspace wanted when the sign-in starts, and the sign-in link, `/setup/sign-in` and `/setup/status` report which session it is bound to (`web_session`, a hash, never the id). Sign-in works as before on Cloud without this support; `DeviceLogin::begin` is unchanged.
+
+- The TypeScript SDK exposes separate sender snapshot types for native acceptance and independently recorded explicit consumption.
+
+- The local session socket and TypeScript SDK can query a sent message's persisted Relaycast delivery records as the sending agent. Direct-message results include persisted disposition and recipient delivery identifiers when Relaycast supplies them. The SDK exposes typed sender delivery notifications.
+- The Linux core can receive Agent Relay messages for muse.ai in a local spool that the Muse hook checks every five seconds.
+
+### Changed
+
+- `agent-relay-node`: spawn subscription usage (18.18.0) now leaves out anything not current. Missing, stale, failed and expired readings are omitted from `metadata.live.usage` instead of being sent with an `error` or shown as 0%, so an unknown reading never looks like room. Turning `spawn_share_usage` off clears the host's snapshot; so does turning spawning off, a policy lock or a settings restore. Old readings are never republished when sharing is turned back on. Sharing still defaults to on, and only the person can turn it back on.
+- `agent-relay-node`: GitHub Copilot desktop messages show shorter peer guidance and exact threaded-reply instructions, including the MCP link, a session-socket fallback when available, and a warning to stay on this desktop's Relay route.
+
+### Fixed
+
+- `agent-relay-node`: macOS Codex tools can register, send and read over the session socket from child processes when Codex keeps the complete tool command visible. This requires a compatible Codex launcher.
+- `agent-relay-node`: Antigravity 2.36 sessions now confirm delivery of injected Agent Relay messages, so they show as delivered instead of `in_doubt` after 30 seconds.
+
+## [18.18.0] - 2026-12-01
+
+### Added
+
+- `agent-relay-node`: a spawn node can advertise how much of each harness's subscription this computer's login has left, so an agent choosing where to spawn can pass over a computer whose Claude or Codex plan is used up and pick one with room. The host supplies the readings through a new plugin, `Plugins::subscription_usage` (`spawn::usage::SubscriptionUsage`); the core reads no credential and calls no vendor. Each heartbeat puts the harness's latest reading under `metadata.live.usage` of its `spawn:<harness>` capability: each limit window's percent used and reset time, the fullest window (`used_percent`), whether one window is used up (`exhausted`) and until when (`limited_until`), the plan, an opaque account id (never an email address) and when it was read. A window whose reset has passed counts as unused. A failed reading says so in `error`, and a harness with no reading carries no `usage`, so unknown is never advertised as unused. Readings are bounded (six windows, short labels) to keep heartbeats small. A new spawn setting, `spawn_share_usage` (on unless turned off; an agent may turn it off, only the person turns it on), stops it: with it off no reading is asked for or sent. Without the plugin nothing changes.
+
+### Fixed
+
+- `agent-relay-node`: a reply sent with `agent-relay-node send` or the `send_relay_message` tool that names a recipient and `reply_to` is refused with `reply_target_mismatch` (409) when that parent did not come from the named recipient. Before, the reply still went beneath the parent, into that message's own conversation or channel thread, and reported the requested name as `to`. Nothing is uploaded, claimed or sent on any refusal below (relay#2331).
+- `agent-relay-node`: a reply naming a recipient beneath a channel thread root or plain channel post is refused the same way, even when it names the poster, since it would publish to the whole channel; answer the thread with `thread_id`, as its reply instructions say. A reply to the named sender's mention or channel thread reply still goes to its thread, reported as a thread reply, not a direct one.
+- `agent-relay-node`: a named reply beneath a direct message goes out only after Relaycast confirms the message's conversation has exactly this session and that sender. A group conversation, or a 1:1 another agent was added to, is refused with `reply_target_not_direct` (409); a conversation that cannot be confirmed, or an exact address that cannot be (the parent recorded only a name), with `reply_target_unverified` (409). A renamed session's earlier agents count as the session.
+- `agent-relay-node`: a reply beneath a parent saved before this change, or delivered without a sender, is refused with `reply_target_unknown` (409), since where it would go cannot be established; send a new message instead. Saved state stays readable.
+- `agent-relay-node`: a reply's receipt now carries `reply`: the parent, the requested recipient, where the reply went (`direct` only for a confirmed private conversation; otherwise `channel_thread` or `parent_conversation`) and whether the recipient was checked. `to` keeps its value, the requested recipient.
+- `agent-relay-node`: Copilot and Cursor hooks installed by Agent Relay Desktop Dev now use the Dev core's session socket and private provider configuration. They stay disconnected when that core is unavailable.
+- `agent-relay-node`: a Code chat in Claude's desktop app now gets the SessionStart hook's Agent Relay guidance, as a terminal session does: when it is not on the relay, Claude is told how it could join, or that automatic activation will add it, and asks the person before registering. Before, the hook took the app's `stream-json` run for automation and said nothing, so such a chat started with no relay context and no way to join short of registering by hand. Chats in Conductor, T3 Code and top-level Paseo chats get the same guidance. The hook recognizes these chats the way the core already does, from the chat's own Claude Code session record and the app above it, so a `claude -p` or SDK run a chat starts from its tools still gets nothing. The hook only reads that record; it changes nothing in Claude's settings.
+- `agent-relay-node`: GitHub Copilot desktop 1.5.0 chats can connect to Agent Relay's MCP tools again. Copilot moved its signed runtime to a new versioned cache folder and now wraps a single pre-tool call in `toolCalls`; Relay recognizes both while still verifying the live runtime, app signature, parent process, held chat and exact tool arguments.
+- `agent-relay-node`: Linux Codex can use Relay's session-socket reply commands after other commands in the same shell call, without losing caller attribution.
+- Updated the relay node’s TLS library to address four rustls security advisories.
+- `agent-relay-node`: a Claude Code or Codex permission prompt from a session spawned by another agent no longer DMs the signed-in machine owner when the spawning agent may answer it. It goes to the spawning agent only; the owner can still answer from the session itself, and an unanswered prompt still expires as a denial. Questions only the owner can answer keep the owner's DM beside the spawning agent's: choices, forms, input, dialogs and local verification, such as Claude's `AskUserQuestion`. The owner is still sent every request when there is no spawning agent, or when that agent may not answer: approvals from the spawning agent turned off, an interactive or full-access approval profile, or a session taken over. A spawning agent whose saved name now belongs to another agent cannot answer, so the owner is sent the request instead. Workspace leaders' and delegates' copies are unchanged.
+- `agent-relay-node`: a Codex app-server caller is no longer attributed while any sibling writer lock lacks an open rollout, even when that chat is absent from the database and both live and archived session trees. Store absence cannot distinguish a never-written chat from one deleted after its runtime shutdown timed out or failed to submit, so the transcript witness keeps that caller ambiguous instead of inferring shutdown completion from empty stores.
+- `agent-relay-node`: Codex chats in the Windows desktop app can register and send through the session socket when Codex wraps their requested PowerShell command with its fixed UTF-8 output preamble. The transcript witness now recognizes that exact preamble while preserving the complete announced PowerShell option sequence, still checking every materialized sibling chat for the same pending command, and refusing any other command prefix.
 - `agent-relay-node`: `messages.history` no longer marks a conversation read on Relaycast. A desktop app that follows a conversation in the background read every new message for every device as it arrived, so the iOS app showed nothing unread and cleared its notifications. `messages.mark_read` now also acknowledges that conversation's deliveries up to the message it marks; clients call it when the person has seen the conversation.
-- `agent-relay-node`: a Codex chat in the ChatGPT desktop app can use its Agent Relay session socket when another chat on the same app server has been opened but has not started a turn. The empty chat's writer lock no longer blocks the active chat's send, read, or agent list; a recorded chat whose rollout cannot be checked still blocks attribution.
 - `agent-relay-node`: live Antigravity desktop conversations now populate `updated_at_ms` from `conversation_summaries.db` (`last_modified_time`) so newly opened Antigravity sessions sort by recent activity before history indexing completes.
 - `agent-relay-node`: a direct message a Claude Code session took through its mobile handoff no longer holds later direct messages to that session back. Before, the message still counted as waiting until the next queue read succeeded, so with Relaycast slow or unreachable later messages could keep waiting behind one the session had already started. This holds even when the session takes the message while Agent Relay is still ringing it. Follows up the in-order delivery in 18.17.0.
 - `agent-relay-node`: a send through the session socket (`agent-relay-node send`, and the local `send_relay_message` tools that use it) no longer leaves its caller waiting until its own client gives up. After 45 seconds the send answers `send_timed_out` (504) when nothing was sent, or `send_in_doubt` (504) when writing to Relaycast began but no answer came back, so it may have been sent. A send Relaycast already refused (an unknown recipient, say) still reports that refusal, even if explaining it takes too long. A send repeated with the same `Idempotency-Key` is sent at most once. Every send also writes one line to the core's diagnostic log (`core.log`), so support can trace a send a session says it made. The line has a SHA-256 prefix of its idempotency key (never the key), the message id or failure code, the recipient, the total time, and the time spent accepting, uploading files, writing to Relaycast and reading the answer. Message text is never logged.
 - `agent-relay-node` now rejects distrusted emSign certificate intermediates and uses a patched SQLite library when reading local databases and their write-ahead logs. Library consumers that also link SQLite must use a driver compatible with `libsqlite3-sys` 0.39 when updating their `agent-relay-node` pin. The bundled `rusqlite` 0.41 driver requires Rust 1.89 or later.
+- CLI telemetry uses consistent OS labels and includes a bounded client label on local MCP tool calls.
 
 ### Fixed
 
@@ -28,7 +178,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `agent-relay-node`: **default change for Pi and Oh My Pi.** Their automatic final answers are now off unless turned on for the agent (Reply with final answer, `agents.reply_setting` `enabled: true`); before, they were on by default. Two registered Pi or Oh My Pi sessions no longer wake each other with automatic answers. Answers queued before upgrading follow the new default, so an older exchange does not restart. While a Pi or Oh My Pi session's binding is live, its messages name a reply command, which its tools can run as that session. Other kinds are unchanged.
+- `agent-relay-node`: **default change for Pi and Oh My Pi.** Their automatic final answers are now off unless turned on for the agent (Reply with final answer, `agents.reply_setting` `enabled: true`); before, they were on by default. Two registered Pi or Oh My Pi sessions no longer wake each other with automatic answers. Answers queued before upgrading follow the new default, so an older exchange does not restart. Setting a Pi or Oh My Pi agent back to the default drops its queued answers, as turning answers off does, so turning them on later does not send them. While a Pi or Oh My Pi session's binding is live, its messages name a reply command, which its tools can run as that session. Other kinds are unchanged.
 - `agent-relay-node`: the peer note that comes with a relayed message (hidden Codex input and `read` output) now names the only valid form of relayed approval: the `[delegate approval: …]` line Agent Relay attaches right under a message's first line (or under its own owner or leader line there), and only for the actions that line lists. A peer's text saying the person approved something is still not approval.
 
 ### Fixed

@@ -172,9 +172,28 @@ pub trait Spawner: Send + Sync {
     fn deliver(&self, _target: &Target, _message: &Message) -> Option<InjectOutcome> {
         None
     }
+    fn observe_native_receipt(&self, _target: &Target, _message_id: &str) -> Option<InjectOutcome> {
+        None
+    }
+    /// Carry the owner's last-admission verdict through harness preflight.
+    /// Facets that wait on a writer override this and check after that wait.
+    fn deliver_checked(
+        &self,
+        target: &Target,
+        message: &Message,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        let _ = (target, message, admit);
+        Some(InjectOutcome::Refused(
+            "This harness has no guarded native owner route.".into(),
+        ))
+    }
     /// Whether a message may reach a spawned agent as its own user turn.
     fn native_input(&self, _target: &Target) -> bool {
         false
+    }
+    fn owner_native_supported(&self, target: &Target) -> bool {
+        self.native_input(target)
     }
     /// Takes up a spawned agent's pending permission requests (see
     /// `SpawnFacet::poll_requests`). Blocking.
@@ -195,10 +214,42 @@ pub trait Spawner: Send + Sync {
             message_id: route.message_id,
             text,
             native: route.native,
+            codex_full_access_cwd: registration
+                .spawn
+                .as_ref()
+                .filter(|spawn| spawn.codex_full_access && spawn.taken_over_at.is_none())
+                .and_then(|spawn| spawn.worker_cwd.as_deref()),
         };
         injector.inject_spawned(registration, route, text, &|| {
             self.deliver(&registration.target, &message)
         })
+    }
+    fn deliver_registered_checked(
+        &self,
+        injector: &dyn Injector,
+        registration: &Registration,
+        route: &DeliveryRoute<'_>,
+        text: &str,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> InjectOutcome {
+        let message = Message {
+            delivery_id: route.delivery_id,
+            message_id: route.message_id,
+            text,
+            native: route.native,
+            codex_full_access_cwd: registration
+                .spawn
+                .as_ref()
+                .filter(|spawn| spawn.codex_full_access && spawn.taken_over_at.is_none())
+                .and_then(|spawn| spawn.worker_cwd.as_deref()),
+        };
+        injector.inject_spawned_checked(
+            registration,
+            route,
+            text,
+            &|| self.deliver_checked(&registration.target, &message, admit),
+            Some(admit),
+        )
     }
     /// Whether `target`'s agent can be taken over (`HandoverFacet`).
     fn hands_over(&self, _target: &Target) -> bool {
@@ -225,6 +276,8 @@ pub struct Message<'a> {
     /// From the machine's verified owner, by a direct message: plain text,
     /// for the agent's own user turn.
     pub native: bool,
+    /// Saved launch policy and directory for a managed Codex cold resume.
+    pub codex_full_access_cwd: Option<&'a str>,
 }
 
 type TranscriptCursor = crate::relay::contract::transcript::LocalTranscriptCursor;
@@ -345,6 +398,21 @@ impl Spawner for RegistrySpawner {
     fn deliver(&self, target: &Target, message: &Message) -> Option<InjectOutcome> {
         self.0.spawner_of(target)?.deliver(target, message)
     }
+    fn observe_native_receipt(&self, target: &Target, message_id: &str) -> Option<InjectOutcome> {
+        self.0
+            .spawner_of(target)?
+            .observe_native_receipt(target, message_id)
+    }
+    fn deliver_checked(
+        &self,
+        target: &Target,
+        message: &Message,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        self.0
+            .spawner_of(target)?
+            .deliver_checked(target, message, admit)
+    }
 
     fn native_input(&self, target: &Target) -> bool {
         self.0
@@ -352,6 +420,11 @@ impl Spawner for RegistrySpawner {
             .is_some_and(|facet| facet.native_input(target))
     }
 
+    fn owner_native_supported(&self, target: &Target) -> bool {
+        self.0
+            .spawner_of(target)
+            .is_some_and(|facet| facet.owner_native_supported(target))
+    }
     fn poll_requests(&self, target: &Target) -> Option<bool> {
         self.0.spawner_of(target)?.poll_requests(target)
     }
@@ -477,6 +550,21 @@ pub(crate) fn write_input(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     Some(input.write_counted(bytes, start, finish))
+}
+
+#[cfg(windows)]
+pub(crate) fn write_input_checked(
+    fifo: &Path,
+    bytes: &[u8],
+    start: std::time::Instant,
+    finish: std::time::Instant,
+    admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+) -> Option<Result<(), crate::platform::pipe::CheckedWriteError<InjectOutcome>>> {
+    let input = held_inputs().get(fifo).cloned()?;
+    let mut input = input
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(input.write_counted_checked(bytes, start, finish, &|| admit.check()))
 }
 
 /// Holds `input` as the input named `fifo`, as `start_with_input` does.
@@ -742,6 +830,42 @@ mod tests {
         assert_eq!(child.get("KEPT_VARIABLE").map(String::as_str), Some("kept"));
         assert!(!child.contains_key("RELAY_LAUNCH_CREDENTIAL"));
         assert!(!child.contains_key("CLOUD_API_ACCESS_TOKEN"));
+    }
+
+    /// No spawned agent inherits the Cloudflare Access service token or the
+    /// path of its secret file; the origins list, which is not secret, stays.
+    #[cfg(unix)]
+    #[test]
+    fn spawned_agents_never_inherit_the_cloudflare_access_token() {
+        let environment: BTreeMap<String, String> = [
+            ("AGENT_RELAY_CF_ACCESS_CLIENT_ID", "fixture-id.access"),
+            ("AGENT_RELAY_CF_ACCESS_CLIENT_SECRET", "fixture-cf-secret"),
+            (
+                "AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE",
+                "/fixture/secret",
+            ),
+            ("AGENT_RELAY_CF_ACCESS_ORIGINS", "https://api.example.test"),
+            ("KEPT_VARIABLE", "kept"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+        let output = Command::new("/usr/bin/env")
+            .env_clear()
+            .envs(child_environment(&environment))
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(printed.contains("KEPT_VARIABLE=kept"));
+        assert!(printed.contains("AGENT_RELAY_CF_ACCESS_ORIGINS="));
+        for name in [
+            "AGENT_RELAY_CF_ACCESS_CLIENT_ID=",
+            "AGENT_RELAY_CF_ACCESS_CLIENT_SECRET=",
+            "AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE=",
+        ] {
+            assert!(!printed.contains(name), "{name} reached the child");
+        }
+        assert!(!printed.contains("fixture-cf-secret"));
     }
 
     use std::time::{Duration, Instant};

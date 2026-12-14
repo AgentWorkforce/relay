@@ -68,6 +68,33 @@ fn a_command_vouches_for_the_process_its_chat_started_while_it_runs() {
     assert!(!watch.vouch(A, CALL, &shell(500)));
 }
 
+#[test]
+fn native_consumption_turn_requires_live_provider_metadata_and_exact_kernel_witness() {
+    let mut watch = subscribed(A);
+    let mut event = command("item/started", A, CALL, "inProgress");
+    // An ordinary command can be attributed without a usable turn. That
+    // must never silently upgrade to a consumption assertion.
+    watch.on_message(&event, Instant::now());
+    assert!(watch.vouch(A, CALL, &shell(500)));
+    assert_eq!(watch.consuming_turn(A, CALL, &shell(500)), None);
+    event["params"]["turnId"] = json!(B);
+    watch.on_message(&event, Instant::now());
+    assert_eq!(
+        watch.consuming_turn(A, CALL, &shell(500)).as_deref(),
+        Some(B)
+    );
+    assert_eq!(watch.consuming_turn(B, CALL, &shell(500)), None);
+    assert_eq!(watch.consuming_turn(A, CALL, &shell(501)), None);
+    let mut reused = shell(500);
+    reused.start += 1;
+    assert_eq!(watch.consuming_turn(A, CALL, &reused), None);
+    watch.on_message(
+        &command("item/completed", A, CALL, "completed"),
+        Instant::now(),
+    );
+    assert_eq!(watch.consuming_turn(A, CALL, &shell(500)), None);
+}
+
 // A process that copied another chat's tags is not the process the
 // app-server started for that command.
 #[test]
@@ -124,6 +151,21 @@ fn the_process_is_the_shell_or_the_command_it_became() {
         &words("/bin/zsh -x script"),
         &words("/bin/zsh -x script2")
     ));
+}
+
+#[test]
+fn a_final_curl_with_an_expanded_body_cannot_prove_the_bash_script() {
+    let script = r#"report=$(printf '%s' 'patch body')
+curl --unix-socket /tmp/relay.sock http://relay/send --data-binary "$report""#;
+    let announced = ["/bin/bash".into(), "-lc".into(), script.into()];
+    let retained = ["/bin/bash".into(), "-c".into(), script.into()];
+    let expanded = shell_words::split(
+        "curl --unix-socket /tmp/relay.sock http://relay/send --data-binary 'patch body'",
+    )
+    .unwrap();
+
+    assert!(runs_command(&announced, &retained));
+    assert!(!runs_command(&announced, &expanded));
 }
 
 #[test]

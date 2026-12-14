@@ -13,6 +13,7 @@
 // in the whole cloud surface (auth, workflows, child-process spawning).
 import { redactCredentialValues } from '@agent-relay/cloud/redact';
 
+import { redactCfAccess } from './cf-access.js';
 import { redactSecrets } from './redact.js';
 
 /** Longest JSON fallback we will print before truncating. */
@@ -41,7 +42,7 @@ const UNKNOWN = 'Unknown error';
  * @returns A non-empty, single-line description. Never `[object Object]`.
  */
 export function describeError(value: unknown): string {
-  const described = redactCredentialValues(describe(value, 0)).trim();
+  const described = redactCfAccess(redactCredentialValues(describe(value, 0))).trim();
   return described === '' ? UNKNOWN : described;
 }
 

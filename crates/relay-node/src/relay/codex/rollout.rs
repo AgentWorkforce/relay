@@ -78,6 +78,14 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
+/// T3 records its tool-origin notice before the message it queued. Only
+/// remove that exact leading notice; quoted or embedded frames are not
+/// evidence that a Relay message became this turn's input.
+fn without_t3_tool_notice(text: &str) -> &str {
+    text.strip_prefix("[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n")
+        .unwrap_or(text)
+}
+
 /// Which file a path names now: its device and inode on Unix. Windows has
 /// no stable inode in std, so its creation time stands in: a rollout
 /// replaced by a new file under the same name gets a new one.
@@ -252,6 +260,7 @@ impl RolloutSummary {
                     .into_iter()
                     .flatten()
                     .filter_map(|content| content["text"].as_str())
+                    .map(without_t3_tool_notice)
                     .find_map(MessageRef::in_text);
                 // Only the message that started the turn says the turn was not
                 // a hidden one; steering into a hidden turn keeps its match.
@@ -309,6 +318,7 @@ impl RolloutSummary {
             .into_iter()
             .flatten()
             .filter_map(|content| content["text"].as_str())
+            .map(without_t3_tool_notice)
             .filter(|text| {
                 text.starts_with("[via Agent Relay") || text.starts_with("[Relay Connect")
             })
@@ -400,30 +410,75 @@ pub fn rollout_path(config: &CodexConfig, thread: &str) -> Option<PathBuf> {
     find_rollout(&config.home.join("sessions"), &suffix, 0)
 }
 
-/// A writer lock can precede a chat's first turn. Only a thread absent from
-/// both Codex's database and its session files is known to have made no tool
-/// call. Any unreadable state is unknown and keeps caller admission closed.
-pub(crate) fn never_written(config: &CodexConfig, threads: &BTreeSet<String>) -> bool {
+/// What Codex's durable stores establish about writer locks without open
+/// rollouts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DurableHistory {
+    /// Every lock is absent from every inspectable Codex store. This does not
+    /// distinguish a never-written chat from deleted history and is not proof
+    /// that its runtime shutdown completed.
+    Absent,
+    /// At least one lock has a database row or rollout.
+    Recorded,
+    /// Some required store could not be inspected.
+    Uninspectable,
+}
+
+/// A writer lock can precede a chat's first turn, while deletion can remove all
+/// three durable records. This scan reports that store state only: it cannot
+/// observe whether deletion submitted and completed the chat runtime's
+/// shutdown. Any unreadable state is unknown.
+pub(crate) fn durable_history(config: &CodexConfig, threads: &BTreeSet<String>) -> DurableHistory {
     if threads.is_empty()
         || threads
             .iter()
             .any(|thread| !crate::relay::store::is_uuid(thread))
-        || !threads::none_recorded(config, threads)
     {
-        return false;
+        return DurableHistory::Uninspectable;
+    }
+    match threads::none_recorded(config, threads) {
+        Some(true) => {}
+        Some(false) => return DurableHistory::Recorded,
+        None => return DurableHistory::Uninspectable,
     }
     let suffixes: BTreeSet<String> = threads
         .iter()
-        .map(|thread| format!("-{}.jsonl", thread.to_lowercase()))
+        .map(|thread| format!("-{}", thread.to_lowercase()))
         .collect();
-    no_rollout(&config.home.join("sessions"), &suffixes, 0) == Some(true)
+    for (directory, max_depth, missing_ok) in [
+        (config.home.join("sessions"), SESSION_DEPTH, false),
+        (config.home.join("archived_sessions"), 0, true),
+    ] {
+        match no_rollout(&directory, &suffixes, 0, max_depth, missing_ok) {
+            Some(true) => {}
+            Some(false) => return DurableHistory::Recorded,
+            None => return DurableHistory::Uninspectable,
+        }
+    }
+    DurableHistory::Absent
 }
 
 /// A complete scan of Codex's session tree. Unlike `find_rollout`, this
-/// distinguishes no match from a directory that could not be inspected.
-fn no_rollout(directory: &Path, suffixes: &BTreeSet<String>, depth: usize) -> Option<bool> {
+/// distinguishes no match from a directory that could not be inspected. The
+/// archive collection is optional until Codex first archives a session, but an
+/// existing collection must be completely readable.
+fn no_rollout(
+    directory: &Path,
+    suffixes: &BTreeSet<String>,
+    depth: usize,
+    max_depth: usize,
+    missing_root_ok: bool,
+) -> Option<bool> {
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
+        Err(error)
+            if depth == 0 && missing_root_ok && error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return match std::fs::symlink_metadata(directory) {
+                Err(metadata) if metadata.kind() == std::io::ErrorKind::NotFound => Some(true),
+                _ => None,
+            };
+        }
         Err(_) => return None,
     };
     for entry in entries {
@@ -434,12 +489,19 @@ fn no_rollout(directory: &Path, suffixes: &BTreeSet<String>, depth: usize) -> Op
             let name = name.to_string_lossy();
             if name.starts_with("rollout-") {
                 let lower = name.to_lowercase();
-                if suffixes.iter().any(|suffix| lower.ends_with(suffix)) {
+                let plain = lower.strip_suffix(".zst").unwrap_or(&lower);
+                if plain
+                    .strip_suffix(".jsonl")
+                    .is_some_and(|stem| suffixes.iter().any(|suffix| stem.ends_with(suffix)))
+                {
                     return Some(false);
                 }
             }
         } else if kind.is_dir() {
-            if depth >= SESSION_DEPTH || !no_rollout(&entry.path(), suffixes, depth + 1)? {
+            if depth >= max_depth {
+                return None;
+            }
+            if !no_rollout(&entry.path(), suffixes, depth + 1, max_depth, false)? {
                 return Some(false);
             }
         } else {
@@ -593,6 +655,42 @@ mod tests {
             summary.relay_turns.contains("turn-9"),
             "a queued message's own turn"
         );
+    }
+
+    #[test]
+    fn a_t3_tool_message_is_recorded_despite_its_leading_notice() {
+        let reference = MessageRef::of("t3-message");
+        let framed = format!("[via Agent Relay — from Alice · ref {reference}]\n\nhello");
+        let notice = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n";
+        for (prefix, recorded) in [
+            (notice.to_string(), true),
+            (format!("quoted: {notice}"), false),
+            (format!("{notice}{notice}"), false),
+        ] {
+            let message = format!("{prefix}{framed}");
+            let lines = [
+                started("t3-turn"),
+                serde_json::json!({"type":"response_item","payload":{
+                    "type":"message","role":"user","content":[{"type":"input_text","text":message}]
+                }}).to_string(),
+                serde_json::json!({"type":"event_msg","payload":{
+                    "type":"item_completed","turn_id":"t3-turn","item":{
+                        "type":"UserMessage","client_id":"t3-client","content":[{"type":"text","text":message}]
+                    }
+                }}).to_string(),
+                completed("t3-turn", "received"),
+            ];
+            let summary = RolloutSummary::parse(lines.join("\n").as_bytes());
+            assert_eq!(
+                summary.turn_by_message_ref.contains_key(&reference),
+                recorded
+            );
+            assert!(summary.hidden_refs.is_empty());
+            if recorded {
+                assert_eq!(summary.turn_for("t3-message"), Some("t3-turn"));
+                assert_eq!(summary.reply_to(&reference), Some("received"));
+            }
+        }
     }
 
     /// A hidden delivery's history item, as `thread/inject_items` or a
@@ -1132,7 +1230,7 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_locked_chat_has_never_written_only_while_both_codex_stores_are_readable() {
+    fn an_empty_locked_chat_has_no_durable_history_only_while_every_store_is_readable() {
         let home = tempfile::tempdir().unwrap();
         let config = config(home.path());
         let other = "01a0e91e-da81-7632-8367-789d27af58be";
@@ -1142,23 +1240,62 @@ mod tests {
             .unwrap();
         let day = home.path().join("sessions/2026/11/28");
         std::fs::create_dir_all(&day).unwrap();
-        assert!(never_written(&config, &empty));
+        assert_eq!(durable_history(&config, &empty), DurableHistory::Absent);
 
         let path = day.join(format!("rollout-2026-11-28T13-16-21-{other}.jsonl"));
         std::fs::write(&path, b"{}\n").unwrap();
-        assert!(!never_written(&config, &empty));
+        assert_eq!(durable_history(&config, &empty), DurableHistory::Recorded);
         std::fs::remove_file(&path).unwrap();
+        let archive = home.path().join("archived_sessions");
+        std::fs::create_dir(&archive).unwrap();
+        let archived = archive.join(format!("rollout-2026-11-28T13-16-21-{other}.jsonl"));
+        std::fs::write(&archived, b"{}\n").unwrap();
+        assert_eq!(durable_history(&config, &empty), DurableHistory::Recorded);
+        std::fs::remove_file(&archived).unwrap();
+        let compressed = archived.with_extension("jsonl.zst");
+        std::fs::write(&compressed, b"compressed").unwrap();
+        assert_eq!(durable_history(&config, &empty), DurableHistory::Recorded);
+        std::fs::remove_file(&compressed).unwrap();
+        let unexpected = archive.join("unexpected");
+        std::fs::create_dir(&unexpected).unwrap();
+        assert_eq!(
+            durable_history(&config, &empty),
+            DurableHistory::Uninspectable
+        );
+        std::fs::remove_dir(&unexpected).unwrap();
+        std::fs::remove_dir(&archive).unwrap();
+        std::fs::write(&archive, b"not a directory").unwrap();
+        assert_eq!(
+            durable_history(&config, &empty),
+            DurableHistory::Uninspectable
+        );
+        std::fs::remove_file(&archive).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(home.path().join("missing-archive"), &archive).unwrap();
+            assert_eq!(
+                durable_history(&config, &empty),
+                DurableHistory::Uninspectable
+            );
+            std::fs::remove_file(&archive).unwrap();
+        }
         db.execute(
             "insert into threads (id, rollout_path) values (?1, ?2)",
             (THREAD, path.to_string_lossy().as_ref()),
         )
         .unwrap();
-        assert!(!never_written(&config, &empty));
+        assert_eq!(durable_history(&config, &empty), DurableHistory::Recorded);
         db.execute("delete from threads", []).unwrap();
         std::fs::remove_dir_all(home.path().join("sessions")).unwrap();
-        assert!(!never_written(&config, &empty));
+        assert_eq!(
+            durable_history(&config, &empty),
+            DurableHistory::Uninspectable
+        );
         std::fs::write(home.path().join("sessions"), b"not a directory").unwrap();
-        assert!(!never_written(&config, &empty));
+        assert_eq!(
+            durable_history(&config, &empty),
+            DurableHistory::Uninspectable
+        );
     }
 
     // A driven turn's claim ends with the turn its message started, finished

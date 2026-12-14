@@ -18,31 +18,131 @@ impl Store {
             (base.refused_delivery_ids.is_empty() || !side.refused_delivery_ids.is_empty())
                 && (base.pending_refusal_settlements.is_none()
                     || side.pending_refusal_settlements.is_some())
+                && (base.pending_native_settlements.is_none()
+                    || side.pending_native_settlements.is_some())
+                && (base.native_reads.is_none() || side.native_reads.is_some())
+                && (base.owner_input_intents.is_none() || side.owner_input_intents.is_some())
+                && (base.retired_owner_inputs.is_none() || side.retired_owner_inputs.is_some())
+                && (base.retired_native_reads.is_none() || side.retired_native_reads.is_some())
                 && (base.auto_activation_failures.is_none()
                     || side.auto_activation_failures.is_some())
         };
+        let ingress_records = ingress_records::IngressRecords::merged([
+            base.ingress_records.as_ref(),
+            ours.ingress_records.as_ref(),
+            theirs.ingress_records.as_ref(),
+        ]);
+        let mut retired_owner_inputs = if [base, ours, theirs]
+            .iter()
+            .all(|s| s.retired_owner_inputs.is_none())
+        {
+            None
+        } else {
+            Some(
+                [base, ours, theirs]
+                    .into_iter()
+                    .flat_map(|s| s.retired_owner_inputs.iter().flatten().cloned())
+                    .collect(),
+            )
+        };
+        if let Some(keys) = retired_owner_inputs.as_mut() {
+            crate::relay::owner_input::preserve_legacy_alias_retirements(
+                keys,
+                base,
+                [ours, theirs],
+            );
+        }
+        let owner_input_intents =
+            if [base, ours, theirs]
+                .iter()
+                .all(|s| s.owner_input_intents.is_none())
+            {
+                None
+            } else {
+                let mut pending = Vec::new();
+                for intent in [base, ours, theirs]
+                    .into_iter()
+                    .flat_map(|s| s.owner_input_intents.iter().flatten())
+                {
+                    if !intent.settled(retired_owner_inputs.as_ref()) {
+                        if let Some(prior) = pending.iter_mut().find(
+                            |prior: &&mut crate::relay::owner_input::Intent| {
+                                prior.same_selection(intent)
+                            },
+                        ) {
+                            prior.terminal = prior.terminal.max(intent.terminal);
+                        } else {
+                            pending.push(intent.clone());
+                        }
+                    }
+                }
+                Some(pending)
+            };
+        let retired_native_reads = if [base, ours, theirs]
+            .iter()
+            .all(|s| s.retired_native_reads.is_none())
+        {
+            None
+        } else {
+            Some(
+                [base, ours, theirs]
+                    .into_iter()
+                    .flat_map(|s| s.retired_native_reads.iter().flatten().cloned())
+                    .collect(),
+            )
+        };
+        let native_reads = crate::relay::native_consumption::merge_reads(
+            [
+                base.native_reads.as_deref(),
+                ours.native_reads.as_deref(),
+                theirs.native_reads.as_deref(),
+            ],
+            retired_native_reads.as_ref(),
+        );
         if ours == base && preserves_journals(theirs) {
             let mut result = theirs.clone();
+            result.ingress_records = ingress_records;
+            result.owner_input_intents = owner_input_intents;
+            result.retired_owner_inputs = retired_owner_inputs;
+            result.native_reads = native_reads;
+            result.retired_native_reads = retired_native_reads;
             result.archived_session_keys = Store::merged_archive_keys(ours, theirs);
             result.spawn_recent_folders = spawn::merge_recent_folders(base, ours, theirs);
             preserve_spawn_origins(&mut result, &[ours, base]);
             super::integration::preserve_filters(&mut result, &[ours, base]);
             result.retire_unregistered_refusals(&[base, ours, theirs]);
+            result.retire_displaced_native_reads(ours, &[base, ours, theirs]);
+            result.preserve_owner_input_generations(&[base, ours, theirs]);
+            result.retire_displaced_owner_inputs(&[base, ours, theirs]);
             return result;
         }
         if theirs == base && preserves_journals(ours) {
             let mut result = ours.clone();
+            result.ingress_records = ingress_records;
+            result.owner_input_intents = owner_input_intents;
+            result.retired_owner_inputs = retired_owner_inputs;
+            result.native_reads = native_reads;
+            result.retired_native_reads = retired_native_reads;
             result.archived_session_keys = Store::merged_archive_keys(ours, theirs);
             result.spawn_recent_folders = spawn::merge_recent_folders(base, ours, theirs);
             preserve_spawn_origins(&mut result, &[theirs, base]);
             super::integration::preserve_filters(&mut result, &[theirs, base]);
             result.retire_unregistered_refusals(&[base, ours, theirs]);
+            result.retire_displaced_native_reads(ours, &[base, ours, theirs]);
+            result.preserve_owner_input_generations(&[base, ours, theirs]);
+            result.retire_displaced_owner_inputs(&[base, ours, theirs]);
             return result;
         }
-        let (registrations, tokens) = merge_agents(base, ours, theirs);
+        let (registrations, tokens) =
+            merge_agents(base, ours, theirs, retired_owner_inputs.as_ref());
         let mut result = Store {
             registrations,
             tokens,
+            ingress_records,
+            owner_input_intents,
+            retired_owner_inputs,
+            native_reads,
+            retired_native_reads,
             agent_owners: merge_maps(&base.agent_owners, &ours.agent_owners, &theirs.agent_owners),
             agent_repositories: merge_maps(
                 &base.agent_repositories,
@@ -103,6 +203,11 @@ impl Store {
                 &base.spawn_allow_teammates,
                 &ours.spawn_allow_teammates,
                 &theirs.spawn_allow_teammates,
+            ),
+            spawn_node_name: pick(
+                &base.spawn_node_name,
+                &ours.spawn_node_name,
+                &theirs.spawn_node_name,
             ),
             spawn_max_agents: pick(
                 &base.spawn_max_agents,
@@ -280,6 +385,34 @@ impl Store {
                     |pending| pending.delivery_id.clone(),
                 ))
             },
+            pending_native_settlements: if base.pending_native_settlements.is_none()
+                && ours.pending_native_settlements.is_none()
+                && theirs.pending_native_settlements.is_none()
+            {
+                None
+            } else {
+                Some(merge_keyed(
+                    base.pending_native_settlements
+                        .as_deref()
+                        .unwrap_or_default(),
+                    ours.pending_native_settlements
+                        .as_deref()
+                        .or(base.pending_native_settlements.as_deref())
+                        .unwrap_or_default(),
+                    theirs
+                        .pending_native_settlements
+                        .as_deref()
+                        .or(base.pending_native_settlements.as_deref())
+                        .unwrap_or_default(),
+                    |pending| {
+                        (
+                            pending.base_url.clone(),
+                            pending.recipient_id.clone(),
+                            pending.delivery_id.clone(),
+                        )
+                    },
+                ))
+            },
             in_doubt_delivery_ids: merge_keyed(
                 &base.in_doubt_delivery_ids,
                 &ours.in_doubt_delivery_ids,
@@ -320,6 +453,9 @@ impl Store {
         // A save made before the organization's lock arrived must not leave
         // a locked setting at another value beside the lock.
         crate::relay::settings_policy::relock(&mut result);
+        result.retire_displaced_native_reads(ours, &[base, ours, theirs]);
+        result.preserve_owner_input_generations(&[base, ours, theirs]);
+        result.retire_displaced_owner_inputs(&[base, ours, theirs]);
         result
     }
 
@@ -493,6 +629,7 @@ fn merge_agents(
     base: &Store,
     ours: &Store,
     theirs: &Store,
+    retired_owner_inputs: Option<&BTreeSet<String>>,
 ) -> (Vec<Registration>, BTreeMap<String, Secret>) {
     type Agent = (Registration, Option<Secret>);
     let agents = |store: &Store| -> Vec<Agent> {
@@ -506,10 +643,94 @@ fn merge_agents(
         store.registrations.iter().map(|r| r.name.clone()).collect()
     };
     let (base_names, ours_names, theirs_names) = (names(base), names(ours), names(theirs));
-    let merged: Vec<Agent> = merge_keyed(&agents(base), &agents(ours), &agents(theirs), |a| {
+    let (base_agents, ours_agents, theirs_agents) = (agents(base), agents(ours), agents(theirs));
+    let base_by_name: HashMap<_, _> = base_agents.iter().map(|a| (a.0.name.as_str(), a)).collect();
+    let ours_by_name: HashMap<_, _> = ours_agents.iter().map(|a| (a.0.name.as_str(), a)).collect();
+    let theirs_by_name: HashMap<_, _> = theirs_agents
+        .iter()
+        .map(|a| (a.0.name.as_str(), a))
+        .collect();
+    let same_scope = |a: &Registration, b: &Registration| {
+        a.agent_id == b.agent_id && a.target == b.target && a.base_url == b.base_url
+    };
+    let merged: Vec<Agent> = merge_keyed(&base_agents, &ours_agents, &theirs_agents, |a| {
         a.0.name.clone()
     })
     .into_iter()
+    .map(|selected| {
+        let name = selected.0.name.as_str();
+        let (Some(base), Some(ours), Some(theirs)) = (
+            base_by_name.get(name),
+            ours_by_name.get(name),
+            theirs_by_name.get(name),
+        ) else {
+            return selected;
+        };
+        let scope_retired = |origin: &str, recipient: &str, generation: Option<&str>| {
+            retired_owner_inputs.is_some_and(|keys| {
+                keys.contains(&crate::relay::owner_input::Intent::recipient_key(
+                    origin, recipient, generation,
+                ))
+            })
+        };
+        let retired = |r: &Registration| {
+            // Older clients can omit the generation on a metadata edit.
+            // The baseline supplies it only for the same enrollment.
+            let generation = r.owner_input_generation.as_deref().or_else(|| {
+                (same_scope(r, &base.0) && r.registered_at == base.0.registered_at)
+                    .then_some(base.0.owner_input_generation.as_deref())
+                    .flatten()
+            });
+            scope_retired(&r.base_url, &r.agent_id, generation)
+        };
+        match (retired(&ours.0), retired(&theirs.0)) {
+            (true, false) => return (**theirs).clone(),
+            (false, true) => return (**ours).clone(),
+            _ => {}
+        }
+        // Credential/metadata refresh cannot resurrect a scope retired by
+        // an explicit replacement. Keep replacement registration + token
+        // together; unrelated scope conflicts retain the usual ours policy.
+        match (
+            !same_scope(&base.0, &ours.0),
+            !same_scope(&base.0, &theirs.0),
+        ) {
+            (true, false) => return (**ours).clone(),
+            (false, true) => return (**theirs).clone(),
+            _ => {}
+        }
+        if !same_scope(&ours.0, &theirs.0) || ours.0.registered_at != theirs.0.registered_at {
+            return selected;
+        }
+        let retired_alias = |r: &Registration| {
+            r.alias.iter().chain(r.retired()).any(|alias| {
+                let generation = alias.owner_input_generation.as_deref().or_else(|| {
+                    if !same_scope(r, &base.0) || r.registered_at != base.0.registered_at {
+                        return None;
+                    }
+                    base.0
+                        .alias
+                        .iter()
+                        .chain(base.0.retired())
+                        .find(|old| {
+                            old.agent_id == alias.agent_id
+                                && old.registered_at == alias.registered_at
+                        })
+                        .and_then(|old| old.owner_input_generation.as_deref())
+                });
+                scope_retired(&r.base_url, &alias.agent_id, generation)
+            })
+        };
+        let aliases = match (retired_alias(&ours.0), retired_alias(&theirs.0)) {
+            (true, false) => &theirs.0,
+            (false, true) => &ours.0,
+            _ => return selected,
+        };
+        let mut selected = selected;
+        selected.0.alias = aliases.alias.clone();
+        selected.0.retired_aliases = aliases.retired_aliases.clone();
+        selected
+    })
     .filter(|(registration, _)| {
         let name = &registration.name;
         !base_names.contains(name) || (ours_names.contains(name) && theirs_names.contains(name))

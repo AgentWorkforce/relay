@@ -156,6 +156,15 @@ pub struct Core {
     pub store: StoreHandle,
     #[doc(hidden)]
     pub plugins: Plugins,
+    /// Retry fences for native selections whose durable save failed.
+    /// Separate from the store so a failed pin cannot poison later writes.
+    pub(crate) owner_input_unsaved: Mutex<std::collections::BTreeSet<(String, String, String)>>,
+    #[cfg(test)]
+    pub(crate) owner_input_clock: std::sync::atomic::AtomicI64,
+    #[cfg(test)]
+    pub(crate) owner_input_before_mobile_journal: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(all(test, unix))]
+    pub(crate) owner_input_before_mobile_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Project metadata shared by local discovery and upload history.
     #[doc(hidden)]
     pub project_names: crate::relay::project::Names,
@@ -328,6 +337,13 @@ impl Core {
             session_snapshot: Default::default(),
             runtime_presence: Default::default(),
             roster_revision: std::sync::atomic::AtomicU64::new(0),
+            owner_input_unsaved: Mutex::default(),
+            #[cfg(test)]
+            owner_input_clock: std::sync::atomic::AtomicI64::new(0),
+            #[cfg(test)]
+            owner_input_before_mobile_journal: Mutex::new(None),
+            #[cfg(all(test, unix))]
+            owner_input_before_mobile_commit: Mutex::new(None),
             codex_discovery_refresh: std::sync::atomic::AtomicBool::new(false),
             target_locks: KeyedLocks::default(),
             agent_locks: KeyedLocks::default(),
@@ -785,7 +801,7 @@ pub fn serve_with(options: ServeOptions, build: PluginBuilder) -> Result<()> {
         // started. Once the app's launchd core is registered for this HOME,
         // yield the socket so its KeepAlive job can take over.
         #[cfg(target_os = "macos")]
-        if options.headless {
+        if options.headless && !options.connect_ephemeral {
             watch_macos_app_takeover(core.clone());
         }
         if options.connect_ephemeral {
@@ -1106,14 +1122,33 @@ struct OwnDefaults {
 /// relay CLI manages it, since the CLI turns on only what the person chose.
 fn own_defaults(options: &ServeOptions) -> OwnDefaults {
     OwnDefaults {
-        agent_led: options.headless && !options.cli_managed,
-        integration: !options.cli_managed,
+        agent_led: options.headless && !options.cli_managed && !options.connect_ephemeral,
+        integration: !options.cli_managed && !options.connect_ephemeral,
     }
 }
 
 #[cfg(test)]
 mod connect_startup_tests {
     use super::*;
+
+    #[test]
+    fn an_ephemeral_connect_core_changes_no_automatic_settings() {
+        let options = ServeOptions {
+            socket: None,
+            app_data_dir: None,
+            exit_on_stdin_eof: false,
+            headless: true,
+            connect_ephemeral: true,
+            cli_managed: false,
+        };
+        assert_eq!(
+            own_defaults(&options),
+            OwnDefaults {
+                agent_led: false,
+                integration: false,
+            }
+        );
+    }
 
     #[test]
     fn a_cli_managed_core_turns_nothing_on_by_itself() {
@@ -1182,6 +1217,7 @@ mod key_migration_tests {
 
     fn registration(name: &str, key: &str) -> Registration {
         Registration {
+            owner_input_generation: None,
             name: name.into(),
             agent_id: format!("agent-{name}"),
             // Distinct session per registration: a merge keeps only one

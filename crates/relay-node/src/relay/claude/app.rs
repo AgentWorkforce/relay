@@ -1,5 +1,5 @@
 //! Claude chats an app hosts as a structured run: Paseo's top-level chats,
-//! T3 Code's chats on macOS and Linux and the chats in Claude's desktop app.
+//! T3 Code's chats and the chats in Claude's desktop app.
 //! The app runs each Code chat as a local Claude Code process that publishes
 //! the same session record, inbox and socket as a terminal session, so
 //! delivery reaches it the same way. The app drives that process as a
@@ -10,7 +10,8 @@
 use std::path::Path;
 
 use super::{Registry, TerminalSession};
-use crate::relay::process::{ProcessTable, MAX_ANCESTRY};
+use crate::relay::process::{claude_start_matches, ProcessTable, StartClock, MAX_ANCESTRY};
+use crate::relay::t3_code;
 
 /// The `entrypoint` the app records for its chats. The Mac app's
 /// `LocalSessionRow.iconSource` repeats it.
@@ -28,12 +29,16 @@ pub fn is_app(executable: &Path) -> bool {
 /// users or for this one: the macOS bundle (`T3 Code.app` or
 /// `T3 Code (<Channel>).app`), the Linux package in
 /// `/opt/T3 Code (<Channel>)/t3code`, or a running Linux AppImage, which
-/// mounts itself at `$TMPDIR/.mount_<random>/t3code`. Its backend server is
-/// the same executable, so a chat's parent matches too.
+/// mounts itself at `$TMPDIR/.mount_<random>/t3code`. Windows uses the T3 Code
+/// executable in a default per-user or Program Files installation. Its
+/// backend server uses the same installed executable.
 pub fn is_t3_app(executable: &Path) -> bool {
     let Some(name) = executable.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
+    if t3_code::windows_app(executable) {
+        return true;
+    }
     let path = executable.to_string_lossy();
     if name == "t3code" {
         let Some(folder) = executable
@@ -96,22 +101,55 @@ pub fn is_t3_chat(
     session: &TerminalSession,
     registry: &Registry,
 ) -> bool {
+    if table.start_clock() == StartClock::Windows {
+        return windows_t3_chat(table, session);
+    }
     is_structured_chat_process(table, session.pid) && hosted_by(table, session, registry, is_t3_app)
+}
+
+/// Windows cannot observe another process's terminal attachment. Require the
+/// SDK's two stream-json flags and a direct launch by T3's desktop backend.
+fn windows_t3_chat(table: &dyn ProcessTable, session: &TerminalSession) -> bool {
+    if session.kind.as_deref() != Some("interactive") {
+        return false;
+    }
+    let table = table.uncached().unwrap_or(table);
+    let Some(process) = table.process(session.pid) else {
+        return false;
+    };
+    let arguments = table.arguments(session.pid);
+    session
+        .proc_start
+        .as_deref()
+        .is_some_and(|start| claude_start_matches(StartClock::Windows, start, &process))
+        && stream_json(&arguments, "--input-format")
+        && stream_json(&arguments, "--output-format")
+        && !print_mode(&arguments)
+        && table.is_trusted_claude(session.pid)
+        && t3_code::windows_backend(table, process.uid, process.parent).is_some()
+        && table.process(session.pid) == Some(process)
+        && !table.zombie(session.pid)
+}
+
+fn stream_json(arguments: &[String], option: &str) -> bool {
+    arguments.iter().enumerate().any(|(index, argument)| {
+        argument.strip_prefix(option) == Some("=stream-json")
+            || (argument == option
+                && arguments.get(index + 1).map(String::as_str) == Some("stream-json"))
+    })
+}
+
+fn print_mode(arguments: &[String]) -> bool {
+    arguments
+        .iter()
+        .any(|arg| arg == "-p" || arg == "--print" || arg.starts_with("--print="))
 }
 
 /// Whether `pid` runs the way an app drives a chat: a `stream-json` pipe with
 /// no terminal and no `-p`/`--print`.
 fn is_structured_chat_process(table: &dyn ProcessTable, pid: i32) -> bool {
     let arguments = table.arguments(pid);
-    let printing = arguments
-        .iter()
-        .any(|arg| arg == "-p" || arg == "--print" || arg.starts_with("--print="));
-    let structured = arguments.iter().enumerate().any(|(index, argument)| {
-        argument == "--input-format=stream-json"
-            || (argument == "--input-format"
-                && arguments.get(index + 1).map(String::as_str) == Some("stream-json"))
-    });
-    structured && !printing && !table.has_terminal(pid)
+    stream_json(&arguments, "--input-format") && !print_mode(&arguments) && !table.has_terminal(pid)
 }
 
 /// Whether an interactive registry entry was started by this user's `host`
@@ -419,6 +457,47 @@ mod tests {
         table.insert(21, chat_process(20));
         let run = session(21, Some("interactive"));
         assert!(!is_t3_chat(&table, &run, &registry(&[&run])));
+    }
+
+    #[test]
+    fn windows_t3_only_recognizes_direct_structured_child_of_the_packaged_backend() {
+        let host = r"C:\Users\me\AppData\Local\Programs\T3 Code (Beta)\T3 Code (Beta).exe";
+        let entry = r"C:\Users\me\AppData\Local\Programs\T3 Code (Beta)\resources\server.asar\apps\server\dist\bin.mjs";
+        let table = FakeProcesses {
+            clock: Some(StartClock::Windows),
+            ..Default::default()
+        };
+        table.insert(10, process(1, Some(host)));
+        table.insert(
+            11,
+            FakeProcess {
+                arguments: [host, entry, "--bootstrap-fd", "3"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                ..process(10, Some(host))
+            },
+        );
+        for (pid, parent) in [(12, 11), (13, 12)] {
+            table.insert(
+                pid,
+                FakeProcess {
+                    start: 100,
+                    has_terminal: true,
+                    ..chat_process(parent)
+                },
+            );
+        }
+        let mut top = session(12, Some("interactive"));
+        top.proc_start = Some("100".into());
+        assert!(is_t3_chat(&table, &top, &registry(&[&top])));
+        let mut nested = session(13, Some("interactive"));
+        nested.proc_start = top.proc_start.clone();
+        assert!(!is_t3_chat(&table, &nested, &registry(&[&top, &nested])));
+        top.proc_start = Some("999".into());
+        assert!(!is_t3_chat(&table, &top, &registry(&[&top])));
+        assert!(!is_t3_app(Path::new(
+            r"C:\scratch\T3 Code (Beta)\T3 Code (Beta).exe"
+        )));
     }
 
     #[test]

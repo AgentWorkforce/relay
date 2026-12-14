@@ -154,6 +154,11 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
 }
 
 impl Kept {
+    pub(crate) fn has_current_seal(&self) -> bool {
+        self.seal
+            .as_deref()
+            .is_some_and(|seal| authentic(&self.sealed_bytes(), seal))
+    }
     /// The bytes the seal covers: every field but the seal, as one JSON
     /// array, so no two different records share them.
     fn sealed_bytes(&self) -> Vec<u8> {
@@ -187,14 +192,7 @@ impl Kept {
             return Framing::Peer;
         };
         let expected = self.seal_with(key);
-        // Compared in full, without an early exit.
-        let same = expected.len() == seal.len()
-            && expected
-                .bytes()
-                .zip(seal.bytes())
-                .fold(0u8, |diff, (a, b)| diff | (a ^ b))
-                == 0;
-        if same {
+        if same_mac(&expected, seal) {
             Framing::parse(Some(framing))
         } else {
             Framing::Peer
@@ -215,6 +213,31 @@ impl Kept {
         }
         as_peer(&self.text)
     }
+}
+
+/// Process-local authentication for a helper read ticket. The domain must
+/// be part of the serialized bytes; tickets never survive a Core restart.
+pub(crate) fn authenticate(bytes: &[u8]) -> Option<String> {
+    Some(
+        hmac_sha256(seal_key()?, bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
+pub(crate) fn authentic(bytes: &[u8], mac: &str) -> bool {
+    authenticate(bytes).is_some_and(|expected| same_mac(&expected, mac))
+}
+
+fn same_mac(expected: &str, actual: &str) -> bool {
+    // Compared in full, without an early exit.
+    expected.len() == actual.len()
+        && expected
+            .bytes()
+            .zip(actual.bytes())
+            .fold(0u8, |d, (a, b)| d | (a ^ b))
+            == 0
 }
 
 /// `text` without the framing line right under its attribution
@@ -432,9 +455,9 @@ fn is_message_ref(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// What a terminal session is handed for `text`: its attribution line and
-/// `read_command`, two short lines. `None` for text without an attribution,
-/// which is sent whole.
+/// What a terminal session is handed for `text`: its attribution, any
+/// unverified approval notice and its `read_command`. `None` for text
+/// without an attribution, which is sent whole.
 pub fn pointer(text: &str, read_command: &str) -> Option<String> {
     use crate::relay::delivery::policy::{CONNECT_PREFIX, RELAYED_PREFIXES};
     let [peer, native] = RELAYED_PREFIXES;
@@ -683,6 +706,27 @@ mod tests {
         assert_eq!(MessageRef::in_text(&pointer), Some(message_ref));
         assert!(!pointer.contains("Please check CI."));
         assert_eq!(super::pointer("hello from the person", &command), None);
+    }
+
+    #[test]
+    fn a_pointer_keeps_the_cores_unverified_notice_outside_the_body() {
+        use crate::relay::delegation::VerificationFailure;
+        use crate::relay::delivery::policy::{
+            delegate_framed, unverified_approval_line, with_owner_line,
+            with_unverified_approval_line,
+        };
+        let peer = relayed("m1");
+        let framed =
+            with_unverified_approval_line(&with_owner_line(&peer), VerificationFailure::SignedOut);
+        let notice = unverified_approval_line(&framed).unwrap();
+        let short = pointer(&framed, "read-command").unwrap();
+        assert_eq!(short.lines().nth(1), Some(notice));
+        assert_eq!(short.lines().count(), 3);
+        assert!(!delegate_framed(&short));
+        let body_copy = peer.replace("Please check CI.", notice);
+        assert!(!pointer(&body_copy, "read-command")
+            .unwrap()
+            .contains(notice));
     }
 
     // A teammate's message the Claude plugin starts as a user turn carries

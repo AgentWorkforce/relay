@@ -43,6 +43,7 @@ pub mod channel_text;
 pub mod final_answer;
 mod inbox_watch;
 mod integration_routing;
+mod native_settlement;
 mod person_alert;
 pub mod policy;
 mod recheck;
@@ -238,6 +239,20 @@ impl DeliveryState {
     }
 }
 
+impl Core {
+    /// A peer inbox handoff that the provider already accepted must stay on
+    /// that route when a retry checks for its final turn. Native input is
+    /// selected separately and durably before it can be handed over.
+    pub(crate) fn peer_handoff_selected(&self, delivery: &Delivery) -> bool {
+        self.delivery
+            .lock()
+            .unwrap()
+            .retries
+            .get(&delivery.id)
+            .is_some_and(|retry| retry.handed_over)
+    }
+}
+
 /// What a direct message waits behind.
 pub(crate) const BEHIND_EARLIER: &str =
     "Waiting — behind an earlier message to this session that has not gone in yet";
@@ -387,10 +402,21 @@ impl Line {
     }
 }
 
+/// Lock attempt observed by retry-ordering regressions.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetryCheckpoint {
+    AcceptanceAgent,
+    AcceptanceWorkspace,
+    RefusalAgent,
+    RefusalWorkspace,
+}
+
 /// The delivery runtime's memory. Nothing here needs to survive a
 /// restart: what must is in the store.
 #[derive(Default)]
 pub struct DeliveryState {
+    pub(crate) devin_offers: crate::relay::devin::pending::Offers,
     pub(crate) codex_mobile: crate::relay::codex_mobile::Manager,
     pub(crate) native_continuation_capabilities: crate::relay::native_continuation::Capabilities,
     lines: HashMap<String, Line>,
@@ -435,6 +461,9 @@ pub struct DeliveryState {
     /// its pin save, while both hold the delivery lock.
     #[cfg(test)]
     between_check_and_pin: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    pub(crate) retry_checkpoint:
+        Option<(String, RetryCheckpoint, std::sync::Arc<tokio::sync::Notify>)>,
     /// Terminal Claude Code sessions holding relay messages not yet seen
     /// read, by agent name (`inbox_watch`).
     inbox: inbox_watch::Inboxes,
@@ -1166,6 +1195,7 @@ impl Core {
         };
         let queue_error = {
             let mut state = self.delivery.lock().unwrap();
+            state.devin_offers.forget_agent(name);
             state.queue_errors.remove(name);
             state.integration_retries.remove(name);
             state.retries.retain(|_, retry| retry.agent != name);
@@ -1302,6 +1332,17 @@ impl Core {
         }
     }
 
+    /// The recorded route for one parent `agent` may answer (relay#2331).
+    pub fn reply_route(
+        &self,
+        agent: &str,
+        parent: &str,
+    ) -> Option<crate::relay::store::ReplyRoute> {
+        let (registration, _) = self.agent_credential(agent)?;
+        self.store
+            .read(|s| s.reply_route(&s.reply_owner(&registration).agent_id, parent))
+    }
+
     /// Whether the session sent `delivery` itself, as its name or its alias.
     fn sent_by_itself(&self, delivery: &Delivery, registration: &Registration) -> bool {
         let Some(sender) = delivery.sender.as_deref() else {
@@ -1339,11 +1380,41 @@ impl Core {
             return None;
         }
         let held_before_read = self.claude_delivery.held_ids_for_agent(name);
+        let native_before_read = self.store.read(|store| {
+            store
+                .owner_input_intents
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .filter(|pin| {
+                    pin.recipient_id == registration.agent_id
+                        && pin.base_url == registration.base_url
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        let unsaved_before_read: Vec<_> = self
+            .owner_input_unsaved
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(base, recipient, _)| {
+                base == &registration.base_url && recipient == &registration.agent_id
+            })
+            .cloned()
+            .collect();
+        let native_fences_before_read = self.native_fence_snapshot(&registration);
         let started = Instant::now();
-        let result = client::deliveries(&registration.base_url, &token).await;
+        let result =
+            client::deliveries_up_to(&registration.base_url, &token, client::QUEUE_PAGE).await;
         self.observe_relaycast_result(&workspace, &result);
         match result {
-            Ok(deliveries) => {
+            Ok(page) => {
+                let complete_ids = page.complete_ids(client::QUEUE_PAGE);
+                let complete_order = page.complete_order(client::QUEUE_PAGE);
+                let full = !complete_order;
+                let raw_ids = page.raw_ids;
+                let deliveries = page.items;
                 self.credit_queue_read_if_current(
                     &registration,
                     &token,
@@ -1353,11 +1424,13 @@ impl Core {
                 );
                 self.set_queue_error(name, None);
                 // What left the queue (settled, expired) is not tried again.
-                let queued: HashSet<&str> = deliveries.iter().map(|d| d.id.as_str()).collect();
-                match self
-                    .claude_delivery
-                    .reconcile_queue(&held_before_read, &queued)
-                {
+                let queued: HashSet<&str> = raw_ids.iter().map(String::as_str).collect();
+                match if complete_ids {
+                    self.claude_delivery
+                        .reconcile_queue(&held_before_read, &queued)
+                } else {
+                    Ok(false)
+                } {
                     Ok(true) => self.hub.invalidated(Listing::Activity),
                     Ok(false) => {}
                     Err(error) => self.set_queue_error(
@@ -1367,13 +1440,33 @@ impl Core {
                         )),
                     ),
                 }
-                let full = deliveries.len() >= client::QUEUE_PAGE as usize;
-                self.keep_queued(name, &queued, !full);
-                self.handle_pending(&deliveries, &registration).await;
-                return Some(QueueRead {
-                    ids: deliveries.into_iter().map(|d| d.id).collect(),
-                    full,
-                });
+                if complete_ids {
+                    self.reconcile_native_fences(&native_fences_before_read, &queued);
+                    // Release failed-save retry fences only for pre-read
+                    // selections confirmed absent by this complete snapshot.
+                    let mut unsaved = self.owner_input_unsaved.lock().unwrap();
+                    for key in unsaved_before_read {
+                        if !queued.contains(key.2.as_str()) {
+                            unsaved.remove(&key);
+                        }
+                    }
+                    drop(unsaved);
+                    // A complete authenticated snapshot confirms these
+                    // pre-existing pending deliveries have settled/expired.
+                    // Never infer retirement from a truncated queue page or
+                    // a pin created while this read was in flight.
+                    let retired: Vec<_> = native_before_read
+                        .into_iter()
+                        .filter(|pin| !queued.contains(pin.delivery_id.as_str()))
+                        .collect();
+                    let _ = self
+                        .store
+                        .update(|store| store.retire_owner_inputs(&retired));
+                }
+                self.keep_queued(name, &queued, complete_ids);
+                self.handle_pending(&deliveries, &registration, complete_order)
+                    .await;
+                return Some(QueueRead { ids: raw_ids, full });
             }
             // A gate agent's token expired or was revoked: it registers
             // again, once, and its queue is read with the new token.
@@ -1461,6 +1554,14 @@ impl Core {
         // Consent belongs to the active desktop workspace, not to whichever
         // registration credential happened to read this delivery.
         let _ = self.scope_claude_delivery();
+        if self
+            .native_settlement_reservation(registration, &delivery.id)
+            .is_some_and(|attempt| !attempt.ready_to_submit)
+        {
+            // The independent settlement lane owns this attempt even if
+            // Relaycast still offers the row in its active queue.
+            return;
+        }
         let (handled, in_doubt, refused) = self.store.read(|s| {
             (
                 s.was_handled(&delivery.id),
@@ -1625,7 +1726,7 @@ impl Core {
         // A delegate's owner approval, attested by Cloud and verified here,
         // puts the delegate line under a peer's attribution
         // (`relay::delegation`), before the hand-over and so before the
-        // acknowledgement. Any failure leaves it a peer's message.
+        // acknowledgement. In public staging an unverified approval gets a notice.
         let text = match source {
             // Every relayed source but the verified owner's own message: the
             // spawning agent's or a leader's frame keeps its line, and the
@@ -1639,6 +1740,10 @@ impl Core {
                 self.with_delegation(registration, delivery, token, text)
                     .await
             }
+            _ if delivery.has_owner_approval => crate::relay::delegation::approval_failure_notice(
+                text,
+                crate::relay::delegation::VerificationFailure::UnsupportedSource,
+            ),
             _ => text,
         };
         let terminal = via_integration
@@ -1691,9 +1796,11 @@ impl Core {
                 // injection is on disk; otherwise the next pass retries the
                 // save and the acknowledgement, never the injection.
                 if recorded.is_ok() {
-                    let _ = self
-                        .relaycast_ack(&workspace, base, token, &delivery.id)
-                        .await;
+                    if !self.has_pending_native_settlement(registration, &delivery.id) {
+                        let _ = self
+                            .relaycast_ack(&workspace, base, token, &delivery.id)
+                            .await;
+                    }
                     clean_terminal(self, registration, terminal);
                     self.claude_delivery.finish(&delivery.id);
                 }
@@ -1717,7 +1824,9 @@ impl Core {
                     record_reply(store, delivery, registration, manual, &prefix);
                     mark_terminal(store, registration, terminal.as_ref());
                 });
-                if recorded.is_ok() {
+                if recorded.is_ok()
+                    && !self.has_pending_native_settlement(registration, &delivery.id)
+                {
                     let _ = self
                         .relaycast_fail(
                             &workspace,
@@ -1777,6 +1886,12 @@ impl Core {
                 );
             }
             InjectOutcome::Refused(reason) => {
+                if self
+                    .native_settlement_reservation(registration, &delivery.id)
+                    .is_some_and(|attempt| !attempt.ready_to_submit)
+                {
+                    return;
+                }
                 self.revoke_reply_parent(registration, &delivery.message_id);
                 self.settled(&delivery.id);
                 // A terminal event is not disposable even when its text cannot
@@ -2040,7 +2155,7 @@ impl Core {
                 .unwrap_or_else(|| "refused by the session, not resent".into())
         });
         if self
-            .relaycast_fail(
+            .try_relaycast_fail(
                 &workspace,
                 &registration.base_url,
                 token,
@@ -2055,6 +2170,45 @@ impl Core {
         } else {
             false
         }
+    }
+
+    async fn retry_terminal_settlements(&self) {
+        self.retry_refused_settlements().await;
+        self.retry_native_settlements().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reached_retry_checkpoint(&self, id: &str, stage: RetryCheckpoint) {
+        let notify = {
+            let mut state = self.delivery.lock().unwrap();
+            if state
+                .retry_checkpoint
+                .as_ref()
+                .is_some_and(|(target, expected, _)| target == id && *expected == stage)
+            {
+                state.retry_checkpoint.take().map(|(_, _, notify)| notify)
+            } else {
+                None
+            }
+        };
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn handle_native_fixture(
+        self: &Arc<Self>,
+        delivery: &Delivery,
+        registration: &Registration,
+    ) {
+        self.handle(delivery, registration, true).await;
+        self.retry_native_settlements().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn drain_native_fixture(self: &Arc<Self>, registration: &Registration) {
+        self.drain(&registration.name).await;
     }
 
     /// Retry terminal refusals even for absent/archived registrations. Never
@@ -2087,7 +2241,11 @@ impl Core {
                 continue;
             };
             let lock = self.agent_locks.get(&registration.name);
-            let _delivering = lock.lock().await;
+            #[cfg(test)]
+            self.reached_retry_checkpoint(&pending.delivery_id, RetryCheckpoint::RefusalAgent);
+            let Ok(_delivering) = lock.try_lock() else {
+                continue;
+            };
             if self.store.read(|s| {
                 s.pending_refusal_settlements
                     .as_deref()
@@ -2137,8 +2295,13 @@ impl Core {
         self.poll_registration_queues(&present);
         let mut heartbeats: BoxFuture<'_, ()> =
             Box::pin(self.poll_registration_heartbeats(present.clone()));
-        let mut refusals: BoxFuture<'_, ()> = Box::pin(self.retry_refused_settlements());
+        let mut refusals: BoxFuture<'_, ()> = Box::pin(self.retry_terminal_settlements());
         let mut refusals_finished = false;
+        // Independent from refusal/acceptance passes: one slow consume
+        // backlog must not hold their next pass. Never cancel an in-flight
+        // evidence write merely because the other lanes finished.
+        let mut consumptions: BoxFuture<'_, ()> = Box::pin(self.retry_native_consumptions());
+        let mut consumptions_finished = false;
         let cadence = self.config.delivery_timing.fast_poll;
         let mut polls = tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
         polls.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2151,19 +2314,23 @@ impl Core {
             tokio::select! {
                 _ = &mut heartbeats, if !heartbeat_finished => {
                     heartbeat_finished = true;
-                    if !connect_polling && refusals_finished {
+                    if !connect_polling && refusals_finished && consumptions_finished {
                         break;
                     }
                 },
                 _ = &mut connect_poll, if connect_polling => {
                     connect_polling = false;
-                    if heartbeat_finished && refusals_finished {
+                    if heartbeat_finished && refusals_finished && consumptions_finished {
                         break;
                     }
                 },
                 _ = &mut refusals, if !refusals_finished => {
                     refusals_finished = true;
-                    if heartbeat_finished && !connect_polling { break; }
+                    if heartbeat_finished && !connect_polling && consumptions_finished { break; }
+                },
+                _ = &mut consumptions, if !consumptions_finished => {
+                    consumptions_finished = true;
+                    if heartbeat_finished && !connect_polling && refusals_finished { break; }
                 },
                 _ = polls.tick() => {
                     let present = self.present_registrations();
@@ -2176,14 +2343,18 @@ impl Core {
                         heartbeat_finished = false;
                     }
                     if refusals_finished {
-                        refusals = Box::pin(self.retry_refused_settlements());
+                        refusals = Box::pin(self.retry_terminal_settlements());
                         refusals_finished = false;
+                    }
+                    if consumptions_finished {
+                        consumptions = Box::pin(self.retry_native_consumptions());
+                        consumptions_finished = false;
                     }
                     // Keep one Connect pass in flight without suspending
                     // heartbeats or agent queues on a slow inbox. Retain
                     // its per-Connect lock, and finish any settlement pass
                     // before leaving rather than canceling it midway.
-                    if !connect_polling && !(heartbeat_finished && refusals_finished) {
+                    if !connect_polling && !(heartbeat_finished && refusals_finished && consumptions_finished) {
                         connect_poll = Box::pin(self.poll_connects());
                         connect_polling = true;
                     }

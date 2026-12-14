@@ -314,6 +314,15 @@ fn socket_peer_matches(_binding: &Binding) -> bool {
 
 pub trait AcpTransport: Send + Sync {
     fn prompt(&self, binding: &Binding, text: &str, timeout: Duration) -> Outcome;
+    fn prompt_checked(
+        &self,
+        _binding: &Binding,
+        _text: &str,
+        _timeout: Duration,
+        _admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Outcome {
+        Outcome::Refused(Failure::UnsupportedRoute)
+    }
 }
 
 pub struct GrokAdapter {
@@ -348,17 +357,34 @@ impl Adapter for GrokAdapter {
     }
 
     fn inject(&self, request: &Request<'_>, _command_id: &str) -> Outcome {
-        if request.binding.provider != Provider::Grok
-            || request.binding.transport != Transport::Acp
-            || request.binding.workspace_id != self.workspace_id
-            || request.binding.owner_id != self.owner_id
-            || request.binding.owner_uid != self.owner_uid
-            || !self.authority.verify(request.binding)
-        {
+        if !self.binding_is_current(request.binding) {
             return Outcome::Refused(Failure::IdentityMismatch);
         }
         self.transport
             .prompt(request.binding, request.text, request.timeout)
+    }
+    fn inject_checked(
+        &self,
+        request: &Request<'_>,
+        _command_id: &str,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Outcome {
+        if !self.binding_is_current(request.binding) {
+            return Outcome::Refused(Failure::IdentityMismatch);
+        }
+        self.transport
+            .prompt_checked(request.binding, request.text, request.timeout, admit)
+    }
+}
+
+impl GrokAdapter {
+    fn binding_is_current(&self, binding: &Binding) -> bool {
+        binding.provider == Provider::Grok
+            && binding.transport == Transport::Acp
+            && binding.workspace_id == self.workspace_id
+            && binding.owner_id == self.owner_id
+            && binding.owner_uid == self.owner_uid
+            && self.authority.verify(binding)
     }
 }
 
@@ -854,6 +880,15 @@ impl Drop for ChildGuard {
 
 impl AcpTransport for SystemAcpTransport {
     fn prompt(&self, binding: &Binding, text: &str, timeout: Duration) -> Outcome {
+        self.prompt_checked(binding, text, timeout, &|| true)
+    }
+    fn prompt_checked(
+        &self,
+        binding: &Binding,
+        text: &str,
+        timeout: Duration,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Outcome {
         if !self.authority.verify(binding) {
             return Outcome::Refused(Failure::IdentityMismatch);
         }
@@ -877,7 +912,13 @@ impl AcpTransport for SystemAcpTransport {
         if !self.authority.verify(binding) {
             return Outcome::Refused(Failure::IdentityMismatch);
         }
-        client.prompt(&binding.session_id, &binding.model_id, text, deadline)
+        client.prompt_checked(
+            &binding.session_id,
+            &binding.model_id,
+            text,
+            deadline,
+            admit,
+        )
     }
 }
 
@@ -890,6 +931,16 @@ impl LeaderClient {
         model: &str,
         text: &str,
         deadline: Instant,
+    ) -> Outcome {
+        self.prompt_checked(session, model, text, deadline, &|| true)
+    }
+    pub(crate) fn prompt_checked(
+        &mut self,
+        session: &str,
+        model: &str,
+        text: &str,
+        deadline: Instant,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> Outcome {
         // Prompts the leader already holds for this session cannot be ours.
         let mut known_before_send = HashSet::new();
@@ -905,6 +956,18 @@ impl LeaderClient {
             return Outcome::Retry(Failure::EndpointUnavailable);
         };
         let params = json!({"sessionId": session, "prompt": [{"type":"text","text":text}]});
+        if let Err(outcome) = admit.check() {
+            return match outcome {
+                crate::relay::inject::InjectOutcome::Waiting(_)
+                | crate::relay::inject::InjectOutcome::WaitingForTurn(_) => {
+                    Outcome::Waiting(Failure::AuthenticationUnavailable)
+                }
+                crate::relay::inject::InjectOutcome::Retry(_) => {
+                    Outcome::Retry(Failure::AuthenticationUnavailable)
+                }
+                _ => Outcome::Refused(Failure::IdentityMismatch),
+            };
+        }
         if !write_request(&mut self.stdin, &prompt_rpc_id, "session/prompt", params) {
             return Outcome::InDoubt(Failure::PriorAttemptUncertain);
         }

@@ -155,6 +155,7 @@ fn real_grok_owned_adapter_initial_followup_idempotency_and_cleanup() {
         message_id: &message_id,
         text: &followup,
         native: false,
+        codex_full_access_cwd: None,
     };
     assert!(
         matches!(

@@ -7,6 +7,8 @@
 /// out of the sandbox-rule enumeration (`session_cli::ALLOWED_SUBCOMMANDS`
 /// and the probe's `codex_rules_reach_only_their_own_routes`).
 pub const SESSION_ROUTES: &[(&str, &str)] = &[
+    ("GET", "/connect/ready"),
+    ("GET", "/connect/local-state"),
     ("POST", "/connect/join"),
     ("POST", "/connect/send"),
     ("GET", "/connect/status"),
@@ -15,6 +17,7 @@ pub const SESSION_ROUTES: &[(&str, &str)] = &[
     ("GET", "/agents"),
     ("POST", "/attachments/fetch"),
     ("GET", "/messages"),
+    ("POST", "/messages/consume"),
     ("POST", "/send"),
     ("POST", "/delegation/redeem"),
     ("POST", "/delegation/withdraw"),
@@ -28,7 +31,9 @@ pub const SESSION_ROUTES: &[(&str, &str)] = &[
     ("POST", "/codex/stop-hook"),
     ("POST", "/copilot/hook"),
     ("POST", "/copilot/mcp"),
+    ("POST", "/devin/acp"),
     ("POST", "/antigravity/hook"),
+    ("POST", "/antigravity/wake"),
     ("POST", "/turn-end/take"),
     ("POST", "/turn-end/shown"),
     ("POST", "/claude/attestation"),

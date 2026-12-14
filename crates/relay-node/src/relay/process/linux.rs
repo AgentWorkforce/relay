@@ -8,6 +8,28 @@ fn proc(pid: i32) -> PathBuf {
     PathBuf::from(format!("/proc/{pid}"))
 }
 
+#[cfg(test)]
+mod native_read_helper_tests {
+    use super::*;
+
+    #[test]
+    fn native_read_helper_requires_the_actual_running_core_image_without_enabling_other_hooks() {
+        let table = SystemProcesses::default();
+        let pid = std::process::id() as i32;
+        let own = std::env::current_exe().unwrap();
+        assert!(table.is_trusted_native_read_helper(pid, &own));
+        let other = tempfile::NamedTempFile::new().unwrap();
+        assert!(!table.is_trusted_native_read_helper(pid, other.path()));
+        assert!(!table.is_trusted_native_read_helper(-1, &own));
+        // Copilot trust did not gain a Linux proof; the Antigravity hook
+        // helper's is the same running-image proof.
+        assert!(!table.is_trusted_relay_helper(pid, &own));
+        assert!(table.is_trusted_antigravity_helper(pid, &own));
+        assert!(!table.is_trusted_antigravity_helper(pid, other.path()));
+        assert!(!table.is_trusted_antigravity_helper(-1, &own));
+    }
+}
+
 /// The fields of `/proc/<pid>/stat` after the command name, which may
 /// itself contain spaces and parentheses.
 pub fn stat_fields(stat: &str) -> Vec<&str> {
@@ -58,6 +80,40 @@ impl ProcessTable for SystemProcesses {
 
     fn executable(&self, pid: i32) -> Option<PathBuf> {
         fs::canonicalize(proc(pid).join("exe")).ok()
+    }
+
+    fn is_trusted_native_read_helper(&self, pid: i32, executable: &Path) -> bool {
+        runs_this_core(pid, executable)
+    }
+
+    fn is_trusted_antigravity_helper(&self, pid: i32, executable: &Path) -> bool {
+        runs_this_core(pid, executable)
+    }
+
+    fn is_trusted_antigravity(&self, pid: i32, executable: &Path) -> bool {
+        let uid = crate::relay::peer::current_uid();
+        in_antigravity_install(executable)
+            && fs::metadata(executable).is_ok_and(|m| {
+                m.is_file() && (m.uid() == 0 || m.uid() == uid) && m.mode() & 0o022 == 0
+            })
+            && runs_image(pid, executable)
+    }
+
+    fn is_trusted_antigravity_cli(&self, pid: i32, executable: &Path) -> bool {
+        let uid = crate::relay::peer::current_uid();
+        agy_location_trusted(executable, crate::relay::paths::home().ok())
+            && fs::metadata(executable).is_ok_and(|m| {
+                m.is_file() && (m.uid() == 0 || m.uid() == uid) && m.mode() & 0o022 == 0
+            })
+            && runs_image(pid, executable)
+    }
+
+    fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
+        let uid = crate::relay::peer::current_uid();
+        bundle == Path::new(ANTIGRAVITY_INSTALL)
+            && fs::symlink_metadata(bundle).is_ok_and(|m| {
+                m.is_dir() && (m.uid() == 0 || m.uid() == uid) && m.mode() & 0o022 == 0
+            })
     }
 
     fn is_trusted_codex(&self, executable: &Path) -> bool {
@@ -210,6 +266,84 @@ impl ProcessTable for SystemProcesses {
     fn start_clock(&self) -> StartClock {
         StartClock::Ticks
     }
+}
+
+/// Whether `pid`'s running image is the file at `executable`: the inode
+/// the kernel runs, not argv[0] or a pathname readlink returns (which may
+/// have been replaced since exec).
+fn runs_image(pid: i32, executable: &Path) -> bool {
+    match (
+        fs::metadata(proc(pid).join("exe")),
+        fs::metadata(executable),
+    ) {
+        (Ok(running), Ok(file)) => running.dev() == file.dev() && running.ino() == file.ino(),
+        _ => false,
+    }
+}
+
+/// Whether `pid` runs this core's own image, which is also the file at
+/// `executable`.
+fn runs_this_core(pid: i32, executable: &Path) -> bool {
+    runs_image(pid, executable) && runs_image(std::process::id() as i32, executable)
+}
+
+/// Where Google's Antigravity `.deb` installs: `/opt/Antigravity`, with the
+/// app at `antigravity` and its runtime at `resources/bin/language_server`.
+/// No other Linux package is published; an AppImage's mount is not
+/// trusted, since its layout has not been verified.
+const ANTIGRAVITY_INSTALL: &str = "/opt/Antigravity";
+
+/// Where Google's CLI installer (`antigravity.google/cli/install.sh`) puts
+/// `agy` by default, `~/.local/bin/agy`, or a system `bin` folder a package
+/// or an administrator would use. Linux has no code signature to prove the
+/// binary's origin, so a copy in any other folder (including one the
+/// installer's `--dir` chose) is not trusted. As for Codex and Cursor, a
+/// program already running as this user, which could replace the file, is
+/// outside this proof's threat model.
+pub fn in_agy_install(executable: &Path, home: Option<&Path>) -> bool {
+    if executable
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    executable == Path::new("/usr/bin/agy")
+        || executable == Path::new("/usr/local/bin/agy")
+        || home.is_some_and(|home| executable == home.join(".local/bin/agy"))
+}
+
+/// [`in_agy_install`], or one of its approved files named through its
+/// folder resolved: the running image's path is always fully resolved, so
+/// when `~/.local/bin` (or the home folder, or a system bin folder) is a
+/// symlink, the installed `agy` runs under the folder's target. Only the
+/// approved folders are resolved, never the file, so a symlinked `agy`
+/// pointing elsewhere still does not count.
+fn agy_location_trusted(executable: &Path, home: Option<PathBuf>) -> bool {
+    if in_agy_install(executable, home.as_deref()) {
+        return true;
+    }
+    if executable
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    [
+        Some(PathBuf::from("/usr/bin")),
+        Some(PathBuf::from("/usr/local/bin")),
+        home.map(|home| home.join(".local/bin")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|folder| fs::canonicalize(folder).ok())
+    .any(|folder| executable == folder.join("agy"))
+}
+
+pub fn in_antigravity_install(executable: &Path) -> bool {
+    executable.starts_with(ANTIGRAVITY_INSTALL)
+        && executable
+            .components()
+            .all(|part| !matches!(part, std::path::Component::ParentDir))
 }
 
 /// Where Cursor's Linux packages put it: the `.deb`/`.rpm` and snap roots,
@@ -378,6 +512,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn agy_is_trusted_only_where_its_installer_or_a_system_bin_puts_it() {
+        let home = Path::new("/home/me");
+        assert!(in_agy_install(
+            Path::new("/home/me/.local/bin/agy"),
+            Some(home)
+        ));
+        assert!(in_agy_install(Path::new("/usr/local/bin/agy"), None));
+        assert!(in_agy_install(Path::new("/usr/bin/agy"), None));
+        for path in [
+            "/home/me/.local/bin/agy-copy",
+            "/home/me/project/agy",
+            "/home/me/.local/bin/../bin/agy",
+            "/tmp/agy",
+            "/home/other/.local/bin/agy",
+        ] {
+            assert!(!in_agy_install(Path::new(path), Some(home)), "{path}");
+        }
+        let root = tempfile::tempdir().unwrap();
+        let real = fs::canonicalize(root.path()).unwrap().join("real");
+        fs::create_dir_all(real.join(".local/bin")).unwrap();
+        let link = root.path().join("home-link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(agy_location_trusted(
+            &real.join(".local/bin/agy"),
+            Some(link)
+        ));
+
+        // `~/.local/bin` itself linked elsewhere: the installed `agy` runs
+        // under the link's target.
+        let home = fs::canonicalize(root.path()).unwrap().join("linked-bin");
+        let tools = home.join("tools/bin");
+        fs::create_dir_all(&tools).unwrap();
+        fs::create_dir_all(home.join(".local")).unwrap();
+        std::os::unix::fs::symlink(&tools, home.join(".local/bin")).unwrap();
+        assert!(agy_location_trusted(&tools.join("agy"), Some(home.clone())));
+        // Only the approved folder is resolved: any other file in the
+        // target, or a path with `..`, still does not count.
+        assert!(!agy_location_trusted(
+            &tools.join("agy-copy"),
+            Some(home.clone())
+        ));
+        assert!(!agy_location_trusted(&tools.join("../bin/agy"), Some(home)));
+    }
+
+    #[test]
     fn a_home_or_codex_home_reached_through_a_symlink_still_matches() {
         let root = tempfile::tempdir().unwrap();
         let real = fs::canonicalize(root.path()).unwrap().join("real");
@@ -433,6 +612,30 @@ mod tests {
         let stray = other.join("codex");
         fs::write(&stray, "").unwrap();
         assert!(!codex_location_trusted(&stray, Some(home), None));
+    }
+
+    #[test]
+    fn antigravity_is_trusted_only_in_its_deb_install_folder() {
+        for trusted in [
+            "/opt/Antigravity/antigravity",
+            "/opt/Antigravity/resources/bin/language_server",
+        ] {
+            assert!(in_antigravity_install(Path::new(trusted)), "{trusted}");
+        }
+        for untrusted in [
+            "/opt/antigravity/antigravity",
+            "/opt/AntigravityX/antigravity",
+            "/opt/Antigravity/../tmp/language_server",
+            "/tmp/.mount_AntigrXYZ/resources/bin/language_server",
+            "/home/me/Antigravity/antigravity",
+        ] {
+            assert!(!in_antigravity_install(Path::new(untrusted)), "{untrusted}");
+        }
+        // A file this process can write is never a trusted install.
+        let table = SystemProcesses::default();
+        let me = std::process::id() as i32;
+        assert!(!table.is_trusted_antigravity(me, &std::env::current_exe().unwrap()));
+        assert!(!table.is_trusted_antigravity_bundle(Path::new("/opt/AntigravityX")));
     }
 
     #[test]

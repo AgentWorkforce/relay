@@ -24,6 +24,45 @@ pub struct CloudAccount {
     pub user_id: Option<String>,
 }
 
+/// Exact message/session binding for a server-verified owner-operated bot.
+/// This is an internal account-adapter seam, never a wire input accepted
+/// from an agent. The adapter must obtain it from authenticated platform
+/// state, not names, provider metadata, roster descriptions or message text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerInputBinding {
+    pub workspace_id: String,
+    pub owner_user_id: String,
+    pub sender_agent_id: String,
+    pub recipient_agent_id: String,
+    pub session_id: String,
+    pub message_id: String,
+}
+
+/// A short-lived positive platform verdict for exactly `binding`.
+/// No approval, permission answer or publishing entitlement is granted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerInputAttestation {
+    pub binding: OwnerInputBinding,
+    pub expires_at_ms: i64,
+}
+
+/// An authenticated platform verdict for one exact owner-input binding.
+/// Transport, decoding and validation failures are never a negative verdict.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnerInputVerdict {
+    Verified(OwnerInputAttestation),
+    /// The platform proved there is no current or historical owner-bot root.
+    NotOwner,
+    /// The platform rejected this message/binding or its owner-root eligibility.
+    Refused,
+    /// A verdict could not be established. Retry without submitting input.
+    Unavailable,
+    /// This account adapter deliberately implements no bot classification.
+    /// Fresh messages retain legacy peer handling; a prior native selection
+    /// still waits. Never use this for a failed or malformed lookup.
+    Unsupported,
+}
+
 /// The attached install's person and workspace, whom session agents are
 /// registered for. Relaycast credits an agent's messages to
 /// `cloud_user_id`; `owner_hash` groups agents under people on the roster.
@@ -79,6 +118,9 @@ pub enum CloudError {
     },
     /// Cloud could not be reached, or answered with something unreadable.
     Unreachable,
+    /// Cloudflare Access in front of the site turned the request away; the
+    /// message says what to set ([`crate::relay::cf_access`]).
+    AccessBlocked(String),
     /// The workspace is gate-only (a 403 whose error is `gate_only`): the
     /// call is not made there, and agents and the person message through
     /// relaygate instead. `relaygate_url` is the gate the answer named
@@ -102,6 +144,7 @@ impl std::fmt::Display for CloudError {
                 )
             }
             CloudError::Unreachable => f.write_str("Agent Relay could not be reached."),
+            CloudError::AccessBlocked(message) => f.write_str(message),
             CloudError::GateOnly { .. } => {
                 f.write_str("This workspace is gate-only: messaging goes through relaygate.")
             }
@@ -111,6 +154,15 @@ impl std::fmt::Display for CloudError {
 
 impl std::error::Error for CloudError {}
 
+impl From<cloud_http::Unreachable> for CloudError {
+    fn from(error: cloud_http::Unreachable) -> CloudError {
+        match error.access_blocked() {
+            Some(message) => CloudError::AccessBlocked(message.to_string()),
+            None => CloudError::Unreachable,
+        }
+    }
+}
+
 pub trait CloudAccess: Send + Sync + 'static {
     /// The signed-in account, or `None`.
     fn account(&self) -> Option<CloudAccount>;
@@ -118,6 +170,19 @@ pub trait CloudAccess: Send + Sync + 'static {
     /// Whom session agents are registered for: the attached install's
     /// person, or `None` while no install is attached.
     fn agent_owner(&self) -> Option<AgentOwner>;
+
+    /// Attests that the stored message's immutable sender is an active
+    /// owner-operated bot subscribed by this exact owner in this workspace.
+    /// Implementations must verify the stored message and recipient/session
+    /// against the platform binding. Errors, timeout and malformed responses
+    /// are Unavailable, never NotOwner or Unsupported. Only an authenticated
+    /// negative verdict is NotOwner; an exact denial is Refused. Older account
+    /// adapters explicitly return Unsupported, preserving fresh peer handling
+    /// but never downgrading an existing native selection. No verdict grants
+    /// approval, and sender labels or caller-supplied assertions are not proof.
+    fn attest_owner_input(&self, _binding: OwnerInputBinding) -> BoxFuture<'_, OwnerInputVerdict> {
+        Box::pin(async { OwnerInputVerdict::Unsupported })
+    }
 
     /// Whether the desktop identity sync may hand this computer's agent
     /// tokens to Cloud with the session `request` would use now: not when
@@ -295,8 +360,7 @@ pub async fn api(
         body,
         timeout_for(path),
     )
-    .await
-    .map_err(|_| CloudError::Unreachable)?;
+    .await?;
     if answer.ok() {
         Ok(answer.body)
     } else {
@@ -320,8 +384,7 @@ pub async fn refresh(session: &CloudSession) -> Result<CloudSession, CloudError>
         Some(json!({ "refreshToken": refresh.expose() })),
         REQUEST_TIMEOUT,
     )
-    .await
-    .map_err(|_| CloudError::Unreachable)?;
+    .await?;
     if !answer.ok() {
         // Only a refused refresh token ends the session; a rate limit, a
         // timeout or an outage leaves it for a later try.
@@ -378,6 +441,7 @@ pub async fn whoami_with_analytics(
 ) -> Result<Identity, CloudError> {
     let url = format!("{}/auth/whoami", api_base(site_url));
     let bearer = bearer.clone();
+    let blocked_url = url.clone();
     let answer = tokio::task::spawn_blocking(move || {
         let headers = if analytics_enabled {
             vec![("X-Agent-Relay-Analytics", "enabled")]
@@ -395,7 +459,7 @@ pub async fn whoami_with_analytics(
     })
     .await
     .map_err(|_| CloudError::Unreachable)?
-    .map_err(|_| CloudError::Unreachable)?;
+    .map_err(|error| CloudError::from(cloud_http::Unreachable::from_raw(&blocked_url, error)))?;
     if !answer.ok() {
         return Err(status_error(&answer));
     }

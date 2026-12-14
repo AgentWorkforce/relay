@@ -52,7 +52,11 @@ async fn caller(core: &Core, context: &CallContext) -> Caller {
                 Caller::Person
             }
         }
-        Err(CallerMiss::Unreadable(_) | CallerMiss::Unattributed) => Caller::Session,
+        Err(
+            CallerMiss::Unreadable(_)
+            | CallerMiss::Unattributed
+            | CallerMiss::CodexHistoryUnavailable,
+        ) => Caller::Session,
         Err(CallerMiss::NotASession) => Caller::Person,
     }
 }
@@ -141,6 +145,7 @@ mod tests {
     const UNREADABLE: i32 = 4103;
     const OUTSIDE: i32 = 4104;
     const UNATTRIBUTED: i32 = 4105;
+    const CODEX_HISTORY_UNAVAILABLE: i32 = 4106;
 
     /// Callers by pid, and every pid the guard asked about.
     #[derive(Default)]
@@ -165,6 +170,9 @@ mod tests {
             }
             if pid == UNATTRIBUTED {
                 return Err(CallerMiss::Unattributed);
+            }
+            if pid == CODEX_HISTORY_UNAVAILABLE {
+                return Err(CallerMiss::CodexHistoryUnavailable);
             }
             self.sessions
                 .get(&pid)
@@ -285,6 +293,16 @@ mod tests {
         admit_person_send(&core, &from(Some(OUTSIDE)))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_codex_history_never_grants_the_persons_authority() {
+        let home = tempfile::tempdir().unwrap();
+        let core = core(home.path(), Arc::new(Callers::default()));
+        let context = from(Some(CODEX_HISTORY_UNAVAILABLE));
+        assert_eq!(caller(&core, &context).await, Caller::Session);
+        assert!(admit_person_send(&core, &context).await.is_err());
+        assert!(admit_person_control(&core, &context).await.is_err());
     }
 
     #[tokio::test]

@@ -1,16 +1,12 @@
 //! Relay transport for a spawned Codex thread's pending app-server requests,
 //! and the machine owner's native turns.
 //!
-//! Only the verified machine owner (the signed-in person's own Relaycast
-//! identity, matched by its immutable agent id) is trusted: their direct
-//! messages start plain user turns, and every command, patch, permission and
-//! elicitation request goes to them. The spawn's requester and every other
-//! agent get `[via Agent Relay]` turns; only the requester's carry the owner
-//! line (`spawn::from_requester`), or are native turns when its native input
-//! is on (`session_text`). With **Approvals from the spawning agent** also on
-//! (`settings::requester_approvals`), the requester, and no other agent, is
-//! sent the same requests and may answer them by direct message too; the
-//! first answer counts, and each is written to the diagnostics log. With
+//! The verified machine owner's direct messages can start native user turns.
+//! Choices, forms, input and local verification are sent to the owner. For
+//! non-interactive agent spawns with a known requester, permission prompts go
+//! to that requester when the owner's approval settings allow it. Unsent
+//! prompts stay pending until they can be sent or expire. The first valid
+//! answer is recorded in the diagnostics log. With
 //! **Approvals from workspace leaders** on (`settings::leader_approvals`,
 //! off unless the machine owner turns it on), each listed workspace leader
 //! is sent the requests it may approve or deny and may approve or deny them
@@ -22,6 +18,7 @@
 //! Agent Relay Cloud attests as a `prompt_approval` of exactly that request
 //! may approve or deny it too (`Approver::Delegate`, `delegate`).
 
+use super::wire::ApprovalProfile;
 use crate::relay::claude_delivery_policy::Decision as ClaudeConsent;
 use crate::relay::client;
 use crate::relay::codex::app_server::drive::{self, Notice, ReplyResult};
@@ -41,6 +38,19 @@ use std::time::{Duration, Instant};
 pub(crate) mod claude;
 mod delegate;
 pub(crate) use delegate::DelegateApprover;
+
+/// The known requester of a session still assigned to an agent profile.
+fn permission_requester(registration: &Registration) -> Option<&SpawnRequester> {
+    let spawn = registration.spawn.as_ref()?;
+    if spawn.taken_over_at.is_some() || spawn.approval_profile == Some(ApprovalProfile::Interactive)
+    {
+        return None;
+    }
+    spawn
+        .requester
+        .as_ref()
+        .filter(|requester| !requester.agent_id.is_empty())
+}
 
 fn watching() -> MutexGuard<'static, HashSet<String>> {
     static WATCHING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -268,16 +278,10 @@ pub(crate) fn approval_text_with(
     } else if notice.options.is_empty() {
         format!("Reply `deny {reference}` within 15 minutes. This question cannot be approved through a Relay DM because it requires input or local verification.")
     } else {
-        match requester {
-            Some(name) => format!(
-                "Options: {}. Only the signed-in machine owner may reply `choose {reference} <number>`; the owner or @{name} may reply `deny {reference}` within 15 minutes.",
-                notice.options.join(", ")
-            ),
-            None => format!(
-                "Options: {}. Reply `choose {reference} <number>` or `deny {reference}` within 15 minutes.",
-                notice.options.join(", ")
-            ),
-        }
+        format!(
+            "Options: {}. Reply `choose {reference} <number>` or `deny {reference}` within 15 minutes.",
+            notice.options.join(", ")
+        )
     };
     format!(
         "[Codex approval {reference} for @{agent}]\nStatus: `waiting_for_approval`. Unanswered requests expire as an explicit denial after 15 minutes.\n{}\n{response} {}",
@@ -398,12 +402,9 @@ impl Core {
         });
     }
 
-    /// Sends `notice` to the verified owner and, when they may answer, the
-    /// spawning agent; with approvals from workspace leaders on, it goes to
-    /// the listed leaders too (`notify_leaders`), once, apart from the
-    /// others. Only the owner's or the requester's copy marks it forwarded:
-    /// with neither it is tried again each tick (the leaders' copies are
-    /// not) until the request expires to a refusal.
+    /// Routes `notice` using `send_approval` and schedules any eligible
+    /// leader or delegate copies. Until the main copy is delivered, the
+    /// watcher retries it on each tick until the request expires.
     pub(crate) async fn forward_to_owner(
         &self,
         registration: &Registration,
@@ -415,7 +416,10 @@ impl Core {
         if self.escalate_codex_question(registration, notice).await {
             return;
         }
-        let requester = self.approving_requester(registration);
+        let requester = notice
+            .approvable
+            .then(|| self.approving_requester(registration))
+            .flatten();
         let text = self.approval_plan(
             registration,
             token,
@@ -431,7 +435,14 @@ impl Core {
             },
         );
         if self
-            .send_approval(registration, token, &notice.reference, &text, requester)
+            .send_approval(
+                registration,
+                token,
+                &notice.reference,
+                &text,
+                requester,
+                notice.approvable,
+            )
             .await
         {
             drive::mark_forwarded(&notice.reference);
@@ -486,9 +497,10 @@ impl Core {
         planned
     }
 
-    /// Sends an approval DM about `reference` to the verified owner and to
-    /// `requester`. True once someone may answer it and everyone it is for
-    /// has it; until then it is sent again, under the same keys.
+    /// Routes a permission prompt for an agent-spawned session to its
+    /// requester. A failed lookup or send leaves it pending for a retry
+    /// and eventual expiry. Interactive spawns, sessions without a known
+    /// requester, and requests for user input go to the verified owner.
     pub(crate) async fn send_approval(
         &self,
         registration: &Registration,
@@ -496,32 +508,31 @@ impl Core {
         reference: &str,
         text: &str,
         requester: Option<SpawnRequester>,
+        approvable: bool,
     ) -> bool {
-        let owner = self.verified_owner(registration).await;
-        // A name can be taken again: the requester's copy goes to its saved
-        // name only while Relaycast still gives it the requester's id.
-        let (requester, mut sent) = match requester {
-            None => (None, true),
-            Some(requester) => match self
+        let recipient = if approvable && permission_requester(registration).is_some() {
+            let Some(requester) = requester else {
+                return false;
+            };
+            // A name can be reused. Only send to it while Relaycast still
+            // associates it with the requester's immutable id.
+            if self
                 .holds_name(registration, &requester.name, &requester.agent_id)
                 .await
+                != Some(true)
             {
-                Some(true) => (Some(requester), true),
-                Some(false) => (None, true),
-                None => (None, false),
-            },
+                return false;
+            }
+            Some((requester.name, requester.agent_id))
+        } else {
+            self.verified_owner(registration).await
         };
-        let recipients: Vec<(String, String)> = owner
-            .into_iter()
-            .chain(requester.map(|r| (r.name, r.agent_id)))
-            .collect();
-        sent &= !recipients.is_empty();
-        for (name, id) in recipients {
-            sent &= send_approval_dm(&registration.base_url, token, reference, text, &name, &id)
-                .await
-                .is_ok();
-        }
-        sent
+        let Some((name, id)) = recipient else {
+            return false;
+        };
+        send_approval_dm(&registration.base_url, token, reference, text, &name, &id)
+            .await
+            .is_ok()
     }
 
     /// Sends `text`, the approval DM about `reference`, to each workspace
@@ -674,15 +685,37 @@ impl Core {
         peer_id: &str,
         channel: Option<&str>,
     ) -> PairConversation {
+        self.pair_conversation_checked(registration, token, peer_id, channel)
+            .await
+            .0
+    }
+
+    /// [`Self::pair_conversation_in`], also saying whether an `Unknown`
+    /// came from relaygate refusing the token (`is_gate_unauthenticated`),
+    /// which a renewal may cure, rather than an outage, which it cannot.
+    pub(crate) async fn pair_conversation_checked(
+        &self,
+        registration: &Registration,
+        token: &Secret,
+        peer_id: &str,
+        channel: Option<&str>,
+    ) -> (PairConversation, bool) {
         let carried = channel
             .and_then(|channel| channel.strip_prefix(ONE_TO_ONE_DM_CHANNEL))
             .map(|key| format!("dm_{key}"));
         let Ok(http) = sdk_gaps::http(&registration.base_url, token) else {
-            return PairConversation::Unknown;
+            return (PairConversation::Unknown, false);
         };
         let list = tokio::time::timeout(PAIR_LOOKUP_WAIT, sdk_gaps::dm_conversations(&http)).await;
-        let Ok(Ok(list)) = list else {
-            return PairConversation::Unknown;
+        let list = match list {
+            Ok(Ok(list)) => list,
+            Ok(Err(error)) => {
+                return (
+                    PairConversation::Unknown,
+                    sdk_gaps::is_gate_unauthenticated(&error),
+                )
+            }
+            Err(_) => return (PairConversation::Unknown, false),
         };
         let pair: HashSet<&str> = [registration.agent_id.as_str(), peer_id].into();
         let mut found = false;
@@ -705,13 +738,13 @@ impl Core {
                 .as_array()
                 .map_or(0, |p| p.len());
             if ids != pair || others != 2 {
-                return PairConversation::Shared;
+                return (PairConversation::Shared, false);
             }
             found = true;
         }
         match found {
-            true => PairConversation::Private,
-            false => PairConversation::Absent,
+            true => (PairConversation::Private, false),
+            false => (PairConversation::Absent, false),
         }
     }
 
@@ -841,21 +874,7 @@ impl Core {
         {
             return None;
         }
-        registration
-            .spawn
-            .as_ref()
-            .filter(|spawn| {
-                spawn.taken_over_at.is_none()
-                    && !matches!(
-                        spawn.approval_profile,
-                        Some(
-                            super::wire::ApprovalProfile::Interactive
-                                | super::wire::ApprovalProfile::FullAccess
-                        )
-                    )
-            })
-            .and_then(|spawn| spawn.requester.clone())
-            .filter(|requester| !requester.agent_id.is_empty())
+        permission_requester(registration).cloned()
     }
 
     /// Whether `reference` is one of `registration`'s open requests, and
@@ -932,7 +951,7 @@ impl Core {
     /// direct message; a workspace leader's, when leaders may answer and the
     /// reference is an open request that may be approved
     /// (`approving_leader`); or the spawning agent's when it may answer and
-    /// the reference is one of the session's open requests. A leader's or
+    /// the reference is an open request that may be approved. A leader's or
     /// requester's reply to anything else (an answered, expired or ended
     /// request, or one a leader may not answer) is an ordinary message, so a
     /// session that ended still says so.
@@ -958,7 +977,7 @@ impl Core {
             return Some(Approver::Delegate(delegate));
         }
         let requester = self.approving_requester(registration)?;
-        let open = self.open_request(registration, reference).await.is_some();
+        let open = self.open_request(registration, reference).await == Some(true);
         (open && direct_from(delivery, Some(&requester.agent_id)))
             .then_some(Approver::Requester(requester))
     }
@@ -1044,18 +1063,310 @@ impl Core {
             .is_some_and(|(_, owner_id)| direct_from(delivery, Some(&owner_id)))
     }
 
-    /// Whether `delivery` is the owner's message, which starts a plain user
-    /// turn rather than a peer-framed one.
+    /// Whether `delivery` selects owner-native input (the owner or an
+    /// account-attested owner bot), including a pinned selection on retry.
+    pub(crate) async fn owner_native_selection(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> Result<crate::relay::owner_input::NativeSelection, crate::relay::owner_input::Failure>
+    {
+        use crate::relay::owner_input::{Failure, NativeSelection};
+        if self.native_input_selected(registration, delivery) {
+            return Ok(NativeSelection::Required);
+        }
+        // Once a peer inbox route has accepted this message, a retry must
+        // observe that handoff. It cannot become native input if the app
+        // window or the mobile-continuation setting changes in the meantime.
+        if registration.target.kind == crate::relay::store::SessionKind::Codex
+            && registration.spawn.is_none()
+            && self.peer_handoff_selected(delivery)
+        {
+            return Ok(NativeSelection::Peer);
+        }
+        if !direct_from(delivery, delivery.sender_id.as_deref()) {
+            return Ok(NativeSelection::Peer);
+        }
+        // Nothing selected this delivery yet, so no native attempt can be
+        // outstanding. A session whose host owns its input has no owner
+        // route at all; keep its fresh message on the inbox route.
+        if self.owner_route_absent(registration).await {
+            return Ok(NativeSelection::Peer);
+        }
+        let pending = self.begin_native_verification(registration, delivery)?;
+        let result = self
+            .native_input_authority_checked_selected(registration, delivery, false)
+            .await;
+        match result {
+            Ok(_) => Ok(NativeSelection::Verified),
+            Err(Failure::Waiting(reason)) => {
+                self.abandon_native_verification(&pending)?;
+                Err(Failure::Waiting(reason))
+            }
+            // A definitive denial is not an ordinary-peer verdict. Keep
+            // the write-ahead selection until settlement confirms absence.
+            Err(Failure::Refused(reason)) => Err(Failure::Refused(reason)),
+            Err(Failure::NotOwner(_)) => {
+                self.abandon_native_verification(&pending)?;
+                self.store
+                    .reload()
+                    .map_err(|_| Failure::Waiting("Waiting for the latest native selections."))?;
+                if self.native_input_selected(registration, delivery) {
+                    Err(Failure::Waiting(
+                        "Waiting to reverify concurrent native selection.",
+                    ))
+                } else {
+                    Ok(NativeSelection::Peer)
+                }
+            }
+        }
+    }
+
+    /// Whether this person's session has a verified host that owns input but
+    /// no native owner route. A fresh owner message takes its peer inbox route;
+    /// a previously pinned native message never changes framing. Unknown is
+    /// never absent.
+    pub(crate) async fn owner_route_absent(&self, registration: &Registration) -> bool {
+        // An Antigravity conversation the person opened themselves (not one
+        // Relay spawned through `agy`) never has an owner route: Antigravity
+        // owns its input, and Relay reaches it only through its lifecycle
+        // hooks' inbox. Refusing would lose the owner's message for good.
+        if registration.target.kind == crate::relay::store::SessionKind::Antigravity
+            && registration.spawn.is_none()
+        {
+            return true;
+        }
+        if registration.target.kind == crate::relay::store::SessionKind::Codex
+            && registration.spawn.is_none()
+        {
+            let (directory, target) = (self.plugins.sessions.clone(), registration.target.clone());
+            return tokio::task::spawn_blocking(move || {
+                directory.codex_app_host_owns_input(&target)
+            })
+            .await
+            .ok()
+            .flatten()
+                == Some(true);
+        }
+        if registration.target.kind != crate::relay::store::SessionKind::ClaudeTerminal
+            || registration.spawn.is_some()
+        {
+            return false;
+        }
+        #[cfg(unix)]
+        if self.managed_headless_declared(registration) {
+            return false;
+        }
+        let (directory, target) = (self.plugins.sessions.clone(), registration.target.clone());
+        let host_owned =
+            tokio::task::spawn_blocking(move || directory.claude_host_owns_input(&target))
+                .await
+                .ok()
+                .flatten()
+                == Some(true);
+        // A channel declared while the probe ran still takes precedence.
+        #[cfg(unix)]
+        if host_owned && self.managed_headless_declared(registration) {
+            return false;
+        }
+        host_owned
+    }
+
+    #[cfg(test)]
     pub(crate) async fn owner_native_turn(
         &self,
         registration: &Registration,
         delivery: &Delivery,
     ) -> bool {
-        self.owner_sent(registration, delivery).await.is_some()
-            || self.mobile_owner_turn(registration, delivery).await
-            || self
-                .native_continuation_owner_turn(registration, delivery)
-                .await
+        self.owner_native_selection(registration, delivery)
+            .await
+            .is_ok_and(|selected| selected != crate::relay::owner_input::NativeSelection::Peer)
+    }
+
+    /// Sender trust is independent of the availability of a native route.
+    /// A verified sender must wait for that route, never become a peer
+    /// because its runtime is busy, unsupported or temporarily unreachable.
+    pub(crate) async fn verified_native_input(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> bool {
+        self.native_input_authority(registration, delivery)
+            .await
+            .is_some()
+    }
+
+    pub(crate) async fn native_input_authority(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> Option<crate::relay::owner_input::Authority> {
+        self.native_input_authority_checked(registration, delivery)
+            .await
+            .ok()
+    }
+
+    pub(crate) async fn native_input_authority_checked(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> Result<crate::relay::owner_input::Authority, crate::relay::owner_input::Failure> {
+        self.native_input_authority_checked_selected(
+            registration,
+            delivery,
+            self.native_input_selected(registration, delivery),
+        )
+        .await
+    }
+
+    async fn native_input_authority_checked_selected(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+        selected: bool,
+    ) -> Result<crate::relay::owner_input::Authority, crate::relay::owner_input::Failure> {
+        use crate::relay::owner_input::Failure::{NotOwner, Refused, Waiting};
+        // A fresh sender with no applicable signed-in owner may remain a
+        // peer. A previously selected delivery must never take that branch.
+        let unselected = |reason| {
+            if selected {
+                Refused(reason)
+            } else {
+                NotOwner(reason)
+            }
+        };
+        if !direct_from(delivery, delivery.sender_id.as_deref()) {
+            return Err(unselected("Native input requires an exact direct sender."));
+        }
+        let account = self
+            .plugins
+            .cloud
+            .account()
+            .filter(|account| account.user_id.as_ref().is_some_and(|id| !id.is_empty()))
+            .ok_or_else(|| unselected("Native input requires a signed-in owner."))?;
+        let generation = self.plugins.cloud.identity_sync_generation();
+        let account_current = || {
+            self.plugins.cloud.account().as_ref() == Some(&account)
+                && self.plugins.cloud.identity_sync_generation() == generation
+        };
+        let workspace = self
+            .workspace()
+            .ok_or(Waiting("Waiting for the native workspace."))?;
+        if !self.owned_in(&workspace, registration) {
+            return Err(unselected("Native input ownership or workspace changed."));
+        }
+        let owner = self
+            .person_identity(false)
+            .await
+            .map_err(|_| Waiting("Waiting for the owner's Relay identity."))?;
+        let http = sdk_gaps::workspace_http(&workspace)
+            .map_err(|_| Waiting("Waiting for workspace verification."))?;
+        let record = sdk_gaps::get_agent(&http, &owner.name)
+            .await
+            .map_err(|_| Waiting("Waiting to verify the owner's immutable identity."))?
+            .ok_or(Waiting("Waiting for the owner's immutable identity."))?;
+        let exact_owner = owner.base_url == registration.base_url
+            && record["id"].as_str() == Some(owner.agent_id.as_str());
+        if !account_current() {
+            return Err(
+                if exact_owner && direct_from(delivery, Some(&owner.agent_id)) {
+                    Refused("Native input account, owner or recipient binding changed.")
+                } else {
+                    Waiting("Waiting to reverify after the account changed.")
+                },
+            );
+        }
+        if !self.owned_here(registration) {
+            return Err(Refused("Native input ownership or workspace changed."));
+        }
+        if !exact_owner {
+            return Err(unselected(
+                "The owner's immutable identity binding changed.",
+            ));
+        }
+        let owner_id = owner.agent_id;
+        let expires_at_ms = if direct_from(delivery, Some(&owner_id)) {
+            None
+        } else {
+            let user = account.user_id.as_ref().unwrap();
+            let binding = crate::relay::cloud_session::OwnerInputBinding {
+                workspace_id: account.workspace_id.clone(),
+                owner_user_id: user.clone(),
+                sender_agent_id: delivery.sender_id.clone().unwrap_or_default(),
+                recipient_agent_id: registration.agent_id.clone(),
+                session_id: registration.target.id.clone(),
+                message_id: delivery.message_id.clone(),
+            };
+            let verdict = tokio::time::timeout(
+                super::report_back::REQUESTER_WAIT,
+                self.plugins.cloud.attest_owner_input(binding.clone()),
+            )
+            .await
+            .map_err(|_| Waiting("Waiting for the owner-bot input verdict."))?;
+            use crate::relay::cloud_session::OwnerInputVerdict;
+            // A stale negative has no standing in the new account. A valid
+            // positive still reaches the binding check and refuses the change.
+            if !account_current() && !matches!(verdict, OwnerInputVerdict::Verified(_)) {
+                return Err(Waiting("Waiting to reverify after the account changed."));
+            }
+            if !self.owned_here(registration) {
+                return Err(Refused("Native input ownership or workspace changed."));
+            }
+            let proof = match verdict {
+                OwnerInputVerdict::Verified(proof) => proof,
+                OwnerInputVerdict::NotOwner => {
+                    return Err(if selected {
+                        if self.native_input_confirmed(registration, delivery) {
+                            Waiting("Waiting to reverify the selected owner-bot input.")
+                        } else {
+                            Refused("Interrupted native input verification could not be confirmed.")
+                        }
+                    } else {
+                        NotOwner("The platform verified this is an ordinary peer.")
+                    });
+                }
+                OwnerInputVerdict::Unsupported => {
+                    return Err(if selected {
+                        if self.native_input_confirmed(registration, delivery) {
+                            Waiting(
+                                "The selected owner-bot input needs a supported account adapter.",
+                            )
+                        } else {
+                            Refused("Interrupted native input verification needs a supported account adapter.")
+                        }
+                    } else {
+                        NotOwner("This account adapter supports only ordinary peer input.")
+                    });
+                }
+                OwnerInputVerdict::Refused => {
+                    return Err(Refused(
+                        "The platform refused this exact owner-input binding.",
+                    ));
+                }
+                OwnerInputVerdict::Unavailable => {
+                    return Err(Waiting("Waiting for the owner-bot input verdict."));
+                }
+            };
+            let now = self.owner_input_now_ms();
+            if proof.binding != binding || proof.expires_at_ms > now.saturating_add(60_000) {
+                return Err(Waiting(
+                    "The owner-bot proof could not be validated; waiting to reverify.",
+                ));
+            }
+            if proof.expires_at_ms <= now {
+                return Err(Waiting("The owner-bot proof expired; waiting to reverify."));
+            }
+            Some(proof.expires_at_ms)
+        };
+        let authority = crate::relay::owner_input::Authority {
+            account,
+            generation,
+            expires_at_ms,
+            recipient: registration.clone(),
+            owner_agent_id: owner_id,
+        };
+        authority.check(self, registration)?;
+        Ok(authority)
     }
 
     /// Answers a pending request when `delivery` is the owner's (or an
@@ -1082,10 +1393,8 @@ impl Core {
         let Some(approver) = self.approver(registration, delivery, reference).await else {
             return OwnerReply::NotOne;
         };
-        // Choice replies answer a tool's input question, not a permission
-        // prompt. Only the verified machine owner may supply that input; a
-        // requester may still approve or deny where its profile permits it,
-        // and a leader only a request that may be approved.
+        // Choice replies supply tool input. Only the verified machine owner
+        // may supply it.
         if matches!(decision, ReplyDecision::Choose(_)) && !matches!(approver, Approver::Owner(_)) {
             return OwnerReply::NotOne;
         }

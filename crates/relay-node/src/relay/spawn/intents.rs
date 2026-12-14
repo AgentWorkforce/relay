@@ -38,6 +38,14 @@ pub struct Intent {
         skip_serializing_if = "Option::is_none"
     )]
     pub approval_profile: Option<super::wire::ApprovalProfile>,
+    /// The launch enabled Codex full access for this spawn. A cold resume
+    /// reapplies that policy using this saved value and the worker's folder.
+    #[serde(
+        rename = "codexFullAccess",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub codex_full_access: bool,
     #[serde(rename = "nodeID")]
     pub node_id: String,
     #[serde(rename = "nodeName")]
@@ -147,6 +155,7 @@ impl Intent {
             && target.kind == crate::relay::store::SessionKind::MuseOpen)
             .then(|| crate::relay::existing_session::muse_open::courier_reference(&target.id));
         Registration {
+            owner_input_generation: None,
             name: self.name.clone(),
             agent_id: agent_id.to_string(),
             target,
@@ -176,6 +185,9 @@ impl Intent {
                 invocation_id: self.invocation_id.clone(),
                 harness: self.harness.name().to_string(),
                 approval_profile: self.approval_profile,
+                codex_full_access: self.codex_full_access
+                    || (self.harness == crate::relay::harness::codex::ID
+                        && self.approval_profile == Some(super::wire::ApprovalProfile::FullAccess)),
                 requester: self.requester.clone(),
                 launcher: self.launcher.clone(),
                 process,
@@ -500,6 +512,7 @@ pub(super) mod tests {
             name: name.into(),
             harness: claude::ID,
             approval_profile: None,
+            codex_full_access: false,
             node_id: "node_desktop_1".into(),
             node_name: "test-desk-desktop".into(),
             title: "Fix CI".into(),
@@ -521,6 +534,27 @@ pub(super) mod tests {
             target: None,
             process: None,
             control_url: None,
+        }
+    }
+
+    #[test]
+    fn legacy_full_access_codex_intents_recover_the_explicit_launch_policy() {
+        use crate::relay::harness::codex;
+        use crate::relay::spawn::wire::ApprovalProfile;
+        for (harness, profile, expected) in [
+            (codex::ID, Some(ApprovalProfile::FullAccess), true),
+            (codex::ID, None, false),
+            (claude::ID, Some(ApprovalProfile::FullAccess), false),
+        ] {
+            let mut pending = intent("legacy-access");
+            pending.harness = harness;
+            pending.approval_profile = profile;
+            let mut saved = serde_json::to_value(&pending).unwrap();
+            saved.as_object_mut().unwrap().remove("codexFullAccess");
+            let recovered: Intent = serde_json::from_value(saved).unwrap();
+            let target = Target::new(SessionKind::Codex, &recovered.session_id);
+            let registration = recovered.registration("worker", target, None, ("node", "desk"));
+            assert_eq!(registration.spawn.unwrap().codex_full_access, expected);
         }
     }
 

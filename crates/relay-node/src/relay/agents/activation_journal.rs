@@ -135,11 +135,28 @@ impl Core {
             {
                 continue;
             }
+            // A session another build on this computer holds is that build's
+            // to put on: nothing blocks it here, so an earlier failure of this
+            // build's is cleared rather than published as still blocking.
             if remaining == 0 {
-                blocked.insert(key, wait_reason.to_string());
+                if self.activated_elsewhere(&session.target, false).await {
+                    cleared.push(key);
+                } else {
+                    blocked.insert(key, wait_reason.to_string());
+                }
                 continue;
             }
-            match self.auto_activate_session(&candidate, now_text).await {
+            // A build claims it only now, ready to try, and lets it go if it
+            // cannot.
+            if !self.claim_for_activation(&session.target).await {
+                cleared.push(key);
+                continue;
+            }
+            let attempt = self.auto_activate_session(&candidate, now_text).await;
+            if !matches!(attempt, ActivationAttempt::Attempted(Ok(()))) {
+                self.release_activation_claim(&session.target).await;
+            }
+            match attempt {
                 ActivationAttempt::Paused(message) => {
                     blocked.insert(key.clone(), message.clone());
                     failures.push(format!("{key}: {message}"));

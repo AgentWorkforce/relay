@@ -345,7 +345,10 @@ fn recorded_start(value: &Value) -> Option<String> {
 /// start is taken on its pid (and can never be replied from; see
 /// `TerminalSession::can_reply`).
 pub fn is_alive(table: &dyn ProcessTable, session: &TerminalSession) -> bool {
-    let Some(process) = table.process(session.pid) else {
+    let Some(process) = table
+        .process(session.pid)
+        .filter(|_| !table.zombie(session.pid))
+    else {
         return false;
     };
     match &session.proc_start {
@@ -400,6 +403,16 @@ fn follow_new_logins(config: &ClaudeConfig) {
 pub fn registry(config: &ClaudeConfig, table: &dyn ProcessTable) -> Registry {
     config.dirs.remember_running(table);
     follow_new_logins(config);
+    let registry = read_registry(config, table);
+    clear::remember_processes(&registry.sessions);
+    registry
+}
+
+/// Reads Claude Code's session registry without [`registry`]'s
+/// bookkeeping: it records no running login, follows no new one and
+/// remembers no process, so a short-lived hook process can read it without
+/// changing anything.
+pub fn read_registry(config: &ClaudeConfig, table: &dyn ProcessTable) -> Registry {
     let mut registry = Registry::default();
     let configured = config.registry();
     for (directory, path) in config
@@ -459,7 +472,6 @@ pub fn registry(config: &ClaudeConfig, table: &dyn ProcessTable) -> Registry {
             .cmp(&a.updated_at_ms)
             .then(a.pid.cmp(&b.pid))
     });
-    clear::remember_processes(&registry.sessions);
     registry
 }
 
@@ -583,6 +595,38 @@ pub fn is_interactive_process(table: &dyn ProcessTable, pid: i32) -> bool {
         }
     }
     table.has_terminal(pid)
+}
+
+/// Whether positive evidence shows that something other than a terminal owns
+/// this live session's input: an Agent SDK entrypoint, `-p`/`--print`, or a
+/// structured `json`/`stream-json` input pipe, as the Claude desktop app
+/// drives its Code chats. Unlike `!is_interactive_terminal`, an unreadable
+/// command line or a missing terminal alone is not evidence: `false` then.
+pub fn host_owns_input(table: &dyn ProcessTable, session: &TerminalSession) -> bool {
+    if session
+        .entrypoint
+        .as_deref()
+        .is_some_and(|entry| entry == "sdk" || entry.starts_with("sdk-"))
+    {
+        return true;
+    }
+    let lowered: Vec<String> = table
+        .arguments(session.pid)
+        .iter()
+        .map(|arg| arg.to_lowercase())
+        .collect();
+    lowered.iter().enumerate().any(|(index, argument)| {
+        if argument == "-p" || argument == "--print" || argument.starts_with("--print=") {
+            return true;
+        }
+        let value = argument.strip_prefix("--input-format=").or_else(|| {
+            (argument == "--input-format")
+                .then(|| lowered.get(index + 1))
+                .flatten()
+                .map(String::as_str)
+        });
+        matches!(value, Some("json" | "stream-json"))
+    })
 }
 
 /// Whether a live registry entry is a chat a person runs in Conductor: in a

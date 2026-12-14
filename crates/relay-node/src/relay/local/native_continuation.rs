@@ -54,7 +54,7 @@ impl LocalInjector {
         delivery_id: &str,
         message_id: &str,
         text: &str,
-        admit: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        admit: Option<&(dyn crate::relay::inject::NativeAdmission + Send + Sync)>,
     ) -> InjectOutcome {
         let Some(journal) = &self.config.opencode_open_journal else {
             return InjectOutcome::Refused("The OpenCode plugin route is turned off.".into());
@@ -92,7 +92,7 @@ impl LocalInjector {
         delivery_id: &str,
         message_id: &str,
         text: &str,
-        admit: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        admit: Option<&(dyn crate::relay::inject::NativeAdmission + Send + Sync)>,
     ) -> InjectOutcome {
         let key = format!("{}\0{message_id}", registration.target.key());
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -150,7 +150,7 @@ impl LocalInjector {
         registration: &crate::relay::store::Registration,
         route: &crate::relay::inject::DeliveryRoute<'_>,
         text: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> InjectOutcome {
         let Some(binding) = self.managed_opencode_binding(registration) else {
             return InjectOutcome::Refused(
@@ -245,7 +245,7 @@ impl LocalInjector {
         registration: &crate::relay::store::Registration,
         route: &crate::relay::inject::DeliveryRoute<'_>,
         text: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> InjectOutcome {
         if !route.native || !crate::relay::native_continuation::eligible(registration) {
             return InjectOutcome::Refused(
@@ -253,6 +253,15 @@ impl LocalInjector {
             );
         }
         match registration.target.kind {
+            SessionKind::Codex if route.voice_fast_until.is_some() => {
+                self.codex.inject_native_existing_fast_guarded_until(
+                    &registration.target.id,
+                    route.message_id,
+                    text,
+                    admit,
+                    route.voice_fast_until.unwrap(),
+                )
+            }
             SessionKind::Codex => self.codex.inject_native_existing_guarded(
                 &registration.target.id,
                 route.message_id,

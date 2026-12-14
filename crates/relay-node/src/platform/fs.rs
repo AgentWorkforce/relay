@@ -156,6 +156,57 @@ pub fn inode(metadata: &Metadata) -> Option<u64> {
     }
 }
 
+/// What Windows reports for one open file. Its volume and NTFS file index
+/// name the file itself: not its creation time, which NTFS "tunnels" from a
+/// deleted or renamed file to one created under the same name moments
+/// later. Size and last write time change when it is rewritten in place.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FileIndex {
+    pub volume: u32,
+    pub index: u64,
+    pub size: u64,
+    pub written: u64,
+}
+
+/// The volume, file index, size and last write time of an open file.
+#[cfg(windows)]
+pub fn file_index(file: &std::fs::File) -> Option<FileIndex> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` is open for this call and `info` is writable.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+        return None;
+    }
+    let join = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
+    Some(FileIndex {
+        volume: info.dwVolumeSerialNumber,
+        index: join(info.nFileIndexHigh, info.nFileIndexLow),
+        size: join(info.nFileSizeHigh, info.nFileSizeLow),
+        written: join(
+            info.ftLastWriteTime.dwHighDateTime,
+            info.ftLastWriteTime.dwLowDateTime,
+        ),
+    })
+}
+
+/// Opens `path` to read with any sharing, so no writer or deleter is ever
+/// refused, and a reparse point (a link) as itself, never followed.
+#[cfg(windows)]
+pub fn open_shared(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_ALL: u32 = 0x7;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_ALL)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
 /// Whether `file_type` is a named pipe (FIFO). Never on Windows, whose
 /// named pipes are not files on a disk.
 pub fn is_fifo(file_type: &FileType) -> bool {

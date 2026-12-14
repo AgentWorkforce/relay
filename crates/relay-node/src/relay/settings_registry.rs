@@ -44,7 +44,7 @@ pub const RECORDS: [&str; 3] = [
 /// spawned here, as approvals from the owner's delegates let theirs; `connect_detected_tools` turns on the routes into the tools found here).
 /// An agent may turn them off. A setting whose
 /// value is `"on"`/`"off"` rather than a boolean counts `"on"` as on.
-pub const PERSON_TURNS_ON: [&str; 31] = [
+pub const PERSON_TURNS_ON: [&str; 32] = [
     "accept_spawns",
     "allow_self_registration",
     crate::relay::antigravity::DIRECT_DELIVERY_SETTING,
@@ -74,6 +74,7 @@ pub const PERSON_TURNS_ON: [&str; 31] = [
     "spawn_leader_approvals",
     "spawn_native_input",
     "spawn_requester_approvals",
+    "spawn_share_usage",
     "teammate_native_input",
     crate::relay::trusted::MEMBERS_SETTING,
 ];
@@ -221,10 +222,13 @@ fn unavailable(key: &str) -> String {
     if key == crate::relay::delegation::SETTING || key == crate::relay::delegation::SPAWN_SETTING {
         return crate::relay::delegation::GATE_ONLY.to_string();
     }
+    if key == crate::relay::spawn::settings::NODE_NAME {
+        return crate::relay::spawn::settings::NODE_NAME_GATE_ONLY.to_string();
+    }
     if key == crate::relay::antigravity::DIRECT_DELIVERY_SETTING
         && !crate::relay::antigravity::proof::SUPPORTED
     {
-        return "Antigravity hook delivery is currently available only on macOS.".to_string();
+        return crate::relay::antigravity::proof::UNSUPPORTED.to_string();
     }
     let harness = match key {
         "grok_leader" => Some("Grok"),
@@ -332,6 +336,10 @@ fn allowed(key: &str) -> Option<Value> {
             "minimum": 0,
             "maximum": crate::relay::spawn::lifecycle::MAX_AGENTS_LIMIT,
         })),
+        crate::relay::spawn::settings::NODE_NAME => Some(json!({
+            "pattern": "^([a-z0-9]+(-[a-z0-9]+)*)?$",
+            "maxLength": crate::relay::spawn::settings::MAX_NODE_NAME,
+        })),
         "history_retention_days" => Some(json!(
             crate::relay::contract::agents::history_retention::CHOICES
         )),
@@ -401,6 +409,7 @@ mod tests {
             "spawn_billing_claude",
             "spawn_billing_codex",
             "spawn_max_agents",
+            "spawn_node_name",
         ];
         let listed = by_key(&describe(&Map::new()));
         for key in properties(schemars::schema_for!(SettingsChange)).keys() {

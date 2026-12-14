@@ -30,8 +30,10 @@ pub(crate) use codex_runtime::{codex_runtime_proofs, trusted_codex_host, CodexRu
 pub use command_line::CommandLine;
 pub use fake::{FakeProcess, FakeProcesses};
 pub use snapshot::ProcessSnapshot;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 mod signature_cache;
+#[cfg(windows)]
+mod windows_signing;
 
 /// How far up a process tree a caller is followed.
 pub const MAX_ANCESTRY: usize = 64;
@@ -142,12 +144,34 @@ pub trait ProcessTable: Send + Sync {
     fn is_trusted_copilot_bundle(&self, _bundle: &Path) -> bool {
         false
     }
-    /// Google-signed Antigravity desktop code, checked against its live process.
+    /// Google's installed Antigravity desktop code, checked against its live
+    /// process: on macOS validly signed by Google; on Linux in the folder
+    /// Google's `.deb` installs to (`process::linux::in_antigravity_install`),
+    /// owned by root or this user and writable by no one else; on Windows in
+    /// Antigravity's install folder and Authenticode-signed by Google LLC.
     fn is_trusted_antigravity(&self, _pid: i32, _executable: &Path) -> bool {
         false
     }
+    /// The install folder (`Antigravity.app`, `/opt/Antigravity`,
+    /// `…\Programs\antigravity`) as a whole.
     fn is_trusted_antigravity_bundle(&self, _bundle: &Path) -> bool {
         false
+    }
+    /// Google's `agy` CLI, the running image of `pid`: on macOS validly
+    /// signed by Google (team `EQHXZ8M8AV`, identifier `cli`), on the file
+    /// and on the live process; on Linux where Google's installer puts it
+    /// (`process::linux::in_agy_install`), owned by root or this user and
+    /// writable by no one else; on Windows Authenticode-signed by Google LLC.
+    fn is_trusted_antigravity_cli(&self, _pid: i32, _executable: &Path) -> bool {
+        false
+    }
+    /// The managed Antigravity hook helper, the running image of `pid`.
+    /// macOS proves it with the helper's signature and Windows as this
+    /// program's own file or an identical copy (`is_trusted_relay_helper`);
+    /// Linux compares the running image with this core's. Kept apart from
+    /// `is_trusted_relay_helper` so the Linux proof enables no other hook.
+    fn is_trusted_antigravity_helper(&self, pid: i32, executable: &Path) -> bool {
+        self.is_trusted_relay_helper(pid, executable)
     }
     /// The running host must still name the bundle whose seal was checked.
     fn is_trusted_copilot_host(&self, pid: i32, executable: &Path, bundle: &Path) -> bool {
@@ -157,6 +181,18 @@ pub trait ProcessTable: Send + Sync {
             && self.executable(pid).as_deref() == Some(executable)
     }
     fn is_trusted_relay_helper(&self, _pid: i32, _executable: &Path) -> bool {
+        false
+    }
+    /// The shell a hook runner starts a hook command with, where the runner
+    /// cannot start the command itself: Copilot on Windows runs each hook as
+    /// `powershell.exe -nop -nol -c <command>`. Unix runners `exec` the
+    /// command, so no Unix table trusts a shell in between.
+    fn is_trusted_hook_shell(&self, _pid: i32, _executable: &Path) -> bool {
+        false
+    }
+    /// Trusted built-in explicit-read helper. Kept separate so adding a
+    /// platform proof here cannot enable unrelated native hook authorities.
+    fn is_trusted_native_read_helper(&self, _pid: i32, _executable: &Path) -> bool {
         false
     }
     /// The process's arguments and environment, from one read of it.
@@ -957,8 +993,10 @@ pub struct SystemProcesses {
     copilot_signatures: macos_signing::SignatureCache,
     #[cfg(target_os = "macos")]
     antigravity_signatures: macos_signing::SignatureCache,
+    #[cfg(target_os = "macos")]
+    antigravity_cli_signatures: macos_signing::SignatureCache,
     #[cfg(windows)]
-    windows: windows::Cache,
+    windows_signatures: windows_signing::SignatureCache,
 }
 
 #[cfg(target_os = "linux")]
@@ -1209,6 +1247,11 @@ mod macos {
         fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
             macos_signing::trusted_antigravity_bundle(bundle)
         }
+        fn is_trusted_antigravity_cli(&self, pid: i32, executable: &Path) -> bool {
+            self.antigravity_cli_signatures
+                .trusted_antigravity_cli(executable)
+                && macos_signing::trusted_antigravity_cli_process(pid)
+        }
         fn is_trusted_copilot_bundle(&self, bundle: &Path) -> bool {
             macos_signing::trusted_copilot_bundle(bundle)
         }
@@ -1221,6 +1264,11 @@ mod macos {
             })
         }
         fn is_trusted_relay_helper(&self, pid: i32, _executable: &Path) -> bool {
+            macos_signing::trusted_relay_helper(pid)
+        }
+        fn is_trusted_native_read_helper(&self, pid: i32, _executable: &Path) -> bool {
+            // Explicit read proof uses this build's signed Relay helper;
+            // unknown process tables do not inherit this platform proof.
             macos_signing::trusted_relay_helper(pid)
         }
 
@@ -1530,6 +1578,45 @@ mod tests {
             .unwrap()
             .open_files = vec![lock(THREAD), lock(OTHER)];
         assert_eq!(codex_caller_thread(&table, 200, UID), None);
+    }
+
+    #[test]
+    fn a_separate_codex_host_cannot_borrow_a_running_threads_writer_lock() {
+        let table = table();
+        assert_eq!(
+            codex_tagged_caller(&table, 200, UID),
+            CodexTag::Named(THREAD.into())
+        );
+
+        // An independent host can use its own writer lock. It does not
+        // inherit the other live host's proof even with the same binary.
+        table.insert(
+            300,
+            FakeProcess {
+                parent: 1,
+                uid: UID,
+                start: 30,
+                executable: Some(codex()),
+                arguments: vec!["codex".into(), "app-server".into()],
+                open_files: vec![lock(OTHER)],
+                ..FakeProcess::default()
+            },
+        );
+        let tool = |thread: &str| FakeProcess {
+            parent: 300,
+            uid: UID,
+            start: 40,
+            executable: Some("/bin/zsh".into()),
+            environment: [("CODEX_THREAD_ID".to_string(), thread.to_string())].into(),
+            ..FakeProcess::default()
+        };
+        table.insert(400, tool(THREAD));
+        assert_eq!(codex_tagged_caller(&table, 400, UID), CodexTag::Nobody);
+        table.insert(400, tool(OTHER));
+        assert_eq!(
+            codex_tagged_caller(&table, 400, UID),
+            CodexTag::Named(OTHER.into())
+        );
     }
 
     #[test]

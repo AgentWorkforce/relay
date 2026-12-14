@@ -514,7 +514,10 @@ async fn a_leaders_standing_is_the_owners_within_the_machine_owners_limits() {
         .enumerate()
     {
         registration.spawn.as_mut().unwrap().approval_profile = Some(profile);
-        assert!(f.core.approving_requester(&registration).is_none());
+        assert_eq!(
+            f.core.approving_requester(&registration).is_some(),
+            profile == ApprovalProfile::FullAccess
+        );
         let notice = codex_request(THREAD, 332 + index as u64);
         let text = format!("deny {}", notice.reference);
         assert!(settled(
@@ -880,8 +883,9 @@ async fn a_leader_that_is_the_requester_follows_the_requester_rules() {
     );
 }
 
-// With the setting off nothing about a notice changes: the same text, the
-// same two recipients, the same keys.
+// With the setting off nothing about a notice changes: the same text and
+// keys. A session whose spawning agent may answer goes to that agent only,
+// never the signed-in person.
 #[tokio::test]
 async fn with_the_setting_off_notices_are_unchanged_byte_for_byte() {
     let f = fixture().await;
@@ -905,10 +909,7 @@ async fn with_the_setting_off_notices_are_unchanged_byte_for_byte() {
     let key = |id: &str| format!("spawn-approval-{reference}-{}", MessageRef::of(id));
     assert_eq!(
         f.approval_dms(),
-        vec![
-            ("owner".into(), expected.clone(), key(&f.owner.id)),
-            ("grokbot".into(), expected, key(&f.requester.id)),
-        ]
+        vec![("grokbot".into(), expected, key(&f.requester.id))]
     );
     assert!(codex_drive::unforwarded(THREAD).is_empty());
 
@@ -927,11 +928,8 @@ async fn with_the_setting_off_notices_are_unchanged_byte_for_byte() {
     );
     let key = |id: &str| format!("spawn-approval-{reference}-{}", MessageRef::of(id));
     assert_eq!(
-        f.approval_dms()[2..].to_vec(),
-        vec![
-            ("owner".into(), expected.clone(), key(&f.owner.id)),
-            ("grokbot".into(), expected, key(&f.requester.id)),
-        ]
+        f.approval_dms()[1..].to_vec(),
+        vec![("grokbot".into(), expected, key(&f.requester.id))]
     );
     requests::forget(SESSION);
 }
@@ -968,10 +966,11 @@ async fn with_the_setting_on_each_listed_leader_gets_the_notice_which_says_leade
         notice.description
     );
     let key = |id: &str| format!("spawn-approval-{reference}-{}", MessageRef::of(id));
-    // The leaders' copies go out apart from the owner's and requester's.
+    // The leaders' copies go out apart from the requester's. With a spawning
+    // agent that may answer, the signed-in person is sent no copy.
     f.server
         .wait_for("the leader's copy", |server| {
-            server.calls("POST", "/v1/dm").len() >= 3
+            server.calls("POST", "/v1/dm").len() >= 2
         })
         .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -981,10 +980,10 @@ async fn with_the_setting_on_each_listed_leader_gets_the_notice_which_says_leade
         dms,
         vec![
             ("grokbot".into(), expected.clone(), key(&f.requester.id)),
-            ("lead".into(), expected.clone(), key(&f.lead.id)),
-            ("owner".into(), expected, key(&f.owner.id)),
+            ("lead".into(), expected, key(&f.lead.id)),
         ]
     );
+    assert!(!f.approval_dms().iter().any(|(to, _, _)| to == "owner"));
     assert!(!f.approval_dms().iter().any(|(to, _, _)| to == &taken.name));
     assert!(codex_drive::unforwarded(THREAD).is_empty());
 }
@@ -998,7 +997,8 @@ async fn a_leaders_copy_that_fails_never_blocks_or_repeats_the_owners() {
     f.server
         .set_api_error("POST /v1/dm to=lead", Some((500, "unavailable")));
     const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd016";
-    let registration = f.spawned("codex", THREAD);
+    let mut registration = f.spawned("codex", THREAD);
+    registration.spawn.as_mut().unwrap().requester = None;
     let notice = codex_request(THREAD, 441);
     f.core
         .forward_to_owner(&registration, &f.token(), &notice)
@@ -1039,10 +1039,10 @@ async fn a_request_that_is_not_approvable_is_never_sent_to_a_leader() {
     f.core.forward_request(&claude, &f.token(), &notice).await;
     let dms = f.approval_dms();
     let to: Vec<&str> = dms.iter().map(|(to, _, _)| to.as_str()).collect();
-    assert_eq!(to, ["owner", "grokbot"]);
+    assert_eq!(to, ["owner"]);
     assert_eq!(
         dms[0].1,
-        crate::relay::spawn::drive::claude::approval_text_for("c1", &notice, Some("grokbot"))
+        crate::relay::spawn::drive::claude::approval_text_for("c1", &notice, None)
     );
     assert!(!dms[0].1.contains("leader"));
     requests::forget(SESSION);
@@ -1213,7 +1213,8 @@ async fn the_owners_copy_keeps_its_text_when_the_setting_changes_between_tries()
     f.server
         .set_api_error("POST /v1/dm to=owner", Some((500, "unavailable")));
     const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd022";
-    let registration = f.spawned("codex", THREAD);
+    let mut registration = f.spawned("codex", THREAD);
+    registration.spawn.as_mut().unwrap().approval_profile = Some(ApprovalProfile::Interactive);
     let notice = codex_request(THREAD, 521);
     f.core
         .forward_to_owner(&registration, &f.token(), &notice)
@@ -1238,7 +1239,8 @@ async fn the_owners_copy_is_never_held_by_a_slow_or_failing_leader_lookup() {
     let f = fixture().await;
     f.set(Some(true), Some(false), None);
     const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd023";
-    let registration = f.spawned("codex", THREAD);
+    let mut registration = f.spawned("codex", THREAD);
+    registration.spawn.as_mut().unwrap().approval_profile = Some(ApprovalProfile::Interactive);
 
     // The list read held.
     f.core.leaders.age(crate::relay::leaders::REFRESH_AFTER);
@@ -1897,6 +1899,22 @@ async fn on_a_gate_only_install_leader_approvals_are_unavailable_and_say_why() {
     let on = json!({"spawn_leader_approvals": true});
     let refused = f.core.set_settings(on.as_object().unwrap()).unwrap_err();
     assert_eq!(refused.message, crate::relay::leaders::GATE_ONLY);
+    // Naming the spawn node cannot work there either: absent, said why, a
+    // name refused and only clearing it taken.
+    use crate::relay::spawn::settings::{NODE_NAME, NODE_NAME_GATE_ONLY};
+    assert!(!values.contains_key(NODE_NAME));
+    let entry = listed
+        .iter()
+        .find(|entry| entry["key"] == NODE_NAME)
+        .unwrap();
+    assert_eq!(entry["available"], false);
+    assert_eq!(entry["unavailable"], NODE_NAME_GATE_ONLY);
+    let named = json!({NODE_NAME: "studio-mac"});
+    let refused = f.core.set_settings(named.as_object().unwrap()).unwrap_err();
+    assert_eq!(refused.message, NODE_NAME_GATE_ONLY);
+    f.core
+        .set_settings(json!({NODE_NAME: ""}).as_object().unwrap())
+        .unwrap();
     assert_eq!(
         f.core
             .store
@@ -2065,4 +2083,111 @@ async fn the_conversation_that_carried_the_reply_decides() {
     let mut private = dm("private", &f.lead, &format!("approve {}", first.reference));
     private.channel_id = Some("dmch_c1_lead".into());
     assert!(settled(f.core.owner_reply(&registration, &private).await).ends_with("Answered"));
+}
+
+#[tokio::test]
+async fn a_known_requester_receives_full_access_approvals_when_allowed() {
+    let f = fixture().await;
+    const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd0f1";
+    let mut registration = f.spawned("codex", THREAD);
+    registration.spawn.as_mut().unwrap().approval_profile =
+        Some(crate::relay::spawn::wire::ApprovalProfile::FullAccess);
+
+    let first = codex_request(THREAD, 901);
+    f.core
+        .forward_to_owner(&registration, &f.token(), &first)
+        .await;
+    assert_eq!(f.approval_dms().len(), 1);
+    assert_eq!(f.approval_dms()[0].0, f.requester.name);
+    assert!(codex_drive::unforwarded(THREAD).is_empty());
+
+    f.set(None, Some(false), None);
+    let second = codex_request(THREAD, 902);
+    f.core
+        .forward_to_owner(&registration, &f.token(), &second)
+        .await;
+    assert_eq!(f.approval_dms().len(), 1);
+    assert_eq!(codex_drive::unforwarded(THREAD).len(), 1);
+}
+
+#[tokio::test]
+async fn a_requester_lookup_failure_or_mismatch_never_sends_an_owner_copy() {
+    let f = fixture().await;
+    const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd0f2";
+    let mut registration = f.spawned("codex", THREAD);
+    let lookup = format!("GET /v1/agents/{}", f.requester.name);
+    let notice = codex_request(THREAD, 903);
+
+    f.server.set_api_error(&lookup, Some((503, "unavailable")));
+    f.core
+        .forward_to_owner(&registration, &f.token(), &notice)
+        .await;
+    assert!(f.approval_dms().is_empty());
+    assert_eq!(codex_drive::unforwarded(THREAD).len(), 1);
+
+    f.server.set_api_error(&lookup, None);
+    registration
+        .spawn
+        .as_mut()
+        .unwrap()
+        .requester
+        .as_mut()
+        .unwrap()
+        .agent_id = "previous-requester-id".into();
+    f.core
+        .forward_to_owner(&registration, &f.token(), &notice)
+        .await;
+    assert!(f.approval_dms().is_empty());
+    assert_eq!(codex_drive::unforwarded(THREAD).len(), 1);
+
+    registration
+        .spawn
+        .as_mut()
+        .unwrap()
+        .requester
+        .as_mut()
+        .unwrap()
+        .agent_id = f.requester.id.clone();
+    f.core
+        .forward_to_owner(&registration, &f.token(), &notice)
+        .await;
+    assert_eq!(f.approval_dms().len(), 1);
+    assert_eq!(f.approval_dms()[0].0, f.requester.name);
+    assert!(codex_drive::unforwarded(THREAD).is_empty());
+}
+
+#[tokio::test]
+async fn interactive_approvals_and_full_access_choices_go_to_the_owner() {
+    let f = fixture().await;
+    f.core
+        .store
+        .update(|store| store.extras.question_escalation = Some(false))
+        .unwrap();
+    const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd0f3";
+    let mut registration = f.spawned("codex", THREAD);
+    registration.spawn.as_mut().unwrap().approval_profile =
+        Some(crate::relay::spawn::wire::ApprovalProfile::Interactive);
+    let notice = codex_request(THREAD, 904);
+    f.core
+        .forward_to_owner(&registration, &f.token(), &notice)
+        .await;
+
+    registration.spawn.as_mut().unwrap().approval_profile =
+        Some(crate::relay::spawn::wire::ApprovalProfile::FullAccess);
+    let choice = codex_drive::open_request(
+        THREAD,
+        json!({"id": 905, "method": "item/tool/requestUserInput", "params": {
+            "threadId": THREAD,
+            "questions": [{"id": "decision", "header": "Confirm", "question": "Continue?",
+                "options": [{"label": "Continue", "description": "Proceed"},
+                    {"label": "Cancel", "description": "Stop"}]}]
+        }}),
+    );
+    f.core
+        .forward_to_owner(&registration, &f.token(), &choice)
+        .await;
+
+    let recipients: Vec<String> = f.approval_dms().into_iter().map(|(to, _, _)| to).collect();
+    assert_eq!(recipients, [f.owner.name.clone(), f.owner.name.clone()]);
+    assert!(codex_drive::unforwarded(THREAD).is_empty());
 }

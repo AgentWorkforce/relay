@@ -13,9 +13,12 @@
 //! behind `messaging::MessagingHarness`.
 //!
 //! Adding a harness is one module here and one line in `BUILTINS`; nothing
-//! else names harnesses. The apps render the per-harness settings from the
+//! else names harnesses. The one exception is `HarnessContext::antigravity`:
+//! a spawned `agy` shares the core's Antigravity hook inbox with the
+//! Antigravity hooks, so the core hands it to the context. The apps render the per-harness settings from the
 //! descriptors the core publishes (`SpawnStatus::harness_descriptors`).
 
+pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod devin;
@@ -56,6 +59,7 @@ static BUILTINS: &[Builtin] = &[
     muse::BUILTIN,
     devin::BUILTIN,
     droid::BUILTIN,
+    agy::BUILTIN,
 ];
 
 /// A harness by its stable id, as Relaycast and the settings name it: only
@@ -172,6 +176,12 @@ pub struct HarnessContext {
     /// `systemd-run`, where a systemd user manager runs this user's
     /// services (`spawn::launch::systemd_run`).
     pub systemd_run: Option<PathBuf>,
+    /// The core's Antigravity hook inbox, which a spawned `agy` claims each
+    /// message from before writing it to its input (`agy`). `None` when
+    /// this context was not given the inbox (`HarnessContext::system` gives
+    /// none; the core's own context does): a spawned `agy` then writes each
+    /// message to its input without claiming it from the hooks first.
+    pub antigravity: Option<crate::relay::antigravity::AntigravityConfig>,
 }
 
 impl HarnessContext {
@@ -191,6 +201,7 @@ impl HarnessContext {
             uid: crate::relay::peer::current_uid(),
             environment: None,
             systemd_run: crate::relay::spawn::launch::systemd_run(&lookup, &|path| path.exists()),
+            antigravity: None,
         }
     }
 
@@ -292,10 +303,29 @@ pub trait SpawnFacet: Send + Sync {
     fn deliver(&self, _target: &Target, _message: &Message) -> Option<InjectOutcome> {
         None
     }
+    fn observe_native_receipt(&self, _target: &Target, _message_id: &str) -> Option<InjectOutcome> {
+        None
+    }
+    /// Carry the owner's last-admission verdict through harness preflight.
+    /// Facets that wait on a writer override this and check after that wait.
+    fn deliver_checked(
+        &self,
+        target: &Target,
+        message: &Message,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        let _ = (target, message, admit);
+        Some(InjectOutcome::Refused(
+            "This harness has no guarded native owner route.".into(),
+        ))
+    }
     /// Whether a message may reach `target`'s agent as its own user turn,
     /// over a channel of its harness (`Message::native`).
     fn native_input(&self, _target: &Target) -> bool {
         false
+    }
+    fn owner_native_supported(&self, target: &Target) -> bool {
+        self.native_input(target)
     }
     /// Takes up `target`'s pending permission requests and writes the
     /// answers due, where its harness's channel carries them: `Some(false)`
@@ -430,7 +460,8 @@ mod tests {
                 grok::ID,
                 muse::ID,
                 devin::ID,
-                droid::ID
+                droid::ID,
+                agy::ID
             ]
         );
         assert_eq!(HarnessId::from_name("codex"), Some(codex::ID));
@@ -440,6 +471,9 @@ mod tests {
         assert_eq!(opencode::ID.label(), "OpenCode");
         assert_eq!(HarnessId::from_name("grok"), Some(grok::ID));
         assert_eq!(grok::ID.capability(), "spawn:grok");
+        assert_eq!(HarnessId::from_name("agy"), Some(agy::ID));
+        assert_eq!(agy::ID.capability(), "spawn:agy");
+        assert_eq!(agy::ID.label(), "Antigravity CLI");
         assert_eq!(HarnessId::from_name("Codex"), None);
         assert_eq!(HarnessId::from_name("aider"), None);
         assert_eq!(codex::ID.capability(), "spawn:codex");
@@ -485,7 +519,7 @@ mod tests {
             serde_json::to_value(published()).unwrap(),
             serde_json::json!([
                 {"id": "codex", "label": "Codex", "billing": true,
-                 "full_access": {"detail": "Full access removes the sandbox for spawned Codex. Approval requests can be answered remotely; off keeps Codex in its workspace folder.", "default_on": true}},
+                 "full_access": {"detail": "Full access lets spawned Codex run outside the sandbox and use tools without approval prompts. Off uses the workspace sandbox and allows remote approvals.", "default_on": true}},
                 {"id": "claude", "label": "Claude", "billing": true,
                  "full_access": {"detail": "Spawned Claude runs with --dangerously-skip-permissions. Off lets it edit files; anything else that would ask can be answered remotely.", "default_on": true}},
                 {"id": "opencode", "label": "OpenCode", "billing": true,
@@ -497,6 +531,8 @@ mod tests {
                 {"id": "devin", "label": "Devin", "billing": true,
                  "full_access": {"detail": "Spawned Devin uses dangerous permission mode. Off uses accept-edits and permits only the private Agent Relay send tool; other approval requests are refused.", "default_on": false}},
                 {"id": "droid", "label": "Factory Droid", "billing": true},
+                {"id": "agy", "label": "Antigravity CLI", "billing": true,
+                 "full_access": {"detail": "Spawned agy runs with --dangerously-skip-permissions. Off uses its accept-edits mode, which lets it edit files; anything else that would ask for approval cannot be answered remotely.", "default_on": true}},
             ])
         );
     }
@@ -531,6 +567,8 @@ mod tests {
         assert_eq!(owner(SessionKind::Grok), Some(grok::ID));
         assert_eq!(owner(SessionKind::GrokOpen), None);
         assert_eq!(owner(SessionKind::MuseOpen), Some(muse::ID));
+        // Antigravity chats are agy's only once it started them.
+        assert_eq!(owner(SessionKind::Antigravity), None);
         assert!(registry
             .spawner_of(&Target::new(SessionKind::Devin, "d"))
             .is_none());

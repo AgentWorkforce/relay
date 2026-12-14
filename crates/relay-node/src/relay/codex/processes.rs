@@ -192,7 +192,7 @@ pub fn codex_app_executable(table: &dyn ProcessTable, uid: u32, thread: &str) ->
 /// Whether `arguments` start a Codex `app-server` that talks over stdio:
 /// no `--listen` address other than `stdio://`, and not its `proxy` or
 /// `daemon` commands.
-fn is_stdio_app_server(arguments: &[String]) -> bool {
+pub(super) fn is_stdio_app_server(arguments: &[String]) -> bool {
     let Some(at) = arguments.iter().position(|a| a == "app-server") else {
         return false;
     };

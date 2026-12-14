@@ -64,6 +64,8 @@ function dedupeKey(event: RelayMessagingEvent): string | null {
       return event.message?.messageId
         ? `${event.type}:${event.conversationId}:${event.message.messageId}`
         : null;
+    case 'sentDelivery':
+      return JSON.stringify([event.type, event.deliveryId, event.status, event.at, event.accepted]);
     case 'messageRead':
       return `${event.type}:${event.messageId}:${event.agentName}`;
     case 'reactionAdded':

@@ -64,7 +64,7 @@ impl FakeCloud {
                     Err(CloudError::Rejected | CloudError::SignedOut) => {
                         (401, json!({"error": "Unauthorized"}))
                     }
-                    Err(CloudError::Unreachable) => (503, json!({})),
+                    Err(CloudError::Unreachable | CloudError::AccessBlocked(_)) => (503, json!({})),
                     Err(CloudError::GateOnly { .. }) => (403, json!({"error": "gate_only"})),
                 };
                 write_response(&mut stream, status, &body);

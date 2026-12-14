@@ -61,6 +61,7 @@ pub mod resources;
 mod restore_origin;
 pub mod settings;
 mod unanswered;
+pub mod usage;
 pub mod wire;
 
 pub use claim::OWNED_BY_OTHER;
@@ -1269,6 +1270,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_effective_codex_full_access_setting_is_saved_with_the_spawn() {
+        let home = tempfile::tempdir().unwrap();
+        let spawner = Arc::new(FakeSpawner::default());
+        let core = core(home.path(), spawner);
+        core.store
+            .update(|store| store.spawn_full_access_codex = Some(true))
+            .unwrap();
+        let (link, sent) = NodeLink::detached(node());
+        let frames = relaycast(link.clone(), sent);
+        let request = request("worker");
+        assert_eq!(request.approval_profile, None);
+        assert_eq!(
+            core.clone().answer_spawn(link, request).await["output"]["ready"],
+            true
+        );
+        let _ = frames.await.unwrap();
+        core.store
+            .update(|store| store.spawn_full_access_codex = Some(false))
+            .unwrap();
+        assert!(core.store.read(|store| store.registrations[0]
+            .spawn
+            .as_ref()
+            .is_some_and(|spawn| spawn.codex_full_access)));
+    }
+
+    #[tokio::test]
     async fn a_spawn_is_refused_when_turned_off_taken_or_failed_to_launch() {
         let home = tempfile::tempdir().unwrap();
         let spawner = Arc::new(FakeSpawner {
@@ -1859,6 +1886,7 @@ mod tests {
             name: name.into(),
             harness: codex::ID,
             approval_profile: None,
+            codex_full_access: false,
             node_id: node().node_id,
             node_name: node().node_name,
             title: "Fix CI".into(),
@@ -2372,6 +2400,50 @@ mod tests {
             assert_eq!(store.spawn_billing_codex, None);
             assert_eq!(store.spawn_repositories, None);
         });
+    }
+
+    /// `spawn_node_name` is checked, stored, read back as `""` when unset,
+    /// and given to the node, which a change restarts (`NodeConfig`).
+    #[tokio::test]
+    async fn a_chosen_node_name_is_checked_stored_and_given_to_the_node() {
+        let home = tempfile::tempdir().unwrap();
+        let core = core(home.path(), Arc::new(FakeSpawner::default()));
+        let change = |value: Value| ConfiguredChange::read(value.as_object().unwrap());
+        for bad in [
+            json!({"spawn_node_name": "Studio-Mac"}),
+            json!({"spawn_node_name": "studio mac"}),
+            json!({"spawn_node_name": "-studio"}),
+            json!({"spawn_node_name": "studio-"}),
+            json!({"spawn_node_name": "studio--mac"}),
+            json!({"spawn_node_name": "studio@mac"}),
+            json!({"spawn_node_name": "a".repeat(64)}),
+            json!({"spawn_node_name": 7}),
+        ] {
+            assert!(change(bad.clone()).is_err(), "{bad}");
+        }
+        assert!(settings::valid_node_name(&"a".repeat(63)));
+        assert_eq!(core.settings()["spawn_node_name"], "");
+        assert_eq!(core.spawn_settings().node_name, None);
+        let settings = core
+            .set_settings(json!({"spawn_node_name": " studio-mac "}).as_object().unwrap())
+            .unwrap();
+        assert_eq!(settings["spawn_node_name"], "studio-mac");
+        assert_eq!(core.spawn_settings().node_name.as_deref(), Some("studio-mac"));
+        core.store.read(|store| {
+            assert_eq!(store.spawn_node_name.as_deref(), Some("studio-mac"));
+        });
+        // Cleared: back to the computer's own, nothing stored.
+        let settings = core
+            .set_settings(json!({"spawn_node_name": ""}).as_object().unwrap())
+            .unwrap();
+        assert_eq!(settings["spawn_node_name"], "");
+        core.store
+            .read(|store| assert_eq!(store.spawn_node_name, None));
+        // A value edited by hand that is not a node name is ignored.
+        core.store
+            .update(|store| store.spawn_node_name = Some("Not A Name".into()))
+            .unwrap();
+        assert_eq!(core.spawn_settings().node_name, None);
     }
 
     /// Control's one-time launch credential never reaches the launched

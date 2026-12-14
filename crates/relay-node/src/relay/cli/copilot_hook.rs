@@ -1,4 +1,4 @@
-use super::{session_hook_socket, socket_response};
+use super::socket_response;
 use crate::relay::copilot::{stop_wait, CopilotConfig};
 use anyhow::Result;
 use serde::{
@@ -17,35 +17,31 @@ pub fn copilot_hook(development: bool, event: &str) -> Result<()> {
         std::io::stdout().write_all(b"{}\n")?;
         return Ok(());
     };
+    let Some(target) = crate::relay::session_socket::provider_hook_target(development) else {
+        return Ok(());
+    };
+    let Some(socket) = target.socket.as_deref() else {
+        return Ok(());
+    };
     if value["relayEvent"] == "stop" && value["stopReason"] == "end_turn" {
-        let stamp = super::paths::home().ok().and_then(|home| {
-            let config = CopilotConfig::from_env(&|key| std::env::var(key).ok(), &home);
+        let stamp = (|| {
+            let config = CopilotConfig::from_env(&|key| target.env(key), &target.home);
             let sid = value["sessionId"].as_str()?;
             match value["timestamp"].as_u64() {
                 Some(timestamp) => stop_wait::started_snapshot(&config, sid, timestamp),
                 None => stop_wait::snapshot(&config, sid),
             }
-        });
+        })();
         if let Some(stamp) = stamp {
             value["relayJournal"] = stamp;
         }
     }
     let input = serde_json::to_vec(&value)?;
-    let Some(socket) = session_hook_socket(
-        None,
-        &if development {
-            crate::relay::outbound::Build::Development
-        } else {
-            crate::relay::outbound::Build::Production
-        },
-    ) else {
-        return Ok(());
-    };
     let wait = waits(&value);
     let until = std::time::Instant::now() + Duration::from_secs(if wait { 3540 } else { 0 });
     loop {
         let response = socket_response(
-            &socket,
+            socket,
             "POST",
             "/copilot/hook",
             &input,
@@ -102,7 +98,13 @@ struct Hook<A> {
     stop_reason: Option<String>,
     tool_name: Option<String>,
     tool_args: Option<A>,
+    tool_calls: Option<Vec<ToolCall<A>>>,
     timestamp: Option<u64>,
+}
+#[derive(Deserialize)]
+struct ToolCall<A> {
+    name: String,
+    args: A,
 }
 impl<A> Hook<A> {
     fn fields(&self) -> serde_json::Map<String, Value> {
@@ -137,7 +139,15 @@ fn read_hook<A: DeserializeOwned>(reader: impl Read) -> Option<Hook<A>> {
 fn input(reader: impl Read, event: &str) -> Option<Value> {
     let mut fields = if event == "before" {
         let hook = read_hook::<Value>(reader)?;
-        let raw_name = hook.tool_name.as_deref()?;
+        let (raw_name, raw_args) = match (
+            hook.tool_name.as_deref(),
+            hook.tool_args.as_ref(),
+            hook.tool_calls.as_deref(),
+        ) {
+            (Some(name), Some(args), None) => (name, args),
+            (None, None, Some([call])) => (call.name.as_str(), &call.args),
+            _ => return None,
+        };
         // Copilot's own question tool goes to question escalation; its
         // arguments may come as a JSON string.
         let question = raw_name == crate::relay::copilot::QUESTION_TOOL;
@@ -151,15 +161,13 @@ fn input(reader: impl Read, event: &str) -> Option<Value> {
                 return None;
             }
         }
-        let parsed = hook
-            .tool_args
-            .as_ref()
-            .and_then(Value::as_str)
+        let parsed = raw_args
+            .as_str()
             .filter(|_| question)
             .and_then(|text| serde_json::from_str::<Value>(text).ok());
         let args = parsed
             .as_ref()
-            .or(hook.tool_args.as_ref())
+            .or(Some(raw_args))
             .filter(|v| v.is_object())?;
         if serde_json::to_vec(args).ok()?.len() > 32 * 1024 {
             return None;
@@ -167,12 +175,7 @@ fn input(reader: impl Read, event: &str) -> Option<Value> {
         let mut fields = hook.fields();
         fields.insert(
             "toolName".into(),
-            json!(hook
-                .tool_name
-                .as_deref()?
-                .chars()
-                .take(256)
-                .collect::<String>()),
+            json!(raw_name.chars().take(256).collect::<String>()),
         );
         fields.insert("toolArgs".into(), args.clone());
         fields
@@ -208,6 +211,32 @@ mod tests {
             assert_eq!(value["sessionId"], "native-id");
             assert_eq!(value["relayEvent"], "before");
         }
+    }
+    #[test]
+    fn before_forwards_current_desktop_single_tool_call_shape() {
+        let payload = json!({
+            "sessionId":"native-id",
+            "cwd":"/fixture",
+            "toolCalls":[{"id":"call-1","name":"agentrelay-list_relay_agents","args":{"status":"all"}}]
+        });
+        let value = input(serde_json::to_vec(&payload).unwrap().as_slice(), "before").unwrap();
+        assert_eq!(value["toolName"], "agentrelay-list_relay_agents");
+        assert_eq!(value["toolArgs"], json!({"status":"all"}));
+        assert_eq!(value["sessionId"], "native-id");
+        for bad in [
+            json!([]),
+            json!([{"name":"agentrelay-list_relay_agents","args":{}},
+                {"name":"agentrelay-send_relay_message","args":{}}]),
+            json!([{"name":"agentrelay-list_relay_agents","args":"{}"}]),
+        ] {
+            let mut invalid = payload.clone();
+            invalid["toolCalls"] = bad;
+            assert!(input(serde_json::to_vec(&invalid).unwrap().as_slice(), "before").is_none());
+        }
+        let mut mixed = payload;
+        mixed["toolName"] = json!("agentrelay-list_relay_agents");
+        mixed["toolArgs"] = json!({"status":"all"});
+        assert!(input(serde_json::to_vec(&mixed).unwrap().as_slice(), "before").is_none());
     }
     /// Copilot's `ask_user` is forwarded for question escalation, its
     /// arguments as an object or a JSON string; anything else is not.

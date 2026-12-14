@@ -1,7 +1,7 @@
 //! The reply line a Relay Connect message carries, so the guest answers in
 //! its room over this core's session socket.
 
-use crate::relay::outbound::{probe_client, query_encode, shell_quote};
+use crate::relay::outbound::{curl_hint, probe_client, query_encode};
 use crate::relay::store::SessionKind;
 use std::path::Path;
 
@@ -13,8 +13,12 @@ pub(super) fn connect_reply_hint(
     kind: SessionKind,
     needs_probe: bool,
 ) -> Option<String> {
-    connect_reply_line(socket, sender, kind, needs_probe)
-        .map(|line| format!("{line}\n{}", crate::relay::hosted_mcp::ROUTE_LINE))
+    connect_reply_line(socket, sender, kind, needs_probe).map(|line| {
+        crate::relay::hosted_mcp::with_socket_shell_guidance(
+            format!("{line}\n{}", crate::relay::hosted_mcp::ROUTE_LINE),
+            kind,
+        )
+    })
 }
 
 pub(super) fn connect_reply_line(
@@ -58,12 +62,5 @@ pub(super) fn connect_reply_line(
         "--data-binary",
         "@-",
     ];
-    Some(format!(
-        "[reply: {}]",
-        parts
-            .iter()
-            .map(|part| shell_quote(part))
-            .collect::<Vec<_>>()
-            .join(" ")
-    ))
+    Some(format!("[reply: {}]", curl_hint(&parts, kind)))
 }

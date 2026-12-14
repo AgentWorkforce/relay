@@ -212,6 +212,13 @@ pub enum RelayCommands {
         #[command(flatten)]
         target: SessionSocket,
     },
+    /// Query persisted delivery evidence for a message sent by this session.
+    SentDeliveries {
+        #[arg(value_name = "MESSAGE_ID")]
+        message_id: String,
+        #[command(flatten)]
+        target: SessionSocket,
+    },
     /// Send to the Relay Connect room the calling session joined
     /// (`POST /connect/send`): to one participant (`--to`), or everyone.
     ConnectSend {
@@ -308,8 +315,18 @@ pub enum RelayCommands {
     AntigravityHook {
         #[arg(long)]
         dev: bool,
+        #[arg(long, conflicts_with = "dev")]
+        profile: Option<String>,
         #[arg(long, value_parser = ["start", "pre", "post", "stop"])]
         event: String,
+    },
+    /// Antigravity App's managed idle-wake sidecar.
+    #[command(hide = true)]
+    AntigravitySidecar {
+        #[arg(long)]
+        dev: bool,
+        #[arg(long, conflicts_with = "dev")]
+        profile: Option<String>,
     },
     /// Agent Relay's Cursor CLI hook, which Cursor runs after each tool call,
     /// when a turn ends and before a prompt starts one: hands the session
@@ -565,6 +582,13 @@ pub fn session_command(
             },
             None,
         ),
+        RelayCommands::SentDeliveries { target, message_id } => (
+            SocketTarget::Default(target),
+            SessionCommand::SentDeliveries {
+                message_id: message_id.clone(),
+            },
+            None,
+        ),
         RelayCommands::ConnectSend { target, to, body } => (
             SocketTarget::Default(target),
             SessionCommand::ConnectSend { to: to.clone() },
@@ -600,6 +624,7 @@ pub fn run(command: RelayCommands) -> Result<()> {
         | RelayCommands::Register { .. }
         | RelayCommands::SubscribeChannel { .. }
         | RelayCommands::FetchAttachment { .. }
+        | RelayCommands::SentDeliveries { .. }
         | RelayCommands::ConnectSend { .. } => Err(user_error(
             "Name exactly one of --to, --address or --channel.",
         )),
@@ -703,7 +728,14 @@ pub fn run(command: RelayCommands) -> Result<()> {
         } => relay::cli::codex_stop_hook(socket.as_deref(), &build(dev, profile)?),
         RelayCommands::DevinHook { dev } => relay::cli::devin_hook(dev),
         RelayCommands::CopilotHook { dev, event } => relay::cli::copilot_hook(dev, &event),
-        RelayCommands::AntigravityHook { dev, event } => relay::cli::antigravity_hook(dev, &event),
+        RelayCommands::AntigravityHook {
+            dev,
+            profile,
+            event,
+        } => relay::cli::antigravity_hook(dev, profile.as_deref(), &event),
+        RelayCommands::AntigravitySidecar { dev, profile } => {
+            relay::cli::antigravity_sidecar(dev, profile.as_deref())
+        }
         RelayCommands::CursorHook { dev, wait } => relay::cli::cursor_hook(dev, wait),
         RelayCommands::ClaudeSessionHook {
             dev,
@@ -900,6 +932,21 @@ mod tests {
                 assert_eq!(topic.as_deref(), Some("- weekly goals"));
             }
             _ => panic!("subscribe-channel"),
+        }
+    }
+
+    #[test]
+    fn antigravity_profile_commands_accept_leading_hyphens_and_refuse_dev() {
+        for command in ["antigravity-hook", "antigravity-sidecar"] {
+            let args = if command == "antigravity-hook" {
+                vec![command, "--event", "stop", "--profile=-acme"]
+            } else {
+                vec![command, "--profile=-acme"]
+            };
+            assert!(parse(&args).is_ok());
+            let mut conflicting = args;
+            conflicting.push("--dev");
+            assert!(parse(&conflicting).is_err());
         }
     }
 }

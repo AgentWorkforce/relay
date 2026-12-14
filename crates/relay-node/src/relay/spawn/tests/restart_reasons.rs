@@ -134,7 +134,11 @@ async fn restoring_lost_origin_requires_both_the_local_receipt_and_remote_identi
     let core = core(home.path(), Arc::new(FakeSpawner::default()));
     spawn(&core, "w1").await;
     let mut row = named(&core, "w1");
-    let expected = row.spawn.take().unwrap();
+    let mut expected = row.spawn.take().unwrap();
+    assert!(expected.codex_full_access);
+    // This legacy receipt proves the spawn identity and folder, but does
+    // not record its access policy. Recovery must not infer full access.
+    expected.codex_full_access = false;
     let scope = super::completions::Scope::workspace(&core.workspace().unwrap());
     let mut remote = json!({"id":"agent_w1","name":"w1",
         "metadata":{"fleet":{"node_id":node().node_id,"invocation_id":"inv_w1"}}});

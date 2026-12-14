@@ -47,6 +47,7 @@ mod codex_router;
 mod directory_trait;
 mod messaging;
 mod native_continuation;
+mod native_read;
 mod paths;
 use paths::{expand_path, is_under};
 mod session_directory;
@@ -321,8 +322,11 @@ impl LocalSessions {
                     caller,
                 } => self
                     .shared_codex_caller(&caller, &app_server, &thread, &executable)
-                    .then(|| Target::new(SessionKind::Codex, thread))
-                    .ok_or(CallerMiss::Unattributed),
+                    .and_then(|vouched| {
+                        vouched
+                            .then(|| Target::new(SessionKind::Codex, thread))
+                            .ok_or(CallerMiss::Unattributed)
+                    }),
                 crate::relay::process::CodexTag::Ambiguous => Err(CallerMiss::Unattributed),
                 crate::relay::process::CodexTag::Nobody => Err(self.tag_miss(pid, &claude)),
             };
@@ -383,11 +387,11 @@ impl LocalSessions {
         app_server: &crate::relay::process::ProcessInfo,
         thread: &str,
         executable: &Path,
-    ) -> bool {
+    ) -> Result<bool, CallerMiss> {
         let table = &*self.table;
         let pid = caller.pid;
         if table.process(pid) != Some(*caller) {
-            return false;
+            return Ok(false);
         }
         // The caller's ancestor whose parent is the app-server: the process
         // the app-server started for a command.
@@ -397,13 +401,13 @@ impl LocalSessions {
             steps += 1;
             match table.process(spawned.parent) {
                 Some(parent) if steps < MAX_ANCESTRY && parent.pid > 1 => spawned = parent,
-                _ => return false,
+                _ => return Ok(false),
             }
         }
         let Some(start_ms) =
             crate::relay::claude::clear::start_epoch_ms(table.start_clock(), &spawned)
         else {
-            return false;
+            return Ok(false);
         };
         let witness = codex::app_server::watch::Spawned {
             pid: spawned.pid,
@@ -416,26 +420,31 @@ impl LocalSessions {
                 .environment_var(pid, "CODEX_TOOL_CALL_ID")
                 .map(|call| call.trim().to_string())
             else {
-                return false;
+                return Ok(false);
             };
             codex::app_server::watch::ensure(
                 executable,
                 &self.config.codex.home,
                 &self.config.codex.sqlite_home,
             );
-            codex::app_server::watch::vouch(
+            Ok(codex::app_server::watch::vouch(
                 thread,
                 &call,
                 &witness,
                 codex::app_server::watch::ANNOUNCE_WAIT,
-            )
+            ))
         } else {
             self.transcript_vouches(app_server, thread, &witness)
         };
+        // The recovery reason, like a positive identity, must describe the
+        // same native caller and host inspected above.
+        if table.process(pid) != Some(*caller)
+            || table.process(spawned.pid) != Some(spawned)
+            || table.process(app_server.pid) != Some(*app_server)
+        {
+            return Ok(false);
+        }
         vouched
-            && table.process(pid) == Some(*caller)
-            && table.process(spawned.pid) == Some(spawned)
-            && table.process(app_server.pid) == Some(*app_server)
     }
 
     /// Whether the transcripts of the chats an app-server that cannot be
@@ -447,7 +456,7 @@ impl LocalSessions {
         app_server: &crate::relay::process::ProcessInfo,
         thread: &str,
         spawned: &codex::app_server::watch::Spawned,
-    ) -> bool {
+    ) -> Result<bool, CallerMiss> {
         use codex::app_server::transcript;
         let table = &*self.table;
         let open = table.opened_files(app_server.pid);
@@ -456,33 +465,55 @@ impl LocalSessions {
             .filter_map(|file| crate::relay::process::codex_thread_of_lock(&file.path))
             .collect();
         if !locks.contains(thread) {
-            return false;
+            return Ok(false);
         }
-        let unstarted = |threads: &BTreeSet<String>| {
+        let history = |threads: &BTreeSet<String>| {
             // The app-server may use a different CODEX_HOME or
             // CODEX_SQLITE_HOME from the relay. Only its own inspectable
-            // stores can prove that these locked chats have never written.
+            // stores can prove that these locked chats have no durable
+            // history requiring another pending-call check.
             let Ok(home) = codex::stop_hook::trust::live::process_home(table, app_server.pid, None)
             else {
-                return false;
+                return codex::rollout::DurableHistory::Uninspectable;
             };
             let Ok(sqlite_home) =
                 codex::stop_hook::trust::live::sqlite_home(table, app_server.pid, &home)
             else {
-                return false;
+                return codex::rollout::DurableHistory::Uninspectable;
             };
             let config = CodexConfig {
                 home,
                 sqlite_home,
                 ..self.config.codex.clone()
             };
-            codex::rollout::never_written(&config, threads)
+            codex::rollout::durable_history(&config, threads)
         };
-        let Some(rollouts) = transcript::held_rollouts(&locks, &open, unstarted) else {
-            crate::relay::diagnostics::write(format_args!(
-                "codex transcript witness: refused {thread}: a recorded held chat has no open rollout"
-            ));
-            return false;
+        let held = match transcript::held_rollouts(&locks, &open, history) {
+            Ok(held) => held,
+            Err(refusal) => {
+                let detail = match refusal {
+                    transcript::HeldRolloutsRefusal::ConflictingRollouts => {
+                        "the open rollouts disagree"
+                    }
+                    transcript::HeldRolloutsRefusal::AbsentWithoutShutdownProof => {
+                        "a held chat has no rollout and store absence cannot prove shutdown"
+                    }
+                    transcript::HeldRolloutsRefusal::RecordedWithoutRollout => {
+                        "a recorded held chat has no open rollout"
+                    }
+                    transcript::HeldRolloutsRefusal::UninspectableStore => {
+                        "a held chat has no rollout and its Codex stores cannot prove it empty"
+                    }
+                };
+                crate::relay::diagnostics::write(format_args!(
+                    "codex transcript witness: refused {thread}: {detail}"
+                ));
+                return if refusal == transcript::HeldRolloutsRefusal::AbsentWithoutShutdownProof {
+                    Err(CallerMiss::CodexHistoryUnavailable)
+                } else {
+                    Ok(false)
+                };
+            }
         };
         // Linux reads its boot time in whole seconds, so a process's start
         // there can show up to a second early or late.
@@ -491,15 +522,15 @@ impl LocalSessions {
             crate::relay::process::StartClock::Micros
             | crate::relay::process::StartClock::Windows => 50,
         };
-        let held = |open: &[crate::relay::process::OpenedFile]| {
+        let reread = |open: &[crate::relay::process::OpenedFile]| {
             let locks: std::collections::BTreeSet<String> = open
                 .iter()
                 .filter_map(|file| crate::relay::process::codex_thread_of_lock(&file.path))
                 .collect();
-            transcript::held_rollouts(&locks, open, unstarted)
+            transcript::held_rollouts(&locks, open, history)
         };
         match transcript::vouch(
-            &rollouts,
+            held.rollouts(),
             thread,
             spawned,
             slack_ms,
@@ -507,19 +538,24 @@ impl LocalSessions {
         ) {
             // The chats the app-server holds must be the ones read: a chat
             // that opened meanwhile was never checked.
-            Ok(()) if held(&table.opened_files(app_server.pid)).as_ref() == Some(&rollouts) => true,
-            Ok(()) => {
-                crate::relay::diagnostics::write(format_args!(
+            Ok(()) => match reread(&table.opened_files(app_server.pid)) {
+                Ok(current) if current == held => Ok(true),
+                Err(transcript::HeldRolloutsRefusal::AbsentWithoutShutdownProof) => {
+                    Err(CallerMiss::CodexHistoryUnavailable)
+                }
+                _ => {
+                    crate::relay::diagnostics::write(format_args!(
                     "codex transcript witness: refused {thread}: the held chats changed while reading"
                 ));
-                false
-            }
+                    Ok(false)
+                }
+            },
             Err(refusal) => {
                 crate::relay::diagnostics::write(format_args!(
                     "codex transcript witness: refused {thread} for pid {}: {refusal:?}",
                     spawned.pid
                 ));
-                false
+                Ok(false)
             }
         }
     }
@@ -1366,12 +1402,15 @@ impl LocalInjector {
 
     fn can_reply(&self, target: &Target) -> bool {
         match target.kind {
-            SessionKind::Codex => codex::thread_is_live(
+            // T3 reopens its exact thread before the reply command can run.
+            // When it runs, the socket still rechecks the caller's writer proof.
+            SessionKind::Codex => !codex::live_threads(
                 &self.config.codex,
                 &*self.table,
                 self.config.uid,
-                &target.id,
-            ),
+                [target.id.as_str()],
+            )
+            .is_empty(),
             SessionKind::ClaudeTerminal => {
                 claude::terminal_session(&self.config.claude, &*self.table, &target.id)
                     .is_some_and(|session| session.can_reply())
@@ -1903,10 +1942,47 @@ impl Injector for LocalInjector {
         registration: &crate::relay::store::Registration,
         route: &crate::relay::inject::DeliveryRoute<'_>,
         text: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> InjectOutcome {
         self.deliver_native_continuation(registration, route, text, admit)
     }
+    fn native_turn_receipts(&self, registration: &crate::relay::store::Registration) -> bool {
+        registration.target.kind == SessionKind::Codex
+            && crate::relay::native_continuation::eligible(registration)
+    }
+
+    fn inject_native_with_receipt(
+        &self,
+        registration: &crate::relay::store::Registration,
+        route: &crate::relay::inject::DeliveryRoute<'_>,
+        text: &str,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+        accepted: &(dyn Fn(crate::relay::codex::TurnReceipt) + Send + Sync),
+    ) -> InjectOutcome {
+        if route.native && self.native_turn_receipts(registration) {
+            if let Some(deadline) = route.voice_fast_until {
+                return self
+                    .codex
+                    .inject_native_existing_fast_guarded_until_with_receipt(
+                        &registration.target.id,
+                        route.message_id,
+                        text,
+                        admit,
+                        deadline,
+                        accepted,
+                    );
+            }
+            return self.codex.inject_native_existing_guarded_with_receipt(
+                &registration.target.id,
+                route.message_id,
+                text,
+                admit,
+                accepted,
+            );
+        }
+        self.inject_native(registration, route, text, admit)
+    }
+
     fn inject(&self, target: &Target, message_id: &str, text: &str) -> InjectOutcome {
         self.deliver_via_messaging(
             target,
@@ -1944,6 +2020,28 @@ impl Injector for LocalInjector {
         (registration.target.kind == SessionKind::Codex).then(|| {
             self.codex
                 .wait_for_turn(&registration.target.id, message_id, text, spawned)
+        })
+    }
+
+    fn waiting_codex_turn_checked(
+        &self,
+        registration: &crate::relay::store::Registration,
+        message_id: &str,
+        text: &str,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        let spawned = registration
+            .spawn
+            .as_ref()
+            .is_some_and(|s| s.harness == "codex" && s.taken_over_at.is_none());
+        (registration.target.kind == SessionKind::Codex).then(|| {
+            self.codex.wait_for_turn_checked(
+                &registration.target.id,
+                message_id,
+                text,
+                spawned,
+                Some(admit),
+            )
         })
     }
 
@@ -3197,6 +3295,179 @@ mod tests {
             .table
             .insert(440, tool(400, elsewhere, theirs, shell_argv()));
         assert!(world.sessions.caller(440).is_err());
+
+        // A Python child can use the command witness only if the launching
+        // process still carries the whole script, including the heredoc.
+        let wrapped = "python3 - <<'PY'\nimport subprocess\nsubprocess.run(['agent-relay-probe', 'settings'])\nPY";
+        let call = "exec-shared-caller-python-settings";
+        codex::app_server::watch::seed(THREAD, call, &["/bin/zsh", "-lc", wrapped], STARTED_MS);
+        let python = |parent| FakeProcess {
+            executable: Some("/usr/bin/python3".into()),
+            ..tool(parent, THREAD, call, vec!["python3".into(), "-".into()])
+        };
+        let settings = |parent| FakeProcess {
+            executable: Some("/opt/relay/agent-relay-probe".into()),
+            ..tool(
+                parent,
+                THREAD,
+                call,
+                vec!["agent-relay-probe".into(), "settings".into()],
+            )
+        };
+        world.table.insert(450, python(400));
+        world.table.insert(451, settings(450));
+        assert!(matches!(
+            world.sessions.caller(451),
+            Err(CallerMiss::Unattributed)
+        ));
+        // Under the same complete announcement, the retained shell can
+        // establish caller identity for its ordinary descendant.
+        world.table.insert(
+            460,
+            tool(
+                400,
+                THREAD,
+                call,
+                vec!["/bin/zsh".into(), "-c".into(), wrapped.into()],
+            ),
+        );
+        world.table.insert(461, python(460));
+        world.table.insert(462, settings(461));
+        assert_eq!(target_of(&world, 462), Some(codex(THREAD)));
+        world.table.insert(
+            463,
+            FakeProcess {
+                uid: 0,
+                ..settings(461)
+            },
+        );
+        assert!(matches!(
+            world.sessions.caller(463),
+            Err(CallerMiss::Unattributed)
+        ));
+    }
+
+    #[test]
+    fn native_read_turn_requires_a_trusted_read_helper_and_provider_turn() {
+        let world = world_with_clock(StartClock::Micros);
+        let helper = PathBuf::from("/opt/relay/agent-relay-probe");
+        let message_ref = "0123456789ab";
+        let call = "exec-native-explicit-read-proof";
+        let turn = "019a0000-0000-7000-8000-0000000000c2";
+        let script = "/opt/relay/agent-relay-probe read 0123456789ab --socket /socket";
+        let target = Target::new(SessionKind::Codex, THREAD);
+        world.table.insert(
+            400,
+            FakeProcess {
+                executable: Some(codex_exe()),
+                arguments: vec![
+                    "codex".into(),
+                    "app-server".into(),
+                    "--listen".into(),
+                    "unix://".into(),
+                ],
+                ..process(1, 130)
+            },
+        );
+        let tool = |parent, argv: Vec<String>| FakeProcess {
+            environment: [
+                ("CODEX_THREAD_ID".into(), THREAD.into()),
+                ("CODEX_TOOL_CALL_ID".into(), call.into()),
+            ]
+            .into(),
+            arguments: argv,
+            ..process(parent, 5_020_000)
+        };
+        world.table.insert(
+            410,
+            tool(400, vec!["/bin/zsh".into(), "-c".into(), script.into()]),
+        );
+        let helper_process = || FakeProcess {
+            executable: Some(helper.clone()),
+            ..tool(
+                410,
+                vec![
+                    helper.to_string_lossy().into(),
+                    "read".into(),
+                    message_ref.into(),
+                    "--socket".into(),
+                    "/socket".into(),
+                ],
+            )
+        };
+        world.table.insert(411, helper_process());
+        codex::app_server::watch::seed_turn(
+            THREAD,
+            call,
+            &["/bin/zsh", "-lc", script],
+            5_000,
+            turn,
+        );
+        assert!(world
+            .sessions
+            .native_read_turn(411, &target, message_ref, &helper)
+            .is_none());
+        world
+            .table
+            .trusted_relay_helpers
+            .lock()
+            .unwrap()
+            .insert(helper.clone());
+        assert!(world
+            .sessions
+            .native_read_turn(411, &target, message_ref, &helper)
+            .is_none());
+        world
+            .table
+            .trusted_native_read_helpers
+            .lock()
+            .unwrap()
+            .insert(helper.clone());
+        let proven = world
+            .sessions
+            .native_read_turn(411, &target, message_ref, &helper)
+            .unwrap();
+        assert_eq!(proven.turn_id, turn);
+        assert_eq!(proven.session_id, THREAD);
+        assert_eq!(proven.pid, 411);
+        world.table.executable_sequence.lock().unwrap().insert(
+            400,
+            vec![codex_exe(), PathBuf::from("/usr/bin/replaced-server")],
+        );
+        assert!(
+            world
+                .sessions
+                .native_read_turn(411, &target, message_ref, &helper)
+                .is_none(),
+            "an exec keeps PID/start but must invalidate provider proof"
+        );
+        world.table.executable_sequence.lock().unwrap().remove(&400);
+        assert!(world
+            .sessions
+            .native_read_turn(411, &target, "aaaaaaaaaaaa", &helper)
+            .is_none());
+        assert!(world
+            .sessions
+            .native_read_turn(
+                411,
+                &Target::new(SessionKind::Codex, turn),
+                message_ref,
+                &helper
+            )
+            .is_none());
+        let mut other = helper_process();
+        other.arguments = vec!["probe".into(), "relay".into(), "socket-request".into()];
+        world.table.insert(411, other);
+        assert!(world
+            .sessions
+            .native_read_turn(411, &target, message_ref, &helper)
+            .is_none());
+        world.table.insert(411, helper_process());
+        codex::app_server::watch::seed(THREAD, call, &["/bin/zsh", "-lc", script], 5_000);
+        assert!(world
+            .sessions
+            .native_read_turn(411, &target, message_ref, &helper)
+            .is_none());
     }
 
     // An app-server another program runs over stdio (the ChatGPT desktop
@@ -3338,17 +3609,22 @@ mod tests {
             Err(CallerMiss::Unattributed)
         ));
 
-        // A different app-server CODEX_HOME cannot borrow the relay's
-        // empty-thread verdict. The alternate home has recorded this lock.
+        // A different app-server CODEX_HOME cannot borrow the relay's store
+        // verdict. Even once every durable record is absent, that does not
+        // prove whether this is a never-written chat or a delete whose
+        // runtime shutdown timed out or failed to submit.
         let ghost = "019a0000-0000-7000-8000-0000000000d3";
         let relay_db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
         relay_db
             .execute_batch("create table if not exists threads (id text primary key)")
             .unwrap();
-        assert!(codex::rollout::never_written(
-            &world.sessions.config.codex,
-            &BTreeSet::from([ghost.to_string()]),
-        ));
+        assert_eq!(
+            codex::rollout::durable_history(
+                &world.sessions.config.codex,
+                &BTreeSet::from([ghost.to_string()]),
+            ),
+            codex::rollout::DurableHistory::Absent
+        );
         let other_home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(other_home.path().join("sessions")).unwrap();
         let other_db =
@@ -3383,10 +3659,69 @@ mod tests {
             Err(CallerMiss::Unattributed)
         ));
         other_db.execute("delete from threads", []).unwrap();
+        let archive = other_home.path().join("archived_sessions");
+        std::fs::create_dir(&archive).unwrap();
+        let archived = archive.join(format!("rollout-2026-11-25T16-29-28-{ghost}.jsonl"));
+        std::fs::write(&archived, b"{}\n").unwrap();
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
+        std::fs::remove_file(&archived).unwrap();
+        std::fs::remove_dir(&archive).unwrap();
+        std::fs::write(&archive, b"not a directory").unwrap();
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::Unattributed)
+        ));
+        std::fs::remove_file(&archive).unwrap();
+        assert!(matches!(
+            world.sessions.caller(410),
+            Err(CallerMiss::CodexHistoryUnavailable)
+        ));
         assert_eq!(
-            world.sessions.caller(410).map(|row| row.target).ok(),
-            Some(codex(THREAD))
+            world
+                .sessions
+                .caller_among_held(410, &codex(THREAD))
+                .unwrap()
+                .target,
+            codex(THREAD),
+            "the existing opt-in token fallback still checks this caller's own host"
         );
+        assert!(world
+            .sessions
+            .caller_among_held(410, &codex("019a0000-0000-7000-8000-0000000000ff"))
+            .is_none());
+        // A sibling lock appearing during vouch's wait must produce the
+        // same actionable refusal as one present at the first observation.
+        let after = world.table.opened_files(400);
+        let before = after
+            .iter()
+            .filter(|file| file.path != lock(ghost))
+            .cloned()
+            .collect();
+        world
+            .table
+            .opened_files_sequence
+            .lock()
+            .unwrap()
+            .insert(400, vec![before, after]);
+        let app_server = world.table.process(400).unwrap();
+        let spawned = world.table.process(410).unwrap();
+        assert!(matches!(
+            world.sessions.transcript_vouches(
+                &app_server,
+                THREAD,
+                &codex::app_server::watch::Spawned {
+                    pid: spawned.pid,
+                    start: spawned.start,
+                    start_ms: STARTED_MS + 20,
+                    argv: world.table.arguments(410),
+                }
+            ),
+            Err(CallerMiss::CodexHistoryUnavailable)
+        ));
+        world.table.opened_files_sequence.lock().unwrap().clear();
         world
             .table
             .unreadable_environment

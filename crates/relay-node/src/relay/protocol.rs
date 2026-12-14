@@ -180,7 +180,10 @@ pub enum ErrorKind {
     NotSignedIn,
     /// A value the daemon refuses on principle (for example a non-https origin).
     Refused,
-    /// Relaycast could not be reached, or failed on its side (5xx).
+    /// Relaycast could not be reached, failed on its side (5xx), or
+    /// Cloudflare Access in front of the site turned the request away (its
+    /// login redirect or block page). All are retryable; an Access block's
+    /// message names the service-token setting or policy to fix.
     RelaycastUnreachable,
     /// Relaycast refused the request as made (a 4xx other than those below);
     /// repeating it unchanged cannot succeed.
@@ -293,6 +296,9 @@ impl RpcError {
                 ErrorKind::CloudRefused
             }
             CloudError::Status { .. } | CloudError::Unreachable => ErrorKind::CloudFailed,
+            // The operator can fix the service token, so this is retryable:
+            // cleanup keeps what it could not remove.
+            CloudError::AccessBlocked(_) => ErrorKind::CloudFailed,
         };
         RpcError::new(kind, error.to_string())
     }
@@ -309,6 +315,9 @@ impl RpcError {
         error: &relaycast::RelayError,
     ) -> RpcError {
         use crate::relay::node_credential::{is_node_mismatch, is_scope_denied};
+        if let Some(message) = crate::relay::cf_access::relay_error_block(error) {
+            return RpcError::new(ErrorKind::RelaycastUnreachable, message);
+        }
         match error {
             relaycast::RelayError::Api {
                 code,
@@ -331,6 +340,12 @@ impl RpcError {
     /// Maps an SDK failure to a safe error. The SDK's own message can carry a
     /// response body, so it is never forwarded.
     pub fn from_relaycast(error: &relaycast::RelayError) -> RpcError {
+        // Cloudflare Access in front of the site: say which variables to set.
+        // Retryable, not a refusal: the operator can fix the service token,
+        // so cleanup keeps the registration (`integration_cleanup_refused`).
+        if let Some(message) = crate::relay::cf_access::relay_error_block(error) {
+            return RpcError::new(ErrorKind::RelaycastUnreachable, message);
+        }
         match error {
             // A billing-period quota is also HTTP 429, but immediate retries
             // cannot recover it like a short-lived request-rate limit.
@@ -647,5 +662,28 @@ mod tests {
         let mapped = RpcError::from_relaycast(&unreadable);
         assert_eq!(mapped.data.kind, ErrorKind::Internal);
         assert!(!mapped.data.retryable);
+    }
+
+    /// The operator can fix a refused service token, so an Access block is
+    /// retryable and agent removal keeps the integration for its retry.
+    #[test]
+    fn an_access_block_is_retryable() {
+        let blocked = relaycast::RelayError::Api {
+            code: "invalid_response_body".into(),
+            message: "Server returned a non-JSON 403 response: expected value; body: <!DOCTYPE html><html><head><title>Forbidden | Cloudflare Access</title>".into(),
+            status: 403,
+            request_id: None,
+            attempts: 1,
+            retry_after_ms: None,
+            details: None,
+        };
+        for mapped in [
+            RpcError::from_relaycast(&blocked),
+            RpcError::from_relaycast_for(crate::relay::workspace::KeyKind::NodeScoped, &blocked),
+        ] {
+            assert_eq!(mapped.data.kind, ErrorKind::RelaycastUnreachable);
+            assert!(mapped.data.retryable);
+            assert!(mapped.message.starts_with("blocked by Cloudflare Access"));
+        }
     }
 }
