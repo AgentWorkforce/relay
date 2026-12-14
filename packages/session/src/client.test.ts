@@ -521,6 +521,21 @@ describe('SessionClient', () => {
     ]);
   });
 
+  it.each(['00:0:00', '00:00:0', '0:0:0'])(
+    'orders submillisecond timestamps with an unpadded clock %s',
+    (clock) => {
+      const later = `Thu, 01 Jan 1970 ${clock}.0002 GMT`;
+      const earlier = `Thu, 01 Jan 1970 ${clock}.0001 GMT`;
+      const conversation = retainedConversationPage({
+        messages: [
+          relaycastMessage({ id: 'later', createdAt: later }),
+          relaycastMessage({ id: 'earlier', createdAt: earlier }),
+        ],
+      });
+      expect(buildReplayTimeline([], conversation).map((entry) => entry.timestamp)).toEqual([earlier, later]);
+    }
+  );
+
   it('keeps fractional precision after leading and nested date comments', () => {
     const later = '(UTC) Thu, 01 Jan 1970 00:00:00.0002 GMT';
     const earlier = '(UTC) Thu, 01 Jan 1970 00:00:00.0001 GMT';

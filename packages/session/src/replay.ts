@@ -187,7 +187,7 @@ function clockFraction(timestamp: string): RegExpExecArray | null {
     const ch = timestamp[i];
     if (ch === '(') depth++;
     else if (ch === ')' && depth > 0) depth--;
-    else if (ch === ':' && depth === 0) return /^:\d{2}:\d{2}\.(\d{3})(\d+)/u.exec(timestamp.slice(i));
+    else if (ch === ':' && depth === 0) return /^:\d{1,2}:\d{1,2}\.(\d{3})(\d+)/u.exec(timestamp.slice(i));
   }
   return null;
 }
