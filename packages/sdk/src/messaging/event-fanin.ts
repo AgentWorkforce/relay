@@ -281,8 +281,8 @@ export function createEventFanIn(
       if (seenSources.has(source)) return;
       seenSources.add(source);
       sources.push(source);
-      attachSourceForwarding(source);
       if (connectRequested) {
+        attachSourceForwarding(source);
         connectSource(source);
         clearNoSourceTimer();
         // The agent transport is the real event stream; stop the workspace

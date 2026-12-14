@@ -153,6 +153,26 @@ describe('createEventFanIn', () => {
     expect(received).toHaveLength(2);
   });
 
+  it('keeps a source added after disconnect silent until reconnect', async () => {
+    const fanIn = createEventFanIn(undefined);
+    fanIn.addSource(createFakeEventsSurface().surface);
+    const handler = vi.fn();
+    fanIn.on('messageCreated', handler);
+    fanIn.connect();
+    await fanIn.disconnect();
+
+    // Another owner can have an active connection to a newly registered source.
+    const late = createFakeEventsSurface();
+    fanIn.addSource(late.surface);
+    late.emit(messageCreated('while-disconnected'));
+    expect(handler).not.toHaveBeenCalled();
+
+    fanIn.connect();
+    late.emit(messageCreated('after-reconnect'));
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(handler).toHaveBeenCalledWith(messageCreated('after-reconnect'));
+  });
+
   it('never dedupes per-source transport events', () => {
     const fanIn = createEventFanIn(undefined);
     const a = createFakeEventsSurface();
