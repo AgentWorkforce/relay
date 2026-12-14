@@ -481,7 +481,11 @@ the bridge socket is for UIs, the relay-send socket for sessions
   set. An invalid ID is
   refused rather than tried as anything else. Without it, the nearest
   ancestor that is a live Claude Code session with its recorded start time
-  (and whose executable is Claude Code), or a trusted Codex running
+  (and whose executable is Claude Code: a `claude`, a native installer's
+  `claude/versions/<version>`, npm's native
+  `@anthropic-ai/claude-code/bin/claude.exe`, or Node or Bun running a
+  script in that package, owned by root or the user and writable by no one
+  else), or a trusted Codex running
   `resume <thread>` while holding that thread's writer lock; the walk ends
   at the first Codex either way. On Linux a Codex is trusted only in the
   folders its installers use. Likewise an OpenCode process or managed
