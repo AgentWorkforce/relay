@@ -251,6 +251,11 @@ jobs:
       - name: Test native session transport deadlines
         shell: bash
         run: 'cargo test --locked --lib relay::transport::windows::deadline_tests::expired_deadline_does_not_poll_ready_work -- --exact'
+      # socket-request under Git Bash: an MSYS-rewritten route is taken back
+      # only after a real installation check (customer-success #12).
+      - name: Test the session socket client
+        shell: bash
+        run: 'cargo test --locked --lib -- relay::cli::socket_request:: relay::cli::tests::'
       # Codex discovery on real Windows (relay#2239): the bundled desktop-app
       # executable, the app router's named pipe, the handle scan of a real
       # codex.exe holding a writer lock, and the path forms it reports.
