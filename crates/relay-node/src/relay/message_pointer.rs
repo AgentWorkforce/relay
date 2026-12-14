@@ -455,9 +455,9 @@ fn is_message_ref(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// What a terminal session is handed for `text`: its attribution line and
-/// `read_command`, two short lines. `None` for text without an attribution,
-/// which is sent whole.
+/// What a terminal session is handed for `text`: its attribution, any
+/// unverified approval notice and its `read_command`. `None` for text
+/// without an attribution, which is sent whole.
 pub fn pointer(text: &str, read_command: &str) -> Option<String> {
     use crate::relay::delivery::policy::{CONNECT_PREFIX, RELAYED_PREFIXES};
     let [peer, native] = RELAYED_PREFIXES;
@@ -706,6 +706,27 @@ mod tests {
         assert_eq!(MessageRef::in_text(&pointer), Some(message_ref));
         assert!(!pointer.contains("Please check CI."));
         assert_eq!(super::pointer("hello from the person", &command), None);
+    }
+
+    #[test]
+    fn a_pointer_keeps_the_cores_unverified_notice_outside_the_body() {
+        use crate::relay::delegation::VerificationFailure;
+        use crate::relay::delivery::policy::{
+            delegate_framed, unverified_approval_line, with_owner_line,
+            with_unverified_approval_line,
+        };
+        let peer = relayed("m1");
+        let framed =
+            with_unverified_approval_line(&with_owner_line(&peer), VerificationFailure::SignedOut);
+        let notice = unverified_approval_line(&framed).unwrap();
+        let short = pointer(&framed, "read-command").unwrap();
+        assert_eq!(short.lines().nth(1), Some(notice));
+        assert_eq!(short.lines().count(), 3);
+        assert!(!delegate_framed(&short));
+        let body_copy = peer.replace("Please check CI.", notice);
+        assert!(!pointer(&body_copy, "read-command")
+            .unwrap()
+            .contains(notice));
     }
 
     // A teammate's message the Claude plugin starts as a user turn carries

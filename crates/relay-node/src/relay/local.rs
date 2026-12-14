@@ -3121,6 +3121,52 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_npm_native_claude_session_names_its_caller() {
+        use std::os::unix::fs::PermissionsExt;
+        let world = world();
+        world
+            .table
+            .kernel_claude
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let install = tempfile::tempdir().unwrap();
+        let place = |relative: &str| {
+            let path = install.path().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::canonicalize(path).unwrap()
+        };
+        // `npm i -g @anthropic-ai/claude-code`: the kernel reports the
+        // package's native `bin/claude.exe`, and an SDK run's arguments
+        // need not name Claude at all.
+        let native = place("lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe");
+        let elsewhere = place("bin/claude.exe");
+        let run = |executable: &Path| {
+            let mut claude = world.table.process_record(300).unwrap();
+            claude.executable = Some(executable.to_path_buf());
+            claude.arguments = vec!["claude.exe".into(), "--resume".into()];
+            world.table.insert(300, claude);
+        };
+        run(&native);
+        let claude = Target::new(SessionKind::ClaudeTerminal, CLAUDE);
+        assert_eq!(target_of(&world, 320), Some(claude.clone()));
+        assert_eq!(target_of(&world, 300), Some(claude));
+        // Writable by its group, or a `claude.exe` outside the package: the
+        // record names nobody.
+        std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(matches!(
+            world.sessions.caller(320),
+            Err(CallerMiss::Unattributed)
+        ));
+        run(&elsewhere);
+        assert!(matches!(
+            world.sessions.caller(320),
+            Err(CallerMiss::Unattributed)
+        ));
+    }
+
     #[test]
     fn a_send_token_may_pick_only_among_its_app_servers_own_chats() {
         let world = world();
