@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `agent-relay-node`: Claude Code installed with `npm i -g @anthropic-ai/claude-code` can register, check its setup and send again. Its sessions run the package's native `bin/claude.exe`, which Relay did not recognize as Claude Code, so they were refused as `not_a_relay_session`. A `claude.exe` outside Anthropic's package is still not recognized outside Windows.
+- `agent-relay-node`: public staging explains when the desktop could not verify an attached owner approval. An empty Cloud key set replaces previously cached keys.
 
 - `agent-relay-node`: Devin messages remain queued when a managed connection confirms it did not send them, so a foreground change does not discard them.
 
