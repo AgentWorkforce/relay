@@ -470,6 +470,7 @@ describe('SessionClient', () => {
         relaycastMessage({ id: 'last', createdAt: '2026-08-13T08:00:00.123456Z' }),
         relaycastMessage({ id: 'first', createdAt: '2026-08-13T08:00:00.123Z' }),
         relaycastMessage({ id: 'tied', createdAt: '2026-08-13T07:00:00.123000-01:00' }),
+        relaycastMessage({ id: 'padded', createdAt: '2026-08-13T08:00:00.123400Z' }),
         relaycastMessage({ id: 'middle', createdAt: '2026-08-13T08:00:00.1234Z' }),
       ],
     });
@@ -477,9 +478,73 @@ describe('SessionClient', () => {
     expect(buildReplayTimeline([], conversation).map((entry) => entry.timestamp)).toEqual([
       '2026-08-13T08:00:00.123Z',
       '2026-08-13T07:00:00.123000-01:00',
+      '2026-08-13T08:00:00.123400Z',
       '2026-08-13T08:00:00.1234Z',
       '2026-08-13T08:00:00.123456Z',
     ]);
+  });
+
+  it('orders long fractions by all their digits, including leading zeros', () => {
+    const prefix = '1970-01-01T00:00:00.';
+    const zeros = '0'.repeat(100_000);
+    const conversation = retainedConversationPage({
+      messages: [
+        relaycastMessage({ id: 'last', createdAt: `${prefix}013Z` }),
+        relaycastMessage({ id: 'tiny', createdAt: `${prefix}${zeros}123456789Z` }),
+        relaycastMessage({ id: 'middle', createdAt: `${prefix}0123456789Z` }),
+        relaycastMessage({ id: 'zero', createdAt: `${prefix}000Z` }),
+      ],
+    });
+
+    const timeline = buildReplayTimeline([], conversation);
+    expect(timeline.map((entry) => entry.source === 'relaycast' && entry.message.id)).toEqual([
+      'zero',
+      'tiny',
+      'middle',
+      'last',
+    ]);
+  });
+
+  it('ignores timestamp-like text in date comments and keeps invalid timestamps last', () => {
+    const commented = 'Thu, 01 Jan 1970 00:00:00 GMT (log 09:12:12.3456)';
+    const later = '1970-01-01 00:00:00.0001Z';
+    const timestamps = ['invalid-b', later, commented, 'invalid-a'];
+    const conversation = retainedConversationPage({
+      messages: timestamps.map((createdAt, index) => relaycastMessage({ id: String(index), createdAt })),
+    });
+
+    expect(buildReplayTimeline([], conversation).map((entry) => entry.timestamp)).toEqual([
+      commented,
+      later,
+      'invalid-a',
+      'invalid-b',
+    ]);
+  });
+
+  it('keeps pre-epoch ties in input order and the latest update in a short prompt', async () => {
+    const conversation = retainedConversationPage({
+      messages: [
+        relaycastMessage({ id: 'latest', createdAt: '1969-12-31T23:59:59.1204Z' }),
+        relaycastMessage({ id: 'tie', createdAt: '1970-01-01T00:59:59.12+01:00' }),
+        relaycastMessage({ id: 'first', createdAt: '1969-12-31T23:59:59.1Z' }),
+      ],
+    });
+    const client = testClient(relayhistoryBackend().fetch, {
+      now: () => new Date('1969-12-31T23:59:59.120Z'),
+      relaycast: { bySessionRef: async () => conversation },
+    });
+    const session = await client.createSession({ cli: 'claude', node: 'node-a', owner: OWNER });
+
+    const { timeline } = await client.replaySession(session.sessionId);
+    expect(timeline.map((entry) => entry.timestamp)).toEqual([
+      '1969-12-31T23:59:59.1Z',
+      '1969-12-31T23:59:59.120Z',
+      '1970-01-01T00:59:59.12+01:00',
+      '1969-12-31T23:59:59.1204Z',
+    ]);
+    const prompt = buildReplayContextPrompt(session, timeline, conversation, { maxReplayChars: 40 });
+    expect(prompt).toContain('"messageId":"latest"');
+    expect(prompt).toContain('3 replay entries omitted below');
   });
 
   it('buildReplayContextPrompt strips terminal-control characters from Relaycast-derived header fields', () => {
