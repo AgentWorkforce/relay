@@ -373,6 +373,19 @@ describe('installing through the tool CLI', () => {
     expect(target('opencode').cliAdd).toBeUndefined();
   });
 
+  it('checks for inline Codex servers before mcp add can overwrite a user entry', () => {
+    withBinary('codex');
+    const file = target('codex').configPath('global', ctx);
+    const original = 'mcp_servers = { agent-relay = { command = "my-own" } }\n';
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, original);
+    const runTool = vi.fn<RunTool>();
+    const result = installTool(target('codex'), launch, { ctx, scope: 'project', runTool });
+    expect(result.status).toBe('failed');
+    expect(runTool).not.toHaveBeenCalled();
+    expect(read(file)).toBe(original);
+  });
+
   it('falls back to writing the file when the CLI fails', () => {
     withBinary('devin');
     const runTool = vi.fn<RunTool>(() => ({ status: 2, output: 'unknown flag' }));
