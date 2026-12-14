@@ -2001,6 +2001,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn refreshing_a_dotted_profile_replaces_its_old_join_matcher() {
+        use crate::relay::{daemon::Config, hosted_mcp, outbound::Build, paths::CorePaths};
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let config = Config {
+            home: home.into(),
+            app_data_dir: home.join("com.agentrelay.desktop.acme.eu"),
+            paths: CorePaths::for_socket(home.join("core.com.agentrelay.desktop.acme.eu.sock"))
+                .unwrap(),
+            env: Default::default(),
+            version: "test".into(),
+            host_name: "test".into(),
+            rediscover_every: std::time::Duration::from_secs(3600),
+            push_timing: Default::default(),
+            delivery_timing: Default::default(),
+        };
+        let commands = build_commands();
+        let command = CodexStopHookSettings::command_for_build(
+            &home.join("probe"),
+            &Build::of(&config.app_data_dir),
+            Path::new("/run/agent-relay-acme/relay.sock"),
+        );
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        write_every_event(home, &[commands[0].clone(), command.clone()]);
+        let settings =
+            settings_for(home, command).with_mcp_server(hosted_mcp::server_for(&config));
+
+        settings.refresh();
+
+        assert!(settings.current());
+        let hooks = settings.read().unwrap();
+        let groups = hooks["hooks"][QUESTION_EVENT].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["matcher"], PRETOOL_MATCHER);
+        // This is the name the Desktop MCP installer writes for acme.eu.
+        assert_eq!(
+            groups[1]["matcher"],
+            "^(request_user_input|mcp__agent[-_]relay[-_]6a5e7a0e28ce__join_relay)$"
+        );
+    }
+
     // Agent Relay, Agent Relay Dev and two profile builds share
     // ~/.codex/hooks.json: each installs, reclaims and removes only its own.
     #[test]
