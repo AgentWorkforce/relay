@@ -24,6 +24,9 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+
+import { parse as parseToml } from 'smol-toml';
 
 import { isBundledBunEntrypointPath } from './agent-relay-mcp-command.js';
 import { describeError } from './describe-error.js';
@@ -277,13 +280,19 @@ export const TOOL_TARGETS: readonly ToolTarget[] = [
 ];
 
 // ---------------------------------------------------------------------------
-// A previous install may still override the user config or prevent Codex
-// from parsing the project. Never rewrite a potentially shared file.
+/**
+ * Check for a legacy project entry without rewriting a shared file.
+ * @param ctx - Project root and user configuration directories.
+ * @returns Cleanup guidance for a marked entry, a read warning, or undefined.
+ */
 export function legacyCodexWarning(ctx: ToolContext): string | undefined {
   const file = path.join(ctx.projectRoot, '.codex', 'config.toml');
   const global = path.join(codexHome(ctx), 'config.toml');
   try {
-    if (!fs.existsSync(file) || realpath(file) === realpath(global)) return;
+    const dir = fs.lstatSync(path.dirname(file), { throwIfNoEntry: false });
+    if (!dir?.isDirectory()) return;
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat?.isFile() || stat.size > 1024 * 1024 || realpath(file) === realpath(global)) return;
     const text = readText(file);
     if (!text || !tomlEntry(text)?.managed) return;
     return `An older Relay install in ${file} may prevent Codex from starting or override the global config. Back up the file and remove only the [mcp_servers.agent-relay] and [mcp_servers.agent-relay.env] sections marked AGENT_RELAY_MANAGED_BY = "relay-init".`;
@@ -807,7 +816,23 @@ function renderToml(entry: Record<string, unknown>): string {
 }
 
 /** Remove our tables, keeping comments that introduce the next table. */
-function tomlWithout(text: string): string {
+function tomlWithout(text: string, codexFile?: string): string {
+  if (!codexFile) return stripRelayTables(text);
+  const expected = codexConfig(codexFile, text);
+  const servers = expected.mcp_servers as Record<string, unknown> | undefined;
+  if (!servers || typeof servers !== 'object' || !(MCP_SERVER_NAME in servers)) return text;
+  delete servers[MCP_SERVER_NAME];
+  if (Object.keys(servers).length === 0) delete expected.mcp_servers;
+  // Keep formatting, but verify that the line edit removed exactly our server.
+  const edited = stripRelayTables(text);
+  const actual = codexConfig(codexFile, edited);
+  if (actual.mcp_servers && !Object.keys(actual.mcp_servers).length) delete actual.mcp_servers;
+  if (!isDeepStrictEqual(expected, actual))
+    throw new Error(`Cannot safely edit the Relay entry in ${codexFile}.`);
+  return edited;
+}
+
+function stripRelayTables(text: string): string {
   const lines = text.split('\n');
   const sections = tomlSections(lines);
   const drop = new Set<number>();
@@ -830,21 +855,26 @@ function tomlWithout(text: string): string {
 
 // --- Shared ------------------------------------------------------------------
 
+// Parse the user file before calling Codex, which otherwise replaces even a
+// user-owned server. Do not print parser excerpts from a private config.
+function codexConfig(file: string, text: string) {
+  try {
+    return parseToml(text);
+  } catch (cause) {
+    throw new Error(`Cannot parse ${file}. Check its TOML, including inline mcp_servers definitions.`, {
+      cause,
+    });
+  }
+}
+
 function readEntry(target: ToolTarget, file: string): ExistingEntry | undefined {
   const text = readText(file);
   if (text === undefined) return undefined;
-  if (target.format.kind === 'toml') {
-    // Check before running Codex too: mcp add can overwrite a user-owned
-    // inline server, and appending a child table would break TOML parsing.
-    if (target.id === 'codex') {
-      const lines = text.split('\n');
-      const root = lines.slice(0, tomlSections(lines)[0].end);
-      if (root.some((line) => /^\s*(?:mcp_servers|"mcp_servers"|'mcp_servers')\s*=/.test(line))) {
-        throw new Error(`${file} defines mcp_servers inline. Convert it to standard TOML tables and retry.`);
-      }
-    }
-    return tomlEntry(text);
+  if (target.id === 'codex') {
+    const servers = codexConfig(file, text).mcp_servers as Record<string, unknown> | undefined;
+    return jsonEntry(target, servers?.[MCP_SERVER_NAME]);
   }
+  if (target.format.kind === 'toml') return tomlEntry(text);
   const doc = parseJsonObject(file, text);
   const servers = jsonServers(file, doc, target.format.container, false);
   return jsonEntry(target, servers?.[MCP_SERVER_NAME]);
@@ -898,9 +928,11 @@ function writeEntryFile(
   const text = readText(file);
   const entry = target.entry(launch, env);
   if (target.format.kind === 'toml') {
-    const base = text === undefined ? '' : tomlWithout(text);
+    const base = text === undefined ? '' : tomlWithout(text, target.id === 'codex' ? file : undefined);
     const separator = base === '' ? '' : base.endsWith('\n\n') ? '' : base.endsWith('\n') ? '\n' : '\n\n';
-    writeKeepingMode(file, `${base}${separator}${renderToml(entry)}`, newFileMode(target, scope));
+    const next = `${base}${separator}${renderToml(entry)}`;
+    if (target.id === 'codex') codexConfig(file, next);
+    writeKeepingMode(file, next, newFileMode(target, scope));
     return;
   }
   const doc = text === undefined ? {} : parseJsonObject(file, text);
@@ -921,7 +953,7 @@ function removeEntryFile(target: ToolTarget, file: string, tidy = false): void {
   let next: string;
   let empty: boolean;
   if (target.format.kind === 'toml') {
-    next = tomlWithout(text);
+    next = tomlWithout(text, target.id === 'codex' ? file : undefined);
     empty = next.trim() === '';
   } else {
     const doc = parseJsonObject(file, text);
@@ -982,7 +1014,7 @@ export function installTool(target: ToolTarget, launch: McpLaunch, op: ToolOpera
     const cliArgs = binary ? target.cliAdd?.(op.scope, launch, env) : undefined;
     if (binary && cliArgs) {
       // `claude mcp add` refuses a name that exists, so drop our old entry first.
-      if (existing) removeEntryFile(target, file);
+      if (existing && target.id !== 'codex') removeEntryFile(target, file);
       const run = (op.runTool ?? defaultRunTool)(binary, cliArgs, {
         cwd: op.ctx.projectRoot,
         env: {

@@ -770,7 +770,8 @@ function saveWorkspace(
  * workspace just set up.
  */
 function globalScopeNote(setup: ServerSetup, scope: InstallScope, installed: ToolId[]): string | undefined {
-  if (scope !== 'global' || installed.length === 0 || !setup.keptActive) return undefined;
+  if ((scope !== 'global' && !installed.includes('codex')) || installed.length === 0 || !setup.keptActive)
+    return undefined;
   return (
     `In projects without their own workspace, globally set up agent tools use the active workspace "${setup.keptActive}". ` +
     `To make "${setup.workspace}" the machine-wide fallback, run: ${switchCommand(setup.workspace)}`
@@ -1040,20 +1041,26 @@ function notesFor(installed: ToolId[], scope: InstallScope, ctx: ToolContext): s
     .filter((note): note is string => Boolean(note));
 }
 
-interface AgentPlan {
-  tools: ToolId[];
-  scope: InstallScope;
+// A shared project launcher may depend on PATH. Resolve a separate user
+// launcher for Codex when the other selected tools use project files.
+function mcpPlans(deps: InitCommandDependencies, ctx: ToolContext, tools: ToolId[], scope: InstallScope) {
+  const groups = new Map<InstallScope, ToolId[]>();
+  for (const id of tools) {
+    const effective = id === 'codex' ? 'global' : scope;
+    const group = groups.get(effective) ?? [];
+    group.push(id);
+    groups.set(effective, group);
+  }
+  return Array.from(groups, ([scope, tools]) => ({ scope, tools, launch: deps.resolveLaunch(ctx, scope) }));
 }
 
-function installAll(
+function installGroup(
   deps: InitCommandDependencies,
-  plan: AgentPlan,
   ctx: ToolContext,
-  launch: McpLaunch
+  { scope, tools, launch }: ReturnType<typeof mcpPlans>[number]
 ): ToolResult[] {
-  return plan.tools.map((id) =>
-    installTool(findToolTarget(id)!, launch, { ctx, scope: plan.scope, runTool: deps.runTool })
-  );
+  deps.warmLaunch(launch);
+  return tools.map((id) => installTool(findToolTarget(id)!, launch, { ctx, scope, runTool: deps.runTool }));
 }
 
 // ---------------------------------------------------------------------------
@@ -2166,10 +2173,10 @@ async function uninstall(deps: InitCommandDependencies, o: InitOptions): Promise
   const noProject = isHomeProjectRoot(ctx.projectRoot);
   if (noProject && o.scope === 'project') {
     deps.log('Not inside a project, so there is no project scope to remove Relay from.');
-    return;
+    if (!o.tools?.includes('codex')) return;
   }
   const scopes: InstallScope[] = o.scope ? [o.scope] : noProject ? ['global'] : ['project', 'global'];
-  const tools = o.tools ?? [...TOOL_IDS];
+  const tools: ToolId[] = noProject && o.scope === 'project' ? ['codex'] : (o.tools ?? [...TOOL_IDS]);
   const warning = tools.includes('codex') && legacyCodexWarning(ctx);
   if (warning) deps.log(`  ! ${warning}`);
   const results = scopes.flatMap((scope) =>
@@ -2312,17 +2319,19 @@ async function runPlain(deps: InitCommandDependencies, o: InitOptions): Promise<
 
   const installed: ToolId[] = [];
   if (plan.mcp.length > 0) {
-    const launch = deps.resolveLaunch(ctx, scope);
-    deps.warmLaunch(launch);
-    deps.log('');
-    deps.log(
-      `Adding the Relay MCP server (${[launch.command, ...launch.args].join(' ')}) to your agent tools:`
-    );
-    for (const result of installAll(deps, { tools: plan.mcp, scope }, ctx, launch)) {
-      deps.log(`  ${describeResult(result, ctx)}`);
-      if (['installed', 'updated', 'unchanged'].includes(result.status)) installed.push(result.id);
+    const plans = mcpPlans(deps, ctx, plan.mcp, scope);
+    for (const entry of plans) {
+      const { launch } = entry;
+      deps.log('');
+      deps.log(
+        `Adding the Relay MCP server (${[launch.command, ...launch.args].join(' ')}) to your agent tools:`
+      );
+      for (const result of installGroup(deps, ctx, entry)) {
+        deps.log(`  ${describeResult(result, ctx)}`);
+        if (['installed', 'updated', 'unchanged'].includes(result.status)) installed.push(result.id);
+      }
+      if (launch.warning) deps.log(`  ! ${launch.warning}`);
     }
-    if (launch.warning) deps.log(`  ! ${launch.warning}`);
     for (const note of notesFor(installed, scope, ctx)) deps.log(`  ${note}`);
     const scopeNote = globalScopeNote(setup, scope, installed);
     if (scopeNote) deps.log(`  ! ${scopeNote}`);
@@ -2462,7 +2471,7 @@ async function runGuided(deps: InitCommandDependencies, o: InitOptions): Promise
   const mcpScope = scope ?? 'project';
 
   // e. Install.
-  const launch = deps.resolveLaunch(ctx, mcpScope);
+  const plans = delivery === 'mcp' ? mcpPlans(deps, ctx, tools, mcpScope) : [];
   const summary =
     delivery === 'inject'
       ? [
@@ -2472,21 +2481,21 @@ async function runGuided(deps: InitCommandDependencies, o: InitOptions): Promise
           'starts in the background (or reuses, when the desktop app already runs one).',
           injectionScopeNote(),
         ]
-      : [
+      : plans.flatMap(({ tools, scope, launch }) => [
           ...tools.map((id) => {
             const target = findToolTarget(id)!;
-            return `${target.label.padEnd(18)} ${displayPath(target.configPath(mcpScope, ctx), ctx)}  (${plannedMethod(
+            return `${target.label.padEnd(18)} ${displayPath(target.configPath(scope, ctx), ctx)}  (${plannedMethod(
               target,
-              mcpScope,
+              scope,
               ctx
             )})`;
           }),
           '',
           `Runs: ${[launch.command, ...launch.args].join(' ')}`,
           `      ${launch.reason}`,
-        ];
+        ]);
   p.note(summary.join('\n'), 'Installation Summary');
-  if (delivery === 'mcp' && launch.warning) p.warn(launch.warning);
+  for (const { launch } of plans) if (launch.warning) p.warn(launch.warning);
   // `--interactive` asks to the end; `--yes` changes nothing here either.
   const proceed = await p.confirm({ message: 'Proceed with installation?', initialValue: true });
   if (proceed === CANCELLED || !proceed) return cancelled();
@@ -2512,9 +2521,11 @@ async function runGuided(deps: InitCommandDependencies, o: InitOptions): Promise
 
   let results: ToolResult[] = [];
   if (plan.mcp.length > 0) {
-    if (delivery === 'inject' && launch.warning) p.warn(launch.warning);
-    deps.warmLaunch(launch);
-    results = installAll(deps, { tools: plan.mcp, scope: mcpScope }, ctx, launch);
+    if (delivery === 'inject') {
+      plans.push(...mcpPlans(deps, ctx, plan.mcp, mcpScope));
+      for (const { launch } of plans) if (launch.warning) p.warn(launch.warning);
+    }
+    results = plans.flatMap((entry) => installGroup(deps, ctx, entry));
     p.note(results.map((result) => describeResult(result, ctx)).join('\n'), 'Relay MCP server');
   }
   const installed = results

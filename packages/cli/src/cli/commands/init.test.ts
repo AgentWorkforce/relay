@@ -716,6 +716,33 @@ describe('relay init agent tools (non-interactive)', () => {
     });
   });
 
+  it.each([true, false])('uses separate launchers for mixed project installs (guided=%s)', async (guided) => {
+    const script = scriptedPrompter([true]);
+    const { run } = setup({
+      isInteractive: () => guided,
+      prompter: () => script.prompter,
+      resolveLaunch: (_ctx, scope) => ({
+        command: scope === 'global' ? '/opt/bin/relay' : 'relay',
+        args: ['mcp'],
+        reason: scope,
+      }),
+    });
+    await run(
+      ...(guided ? ['--interactive'] : []),
+      '--hosted',
+      '--delivery',
+      'mcp',
+      '--tools',
+      'claude,codex',
+      '--scope',
+      'project'
+    );
+    expect(mcpJson().mcpServers['agent-relay'].command).toBe('relay');
+    expect(fs.readFileSync(path.join(toolHome, '.codex', 'config.toml'), 'utf8')).toContain(
+      'command = "/opt/bin/relay"'
+    );
+  });
+
   it('replaces an entry it wrote with an npx cache path on re-run', async () => {
     const npxCache = '/home/me/.npm/_npx/88f578dfe12e5edc/node_modules/.bin/agent-relay';
     const first = setup({ resolveLaunch: () => ({ command: npxCache, args: ['mcp'], reason: 'old' }) });
@@ -3492,6 +3519,11 @@ describe('relay init outside a project', () => {
       await run('--uninstall');
       expect(logs.join('\n')).not.toContain(grok);
       expect(fs.readFileSync(grok, 'utf8')).toContain('"mine"');
+      const codex = path.join(toolHome, '.codex', 'config.toml');
+      fs.mkdirSync(path.dirname(codex), { recursive: true });
+      fs.writeFileSync(codex, '[mcp_servers.agent-relay.env]\nAGENT_RELAY_MANAGED_BY = "relay-init"\n');
+      await setup(inHome).run('--uninstall', '--scope', 'project', '--tools', 'codex');
+      expect(fs.existsSync(codex)).toBe(false);
       const scoped = setup(inHome);
       await scoped.run('--uninstall', '--scope', 'project');
       expect(scoped.logs.join('\n')).toContain('Not inside a project');

@@ -381,7 +381,7 @@ describe('installing through the tool CLI', () => {
     fs.writeFileSync(file, original);
     const runTool = vi.fn<RunTool>();
     const result = installTool(target('codex'), launch, { ctx, scope: 'project', runTool });
-    expect(result.status).toBe('failed');
+    expect(result.status).toBe('kept');
     expect(runTool).not.toHaveBeenCalled();
     expect(read(file)).toBe(original);
   });
@@ -562,6 +562,28 @@ describe('resolveMcpLaunch', () => {
   });
 });
 
+it('preserves a Codex server defined with a quoted dotted key', () => {
+  const file = target('codex').configPath('global', ctx);
+  const original = '"mcp_servers"."agent-relay".command = "custom"\n';
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, original);
+  expect(installTool(target('codex'), launch, { ctx, scope: 'project', useToolCli: false }).status).toBe(
+    'kept'
+  );
+  expect(read(file)).toBe(original);
+});
+
+it('ignores example server maps inside Codex instructions', () => {
+  const file = target('codex').configPath('global', ctx);
+  const original = 'developer_instructions = """\nmcp_servers = {}\n"""\n';
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, original);
+  expect(installTool(target('codex'), launch, { ctx, scope: 'project', useToolCli: false }).status).toBe(
+    'installed'
+  );
+  expect(read(file)).toContain(original);
+});
+
 it('does not extend a closed inline table in the Codex file fallback', () => {
   const file = target('codex').configPath('global', ctx);
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -570,6 +592,7 @@ it('does not extend a closed inline table in the Codex file fallback', () => {
     status: 'failed',
     message: expect.stringContaining('inline'),
   });
+  expect(uninstallTool(target('codex'), { ctx, scope: 'global' }).status).toBe('absent');
   expect(read(file)).toBe('mcp_servers = {}\n');
 });
 
