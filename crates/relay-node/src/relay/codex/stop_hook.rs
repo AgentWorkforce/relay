@@ -71,7 +71,24 @@ pub const QUESTION_EVENT: &str = "PreToolUse";
 /// 0.154 runs PreToolUse for every function tool, this one included, and a
 /// deny reaches the model as the tool's result instead of the dialog.
 pub const QUESTION_TOOL: &str = "request_user_input";
-pub const PRETOOL_MATCHER: &str = "^(request_user_input|mcp__agent[-_]relay__join_relay)$";
+#[cfg(test)]
+const PRETOOL_MATCHER: &str = "^(request_user_input|mcp__agent[-_]relay__join_relay)$";
+
+/// Whether this tool is the hosted join for this build's MCP entry. Codex can
+/// spell the hyphens in an MCP entry name as underscores in its tool names.
+pub fn is_join_tool(server: &str, tool: &str) -> bool {
+    let Some(name) = tool
+        .strip_prefix("mcp__")
+        .and_then(|tool| tool.strip_suffix("__join_relay"))
+    else {
+        return false;
+    };
+    name.len() == server.len()
+        && name
+            .bytes()
+            .zip(server.bytes())
+            .all(|(actual, expected)| actual == expected || (expected == b'-' && actual == b'_'))
+}
 
 /// How long Codex waits for the question hook, in seconds: past the hook
 /// client's own wait (`cli::codex_stop_hook`, 25 s), which is past the
@@ -141,6 +158,7 @@ pub struct CodexStopHookSettings {
     codex_home: PathBuf,
     /// The shell command the hook runs.
     command: String,
+    mcp_server: String,
     inbox: std::sync::Arc<StopHookInbox>,
     trust: Trust,
     /// Refreshes and verifies an already-running owner after disk approval.
@@ -172,6 +190,7 @@ impl CodexStopHookSettings {
         CodexStopHookSettings {
             codex_home,
             command,
+            mcp_server: crate::relay::hosted_mcp::MCP.into(),
             inbox,
             trust: Box::new(move |home, command| {
                 trust::with_app_server(home, command, codex.as_deref())
@@ -185,6 +204,12 @@ impl CodexStopHookSettings {
             alias: None,
             checked: AtomicBool::new(false),
         }
+    }
+
+    /// Restricts hosted joins to the MCP entry written for this build.
+    pub(crate) fn with_mcp_server(mut self, server: String) -> Self {
+        self.mcp_server = server;
+        self
     }
 
     /// Also writes [`SandboxRules`] while the hook is on.
@@ -523,7 +548,9 @@ impl CodexStopHookSettings {
     /// question tool and the managed Relay MCP join, with a longer timeout.
     fn entry(&self, event: &str) -> Value {
         if event == QUESTION_EVENT {
-            return json!({"matcher": PRETOOL_MATCHER, "hooks": [{"type": "command",
+            let server = self.mcp_server.replace('-', "[-_]");
+            let matcher = format!("^({QUESTION_TOOL}|mcp__{server}__join_relay)$");
+            return json!({"matcher": matcher, "hooks": [{"type": "command",
                 "command": self.command, "timeout": QUESTION_TIMEOUT_SECS}]});
         }
         json!({"hooks": [{"type": "command", "command": self.command, "timeout": 10}]})
@@ -1938,6 +1965,83 @@ mod tests {
         let value = json!({"hooks": {"Stop": hooks, "PostToolUse": hooks, "SessionStart": hooks,
             QUESTION_EVENT: questions}});
         std::fs::write(home.join(".codex/hooks.json"), value.to_string()).unwrap();
+    }
+
+    #[test]
+    fn refresh_gives_stock_and_profile_joins_separate_hooks() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+        let commands = build_commands();
+        let stock = settings_for(home.path(), commands[0].clone());
+        let alpha = settings_for(home.path(), commands[2].clone())
+            .with_mcp_server("agent-relay-alpha".into());
+        write_every_event(home.path(), &[commands[0].clone(), commands[2].clone()]);
+
+        stock.install().unwrap();
+        alpha.install().unwrap();
+        assert!(stock.current());
+        assert!(alpha.current());
+        let value = alpha.read().unwrap();
+        let groups = value["hooks"][QUESTION_EVENT].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["matcher"], PRETOOL_MATCHER);
+        assert_eq!(
+            groups[1]["matcher"],
+            "^(request_user_input|mcp__agent[-_]relay[-_]alpha__join_relay)$"
+        );
+        for (tool, stock, alpha) in [
+            ("mcp__agent_relay__join_relay", true, false),
+            ("mcp__agent-relay-alpha__join_relay", false, true),
+            ("mcp__agent_relay_alpha__join_relay", false, true),
+            ("mcp__agent_relay_alpha__send_relay_message", false, false),
+            ("mcp__agent_relay_sessions__join_relay", false, false),
+        ] {
+            assert_eq!(is_join_tool("agent-relay", tool), stock, "{tool}");
+            assert_eq!(is_join_tool("agent-relay-alpha", tool), alpha, "{tool}");
+        }
+    }
+
+    #[test]
+    fn refreshing_a_dotted_profile_replaces_its_old_join_matcher() {
+        use crate::relay::{daemon::Config, hosted_mcp, outbound::Build, paths::CorePaths};
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let config = Config {
+            home: home.into(),
+            app_data_dir: home.join("com.agentrelay.desktop.acme.eu"),
+            paths: CorePaths::for_socket(home.join("core.com.agentrelay.desktop.acme.eu.sock"))
+                .unwrap(),
+            env: Default::default(),
+            version: "test".into(),
+            host_name: "test".into(),
+            rediscover_every: std::time::Duration::from_secs(3600),
+            push_timing: Default::default(),
+            delivery_timing: Default::default(),
+        };
+        let commands = build_commands();
+        let command = CodexStopHookSettings::command_for_build(
+            &home.join("probe"),
+            &Build::of(&config.app_data_dir),
+            Path::new("/run/agent-relay-acme/relay.sock"),
+        );
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        write_every_event(home, &[commands[0].clone(), command.clone()]);
+        let settings =
+            settings_for(home, command).with_mcp_server(hosted_mcp::server_for(&config));
+
+        settings.refresh();
+
+        assert!(settings.current());
+        let hooks = settings.read().unwrap();
+        let groups = hooks["hooks"][QUESTION_EVENT].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["matcher"], PRETOOL_MATCHER);
+        // This is the name the Desktop MCP installer writes for acme.eu.
+        assert_eq!(
+            groups[1]["matcher"],
+            "^(request_user_input|mcp__agent[-_]relay[-_]6a5e7a0e28ce__join_relay)$"
+        );
     }
 
     // Agent Relay, Agent Relay Dev and two profile builds share

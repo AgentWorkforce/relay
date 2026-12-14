@@ -295,6 +295,7 @@ pub fn plugins_with_options(
             local.codex.executable.clone(),
             stop_hook_inbox.clone(),
         )
+        .with_mcp_server(crate::relay::hosted_mcp::server_for(config))
         .with_sandbox_rules(codex::stop_hook::SandboxRules {
             probe: probe.clone(),
             socket: relay_send_socket.clone(),

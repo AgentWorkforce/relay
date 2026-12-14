@@ -33,14 +33,14 @@ mod affinity;
 
 /// Repeat the manual MCP join route after a verified tool call if the
 /// SessionStart context was missed. This does not register the chat.
-fn joining_context(socket: &std::path::Path) -> Option<Value> {
+fn joining_context(socket: &std::path::Path, server: &str) -> Option<Value> {
     let commands = crate::relay::hosted_mcp::CodexSocketCommands::for_probe(
         &super::super::fetch::probe_executable()?,
         socket,
     )?;
     Some(json!({"hookSpecificOutput": {
         "hookEventName": "PostToolUse",
-        "additionalContext": crate::relay::hosted_mcp::codex_preamble(None, &commands)
+        "additionalContext": crate::relay::hosted_mcp::codex_preamble_for(server, None, &commands)
     }}))
 }
 
@@ -153,6 +153,7 @@ impl Outbound {
             })
         });
         let refresh = automatic && identity.is_none() && inbox.needs_discovery_refresh(&thread);
+        let server = crate::relay::hosted_mcp::server_for(&self.core.config);
         let guidance = if event == HookEvent::PostToolUse {
             identity
                 .as_ref()
@@ -160,8 +161,8 @@ impl Outbound {
                 .and_then(|(name, address, link_address)| {
                     let commands = self.codex_socket_commands()?;
                     Some(json!({"hookSpecificOutput":{"hookEventName":"PostToolUse",
-                    "additionalContext": crate::relay::hosted_mcp::codex_preamble(
-                        Some((name.as_str(),address.as_str(),link_address.as_str())), &commands)}}))
+                    "additionalContext": crate::relay::hosted_mcp::codex_preamble_for(
+                        &server, Some((name.as_str(),address.as_str(),link_address.as_str())), &commands)}}))
                 })
         } else {
             None
@@ -182,7 +183,7 @@ impl Outbound {
                     .plugins
                     .relay_send
                     .as_ref()
-                    .and_then(|send| joining_context(&send.socket))
+                    .and_then(|send| joining_context(&send.socket, &server))
             })
             .flatten()
         });
@@ -473,7 +474,8 @@ impl Outbound {
                 }
             }
         }
-        let text = crate::relay::hosted_mcp::codex_preamble(
+        let text = crate::relay::hosted_mcp::codex_preamble_for(
+            &crate::relay::hosted_mcp::server_for(&self.core.config),
             identity.as_ref().map(|(name, address, link_address)| {
                 (name.as_str(), address.as_str(), link_address.as_str())
             }),

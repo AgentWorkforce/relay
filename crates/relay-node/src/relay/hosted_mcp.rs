@@ -29,6 +29,51 @@ pub const SERVER_NAME: &str = "agent-relay-sessions";
 /// such as Codex's "Agent Relay in ChatGPT" connector, for this one.
 pub const MCP: &str = "agent-relay";
 
+/// The hosted MCP name a Desktop profile shares with its hooks. A stock
+/// core can use a custom socket without changing its MCP name. Packaged
+/// profiles have a named app data directory and a matching core socket.
+pub fn server_for(config: &crate::relay::daemon::Config) -> String {
+    use crate::relay::{app_store::APP_ID, local::is_development, paths};
+    use sha2::{Digest, Sha256};
+
+    const PROFILE_ID_MAX: usize = 20;
+    if is_development(config) || config.paths.socket == paths::default_socket(&config.home) {
+        return MCP.into();
+    }
+    let Some(bundle) = config
+        .app_data_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+    else {
+        return MCP.into();
+    };
+    let prefix = "com.agentrelay.desktop.";
+    let qualified_socket = format!("core.{bundle}.sock");
+    if bundle == APP_ID
+        || (!bundle.starts_with(prefix)
+            && config
+                .paths
+                .socket
+                .file_name()
+                .and_then(|name| name.to_str())
+                != Some(&qualified_socket))
+    {
+        return MCP.into();
+    }
+    let profile = bundle.strip_prefix(prefix).unwrap_or(bundle);
+    let id = if !profile.is_empty()
+        && profile.len() <= PROFILE_ID_MAX
+        && profile
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        profile.to_string()
+    } else {
+        format!("{:x}", Sha256::digest(profile.as_bytes()))[..12].to_string()
+    };
+    format!("{MCP}-{id}")
+}
+
 /// The `POST /register` value for a session without the hosted MCP.
 pub const NO_SERVER: &str = "none";
 
@@ -177,12 +222,23 @@ pub fn dm_reply_hint(
     socket_hint: Option<&str>,
     address: &str,
 ) -> Option<String> {
+    dm_reply_hint_for(MCP, access, recipient, reply_to, socket_hint, address)
+}
+
+pub(crate) fn dm_reply_hint_for(
+    server: &str,
+    access: McpAccess,
+    recipient: &str,
+    reply_to: &str,
+    socket_hint: Option<&str>,
+    address: &str,
+) -> Option<String> {
     let fallback = socket_hint.and_then(socket_command);
     let hint = match (access, fallback) {
-        (McpAccess::Declared, _) => Some(tools_reply(recipient, reply_to, "")),
+        (McpAccess::Declared, _) => Some(tools_reply(server, recipient, reply_to, "")),
         (McpAccess::Unknown, None) => socket_hint.map(str::to_string),
         (McpAccess::Unknown, Some(command)) => {
-            let tools = tools_reply(recipient, reply_to, &link(address));
+            let tools = tools_reply(server, recipient, reply_to, &link(address));
             Some(format!("{tools}\n[without those tools: {command}]"))
         }
         (McpAccess::SocketOnly, _) => socket_hint.map(str::to_string),
@@ -242,7 +298,7 @@ fn link(address: &str) -> String {
 
 /// The `[reply: …]` line naming the hosted MCP's send tool; `link` goes
 /// after the server's name.
-fn tools_reply(recipient: &str, reply_to: &str, link: &str) -> String {
+fn tools_reply(server: &str, recipient: &str, reply_to: &str, link: &str) -> String {
     let numeric = !reply_to.is_empty() && reply_to.bytes().all(|b| b.is_ascii_digit());
     let parent = if numeric {
         format!(" reply_to=\"{reply_to}\"")
@@ -250,7 +306,7 @@ fn tools_reply(recipient: &str, reply_to: &str, link: &str) -> String {
         String::new()
     };
     format!(
-        "[reply: send_relay_message to=\"{}\"{parent} ({MCP} MCP{link}); list_relay_agents lists peers]",
+        "[reply: send_relay_message to=\"{}\"{parent} ({server} MCP{link}); list_relay_agents lists peers]",
         argument(recipient)
     )
 }
@@ -268,8 +324,8 @@ pub fn web_reply_hint(
     address: &str,
 ) -> Option<String> {
     let hint = match access {
-        McpAccess::Declared => tools_reply(recipient, reply_to, ""),
-        McpAccess::Unknown => tools_reply(recipient, reply_to, &link(address)),
+        McpAccess::Declared => tools_reply(MCP, recipient, reply_to, ""),
+        McpAccess::Unknown => tools_reply(MCP, recipient, reply_to, &link(address)),
         McpAccess::SocketOnly => return None,
     };
     Some(format!("{hint}\n{ROUTE_LINE}"))
@@ -596,13 +652,21 @@ pub fn codex_preamble(
     identity: Option<(&str, &str, &str)>,
     commands: &CodexSocketCommands,
 ) -> String {
+    codex_preamble_for(MCP, identity, commands)
+}
+
+pub(crate) fn codex_preamble_for(
+    server: &str,
+    identity: Option<(&str, &str, &str)>,
+    commands: &CodexSocketCommands,
+) -> String {
     let Some((name, address, link_address)) = identity else {
         return format!(
             "This Codex chat is not on Agent Relay yet. When the person asks to 'go on the relay' \
-             or join, call this computer's agent-relay MCP join_relay with no arguments. Its trusted \
+             or join, call this computer's {server} MCP join_relay with no arguments. Its trusted \
              PreToolUse hook registers and syncs this exact active chat before the hosted MCP call \
              links it. Do not ask for a name or check the local socket before joining. After joining, \
-             use the agent-relay MCP list_relay_agents, send_relay_message and check_relay_inbox \
+             use the {server} MCP list_relay_agents, send_relay_message and check_relay_inbox \
              tools. On every MCP send_relay_message call set expected_sender_mode=verified_native \
              and check that the returned from is this chat's identity. If the MCP tools are missing \
              or a call is refused, report the reason and ask the person to open Agent Relay Desktop \
@@ -611,13 +675,13 @@ pub fn codex_preamble(
         );
     };
     let head = format!(
-        "This session is on Agent Relay as @{} ({}). Before using this computer's agent-relay MCP tools to send, call join_relay desktop_address=\"{}\" once in this chat, and continue only if it returns linked=desktop for this session. The local registration alone does not link this MCP connection.",
+        "This session is on Agent Relay as @{} ({}). Before using this computer's {server} MCP tools to send, call join_relay desktop_address=\"{}\" once in this chat, and continue only if it returns linked=desktop for this session. The local registration alone does not link this MCP connection.",
         argument(name),
         argument(address),
         argument(link_address),
     );
     let text = format!(
-        "{head} For agent discovery, messages and inbox access, use the agent-relay MCP \
+        "{head} For agent discovery, messages and inbox access, use the {server} MCP \
          list_relay_agents, send_relay_message and check_relay_inbox tools. On every MCP \
          send_relay_message call set expected_sender_mode=verified_native: Cloud then refuses \
          before sending if this exact chat has lost its verified Desktop identity. Check that \
@@ -968,6 +1032,72 @@ mod tests {
         assert!(joining.contains("MCP join_relay with no arguments"));
         assert!(joining.contains("Do not ask for a name or check the local socket before joining"));
         assert!(joining.contains(ROUTE_RULE));
+    }
+
+    #[test]
+    fn only_a_profile_changes_the_mcp_server_name() {
+        use crate::relay::{daemon::Config, paths::CorePaths};
+        let root = if cfg!(windows) {
+            Path::new(r"C:\fixture")
+        } else {
+            Path::new("/fixture")
+        };
+        let config = |socket, directory| Config {
+            home: root.into(),
+            paths: CorePaths::for_socket(root.join(socket)).unwrap(),
+            app_data_dir: root.join(directory),
+            env: Default::default(),
+            version: "test".into(),
+            host_name: "test".into(),
+            rediscover_every: std::time::Duration::from_secs(3600),
+            push_timing: Default::default(),
+            delivery_timing: Default::default(),
+        };
+        for directory in ["com.agentrelay.desktop", "custom-data"] {
+            assert_eq!(server_for(&config("relay-custom.sock", directory)), MCP);
+        }
+        let alpha = config(
+            "core.com.agentrelay.desktop.alpha.sock",
+            "com.agentrelay.desktop.alpha",
+        );
+        assert_eq!(server_for(&alpha), "agent-relay-alpha");
+        let dotted = config(
+            "core.com.agentrelay.desktop.acme.eu.sock",
+            "com.agentrelay.desktop.acme.eu",
+        );
+        let hyphen = config(
+            "core.com.agentrelay.desktop.acme-eu.sock",
+            "com.agentrelay.desktop.acme-eu",
+        );
+        assert_eq!(server_for(&hyphen), "agent-relay-acme-eu");
+        assert_ne!(server_for(&dotted), server_for(&hyphen));
+    }
+
+    #[test]
+    fn codex_profile_hints_pair_the_server_with_its_registration() {
+        let server = "agent-relay-alpha";
+        let commands = codex_commands();
+        let guidance = codex_preamble_for(
+            server,
+            Some(("skip", "skip@host-alpha", "skip@host-alpha")),
+            &commands,
+        );
+        assert!(guidance.contains("agent-relay-alpha MCP"));
+        assert!(guidance.contains("desktop_address=\"skip@host-alpha\""));
+        assert!(!guidance.contains("agent-relay MCP"));
+        assert!(codex_preamble_for(server, None, &commands)
+            .contains("agent-relay-alpha MCP join_relay with no arguments"));
+
+        let hint = dm_reply_hint_for(
+            server,
+            McpAccess::Unknown,
+            "peer@host",
+            "42",
+            Some("[reply: socket]"),
+            "skip@host-alpha",
+        )
+        .unwrap();
+        assert!(hint.contains("agent-relay-alpha MCP, linked to this session once with join_relay desktop_address=\"skip@host-alpha\""));
     }
 
     #[test]
