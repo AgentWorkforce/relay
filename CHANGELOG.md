@@ -19,9 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `agent-relay` CLI: when Cloudflare Access refuses the CLI, the error says it was blocked by Cloudflare Access and names the setting to check.
 - `agent-relay` CLI: workflow runs and cloud-worker assignments the CLI starts inherit the Cloudflare Access variables, because they run the CLI again; `agent-relay-node` strips them from the agents it spawns.
 
-### Fixed
+### Changed
 
 - `agent-relay`: Cloud, workspace and local workflow commands reject malformed or unsafe integer arguments instead of silently changing log offsets, polling intervals or timeouts.
+
+### Fixed
 
 - `agent-relay-node`: Devin messages remain queued when a managed connection confirms it did not send them, so a foreground change does not discard them.
 
