@@ -521,6 +521,25 @@ describe('SessionClient', () => {
     ]);
   });
 
+  it('keeps fractional precision after leading and nested date comments', () => {
+    const later = '(UTC) Thu, 01 Jan 1970 00:00:00.0002 GMT';
+    const earlier = '(UTC) Thu, 01 Jan 1970 00:00:00.0001 GMT';
+    const middle = '(log (UTC) 09:12:12.3456) Thu, 01 Jan 1970 00:00:00.00015 GMT';
+    const conversation = retainedConversationPage({
+      messages: [
+        relaycastMessage({ id: 'later', createdAt: later }),
+        relaycastMessage({ id: 'earlier', createdAt: earlier }),
+        relaycastMessage({ id: 'middle', createdAt: middle }),
+      ],
+    });
+
+    expect(buildReplayTimeline([], conversation).map((entry) => entry.timestamp)).toEqual([
+      earlier,
+      middle,
+      later,
+    ]);
+  });
+
   it('keeps pre-epoch ties in input order and the latest update in a short prompt', async () => {
     const conversation = retainedConversationPage({
       messages: [

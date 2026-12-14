@@ -180,12 +180,23 @@ function boundEntries(
   return { entries: kept, omittedCount: serialized.length - kept.length };
 }
 
+function clockFraction(timestamp: string): RegExpExecArray | null {
+  // Date.parse accepts nested comments before or after the clock. Ignore colons inside them.
+  let depth = 0;
+  for (let i = 0; i < timestamp.length; i++) {
+    const ch = timestamp[i];
+    if (ch === '(') depth++;
+    else if (ch === ')' && depth > 0) depth--;
+    else if (ch === ':' && depth === 0) return /^:\d{2}:\d{2}\.(\d{3})(\d+)/u.exec(timestamp.slice(i));
+  }
+  return null;
+}
+
 function parseTimestamp(timestamp: string): { millis: number; tail: string } {
   const millis = Date.parse(timestamp);
   if (!Number.isFinite(millis)) return { millis, tail: '' };
 
-  // Match the clock before any parenthesized date comment.
-  const fraction = /^[^:(]*:\d{2}:\d{2}\.(\d{3})(\d+)/u.exec(timestamp);
+  const fraction = clockFraction(timestamp);
   if (!fraction) return { millis, tail: '' };
 
   // V8 can misread fractions longer than nine digits with leading zeros.
