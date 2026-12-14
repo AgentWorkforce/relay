@@ -238,6 +238,78 @@ impl Desired {
     }
 }
 
+/// A Claude Code hook entry running `command`. With `exec` (Windows), the
+/// program and its words go in `command` and `args`, which Claude Code runs
+/// without a shell: with no Git Bash it runs a one-line hook in PowerShell,
+/// which cannot parse a quoted program followed by arguments, so every
+/// Agent Relay hook failed there (customer-success #8/#4). A command
+/// [`exec_form`] cannot split exactly keeps the one-line form.
+pub fn claude_hook_entry(command: &str, timeout: u64, exec: bool) -> serde_json::Value {
+    if exec {
+        if let Some((program, args)) = exec_form(command) {
+            return serde_json::json!({
+                "type": "command", "command": program, "args": args, "timeout": timeout,
+            });
+        }
+    }
+    serde_json::json!({"type": "command", "command": command, "timeout": timeout})
+}
+
+/// One hook entry's command as the one line [`command`] writes, whichever
+/// form the entry is in: an exec-form entry ([`claude_hook_entry`]) reads
+/// back as the quoted program, its words, and the socket after `--socket`
+/// quoted as [`marker`] quotes it, so an older one-line hook and a newer
+/// exec-form one for the same build compare alike.
+pub fn command_text(hook: &serde_json::Value) -> Option<String> {
+    let command = hook["command"].as_str()?;
+    let Some(args) = hook["args"].as_array() else {
+        return Some(command.to_string());
+    };
+    let mut text = crate::relay::outbound::shell_quote(command);
+    let mut previous: Option<&str> = None;
+    for arg in args {
+        let arg = arg.as_str()?;
+        text.push(' ');
+        if previous == Some("--socket") {
+            text.push_str(&quoted(Path::new(arg)));
+        } else {
+            text.push_str(arg);
+        }
+        previous = Some(arg);
+    }
+    Some(text)
+}
+
+/// A one-line hook command split into its program and words, reading the
+/// quoting [`command`] writes on Windows: single-quoted or double-quoted
+/// segments, joined when adjacent (`'o'"'"'b'` is `o'b`), and no backslash
+/// escapes, since Windows paths are full of backslashes. `None` when a quote
+/// is left open or there is no program.
+pub fn exec_form(command: &str) -> Option<(String, Vec<String>)> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut chars = command.trim().chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' => words.extend(word.take()),
+            '\'' | '"' => {
+                let part = word.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        close if close == c => break,
+                        ch => part.push(ch),
+                    }
+                }
+            }
+            _ => word.get_or_insert_with(String::new).push(c),
+        }
+    }
+    words.extend(word);
+    let mut words = words.into_iter();
+    let program = words.next().filter(|program| !program.is_empty())?;
+    Some((program, words.collect()))
+}
+
 #[cfg(not(windows))]
 fn quoted(path: &Path) -> String {
     crate::relay::outbound::shell_quote(&path.to_string_lossy())
@@ -398,6 +470,55 @@ mod tests {
         );
         assert!(same_build(&legacy, &whole, ends));
         assert_eq!(owner(&whole).0, Owner::Profile("acme".into()));
+    }
+
+    // customer-success #8/#4: on Windows Claude Code runs a one-line hook in
+    // PowerShell when it finds no Git Bash, and PowerShell cannot parse a
+    // quoted program followed by arguments, so Claude hooks are written in
+    // exec form there. Each build's exec-form hook reads back as exactly the
+    // one line it replaces, so ownership, refresh and Off see both alike.
+    #[test]
+    fn exec_form_hooks_read_back_as_the_one_line_they_replace() {
+        let program = crate::relay::outbound::shell_quote(r"C:\Users\A B\o'b\agent-relay-probe.exe");
+        let socket = Path::new(r"C:\Users\A B\run dir\relay.sock");
+        for build in [
+            Build::Production,
+            Build::Development,
+            Build::Profile("acme".into()),
+        ] {
+            let one_line = command(&program, SUB, &build, socket);
+            let exec = claude_hook_entry(&one_line, 10, true);
+            assert_eq!(exec["command"], r"C:\Users\A B\o'b\agent-relay-probe.exe");
+            assert_eq!(exec["args"][0], SUB);
+            assert!(exec.get("onFailure").is_none());
+            assert_eq!(command_text(&exec).unwrap(), one_line, "{exec}");
+            // Both forms are the same build's hook.
+            assert!(same_build(&command_text(&exec).unwrap(), &one_line, ends));
+        }
+        let profile = claude_hook_entry(
+            &command(&program, SUB, &Build::Profile("acme".into()), socket),
+            10,
+            true,
+        );
+        assert_eq!(
+            profile["args"],
+            serde_json::json!([SUB, "--profile=acme", "--socket", r"C:\Users\A B\run dir\relay.sock"])
+        );
+        // Without exec the one-line form is kept as it was.
+        let one_line = command(&program, SUB, &Build::Production, socket);
+        assert_eq!(claude_hook_entry(&one_line, 5, false)["command"], one_line.as_str());
+        assert!(claude_hook_entry(&one_line, 5, false).get("args").is_none());
+    }
+
+    #[test]
+    fn exec_form_refuses_an_open_quote_or_no_program() {
+        for command in ["", "   ", "'C:\\p.exe sub", "\"C:\\p.exe sub", "''"] {
+            assert!(exec_form(command).is_none(), "{command:?}");
+        }
+        assert_eq!(
+            exec_form(r#"'C:\o'"'"'b\p.exe' sub --dev"#).unwrap(),
+            (r"C:\o'b\p.exe".to_string(), vec!["sub".to_string(), "--dev".to_string()])
+        );
     }
 
     #[test]
