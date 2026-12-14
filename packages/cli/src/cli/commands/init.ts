@@ -2318,6 +2318,7 @@ async function runPlain(deps: InitCommandDependencies, o: InitOptions): Promise<
   }
 
   const installed: ToolId[] = [];
+  let failed = false;
   if (plan.mcp.length > 0) {
     const plans = mcpPlans(deps, ctx, plan.mcp, scope);
     for (const entry of plans) {
@@ -2328,6 +2329,7 @@ async function runPlain(deps: InitCommandDependencies, o: InitOptions): Promise<
       );
       for (const result of installGroup(deps, ctx, entry)) {
         deps.log(`  ${describeResult(result, ctx)}`);
+        if (result.status === 'failed') failed = true;
         if (['installed', 'updated', 'unchanged'].includes(result.status)) installed.push(result.id);
       }
       if (launch.warning) deps.log(`  ! ${launch.warning}`);
@@ -2346,6 +2348,7 @@ async function runPlain(deps: InitCommandDependencies, o: InitOptions): Promise<
   for (const line of cliFallback()) deps.log(`  ${line}`);
   deps.log('');
   for (const line of choicesSummary(o, setup, tools, scope)) deps.log(line);
+  if (failed) throw new Error('Some agent tools could not be set up.');
 }
 
 /**

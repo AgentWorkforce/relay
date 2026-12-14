@@ -743,6 +743,19 @@ describe('relay init agent tools (non-interactive)', () => {
     );
   });
 
+  it('reports failed Codex setup after completing other MCP groups', async () => {
+    const file = path.join(toolHome, '.codex', 'config.toml');
+    fs.mkdirSync(path.dirname(file));
+    fs.writeFileSync(file, 'mcp_servers = {}\n');
+    const { run, errors } = setup();
+    await expect(run('--delivery', 'mcp', '--tools', 'codex,claude', '--scope', 'project')).rejects.toEqual(
+      new ExitSignal(1)
+    );
+    expect(errors.join('\n')).toContain('Some agent tools could not be set up.');
+    expect(fs.readFileSync(file, 'utf8')).toBe('mcp_servers = {}\n');
+    expect(mcpJson().mcpServers).toHaveProperty('agent-relay');
+  });
+
   it('replaces an entry it wrote with an npx cache path on re-run', async () => {
     const npxCache = '/home/me/.npm/_npx/88f578dfe12e5edc/node_modules/.bin/agent-relay';
     const first = setup({ resolveLaunch: () => ({ command: npxCache, args: ['mcp'], reason: 'old' }) });
