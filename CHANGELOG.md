@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `agent-relay-node`: a delivered message with an attached owner approval explains when the desktop could not verify it.
+
 - `agent-relay-node`: Devin messages remain queued when a managed connection confirms it did not send them, so a foreground change does not discard them.
 
 - `agent-relay-node`: an earlier Devin delivery attempt cannot overwrite the result of a later retry.

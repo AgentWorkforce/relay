@@ -14,8 +14,8 @@
 //! delivery's, and that it has not expired; it then writes
 //! `policy::delegate_line` as the message's second line. Anything else
 //! (the setting off, a gate-only install, no sign-in, Cloud's `none`, an
-//! unreachable Cloud, a bad signature) leaves the message an ordinary
-//! peer's, never dropped, and logs why.
+//! unreachable Cloud, a bad signature) adds a non-authoritative notice
+//! with the reason under the attribution and leaves the message deliverable.
 //!
 //! The person chooses whose delegates count with
 //! [`SETTING`] (`delegated_approvals_from`): `off`, `own_owner` or
@@ -433,6 +433,55 @@ pub struct Attestation {
     pub jws: String,
 }
 
+/// Why an attached approval could not be verified for this delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VerificationFailure {
+    Disabled,
+    GateOnly,
+    SignedOut,
+    CloudRefusedSignIn,
+    CloudUnavailable,
+    NoDelegateGrant,
+    RecipientPolicy,
+    ApprovalUnavailable,
+    CloudRefused,
+    KeysUnreadable,
+    UnknownKey,
+    InvalidAttestation,
+    UnsupportedSource,
+}
+
+impl VerificationFailure {
+    fn from_cloud_reason(reason: &str) -> Self {
+        match reason {
+            "not_enabled" => Self::Disabled,
+            "not_delegate" => Self::NoDelegateGrant,
+            "recipient_policy" => Self::RecipientPolicy,
+            "not_pending" | "no_approval" => Self::ApprovalUnavailable,
+            "unavailable" => Self::CloudUnavailable,
+            _ => Self::CloudRefused,
+        }
+    }
+
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::Disabled => "delegated approvals are disabled",
+            Self::GateOnly => "this installation reaches Relay through relaygate only",
+            Self::SignedOut => "desktop is not signed in to Agent Relay Cloud",
+            Self::CloudRefusedSignIn => "Cloud refused the desktop sign-in for this workspace",
+            Self::CloudUnavailable => "Cloud attestation is unavailable",
+            Self::NoDelegateGrant => "Cloud found no eligible delegate grant for the sender",
+            Self::RecipientPolicy => "recipient policy does not accept this approval",
+            Self::ApprovalUnavailable => "Cloud could not retrieve the pending approval",
+            Self::CloudRefused => "Cloud refused to attest the approval",
+            Self::KeysUnreadable => "Cloud delegation keys could not be read",
+            Self::UnknownKey => "Cloud did not publish the attestation's signing key",
+            Self::InvalidAttestation => "the signed attestation failed verification",
+            Self::UnsupportedSource => "this delivery route does not verify delegated approvals",
+        }
+    }
+}
+
 /// What this delivery must match for an attestation to count.
 #[derive(Clone, Copy, Debug)]
 pub struct Expected<'a> {
@@ -703,12 +752,14 @@ impl Keys {
             Some(fetch) => fetch().await,
             None => fetch_site_keys().await,
         };
+        let keys = jwks
+            .map(|jwks| KeySet::parse(&jwks))
+            .filter(|keys| !keys.keys.is_empty());
         *self
             .failed_at
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = jwks.is_none().then(Instant::now);
-        let jwks = jwks?;
-        let keys = KeySet::parse(&jwks);
+            .unwrap_or_else(PoisonError::into_inner) = keys.is_none().then(Instant::now);
+        let keys = keys?;
         *self.cached.lock().unwrap_or_else(PoisonError::into_inner) =
             Some((Instant::now(), keys.clone()));
         Some(keys)
@@ -866,35 +917,29 @@ impl Core {
             .then_some(GATE_ONLY)
     }
 
-    /// Cloud's attestation of `delegation`'s owner approval for
-    /// `registration`, verified, when the delivery carries one
-    /// (`has_owner_approval`), the setting is not `off`, the install is not
-    /// gate-only and the desktop is signed in. Every other outcome is
-    /// `None`, logged when a call was made or refused.
-    pub(crate) async fn attest_delegation(
+    /// Verifies an attached owner approval for this recipient. Callers check
+    /// `has_owner_approval` before asking for an attestation.
+    pub(super) async fn attest_delegation(
         &self,
         registration: &Registration,
         delivery: &Delivery,
         token: &Secret,
-    ) -> Option<Attestation> {
-        if !delivery.has_owner_approval {
-            return None;
-        }
+    ) -> Result<Attestation, VerificationFailure> {
         let accept = self.store.read(accept);
         let id = &delivery.message_id;
         if accept == Accept::Off {
             log(format_args!("message {id}: {SETTING} is off"));
-            return None;
+            return Err(VerificationFailure::Disabled);
         }
         if self.delegation_unavailable().is_some() {
             log(format_args!(
                 "message {id}: not available on a gate-only install"
             ));
-            return None;
+            return Err(VerificationFailure::GateOnly);
         }
         let Some(account) = self.plugins.cloud.account() else {
             log(format_args!("message {id}: not signed in to Agent Relay"));
-            return None;
+            return Err(VerificationFailure::SignedOut);
         };
         let path = format!(
             "/workspaces/{}/messaging/delegation",
@@ -909,20 +954,39 @@ impl Core {
         let answer = match self.plugins.cloud.request("POST", path, Some(body)).await {
             Ok(answer) => answer,
             Err(error) => {
-                let reason = match error {
-                    CloudError::Status { status, .. } => format!("HTTP {status}"),
-                    other => other.to_string(),
+                let failure = match error {
+                    CloudError::SignedOut => VerificationFailure::SignedOut,
+                    CloudError::Rejected
+                    | CloudError::Status {
+                        status: 401 | 403, ..
+                    } => VerificationFailure::CloudRefusedSignIn,
+                    CloudError::GateOnly { .. } => VerificationFailure::GateOnly,
+                    _ => VerificationFailure::CloudUnavailable,
                 };
-                log(format_args!("message {id}: Cloud did not attest: {reason}"));
-                return None;
+                if let CloudError::Status { status, .. } = error {
+                    log(format_args!(
+                        "message {id}: Cloud did not attest: HTTP {status}"
+                    ));
+                } else {
+                    log(format_args!(
+                        "message {id}: Cloud did not attest: {}",
+                        failure.description()
+                    ));
+                }
+                return Err(failure);
             }
         };
         let jws = match (answer["verdict"].as_str(), answer["attestation"].as_str()) {
             (Some("delegate"), Some(jws)) => jws.to_string(),
             _ => {
-                let reason = answer["reason"].as_str().unwrap_or("none");
-                log(format_args!("message {id}: no delegate verdict: {reason}"));
-                return None;
+                let failure = VerificationFailure::from_cloud_reason(
+                    answer["reason"].as_str().unwrap_or_default(),
+                );
+                log(format_args!(
+                    "message {id}: no delegate verdict: {}",
+                    failure.description()
+                ));
+                return Err(failure);
             }
         };
         let kid = key_id(&jws).unwrap_or_default();
@@ -930,7 +994,7 @@ impl Core {
             log(format_args!(
                 "message {id}: Cloud's delegation keys could not be read"
             ));
-            return None;
+            return Err(VerificationFailure::KeysUnreadable);
         };
         let expected = Expected {
             workspace_id: &account.workspace_id,
@@ -950,25 +1014,28 @@ impl Core {
                 log(format_args!(
                     "message {id}: {SETTING} no longer accepts this approval"
                 ));
-                None
+                Err(VerificationFailure::RecipientPolicy)
             }
             Ok(claims) => {
                 log(format_args!(
                     "message {id}: verified approval {} (grant {}, jti {})",
                     claims.approval_id, claims.grant_id, claims.jti
                 ));
-                Some(Attestation { claims, jws })
+                Ok(Attestation { claims, jws })
             }
             Err(refusal) => {
                 log(format_args!("message {id}: attestation refused: {refusal}"));
-                None
+                Err(match refusal {
+                    Refusal::UnknownKey => VerificationFailure::UnknownKey,
+                    _ => VerificationFailure::InvalidAttestation,
+                })
             }
         }
     }
 
     /// `text` with the delegate line (`policy::delegate_line`) under its
-    /// attribution when Cloud attests the delivery's owner approval
-    /// ([`Self::attest_delegation`]); otherwise `text` as it is.
+    /// attribution when Cloud attests the attached approval, or a notice
+    /// naming why it could not be verified.
     pub(crate) async fn with_delegation(
         &self,
         registration: &Registration,
@@ -976,7 +1043,9 @@ impl Core {
         token: &Secret,
         text: String,
     ) -> String {
-        use crate::relay::delivery::policy::{delegate_framed, with_delegate_line};
+        use crate::relay::delivery::policy::{
+            delegate_framed, with_delegate_line, with_unverified_approval_line,
+        };
         // An owner or leader frame keeps its line; a verified delegate line
         // goes under it (design §9.1).
         if !delivery.has_owner_approval || delegate_framed(&text) {
@@ -984,9 +1053,8 @@ impl Core {
         }
         match self.attest_delegation(registration, delivery, token).await {
             // A config_change only ever changes this session, and never its
-            // delegation settings (Cloud refuses these too): otherwise the
-            // message stays a peer's.
-            Some(attestation)
+            // delegation settings (Cloud refuses these too).
+            Ok(attestation)
                 if attestation.claims.actions.iter().any(|action| {
                     action.config_change().is_some_and(|(agent, setting, _)| {
                         agent != registration.agent_id
@@ -998,9 +1066,9 @@ impl Core {
                     "message {}: a config_change of another agent or of a delegation setting",
                     delivery.message_id
                 ));
-                text
+                with_unverified_approval_line(&text, VerificationFailure::RecipientPolicy)
             }
-            Some(attestation) => {
+            Ok(attestation) => {
                 self.delegation_recipients.remember(
                     &attestation.claims.approval_id,
                     &attestation.claims.recipient_agent_id,
@@ -1008,7 +1076,7 @@ impl Core {
                 let delegate = delivery.sender.as_deref().unwrap_or("a teammate");
                 with_delegate_line(&text, delegate, &attestation.claims)
             }
-            None => text,
+            Err(failure) => with_unverified_approval_line(&text, failure),
         }
     }
 

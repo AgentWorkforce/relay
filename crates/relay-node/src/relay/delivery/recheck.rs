@@ -77,10 +77,18 @@ impl Core {
                 .await;
             // A delegate's approval is attested again by Agent Relay Cloud,
             // for the same sources as at delivery (`Core::with_delegation`);
-            // without that there is no delegate line, and the message reads
-            // as a peer's.
+            // a failed verification gets a notice when we can prove the flag.
             let framed = match source {
-                crate::relay::delivery::session_text::InputSource::Owner => framed,
+                crate::relay::delivery::session_text::InputSource::Owner => {
+                    if delivery.has_owner_approval {
+                        super::policy::with_unverified_approval_line(
+                            &framed,
+                            crate::relay::delegation::VerificationFailure::UnsupportedSource,
+                        )
+                    } else {
+                        framed
+                    }
+                }
                 _ => {
                     self.with_delegation(registration, &delivery, token, framed)
                         .await
