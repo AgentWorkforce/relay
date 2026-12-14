@@ -39,12 +39,16 @@ fn process(parent: i32, start: u64) -> FakeProcess {
 }
 
 fn world() -> World {
+    world_with_clock(StartClock::Ticks)
+}
+
+fn world_with_clock(clock: StartClock) -> World {
     let temp = tempfile::tempdir().unwrap();
     let mut config = LocalConfig::from_env(&|_| None, temp.path());
     config.uid = UID;
     config.auto_activate_excluded_dirs = vec!["/tmp".into(), "/var/tmp".into()];
     let table = Arc::new(FakeProcesses {
-        clock: Some(StartClock::Ticks),
+        clock: Some(clock),
         ..Default::default()
     });
     table.trust(codex_exe());
@@ -843,6 +847,44 @@ fn orca_terminal_can_supply_the_queue_binary_missing_from_relays_path() {
         *runner.run_sqlite_homes.lock().unwrap(),
         vec![config.sqlite_home; 2]
     );
+}
+
+#[test]
+fn orca_windows_terminal_uses_the_profile_even_with_a_shell_home() {
+    use codex::runner::{tests::FakeRunner, RunOutcome};
+    use codex::{CodexRoutes, QueueError};
+    let w = world_with_clock(StartClock::Windows);
+    let _db = orca_terminal(&w);
+    let mut config = w.sessions.config.codex.clone();
+    config.executable = None;
+    let mut host = w.table.processes.lock().unwrap()[&500].clone();
+    host.environment.remove("CODEX_HOME");
+    host.environment.insert(
+        "USERPROFILE".into(),
+        config.home.parent().unwrap().display().to_string(),
+    );
+    let shell = w._temp.path().join("shell");
+    std::fs::create_dir_all(shell.join(".codex")).unwrap();
+    let runner = Arc::new(FakeRunner::answering((0..3).map(|_| RunOutcome::Exited {
+        code: 0,
+        stdout: format!("Queued message q1 for thread {THREAD}.\n"),
+        stderr: String::new(),
+    })));
+    let routes = SystemCodexRoutes::with_runner(config, w.table.clone(), UID, runner.clone());
+    w.table.insert(500, host.clone());
+    assert_eq!(routes.queue_send(THREAD, "hello"), Ok(()));
+    host.environment
+        .insert("HOME".into(), shell.display().to_string());
+    w.table.insert(500, host.clone());
+    assert_eq!(routes.queue_send(THREAD, "hello"), Ok(()));
+    host.environment
+        .insert("CODEX_HOME".into(), shell.display().to_string());
+    w.table.insert(500, host);
+    assert_eq!(
+        routes.queue_send(THREAD, "hello"),
+        Err(QueueError::NotInstalled)
+    );
+    assert_eq!(runner.runs.lock().unwrap().len(), 3);
 }
 
 #[test]

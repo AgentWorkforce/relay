@@ -4,7 +4,7 @@ use crate::relay::codex::{
     app_server, processes,
     runner::{CodexRunner, SystemRunner},
 };
-use crate::relay::process::{ProcessInfo, ProcessTable, SystemProcesses};
+use crate::relay::process::{ProcessInfo, ProcessTable, StartClock, SystemProcesses};
 use std::path::{Path, PathBuf};
 
 struct Owner {
@@ -103,8 +103,15 @@ pub(crate) fn process_home(
     {
         Some(home) => absolute(home)?,
         None => {
-            let user_home = table
-                .environment_var(pid, "HOME")
+            // Match paths::home on Windows. A Git Bash HOME can differ from
+            // the profile where the native Codex keeps its default files.
+            let profile = match table.start_clock() {
+                StartClock::Windows => table.environment_var(pid, "USERPROFILE"),
+                _ => None,
+            };
+            let user_home = profile
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| table.environment_var(pid, "HOME"))
                 .map(PathBuf::from)
                 .or_else(|| default_user_home.map(Path::to_path_buf))
                 .ok_or("The running Codex's default home is unknown")?;
