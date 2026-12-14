@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `agent-relay-node`: Devin messages remain queued when a managed connection confirms it did not send them, so a foreground change does not discard them.
 
+- `@agent-relay/session`: Replays keep entries in chronological order when timestamp precision varies within a millisecond, preserving the latest entry in short prompts.
+
 - `agent-relay-node`: an earlier Devin delivery attempt cannot overwrite the result of a later retry.
 
 - `agent-relay-node`: your direct messages, from the Relay phone app or elsewhere, now reach an Antigravity chat you opened yourself instead of being refused. They arrive like other agents' messages. Antigravity chats Relay started through `agy` still take your messages as your own turns.

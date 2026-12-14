@@ -464,6 +464,24 @@ describe('SessionClient', () => {
     );
   });
 
+  it('orders replay entries within a millisecond and preserves ties across offsets', () => {
+    const conversation = retainedConversationPage({
+      messages: [
+        relaycastMessage({ id: 'last', createdAt: '2026-08-13T08:00:00.123456Z' }),
+        relaycastMessage({ id: 'first', createdAt: '2026-08-13T08:00:00.123Z' }),
+        relaycastMessage({ id: 'tied', createdAt: '2026-08-13T07:00:00.123000-01:00' }),
+        relaycastMessage({ id: 'middle', createdAt: '2026-08-13T08:00:00.1234Z' }),
+      ],
+    });
+
+    expect(buildReplayTimeline([], conversation).map((entry) => entry.timestamp)).toEqual([
+      '2026-08-13T08:00:00.123Z',
+      '2026-08-13T07:00:00.123000-01:00',
+      '2026-08-13T08:00:00.1234Z',
+      '2026-08-13T08:00:00.123456Z',
+    ]);
+  });
+
   it('buildReplayContextPrompt strips terminal-control characters from Relaycast-derived header fields', () => {
     const ESC = '\x1b';
     const session: RelaySession = {

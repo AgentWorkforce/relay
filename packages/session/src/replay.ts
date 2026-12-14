@@ -174,8 +174,14 @@ function boundEntries(
 function compareTimestamps(left: string, right: string): number {
   const leftTime = Date.parse(left);
   const rightTime = Date.parse(right);
-  if (Number.isFinite(leftTime) && Number.isFinite(rightTime) && leftTime !== rightTime) {
-    return leftTime - rightTime;
+  if (Number.isFinite(leftTime) && Number.isFinite(rightTime)) {
+    if (leftTime !== rightTime) return leftTime - rightTime;
+    // Date.parse discards digits beyond milliseconds. Compare those digits
+    // at equal precision, leaving equal instants in their original order.
+    const leftTail = /:\d{2}\.\d{3}(\d+)/u.exec(left)?.[1] ?? '';
+    const rightTail = /:\d{2}\.\d{3}(\d+)/u.exec(right)?.[1] ?? '';
+    const width = Math.max(leftTail.length, rightTail.length);
+    return leftTail.padEnd(width, '0').localeCompare(rightTail.padEnd(width, '0'));
   }
   if (Number.isFinite(leftTime) !== Number.isFinite(rightTime)) {
     return Number.isFinite(leftTime) ? -1 : 1;
