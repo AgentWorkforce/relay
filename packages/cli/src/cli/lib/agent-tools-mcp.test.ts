@@ -10,16 +10,12 @@ import {
   MANAGED_ENV_VALUE,
   TOOL_IDS,
   TOOL_TARGETS,
-  codexProjectRoot,
-  codexProjectTrust,
-  codexTrustNote,
   detectTools,
   findToolTarget,
   npxPackageSpec,
   installTool,
   parseToolsFlag,
   resolveMcpLaunch,
-  trustCodexProject,
   uninstallTool,
   type InstallScope,
   type McpLaunch,
@@ -54,7 +50,7 @@ const read = (file: string) => fs.readFileSync(file, 'utf8');
 /** Where each tool keeps its config, per scope, relative to the project or home. */
 const EXPECTED_PATHS: Record<ToolId, Record<InstallScope, string>> = {
   claude: { project: 'my-project/.mcp.json', global: 'home/.claude.json' },
-  codex: { project: 'my-project/.codex/config.toml', global: 'home/.codex/config.toml' },
+  codex: { project: 'home/.codex/config.toml', global: 'home/.codex/config.toml' },
   opencode: { project: 'my-project/opencode.json', global: 'home/.config/opencode/opencode.json' },
   grok: { project: 'my-project/.grok/config.toml', global: 'home/.grok/config.toml' },
   pi: { project: 'my-project/.pi/mcp.json', global: 'home/.pi/agent/mcp.json' },
@@ -99,6 +95,7 @@ describe('tool config locations', () => {
       CLAUDE_CONFIG_DIR: '/x/claude',
     };
     expect(target('codex').configPath('global', ctx)).toBe('/x/codex/config.toml');
+    expect(target('codex').configPath('project', ctx)).toBe('/x/codex/config.toml');
     expect(target('opencode').configPath('global', ctx)).toBe('/x/config/opencode/opencode.json');
     expect(target('devin').configPath('global', ctx)).toBe('/x/config/devin/mcp_config.json');
     expect(target('pi').configPath('global', ctx)).toBe('/x/pi/mcp.json');
@@ -369,8 +366,10 @@ describe('installing through the tool CLI', () => {
     expect(args.slice(-2)).toEqual(id === 'grok' ? ['--', 'mcp'] : [launch.command, 'mcp']);
   });
 
-  it('has no CLI path for Codex project scope or OpenCode', () => {
-    expect(target('codex').cliAdd!('project', launch, {})).toBeUndefined();
+  it('uses the global Codex CLI at either scope and no CLI for OpenCode', () => {
+    expect(target('codex').cliAdd!('project', launch, {})).toEqual(
+      target('codex').cliAdd!('global', launch, {})
+    );
     expect(target('opencode').cliAdd).toBeUndefined();
   });
 
@@ -550,101 +549,15 @@ describe('resolveMcpLaunch', () => {
   });
 });
 
-describe('Codex project trust', () => {
-  const codexConfig = () => path.join(ctx.home, '.codex', 'config.toml');
-  const writeCodexConfig = (text: string) => {
-    fs.mkdirSync(path.dirname(codexConfig()), { recursive: true });
-    fs.writeFileSync(codexConfig(), text);
-  };
-  const realProject = () => fs.realpathSync(ctx.projectRoot);
-
-  it('trusts the git root, which Codex keys trust by', () => {
-    fs.mkdirSync(path.join(ctx.projectRoot, '.git'));
-    const sub = path.join(ctx.projectRoot, 'packages', 'app');
-    fs.mkdirSync(sub, { recursive: true });
-    expect(codexProjectRoot({ ...ctx, projectRoot: sub })).toBe(realProject());
+it('does not extend a closed inline table in the Codex file fallback', () => {
+  const file = target('codex').configPath('global', ctx);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, 'mcp_servers = {}\n');
+  expect(installTool(target('codex'), launch, { ctx, scope: 'project', useToolCli: false })).toMatchObject({
+    status: 'failed',
+    message: expect.stringContaining('inline'),
   });
-
-  it('does not count a trusted parent folder, as Codex does not', () => {
-    writeCodexConfig(`[projects.${JSON.stringify(path.dirname(realProject()))}]\ntrust_level = "trusted"\n`);
-    expect(codexProjectTrust(ctx)).toBe('unset');
-    expect(codexTrustNote(ctx)).toMatch(
-      /not trusted yet.*trusted parent folder does not count.*codex exec never asks/s
-    );
-  });
-
-  it('reads trusted and untrusted entries for the project itself', () => {
-    writeCodexConfig(
-      `model = "o3"\n\n[projects.${JSON.stringify(realProject())}]\ntrust_level = "trusted"\n`
-    );
-    expect(codexProjectTrust(ctx)).toBe('trusted');
-    expect(codexTrustNote(ctx)).toBeUndefined();
-    writeCodexConfig(`[projects.'${realProject()}']\ntrust_level = "untrusted"\n`);
-    expect(codexProjectTrust(ctx)).toBe('untrusted');
-    expect(codexTrustNote(ctx)).toMatch(/marked untrusted/);
-  });
-
-  it('records trust the way Codex does, keeping the rest of the config', () => {
-    const existing = '# mine\nmodel = "o3"\n\n[mcp_servers.github]\ncommand = "gh-mcp"\n';
-    writeCodexConfig(existing);
-    fs.chmodSync(codexConfig(), 0o600);
-    trustCodexProject(ctx);
-    const text = read(codexConfig());
-    expect(text.startsWith(existing.trimEnd())).toBe(true);
-    expect(text).toContain(`[projects.${JSON.stringify(realProject())}]\ntrust_level = "trusted"\n`);
-    expect(fs.statSync(codexConfig()).mode & 0o777).toBe(0o600);
-    expect(codexProjectTrust(ctx)).toBe('trusted');
-    trustCodexProject(ctx);
-    expect(read(codexConfig())).toBe(text);
-  });
-
-  it('finds an existing entry for a path with brackets instead of adding a duplicate table', () => {
-    const bracketed = path.join(root, 'client[old]');
-    fs.mkdirSync(bracketed);
-    const bctx = { ...ctx, projectRoot: bracketed };
-    const header = `[projects.${JSON.stringify(fs.realpathSync(bracketed))}]`;
-    writeCodexConfig(`${header}\ntrust_level = "trusted"\n\n[mcp_servers.x]\ncommand = "x"\n`);
-    expect(codexProjectTrust(bctx)).toBe('trusted');
-    trustCodexProject(bctx);
-    expect(read(codexConfig()).split(header)).toHaveLength(2);
-    writeCodexConfig(`${header}\nmodel = "o3"\n`);
-    expect(codexProjectTrust(bctx)).toBe('unset');
-    trustCodexProject(bctx);
-    expect(read(codexConfig())).toBe(`${header}\ntrust_level = "trusted"\nmodel = "o3"\n`);
-    expect(codexProjectTrust(bctx)).toBe('trusted');
-  });
-
-  it('creates the Codex config when there is none', () => {
-    trustCodexProject(ctx);
-    expect(codexProjectTrust(ctx)).toBe('trusted');
-  });
-
-  it('recognises the project table however its key is quoted', () => {
-    writeCodexConfig(`["projects".${JSON.stringify(realProject())}]\ntrust_level = "trusted"\n`);
-    expect(codexProjectTrust(ctx)).toBe('trusted');
-    writeCodexConfig(`[ "projects" . '${realProject()}' ]\nmodel = "o3"\n`);
-    trustCodexProject(ctx);
-    expect(read(codexConfig())).toBe(
-      `[ "projects" . '${realProject()}' ]\ntrust_level = "trusted"\nmodel = "o3"\n`
-    );
-  });
-
-  it('prints a trust snippet that is valid TOML on two lines', () => {
-    expect(codexTrustNote(ctx)).toContain(
-      `[projects.${JSON.stringify(realProject())}]\n    trust_level = "trusted"`
-    );
-  });
-
-  it.each([
-    ['a [projects] table', '[projects]\n"/somewhere" = { trust_level = "trusted" }\n'],
-    ['an inline table', 'projects = { "/somewhere" = { trust_level = "trusted" } }\n'],
-    ['dotted keys', '"projects"."/somewhere".trust_level = "trusted"\n'],
-    ['an array of tables', '[[projects]]\npath = "/somewhere"\n'],
-  ])('refuses %s it would have to restructure', (_name, text) => {
-    writeCodexConfig(text);
-    expect(() => trustCodexProject(ctx)).toThrow(/does not edit/);
-    expect(read(codexConfig())).toBe(text);
-  });
+  expect(read(file)).toBe('mcp_servers = {}\n');
 });
 
 it('offers exactly the supported tools', () => {

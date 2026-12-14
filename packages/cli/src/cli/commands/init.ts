@@ -18,9 +18,7 @@ import {
 import {
   TOOL_IDS,
   TOOL_TARGETS,
-  codexProjectRoot,
-  codexProjectTrust,
-  codexUserConfigPath,
+  legacyCodexWarning,
   defaultRunTool,
   defaultToolContext,
   detectTools,
@@ -30,7 +28,6 @@ import {
   npxPackageSpec,
   parseToolsFlag,
   resolveMcpLaunch,
-  trustCodexProject,
   uninstallTool,
   isEphemeralPath,
   writeKeepingMode,
@@ -1745,7 +1742,7 @@ const injectionScopeNote = (): string =>
  */
 function removeSupersededMcp(tools: ToolId[], ctx: ToolContext): ToolResult[] {
   return tools.flatMap((id) =>
-    (['project', 'global'] as const)
+    (id === 'codex' ? (['global'] as const) : (['project', 'global'] as const))
       .map((scope) => uninstallTool(findToolTarget(id)!, { ctx, scope }))
       .filter((result) => result.status === 'removed' || result.status === 'failed')
   );
@@ -2173,8 +2170,12 @@ async function uninstall(deps: InitCommandDependencies, o: InitOptions): Promise
   }
   const scopes: InstallScope[] = o.scope ? [o.scope] : noProject ? ['global'] : ['project', 'global'];
   const tools = o.tools ?? [...TOOL_IDS];
+  const warning = tools.includes('codex') && legacyCodexWarning(ctx);
+  if (warning) deps.log(`  ! ${warning}`);
   const results = scopes.flatMap((scope) =>
-    tools.map((id) => uninstallTool(findToolTarget(id)!, { ctx, scope }))
+    tools
+      .filter((id) => id !== 'codex' || scope === 'global' || scopes.length === 1)
+      .map((id) => uninstallTool(findToolTarget(id)!, { ctx, scope }))
   );
   const shown = results.filter((result) => result.status !== 'absent');
   for (const result of shown) deps.log(describeResult(result, ctx));
@@ -2290,7 +2291,9 @@ async function runPlain(deps: InitCommandDependencies, o: InitOptions): Promise<
 
   const ctx = deps.toolContext();
   const tools = o.tools ?? detectTools(ctx).map((tool) => tool.id);
-  const scope = o.scope ?? 'global';
+  const warning = tools.includes('codex') && legacyCodexWarning(ctx);
+  if (warning) deps.log(`  ! ${warning}`);
+  const scope = tools.length === 1 && tools[0] === 'codex' ? 'global' : (o.scope ?? 'global');
   const plan = await planDelivery(deps, tools, o.delivery ?? 'inject', setup, ctx);
   if (plan.injection) {
     deps.log('');
@@ -2352,33 +2355,9 @@ function choicesSummary(o: InitOptions, setup: ServerSetup, tools: ToolId[], sco
     'Chosen without asking:',
     `  Server:  ${where}`,
     `  Tools:   ${toolList}${o.tools ? '' : ' (the ones installed here; --tools to choose)'}`,
-    `  Scope:   ${scope}${o.scope ? '' : ' (--scope project for this project only)'}`,
+    `  Scope:   ${scope}${tools.includes('codex') ? ' (Codex is always global)' : o.scope ? '' : ' (--scope project for this project only)'}`,
     `To choose each step yourself, run: ${relayCommand('init --interactive')}`,
   ];
-}
-
-/**
- * Codex reads a project's .codex/config.toml only once that project is
- * trusted, which `codex exec` never asks about. Offer to record the trust
- * Codex's own first-run prompt would, since it also relaxes Codex's approval
- * defaults in the project. `--yes` never trusts on the person's behalf.
- */
-async function offerCodexTrust(p: InitPrompter, ctx: ToolContext): Promise<void> {
-  if (codexProjectTrust(ctx) !== 'unset') return;
-  const root = codexProjectRoot(ctx);
-  const trust = await p.confirm({
-    message:
-      `Codex reads .codex/config.toml only in projects it trusts. Trust ${root} in Codex now? ` +
-      '(Codex asks the same on its first run here; trusted projects get its trusted approval defaults.)',
-    initialValue: true,
-  });
-  if (trust !== true) return;
-  try {
-    trustCodexProject(ctx);
-    p.info(`Codex now trusts ${root} (${displayPath(codexUserConfigPath(ctx), ctx)}).`);
-  } catch (error) {
-    p.warn((error as Error).message);
-  }
 }
 
 /** `relay init` in a terminal: ask what flags did not say. */
@@ -2461,13 +2440,19 @@ async function runGuided(deps: InitCommandDependencies, o: InitOptions): Promise
 
   // d. Scope: where the MCP server goes. Injection is per user, so only the MCP route asks.
   const delivery = o.delivery ?? 'inject';
-  let scope = o.scope;
+  const warning = tools.includes('codex') && legacyCodexWarning(ctx);
+  if (warning) p.warn(warning);
+  let scope = tools.length === 1 && tools[0] === 'codex' ? ('global' as const) : o.scope;
   if (!scope && delivery === 'mcp') {
     const picked = await p.select<InstallScope>({
       message: 'Installation scope',
       initialValue: 'project',
       options: [
-        { value: 'project', label: 'Project', hint: `only in ${ctx.projectRoot}` },
+        {
+          value: 'project',
+          label: 'Project',
+          hint: tools.includes('codex') ? 'Codex is always global' : `only in ${ctx.projectRoot}`,
+        },
         { value: 'global', label: 'Global', hint: 'every project on this machine' },
       ],
     });
@@ -2535,7 +2520,7 @@ async function runGuided(deps: InitCommandDependencies, o: InitOptions): Promise
   const installed = results
     .filter((result) => ['installed', 'updated', 'unchanged'].includes(result.status))
     .map((result) => result.id);
-  if (mcpScope === 'project' && installed.includes('codex')) await offerCodexTrust(p, ctx);
+
   for (const note of notesFor(installed, mcpScope, ctx)) p.info(note);
   const scopeNote = globalScopeNote(setup, mcpScope, installed);
   if (scopeNote) p.warn(scopeNote);
@@ -2602,7 +2587,7 @@ export function registerInitCommand(
     )
     .option(
       '--scope <scope>',
-      'Where the Relay MCP server goes: global (default) or project (injection is always per user)',
+      'Where the Relay MCP server goes: global (default) or project (Codex MCP and injection are always per user)',
       parseScope
     )
     .option(
