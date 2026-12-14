@@ -374,6 +374,7 @@ struct FakeCloud {
     signed_in: bool,
     calls: Mutex<Vec<(String, Value)>>,
     answer: Mutex<Value>,
+    error: Mutex<Option<CloudError>>,
     redeem: Mutex<Value>,
 }
 
@@ -398,6 +399,9 @@ impl CloudAccess for FakeCloud {
             .lock()
             .unwrap()
             .push((path.clone(), body.unwrap_or_default()));
+        if let Some(error) = self.error.lock().unwrap().clone() {
+            return Box::pin(async move { Err(error) });
+        }
         let answer = if path.ends_with("/redeem") {
             self.redeem.lock().unwrap().clone()
         } else {
@@ -639,6 +643,23 @@ async fn the_setting_off_makes_no_call() {
     let peer = injected_text(&delivery(true), "relay", false, None);
     assert_unverified(&text, &peer, "delegated approvals are disabled");
     assert!(f.calls().is_empty());
+}
+
+#[tokio::test]
+async fn cloud_403_reports_refused_desktop_sign_in() {
+    let f = fixture_with(true);
+    let delivery = delivery(true);
+    let peer = injected_text(&delivery, "relay", false, None);
+    *f.cloud.error.lock().unwrap() = Some(CloudError::Status {
+        status: 403,
+        message: Some("upstream response content".into()),
+    });
+    assert_unverified(
+        &f.framed(&delivery).await,
+        &peer,
+        "Cloud refused the desktop sign-in for this workspace",
+    );
+    assert_eq!(f.calls().len(), 1);
 }
 
 #[tokio::test]
