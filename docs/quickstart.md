@@ -89,15 +89,15 @@ same way `npx skills add` does:
    tool's config file. Existing settings are kept, and running `relay init`
    again updates the entry instead of adding a second one.
 
-| Tool        | How                                             | Project                  | Global                             |
-| ----------- | ----------------------------------------------- | ------------------------ | ---------------------------------- |
-| Claude Code | `claude mcp add`                                | `.mcp.json`              | `~/.claude.json`                   |
-| Codex       | `codex mcp add`                                 | Uses global config       | `~/.codex/config.toml`             |
-| OpenCode    | config file                                     | `opencode.json`          | `~/.config/opencode/opencode.json` |
-| Grok CLI    | `grok mcp add`                                  | `.grok/config.toml`      | `~/.grok/config.toml`              |
-| Pi          | `pi mcp add`                                    | `.pi/mcp.json`           | `~/.pi/agent/mcp.json`             |
-| Devin       | `devin mcp add`                                 | `.devin/mcp_config.json` | `~/.config/devin/mcp_config.json`  |
-| Cursor      | config file                                     | `.cursor/mcp.json`       | `~/.cursor/mcp.json`               |
+| Tool        | How              | Project                  | Global                             |
+| ----------- | ---------------- | ------------------------ | ---------------------------------- |
+| Claude Code | `claude mcp add` | `.mcp.json`              | `~/.claude.json`                   |
+| Codex       | `codex mcp add`  | Uses global config       | `~/.codex/config.toml`             |
+| OpenCode    | config file      | `opencode.json`          | `~/.config/opencode/opencode.json` |
+| Grok CLI    | `grok mcp add`   | `.grok/config.toml`      | `~/.grok/config.toml`              |
+| Pi          | `pi mcp add`     | `.pi/mcp.json`           | `~/.pi/agent/mcp.json`             |
+| Devin       | `devin mcp add`  | `.devin/mcp_config.json` | `~/.config/devin/mcp_config.json`  |
+| Cursor      | config file      | `.cursor/mcp.json`       | `~/.cursor/mcp.json`               |
 
 Project files name the server portably, since teammates share them:
 `agent-relay mcp` when `agent-relay` is on your PATH, otherwise
