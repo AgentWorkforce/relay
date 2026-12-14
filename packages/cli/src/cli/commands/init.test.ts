@@ -658,20 +658,34 @@ describe('relay init agent tools (non-interactive)', () => {
       args: ['mcp'],
       env: { AGENT_RELAY_MANAGED_BY: 'relay-init', AGENT_RELAY_CLIENT: 'claude' },
     });
-    expect(fs.readFileSync(path.join(project, '.codex', 'config.toml'), 'utf8')).toContain(
+    expect(fs.readFileSync(path.join(toolHome, '.codex', 'config.toml'), 'utf8')).toContain(
       '[mcp_servers.agent-relay]'
     );
     const output = logs.join('\n');
     const folder = path.basename(project).toLowerCase();
     expect(output).toContain(`"Send a message to codex-${folder} saying hello"`);
     expect(output).toContain('relay message dm send bob "hello" --as alice');
-    // Codex reads the project file only once the project itself is trusted;
-    // --yes never trusts it on the person's behalf.
-    expect(output).toContain('Codex reads .codex/config.toml only in projects it trusts');
-    expect(output).toContain(
-      `[projects.${JSON.stringify(fs.realpathSync(project))}]\n    trust_level = "trusted"`
-    );
-    expect(fs.existsSync(path.join(toolHome, '.codex', 'config.toml'))).toBe(false);
+    expect(fs.existsSync(path.join(project, '.codex'))).toBe(false);
+  });
+
+  it('warns about a broken legacy project config without touching it on install or uninstall', async () => {
+    const file = path.join(project, '.codex', 'config.toml');
+    const original =
+      'mcp_servers = {}\n[mcp_servers.agent-relay]\ncommand = "relay"\n[mcp_servers.agent-relay.env]\nAGENT_RELAY_MANAGED_BY = "relay-init"\n';
+    fs.mkdirSync(path.dirname(file));
+    fs.writeFileSync(file, original);
+    const custom = path.join(toolHome, 'custom');
+    const global = path.join(custom, 'config.toml');
+    const { run, logs } = setup({
+      toolContext: () => ({ projectRoot: project, home: toolHome, env: { PATH: '', CODEX_HOME: custom } }),
+    });
+    await run('--delivery', 'mcp', '--tools', 'codex', '--scope', 'project');
+    expect(logs.join('\n')).toContain('remove only the [mcp_servers.agent-relay]');
+    expect(fs.readFileSync(global, 'utf8')).toContain('[mcp_servers.agent-relay]');
+    expect(fs.readFileSync(file, 'utf8')).toBe(original);
+    await run('--uninstall', '--tools', 'codex', '--scope', 'project');
+    expect(fs.existsSync(global)).toBe(false);
+    expect(fs.readFileSync(file, 'utf8')).toBe(original);
   });
 
   it('says nothing about Codex trust when Codex already trusts the project', async () => {
@@ -702,6 +716,46 @@ describe('relay init agent tools (non-interactive)', () => {
     });
   });
 
+  it.each([true, false])('uses separate launchers for mixed project installs (guided=%s)', async (guided) => {
+    const script = scriptedPrompter([true]);
+    const { run } = setup({
+      isInteractive: () => guided,
+      prompter: () => script.prompter,
+      resolveLaunch: (_ctx, scope) => ({
+        command: scope === 'global' ? '/opt/bin/relay' : 'relay',
+        args: ['mcp'],
+        reason: scope,
+      }),
+    });
+    await run(
+      ...(guided ? ['--interactive'] : []),
+      '--hosted',
+      '--delivery',
+      'mcp',
+      '--tools',
+      'claude,codex',
+      '--scope',
+      'project'
+    );
+    expect(mcpJson().mcpServers['agent-relay'].command).toBe('relay');
+    expect(fs.readFileSync(path.join(toolHome, '.codex', 'config.toml'), 'utf8')).toContain(
+      'command = "/opt/bin/relay"'
+    );
+  });
+
+  it('reports failed Codex setup after completing other MCP groups', async () => {
+    const file = path.join(toolHome, '.codex', 'config.toml');
+    fs.mkdirSync(path.dirname(file));
+    fs.writeFileSync(file, 'mcp_servers = {}\n');
+    const { run, errors } = setup();
+    await expect(run('--delivery', 'mcp', '--tools', 'codex,claude', '--scope', 'project')).rejects.toEqual(
+      new ExitSignal(1)
+    );
+    expect(errors.join('\n')).toContain('Some agent tools could not be set up.');
+    expect(fs.readFileSync(file, 'utf8')).toBe('mcp_servers = {}\n');
+    expect(mcpJson().mcpServers).toHaveProperty('agent-relay');
+  });
+
   it('replaces an entry it wrote with an npx cache path on re-run', async () => {
     const npxCache = '/home/me/.npm/_npx/88f578dfe12e5edc/node_modules/.bin/agent-relay';
     const first = setup({ resolveLaunch: () => ({ command: npxCache, args: ['mcp'], reason: 'old' }) });
@@ -712,7 +766,7 @@ describe('relay init agent tools (non-interactive)', () => {
     await run('--tools', 'claude,codex', '--scope', 'project');
     expect(logs.join('\n')).toMatch(/Claude Code\s+updated/);
     expect(mcpJson().mcpServers['agent-relay'].command).toBe('agent-relay');
-    const codex = fs.readFileSync(path.join(project, '.codex', 'config.toml'), 'utf8');
+    const codex = fs.readFileSync(path.join(toolHome, '.codex', 'config.toml'), 'utf8');
     expect(codex).toContain('command = "agent-relay"');
     expect(codex).not.toContain('_npx');
   });
@@ -853,7 +907,6 @@ describe('relay init guided flow', () => {
       ['claude', 'codex'],
       'project',
       true,
-      true,
     ]);
     const { run, createWorkspace } = setup({ isInteractive: () => true, prompter: () => script.prompter });
     await run('--interactive', '--delivery', 'mcp');
@@ -865,15 +918,11 @@ describe('relay init guided flow', () => {
       'Which agents should get Relay?',
       'Installation scope',
       'Proceed with installation?',
-      expect.stringMatching(
-        /^Codex reads \.codex\/config\.toml only in projects it trusts\. Trust .* in Codex now\?/
-      ),
     ]);
-    // Codex now trusts exactly this project, so it loads .codex/config.toml.
-    expect(fs.readFileSync(path.join(toolHome, '.codex', 'config.toml'), 'utf8')).toBe(
-      `[projects.${JSON.stringify(fs.realpathSync(project))}]\ntrust_level = "trusted"\n`
+    expect(fs.readFileSync(path.join(toolHome, '.codex', 'config.toml'), 'utf8')).toContain(
+      '[mcp_servers.agent-relay]'
     );
-    expect(script.shown.join('\n')).not.toContain('not trusted yet');
+    expect(fs.existsSync(path.join(project, '.codex'))).toBe(false);
     // Detected tools are pre-checked; every supported tool is offered.
     expect(script.shown).toContain(
       'options Claude Code*,Codex,OpenCode,Grok CLI,Pi*,Devin (local CLI),Cursor (editor and CLI)'
@@ -888,13 +937,18 @@ describe('relay init guided flow', () => {
     expect(shown).toContain('outro Relay is ready.');
   });
 
-  it('leaves Codex trust alone when the person declines, and says what is left to do', async () => {
-    const script = scriptedPrompter([true, false]);
+  it('uses global Codex config by default in a project with an inline MCP table', async () => {
+    const file = path.join(project, '.codex', 'config.toml');
+    fs.mkdirSync(path.dirname(file));
+    fs.writeFileSync(file, 'mcp_servers = {}\n');
+    const script = scriptedPrompter([true]);
     const { run } = setup({ isInteractive: () => true, prompter: () => script.prompter });
-    await run('--interactive', '--hosted', '--tools', 'codex', '--scope', 'project');
-    expect(script.asked).toHaveLength(2);
-    expect(fs.existsSync(path.join(toolHome, '.codex', 'config.toml'))).toBe(false);
-    expect(script.shown.join('\n')).toContain('not trusted yet');
+    await run('--interactive', '--hosted', '--delivery', 'mcp', '--tools', 'codex');
+    expect(script.asked).toEqual(['Proceed with installation?']);
+    expect(fs.readFileSync(file, 'utf8')).toBe('mcp_servers = {}\n');
+    expect(fs.readFileSync(path.join(toolHome, '.codex', 'config.toml'), 'utf8')).toContain(
+      '[mcp_servers.agent-relay]'
+    );
   });
 
   it('does not ask about Codex trust at global scope', async () => {
@@ -2384,7 +2438,7 @@ describe('relay init message injection', () => {
     expect(logs.join('\n')).toContain(
       'Message injection is not available (the Agent Relay core could not be set up'
     );
-    expect(fs.readFileSync(path.join(project, '.codex', 'config.toml'), 'utf8')).toContain('agent-relay');
+    expect(fs.readFileSync(path.join(toolHome, '.codex', 'config.toml'), 'utf8')).toContain('agent-relay');
   });
 
   it('stops without adding MCP when an unrecorded setting cannot be turned off again', async () => {
@@ -3478,6 +3532,11 @@ describe('relay init outside a project', () => {
       await run('--uninstall');
       expect(logs.join('\n')).not.toContain(grok);
       expect(fs.readFileSync(grok, 'utf8')).toContain('"mine"');
+      const codex = path.join(toolHome, '.codex', 'config.toml');
+      fs.mkdirSync(path.dirname(codex), { recursive: true });
+      fs.writeFileSync(codex, '[mcp_servers.agent-relay.env]\nAGENT_RELAY_MANAGED_BY = "relay-init"\n');
+      await setup(inHome).run('--uninstall', '--scope', 'project', '--tools', 'codex');
+      expect(fs.existsSync(codex)).toBe(false);
       const scoped = setup(inHome);
       await scoped.run('--uninstall', '--scope', 'project');
       expect(scoped.logs.join('\n')).toContain('Not inside a project');
