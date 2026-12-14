@@ -171,6 +171,9 @@ second session of the same tool in the same folder gets a short suffix
 agent can still choose its own name with the `register_agent` tool, and
 `RELAY_AGENT_NAME` sets one for every session of a tool.
 
+Using Codex in Orca? [Compare the default and shared terminal launches](harnesses/orca.md)
+if the session is missing or idle messages do not arrive.
+
 ## Across machines (hosted)
 
 On the first machine, run `relay init --hosted`. It creates a hosted
