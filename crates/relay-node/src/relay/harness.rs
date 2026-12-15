@@ -526,7 +526,7 @@ mod tests {
                 {"id": "claude", "label": "Claude", "billing": true,
                  "full_access": {"detail": "Spawned Claude runs with --dangerously-skip-permissions. Off lets it edit files; anything else that would ask can be answered remotely.", "default_on": true}},
                 {"id": "opencode", "label": "OpenCode", "billing": true,
-                 "full_access": {"detail": "Spawned OpenCode runs with every permission set to allow. Off lets it read and edit files in its folder and refuses everything else, shell commands included.", "default_on": true}},
+                 "full_access": {"detail": "Spawned OpenCode runs with every permission set to allow. Off allows file work in its folder and questions in the owner's Agent Relay inbox.", "default_on": true}},
                 {"id": "grok", "label": "Grok", "billing": true,
                  "full_access": {"detail": "Spawned Grok runs with --always-approve and without its sandbox. Off runs it in Grok's workspace sandbox, which keeps it to its workspace folder.", "default_on": true}},
                 {"id": "muse", "label": "Muse Code", "billing": true,
