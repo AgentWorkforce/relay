@@ -121,13 +121,16 @@ describe('agent-relay delegates', () => {
     );
   });
 
-  it.each(['list', 'claim'])('explains the owner-issued scope after a generic %s refusal', async (operation) => {
-    const h = harness({ code: 'forbidden', error: 'Forbidden' }, 403);
-    await expect(h.run(operation, '--workspace', WS)).rejects.toThrow('exit:1');
-    expect(h.deps.error).toHaveBeenCalledWith(
-      `Agent Relay Cloud refused the request (403 forbidden). A standard CLI login needs a scope issued by the workspace owner to ${operation} delegates.`
-    );
-  });
+  it.each(['list', 'claim'])(
+    'explains the owner-issued scope after a generic %s refusal',
+    async (operation) => {
+      const h = harness({ code: 'forbidden', error: 'Forbidden' }, 403);
+      await expect(h.run(operation, '--workspace', WS)).rejects.toThrow('exit:1');
+      expect(h.deps.error).toHaveBeenCalledWith(
+        `Agent Relay Cloud refused the request (403 forbidden). A standard CLI login needs a scope issued by the workspace owner to ${operation} delegates.`
+      );
+    }
+  );
 
   it('keeps the admin-only refusal for list --all', async () => {
     const h = harness({ code: 'forbidden', error: 'Only org owners and admins can list every grant' }, 403);
@@ -140,7 +143,9 @@ describe('agent-relay delegates', () => {
   it('keeps the generic refusal on the human-only grant commands', async () => {
     const h = harness({ code: 'forbidden', error: 'Forbidden' }, 403);
     await expect(h.run('revoke', 'grt_1', '--workspace', WS)).rejects.toThrow('exit:1');
-    expect(h.deps.error).toHaveBeenCalledWith('Agent Relay Cloud refused the request (403 forbidden): Forbidden');
+    expect(h.deps.error).toHaveBeenCalledWith(
+      'Agent Relay Cloud refused the request (403 forbidden): Forbidden'
+    );
   });
 
   it('checks scopes, expiry and the workspace before asking Cloud', async () => {
