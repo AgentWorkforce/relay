@@ -419,6 +419,27 @@ impl Core {
         }
     }
 
+    async fn verify_not_fleet_owned(&self, target: &Target) -> Result<(), RpcError> {
+        let directory = self.plugins.sessions.clone();
+        let wanted = target.clone();
+        match tokio::task::spawn_blocking(move || directory.fleet_owned(&wanted)).await {
+            Ok(Ok(false)) => Ok(()),
+            Ok(Ok(true)) => {
+                Err(RpcError::new(
+                    ErrorKind::Refused,
+                    "This session is already managed by this computer's relay.",
+                ))
+            }
+            Ok(Err(message)) => Err(RpcError::new(ErrorKind::FleetUnavailable, message)),
+            Err(_) => {
+                Err(RpcError::new(
+                    ErrorKind::FleetUnavailable,
+                    "Could not verify whether this session is already managed by this computer's relay.",
+                ))
+            }
+        }
+    }
+
     pub(crate) fn release_name(&self, name: &str) {
         self.claiming.lock().unwrap().remove(name);
     }
@@ -500,7 +521,12 @@ impl Core {
         };
         let owner = self
             .agent_owner()
-            .filter(|owner| owner.workspace_id.as_deref() == Some(expected_workspace))
+            .filter(|owner| {
+                owner
+                    .workspace_id
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(expected_workspace))
+            })
             .ok_or_else(refused)?;
         let lock = self.target_locks.get(&session.target.key());
         let _changing = lock.lock().await;
@@ -520,7 +546,10 @@ impl Core {
             .filter(|workspace| {
                 self.store.read(|store| {
                     store.cloud.as_ref().is_some_and(|cloud| {
-                        cloud.account_workspace_id.as_deref() == Some(expected_workspace)
+                        cloud
+                            .account_workspace_id
+                            .as_deref()
+                            .is_some_and(|id| id.eq_ignore_ascii_case(expected_workspace))
                             && cloud.base_url == workspace.base_url
                             && cloud.key == workspace.key
                     })
@@ -554,6 +583,8 @@ impl Core {
             ));
         }
 
+        self.verify_not_fleet_owned(&session.target).await?;
+
         if existing.base_url == workspace.base_url {
             let roster = sdk_gaps::workspace_http(&workspace).map_err(|error| {
                 relaycast_error(&error, "Could not verify the destination relay.".into())
@@ -570,32 +601,52 @@ impl Core {
                 .as_ref()
                 .is_some_and(|agent| agent["id"].as_str() == Some(existing.agent_id.as_str()))
             {
-                let still_owned = self
+                let same_owner = self.agent_owner().as_ref() == Some(&owner);
+                let current = self
                     .store
-                    .read(|store| store.agent_owners.get(&existing.agent_id) == Some(&owner));
-                if !still_owned {
-                    return Err(RpcError::new(ErrorKind::Refused, "This registration belongs to another account or workspace. Start a new chat in the intended workspace."));
-                }
-                if let Some(saved) = existing
-                    .workspace_key
-                    .as_ref()
-                    .filter(|key| **key != workspace.key)
-                {
-                    use roster_publication::rejected_keys::KeyProof;
-                    if !matches!(
-                        self.prove_rejected_saved_key(&existing, saved).await,
-                        KeyProof::Current(_)
-                    ) {
-                        return Err(RpcError::new(
-                            ErrorKind::Refused,
-                            "Could not confirm the workspace key rotation. Retry relink.",
-                        ));
-                    }
-                }
+                    .update_latest(|store| {
+                        if !same_owner
+                            || store.agent_owners.get(&existing.agent_id) != Some(&owner)
+                            || !store.cloud.as_ref().is_some_and(|cloud| {
+                                cloud.account_workspace_id == owner.workspace_id
+                                    && cloud.base_url == workspace.base_url
+                                    && cloud.key == workspace.key
+                            })
+                        {
+                            return Err(refused());
+                        }
+                        let current = store
+                            .registrations
+                            .iter_mut()
+                            .find(|row| row.target == existing.target)
+                            .ok_or_else(busy)?;
+                        if current.agent_id != existing.agent_id
+                            || current.base_url != existing.base_url
+                            || current.workspace_key != existing.workspace_key
+                            || current.display_name() != existing.display_name()
+                            || current.archived_at.is_some()
+                            || current.spawn.is_some()
+                            || current.gate.is_some()
+                        {
+                            return Err(busy());
+                        }
+                        // The verified destination sees this exact caller. This
+                        // does not authorize rewriting any sibling or cleanup key.
+                        current.workspace_key = Some(workspace.key.clone());
+                        Ok(current.clone())
+                    })
+                    .map_err(|error| {
+                        RpcError::new(
+                            ErrorKind::StoreFailed,
+                            format!("Could not save the relinked registration. {error}"),
+                        )
+                    })??;
+                self.sync_agents().await;
+                self.hub.invalidated(Listing::Agents);
                 self.agents_changed();
                 return Ok(Registered {
-                    address: existing.link_address(&self.machine_prefix),
-                    name: existing.display_name().to_owned(),
+                    address: current.link_address(&self.machine_prefix),
+                    name: current.display_name().to_owned(),
                     already_registered: true,
                 });
             }
@@ -610,6 +661,11 @@ impl Core {
                     ),
                 ));
             }
+        }
+
+        if existing.webhook.is_some() {
+            return Err(RpcError::new(ErrorKind::Refused,
+                "Revoke this chat's webhook before relinking, then create a new webhook in the destination workspace."));
         }
 
         let route_binding = self.registration_route_binding(session).await?;
@@ -725,24 +781,7 @@ impl Core {
         }
         // A fleet worker answers to its fleet name; ownership is read fresh,
         // and unknown ownership gives no second identity.
-        let directory = self.plugins.sessions.clone();
-        let wanted = target.clone();
-        match tokio::task::spawn_blocking(move || directory.fleet_owned(&wanted)).await {
-            Ok(Ok(false)) => {}
-            Ok(Ok(true)) => {
-                return Err(RpcError::new(
-                    ErrorKind::Refused,
-                    "This session is already managed by this computer's relay.",
-                ))
-            }
-            Ok(Err(message)) => return Err(RpcError::new(ErrorKind::FleetUnavailable, message)),
-            Err(_) => {
-                return Err(RpcError::new(
-                    ErrorKind::FleetUnavailable,
-                    "Could not verify whether this session is already managed by this computer's relay.",
-                ))
-            }
-        }
+        self.verify_not_fleet_owned(target).await?;
         let name = match raw_name {
             Some(raw) => normalize_name(raw).ok_or_else(name_rules)?,
             None => suggested_name(session),
@@ -1057,6 +1096,7 @@ impl Core {
                         && current.workspace_key == expected.workspace_key
                         && current.display_name() == expected.display_name()
                         && current.archived_at.is_none() && current.spawn.is_none()
+                        && current.gate.is_none() && current.webhook.is_none()
                 }) {
                     return Err(busy());
                 }
@@ -1093,11 +1133,10 @@ impl Core {
                 store
                     .credential_for_agent_id(&agent.id)
                     .is_some_and(|(current, _)| current.base_url == registration.base_url)
-                    || (registration.gate.is_none()
+                    || (relink.is_none()
+                        && registration.gate.is_none()
                         && store.registrations.iter().any(|current| {
                             current.base_url == registration.base_url
-                                && (relink.is_none()
-                                    || current.workspace_key == registration.workspace_key)
                                 && current.answers_to(&agent.name)
                         }))
             }) {
@@ -1106,6 +1145,28 @@ impl Core {
             if registration.gate.is_some() {
                 self.undo_gate_enrolment(&workspace.base_url, &agent.token, &agent.name, &agent.id)
                     .await;
+            } else if relink.is_some() {
+                let cleanup = PendingCleanup {
+                    agent_id: Some(agent.id.clone()),
+                    kind: CleanupKind::Agent,
+                    name: agent.name.clone(),
+                    base_url: workspace.base_url.clone(),
+                    workspace_key: workspace.key.clone(),
+                };
+                let result = client::delete_agent_if_id(
+                    &cleanup.base_url,
+                    &cleanup.workspace_key,
+                    &cleanup.name,
+                    &agent.id,
+                )
+                .await;
+                let scope = self.relaycast_scope(&cleanup.base_url, &cleanup.workspace_key);
+                self.observe_relaycast_write_result(&scope, &result);
+                if result.is_err() {
+                    let _ = self
+                        .store
+                        .remember(|store| store.add_pending_cleanup(cleanup));
+                }
             } else {
                 self.delete_or_retry(&workspace.base_url, &workspace.key, &agent.name)
                     .await;
@@ -1150,6 +1211,7 @@ impl Core {
         if result.is_err() {
             let _ = self.store.remember(|store| {
                 store.add_pending_cleanup(PendingCleanup {
+                    agent_id: None,
                     kind: CleanupKind::Agent,
                     name: name.into(),
                     base_url: base_url.into(),
@@ -1204,12 +1266,25 @@ impl Core {
         // Re-read before the removal: the name may have been taken again
         // since the cleanup was recorded, and that agent is kept.
         let kept = self.store.read(|s| {
+            if let Some(agent_id) = cleanup.agent_id.as_deref() {
+                return s
+                    .credential_for_agent_id(agent_id)
+                    .is_some_and(|(row, _)| row.base_url == cleanup.base_url);
+            }
             s.registrations
                 .iter()
                 .any(|r| r.answers_to(&cleanup.name) && r.base_url == cleanup.base_url)
         });
         let result = if kept {
             Ok(())
+        } else if let Some(agent_id) = cleanup.agent_id.as_deref() {
+            client::delete_agent_if_id(
+                &cleanup.base_url,
+                &cleanup.workspace_key,
+                &cleanup.name,
+                agent_id,
+            )
+            .await
         } else {
             client::delete_agent(&cleanup.base_url, &cleanup.workspace_key, &cleanup.name).await
         };
@@ -1226,6 +1301,7 @@ impl Core {
         if result.is_err() {
             let _ = self.store.remember(|store| {
                 store.add_pending_cleanup(PendingCleanup {
+                    agent_id: None,
                     kind: CleanupKind::Channel,
                     name: name.into(),
                     base_url: base_url.into(),

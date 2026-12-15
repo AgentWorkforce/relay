@@ -593,6 +593,7 @@ impl Core {
             if added {
                 displaced = earlier.and_then(|earlier| {
                     let cleanup = PendingCleanup {
+                        agent_id: None,
                         kind: CleanupKind::Agent,
                         name: earlier.name,
                         base_url: earlier.base_url,

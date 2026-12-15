@@ -500,6 +500,7 @@ impl Store {
             }
             if let Some(key) = registration.workspace_key {
                 self.add_pending_cleanup(PendingCleanup {
+                    agent_id: None,
                     kind: CleanupKind::Agent,
                     name: registration.name,
                     base_url: registration.base_url,

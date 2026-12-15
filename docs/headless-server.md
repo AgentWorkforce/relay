@@ -131,6 +131,11 @@ If the probe reports that this chat has no local registration, start or
 register the chat through the Desktop integration using its intended name.
 For a spawned or managed worker, use its own launcher to reconnect it.
 
+Relink preserves the calling chat's MCP and automatic-reply preferences. If the
+chat has an inbound webhook, revoke it before moving the registration, then
+create a new webhook in the destination workspace. Relink refuses the move
+until revocation so the original endpoint remains manageable.
+
 ## 3. Verify spawning separately from sign-in
 
 Install and authenticate Claude Code and Codex for the same Linux user running
