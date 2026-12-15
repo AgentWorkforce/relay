@@ -28,17 +28,13 @@ impl Outbound {
         let fields = payload(request, Purpose::Json)?;
         let session = self.identify(pid, uid).await?;
         self.admit(&session.target.key())?;
-        let cwd = fields["cwd"]
-            .as_str()
-            .map(str::to_string)
-            .or(session.directory.clone())
-            .unwrap_or_default();
+        let cwd = question_cwd(&fields, session.directory.as_deref());
         let registration = question_registration(&fields, &session.target, |target| {
             self.core
                 .store
                 .read(|store| store.registration_for(target).cloned())
         })?;
-        let input = &fields["tool_input"];
+        let input = fields.get("tool_input").unwrap_or(&Value::Null);
         let questions = route_questions(&fields);
         if questions.is_empty() {
             return Err(OutboundError::new(
@@ -70,7 +66,16 @@ fn route_questions(fields: &Map<String, Value>) -> Vec<text::Question> {
     if truncated {
         return Vec::new();
     }
-    text::hook_questions(&fields["tool_input"])
+    text::hook_questions(fields.get("tool_input").unwrap_or(&Value::Null))
+}
+
+fn question_cwd(fields: &Map<String, Value>, fallback: Option<&str>) -> String {
+    fields
+        .get("cwd")
+        .and_then(Value::as_str)
+        .or(fallback)
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// Grok's ask-the-user tool, as its hooks name it (Grok 1.0.77).
@@ -286,6 +291,14 @@ mod tests {
         assert_eq!(route_questions(&fields).len(), 1);
         fields.insert("toolInputTruncated".into(), json!(true));
         assert!(route_questions(&fields).is_empty());
+    }
+
+    #[test]
+    fn missing_tool_input_and_cwd_do_not_panic() {
+        let empty = Map::new();
+        assert!(route_questions(&empty).is_empty());
+        assert_eq!(question_cwd(&empty, Some("/work/repo")), "/work/repo");
+        assert_eq!(question_cwd(&empty, None), "");
     }
 
     #[test]
