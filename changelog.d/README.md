@@ -4,10 +4,11 @@ Use the PR title as the change summary. When a PR merges into `main`, the
 Changelog workflow adds `pr-YYYY-MM-DD-NUMBER.json` with its title, author,
 merge timestamp and merge commit, then generates the root `CHANGELOG.md`.
 GitHub checks reject direct edits to the generated file and changes to JSON
-records in PRs. For a PR opened before the migration, drop its
-`CHANGELOG.md` diff, keep the user-facing summary in the PR title, and keep
-any longer migration instructions in the PR description or product docs.
-The merged PR creates its own dated record.
+records in PRs targeting `main`. If such a PR still carries a pre-cutover
+`CHANGELOG.md` diff, drop it and keep the user-facing summary in the title.
+Put longer migration instructions in the PR description or product docs.
+Keep existing notes on PRs targeting `trunk` until they are retargeted to
+`main`.
 
 Conventional titles like `feat(cli): …` and `fix(cli): …` set the changelog
 section and pending SemVer level. A breaking `!:` title or the

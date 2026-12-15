@@ -66,7 +66,7 @@ If you want to jump right into the code (helm charts and terraform) take a look 
 ## Changelog
 
 Read the [generated changelog](CHANGELOG.md) for CLI, SDK, and core changes.
-For contributions, put the user-facing change in the PR title using the
+For PRs targeting `main`, put the user-facing change in the title using the
 [changelog guidance](changelog.d/README.md). CI records and renders the entry
 after the PR merges.
 
