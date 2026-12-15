@@ -606,6 +606,35 @@ async fn relink_plane_move(renamed_same_origin: bool) {
         assert!(core.relink_session(&session, WORKSPACE).await.is_err());
     }
     *directory.owned.lock().unwrap() = Ok(false);
+    let mut integration =
+        crate::relay::store::Integration::new("github", "AgentWorkforce/relay#2457", WORKSPACE);
+    integration.subscription_id = Some("old-provider-subscription".into());
+    core.store
+        .update_latest(|store| {
+            store
+                .registrations
+                .iter_mut()
+                .find(|row| row.target == session.target)
+                .unwrap()
+                .integrations = Some(vec![integration.clone()]);
+        })
+        .unwrap();
+    assert!(core.relink_session(&session, WORKSPACE).await.is_err());
+    assert!(staging.calls("POST", "/v1/agents").is_empty());
+    core.store
+        .update_latest(|store| {
+            let saved = store
+                .registrations
+                .iter_mut()
+                .find(|row| row.target == session.target)
+                .unwrap();
+            assert_eq!(
+                saved.integrations.as_deref(),
+                Some([integration.clone()].as_slice())
+            );
+            saved.integrations = None;
+        })
+        .unwrap();
     let webhook: crate::relay::store::Webhook = serde_json::from_value(serde_json::json!({
         "id": "old-hook", "url": "https://old.example/hook", "token": "old-hook-token",
         "channelName": "hook-old", "channelID": "old-channel",
@@ -826,7 +855,7 @@ async fn relink_plane_move(renamed_same_origin: bool) {
                     // new agent's cleanup merely because this name is retained.
                     saved.webhook = Some(webhook.clone());
                 } else {
-                    saved.archived_at = Some("2026-12-15T00:00:00Z".into());
+                    saved.integrations = Some(vec![integration.clone()]);
                 }
             })
             .unwrap();
@@ -834,6 +863,17 @@ async fn relink_plane_move(renamed_same_origin: bool) {
     };
     let (result, ()) = tokio::join!(relink, fail_save);
     assert!(result.is_err());
+    core.store.read(|store| {
+        let saved = store.registration_for(&session.target).unwrap();
+        if renamed_same_origin {
+            assert_eq!(saved.webhook, Some(webhook.clone()));
+        } else {
+            assert_eq!(
+                saved.integrations.as_deref(),
+                Some([integration.clone()].as_slice())
+            );
+        }
+    });
     if renamed_same_origin {
         let minted = staging.agent(expected_name).unwrap();
         core.store.read(|store| {

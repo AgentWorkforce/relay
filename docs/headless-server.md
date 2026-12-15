@@ -134,7 +134,10 @@ For a spawned or managed worker, use its own launcher to reconnect it.
 Relink preserves the calling chat's MCP and automatic-reply preferences. If the
 chat has an inbound webhook, revoke it before moving the registration, then
 create a new webhook in the destination workspace. Relink refuses the move
-until revocation so the original endpoint remains manageable.
+until revocation so the original endpoint remains manageable. Unsubscribe the
+chat's provider integrations before moving, then subscribe again in the
+destination workspace; relink preserves their recovery records until cleanup
+finishes.
 
 ## 3. Verify spawning separately from sign-in
 

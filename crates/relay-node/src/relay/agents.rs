@@ -668,6 +668,15 @@ impl Core {
                 "Revoke this chat's webhook before relinking, then create a new webhook in the destination workspace."));
         }
 
+        if existing
+            .integrations
+            .as_ref()
+            .is_some_and(|entries| !entries.is_empty())
+        {
+            return Err(RpcError::new(ErrorKind::Refused,
+                "Unsubscribe this chat's provider integrations before relinking, then subscribe again in the destination workspace."));
+        }
+
         let route_binding = self.registration_route_binding(session).await?;
         let name = existing.display_name();
         self.claim_name(name)?;
@@ -1097,6 +1106,7 @@ impl Core {
                         && current.display_name() == expected.display_name()
                         && current.archived_at.is_none() && current.spawn.is_none()
                         && current.gate.is_none() && current.webhook.is_none()
+                        && current.integrations.as_ref().is_none_or(|entries| entries.is_empty())
                 }) {
                     return Err(busy());
                 }
