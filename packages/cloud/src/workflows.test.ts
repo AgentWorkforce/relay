@@ -292,6 +292,36 @@ describe('parseWorkflowPaths', () => {
     expect(paths).toEqual([{ name: 'docs', path: "team's", pushPrBody: 'Fix "docs"' }]);
   });
 
+  it('ignores path properties quoted in earlier TypeScript fields', () => {
+    const paths = parseWorkflowPaths(
+      String.raw`const cfg = { paths: [{
+        name: 'docs',
+        pushPrBody: "Show \"}]\" // path: 'other'",
+        path: /* local */ "real\\"
+      }] };`,
+      'ts'
+    );
+
+    expect(paths).toEqual([{ name: 'docs', path: 'real\\', pushPrBody: `Show "}]" // path: 'other'` }]);
+  });
+
+  it('does not sync path declarations inside TypeScript strings or templates', () => {
+    const paths = parseWorkflowPaths(
+      [
+        'const metadata = { paths: "[]" };',
+        "const items = [{ name: 'unrelated', path: '../unrelated' }];",
+        "const example = `workflow().paths([{ name: 'extra', path: '../extra' }])`;",
+        "workflow().paths([{ name: 'docs', path: '.',",
+        "  pushPrBody: \"Example paths: [{ name: 'demo', path: '../demo' }]\" }]);",
+      ].join('\n'),
+      'ts'
+    );
+
+    expect(paths).toEqual([
+      { name: 'docs', path: '.', pushPrBody: "Example paths: [{ name: 'demo', path: '../demo' }]" },
+    ]);
+  });
+
   it('extracts paths from TS workflow source', () => {
     const paths = parseWorkflowPaths(
       `

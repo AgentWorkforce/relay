@@ -31,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `agent-relay-node`: an idle Antigravity App chat wakes when a Relay message arrives and responds without a new prompt from you. Antigravity CLI chats continue to receive messages on their next turn or through managed input.
 
-- `@agent-relay/cloud`: Workflow runs and schedules preserve escaped quotes in YAML and TypeScript paths and pull request descriptions.
+- `@agent-relay/cloud`: Workflow runs and schedules preserve escaped quotes in YAML and TypeScript paths and pull request descriptions. Path examples inside TypeScript strings no longer change which directories get uploaded.
 
 - `agent-relay-node`: VS Code Copilot chats on macOS can join Relay again.
 
