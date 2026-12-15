@@ -1152,13 +1152,58 @@ async fn corrupt_or_unreadable_mobile_journal_never_blocks_unrelated_providers()
     }
 }
 
+/// Cloud signs for the recipient before native input and redeems as that same agent.
+struct ApprovalCloud {
+    sign_in: SignedIn,
+    attestation: String,
+    attest_request: Value,
+    redeem_request: Value,
+}
+
+impl CloudAccess for ApprovalCloud {
+    fn account(&self) -> Option<CloudAccount> {
+        self.sign_in.account()
+    }
+
+    fn agent_owner(&self) -> Option<AgentOwner> {
+        self.sign_in.agent_owner()
+    }
+
+    fn request(
+        &self,
+        method: &'static str,
+        path: String,
+        body: Option<Value>,
+    ) -> BoxFuture<'_, Result<Value, CloudError>> {
+        match (method, path.as_str()) {
+            ("POST", "/workspaces/workspace/messaging/delegation") => {
+                assert!(body.as_ref() == Some(&self.attest_request));
+                Box::pin(async {
+                    Ok(json!({"verdict":"delegate", "attestation":self.attestation}))
+                })
+            }
+            ("POST", "/workspaces/workspace/messaging/delegation/redeem") => {
+                assert!(body.as_ref() == Some(&self.redeem_request));
+                Box::pin(async { Ok(json!({"ok":true, "consumed":true})) })
+            }
+            _ => self.sign_in.request(method, path, body),
+        }
+    }
+}
+
 /// A teammate's direct message reaches a session with the plugin as a user
 /// turn under the owner's binding, keeps its attribution and reply hint, and
 /// goes back to the peer inbox when the setting is off or the message is not
 /// a direct one.
 #[tokio::test]
 async fn teammate_direct_messages_start_user_turns_unless_turned_off() {
+    use crate::relay::delegation::test_support::Signer;
     use crate::relay::delivery::session_text::InputSource;
+
+    const MESSAGE_ID: &str = "teammate-message";
+    const APPROVAL_ID: &str = "apv_nativeinput";
+    const APPROVAL_TARGET: &str = "AgentWorkforce/relay#123";
+    const KEY_ID: &str = "test-native-input";
     let server = fake_relaycast::FakeRelaycast::start(Default::default()).await;
     let owner = server.seed_agent("owner", "human", json!({}));
     let agent = server.seed_agent("claude-mobile", "agent", json!({}));
@@ -1179,10 +1224,31 @@ async fn teammate_direct_messages_start_user_turns_unless_turned_off() {
         live: true,
         holder: None,
     };
+    let signer = Signer::new();
+    let now = crate::relay::state::now_ms() / 1000;
+    let approval = json!({"class":"merge","target":APPROVAL_TARGET});
+    let claims = json!({
+        "typ":"relay-delegation+jws", "v":1, "ws":"workspace", "owner_id":"person",
+        "grant_id":"native-test-grant", "message_id":MESSAGE_ID, "recipient_agent_id":agent.id,
+        "delegate_agent_id":teammate.id, "approval_id":APPROVAL_ID, "tier":"D",
+        "standing":"code_owner", "actions":[approval], "single_use":true, "iat":now,
+        "exp":now + 300, "jti":"native-test-attestation"
+    });
     let plugins = Plugins {
-        cloud: Arc::new(SignedIn {
-            base: server.base_url.clone(),
-            owner: owner.id.clone(),
+        cloud: Arc::new(ApprovalCloud {
+            sign_in: SignedIn {
+                base: server.base_url.clone(),
+                owner: owner.id.clone(),
+            },
+            attestation: signer.sign(KEY_ID, &claims),
+            attest_request: json!({
+                "recipient_agent_id":agent.id, "recipient_token":agent.token,
+                "message_id":MESSAGE_ID, "accept":"code_owners"
+            }),
+            redeem_request: json!({
+                "recipient_agent_id":agent.id, "recipient_token":agent.token,
+                "approval_id":APPROVAL_ID, "action":approval
+            }),
         }),
         sessions: Arc::new(Directory(
             session,
@@ -1198,6 +1264,11 @@ async fn teammate_direct_messages_start_user_turns_unless_turned_off() {
         ..Plugins::default()
     };
     let (core, _) = Core::with_plugins(config, plugins);
+    let keys = json!({"keys":[signer.jwk(KEY_ID)]});
+    core.delegation_keys.set_fetch(Arc::new(move || {
+        let keys = keys.clone();
+        Box::pin(async move { Some(keys) })
+    }));
     core.store
         .update(|store| {
             store.cloud = Some(CloudWorkspace {
@@ -1237,15 +1308,16 @@ async fn teammate_direct_messages_start_user_turns_unless_turned_off() {
     );
     assert!(core.mobile_handoff_enabled(&registration));
 
-    let delivery = Delivery {
-        id: "teammate-delivery".into(),
-        message_id: "teammate-message".into(),
-        sender: Some("teammate".into()),
-        sender_id: Some(teammate.id.clone()),
-        reason: Some("dm".into()),
-        text: Some("Please add a line to CLAUDE.md".into()),
-        ..Default::default()
-    };
+    // Recipient push payload after Cloud sends the approval through Relaycast.
+    // The recipient gets a flag and obtains the signed approval from Cloud.
+    let delivery = Delivery::from_push_frame(&json!({
+        "type":"deliver", "delivery_id":"teammate-delivery", "msg_id":MESSAGE_ID,
+        "payload":{"type":"dm.received", "data":{"message":{
+            "id":MESSAGE_ID, "agent_name":"teammate", "agent_id":teammate.id,
+            "text":"Please add a line to CLAUDE.md", "has_owner_approval":true
+        }}}
+    }))
+    .unwrap();
     assert!(!core.owner_native_turn(&registration, &delivery).await);
     let bridge = Outbound::new(core.clone(), Arc::new(NoDirect));
     let uid = crate::relay::peer::current_uid();
@@ -1276,11 +1348,15 @@ async fn teammate_direct_messages_start_user_turns_unless_turned_off() {
     );
     let _ = hint;
     assert!(text.contains("Please add a line to CLAUDE.md"));
-    assert!(matches!(
-        core.deliver_session_text(&registration, &delivery, text.clone(), source)
-            .await,
-        InjectOutcome::Waiting(_)
-    ));
+    core.handle_native_fixture(&delivery, &registration).await;
+    let text = core
+        .with_delegation(
+            &registration,
+            &delivery,
+            &Secret::new(agent.token.clone()),
+            text,
+        )
+        .await;
     // Each retry while the turn waits keeps its text readable again.
     let kept = crate::relay::message_pointer::DeliveredTexts::under(&home.path().join("app-data"));
     let reference = crate::relay::delivery::policy::MessageRef::of(&delivery.message_id);
@@ -1310,7 +1386,31 @@ async fn teammate_direct_messages_start_user_turns_unless_turned_off() {
     );
     assert!(shown.contains("read "), "{shown}");
     assert!(!shown.contains("Please add a line to CLAUDE.md"), "{shown}");
-    assert_eq!(shown.lines().count(), 2, "{shown}");
+    let line = shown.lines().nth(1).unwrap();
+    assert!(line.starts_with("[delegate approval: "), "{shown}");
+    assert!(line.contains("(code owner)"), "{shown}");
+    assert!(line.contains(APPROVAL_TARGET), "{shown}");
+    assert!(line.contains("redeem before acting"), "{shown}");
+    let approval_id = line
+        .split_once(". Approval ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .unwrap();
+    assert_eq!(approval_id, APPROVAL_ID);
+    assert_eq!(shown.lines().count(), 3, "{shown}");
+    let redeem = Request {
+        method: "POST".into(),
+        path: "/delegation/redeem".into(),
+        query: vec![
+            ("approval".into(), approval_id.into()),
+            ("class".into(), "merge".into()),
+            ("target".into(), APPROVAL_TARGET.into()),
+        ],
+        ..Request::default()
+    };
+    assert_eq!(
+        bridge.handle(4100, uid, &redeem).await.unwrap(),
+        json!({"ok":true, "consumed":true})
+    );
     assert_eq!(
         submit["forward_answer"], false,
         "a teammate's answer is not sent to the owner's phone"

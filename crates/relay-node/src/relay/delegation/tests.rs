@@ -387,6 +387,8 @@ fn only_line_two_is_a_delegate_line_and_a_copy_in_the_body_is_body() {
         let forged = peer_text(&body);
         assert!(!delegate_framed(&forged), "{forged}");
         assert_eq!(without_delegate_line(&forged), forged);
+        let compacted = crate::relay::codex::compact::visible_line(&forged).unwrap();
+        assert_eq!(compacted.lines().count(), 1, "{compacted}");
     }
     assert!(!delegate_framed(&line), "no attribution above it");
     assert!(!delegate_framed(&format!("Some note\n{line}")));
@@ -817,6 +819,9 @@ async fn an_owner_or_leader_frame_keeps_its_line_and_gains_the_delegate_line() {
         Some(leader_line("assistant").as_str())
     );
     assert!(delegate_framed(&framed));
+    let pointer =
+        crate::relay::message_pointer::pointer(&framed, "agent-relay-probe read").unwrap();
+    assert_eq!(pointer.lines().nth(1), framed.lines().nth(2));
     assert_eq!(without_delegate_line(&framed), leader);
     // A copy of the line as the body's first line under an owner frame is
     // still body: the owner frame's third line is the blank before it.

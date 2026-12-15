@@ -456,8 +456,8 @@ fn is_message_ref(value: &str) -> bool {
 }
 
 /// What a terminal session is handed for `text`: its attribution, any
-/// unverified approval notice and its `read_command`. `None` for text
-/// without an attribution, which is sent whole.
+/// delegate approval line or verification notice, and its `read_command`.
+/// Text without attribution is sent whole.
 pub fn pointer(text: &str, read_command: &str) -> Option<String> {
     use crate::relay::delivery::policy::{CONNECT_PREFIX, RELAYED_PREFIXES};
     let [peer, native] = RELAYED_PREFIXES;
