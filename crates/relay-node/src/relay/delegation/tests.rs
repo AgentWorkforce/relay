@@ -687,6 +687,7 @@ async fn cloud_403_reports_refused_desktop_sign_in() {
     *f.cloud.error.lock().unwrap() = Some(CloudError::Status {
         status: 403,
         message: Some("upstream response content".into()),
+        code: None,
     });
     assert_unverified(
         &f.framed(&delivery).await,
@@ -704,6 +705,7 @@ async fn only_public_staging_displays_the_desktop_proof_refusal() {
     *f.cloud.error.lock().unwrap() = Some(CloudError::Status {
         status: 403,
         message: Some("desktop_proof_required".into()),
+        code: None,
     });
     assert_unverified(
         &f.framed(&delivery).await,
@@ -901,6 +903,42 @@ async fn a_session_redeems_as_its_own_agent() {
         .redeem_delegation(&f.registration, &token, "apv_7Q2abcdEF", &action)
         .await;
     assert_eq!(unreachable, Redeemed::refused("unavailable"));
+}
+
+#[tokio::test]
+async fn redeem_preserves_cloud_refusal_codes_on_error_statuses() {
+    let f = fixture_with(true);
+    let action = Action {
+        class: "deploy".into(),
+        target: "sessions-prod".into(),
+        conditions: Vec::new(),
+        note: None,
+    };
+    let token = Secret::new("at_relay");
+    let redeem = || {
+        f.core
+            .redeem_delegation(&f.registration, &token, "apv_7Q2abcdEF", &action)
+    };
+    *f.cloud.error.lock().unwrap() = Some(CloudError::Status {
+        status: 403,
+        message: Some("Forbidden".into()),
+        code: Some("desktop_proof_required".into()),
+    });
+    assert_eq!(redeem().await, Redeemed::refused("desktop_proof_required"));
+    *f.cloud.error.lock().unwrap() = Some(CloudError::Status {
+        status: 400,
+        message: Some("Invalid request".into()),
+        code: None,
+    });
+    assert_eq!(redeem().await, Redeemed::refused("invalid_request"));
+    *f.cloud.error.lock().unwrap() = Some(CloudError::Status {
+        status: 403,
+        message: Some("Forbidden".into()),
+        code: Some("bad code <secret>".into()),
+    });
+    assert_eq!(redeem().await, Redeemed::refused("forbidden"));
+    *f.cloud.error.lock().unwrap() = Some(CloudError::Rejected);
+    assert_eq!(redeem().await, Redeemed::refused("unauthorized"));
 }
 
 #[tokio::test]

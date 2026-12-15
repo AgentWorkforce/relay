@@ -574,6 +574,7 @@ impl CloudAccess for FakeCloud {
             .unwrap_or(Err(CloudError::Status {
                 status: 404,
                 message: None,
+                code: None,
             }));
         Box::pin(async move { answer })
     }

@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `agent-relay-node`: session approval redemption now reports Cloud's refusal code for request errors, instead of only `refused`, so agents can distinguish invalid requests and authorization failures from an approval's scope refusal.
 - `agent-relay-node`: Claude Code and Copilot agents with Agent Relay MCP ask for decisions in the owner's inbox. They keep the request ID and poll for the result, avoiding duplicate DMs. Agents mark requests as blocking when work depends on the decision and report a blocker if the tools are unavailable.
 - Generate the Relay changelog from append-only records (#2403, AgentRelayBot, 2026-12-15)
 - Show when a delivered owner approval could not be verified (#2436, AgentRelayBot, 2026-12-14)
