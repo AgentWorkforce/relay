@@ -69,6 +69,11 @@ pub enum SessionCommand {
         description: Option<String>,
         mcp: Option<String>,
     },
+    /// `relink`: repair the calling chat in its explicitly selected Cloud workspace.
+    /// This command is deliberately outside the unattended sandbox allowlist.
+    Relink {
+        workspace: String,
+    },
     /// `read <ref>`: `GET /messages?ref=<ref>`.
     Read {
         message_ref: String,
@@ -181,6 +186,7 @@ impl SessionCommand {
             SessionCommand::Agents => "agents",
             SessionCommand::End { .. } => "end",
             SessionCommand::Whoami => "whoami",
+            SessionCommand::Relink { .. } => "relink",
             SessionCommand::Webhook { .. } => "webhook",
             SessionCommand::Register { .. } => "register",
             SessionCommand::Read { .. } => "read",
@@ -243,6 +249,16 @@ impl SessionCommand {
                 Ok(SessionRequest {
                     method: "POST",
                     path: "/register".into(),
+                })
+            }
+            SessionCommand::Relink { workspace } => {
+                let workspace = crate::relay::cloud_login::valid_workspace_id(workspace)
+                    .ok_or_else(|| {
+                        refuse("Use the intended Cloud workspace UUID for --workspace.")
+                    })?;
+                Ok(SessionRequest {
+                    method: "POST",
+                    path: format!("/relink?workspace={}", query_encode(&workspace)),
                 })
             }
             SessionCommand::Read { message_ref } => {
@@ -402,6 +418,7 @@ impl SessionCommand {
             SessionCommand::End { name, approval_ref } => {
                 vec![name.as_str(), "--approval-ref", approval_ref.as_str()]
             }
+            SessionCommand::Relink { workspace } => vec!["--workspace", workspace.as_str()],
             SessionCommand::Webhook { revoke } => {
                 if *revoke {
                     vec!["--revoke"]
@@ -622,6 +639,27 @@ mod tests {
             owner_approval: None,
             session_token: None,
         }
+    }
+
+    #[test]
+    fn relink_targets_one_workspace_and_requires_normal_command_permissions() {
+        let workspace = "c6f63f49-89fa-4364-8345-5abb6811f006";
+        let relink = SessionCommand::Relink {
+            workspace: workspace.into(),
+        };
+        assert_eq!(
+            relink.request().unwrap(),
+            SessionRequest {
+                method: "POST",
+                path: format!("/relink?workspace={workspace}"),
+            }
+        );
+        assert!(!ALLOWED_SUBCOMMANDS.contains(&relink.name()));
+        assert!(SessionCommand::Relink {
+            workspace: "/register".into()
+        }
+        .request()
+        .is_err());
     }
 
     #[test]

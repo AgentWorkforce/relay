@@ -542,6 +542,7 @@ impl Outbound {
                 Ok(json!({}))
             }
             ("POST", "/register") => self.register_route(pid, uid, request).await,
+            ("POST", "/relink") => self.relink(pid, uid, request).await,
             ("POST", "/channels") => self.create_channel_route(pid, uid, request).await,
             ("POST" | "DELETE", "/channels/subscribe") => {
                 self.channel_subscription(pid, uid, request).await
@@ -1796,6 +1797,38 @@ impl Outbound {
             "address": registered.address,
             "session_id": session.target.id,
             "direct_delivery": self.setup.session_delivers_directly(session.target.kind),
+            "already_registered": registered.already_registered,
+        }))
+    }
+
+    async fn relink(&self, pid: i32, uid: u32, request: &Request) -> Result<Value, OutboundError> {
+        let workspace = match request.query.as_slice() {
+            [(key, value)] if key == "workspace" => {
+                crate::relay::cloud_login::valid_workspace_id(value)
+            }
+            _ => None,
+        }
+        .ok_or_else(|| {
+            OutboundError::new(
+                400,
+                "invalid_workspace",
+                "Relink requires the intended Cloud workspace UUID.",
+            )
+        })?;
+        let session = self.identify(pid, uid).await?;
+        if !is_supported_kind(session.target.kind) || !self.core.allows_self_registration() {
+            return Err(OutboundError::new(403, "not_allowed", "This chat cannot register itself on Agent Relay. Check its Desktop integration and self-registration setting."));
+        }
+        self.admit(&session.target.key())?;
+        let registered = self
+            .core
+            .relink_session(&session, &workspace)
+            .await
+            .map_err(|error| OutboundError::from_rpc(&error, "relink_failed"))?;
+        Ok(json!({
+            "name": registered.name,
+            "address": registered.address,
+            "workspace_id": workspace,
             "already_registered": registered.already_registered,
         }))
     }

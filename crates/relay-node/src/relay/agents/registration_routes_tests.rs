@@ -460,3 +460,106 @@ async fn new_registration_returns_the_persisted_native_instance_generation() {
         saved.owner_input_generation
     );
 }
+
+#[tokio::test]
+async fn a_live_codex_session_can_relink_after_a_plane_move() {
+    struct StagingSignIn;
+    const WORKSPACE: &str = "c6f63f49-89fa-4364-8345-5abb6811f006";
+    impl CloudAccess for StagingSignIn {
+        fn account(&self) -> Option<CloudAccount> {
+            Some(CloudAccount {
+                site_url: "https://api.public-staging.agentrelay.com".into(),
+                workspace_id: WORKSPACE.into(),
+                user_id: Some("staging-owner".into()),
+            })
+        }
+
+        fn agent_owner(&self) -> Option<AgentOwner> {
+            Some(AgentOwner {
+                user_id: "staging-owner".into(),
+                workspace_id: Some(WORKSPACE.into()),
+            })
+        }
+
+        fn request(
+            &self,
+            _: &'static str,
+            _: String,
+            _: Option<Value>,
+        ) -> BoxFuture<'_, Result<Value, CloudError>> {
+            Box::pin(async { Err(CloudError::SignedOut) })
+        }
+    }
+
+    let (_, _, staging, core, _temp) = activate(Some(Arc::new(StagingSignIn))).await;
+    let old = fake_relaycast::FakeRelaycast::start(Default::default()).await;
+    let session = DiscoveredSession {
+        target: Target::new(SessionKind::Codex, SESSION),
+        ..OpenGrok::row()
+    };
+    let registration: crate::relay::store::Registration =
+        serde_json::from_value(serde_json::json!({
+            "name": "layered-relink",
+            "agentID": "previous-registration",
+            "target": &session.target,
+            "title": "Layered lead",
+            "baseURL": &old.base_url,
+            "workspaceKey": "rk_live_old",
+            "registeredAt": "2026-12-10T00:00:00Z",
+        }))
+        .unwrap();
+    core.store
+        .update(|store| {
+            store.cloud.as_mut().unwrap().account_workspace_id = Some(WORKSPACE.into());
+            assert!(store.add(registration, Secret::new("old-test-agent-token")));
+        })
+        .unwrap();
+
+    let stale = core
+        .register_session(&session, Some("layered-relink"), None, true)
+        .await
+        .unwrap();
+    assert!(stale.already_registered);
+    assert!(staging
+        .calls("POST", "/v1/agents")
+        .iter()
+        .all(|call| call.body["name"] != "layered-relink"));
+
+    assert!(core
+        .relink_session(&session, "00000000-0000-4000-8000-000000000001")
+        .await
+        .is_err());
+    let linked = core.relink_session(&session, WORKSPACE).await.unwrap();
+    assert_eq!(linked.name, "layered-relink");
+    assert!(!linked.already_registered);
+    let now = core
+        .store
+        .read(|store| store.registration_for(&session.target).cloned().unwrap());
+    assert_ne!(now.agent_id, "previous-registration");
+    assert_eq!(now.base_url, staging.base_url);
+    assert_eq!(
+        core.store
+            .read(|store| store.agent_owners.get(&now.agent_id).cloned()),
+        Some(AgentOwner {
+            user_id: "staging-owner".into(),
+            workspace_id: Some(WORKSPACE.into()),
+        })
+    );
+    assert!(old.calls("POST", "/v1/agents").is_empty());
+    assert!(old.calls("DELETE", "/v1/agents/layered-relink").is_empty());
+
+    assert!(
+        core.relink_session(&session, WORKSPACE)
+            .await
+            .unwrap()
+            .already_registered
+    );
+    assert_eq!(
+        staging
+            .calls("POST", "/v1/agents")
+            .iter()
+            .filter(|call| call.body["name"] == "layered-relink")
+            .count(),
+        1
+    );
+}

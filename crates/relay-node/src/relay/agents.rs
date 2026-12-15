@@ -483,6 +483,147 @@ impl Core {
             .await
     }
 
+    /// Repair one running Desktop chat on the account workspace explicitly
+    /// chosen by its caller. Register on the destination before replacing
+    /// the local credential. Never write to the displaced relay.
+    pub(crate) async fn relink_session(
+        &self,
+        session: &DiscoveredSession,
+        expected_workspace: &str,
+    ) -> Result<Registered, RpcError> {
+        let refused = || {
+            RpcError::new(
+            ErrorKind::Refused,
+            format!("Sign in to Agent Relay on {} and connect workspace {expected_workspace} before relinking.", self.host_label()),
+        )
+        };
+        let owner = self
+            .agent_owner()
+            .filter(|owner| owner.workspace_id.as_deref() == Some(expected_workspace))
+            .ok_or_else(refused)?;
+        let lock = self.target_locks.get(&session.target.key());
+        let _changing = lock.lock().await;
+        let existing = self.store.read(|store| store.registration_for(&session.target).cloned())
+            .ok_or_else(|| RpcError::new(
+                ErrorKind::Refused,
+                "This chat has no local Relay registration yet. Register this chat with its intended name, then call join_relay.",
+            ))?;
+        if !session.live
+            || existing.spawn.is_some()
+            || existing.archived_at.is_some()
+            || existing.gate.is_some()
+            || is_managed(session.target.kind)
+        {
+            return Err(RpcError::new(
+                ErrorKind::Refused,
+                "Relink requires a running Desktop chat with its own local registration. Restart a managed or spawned agent through its launcher.",
+            ));
+        }
+        let status = self.refresh_workspace().await;
+        let workspace = self
+            .workspace()
+            .filter(|workspace| {
+                workspace.source.is_cloud()
+                    && !workspace.is_gate_only()
+                    && status.verification == crate::relay::state::Verification::Verified
+                    && status.base_url.as_deref() == Some(workspace.base_url.as_str())
+                    && workspace
+                        .workspace_id
+                        .as_ref()
+                        .is_none_or(|id| Some(id) == status.workspace_id.as_ref())
+            })
+            .filter(|workspace| {
+                self.store.read(|store| {
+                    store.cloud.as_ref().is_some_and(|cloud| {
+                        cloud.account_workspace_id.as_deref() == Some(expected_workspace)
+                            && cloud.base_url == workspace.base_url
+                            && cloud.key == workspace.key
+                    })
+                })
+            })
+            .ok_or_else(refused)?;
+        if self.agent_owner().as_ref() != Some(&owner) {
+            return Err(refused());
+        }
+
+        if existing.base_url == workspace.base_url {
+            let roster = sdk_gaps::workspace_http(&workspace).map_err(|error| {
+                relaycast_error(&error, "Could not verify the destination relay.".into())
+            })?;
+            let live = sdk_gaps::get_agent(&roster, &existing.name)
+                .await
+                .map_err(|error| {
+                    relaycast_error(
+                        &error,
+                        "Could not verify the existing agent on the destination relay.".into(),
+                    )
+                })?;
+            if live
+                .as_ref()
+                .is_some_and(|agent| agent["id"].as_str() == Some(existing.agent_id.as_str()))
+            {
+                let still_owned = self
+                    .store
+                    .read(|store| store.agent_owners.get(&existing.agent_id) == Some(&owner));
+                if !still_owned {
+                    return Err(RpcError::new(ErrorKind::Refused, "This registration belongs to another account or workspace. Start a new chat in the intended workspace."));
+                }
+                if let Some(saved) = existing
+                    .workspace_key
+                    .as_ref()
+                    .filter(|key| **key != workspace.key)
+                {
+                    use roster_publication::rejected_keys::KeyProof;
+                    if !matches!(
+                        self.prove_rejected_saved_key(&existing, saved).await,
+                        KeyProof::Current(_)
+                    ) {
+                        return Err(RpcError::new(
+                            ErrorKind::Refused,
+                            "Could not confirm the workspace key rotation. Retry relink.",
+                        ));
+                    }
+                }
+                self.agents_changed();
+                return Ok(already_registered(&existing, &self.machine_prefix));
+            }
+            if live.is_some() {
+                return Err(RpcError::new(
+                    ErrorKind::Conflict,
+                    format!(
+                        "@{} is already registered as a different agent on the destination relay.",
+                        existing.name
+                    ),
+                ));
+            }
+        }
+
+        let route_binding = self.registration_route_binding(session).await?;
+        let name = existing.display_name();
+        self.claim_name(name)?;
+        let result = self
+            .create_registration(
+                session,
+                name,
+                None,
+                true,
+                existing.auto_activated == Some(true),
+                &workspace,
+                route_binding,
+                Some((&existing, &owner)),
+            )
+            .await;
+        self.release_name(name);
+        let registration = result?;
+        self.sync_agents().await;
+        self.hub.invalidated(Listing::Agents);
+        Ok(Registered {
+            address: registration.direct_address(&self.machine_prefix),
+            name: registration.name,
+            already_registered: false,
+        })
+    }
+
     async fn register_session_with_origin(
         &self,
         session: &DiscoveredSession,
@@ -657,6 +798,7 @@ impl Core {
                         auto_activated,
                         &workspace,
                         route_binding.clone(),
+                        None,
                     )
                     .await;
                 self.release_name(&candidate);
@@ -798,8 +940,11 @@ impl Core {
         auto_activated: bool,
         workspace: &workspace::Workspace,
         route_binding: Option<String>,
+        relink: Option<(&Registration, &AgentOwner)>,
     ) -> Result<Registration, RpcError> {
-        let owner = self.agent_owner();
+        let owner = relink
+            .map(|(_, owner)| owner.clone())
+            .or_else(|| self.agent_owner());
         let repository = self.repository_label(session.directory.as_deref());
         let (agent, gate) = match workspace.gate_url.as_deref() {
             // A gate-only install enrols at relaygate with the device token;
@@ -875,7 +1020,7 @@ impl Core {
             integrations: None,
             route_binding,
             spawn: None,
-            mcp: None,
+            mcp: relink.and_then(|(old, _)| old.mcp.clone()),
             alias: None,
             retired_aliases: None,
             cleared: None,
@@ -885,10 +1030,23 @@ impl Core {
         let saved = self.store.update_latest(|store| {
             // Another process may have registered the target during the
             // network request. Keep its registration and clean up ours.
-            if let Some(existing) = store.registration_for(&registration.target) {
-                return Err(if existing.spawn.is_some() { spawned_session() } else { busy() });
-            }
-            if !store.add(registration.clone(), agent.token.clone()) {
+            let added = if let Some((expected, owner)) = relink {
+                if store.registration_for(&registration.target) != Some(expected)
+                    || !store.cloud.as_ref().is_some_and(|cloud| {
+                        cloud.account_workspace_id == owner.workspace_id
+                            && cloud.base_url == workspace.base_url && cloud.key == workspace.key
+                    })
+                {
+                    return Err(busy());
+                }
+                store.add_relinked(registration.clone(), agent.token.clone())
+            } else {
+                if let Some(existing) = store.registration_for(&registration.target) {
+                    return Err(if existing.spawn.is_some() { spawned_session() } else { busy() });
+                }
+                store.add(registration.clone(), agent.token.clone())
+            };
+            if !added {
                 return Err(RpcError::new(
                     ErrorKind::Conflict,
                     format!("@{} is already used by another session here. Turn that one off first, or choose another name.", agent.name),
@@ -911,6 +1069,8 @@ impl Core {
                     || (registration.gate.is_none()
                         && store.registrations.iter().any(|current| {
                             current.base_url == registration.base_url
+                                && (relink.is_none()
+                                    || current.workspace_key == registration.workspace_key)
                                 && current.answers_to(&agent.name)
                         }))
             }) {
