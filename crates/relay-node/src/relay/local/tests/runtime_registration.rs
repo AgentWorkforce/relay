@@ -865,7 +865,7 @@ fn orca_terminal_can_supply_the_queue_binary_missing_from_relays_path() {
 }
 
 #[test]
-fn orca_windows_terminal_uses_userprofile_when_home_is_missing() {
+fn orca_windows_terminal_uses_userprofile_when_home_is_missing_or_different() {
     use codex::runner::{tests::FakeRunner, RunOutcome};
     use codex::CodexRoutes;
     let w = world_with_clock(StartClock::Windows);
@@ -878,15 +878,22 @@ fn orca_windows_terminal_uses_userprofile_when_home_is_missing() {
         "USERPROFILE".into(),
         config.home.parent().unwrap().display().to_string(),
     );
-    let runner = Arc::new(FakeRunner::answering((0..2).map(|_| RunOutcome::Exited {
+    let runner = Arc::new(FakeRunner::answering((0..3).map(|_| RunOutcome::Exited {
         code: 0,
         stdout: format!("Queued message q1 for thread {THREAD}.\n"),
         stderr: String::new(),
     })));
     let routes = SystemCodexRoutes::with_runner(config, w.table.clone(), UID, runner.clone());
+    w.table.insert(500, host.clone());
+    assert_eq!(routes.queue_send(THREAD, "hello"), Ok(()));
+
+    let shell_home = w._temp.path().join("shell");
+    std::fs::create_dir_all(shell_home.join(".codex")).unwrap();
+    host.environment
+        .insert("HOME".into(), shell_home.display().to_string());
     w.table.insert(500, host);
     assert_eq!(routes.queue_send(THREAD, "hello"), Ok(()));
-    assert_eq!(runner.runs.lock().unwrap().len(), 2);
+    assert_eq!(runner.runs.lock().unwrap().len(), 3);
 }
 
 #[test]
@@ -933,23 +940,30 @@ fn orca_windows_terminal_uses_home_with_or_without_userprofile() {
 
 #[test]
 fn orca_windows_terminal_uses_system_home_when_home_and_userprofile_are_missing() {
-    use codex::stop_hook::trust::live::terminal_home;
+    use codex::stop_hook::trust::live::terminal_home_matches;
 
     let w = world_with_clock(StartClock::Windows);
     let _db = orca_terminal(&w);
     let mut host = w.table.process_record(500).unwrap();
     host.environment.remove("CODEX_HOME");
     w.table.insert(500, host);
-    let codex_home = &w.sessions.config.codex.home;
+    let codex_home = w.sessions.config.codex.home.canonicalize().unwrap();
     let system_home = codex_home.parent();
 
-    assert_eq!(
-        terminal_home(&*w.table, 500, system_home).unwrap(),
-        codex_home.canonicalize().unwrap()
-    );
-    assert!(terminal_home(&*w.table, 500, None).is_err());
+    assert!(terminal_home_matches(
+        &*w.table,
+        500,
+        &codex_home,
+        system_home
+    ));
+    assert!(!terminal_home_matches(&*w.table, 500, &codex_home, None));
     w.table.unreadable_environment.lock().unwrap().insert(500);
-    assert!(terminal_home(&*w.table, 500, system_home).is_err());
+    assert!(!terminal_home_matches(
+        &*w.table,
+        500,
+        &codex_home,
+        system_home
+    ));
 }
 
 #[test]
