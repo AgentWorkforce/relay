@@ -206,11 +206,14 @@ impl Core {
     /// injection does, and may join a different injection next time.
     pub(super) fn posts_failed(self: &Arc<Core>, settle: &Settle<'_>, reason: String) {
         self.revoke_routes(settle);
-        self.forget_posts(settle);
+        if let Some(key) = settle.pin_key {
+            let _ = self.with_pins(|pins| pins.remove(&settle.registration.agent_id, key));
+        }
         let mut longest = 0f64;
         {
             let mut state = self.delivery_state();
             for post in settle.posts {
+                state.waiting.remove(&post.id);
                 let failures = state.retries.get(&post.id).map_or(0, |r| r.failures) + 1;
                 let units = 30f64.min(3.0 * 2f64.powi(failures as i32 - 1));
                 longest = longest.max(units);

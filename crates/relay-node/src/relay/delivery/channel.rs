@@ -615,6 +615,24 @@ mod tests {
     fn the_budget_leaves_room_below_the_prompt_limit() {
         const { assert!(PROMPT_BUDGET + 8 * 1024 < 65_536) };
     }
+
+    #[tokio::test]
+    async fn repeated_channel_batch_failures_increment_retry_backoff() {
+        let (_home, core, registration) = channel_core();
+        let token = Secret::new("token");
+        let workspace =
+            crate::relay::backoff::WorkspaceScope::id("http://127.0.0.1:1", "rw_test", "test");
+        let posts = [post("d-1", "alice")];
+        let settle = Settle::new(&registration, &token, &workspace, &posts);
+
+        core.posts_failed(&settle, "busy".into());
+        let first = core.delivery_state().retries.get("d-1").unwrap().failures;
+        assert_eq!(first, 1);
+
+        core.posts_failed(&settle, "still busy".into());
+        let second = core.delivery_state().retries.get("d-1").unwrap().failures;
+        assert_eq!(second, 2);
+    }
 }
 
 #[cfg(test)]
