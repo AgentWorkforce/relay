@@ -1,6 +1,7 @@
 ## Summary
 
 <!-- What does this PR do? -->
+<!-- For PRs targeting trunk, put the user-facing impact in the title. CI generates the changelog after merge. -->
 
 ## Test Plan
 

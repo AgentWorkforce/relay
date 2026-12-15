@@ -1,0 +1,37 @@
+{
+  "id": "compact_q56a07khz07m",
+  "version": 1,
+  "type": "compacted",
+  "compactedAt": "2026-12-15T10:44:33.798Z",
+  "sourceTrajectories": [
+    "traj_sk7v88dzylvq"
+  ],
+  "dateRange": {
+    "start": "2026-12-15T10:41:39.917Z",
+    "end": "2026-12-15T10:44:32.871Z"
+  },
+  "summary": {
+    "totalDecisions": 1,
+    "totalEvents": 1,
+    "uniqueAgents": [
+      "default"
+    ]
+  },
+  "decisionGroups": [
+    {
+      "category": "other",
+      "decisions": [
+        {
+          "question": "Use an independent trunk snapshot and record stream",
+          "chosen": "Use an independent trunk snapshot and record stream",
+          "reasoning": "Trunk has its own curated pre-cutover history. Use the same PR record and renderer, capture a trunk snapshot, and keep stable CLI release records on main.",
+          "fromTrajectory": "traj_sk7v88dzylvq"
+        }
+      ]
+    }
+  ],
+  "keyLearnings": [],
+  "keyFindings": [],
+  "filesAffected": [],
+  "commits": []
+}

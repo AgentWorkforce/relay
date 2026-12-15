@@ -28,38 +28,12 @@ This ensures the user maintains control over what goes into the main branch.
 
 ## Changelog
 
-Curate `[Unreleased]` in `CHANGELOG.md` as you land PRs. The root changelog is
-the cross-package, user-facing release narrative for Relay. It follows
-[Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and Semantic
-Versioning.
-
-An empty post-release changelog starts with `[Unreleased]`. The first pending
-user-visible change must set the heading to `[Unreleased - Patch]`,
-`[Unreleased - Minor]`, or `[Unreleased - Major]` according to its SemVer
-impact. The pending release level is monotonic (`Patch < Minor < Major`):
-raise the heading when a higher-impact change arrives; never lower it for a
-later lower-impact change, and leave it unchanged for another change at the
-same level. When a release is cut, move the pending entries under the released
-version and restore an empty `[Unreleased]` heading with no release level.
-
-Changelog entries should be concise and impact-first. Prefer one short bullet
-per user-visible change: name the command, API, schema, or package touched and
-the practical effect. Drop issue/PR links, internal review notes,
-implementation backstory, release-only entries, and "foundation for..." phrasing
-unless that text clearly explains the shipped impact.
-
-Use Keep a Changelog sections (`Added`, `Changed`, `Deprecated`, `Removed`,
-`Fixed`, `Security`), plus `Breaking Changes` and `Migration Guidance` when a
-SemVer-major change needs explicit callouts. Do not use generated perspective
-sections such as "Product Perspective", "Technical Perspective", or "Releases".
-Do not add web-only changes to the changelog. Omit unpublished or withdrawn
-versions as release headings; move their shipped user-visible changes into the
-corrected published release.
-
-Do not add `relay-feature-guardian` changes to the changelog. It is an internal
-Slack feature-check agent (`.agentworkforce/agents/relay-feature-guardian/`),
-not a user-facing Relay surface, so its fixes never belong in the release
-narrative. The release workflow also skips these commits automatically.
+For PRs targeting `trunk`, use a conventional title such as `feat(cli):` or
+`fix(cli):` and describe the user-facing impact. The Changelog workflow
+records the merge and generates the root `CHANGELOG.md`. For a PR opened
+before the cutover, drop its direct changelog edit after this workflow lands
+and keep the summary in the PR title. See [changelog records](changelog.d/README.md)
+for release-level overrides and excluded entries.
 
 ## .trajectories Must Be Tracked
 
@@ -93,8 +67,9 @@ Publishing (npm, crates, GitHub releases) is gated on chief green-light.
   delete chief's orgchart env-unset workaround when fixed), #1383
   (non-Error rejections render as `[object Object]`).
 - Also pending: 64 dependabot alerts on main (1 critical); skills repo
-relay-team/relay-pipeline/relay-fanout SKILL.mds still instruct printing
-raw observer URLs — unsatisfiable once #1380 lands.
+  relay-team/relay-pipeline/relay-fanout SKILL.mds still instruct printing
+  raw observer URLs — unsatisfiable once #1380 lands.
+
 <!-- PRPM_MANIFEST_START -->
 
 <skills_system priority="1">
