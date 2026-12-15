@@ -210,7 +210,7 @@ pub fn hidden_items(text: &str) -> Value {
 
 /// The line a compact message shows: its attribution with only the sender
 /// and the reference, such as `[via Agent Relay — from @alice · ref …]`,
-/// with a notice if an attached approval could not be verified.
+/// and any approval line or verification notice.
 /// `None` for text without an attribution, which is sent as it is.
 /// Native input (`policy::NATIVE_HEADER`: a spawn's requester or owner, or
 /// a workspace leader) is deliberately not compacted: it is the agent's own
@@ -221,6 +221,8 @@ pub fn visible_line(text: &str) -> Option<String> {
 
 /// `visible_line` for text starting with one of `prefixes`.
 pub fn attribution_line(text: &str, prefixes: &[&str]) -> Option<String> {
+    use crate::relay::delivery::policy::{delegate_approval_line, unverified_approval_line};
+
     let reference = MessageRef::in_text(text)?;
     let first = text.lines().next()?;
     let prefix = prefixes
@@ -244,9 +246,10 @@ pub fn attribution_line(text: &str, prefixes: &[&str]) -> Option<String> {
         Some(sender) => format!("{prefix} — from {sender} · ref {reference}]"),
         None => format!("{prefix} — ref {reference}]"),
     };
-    if let Some(notice) = crate::relay::delivery::policy::unverified_approval_line(text) {
+    if let Some(approval) = delegate_approval_line(text).or_else(|| unverified_approval_line(text))
+    {
         visible.push('\n');
-        visible.push_str(notice);
+        visible.push_str(approval);
     }
     Some(visible)
 }
