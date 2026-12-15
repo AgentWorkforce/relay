@@ -28,6 +28,8 @@
 use crate::relay::outbound::Build;
 use std::path::Path;
 
+mod claude_windows;
+
 /// The marker `build` appends to its hook's command; `socket` is the
 /// session socket the build serves.
 pub fn marker(build: &Build, socket: &Path) -> String {
@@ -238,6 +240,68 @@ impl Desired {
     }
 }
 
+/// A command hook that also works in shared Windows settings: Claude Code
+/// versions that only read `command` and newer versions can both run it,
+/// whether their hook shell is Git Bash or PowerShell.
+pub fn claude_hook_entry(command: &str, timeout: u64, windows: bool) -> serde_json::Value {
+    let compatible = windows.then(|| claude_windows::wrap(command)).flatten();
+    let command = compatible.as_deref().unwrap_or(command);
+    serde_json::json!({"type": "command", "command": command, "timeout": timeout})
+}
+
+/// One hook entry's command as the one line [`command`] writes, whichever
+/// form the entry is in. Previous exec-form entries read back as the quoted
+/// program and arguments, with the socket quoted as [`marker`] quotes it.
+pub fn command_text(hook: &serde_json::Value) -> Option<String> {
+    let command = hook["command"].as_str()?;
+    let Some(args) = hook["args"].as_array() else {
+        return Some(claude_windows::unwrap(command).unwrap_or_else(|| command.to_string()));
+    };
+    let mut text = crate::relay::outbound::shell_quote(command);
+    let mut previous: Option<&str> = None;
+    for arg in args {
+        let arg = arg.as_str()?;
+        text.push(' ');
+        if previous == Some("--socket") {
+            text.push_str(&quoted(Path::new(arg)));
+        } else {
+            text.push_str(&crate::relay::outbound::shell_quote(arg));
+        }
+        previous = Some(arg);
+    }
+    Some(text)
+}
+
+/// A one-line hook command split into its program and words, reading the
+/// quoting [`command`] writes on Windows: single-quoted or double-quoted
+/// segments, joined when adjacent (`'o'"'"'b'` is `o'b`), and no backslash
+/// escapes, since Windows paths are full of backslashes. `None` when a quote
+/// is left open or there is no program.
+fn exec_form(command: &str) -> Option<(String, Vec<String>)> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut chars = command.trim().chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' => words.extend(word.take()),
+            '\'' | '"' => {
+                let part = word.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        close if close == c => break,
+                        ch => part.push(ch),
+                    }
+                }
+            }
+            _ => word.get_or_insert_with(String::new).push(c),
+        }
+    }
+    words.extend(word);
+    let mut words = words.into_iter();
+    let program = words.next().filter(|program| !program.is_empty())?;
+    Some((program, words.collect()))
+}
+
 #[cfg(not(windows))]
 fn quoted(path: &Path) -> String {
     crate::relay::outbound::shell_quote(&path.to_string_lossy())
@@ -398,6 +462,74 @@ mod tests {
         );
         assert!(same_build(&legacy, &whole, ends));
         assert_eq!(owner(&whole).0, Owner::Profile("acme".into()));
+    }
+
+    // customer-success #8/#4: on Windows Claude Code runs a one-line hook in
+    // PowerShell when it finds no Git Bash, and PowerShell cannot parse a
+    // quoted program followed by arguments, so Claude hooks are written in
+    // exec form there. Each build's exec-form hook reads back as exactly the
+    // one line it replaces, so ownership, refresh and Off see both alike.
+    #[test]
+    fn windows_hook_forms_read_back_as_the_one_line_they_replace() {
+        let program =
+            crate::relay::outbound::shell_quote(r"C:\Users\A B\o'b\agent-relay-probe.exe");
+        let socket = Path::new(r"C:\Users\A B\run dir\relay.sock");
+        for build in [
+            Build::Production,
+            Build::Development,
+            Build::Profile("acme".into()),
+        ] {
+            let one_line = command(&program, SUB, &build, socket);
+            let (program, args) = exec_form(&one_line).unwrap();
+            let old_exec = serde_json::json!({"command": program, "args": args});
+            let windows = claude_hook_entry(&one_line, 10, true);
+            assert!(windows.get("args").is_none());
+            assert!(windows.get("onFailure").is_none());
+            for hook in [old_exec, windows] {
+                let text = command_text(&hook).unwrap();
+                assert_eq!(text, one_line, "{hook}");
+                assert!(same_build(&text, &one_line, ends));
+            }
+        }
+        // Other platforms keep the original shell form.
+        let one_line = command(&program, SUB, &Build::Production, socket);
+        assert_eq!(
+            claude_hook_entry(&one_line, 5, false)["command"],
+            one_line.as_str()
+        );
+        assert!(claude_hook_entry(&one_line, 5, false).get("args").is_none());
+    }
+
+    #[test]
+    fn exec_form_preserves_user_argument_boundaries() {
+        let hook = serde_json::json!({
+            "command": "python.exe",
+            "args": ["audit.py", "--label", "review claude-session-hook --dev"],
+        });
+        let text = command_text(&hook).unwrap();
+        assert_eq!(
+            text,
+            "python.exe audit.py --label 'review claude-session-hook --dev'"
+        );
+        assert!(!same_build(
+            &text,
+            "probe.exe claude-session-hook --dev",
+            ends
+        ));
+    }
+
+    #[test]
+    fn exec_form_refuses_an_open_quote_or_no_program() {
+        for command in ["", "   ", "'C:\\p.exe sub", "\"C:\\p.exe sub", "''"] {
+            assert!(exec_form(command).is_none(), "{command:?}");
+        }
+        assert_eq!(
+            exec_form(r#"'C:\o'"'"'b\p.exe' sub --dev"#).unwrap(),
+            (
+                r"C:\o'b\p.exe".to_string(),
+                vec!["sub".to_string(), "--dev".to_string()]
+            )
+        );
     }
 
     #[test]

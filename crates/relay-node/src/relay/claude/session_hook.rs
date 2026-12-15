@@ -416,18 +416,35 @@ impl ClaudeSessionHookSettings {
     /// Helper" hook, say) as a displaced copy of its own, at `refresh`; a
     /// profile build never matches it, nor a hook naming another build's
     /// socket.
-    fn is_ours(&self, command: &str, event: Event) -> bool {
-        crate::relay::hook_owner::same_build(command, &self.command, |body| {
-            body.ends_with(event.subcommand())
+    fn owned_command(&self, hook: &Value, event: Event) -> Option<String> {
+        // The subcommand is the first argument in exec form. A user's
+        // command may mention it elsewhere, such as in a label argument.
+        let exec_body = if let Some(args) = hook.get("args") {
+            if args.as_array()?.first()?.as_str()? != event.subcommand() {
+                return None;
+            }
+            let program = crate::relay::outbound::shell_quote(hook["command"].as_str()?);
+            Some(format!("{program} {}", event.subcommand()))
+        } else {
+            None
+        };
+        let command = crate::relay::hook_owner::command_text(hook)?;
+        crate::relay::hook_owner::same_build(&command, &self.command, |body| {
+            exec_body.as_ref().map_or_else(
+                || body.ends_with(event.subcommand()),
+                |exec_body| body == exec_body,
+            )
         })
+        .then_some(command)
     }
 
-    fn our_commands<'a>(&self, groups: &'a [Value], event: Event) -> Vec<&'a str> {
+    /// This build's `event` hooks in `groups`, each as one line whichever
+    /// form it was written in (`hook_owner::command_text`).
+    fn our_commands(&self, groups: &[Value], event: Event) -> Vec<String> {
         groups
             .iter()
             .flat_map(|group| group["hooks"].as_array().into_iter().flatten())
-            .filter_map(|hook| hook["command"].as_str())
-            .filter(|command| self.is_ours(command, event))
+            .filter_map(|hook| self.owned_command(hook, event))
             .collect()
     }
 
@@ -437,11 +454,7 @@ impl ClaudeSessionHookSettings {
         let before = groups.clone();
         for group in groups.iter_mut() {
             if let Some(hooks) = group["hooks"].as_array_mut() {
-                hooks.retain(|hook| {
-                    !hook["command"]
-                        .as_str()
-                        .is_some_and(|c| self.is_ours(c, event))
-                });
+                hooks.retain(|hook| self.owned_command(hook, event).is_none());
             }
         }
         groups.retain(|group| {
@@ -452,21 +465,14 @@ impl ClaudeSessionHookSettings {
         *groups != before
     }
 
-    fn entry(&self, event: Event) -> Value {
+    fn entry_in(&self, event: Event, windows: bool) -> Value {
+        let hook = crate::relay::hook_owner::claude_hook_entry;
         match event {
-            Event::Stop => {
-                json!({"hooks":[{"type":"command","command":self.stop_command(),"timeout":5}]})
-            }
-            Event::Start => {
-                json!({"hooks": [{"type": "command", "command": self.command, "timeout": 10}]})
-            }
+            Event::Stop => json!({"hooks": [hook(&self.stop_command(), 5, windows)]}),
+            Event::Start => json!({"hooks": [hook(&self.command, 10, windows)]}),
             Event::Question => json!({
                 "matcher": QUESTION_TOOL,
-                "hooks": [{
-                    "type": "command",
-                    "command": self.question_command(),
-                    "timeout": QUESTION_HOOK_TIMEOUT.as_secs(),
-                }],
+                "hooks": [hook(&self.question_command(), QUESTION_HOOK_TIMEOUT.as_secs(), windows)],
             }),
         }
     }
@@ -493,7 +499,12 @@ impl ClaudeSessionHookSettings {
             .any(|path| self.file_has_hook(path))
     }
 
-    fn install_into(&self, path: &Path, object: &mut Map<String, Value>) -> Result<(), String> {
+    fn install_into(
+        &self,
+        path: &Path,
+        object: &mut Map<String, Value>,
+        windows: bool,
+    ) -> Result<(), String> {
         let hooks = object.entry("hooks").or_insert_with(|| json!({}));
         let Some(hooks) = hooks.as_object_mut() else {
             return Err(Self::fail(
@@ -522,7 +533,7 @@ impl ClaudeSessionHookSettings {
             let Some(groups) = list.as_array_mut() else {
                 continue;
             };
-            let entry = self.entry(event);
+            let entry = self.entry_in(event, windows);
             let current = groups.contains(&entry) && self.our_commands(groups, event).len() == 1;
             if !current {
                 self.take_out(groups, event);
@@ -610,7 +621,7 @@ impl ClaudeSessionHookSettings {
             };
             let before = Value::Object(object.clone());
             if enable && shared {
-                self.install_into(&path, &mut object)?;
+                self.install_into(&path, &mut object, cfg!(windows))?;
                 if self.permissions.is_some() {
                     let owned = permissions::add(&mut object, &rules, added_before.of(&path))
                         .map_err(|why| Self::fail(&path, why))?;
@@ -908,13 +919,13 @@ mod tests {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     }
 
-    fn command(value: &Value) -> Vec<&str> {
+    fn command(value: &Value) -> Vec<String> {
         value["hooks"]["SessionStart"]
             .as_array()
             .into_iter()
             .flatten()
             .flat_map(|group| group["hooks"].as_array().into_iter().flatten())
-            .filter_map(|hook| hook["command"].as_str())
+            .filter_map(crate::relay::hook_owner::command_text)
             .collect()
     }
 
@@ -1458,26 +1469,110 @@ mod tests {
         assert_eq!(std::fs::read(&primary).unwrap(), kept);
     }
 
-    fn question_commands(value: &Value) -> Vec<(&str, &str, u64)> {
+    /// Each PreToolUse hook as (matcher, one-line command, timeout), the
+    /// command read in either form (`hook_owner::command_text`).
+    fn question_commands(value: &Value) -> Vec<(String, String, u64)> {
         value["hooks"]["PreToolUse"]
             .as_array()
             .into_iter()
             .flatten()
             .flat_map(|group| {
-                let matcher = group["matcher"].as_str().unwrap_or("");
+                let matcher = group["matcher"].as_str().unwrap_or("").to_string();
                 group["hooks"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .map(move |hook| {
                         (
-                            matcher,
-                            hook["command"].as_str().unwrap_or(""),
+                            matcher.clone(),
+                            crate::relay::hook_owner::command_text(hook).unwrap_or_default(),
                             hook["timeout"].as_u64().unwrap_or(0),
                         )
                     })
             })
             .collect()
+    }
+
+    #[test]
+    fn mixed_windows_install_refreshes_both_old_hook_forms_to_one_shared_command() {
+        let root = tempfile::tempdir().unwrap();
+        login(root.path(), ".claude");
+        let hook_settings = |executable| {
+            ClaudeSessionHookSettings::new(
+                &ClaudeConfig {
+                    home: root.path().join(".claude"),
+                    executable: Some(root.path().join(executable)),
+                    app_sessions: None,
+                    dirs: ClaudeDirs::default(),
+                },
+                settings(root.path()).command,
+            )
+        };
+        let npm = hook_settings("npm/claude-2.1.138.exe");
+        let winget = hook_settings("winget/claude-2.1.332.exe");
+        let mut value = json!({"hooks": {}});
+        for event in Event::ALL {
+            let shell = npm.entry_in(event, false);
+            let mut exec = shell.clone();
+            exec["hooks"][0]["command"] = json!("/Apps/Agent Relay.app/probe");
+            exec["hooks"][0]["args"] = json!([event.subcommand()]);
+            value["hooks"][event.key()] = json!([shell, exec]);
+        }
+        let path = root.path().join(".claude/settings.json");
+        npm.install_into(&path, value.as_object_mut().unwrap(), true)
+            .unwrap();
+        let shared = value.clone();
+        winget
+            .install_into(&path, value.as_object_mut().unwrap(), true)
+            .unwrap();
+        assert_eq!(value, shared);
+        for event in Event::ALL {
+            let groups = shared["hooks"][event.key()].as_array().unwrap();
+            assert_eq!(groups.len(), 1);
+            let hook = &groups[0]["hooks"][0];
+            assert!(hook.get("args").is_none());
+            assert!(hook["command"]
+                .as_str()
+                .unwrap()
+                .starts_with("powershell.exe "));
+            assert_eq!(
+                winget.our_commands(groups, event),
+                npm.our_commands(groups, event)
+            );
+            assert_eq!(winget.our_commands(groups, event).len(), 1);
+        }
+        winget.remove_from(value.as_object_mut().unwrap());
+        assert_eq!(value, json!({}));
+    }
+
+    #[test]
+    fn exec_form_hooks_preserve_other_programs_arguments_on_refresh_and_off() {
+        let root = tempfile::tempdir().unwrap();
+        let user_hook = json!({"hooks": [{
+            "type": "command",
+            "command": "python.exe",
+            "args": ["audit.py", "--label", "review claude-session-hook --dev"],
+        }]});
+        let mut settings = settings(root.path());
+        settings.command.push_str(" --dev");
+        let mut value = json!({"hooks": {"SessionStart": [user_hook.clone()]}});
+        let path = root.path().join("settings.json");
+        settings
+            .install_into(&path, value.as_object_mut().unwrap(), false)
+            .unwrap();
+        assert_eq!(
+            value["hooks"]["SessionStart"][1],
+            settings.entry_in(Event::Start, false)
+        );
+        settings
+            .install_into(&path, value.as_object_mut().unwrap(), true)
+            .unwrap();
+        assert_eq!(
+            value["hooks"]["SessionStart"],
+            json!([user_hook, settings.entry_in(Event::Start, true)])
+        );
+        settings.remove_from(value.as_object_mut().unwrap());
+        assert_eq!(value, json!({"hooks": {"SessionStart": [user_hook]}}));
     }
 
     // Review on question escalation (finding 4b): the Claude path needs a
@@ -1535,10 +1630,10 @@ mod tests {
         assert_eq!(
             question_commands(&installed),
             vec![
-                ("Bash", "lint", 0),
+                ("Bash".to_string(), "lint".to_string(), 0),
                 (
-                    "AskUserQuestion",
-                    "'/Apps/Agent Relay.app/probe' claude-question-hook",
+                    "AskUserQuestion".to_string(),
+                    "'/Apps/Agent Relay.app/probe' claude-question-hook".to_string(),
                     QUESTION_HOOK_TIMEOUT.as_secs()
                 )
             ],
@@ -1597,9 +1692,11 @@ mod tests {
                 Path::new(socket),
             );
             assert_eq!(hooks.question_command(), expected);
-            assert!(hooks.is_ours(&expected, Event::Question));
-            assert!(!hooks.is_ours(&expected, Event::Start));
-            assert!(!hooks.is_ours("/p/probe claude-question-hook", Event::Question));
+            let entry = json!({"command": expected});
+            assert!(hooks.owned_command(&entry, Event::Question).is_some());
+            assert!(hooks.owned_command(&entry, Event::Start).is_none());
+            let production = json!({"command": "/p/probe claude-question-hook"});
+            assert!(hooks.owned_command(&production, Event::Question).is_none());
         }
     }
 
@@ -1664,9 +1761,10 @@ mod tests {
         assert_eq!(settings.set(SETTING, &json!(true)), Some(Ok(())));
         let installed = read(&root.path().join(".claude/settings.json"));
         let commands = command(&installed);
-        assert!(commands.contains(&"echo theirs"), "{commands:?}");
-        assert!(commands.contains(&dev.as_str()), "{commands:?}");
-        assert!(!commands.contains(&earlier.as_str()), "{commands:?}");
+        let has = |wanted: &str| commands.iter().any(|command| command == wanted);
+        assert!(has("echo theirs"), "{commands:?}");
+        assert!(has(&dev), "{commands:?}");
+        assert!(!has(&earlier), "{commands:?}");
         assert_eq!(
             commands
                 .iter()
