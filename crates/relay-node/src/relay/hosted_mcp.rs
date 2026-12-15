@@ -1359,7 +1359,10 @@ mod tests {
             None,
         );
         assert!(unknown.contains("list_relay_agents"));
-        assert_eq!(unknown.matches("curl").count(), if cfg!(unix) { 3 } else { 1 });
+        assert_eq!(
+            unknown.matches("curl").count(),
+            if cfg!(unix) { 3 } else { 1 }
+        );
         assert!(unknown.contains(OWNER_RULE_IF_AVAILABLE), "{unknown}");
         assert!(!unknown.contains(OWNER_RULE), "{unknown}");
         let socket_only = preamble(
