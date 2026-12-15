@@ -449,12 +449,18 @@ pub(crate) fn socket_owner_rule(
     connect: bool,
 ) -> Option<String> {
     let [ask, get] = socket_owner_commands(socket, probe, connect)?;
+    let connect_backoff = if connect {
+        " On HTTP 429, end this attempt. Wait for the reported delay before retrying \
+         with the same key. If no delay is reported, tell whoever assigned the work about the rate limit."
+    } else {
+        ""
+    };
     Some(format!(
         "{} Use ask_owner_question through this session's socket with severity \"urgent\" or \
          \"blocking\". Run {ask} with your question and a unique key. Reuse the same key if \
          retrying. Keep the request ID for get_owner_question and run {get} with that ID in \
          place of huq_exampleid. Send the request only through the inbox. If the request \
-         cannot be sent, report the error to whoever assigned the work.",
+         cannot be sent, report the error to whoever assigned the work.{connect_backoff}",
         raise_blockers!()
     ))
 }
@@ -1477,6 +1483,11 @@ mod tests {
         assert!(codex.contains("ask_owner_question"));
         assert!(codex.contains("ask-owner-question --socket /tmp/relay.sock"));
         assert!(codex.contains("get-owner-question --socket /tmp/relay.sock"));
+        let probe = Path::new("/tmp/arc/bin/agent-relay-probe");
+        let connect = socket_owner_rule(&socket, Some(probe), true).unwrap();
+        assert!(connect.contains("On HTTP 429, end this attempt"));
+        assert!(connect.contains("Wait for the reported delay"));
+        assert!(!codex.contains("HTTP 429"));
     }
 
     // The coordinator's skill e2e: a fresh Claude Code session in manual

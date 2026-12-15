@@ -608,7 +608,11 @@ mod tests {
     /// the gate it names is kept only when it is a valid origin.
     #[test]
     fn a_gate_only_refusal_names_its_gate() {
-        let answer = |status: u16, body: Value| Answer { status, body };
+        let answer = |status: u16, body: Value| Answer {
+            status,
+            body,
+            retry_after_secs: None,
+        };
         let flat = answer(
             403,
             json!({"error": "gate_only", "message": "Use relaygate",

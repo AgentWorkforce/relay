@@ -378,6 +378,19 @@ impl ConnectJoinClient for CloudJoinClient {
                 |message| OutboundError::new(403, "cloudflare_access_blocked", message),
             )
         })?;
+        if answer.status == 429 {
+            let wait = match answer.retry_after_secs {
+                Some(seconds) => format!("Wait {seconds} seconds before trying again."),
+                None => "Report the rate limit before trying again.".to_owned(),
+            };
+            let mut error = OutboundError::new(
+                429,
+                "rate_limited",
+                format!("Relay Connect owner questions are rate-limited (HTTP 429). {wait}"),
+            );
+            error.retry_after_secs = answer.retry_after_secs;
+            return Err(error);
+        }
         if !answer.ok() {
             let message = (answer.status < 500)
                 .then(|| answer.message())
@@ -2706,6 +2719,71 @@ mod tests {
         assert_eq!(error.status, 504);
         assert_eq!(error.code, "connect_join_timeout");
         assert!(error.message.contains("safe to retry"));
+    }
+
+    #[test]
+    fn an_owner_question_rate_limit_preserves_the_wait_and_does_not_retry() {
+        use std::io::{BufRead, Read, Write};
+
+        for retry_after in [Some(42), None] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let site = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = std::io::BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(
+                    line.trim_end(),
+                    "POST /cloud/connect/room/owner-questions HTTP/1.1"
+                );
+                let mut content_length = 0;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                reader.read_exact(&mut vec![0; content_length]).unwrap();
+                let retry_header = retry_after
+                    .map(|seconds| format!("Retry-After: {seconds}\r\n"))
+                    .unwrap_or_default();
+                let body = r#"{"error":{"code":"rate_limited","message":"Limit reached"}}"#;
+                write!(
+                    reader.into_inner(),
+                    "HTTP/1.1 429 Too Many Requests\r\n{retry_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+
+            let error = CloudJoinClient
+                .owner_question(
+                    &site,
+                    "room",
+                    &Secret::new("fixture-seat"),
+                    &json!({"question":"Which branch?","severity":"blocking","idempotency_key":"fixture"}),
+                )
+                .unwrap_err();
+            server.join().unwrap();
+            assert_eq!(error.status, 429);
+            assert_eq!(error.code, "rate_limited");
+            assert_eq!(error.retry_after_secs, retry_after);
+            assert!(error.message.contains("HTTP 429"));
+            if retry_after.is_some() {
+                assert!(error.message.contains("Wait 42 seconds"));
+            } else {
+                assert!(error.message.contains("Report the rate limit"));
+            }
+        }
     }
 
     /// An Access block names the origin the join went to, never its path.
