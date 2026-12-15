@@ -504,22 +504,6 @@ impl Core {
             .ok_or_else(refused)?;
         let lock = self.target_locks.get(&session.target.key());
         let _changing = lock.lock().await;
-        let existing = self.store.read(|store| store.registration_for(&session.target).cloned())
-            .ok_or_else(|| RpcError::new(
-                ErrorKind::Refused,
-                "This chat has no local Relay registration yet. Register this chat with its intended name, then call join_relay.",
-            ))?;
-        if !session.live
-            || existing.spawn.is_some()
-            || existing.archived_at.is_some()
-            || existing.gate.is_some()
-            || is_managed(session.target.kind)
-        {
-            return Err(RpcError::new(
-                ErrorKind::Refused,
-                "Relink requires a running Desktop chat with its own local registration. Restart a managed or spawned agent through its launcher.",
-            ));
-        }
         let status = self.refresh_workspace().await;
         let workspace = self
             .workspace()
@@ -545,6 +529,29 @@ impl Core {
             .ok_or_else(refused)?;
         if self.agent_owner().as_ref() != Some(&owner) {
             return Err(refused());
+        }
+
+        self.store.reload().map_err(|error| {
+            RpcError::new(
+                ErrorKind::StoreFailed,
+                format!("Could not refresh the local relay registration. {error}"),
+            )
+        })?;
+        let existing = self.store.read(|store| store.registration_for(&session.target).cloned())
+            .ok_or_else(|| RpcError::new(
+                ErrorKind::Refused,
+                "This chat has no local Relay registration yet. Register this chat with its intended name, then call join_relay.",
+            ))?;
+        if !session.live
+            || existing.spawn.is_some()
+            || existing.archived_at.is_some()
+            || existing.gate.is_some()
+            || is_managed(session.target.kind)
+        {
+            return Err(RpcError::new(
+                ErrorKind::Refused,
+                "Relink requires a running Desktop chat with its own local registration. Restart a managed or spawned agent through its launcher.",
+            ));
         }
 
         if existing.base_url == workspace.base_url {
@@ -1028,16 +1035,23 @@ impl Core {
             gate,
             control_url: workspace.control_url.clone(),
         };
+        let same_owner = relink.is_none_or(|(_, owner)| self.agent_owner().as_ref() == Some(owner));
         let saved = self.store.update_latest(|store| {
             // Another process may have registered the target during the
             // network request. Keep its registration and clean up ours.
             let added = if let Some((expected, owner)) = relink {
-                if store.registration_for(&registration.target) != Some(expected)
-                    || !store.cloud.as_ref().is_some_and(|cloud| {
-                        cloud.account_workspace_id == owner.workspace_id
-                            && cloud.base_url == workspace.base_url && cloud.key == workspace.key
-                    })
-                {
+                if !same_owner || !store.cloud.as_ref().is_some_and(|cloud| {
+                    cloud.account_workspace_id == owner.workspace_id
+                        && cloud.base_url == workspace.base_url && cloud.key == workspace.key
+                }) {
+                    return Err(RpcError::new(ErrorKind::Refused, "The signed-in workspace changed during relink. Connect the intended workspace and retry."));
+                }
+                if !store.registration_for(&registration.target).is_some_and(|current| {
+                    current.agent_id == expected.agent_id && current.base_url == expected.base_url
+                        && current.workspace_key == expected.workspace_key
+                        && current.display_name() == expected.display_name()
+                        && current.archived_at.is_none() && current.spawn.is_none()
+                }) {
                     return Err(busy());
                 }
                 store.add_relinked(registration.clone(), agent.token.clone())

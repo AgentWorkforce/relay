@@ -493,8 +493,29 @@ async fn a_live_codex_session_can_relink_after_a_plane_move() {
         }
     }
 
-    let (_, _, staging, core, _temp) = activate(Some(Arc::new(StagingSignIn))).await;
+    let temp = tempfile::tempdir().unwrap();
+    let staging = fake_relaycast::FakeRelaycast::start(Default::default()).await;
     let old = fake_relaycast::FakeRelaycast::start(Default::default()).await;
+    let home = temp.path();
+    let data = home.join("app-data");
+    fake_relaycast::sign_in_store(&data, fake_relaycast::WORKSPACE_KEY, &staging.base_url);
+    let (core, _signals) = Core::with_plugins(
+        Config {
+            paths: CorePaths::for_socket(home.join("core.sock")).unwrap(),
+            home: home.into(),
+            app_data_dir: data,
+            env: Default::default(),
+            version: "test".into(),
+            host_name: "Staging agent".into(),
+            rediscover_every: Duration::from_secs(3600),
+            push_timing: Default::default(),
+            delivery_timing: Default::default(),
+        },
+        Plugins {
+            cloud: Arc::new(StagingSignIn),
+            ..Default::default()
+        },
+    );
     let session = DiscoveredSession {
         target: Target::new(SessionKind::Codex, SESSION),
         ..OpenGrok::row()
@@ -516,6 +537,11 @@ async fn a_live_codex_session_can_relink_after_a_plane_move() {
             assert!(store.add(registration, Secret::new("old-test-agent-token")));
         })
         .unwrap();
+    core.rediscover_workspace();
+    core.hub.update(|status| {
+        status.workspace.verification = crate::relay::state::Verification::Verified;
+        status.workspace.checked_at_ms = Some(crate::relay::state::now_ms());
+    });
 
     let stale = core
         .register_session(&session, Some("layered-relink"), None, true)
