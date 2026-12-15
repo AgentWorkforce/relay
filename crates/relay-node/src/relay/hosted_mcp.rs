@@ -559,6 +559,7 @@ pub fn preamble(
     access: McpAccess,
     socket: &Path,
     probe: Option<&Path>,
+    connect_joined: bool,
 ) -> String {
     let address = argument(address);
     let link_address = argument(link_address);
@@ -607,16 +608,16 @@ pub fn preamble(
         ),
     };
     let socket_owner = || {
-        socket_owner_rule(socket, probe, false)
+        socket_owner_rule(socket, probe, connect_joined)
             .unwrap_or_else(|| OWNER_RULE_IF_AVAILABLE.to_owned())
     };
-    let body = match access {
-        McpAccess::Declared => format!("{tools} {OWNER_RULE}"),
-        McpAccess::Unknown => format!(
+    let body = match (access, connect_joined) {
+        (_, true) | (McpAccess::SocketOnly, false) => format!("{socket_only} {}", socket_owner()),
+        (McpAccess::Declared, false) => format!("{tools} {OWNER_RULE}"),
+        (McpAccess::Unknown, false) => format!(
             "{tools} {fallback} {OWNER_RULE_IF_AVAILABLE} If the hosted owner tools are absent, use the session socket. {}",
             socket_owner()
         ),
-        McpAccess::SocketOnly => format!("{socket_only} {}", socket_owner()),
     };
     format!("{head} {body} {ROUTE_RULE} {NORM}")
 }
@@ -1334,6 +1335,7 @@ mod tests {
             McpAccess::Declared,
             &socket,
             None,
+            false,
         );
         assert!(declared.starts_with("This session is on Agent Relay as @api (api@mac-1)."));
         assert!(declared.contains("join_relay desktop_address=\"api@mac-1\""));
@@ -1363,6 +1365,7 @@ mod tests {
             McpAccess::Unknown,
             &socket,
             None,
+            false,
         );
         assert!(unknown.contains("list_relay_agents"));
         assert_eq!(
@@ -1378,6 +1381,7 @@ mod tests {
             McpAccess::SocketOnly,
             &socket,
             None,
+            false,
         );
         assert!(socket_only.contains("http://relay/agents"));
         assert!(socket_only.contains("/channels/subscribe?channel=<name>"));
@@ -1394,6 +1398,7 @@ mod tests {
             McpAccess::Unknown,
             &socket,
             Some(probe),
+            false,
         );
         assert!(unknown.contains("list_relay_agents"));
         assert!(!unknown.contains("curl"));
@@ -1410,6 +1415,7 @@ mod tests {
             McpAccess::SocketOnly,
             &socket,
             Some(probe),
+            false,
         );
         for tool in [
             "join_relay",
@@ -1440,6 +1446,7 @@ mod tests {
             McpAccess::Declared,
             &socket,
             None,
+            false,
         );
         assert!(
             declared.ends_with(&format!("{OWNER_RULE} {ROUTE_RULE} {NORM}")),
@@ -1531,7 +1538,15 @@ mod tests {
         }
         let joining = crate::relay::claude::session_hook::joining(socket, Some(probe));
         for access in [McpAccess::Unknown, McpAccess::SocketOnly] {
-            let text = preamble("api", "api@mac-1", "api@mac-1", access, socket, Some(probe));
+            let text = preamble(
+                "api",
+                "api@mac-1",
+                "api@mac-1",
+                access,
+                socket,
+                Some(probe),
+                false,
+            );
             // Each mention of the probe begins one of those commands.
             let named = commands_on_start()
                 .map(|command| text.matches(command).count())

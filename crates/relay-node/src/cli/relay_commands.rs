@@ -238,7 +238,7 @@ pub enum RelayCommands {
         #[arg(long, value_parser = ["urgent", "blocking"])]
         severity: String,
         /// Reuse the same key when retrying the same question.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         idempotency_key: String,
         /// Ask through the Relay Connect room the calling session joined.
         #[arg(long)]

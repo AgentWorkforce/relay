@@ -749,6 +749,7 @@ impl Setup {
                 "link_address": registration.as_ref().map(|r| r.link_address(&self.core.machine_prefix)),
                 "direct_delivery": self.session_delivers_directly(session.target.kind),
                 "mcp": self.core.relay_mcp_access(&session.target),
+                "connect_joined": self.core.connect_for(&session.target).is_some(),
             },
             "webhook": {"created": registration.as_ref().is_some_and(|r| r.webhook.is_some())},
             "integrations": registration

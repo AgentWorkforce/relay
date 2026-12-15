@@ -379,17 +379,10 @@ impl ConnectJoinClient for CloudJoinClient {
             )
         })?;
         if answer.status == 429 {
-            let wait = match answer.retry_after_secs {
-                Some(seconds) => format!("Wait {seconds} seconds before trying again."),
-                None => "Report the rate limit before trying again.".to_owned(),
-            };
-            let mut error = OutboundError::new(
-                429,
-                "rate_limited",
-                format!("Relay Connect owner questions are rate-limited (HTTP 429). {wait}"),
-            );
-            error.retry_after_secs = answer.retry_after_secs;
-            return Err(error);
+            return Err(OutboundError::owner_question_rate_limit(
+                "Relay Connect",
+                answer.retry_after_secs,
+            ));
         }
         if !answer.ok() {
             let message = (answer.status < 500)

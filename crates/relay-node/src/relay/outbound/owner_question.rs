@@ -2,7 +2,7 @@
 //! Cloud verifies the agent or room credential and chooses the inbox.
 
 use super::{Outbound, OutboundError, Request};
-use crate::relay::cloud_session::CloudError;
+use crate::relay::cloud_session::{status_error, CloudError};
 use crate::relay::session_cli::{owner_question_id, owner_question_key};
 use crate::relay::store::{Registration, Target};
 use crate::relay::workspace::Secret;
@@ -242,7 +242,7 @@ impl Outbound {
         let expected_id = body["request_id"].as_str().map(str::to_owned);
         body["agent_id"] = json!(registration.agent_id);
         body["agent_token"] = json!(token.expose());
-        let value = cloud
+        let answer = cloud
             .request_for_account(&account, generation, "POST", path, body)
             .await
             .map_err(cloud_error)?;
@@ -251,6 +251,15 @@ impl Outbound {
         {
             return Err(cloud_error(CloudError::Rejected));
         }
-        response(value, expected_id.as_deref())
+        if answer.status == 429 {
+            return Err(OutboundError::owner_question_rate_limit(
+                "Workspace",
+                answer.retry_after_secs,
+            ));
+        }
+        if !answer.ok() {
+            return Err(cloud_error(status_error(&answer)));
+        }
+        response(answer.body, expected_id.as_deref())
     }
 }

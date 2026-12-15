@@ -218,7 +218,8 @@ pub trait CloudAccess: Send + Sync + 'static {
     }
 
     /// Sends a body containing a registration credential only as the exact
-    /// account and sign-in generation that authorized it.
+    /// account and sign-in generation that authorized it. Keeps the HTTP
+    /// status and response metadata for the bound caller.
     fn request_for_account<'a>(
         &'a self,
         account: &'a CloudAccount,
@@ -226,7 +227,7 @@ pub trait CloudAccess: Send + Sync + 'static {
         method: &'static str,
         path: String,
         body: Value,
-    ) -> BoxFuture<'a, Result<Value, CloudError>> {
+    ) -> BoxFuture<'a, Result<Answer, CloudError>> {
         Box::pin(async move {
             let still_bound = || {
                 self.account().as_ref() == Some(account)
@@ -240,9 +241,9 @@ pub trait CloudAccess: Send + Sync + 'static {
             if site != account.site_url || !still_bound() {
                 return Err(CloudError::Rejected);
             }
-            let reply = api(&site, &bearer, method, &path, Some(body.clone())).await;
-            if reply != Err(CloudError::Rejected) || !still_bound() {
-                return reply;
+            let reply = api_answer(&site, &bearer, method, &path, Some(body.clone())).await?;
+            if reply.status != 401 || !still_bound() {
+                return Ok(reply);
             }
             let (site, bearer) = self
                 .credential(Some(bearer))
@@ -251,7 +252,7 @@ pub trait CloudAccess: Send + Sync + 'static {
             if site != account.site_url || !still_bound() {
                 return Err(CloudError::Rejected);
             }
-            api(&site, &bearer, method, &path, Some(body)).await
+            api_answer(&site, &bearer, method, &path, Some(body)).await
         })
     }
 
@@ -391,19 +392,29 @@ pub async fn api(
     path: &str,
     body: Option<Value>,
 ) -> Result<Value, CloudError> {
-    let answer = cloud_http::send(
+    let answer = api_answer(site_url, bearer, method, path, body).await?;
+    if answer.ok() {
+        Ok(answer.body)
+    } else {
+        Err(status_error(&answer))
+    }
+}
+
+async fn api_answer(
+    site_url: &str,
+    bearer: &Secret,
+    method: &'static str,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Answer, CloudError> {
+    Ok(cloud_http::send(
         method,
         format!("{}{path}", api_base(site_url)),
         Some(bearer.expose().to_string()),
         body,
         timeout_for(path),
     )
-    .await?;
-    if answer.ok() {
-        Ok(answer.body)
-    } else {
-        Err(status_error(&answer))
-    }
+    .await?)
 }
 
 /// Trades the refresh token for a new session. Cloud rotates the refresh

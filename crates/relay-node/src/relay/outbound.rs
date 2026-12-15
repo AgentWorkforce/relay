@@ -256,6 +256,20 @@ impl OutboundError {
         }
     }
 
+    pub(super) fn owner_question_rate_limit(scope: &str, retry_after_secs: Option<u64>) -> Self {
+        let wait = match retry_after_secs {
+            Some(seconds) => format!("Wait {seconds} seconds before trying again."),
+            None => "Report the rate limit before trying again.".to_owned(),
+        };
+        let mut error = Self::new(
+            429,
+            "rate_limited",
+            format!("{scope} owner questions are rate-limited (HTTP 429). {wait}"),
+        );
+        error.retry_after_secs = retry_after_secs;
+        error
+    }
+
     fn not_this_user() -> OutboundError {
         OutboundError::new(
             403,

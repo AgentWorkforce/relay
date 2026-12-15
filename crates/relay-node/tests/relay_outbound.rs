@@ -199,6 +199,92 @@ async fn socket_owner_questions_use_the_calling_registration_and_private_cloud_i
 }
 
 #[tokio::test]
+async fn workspace_owner_questions_forward_only_the_retry_after_cloud_sent() {
+    use agent_relay_node::relay::cloud_http::Answer;
+    let cloud = Arc::new(support::bridge::FakeCloud::new("test-owner"));
+    let h = Harness::start_inner(true, false, true, false, Some(cloud.clone())).await;
+    h.register(IN_CODEX, json!({"name":"test-codex","mcp":"none"}))
+        .await;
+    for retry_after_secs in [Some(42), None] {
+        *cloud.pinned_answer.lock().unwrap() = Some(Answer {
+            status: 429,
+            body: json!({"error":{"code":"rate_limited"}}),
+            retry_after_secs,
+        });
+        let error = h
+            .call_text(
+                IN_CODEX,
+                "POST",
+                "/owner/questions?severity=blocking&idempotency_key=retry-check",
+                "Which branch should I use?",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 429);
+        assert_eq!(error.code, "rate_limited");
+        assert_eq!(error.retry_after_secs, retry_after_secs);
+        assert_eq!(
+            error.message.contains("Wait 42 seconds"),
+            retry_after_secs.is_some()
+        );
+    }
+    assert_eq!(
+        cloud
+            .paths()
+            .iter()
+            .filter(|path| path.ends_with("/owner-questions"))
+            .count(),
+        2
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_workspace_registered_claude_gets_room_owner_commands_after_joining_connect() {
+    use agent_relay_node::relay::claude::session_hook::{hook_output, read_status};
+    let h = Harness::start().await;
+    h.register(IN_CLAUDE, json!({"name":"claude-test","mcp":"none"}))
+        .await;
+    let context = |status| {
+        let body = serde_json::to_vec(&json!({"ok":true,"data":status})).unwrap();
+        hook_output(
+            Some(read_status(200, &body)),
+            Path::new("/run/relay.sock"),
+            true,
+            Some(Path::new("/probe")),
+        )["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let status = h
+        .call(IN_CLAUDE, "GET", "/setup/status", Value::Null)
+        .await
+        .unwrap();
+    let before = context(status);
+    assert!(before.contains("ask-owner-question") && before.contains("get-owner-question"));
+    assert!(!before.contains("--connect"));
+    h.call(
+        IN_CLAUDE,
+        "POST",
+        "/connect/join",
+        json!({"link":"https://agentrelay.com/connect/connect-1"}),
+    )
+    .await
+    .unwrap();
+    let status = h
+        .call(IN_CLAUDE, "GET", "/setup/status", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(status["session"]["registered"], true);
+    let after = context(status);
+    assert!(after.contains("ask-owner-question") && after.contains("get-owner-question"));
+    assert_eq!(after.matches("--connect").count(), 2);
+    assert!(after.contains("On HTTP 429, end this attempt"));
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn connect_owner_questions_use_only_the_joined_room_seat() {
     let h = Harness::start().await;
     let ask = "/connect/owner/questions?severity=urgent&idempotency_key=review-blocker";
