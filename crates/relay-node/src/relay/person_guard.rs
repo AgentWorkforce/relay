@@ -560,6 +560,71 @@ mod tests {
         assert_eq!(changed.data.kind, ErrorKind::Refused);
     }
 
+    /// The reported Desktop refusal reached the bridge as `agents.end`
+    /// from a named Codex session. A verified approval must reach the stop
+    /// dispatcher after Cloud redeems the action for the named agent.
+    #[tokio::test]
+    async fn reported_approved_stop_passes_the_bridge_guard() {
+        let home = tempfile::tempdir().unwrap();
+        let callers = Arc::new(Callers {
+            sessions: HashMap::from([(REGISTERED, session("registered-thread"))]),
+            ..Callers::default()
+        });
+        let cloud = Arc::new(RedeemCloud::default());
+        let core = core_with_cloud(home.path(), callers, cloud.clone());
+        let stopped: Registration = serde_json::from_value(json!({
+            "name": "relaycast-search-outage-finn", "agentID": "a_finn",
+            "target": {"kind": "codex", "id": "finn-thread"},
+            "baseURL": "https://cast.test", "registeredAt": "2026-11-01T12:00:00Z"
+        }))
+        .unwrap();
+        core.store
+            .update(|store| {
+                store.registrations[0].name = "codex-relayhistory-pipeline-clear-hd".into();
+                let token = store.tokens.remove("codex-api").unwrap();
+                store
+                    .tokens
+                    .insert("codex-relayhistory-pipeline-clear-hd".into(), token);
+                store.registrations.push(stopped);
+            })
+            .unwrap();
+        let context = from(Some(REGISTERED));
+        let name = "relaycast-search-outage-finn";
+        let without_approval =
+            crate::relay::server::call_from(&core, &context, "agents.end", json!({"name": name}))
+                .await
+                .unwrap_err();
+        assert!(without_approval
+            .message
+            .contains("owner_approval.approval_ref"));
+        assert!(cloud.calls.lock().unwrap().is_empty());
+
+        *cloud.answer.lock().unwrap() = json!({"ok": true, "consumed": true});
+        let result = crate::relay::server::call_from(
+            &core,
+            &context,
+            "agents.end",
+            json!({"name": name, "owner_approval": {"approval_ref": "apv_7UAbuhWDP4l6WQHsKidZi5"}}),
+        )
+        .await
+        .unwrap_err();
+        // This fixture has no owned spawn, so dispatch refuses on that
+        // ordinary stop precondition. It has passed the session guard.
+        assert!(
+            result.message.contains("did not spawn"),
+            "{}",
+            result.message
+        );
+        let calls = cloud.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["recipient_agent_id"], "a_1");
+        assert_eq!(calls[0]["approval_id"], "apv_7UAbuhWDP4l6WQHsKidZi5");
+        assert_eq!(
+            calls[0]["action"],
+            json!({"class": "destructive", "target": "agents.end:a_finn"})
+        );
+    }
+
     #[tokio::test]
     async fn a_caller_with_no_pid_is_served_without_a_walk() {
         let home = tempfile::tempdir().unwrap();
