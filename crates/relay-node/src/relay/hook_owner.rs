@@ -28,6 +28,8 @@
 use crate::relay::outbound::Build;
 use std::path::Path;
 
+mod claude_windows;
+
 /// The marker `build` appends to its hook's command; `socket` is the
 /// session socket the build serves.
 pub fn marker(build: &Build, socket: &Path) -> String {
@@ -238,32 +240,22 @@ impl Desired {
     }
 }
 
-/// A Claude Code hook entry running `command`. With `exec` (Windows), the
-/// program and its words go in `command` and `args`, which Claude Code runs
-/// without a shell: with no Git Bash it runs a one-line hook in PowerShell,
-/// which cannot parse a quoted program followed by arguments, so every
-/// Agent Relay hook failed there (customer-success #8/#4). A command
-/// [`exec_form`] cannot split exactly keeps the one-line form.
-pub fn claude_hook_entry(command: &str, timeout: u64, exec: bool) -> serde_json::Value {
-    if exec {
-        if let Some((program, args)) = exec_form(command) {
-            return serde_json::json!({
-                "type": "command", "command": program, "args": args, "timeout": timeout,
-            });
-        }
-    }
+/// A command hook that also works in shared Windows settings: Claude Code
+/// versions that only read `command` and newer versions can both run it,
+/// whether their hook shell is Git Bash or PowerShell.
+pub fn claude_hook_entry(command: &str, timeout: u64, windows: bool) -> serde_json::Value {
+    let compatible = windows.then(|| claude_windows::wrap(command)).flatten();
+    let command = compatible.as_deref().unwrap_or(command);
     serde_json::json!({"type": "command", "command": command, "timeout": timeout})
 }
 
 /// One hook entry's command as the one line [`command`] writes, whichever
-/// form the entry is in: an exec-form entry ([`claude_hook_entry`]) reads
-/// back as the quoted program, its words, and the socket after `--socket`
-/// quoted as [`marker`] quotes it, so an older one-line hook and a newer
-/// exec-form one for the same build compare alike.
+/// form the entry is in. Previous exec-form entries read back as the quoted
+/// program and arguments, with the socket quoted as [`marker`] quotes it.
 pub fn command_text(hook: &serde_json::Value) -> Option<String> {
     let command = hook["command"].as_str()?;
     let Some(args) = hook["args"].as_array() else {
-        return Some(command.to_string());
+        return Some(claude_windows::unwrap(command).unwrap_or_else(|| command.to_string()));
     };
     let mut text = crate::relay::outbound::shell_quote(command);
     let mut previous: Option<&str> = None;
@@ -285,7 +277,7 @@ pub fn command_text(hook: &serde_json::Value) -> Option<String> {
 /// segments, joined when adjacent (`'o'"'"'b'` is `o'b`), and no backslash
 /// escapes, since Windows paths are full of backslashes. `None` when a quote
 /// is left open or there is no program.
-pub fn exec_form(command: &str) -> Option<(String, Vec<String>)> {
+fn exec_form(command: &str) -> Option<(String, Vec<String>)> {
     let mut words = Vec::new();
     let mut word: Option<String> = None;
     let mut chars = command.trim().chars();
@@ -478,7 +470,7 @@ mod tests {
     // exec form there. Each build's exec-form hook reads back as exactly the
     // one line it replaces, so ownership, refresh and Off see both alike.
     #[test]
-    fn exec_form_hooks_read_back_as_the_one_line_they_replace() {
+    fn windows_hook_forms_read_back_as_the_one_line_they_replace() {
         let program =
             crate::relay::outbound::shell_quote(r"C:\Users\A B\o'b\agent-relay-probe.exe");
         let socket = Path::new(r"C:\Users\A B\run dir\relay.sock");
@@ -488,35 +480,42 @@ mod tests {
             Build::Profile("acme".into()),
         ] {
             let one_line = command(&program, SUB, &build, socket);
-            let exec = claude_hook_entry(&one_line, 10, true);
-            assert_eq!(exec["command"], r"C:\Users\A B\o'b\agent-relay-probe.exe");
-            assert_eq!(exec["args"][0], SUB);
-            assert!(exec.get("onFailure").is_none());
-            assert_eq!(command_text(&exec).unwrap(), one_line, "{exec}");
-            // Both forms are the same build's hook.
-            assert!(same_build(&command_text(&exec).unwrap(), &one_line, ends));
+            let (program, args) = exec_form(&one_line).unwrap();
+            let old_exec = serde_json::json!({"command": program, "args": args});
+            let windows = claude_hook_entry(&one_line, 10, true);
+            assert!(windows.get("args").is_none());
+            assert!(windows.get("onFailure").is_none());
+            for hook in [old_exec, windows] {
+                let text = command_text(&hook).unwrap();
+                assert_eq!(text, one_line, "{hook}");
+                assert!(same_build(&text, &one_line, ends));
+            }
         }
-        let profile = claude_hook_entry(
-            &command(&program, SUB, &Build::Profile("acme".into()), socket),
-            10,
-            true,
-        );
-        assert_eq!(
-            profile["args"],
-            serde_json::json!([
-                SUB,
-                "--profile=acme",
-                "--socket",
-                r"C:\Users\A B\run dir\relay.sock"
-            ])
-        );
-        // Without exec the one-line form is kept as it was.
+        // Other platforms keep the original shell form.
         let one_line = command(&program, SUB, &Build::Production, socket);
         assert_eq!(
             claude_hook_entry(&one_line, 5, false)["command"],
             one_line.as_str()
         );
         assert!(claude_hook_entry(&one_line, 5, false).get("args").is_none());
+    }
+
+    #[test]
+    fn exec_form_preserves_user_argument_boundaries() {
+        let hook = serde_json::json!({
+            "command": "python.exe",
+            "args": ["audit.py", "--label", "review claude-session-hook --dev"],
+        });
+        let text = command_text(&hook).unwrap();
+        assert_eq!(
+            text,
+            "python.exe audit.py --label 'review claude-session-hook --dev'"
+        );
+        assert!(!same_build(
+            &text,
+            "probe.exe claude-session-hook --dev",
+            ends
+        ));
     }
 
     #[test]

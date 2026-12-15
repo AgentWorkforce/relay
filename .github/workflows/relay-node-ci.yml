@@ -256,9 +256,12 @@ jobs:
       - name: Test the session socket client
         shell: bash
         run: 'cargo test --locked --lib -- relay::cli::socket_request:: relay::cli::tests::'
-      - name: Test Claude exec-form hooks
+      - name: Test Claude hooks in PowerShell and Git Bash
         shell: bash
-        run: 'cargo test --locked --lib exec_form'
+        run: |
+          RELAY_TEST_GIT_BASH="$(cygpath -w "$BASH")"
+          export RELAY_TEST_GIT_BASH
+          cargo test --locked --lib -- windows_hook_ mixed_windows_install exec_form
       # Codex discovery on real Windows (relay#2239): the bundled desktop-app
       # executable, the app router's named pipe, the handle scan of a real
       # codex.exe holding a writer lock, and the path forms it reports.
