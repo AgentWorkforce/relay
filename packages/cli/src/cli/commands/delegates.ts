@@ -1,8 +1,9 @@
 /**
  * `agent-relay delegates`: name the agents that relay your approval for
  * named actions (owner-named trusted delegates) through Agent Relay Cloud's
- * `/api/v1/workspaces/{ws}/delegates` routes. Cloud checks the caller's
- * authority and enforces the workspace's delegation policy.
+ * `/api/v1/workspaces/{ws}/delegates` routes. Cloud currently accepts a
+ * browser session or verified Desktop sign-in and refuses plain CLI logins.
+ * Cloud also enforces the workspace's delegation policy.
  */
 
 import { Command, InvalidArgumentError } from 'commander';
@@ -123,7 +124,8 @@ function describeRefusal(status: number, payload: unknown, scopeOperation?: 'lis
   if (scopeOperation && status === 403 && code === 'forbidden' && (!message || message === 'Forbidden')) {
     return (
       `${refusal}. ` +
-      `A standard CLI login needs a scope issued by the workspace owner to ${scopeOperation} delegates.`
+      `A standard CLI login needs a scope issued by the workspace owner to ${scopeOperation} delegates. ` +
+      'Use the Cloud dashboard (Settings > Trusted delegates / Agent permissions) or sign in through Agent Relay Desktop.'
     );
   }
   return `${refusal}${message ? `: ${message}` : '.'}`;

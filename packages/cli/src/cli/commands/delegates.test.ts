@@ -122,12 +122,14 @@ describe('agent-relay delegates', () => {
   });
 
   it.each(['list', 'claim'])(
-    'explains the owner-issued scope after a generic %s refusal',
+    'explains the scope and available sign-in paths after a generic %s refusal',
     async (operation) => {
       const h = harness({ code: 'forbidden', error: 'Forbidden' }, 403);
       await expect(h.run(operation, '--workspace', WS)).rejects.toThrow('exit:1');
       expect(h.deps.error).toHaveBeenCalledWith(
-        `Agent Relay Cloud refused the request (403 forbidden). A standard CLI login needs a scope issued by the workspace owner to ${operation} delegates.`
+        'Agent Relay Cloud refused the request (403 forbidden). ' +
+          `A standard CLI login needs a scope issued by the workspace owner to ${operation} delegates. ` +
+          'Use the Cloud dashboard (Settings > Trusted delegates / Agent permissions) or sign in through Agent Relay Desktop.'
       );
     }
   );
