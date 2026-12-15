@@ -578,6 +578,21 @@ impl CloudAccess for FakeCloud {
         Box::pin(async move { answer })
     }
 
+    fn request_for_account<'a>(
+        &'a self,
+        account: &'a CloudAccount,
+        generation: u64,
+        method: &'static str,
+        path: String,
+        body: Value,
+    ) -> BoxFuture<'a, Result<Value, CloudError>> {
+        if self.account().as_ref() != Some(account) || self.identity_sync_generation() != generation
+        {
+            return Box::pin(async { Err(CloudError::Rejected) });
+        }
+        self.request(method, path, Some(body))
+    }
+
     fn device_token(&self) -> BoxFuture<'_, Option<Secret>> {
         let token = self.device_token.lock().unwrap().clone();
         Box::pin(async move { token })

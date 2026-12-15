@@ -176,7 +176,7 @@ function ownerTools() {
         idempotency_key: { type: "string", description: "Reuse the key when retrying this question." },
       },
       execute: (input, context) => run("ask-owner-question", [
-        "--severity", input.severity, "--idempotency-key", input.idempotency_key,
+        "--severity", input.severity, `--idempotency-key=${input.idempotency_key}`,
       ], context.sessionID, input.question),
     },
     {

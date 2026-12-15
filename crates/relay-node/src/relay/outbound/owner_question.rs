@@ -44,11 +44,13 @@ fn ask_input(question: &str, severity: &str, key: &str) -> Result<Value, Outboun
         return Err(invalid("Set severity to urgent or blocking."));
     }
     if !owner_question_key(key) {
-        return Err(invalid("Use a stable idempotency_key of 1–128 characters."));
+        return Err(invalid(
+            "Use a stable idempotency_key of 1–128 UTF-16 code units.",
+        ));
     }
     let question = question.trim();
     if question.is_empty() || question.encode_utf16().count() > 4000 || question.contains('\0') {
-        return Err(invalid("Send a question of 1–4000 characters."));
+        return Err(invalid("Send a question of 1–4000 UTF-16 code units."));
     }
     Ok(json!({"question": question, "severity": severity, "idempotency_key": key}))
 }
@@ -207,9 +209,32 @@ impl Outbound {
         }
         self.admit(&registration.target.key())?;
         let cloud = &self.core.plugins.cloud;
+        let generation = cloud.identity_sync_generation();
         let account = cloud
             .account()
             .ok_or_else(|| cloud_error(CloudError::SignedOut))?;
+        let matches_workspace = self.core.store.read(|store| {
+            store.cloud.as_ref().is_some_and(|workspace| {
+                workspace.account_workspace_id.as_deref() == Some(account.workspace_id.as_str())
+                    && workspace.base_url == registration.base_url
+                    && !workspace.key.expose().is_empty()
+                    && registration.workspace_key.as_ref() == Some(&workspace.key)
+                    && registration.gate.is_none()
+            }) && store
+                .agent_owners
+                .get(&registration.agent_id)
+                .is_none_or(|owner| {
+                    account.user_id.as_ref() == Some(&owner.user_id)
+                        && owner.workspace_id.as_deref() == Some(account.workspace_id.as_str())
+                })
+        });
+        if !matches_workspace {
+            return Err(OutboundError::new(
+                403,
+                "owner_inbox_unavailable",
+                "This session does not belong to the signed-in Agent Relay workspace. Rejoin the session before asking an owner question.",
+            ));
+        }
         let path = format!(
             "/workspaces/{}/messaging/owner-questions",
             super::query_encode(&account.workspace_id)
@@ -218,10 +243,12 @@ impl Outbound {
         body["agent_id"] = json!(registration.agent_id);
         body["agent_token"] = json!(token.expose());
         let value = cloud
-            .request("POST", path, Some(body))
+            .request_for_account(&account, generation, "POST", path, body)
             .await
             .map_err(cloud_error)?;
-        if cloud.account().as_ref() != Some(&account) {
+        if cloud.account().as_ref() != Some(&account)
+            || cloud.identity_sync_generation() != generation
+        {
             return Err(cloud_error(CloudError::Rejected));
         }
         response(value, expected_id.as_deref())

@@ -344,6 +344,15 @@ impl Harness {
             WORKSPACE_KEY,
             &fake.base_url,
         );
+        if let Some(account) = cloud_access
+            .as_ref()
+            .and_then(|cloud| cloud.account.lock().unwrap().clone())
+        {
+            let path = home.join("app-data/injectable-agents.json");
+            let mut store: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            store["cloud"]["accountWorkspaceID"] = json!(account.workspace_id);
+            std::fs::write(path, serde_json::to_vec(&store).unwrap()).unwrap();
+        }
         // These fixtures register sessions by hand: an explicit opt-out keeps
         // default automatic activation from registering them first.
         if opt_out && !agent_led_defaults_at_start {

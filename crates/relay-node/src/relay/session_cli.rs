@@ -321,7 +321,7 @@ impl SessionCommand {
                 }
                 if !owner_question_key(idempotency_key) {
                     return Err(refuse(
-                        "Use a stable --idempotency-key of 1–128 characters.",
+                        "Use a stable --idempotency-key of 1–128 UTF-16 code units.",
                     ));
                 }
                 Ok(SessionRequest {

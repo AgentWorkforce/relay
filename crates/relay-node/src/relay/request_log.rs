@@ -238,10 +238,11 @@ impl Capture {
         let mut log = log().lock().unwrap_or_else(|e| e.into_inner());
         log.sequence += 1;
         let id = format!("{now}-{}", log.sequence);
-        let endpoint = scrub_text(&endpoint(url), secret);
         // This inbox is private even in local diagnostics. A failed response
         // can echo the question in a field or an unstructured excerpt.
-        let private_body = service == "Cloud" && endpoint.ends_with("/owner-questions");
+        let private_body = service == "Cloud"
+            && url::Url::parse(url).is_ok_and(|url| url.path().ends_with("/owner-questions"));
+        let endpoint = scrub_text(&endpoint(url), secret);
         let entry = RequestEntry {
             id: id.clone(),
             started_at_ms: now,
@@ -295,27 +296,6 @@ impl Capture {
         }
         self.finished = true;
     }
-}
-
-#[cfg(test)]
-#[test]
-fn owner_question_diagnostics_keep_status_and_hide_both_bodies() {
-    let mut capture = Capture::start(
-        "Cloud",
-        "POST",
-        "https://agentrelay.com/cloud/connect/test/owner-questions",
-        &json!({"question":"private", "agent_token":"private"}),
-        "credential",
-    );
-    capture.finish(Some(502), true, &json!({"excerpt":"private reply"}));
-    let entry = snapshot()
-        .entries
-        .into_iter()
-        .find(|entry| entry.id == capture.id)
-        .unwrap();
-    assert_eq!(entry.status, Some(502));
-    assert_eq!(entry.request, "[redacted]");
-    assert_eq!(entry.response, "[redacted]");
 }
 
 impl Drop for Capture {
@@ -480,6 +460,34 @@ mod tests {
         assert!(logged.contains("desk"), "{logged}");
     }
     static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn owner_question_diagnostics_keep_status_and_hide_both_bodies() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let long_workspace = "w".repeat(600);
+        for url in [
+            "https://eyj.example.com/cloud/connect/room/owner-questions".to_owned(),
+            format!("https://example.test/cloud/api/v1/workspaces/{long_workspace}/messaging/owner-questions"),
+        ] {
+            let mut capture = Capture::start(
+                "Cloud",
+                "POST",
+                &url,
+                &json!({"question":"private", "agent_token":"private"}),
+                "credential",
+            );
+            capture.finish(Some(502), true, &json!({"excerpt":"private reply"}));
+            let entry = snapshot()
+                .entries
+                .into_iter()
+                .find(|entry| entry.id == capture.id)
+                .unwrap();
+            assert_eq!(entry.status, Some(502));
+            assert!(!entry.endpoint.ends_with("/owner-questions"));
+            assert_eq!(entry.request, "[redacted]");
+            assert_eq!(entry.response, "[redacted]");
+        }
+    }
     #[test]
     fn removes_the_cloudflare_access_token_echoed_in_an_error() {
         let access = crate::relay::cf_access::Config::load(

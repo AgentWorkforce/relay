@@ -135,7 +135,7 @@ test(
     const session = { sessionID: 'ses_verified' };
     const requestID = 'huq_fixture01';
     const question = 'Which branch should I use?\nThe selection blocks my work.';
-    const ask = { question, severity: 'blocking', idempotency_key: 'test-key', sessionID: 'ses_spoofed' };
+    const ask = { question, severity: 'blocking', idempotency_key: '-retry', sessionID: 'ses_spoofed' };
     const read = { request_id: requestID, sessionID: 'ses_spoofed' };
     const names = ['ask_owner_question', 'get_owner_question'];
     const checkTransport = async (call) => {
@@ -146,8 +146,7 @@ test(
           socket,
           '--severity',
           'blocking',
-          '--idempotency-key',
-          'test-key',
+          '--idempotency-key=-retry',
         ],
         session: session.sessionID,
         body: question,
@@ -185,6 +184,13 @@ test(
       );
     } finally {
       await disposeV2();
+    }
+    fs.unlinkSync(path.join(sdk, 'package.json'));
+    const withoutSdk = await plugin.server({});
+    try {
+      assert.deepEqual(withoutSdk.tool, {});
+    } finally {
+      await withoutSdk.dispose();
     }
   }
 );

@@ -157,6 +157,14 @@ async fn socket_owner_questions_use_the_calling_registration_and_private_cloud_i
         .unwrap();
     assert_eq!(result["answer"], "Use main.");
     assert!(result.get("agent_token").is_none());
+    h.core
+        .store
+        .update(|store| store.cloud.as_mut().unwrap().key = Secret::new("other-workspace-key"))
+        .unwrap();
+    assert_eq!(
+        code(h.call_text(IN_CODEX, "POST", ask, "Which branch?").await),
+        (403, "owner_inbox_unavailable".into())
+    );
     let calls: Vec<_> = cloud
         .calls
         .lock()
