@@ -40,6 +40,26 @@ async fn copilot_owner_questions_ride_the_verified_native_question_hook() {
         code(h.call(OUTSIDE, "POST", "/copilot/hook", ask.clone()).await).0,
         403
     );
+    let mut wrong_chat = ask.clone();
+    wrong_chat["sessionId"] = json!("1069773c-0824-4fad-b7f9-d3dc3c4ed150");
+    assert_eq!(
+        code(h.call(4500, "POST", "/copilot/hook", wrong_chat).await).0,
+        403
+    );
+    assert_eq!(
+        code(
+            h.call_text(
+                OUTSIDE,
+                "POST",
+                "/owner/questions?severity=urgent&idempotency_key=scope",
+                "Which scope?",
+            )
+            .await
+        )
+        .0,
+        403
+    );
+    assert!(!cloud.paths().iter().any(|call| call.ends_with(path)));
     let reply = h.call(4500, "POST", "/copilot/hook", ask).await.unwrap();
     assert_eq!(reply["permissionDecision"], "deny");
     assert!(reply["permissionDecisionReason"]
@@ -47,6 +67,10 @@ async fn copilot_owner_questions_ride_the_verified_native_question_hook() {
         .unwrap()
         .contains("huq_copilot1"));
     let read = make(r#"get_owner_question {"request_id":"huq_copilot1"}"#);
+    assert_eq!(
+        code(h.call(OUTSIDE, "POST", "/copilot/hook", read.clone()).await).0,
+        403
+    );
     let reply = h.call(4500, "POST", "/copilot/hook", read).await.unwrap();
     assert!(reply["permissionDecisionReason"]
         .as_str()

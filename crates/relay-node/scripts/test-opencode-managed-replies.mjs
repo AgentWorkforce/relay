@@ -72,6 +72,123 @@ test('managed V1 and V2 keep exact shell tags without a duplicate delivery socke
   }
 });
 
+test(
+  'managed V1 and V2 run the confined owner tools with the verified tool session',
+  {
+    skip: process.platform === 'win32',
+  },
+  async (t) => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-opencode-owner-'));
+    const modulePath = path.join(folder, 'plugin.mjs');
+    const runtime = path.join(folder, 'runtime');
+    const config = path.join(folder, 'config');
+    const probe = path.join(folder, 'probe fixture');
+    const socket = path.join(folder, 'relay.sock');
+    const env = {
+      XDG_CONFIG_HOME: config,
+      AGENT_RELAY_MANAGED_SESSION_MARKER: 'synthetic-owner-marker',
+      AGENT_RELAY_OPENCODE_OWNER_PROBE: probe,
+      AGENT_RELAY_OPENCODE_OWNER_SOCKET: socket,
+      AGENT_RELAY_OPENCODE_SESSION: 'ses_inherited',
+    };
+    const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+    Object.assign(process.env, env);
+    t.after(() => {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      fs.rmSync(folder, { recursive: true, force: true });
+    });
+    const sdk = path.join(config, 'opencode', 'node_modules', '@opencode-ai', 'plugin');
+    fs.mkdirSync(sdk, { recursive: true });
+    fs.writeFileSync(
+      path.join(sdk, 'package.json'),
+      JSON.stringify({ exports: { './tool': { import: './tool.mjs' } } })
+    );
+    fs.writeFileSync(
+      path.join(sdk, 'tool.mjs'),
+      `
+    export const tool = Object.assign((definition) => definition, {
+      schema: { string: () => ({ type: 'string' }), enum: (values) => ({ enum: values }) },
+    });
+  `
+    );
+    fs.writeFileSync(
+      probe,
+      `#!/usr/bin/env node
+    const fs = require('node:fs');
+    process.stdout.write(JSON.stringify({
+      args: process.argv.slice(2),
+      session: process.env.AGENT_RELAY_OPENCODE_SESSION,
+      body: fs.readFileSync(0, 'utf8'),
+    }));
+  `,
+      { mode: 0o700 }
+    );
+    fs.writeFileSync(
+      modulePath,
+      template.replaceAll('__RUNTIME__', JSON.stringify(runtime)).replaceAll('__VERSION__', String(version))
+    );
+    const plugin = (await import(pathToFileURL(modulePath).href)).default;
+
+    const session = { sessionID: 'ses_verified' };
+    const requestID = 'huq_fixture01';
+    const question = 'Which branch should I use?\nThe selection blocks my work.';
+    const ask = { question, severity: 'blocking', idempotency_key: 'test-key', sessionID: 'ses_spoofed' };
+    const read = { request_id: requestID, sessionID: 'ses_spoofed' };
+    const names = ['ask_owner_question', 'get_owner_question'];
+    const checkTransport = async (call) => {
+      assert.deepEqual(JSON.parse(await call(names[0], ask, session)), {
+        args: [
+          'ask-owner-question',
+          '--socket',
+          socket,
+          '--severity',
+          'blocking',
+          '--idempotency-key',
+          'test-key',
+        ],
+        session: session.sessionID,
+        body: question,
+      });
+      assert.deepEqual(JSON.parse(await call(names[1], read, session)), {
+        args: ['get-owner-question', '--socket', socket, requestID],
+        session: session.sessionID,
+        body: '',
+      });
+      await assert.rejects(async () => call(names[0], ask, {}), /could not identify this OpenCode session/);
+    };
+
+    const v1 = await plugin.server({});
+    try {
+      assert.deepEqual(Object.keys(v1.tool).sort(), names);
+      await checkTransport((name, args, context) => v1.tool[name].execute(args, context));
+    } finally {
+      await v1.dispose();
+    }
+
+    const v2 = new Map();
+    const disposeV2 = await plugin.setup({
+      shell: { hook: async () => ({ dispose() {} }) },
+      tool: {
+        transform: async (register) => {
+          register({ add: (tool) => v2.set(tool.name, tool) });
+          return { dispose() {} };
+        },
+      },
+    });
+    try {
+      assert.deepEqual([...v2.keys()].sort(), names);
+      await checkTransport(
+        async (name, args, context) => (await v2.get(name).execute(args, context)).content
+      );
+    } finally {
+      await disposeV2();
+    }
+  }
+);
+
 test('native title route updates V1 and V2 metadata without prompting and rejects other mutations', async () => {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-opencode-titles-'));
   const runtime = path.join(folder, 'runtime');
