@@ -26,6 +26,8 @@ function fixture(t) {
     });
   mkdirSync(join(cwd, 'changelog.d'));
   put('changelog.d/legacy.md', header + pending + history);
+  put('changelog.d/legacy-cutover.md', pending.slice(0, -1));
+  put('changelog.d/legacy-cutover', '0'.repeat(40) + '\n');
   return {
     cwd,
     put,
@@ -80,6 +82,18 @@ test('render is byte-identical across file creation order and time zones', (t) =
   first.command(['check']);
 });
 
+test('restore the pending and released notes at cutover without duplicating PR titles', (t) => {
+  const { put, read, json, command } = fixture(t);
+  const recoveredPending = '## [Unreleased]\n\n### Fixed\n\n- Curated pending fix\n\n';
+  const recoveredRelease = '## [1.0.1] - 2026-12-10\n\n### Fixed\n\n- Curated shipped fix\n\n';
+  put('changelog.d/legacy-cutover.md', (recoveredPending + recoveredRelease).slice(0, -1));
+  put('changelog.d/legacy-cutover', '0'.repeat(40) + '\n41 42\n');
+  json('changelog.d/pr-2026-12-10-41.json', entry(41));
+  json('changelog.d/pr-2026-12-10-42.json', entry(42));
+  command(['render']);
+  assert.equal(read('CHANGELOG.md'), header + recoveredPending + recoveredRelease + history);
+});
+
 test('recover a missing merge and retry release replay after a concurrent push', (t) => {
   const { cwd, put, read, json, command } = fixture(t);
   const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -95,6 +109,7 @@ test('recover a missing merge and retry release replay after a concurrent push',
   put('scripts/changelog.mjs', readFileSync(script, 'utf8'));
   const cutover = commit('Freeze legacy changelog');
   put('changelog.d/cutover', cutover + '\n');
+  put('changelog.d/legacy-cutover', cutover + '\n');
   const source = commit('PR #42');
   const next = commit('PR #43');
 

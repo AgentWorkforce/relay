@@ -25,6 +25,8 @@ const day = (timestamp) => timestamp.slice(0, 10);
 const descending = (a, b) => (a < b ? 1 : a > b ? -1 : 0);
 const prName = (entry) => `pr-${day(entry.mergedAt)}-${entry.number}.json`;
 const releaseName = (version) => `release-${version}.json`;
+const [legacyRelease, ...legacyPrNumbers] = read('legacy-cutover').trim().split(/\s+/);
+const legacyPullRequests = new Set(legacyPrNumbers.map(Number));
 
 const github = (...args) =>
   execFileSync('gh', ['api', ...args], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
@@ -152,7 +154,7 @@ function recordPull(pull, entries) {
 }
 
 function collect(source, { entries, releases }) {
-  const start = releases[0]?.source ?? read('cutover').trim();
+  const start = releases[0]?.source ?? legacyRelease;
   if (!shaPattern.test(start) || !shaPattern.test(source)) {
     throw new Error('Invalid changelog source commit');
   }
@@ -216,13 +218,18 @@ function formatBody(seed, entries) {
 
 function visibleEntries(entries) {
   return entries
-    .filter(({ visible }) => visible)
+    .filter(({ number, visible }) => visible && !legacyPullRequests.has(number))
     .sort((a, b) => descending(a.mergedAt, b.mergedAt) || b.number - a.number);
 }
 
 function renderChangelog() {
   const { entries, releases } = loadRecords();
-  const legacy = read('legacy.md');
+  const original = read('legacy.md');
+  const unreleasedAt = original.indexOf('## [Unreleased');
+  const releasesAt = original.indexOf('\n## [', unreleasedAt + 1) + 1;
+  if (unreleasedAt < 0 || releasesAt === 0) throw new Error('Missing sections in the legacy changelog');
+  const legacy =
+    original.slice(0, unreleasedAt) + read('legacy-cutover.md') + '\n' + original.slice(releasesAt);
   const pending = /^## \[Unreleased(?: - (Patch|Minor|Major))?\]\n\n([\s\S]*?)(?=^## \[|(?![\s\S]))/m.exec(
     legacy
   );

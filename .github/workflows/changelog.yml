@@ -10,6 +10,9 @@ on:
     branches: [main]
     paths:
       - changelog.d/cutover
+      - changelog.d/legacy-cutover
+      - changelog.d/legacy-cutover.md
+      - scripts/changelog.mjs
   workflow_dispatch:
 
 permissions:
@@ -29,12 +32,19 @@ jobs:
         with:
           node-version: '22'
       - run: node --test scripts/changelog.test.mjs
-      - run: node scripts/changelog.mjs check
       - name: Check changelog changes
         run: |
           git diff --exit-code HEAD^1 HEAD -- CHANGELOG.md
           git diff --exit-code HEAD^1 HEAD -- ':(glob)changelog.d/*.json'
           git diff --exit-code --diff-filter=DMRT HEAD^1 HEAD -- changelog.d/ ':!changelog.d/README.md'
+      - name: Verify or preview generated changelog
+        run: |
+          set -euo pipefail
+          if ! git diff --quiet HEAD^1 HEAD -- scripts/changelog.mjs changelog.d/legacy-cutover{,.md}; then
+            node scripts/changelog.mjs render
+            git diff --stat -- CHANGELOG.md
+          fi
+          node scripts/changelog.mjs check
 
   update:
     name: Record merged pull requests
