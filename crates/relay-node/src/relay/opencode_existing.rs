@@ -2215,6 +2215,28 @@ mod tests {
     }
 
     #[test]
+    fn chunked_response_enforces_cumulative_max_body_boundary() {
+        let first = MAX_BODY / 2;
+        let second = MAX_BODY - first;
+        let make_response = |chunks: &[usize]| {
+            let mut raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            for &len in chunks {
+                raw.extend_from_slice(format!("{len:x}\r\n").as_bytes());
+                raw.resize(raw.len() + len, b'a');
+                raw.extend_from_slice(b"\r\n");
+            }
+            raw.extend_from_slice(b"0\r\n\r\n");
+            raw
+        };
+
+        let at_limit = parse_http_response(&make_response(&[first, second])).unwrap();
+        assert_eq!(at_limit.status, 200);
+        assert_eq!(at_limit.body.len(), MAX_BODY);
+
+        assert_eq!(parse_http_response(&make_response(&[first, second + 1])), None);
+    }
+
+    #[test]
     fn a_plugin_socket_answers_only_when_its_peer_is_the_named_pid() {
         let server = plugin_server(|_, path, _| (200, path.as_bytes().to_vec()));
         let url = format!("unix:{}/session/status", server.socket.display());
