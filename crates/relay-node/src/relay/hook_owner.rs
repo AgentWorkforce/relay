@@ -273,7 +273,7 @@ pub fn command_text(hook: &serde_json::Value) -> Option<String> {
         if previous == Some("--socket") {
             text.push_str(&quoted(Path::new(arg)));
         } else {
-            text.push_str(arg);
+            text.push_str(&crate::relay::outbound::shell_quote(arg));
         }
         previous = Some(arg);
     }
@@ -479,7 +479,8 @@ mod tests {
     // one line it replaces, so ownership, refresh and Off see both alike.
     #[test]
     fn exec_form_hooks_read_back_as_the_one_line_they_replace() {
-        let program = crate::relay::outbound::shell_quote(r"C:\Users\A B\o'b\agent-relay-probe.exe");
+        let program =
+            crate::relay::outbound::shell_quote(r"C:\Users\A B\o'b\agent-relay-probe.exe");
         let socket = Path::new(r"C:\Users\A B\run dir\relay.sock");
         for build in [
             Build::Production,
@@ -502,11 +503,19 @@ mod tests {
         );
         assert_eq!(
             profile["args"],
-            serde_json::json!([SUB, "--profile=acme", "--socket", r"C:\Users\A B\run dir\relay.sock"])
+            serde_json::json!([
+                SUB,
+                "--profile=acme",
+                "--socket",
+                r"C:\Users\A B\run dir\relay.sock"
+            ])
         );
         // Without exec the one-line form is kept as it was.
         let one_line = command(&program, SUB, &Build::Production, socket);
-        assert_eq!(claude_hook_entry(&one_line, 5, false)["command"], one_line.as_str());
+        assert_eq!(
+            claude_hook_entry(&one_line, 5, false)["command"],
+            one_line.as_str()
+        );
         assert!(claude_hook_entry(&one_line, 5, false).get("args").is_none());
     }
 
@@ -517,7 +526,10 @@ mod tests {
         }
         assert_eq!(
             exec_form(r#"'C:\o'"'"'b\p.exe' sub --dev"#).unwrap(),
-            (r"C:\o'b\p.exe".to_string(), vec!["sub".to_string(), "--dev".to_string()])
+            (
+                r"C:\o'b\p.exe".to_string(),
+                vec!["sub".to_string(), "--dev".to_string()]
+            )
         );
     }
 

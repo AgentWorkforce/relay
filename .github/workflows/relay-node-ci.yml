@@ -256,6 +256,9 @@ jobs:
       - name: Test the session socket client
         shell: bash
         run: 'cargo test --locked --lib -- relay::cli::socket_request:: relay::cli::tests::'
+      - name: Test Claude exec-form hooks
+        shell: bash
+        run: 'cargo test --locked --lib exec_form'
       # Codex discovery on real Windows (relay#2239): the bundled desktop-app
       # executable, the app router's named pipe, the handle scan of a real
       # codex.exe holding a writer lock, and the path forms it reports.

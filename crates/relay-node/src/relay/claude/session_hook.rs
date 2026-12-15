@@ -120,10 +120,25 @@ impl Event {
     }
 }
 
+/// Claude Code 2.1.139 added the hook `args` field. `--version` reports its
+/// release as `2.1.139 (Claude Code)`.
+#[cfg(any(windows, test))]
+fn predates_exec_form(output: &str) -> bool {
+    let version = output.split_ascii_whitespace().next().unwrap_or_default();
+    let mut parts = version.split('.').map(str::parse::<u32>);
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None)
+            if (major, minor, patch) < (2, 1, 139)
+    )
+}
+
 /// Installs and removes the hook. The files are the source of truth, so the
 /// setting is on when any known login has this build's hook.
 pub struct ClaudeSessionHookSettings {
     claude: ClaudeSettings,
+    #[cfg(windows)]
+    executable: Option<PathBuf>,
     command: String,
     /// The permission rules that come with the hook, and the core's data
     /// folder, which records the rules Agent Relay added.
@@ -141,6 +156,8 @@ impl ClaudeSessionHookSettings {
     pub fn new(claude: &ClaudeConfig, command: String) -> ClaudeSessionHookSettings {
         ClaudeSessionHookSettings {
             claude: ClaudeSettings::new(claude),
+            #[cfg(windows)]
+            executable: claude.executable.clone(),
             command,
             permissions: None,
             alias: None,
@@ -416,10 +433,26 @@ impl ClaudeSessionHookSettings {
     /// Helper" hook, say) as a displaced copy of its own, at `refresh`; a
     /// profile build never matches it, nor a hook naming another build's
     /// socket.
-    fn is_ours(&self, command: &str, event: Event) -> bool {
-        crate::relay::hook_owner::same_build(command, &self.command, |body| {
-            body.ends_with(event.subcommand())
+    fn owned_command(&self, hook: &Value, event: Event) -> Option<String> {
+        // The subcommand is the first argument in exec form. A user's
+        // command may mention it elsewhere, such as in a label argument.
+        let exec_body = if let Some(args) = hook.get("args") {
+            if args.as_array()?.first()?.as_str()? != event.subcommand() {
+                return None;
+            }
+            let program = crate::relay::outbound::shell_quote(hook["command"].as_str()?);
+            Some(format!("{program} {}", event.subcommand()))
+        } else {
+            None
+        };
+        let command = crate::relay::hook_owner::command_text(hook)?;
+        crate::relay::hook_owner::same_build(&command, &self.command, |body| {
+            exec_body.as_ref().map_or_else(
+                || body.ends_with(event.subcommand()),
+                |exec_body| body == exec_body,
+            )
         })
+        .then_some(command)
     }
 
     /// This build's `event` hooks in `groups`, each as one line whichever
@@ -428,8 +461,7 @@ impl ClaudeSessionHookSettings {
         groups
             .iter()
             .flat_map(|group| group["hooks"].as_array().into_iter().flatten())
-            .filter_map(crate::relay::hook_owner::command_text)
-            .filter(|command| self.is_ours(command, event))
+            .filter_map(|hook| self.owned_command(hook, event))
             .collect()
     }
 
@@ -439,10 +471,7 @@ impl ClaudeSessionHookSettings {
         let before = groups.clone();
         for group in groups.iter_mut() {
             if let Some(hooks) = group["hooks"].as_array_mut() {
-                hooks.retain(|hook| {
-                    !crate::relay::hook_owner::command_text(hook)
-                        .is_some_and(|c| self.is_ours(&c, event))
-                });
+                hooks.retain(|hook| self.owned_command(hook, event).is_none());
             }
         }
         groups.retain(|group| {
@@ -453,8 +482,28 @@ impl ClaudeSessionHookSettings {
         *groups != before
     }
 
-    fn entry(&self, event: Event) -> Value {
-        self.entry_in(event, cfg!(windows))
+    fn use_exec_form(&self) -> bool {
+        #[cfg(windows)]
+        {
+            use crate::relay::claude::{CommandRunner, RunOutcome, SystemRunner};
+
+            if let Some(executable) = &self.executable {
+                if let RunOutcome::Exited {
+                    code: 0, stdout, ..
+                } = SystemRunner::default().run(
+                    executable,
+                    &["--version".into()],
+                    &[],
+                    std::time::Duration::from_secs(3),
+                ) {
+                    return !predates_exec_form(&String::from_utf8_lossy(&stdout));
+                }
+            }
+            // Desktop and SDK clients may be outside the configured CLI path.
+            true
+        }
+        #[cfg(not(windows))]
+        false
     }
 
     /// The hook as Claude Code runs it; with `exec` (Windows) in exec form
@@ -493,7 +542,12 @@ impl ClaudeSessionHookSettings {
             .any(|path| self.file_has_hook(path))
     }
 
-    fn install_into(&self, path: &Path, object: &mut Map<String, Value>) -> Result<(), String> {
+    fn install_into(
+        &self,
+        path: &Path,
+        object: &mut Map<String, Value>,
+        exec: bool,
+    ) -> Result<(), String> {
         let hooks = object.entry("hooks").or_insert_with(|| json!({}));
         let Some(hooks) = hooks.as_object_mut() else {
             return Err(Self::fail(
@@ -522,7 +576,7 @@ impl ClaudeSessionHookSettings {
             let Some(groups) = list.as_array_mut() else {
                 continue;
             };
-            let entry = self.entry(event);
+            let entry = self.entry_in(event, exec);
             let current = groups.contains(&entry) && self.our_commands(groups, event).len() == 1;
             if !current {
                 self.take_out(groups, event);
@@ -597,6 +651,7 @@ impl ClaudeSessionHookSettings {
         install: &std::collections::HashSet<PathBuf>,
         targets: Vec<PathBuf>,
         added_before: &permissions::Added,
+        exec: bool,
     ) -> Result<(Vec<(PathBuf, Value)>, permissions::Added), String> {
         let rules = self.rules();
         let mut added = added_before.clone();
@@ -610,7 +665,7 @@ impl ClaudeSessionHookSettings {
             };
             let before = Value::Object(object.clone());
             if enable && shared {
-                self.install_into(&path, &mut object)?;
+                self.install_into(&path, &mut object, exec)?;
                 if self.permissions.is_some() {
                     let owned = permissions::add(&mut object, &rules, added_before.of(&path))
                         .map_err(|why| Self::fail(&path, why))?;
@@ -630,12 +685,13 @@ impl ClaudeSessionHookSettings {
     }
 
     fn edit(&self, enable: bool) -> Result<(), String> {
+        let exec = enable && self.use_exec_form();
         let _edit = claude_settings_edit_lock();
         let install: std::collections::HashSet<PathBuf> =
             self.install_targets().into_iter().collect();
         let targets = self.edit_targets(enable, &install)?;
         let added_before = self.added();
-        let (planned, added) = self.plan_edit(enable, &install, targets, &added_before)?;
+        let (planned, added) = self.plan_edit(enable, &install, targets, &added_before, exec)?;
         // While the files are written, the record names every rule that may
         // be in them, so none Agent Relay added is ever left unrecorded.
         if added != added_before {
@@ -1507,6 +1563,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn exec_form_hooks_preserve_other_programs_arguments_on_refresh() {
+        let root = tempfile::tempdir().unwrap();
+        let user_hook = json!({"hooks": [{
+            "type": "command",
+            "command": "python.exe",
+            "args": ["audit.py", "--label", "review claude-session-hook"],
+        }]});
+        let settings = settings(root.path());
+        let mut value = json!({"hooks": {"SessionStart": [user_hook.clone()]}});
+        let path = root.path().join("settings.json");
+        settings
+            .install_into(&path, value.as_object_mut().unwrap(), false)
+            .unwrap();
+        assert_eq!(
+            value["hooks"]["SessionStart"][1],
+            settings.entry_in(Event::Start, false)
+        );
+        settings
+            .install_into(&path, value.as_object_mut().unwrap(), true)
+            .unwrap();
+        assert_eq!(
+            value["hooks"]["SessionStart"],
+            json!([user_hook, settings.entry_in(Event::Start, true)])
+        );
+    }
+
+    #[test]
+    fn exec_form_version_check_preserves_known_older_clients() {
+        assert!(predates_exec_form("2.1.138 (Claude Code)\r\n"));
+        assert!(predates_exec_form("2.0.200 (Claude Code)"));
+        assert!(!predates_exec_form("2.1.139 (Claude Code)"));
+        assert!(!predates_exec_form("2.2.1 (Claude Code)"));
+        assert!(!predates_exec_form(""));
+    }
+
     // Review on question escalation (finding 4b): the Claude path needs a
     // PreToolUse hook for AskUserQuestion, installed with the SessionStart
     // hook, with the same build marker, and removed with it, leaving the
@@ -1624,9 +1716,11 @@ mod tests {
                 Path::new(socket),
             );
             assert_eq!(hooks.question_command(), expected);
-            assert!(hooks.is_ours(&expected, Event::Question));
-            assert!(!hooks.is_ours(&expected, Event::Start));
-            assert!(!hooks.is_ours("/p/probe claude-question-hook", Event::Question));
+            let entry = json!({"command": expected});
+            assert!(hooks.owned_command(&entry, Event::Question).is_some());
+            assert!(hooks.owned_command(&entry, Event::Start).is_none());
+            let production = json!({"command": "/p/probe claude-question-hook"});
+            assert!(hooks.owned_command(&production, Event::Question).is_none());
         }
     }
 
