@@ -560,11 +560,15 @@ fn parse_http_response(raw: &[u8]) -> Option<HttpResponse> {
             if size == 0 {
                 break;
             }
-            if rest.len() < size + 2 || &rest[size..size + 2] != b"\r\n" {
+            let next = size.checked_add(2)?;
+            if body.len().saturating_add(size) > MAX_BODY
+                || rest.len() < next
+                || &rest[size..next] != b"\r\n"
+            {
                 return None;
             }
             body.extend_from_slice(&rest[..size]);
-            rest = &rest[size + 2..];
+            rest = &rest[next..];
         }
         body
     } else if let Some(length) = length {
@@ -2196,6 +2200,18 @@ mod tests {
             parse_http_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nabc"),
             None
         );
+    }
+
+    #[test]
+    fn chunked_response_rejects_overflowing_chunk_size_without_panicking() {
+        let max_hex = format!("{:x}", usize::MAX);
+        let max_minus_one_hex = format!("{:x}", usize::MAX - 1);
+        for size in [max_hex, max_minus_one_hex] {
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{size}\r\nabc\r\n0\r\n\r\n"
+            );
+            assert_eq!(parse_http_response(raw.as_bytes()), None);
+        }
     }
 
     #[test]
