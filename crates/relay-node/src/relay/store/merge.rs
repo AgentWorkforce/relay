@@ -517,14 +517,22 @@ impl Store {
             // Matched by name and origin, not key: one workspace can have
             // several keys, and deleting a kept agent through another of them
             // would take it offline.
-            let live: HashSet<(String, String)> = self
-                .credentials()
-                .into_iter()
-                .map(|(r, _)| (r.name, r.base_url))
+            let credentials = self.credentials();
+            let live: HashSet<_> = credentials
+                .iter()
+                .map(|(r, _)| (&r.name, &r.base_url))
+                .collect();
+            let live_ids: HashSet<_> = credentials
+                .iter()
+                .map(|(r, _)| (&r.agent_id, &r.base_url))
                 .collect();
             list.retain(|c| {
                 c.kind != CleanupKind::Agent
-                    || !live.contains(&(c.name.clone(), c.base_url.clone()))
+                    || match c.agent_id.as_ref() {
+                        // A stale same-name row does not hold the new agent's token.
+                        Some(id) => !live_ids.contains(&(id, &c.base_url)),
+                        None => !live.contains(&(&c.name, &c.base_url)),
+                    }
             });
             self.pending_cleanups = (!list.is_empty()).then_some(list);
         }

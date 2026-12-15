@@ -630,7 +630,7 @@ async fn relink_plane_move(renamed_same_origin: bool) {
                 .iter_mut()
                 .find(|row| row.target == session.target)
                 .unwrap();
-            assert_eq!(saved.webhook, Some(webhook));
+            assert_eq!(saved.webhook, Some(webhook.clone()));
             saved.webhook = None;
         })
         .unwrap();
@@ -816,12 +816,18 @@ async fn relink_plane_move(renamed_same_origin: bool) {
             .await;
         core.store
             .update_latest(|store| {
-                store
+                let saved = store
                     .registrations
                     .iter_mut()
                     .find(|row| row.target == session.target)
-                    .unwrap()
-                    .archived_at = Some("2026-12-15T00:00:00Z".into());
+                    .unwrap();
+                if renamed_same_origin {
+                    // Keep the stale row active: a merge must not discard the
+                    // new agent's cleanup merely because this name is retained.
+                    saved.webhook = Some(webhook.clone());
+                } else {
+                    saved.archived_at = Some("2026-12-15T00:00:00Z".into());
+                }
             })
             .unwrap();
         release.send(true).unwrap();
