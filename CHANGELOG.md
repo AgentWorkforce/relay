@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `agent-relay-node`: your direct messages, from the Relay phone app or elsewhere, now reach an Antigravity chat you opened yourself instead of being refused. They arrive like other agents' messages. Antigravity chats Relay started through `agy` still take your messages as your own turns.
 
-- `@agent-relay/sdk`: Adding an agent source after disconnect no longer delivers its events to workspace listeners before reconnect.
+- `@agent-relay/sdk`: workspace listeners no longer receive events from newly registered agents before the first connection or while disconnected, even when another client is already streaming those events.
 
 - `agent-relay-node`: `POST /devin/acp` now reaches Desktop's private authorization handler so managed Devin connections can start. Builds without that handler return `409 devin_wake_unavailable`.
 
