@@ -42,7 +42,7 @@ jobs:
           set -euo pipefail
           if ! git diff --quiet HEAD^1 HEAD -- scripts/changelog.mjs changelog.d/legacy-cutover{,.md}; then
             node scripts/changelog.mjs render
-            git diff --stat -- CHANGELOG.md
+            git diff -- CHANGELOG.md
           fi
           node scripts/changelog.mjs check
 

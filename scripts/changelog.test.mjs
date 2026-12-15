@@ -94,6 +94,46 @@ test('restore the pending and released notes at cutover without duplicating PR t
   assert.equal(read('CHANGELOG.md'), header + recoveredPending + recoveredRelease + history);
 });
 
+test('preserve numbered notes if a release was tagged before the recovery', (t) => {
+  const { put, read, json, command } = fixture(t);
+  const recoveredPending = '## [Unreleased]\n\n### Fixed\n\n- Recovered pending fix\n\n';
+  const row = entry(41);
+  const olderHeading = '## [1.1.0] - 2026-12-11';
+  const olderSection =
+    olderHeading +
+    '\n\n### Added\n\n- Existing pending note\n\n### Fixed\n\n' +
+    '- fix(cli): Preserve message 41 (#41, relay-bot&#91;bot&#93;, 2026-12-10)\n\n';
+  const newerHeading = '## [1.2.0] - 2026-12-12';
+  put('changelog.d/legacy-cutover.md', recoveredPending.slice(0, -1));
+  put('changelog.d/legacy-cutover', '0'.repeat(40) + '\n41\n');
+  json('changelog.d/pr-2026-12-10-41.json', row);
+  json('changelog.d/release-1.1.0.json', {
+    version: '1.1.0',
+    startedAt: '2026-12-11T00:00:00Z',
+    source: row.mergeCommit,
+    pullRequests: [row],
+  });
+  command(['render']);
+  assert.equal(read('CHANGELOG.md'), header + recoveredPending + olderSection + history);
+
+  json('changelog.d/release-1.2.0.json', {
+    version: '1.2.0',
+    startedAt: '2026-12-12T00:00:00Z',
+    source: row.mergeCommit,
+    legacySnapshot: 'cutover',
+    pullRequests: [],
+  });
+  command(['render']);
+  assert.equal(
+    read('CHANGELOG.md'),
+    header +
+      '## [Unreleased]\n\n' +
+      recoveredPending.replace('## [Unreleased]', newerHeading) +
+      olderSection +
+      history
+  );
+});
+
 test('recover a missing merge and retry release replay after a concurrent push', (t) => {
   const { cwd, put, read, json, command } = fixture(t);
   const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();

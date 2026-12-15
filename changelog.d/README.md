@@ -23,8 +23,9 @@ the last commit before PR #2403 merged. The companion `legacy-cutover`
 file lists the last legacy release commit on its first line and the PR
 numbers covered by the frozen notes on its second line. Their merge
 records remain in the archive, and the notes appear once in the rendered
-changelog. The existing pending text goes into the first stable CLI release after
-migration. A new stable `all` or `main` publish requires a source commit
+changelog. The recovered pending text goes into the first stable CLI release
+after the recovery. Releases tagged with the original snapshot keep their
+original numbered notes. A new stable `all` or `main` publish requires a source commit
 already on `main` with the latest finalized release records. It adds a
 `release-VERSION.json` record with the PR metadata used to render that
 release. The workflow can recover a PR whose changelog job is pending. The
