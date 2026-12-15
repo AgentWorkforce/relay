@@ -667,6 +667,16 @@ question retrieval to that identity. The socket accepts no owner selection
 or caller credential. These requests require Cloud's owner-question
 endpoints for the workspace or the room issuer.
 
+Copilot can also reach that inbox through its verified native `ask_user`
+hook. The hook recognizes explicit `ask_owner_question` and
+`get_owner_question` requests and returns the inbox result in the tool
+response. Ordinary Copilot questions continue through the existing
+question handler. Confined OpenCode spawns get the two inbox tools through
+the managed Agent Relay plugin. The plugin takes the session ID from
+OpenCode's tool context and runs the fixed-route probe outside the agent's
+shell tools. The socket still verifies the child process and its managed
+session.
+
 When Relaycast finds no agent for a direct send's recipient (`agent_not_found`
 or `address_not_found`), the core reads the workspace roster, idle agents
 included (the socket's cached `GET /agents?include_idle=1` read for a session;

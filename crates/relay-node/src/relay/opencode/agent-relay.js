@@ -15,8 +15,11 @@
 //   POST /session/<id>/prompt_async   (one text part, a msg_relay_ id)
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
+import { execFile } from "node:child_process";
+import { pathToFileURL } from "node:url";
 
 const RUNTIME = __RUNTIME__;
 const VERSION = __VERSION__;
@@ -135,6 +138,86 @@ async function tagV1(input, output) {
 function tagV2(event) {
   const id = event?.env?.OPENCODE_SESSION_ID;
   if (typeof id === "string" && SESSION.test(id)) event.env.AGENT_RELAY_OPENCODE_SESSION = id;
+}
+
+function ownerTools() {
+  const probe = process.env.AGENT_RELAY_OPENCODE_OWNER_PROBE ?? "";
+  const socket = process.env.AGENT_RELAY_OPENCODE_OWNER_SOCKET ?? "";
+  if (!path.isAbsolute(probe) || !path.isAbsolute(socket)) return [];
+  const run = (command, args, sessionID, question) => {
+    if (!SESSION.test(sessionID ?? "")) throw new Error("Agent Relay could not identify this OpenCode session.");
+    // The session id comes from OpenCode's execution context. The probe
+    // verifies the child process, its managed parent and that exact session.
+    return new Promise((resolve, reject) => {
+      const child = execFile(probe, [command, "--socket", socket, ...args], {
+        env: { ...process.env, AGENT_RELAY_OPENCODE_SESSION: sessionID },
+        maxBuffer: 64 * 1024,
+        timeout: 20_000,
+      }, (error, stdout, stderr) => {
+        if (error) {
+          let message;
+          try { message = JSON.parse(stdout).error?.message; } catch {}
+          reject(new Error(message || stderr.trim() || "Agent Relay could not confirm the owner inbox response."));
+        } else {
+          resolve(stdout.trim());
+        }
+      });
+      child.stdin.on("error", () => {});
+      child.stdin.end(question);
+    });
+  };
+  return [
+    {
+      name: "ask_owner_question",
+      description: "Raise a blocker immediately in the owner's Agent Relay inbox.",
+      properties: {
+        question: { type: "string" },
+        severity: { type: "string", enum: ["urgent", "blocking"] },
+        idempotency_key: { type: "string", description: "Reuse the key when retrying this question." },
+      },
+      execute: (input, context) => run("ask-owner-question", [
+        "--severity", input.severity, "--idempotency-key", input.idempotency_key,
+      ], context.sessionID, input.question),
+    },
+    {
+      name: "get_owner_question",
+      description: "Check an owner question raised by this OpenCode session.",
+      properties: { request_id: { type: "string" } },
+      execute: (input, context) => run("get-owner-question", [input.request_id], context.sessionID),
+    },
+  ];
+}
+
+async function ownerToolsV1() {
+  const tools = ownerTools();
+  if (!tools.length) return {};
+  // OpenCode installs its V1 plugin SDK beside its global config. Resolve it
+  // there because Relay's private spawn plugin lives outside that directory.
+  const xdg = process.env.XDG_CONFIG_HOME ?? "";
+  const config = path.isAbsolute(xdg) ? xdg : path.join(os.homedir(), ".config");
+  const sdk = path.join(config, "opencode", "node_modules", "@opencode-ai", "plugin");
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(sdk, "package.json"), "utf8"));
+    const exported = manifest.exports?.["./tool"] ?? manifest.exports?.["."];
+    const relative = typeof exported === "string" ? exported : exported?.import;
+    if (typeof relative !== "string") return {};
+    const entry = path.resolve(sdk, relative);
+    if (!entry.startsWith(sdk + path.sep)) return {};
+    const { tool } = await import(pathToFileURL(entry).href);
+    return Object.fromEntries(tools.map(({ name, description, properties, execute }) => [
+      name,
+      tool({
+        description,
+        args: Object.fromEntries(Object.entries(properties).map(([key, schema]) => [
+          key,
+          schema.enum ? tool.schema.enum(schema.enum) : tool.schema.string(),
+        ])),
+        execute,
+      }),
+    ]));
+  } catch {
+    return {};
+  }
 }
 
 function errorStatus(error) {
@@ -489,7 +572,7 @@ const AgentRelay = async ({ client, directory }) => {
   if (!release) return {};
   const tagging = { "shell.env": tagV1 };
   if (process.env.AGENT_RELAY_MANAGED_SESSION_MARKER) {
-    return {...tagging, dispose: managedTagging(release)};
+    return {...tagging, tool: await ownerToolsV1(), dispose: managedTagging(release)};
   }
   if (!client?._client?.getConfig) return tagging;
   const runtime = await serve({ api: v1Adapter(client), directory, release });
@@ -529,7 +612,21 @@ async function setupV2(context) {
   }
   if (process.env.AGENT_RELAY_MANAGED_SESSION_MARKER) {
     const dispose = managedTagging(release);
-    return async () => { await shell.dispose(); dispose(); };
+    const tools = ownerTools();
+    let registration;
+    try {
+      if (tools.length) registration = await context.tool.transform((editor) => {
+        for (const { name, description, properties, execute } of tools) {
+          editor.add({
+            name,
+            description,
+            input: { type: "object", properties, required: Object.keys(properties), additionalProperties: false },
+            execute: async (input, call) => ({ content: await execute(input, call) }),
+          });
+        }
+      });
+    } catch {}
+    return async () => { await registration?.dispose(); await shell.dispose(); dispose(); };
   }
   const statuses = new Map();
   const pendingPrompts = new Map();

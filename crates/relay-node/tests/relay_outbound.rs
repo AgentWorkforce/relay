@@ -10,6 +10,67 @@ mod support {
 include!("support/outbound_harness.rs");
 
 #[tokio::test]
+async fn copilot_owner_questions_ride_the_verified_native_question_hook() {
+    let cloud = Arc::new(support::bridge::FakeCloud::new("test-owner"));
+    let h = Harness::start_inner(true, false, true, false, Some(cloud.clone())).await;
+    let sid = "1069773c-0824-4fad-b7f9-d3dc3c4ed149";
+    let chat = session(SessionKind::Copilot, sid, "/fixture/copilot-vscode");
+    h.sessions.0.lock().unwrap().push(chat.clone());
+    h.sessions.call_from(4500, chat.clone());
+    h.core
+        .register_session(&chat, Some("copilot-owner-test"), None, false)
+        .await
+        .unwrap();
+    let path = "/workspaces/50587328-441d-4acb-b8f3-dbe1b3c5de99/messaging/owner-questions";
+    cloud.answer(
+        "POST",
+        path,
+        Ok(json!({"request_id":"huq_copilot1","status":"pending"})),
+    );
+    let make = |question: &str| {
+        json!({
+            "sessionId":sid, "relayEvent":"before", "toolName":"ask_user",
+            "toolArgs":{"question":question},
+        })
+    };
+    let ask = make(
+        r#"ask_owner_question {"question":"Which scope?","severity":"urgent","idempotency_key":"scope"}"#,
+    );
+    assert_eq!(
+        code(h.call(OUTSIDE, "POST", "/copilot/hook", ask.clone()).await).0,
+        403
+    );
+    let reply = h.call(4500, "POST", "/copilot/hook", ask).await.unwrap();
+    assert_eq!(reply["permissionDecision"], "deny");
+    assert!(reply["permissionDecisionReason"]
+        .as_str()
+        .unwrap()
+        .contains("huq_copilot1"));
+    let read = make(r#"get_owner_question {"request_id":"huq_copilot1"}"#);
+    let reply = h.call(4500, "POST", "/copilot/hook", read).await.unwrap();
+    assert!(reply["permissionDecisionReason"]
+        .as_str()
+        .unwrap()
+        .contains("pending"));
+    let calls: Vec<_> = cloud
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(_, called, body)| (called == path).then(|| body.clone().unwrap()))
+        .collect();
+    let copilot = h.fake.agent("copilot-owner-test").unwrap();
+    assert_eq!(
+        calls,
+        vec![
+            json!({"agent_id":copilot.id,"agent_token":copilot.token,"question":"Which scope?","severity":"urgent","idempotency_key":"scope"}),
+            json!({"agent_id":copilot.id,"agent_token":copilot.token,"request_id":"huq_copilot1"}),
+        ]
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn socket_owner_questions_use_the_calling_registration_and_private_cloud_inbox() {
     let cloud = Arc::new(support::bridge::FakeCloud::new("test-owner"));
     let h = Harness::start_inner(true, false, true, false, Some(cloud.clone())).await;
@@ -6448,8 +6509,9 @@ async fn copilot_verified_hook_gets_late_identity_once_and_only_core_registratio
         if declared_mcp == hosted_mcp::SERVER_NAME {
             assert!(context.contains(hosted_mcp::OWNER_RULE));
         } else {
-            assert!(context.contains("ask_owner_question through this session's socket"));
-            assert!(context.contains("ask-owner-question --socket"));
+            assert!(context.contains("Copilot's ask_user tool"));
+            assert!(context.contains("ask_owner_question"));
+            assert!(!context.contains("--socket"));
         }
         h.sessions
             .10
@@ -6472,7 +6534,7 @@ async fn copilot_verified_hook_gets_late_identity_once_and_only_core_registratio
         .unwrap()["additionalContext"]
         .as_str()
         .unwrap()
-        .contains("ask-owner-question --socket"));
+        .contains("Copilot's ask_user tool"));
     body["relayEvent"] = json!("invalid");
     assert_eq!(
         code(h.call(4500, "POST", "/copilot/hook", body.clone()).await).0,

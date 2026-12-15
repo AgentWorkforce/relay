@@ -68,7 +68,7 @@ pub const DESCRIPTOR: Descriptor = Descriptor {
     id: ID,
     label: "OpenCode",
     full_access: Some(FullAccess {
-        detail: "Spawned OpenCode runs with every permission set to allow. Off lets it read and edit files in its folder and refuses everything else, shell commands included.",
+        detail: "Spawned OpenCode runs with every permission set to allow. Off allows file work in its folder and questions in the owner's Agent Relay inbox.",
         default: true,
     }),
     billing: true,
@@ -99,9 +99,9 @@ const CONFINED: [&str; 7] = [
 /// A spawned session's permission rules (`POST /session`'s `permission`).
 /// OpenCode applies the last rule that matches and a session's rules after
 /// the person's configuration, so these decide. None asks: with full access
-/// everything is allowed; without, what `CONFINED` names is and the rest is
-/// refused, environment files included as OpenCode's own defaults guard
-/// them. Its question tool waits for the person, so it is never offered.
+/// everything is allowed; without, file work and the two bounded Agent
+/// Relay inbox tools are allowed. OpenCode's own question tool waits for
+/// the person, so it is never offered.
 pub fn permission_rules(full_access: bool) -> Value {
     let rule = |permission: &str, pattern: &str, action: &str| json!({"permission": permission, "pattern": pattern, "action": action});
     let mut rules = if full_access {
@@ -117,6 +117,8 @@ pub fn permission_rules(full_access: bool) -> Value {
             rule("read", "*.env", "deny"),
             rule("read", "*.env.*", "deny"),
             rule("read", "*.env.example", "allow"),
+            rule("ask_owner_question", "*", "allow"),
+            rule("get_owner_question", "*", "allow"),
         ]);
         rules
     };
@@ -201,6 +203,7 @@ impl OpenCodeAdapter {
                 logs: cx.spawn_logs(),
                 journal: managed.journal("opencode"),
                 opencode: opencode.clone(),
+                owner_socket: cx.opencode_owner_socket.clone(),
             }),
             managed,
             table: cx.table.clone(),
@@ -437,6 +440,7 @@ mod windows_tests {
             environment: None,
             systemd_run: None,
             antigravity: None,
+            opencode_owner_socket: None,
         };
         let adapter = OpenCodeAdapter::new(&cx);
         let sentence = "OpenCode is not available on Windows.".to_string();

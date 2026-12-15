@@ -182,6 +182,8 @@ pub struct HarnessContext {
     /// none; the core's own context does): a spawned `agy` then writes each
     /// message to its input without claiming it from the hooks first.
     pub antigravity: Option<crate::relay::antigravity::AntigravityConfig>,
+    /// The core's session socket for OpenCode's managed owner-inbox tools.
+    pub opencode_owner_socket: Option<PathBuf>,
 }
 
 impl HarnessContext {
@@ -202,6 +204,7 @@ impl HarnessContext {
             environment: None,
             systemd_run: crate::relay::spawn::launch::systemd_run(&lookup, &|path| path.exists()),
             antigravity: None,
+            opencode_owner_socket: None,
         }
     }
 

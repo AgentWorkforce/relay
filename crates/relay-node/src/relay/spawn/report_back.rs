@@ -55,6 +55,8 @@ pub struct ReportBack {
     pub final_answer: bool,
     /// Whether the recipient needs Codex's macOS tool-shell guidance.
     pub codex: bool,
+    /// A confined OpenCode session reaches the inbox through plugin tools.
+    pub opencode_owner_tools: bool,
 }
 
 impl ReportBack {
@@ -73,6 +75,7 @@ impl ReportBack {
         let runs_commands = full_access || harness != crate::relay::harness::opencode::ID;
         ReportBack {
             requester,
+            opencode_owner_tools: !runs_commands && socket.is_some(),
             socket: socket.filter(|_| runs_commands),
             probe,
             message_ref: MessageRef::of(message_id),
@@ -98,6 +101,10 @@ impl ReportBack {
     /// Access to the owner inbox is independent of the spawn requester.
     pub(super) fn owner_rule(&self) -> String {
         use crate::relay::hosted_mcp;
+        if self.opencode_owner_tools {
+            return "Raise blockers immediately through your owner's Agent Relay inbox. Use the +                    ask_owner_question tool with severity \"urgent\" or \"blocking\" and a unique +                    idempotency key. Reuse the key on retry. Keep the returned ID and use +                    get_owner_question to check the answer. Report any tool error to whoever +                    assigned the work."
+                .into();
+        }
         let probe = self
             .probe
             .clone()
@@ -495,6 +502,7 @@ mod tests {
             message_ref: "0123456789ab".into(),
             final_answer: true,
             codex: false,
+            opencode_owner_tools: false,
         }
     }
 
@@ -608,6 +616,10 @@ mod tests {
             false,
         );
         assert_eq!(confined.lines(), None);
+        let rule = confined.owner_rule();
+        assert!(rule.contains("ask_owner_question tool"));
+        assert!(rule.contains("get_owner_question"));
+        assert!(!rule.contains("--socket"));
         let open = ReportBack::new(
             opencode::ID,
             "spawn-inv_1",
@@ -794,6 +806,7 @@ mod tests {
             message_ref: MessageRef::of("spawn-inv_1"),
             final_answer: true,
             codex: false,
+            opencode_owner_tools: false,
         };
         let text =
             crate::relay::spawn::first_text("w1", "w1@mac-desktop", "Write the README", &report);

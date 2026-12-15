@@ -100,6 +100,31 @@ impl Outbound {
                 if fields.get("toolName").and_then(Value::as_str)
                     == Some(crate::relay::copilot::QUESTION_TOOL) =>
             {
+                if let Some(result) = fields
+                    .get("toolArgs")
+                    .and_then(|arguments| arguments["question"].as_str())
+                    .and_then(super::super::owner_question::copilot_input)
+                {
+                    // An explicit owner-inbox call never opens Copilot's
+                    // question dialog, including when the inbox is unavailable.
+                    let reason = if !question_time_left(arrived.elapsed()) {
+                        "Agent Relay had no time to reach the owner inbox. Retry with the same key."
+                            .into()
+                    } else {
+                        match result {
+                            Ok(arguments) => match tokio::time::timeout(
+                                crate::relay::question::ROUTE_LIMIT,
+                                self.copilot_owner_question(&target, arguments),
+                            ).await {
+                                Ok(Ok(question)) => format!("Agent Relay owner inbox: {question}"),
+                                Ok(Err(error)) => error.message,
+                                Err(_) => "Agent Relay could not confirm the owner inbox response. Retry with the same key.".into(),
+                            },
+                            Err(error) => error.message,
+                        }
+                    };
+                    return Ok(copilot_question_answer(Some(&reason)));
+                }
                 // The native proof above took part of the time Copilot
                 // waits for this hook: a question that might not be sent
                 // before Copilot gives up is not sent at all.
@@ -206,23 +231,28 @@ impl Outbound {
             return answer;
         };
         let access = self.core.relay_mcp_access(target);
-        let socket_owner_rule = || {
-            let socket = self.core.plugins.relay_send.as_ref()?.serving.get()?;
-            let probe = super::super::fetch::probe_executable();
-            hosted_mcp::socket_owner_rule(&socket, probe.as_deref(), false)
-        };
-        let owner_rule = match (access, socket_owner_rule()) {
-            (McpAccess::Declared, _) => hosted_mcp::OWNER_RULE.into(),
-            (McpAccess::SocketOnly, Some(rule)) => rule,
-            (McpAccess::Unknown, Some(rule)) => format!(
-                "{} If the hosted owner tools are absent, use the session socket. {rule}",
+        let copilot_owner_rule = concat!(
+            "Raise blockers immediately through your owner's Agent Relay inbox. ",
+            "Use Copilot's ask_user tool with its question field set to ",
+            "`ask_owner_question {\"question\":\"your blocker\",\"severity\":\"blocking\",\"idempotency_key\":\"your-unique-key\"}`. ",
+            "Use severity \"urgent\" or \"blocking\" and reuse your key on retry. Read the result in the tool response. ",
+            "Keep the returned ID and check it with ask_user using `get_owner_question {\"request_id\":\"your request ID\"}`. ",
+            "If the inbox is unavailable, report the error to whoever assigned the work."
+        );
+        let owner_rule = match access {
+            McpAccess::Declared => format!(
+                "{} If the hosted owner tools are absent, use the verified Copilot hook. {copilot_owner_rule}",
+                hosted_mcp::OWNER_RULE
+            ),
+            McpAccess::SocketOnly => copilot_owner_rule.into(),
+            McpAccess::Unknown => format!(
+                "{} If hosted owner tools are absent, use the verified Copilot hook. {copilot_owner_rule}",
                 hosted_mcp::OWNER_RULE_IF_AVAILABLE
             ),
-            (_, None) => hosted_mcp::OWNER_RULE_IF_AVAILABLE.into(),
         };
         let key = format!("{binding}:{address}:{link}:{name}:{access:?}");
         let messaging = if access == McpAccess::SocketOnly {
-            "Use the Agent Relay session socket as this chat.".to_owned()
+            "Use Copilot's Agent Relay owner inbox instructions below.".to_owned()
         } else {
             format!(
                 "Use the agent-relay MCP tools for messaging. First call join_relay with \

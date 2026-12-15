@@ -4,6 +4,8 @@
 use super::{Outbound, OutboundError, Request};
 use crate::relay::cloud_session::CloudError;
 use crate::relay::session_cli::{owner_question_id, owner_question_key};
+use crate::relay::store::{Registration, Target};
+use crate::relay::workspace::Secret;
 use serde_json::{json, Value};
 
 fn invalid(message: &str) -> OutboundError {
@@ -18,22 +20,11 @@ fn input(request: &Request) -> Result<Value, OutboundError> {
             } else {
                 (second, first)
             };
-            if severity.0 != "severity" || !matches!(severity.1.as_str(), "urgent" | "blocking") {
-                return Err(invalid("Set severity to urgent or blocking."));
+            if severity.0 != "severity" || key.0 != "idempotency_key" {
+                return Err(invalid("Supply severity and idempotency_key."));
             }
-            if key.0 != "idempotency_key" || !owner_question_key(&key.1) {
-                return Err(invalid("Use a stable idempotency_key of 1–128 characters."));
-            }
-            let question = std::str::from_utf8(&request.body)
-                .map(str::trim)
-                .ok()
-                .filter(|text| {
-                    !text.is_empty() && text.encode_utf16().count() <= 4000 && !text.contains('\0')
-                })
-                .ok_or_else(|| {
-                    invalid("Send a question of 1–4000 characters as the request body.")
-                })?;
-            Ok(json!({"question": question, "severity": severity.1, "idempotency_key": key.1}))
+            let question = std::str::from_utf8(&request.body).unwrap_or_default();
+            ask_input(question, &severity.1, &key.1)
         }
         ("GET", [(field, request_id)])
             if field == "request_id"
@@ -46,6 +37,54 @@ fn input(request: &Request) -> Result<Value, OutboundError> {
             "Submit question text with severity and idempotency_key, or read by request_id.",
         )),
     }
+}
+
+fn ask_input(question: &str, severity: &str, key: &str) -> Result<Value, OutboundError> {
+    if !matches!(severity, "urgent" | "blocking") {
+        return Err(invalid("Set severity to urgent or blocking."));
+    }
+    if !owner_question_key(key) {
+        return Err(invalid("Use a stable idempotency_key of 1–128 characters."));
+    }
+    let question = question.trim();
+    if question.is_empty() || question.encode_utf16().count() > 4000 || question.contains('\0') {
+        return Err(invalid("Send a question of 1–4000 characters."));
+    }
+    Ok(json!({"question": question, "severity": severity, "idempotency_key": key}))
+}
+
+/// Calls through Copilot's authenticated question hook use the tool's name
+/// followed by a JSON object in the built-in ask_user's question field.
+pub(super) fn copilot_input(question: &str) -> Option<Result<Value, OutboundError>> {
+    let (tool, args) = question.split_once(' ')?;
+    if !matches!(tool, "ask_owner_question" | "get_owner_question") {
+        return None;
+    }
+    Some((|| {
+        let value: Value = serde_json::from_str(args)
+            .map_err(|_| invalid("Send the owner question arguments as a JSON object."))?;
+        let args = value
+            .as_object()
+            .ok_or_else(|| invalid("Use a JSON object."))?;
+        if tool == "ask_owner_question" && args.len() == 3 {
+            return ask_input(
+                value["question"].as_str().unwrap_or_default(),
+                value["severity"].as_str().unwrap_or_default(),
+                value["idempotency_key"].as_str().unwrap_or_default(),
+            );
+        }
+        if tool == "get_owner_question" && args.len() == 1 {
+            if let Some(id) = value["request_id"]
+                .as_str()
+                .filter(|id| owner_question_id(id))
+            {
+                return Ok(json!({"request_id": id}));
+            }
+        }
+        Err(invalid(
+            "Supply question, severity and idempotency_key, or read by request_id.",
+        ))
+    })())
 }
 
 fn response(value: Value, expected_id: Option<&str>) -> Result<Value, OutboundError> {
@@ -102,7 +141,7 @@ impl Outbound {
         request: &Request,
         connect: bool,
     ) -> Result<Value, OutboundError> {
-        let mut body = input(request)?;
+        let body = input(request)?;
         let expected_id = body["request_id"].as_str().map(str::to_owned);
         let value = if connect {
             let (caller, room) = self.connect_session(pid, uid).await?;
@@ -118,29 +157,73 @@ impl Outbound {
             })??
         } else {
             let (caller, registration, token) = self.authorize(pid, uid).await?;
-            if registration.target != caller.target || registration.missing_since.is_some() {
+            if registration.target != caller.target {
                 return Err(OutboundError::not_registered());
             }
-            self.admit(&caller.target.key())?;
-            let cloud = &self.core.plugins.cloud;
-            let account = cloud
-                .account()
-                .ok_or_else(|| cloud_error(CloudError::SignedOut))?;
-            let path = format!(
-                "/workspaces/{}/messaging/owner-questions",
-                super::query_encode(&account.workspace_id)
-            );
-            body["agent_id"] = json!(registration.agent_id);
-            body["agent_token"] = json!(token.expose());
-            let value = cloud
-                .request("POST", path, Some(body))
-                .await
-                .map_err(cloud_error)?;
-            if cloud.account().as_ref() != Some(&account) {
-                return Err(cloud_error(CloudError::Rejected));
-            }
-            value
+            return self
+                .workspace_owner_question(registration, token, body)
+                .await;
         };
+        response(value, expected_id.as_deref())
+    }
+
+    /// Called only after the Copilot hook proved the chat from its held
+    /// runtime and the account generation was checked.
+    pub(super) async fn copilot_owner_question(
+        &self,
+        target: &Target,
+        body: Value,
+    ) -> Result<Value, OutboundError> {
+        let workspace = self
+            .core
+            .workspace()
+            .ok_or_else(OutboundError::not_registered)?;
+        let (registration, token) = self
+            .core
+            .store
+            .read(|store| {
+                let current = store.registration_for(target)?;
+                store
+                    .credential_named(current.display_name())
+                    .filter(|(registered, _)| {
+                        registered.target == *target
+                            && registered.base_url == workspace.base_url
+                            && self.core.key_for(registered).as_ref() == Some(&workspace.key)
+                    })
+            })
+            .ok_or_else(OutboundError::not_registered)?;
+        self.workspace_owner_question(registration, token, body)
+            .await
+    }
+
+    async fn workspace_owner_question(
+        &self,
+        registration: Registration,
+        token: Secret,
+        mut body: Value,
+    ) -> Result<Value, OutboundError> {
+        if registration.missing_since.is_some() {
+            return Err(OutboundError::not_registered());
+        }
+        self.admit(&registration.target.key())?;
+        let cloud = &self.core.plugins.cloud;
+        let account = cloud
+            .account()
+            .ok_or_else(|| cloud_error(CloudError::SignedOut))?;
+        let path = format!(
+            "/workspaces/{}/messaging/owner-questions",
+            super::query_encode(&account.workspace_id)
+        );
+        let expected_id = body["request_id"].as_str().map(str::to_owned);
+        body["agent_id"] = json!(registration.agent_id);
+        body["agent_token"] = json!(token.expose());
+        let value = cloud
+            .request("POST", path, Some(body))
+            .await
+            .map_err(cloud_error)?;
+        if cloud.account().as_ref() != Some(&account) {
+            return Err(cloud_error(CloudError::Rejected));
+        }
         response(value, expected_id.as_deref())
     }
 }
