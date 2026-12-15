@@ -169,12 +169,13 @@ describe('fetchSkill', () => {
     await expect(fetchSkill('https://example.com/skill.md')).resolves.toBe('hello skill');
   });
 
-  it('throws a clear error on a non-2xx response', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => new Response('nope', { status: 404 }))
-    );
+  it('cancels a stalled error body and preserves the HTTP status even if cleanup fails', async () => {
+    const cancel = vi.fn().mockRejectedValue(new Error('cleanup failed'));
+    const response = new Response(new ReadableStream({ cancel }), { status: 404 });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response));
+
     await expect(fetchSkill('https://example.com/skill.md')).rejects.toThrow(/HTTP 404/);
+    expect(cancel).toHaveBeenCalledTimes(1);
   });
 
   it('throws when the skill body is empty', async () => {

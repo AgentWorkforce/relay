@@ -272,6 +272,8 @@ export async function fetchSkill(
     clearTimeout(timer);
   }
   if (!res.ok) {
+    // Release the unread stream without waiting on a stalled error response.
+    void res.body?.cancel().catch(() => undefined);
     throw new Error(`Failed to download skill from ${url} (HTTP ${res.status})`);
   }
   if (!text.trim()) {
