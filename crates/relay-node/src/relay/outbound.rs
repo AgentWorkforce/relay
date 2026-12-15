@@ -60,6 +60,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub mod channels;
 mod connect_send;
 mod delegation;
+pub(crate) use delegation::identity as delegation_identity;
 pub(crate) mod fetch;
 mod hints;
 mod hooks;
@@ -515,21 +516,25 @@ impl Outbound {
                 self.redeem_delegation_route(pid, uid, &request.query).await
             }
             ("POST", "/end") => {
-                // Check the socket's kernel caller before using the bridge's
-                // approval guard. The JSON body names the target and receipt.
-                self.authorize(pid, uid).await?;
+                // Keep the session proved by the kernel lookup. A second
+                // caller lookup could lose attribution and serve as person.
+                let (session, _, _) = self.authorize(pid, uid).await?;
+                self.admit(&session.target.key())?;
                 let fields = payload(request, Purpose::Json)?;
-                crate::relay::server::call_from(
-                    &self.core,
-                    &crate::relay::daemon::CallContext {
-                        peer_pid: Some(pid),
-                        connection_id: None,
-                    },
-                    "agents.end",
-                    Value::Object(fields),
+                let raw = Value::Object(fields);
+                let approved_id = crate::relay::person_guard::redeem_agent_end_for_session(
+                    &self.core, &session, &raw,
                 )
                 .await
-                .map_err(|error| OutboundError::new(403, "end_refused", error.message))
+                .map_err(|error| OutboundError::new(403, "end_refused", error.message))?;
+                let name = raw["name"].as_str().ok_or_else(|| {
+                    OutboundError::new(400, "invalid_end", "Name the agent to end.")
+                })?;
+                self.core
+                    .end_spawned_agent_if_id(name, Some(&approved_id))
+                    .await
+                    .map_err(|error| OutboundError::new(403, "end_refused", error.message))?;
+                Ok(json!({}))
             }
             ("POST", "/register") => self.register_route(pid, uid, request).await,
             ("POST", "/channels") => self.create_channel_route(pid, uid, request).await,

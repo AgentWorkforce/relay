@@ -325,7 +325,7 @@ impl SessionCommand {
     /// the server identifies the session from the kernel peer PID and UID.
     pub fn typed_body(&self) -> Result<Option<Vec<u8>>> {
         if let SessionCommand::End { name, approval_ref } = self {
-            if crate::relay::agents::normalize_name(name).as_deref() != Some(name.as_str())
+            if crate::relay::spawn::wire::valid_name(Some(name)).as_deref() != Some(name.as_str())
                 || !crate::relay::delegation::is_approval_id(approval_ref)
             {
                 return Err(refuse("Name one agent and a valid --approval-ref."));
@@ -840,6 +840,18 @@ mod tests {
         assert_eq!(
             command.typed_body().unwrap().unwrap(),
             br#"{"name":"other-agent","owner_approval":{"approval_ref":"apv_7Q2abcdEF"}}"#
+        );
+        let spawned_name = SessionCommand::End {
+            name: "review_worker".into(),
+            approval_ref: "apv_7Q2abcdEF".into(),
+        };
+        assert_eq!(spawned_name.request().unwrap().path, "/end");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &spawned_name.typed_body().unwrap().unwrap()
+            )
+            .unwrap()["name"],
+            "review_worker"
         );
         for name in ["", "@other-agent", "other agent", "../other"] {
             assert!(SessionCommand::End {

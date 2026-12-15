@@ -20,7 +20,7 @@ use crate::relay::daemon::{CallContext, Core};
 use crate::relay::delegation::{is_approval_id, Action, Redeemed};
 use crate::relay::outbound::caller_session;
 use crate::relay::protocol::{ErrorKind, RpcError};
-use crate::relay::sessions::CallerMiss;
+use crate::relay::sessions::{CallerMiss, DiscoveredSession};
 use serde_json::Value;
 
 /// What a person send's caller is to the guard.
@@ -148,6 +148,26 @@ pub async fn admit_agent_end(
         Err(CallerMiss::NotASession) => return Ok(None),
         Err(_) => return Err(refused()),
     };
+    redeem_agent_end_for_session(core, &session, raw)
+        .await
+        .map(Some)
+}
+
+/// Redeem after a caller was already identified from its peer process. The
+/// session socket uses its first, authorized lookup here, without repeating
+/// attribution and risking a person fallback if that lookup changes.
+pub async fn redeem_agent_end_for_session(
+    core: &Core,
+    session: &DiscoveredSession,
+    raw: &Value,
+) -> Result<String, RpcError> {
+    let refused = || {
+        RpcError::new(
+            ErrorKind::Refused,
+            "An agent session may call agents.end only with owner_approval.approval_ref \
+         redeemed for the exact destructive agents.end:<agent-id> action.",
+        )
+    };
     let approval = raw
         .get("owner_approval")
         .and_then(Value::as_object)
@@ -167,6 +187,9 @@ pub async fn admit_agent_end(
     let (identity, token) = core
         .agent_credential(&own_registration.name)
         .ok_or_else(refused)?;
+    let received_by = core.delegation_recipients.of(approval);
+    let (identity, token) =
+        crate::relay::outbound::delegation_identity(identity, token, &received_by);
     if identity.target != session.target {
         return Err(refused());
     }
@@ -179,7 +202,7 @@ pub async fn admit_agent_end(
         .redeem_delegation(&identity, &token, approval, &action)
         .await
     {
-        Redeemed::Ok { consumed: true, .. } => Ok(Some(ended.agent_id)),
+        Redeemed::Ok { consumed: true, .. } => Ok(ended.agent_id),
         _ => Err(refused()),
     }
 }
@@ -258,6 +281,7 @@ mod tests {
     struct Callers {
         sessions: HashMap<i32, DiscoveredSession>,
         asked: Mutex<Vec<i32>>,
+        vanish_after_first: bool,
     }
 
     impl SessionDirectory for Callers {
@@ -266,7 +290,12 @@ mod tests {
         }
 
         fn caller(&self, pid: i32) -> Result<DiscoveredSession, CallerMiss> {
-            self.asked.lock().unwrap().push(pid);
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(pid);
+            if self.vanish_after_first && asked.len() > 1 {
+                return Err(CallerMiss::NotASession);
+            }
+            drop(asked);
             if pid == UNREADABLE {
                 return Err(CallerMiss::Unreadable(UnreadableSessionFile {
                     path: "/tmp/sessions/4100.json".into(),
@@ -558,6 +587,103 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(changed.data.kind, ErrorKind::Refused);
+    }
+
+    #[tokio::test]
+    async fn approved_stop_redeems_as_the_alias_that_received_it() {
+        let home = tempfile::tempdir().unwrap();
+        let callers = Arc::new(Callers {
+            sessions: HashMap::from([(REGISTERED, session("registered-thread"))]),
+            ..Callers::default()
+        });
+        let cloud = Arc::new(RedeemCloud::default());
+        let core = core_with_cloud(home.path(), callers, cloud.clone());
+        core.store
+            .update(|store| {
+                store.registrations[0].alias = Some(
+                    serde_json::from_value(json!({
+                        "name": "codex-new", "agentID": "a_alias", "token": "at_alias",
+                        "registeredAt": "2026-11-23T00:00:00Z"
+                    }))
+                    .unwrap(),
+                );
+            })
+            .unwrap();
+        let other: Registration = serde_json::from_value(json!({
+            "name": "other-agent", "agentID": "a_2",
+            "target": {"kind": "codex", "id": "other-thread"},
+            "baseURL": "https://cast.test", "registeredAt": "2026-11-01T12:00:00Z"
+        }))
+        .unwrap();
+        core.store
+            .update(|store| store.registrations.push(other))
+            .unwrap();
+        core.delegation_recipients
+            .remember("apv_7Q2abcdEF", "a_alias");
+        *cloud.answer.lock().unwrap() = json!({"ok": true, "consumed": true});
+        let raw =
+            json!({"name": "other-agent", "owner_approval": {"approval_ref": "apv_7Q2abcdEF"}});
+        assert_eq!(
+            admit_agent_end(&core, &from(Some(REGISTERED)), &raw)
+                .await
+                .unwrap(),
+            Some("a_2".into())
+        );
+        let calls = cloud.calls.lock().unwrap();
+        assert_eq!(calls[0]["recipient_agent_id"], "a_alias");
+        assert_eq!(calls[0]["recipient_token"], "at_alias");
+    }
+
+    struct Direct;
+    impl crate::relay::setup::DirectDelivery for Direct {
+        fn delivers_directly(&self) -> bool {
+            false
+        }
+        fn managed_value(&self) -> Option<String> {
+            None
+        }
+        fn user_choice(&self) -> Option<String> {
+            None
+        }
+        fn set_direct_delivery(&self, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn socket_end_keeps_its_first_verified_caller_when_attribution_disappears() {
+        let home = tempfile::tempdir().unwrap();
+        let callers = Arc::new(Callers {
+            sessions: HashMap::from([(REGISTERED, session("registered-thread"))]),
+            vanish_after_first: true,
+            ..Callers::default()
+        });
+        let cloud = Arc::new(RedeemCloud::default());
+        let core = core_with_cloud(home.path(), callers.clone(), cloud.clone());
+        let other: Registration = serde_json::from_value(json!({
+            "name": "other-agent", "agentID": "a_2",
+            "target": {"kind": "codex", "id": "other-thread"},
+            "baseURL": "https://cast.test", "registeredAt": "2026-11-01T12:00:00Z"
+        }))
+        .unwrap();
+        core.store
+            .update(|store| store.registrations.push(other))
+            .unwrap();
+        let outbound = crate::relay::outbound::Outbound::new(core, Arc::new(Direct));
+        let request = crate::relay::outbound::Request {
+            method: "POST".into(),
+            path: "/end".into(),
+            body: serde_json::to_vec(&json!({"name": "other-agent"})).unwrap(),
+            ..Default::default()
+        };
+        let refused = outbound
+            .handle(REGISTERED, crate::relay::peer::current_uid(), &request)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "end_refused");
+        assert!(refused.message.contains("owner_approval.approval_ref"));
+        assert_eq!(callers.asked.lock().unwrap().len(), 1);
+        assert!(cloud.calls.lock().unwrap().is_empty());
     }
 
     /// The reported Desktop refusal reached the bridge as `agents.end`
