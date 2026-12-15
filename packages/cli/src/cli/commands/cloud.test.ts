@@ -344,11 +344,12 @@ describe('registerCloudCommands', () => {
     );
   });
 
-  it('re-enters the standalone executable directly for a worker daemon', async () => {
+  it.each([false, true])('re-enters the standalone executable for a daemon (live PID: %s)', async (live) => {
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-worker-daemon-'));
     const worker = {
       baseUrl: 'https://cloud.test',
       workerId: 'wrk_1',
+      pid: live ? process.pid : undefined,
       workerToken: 'ocl_wrk_secret',
       name: 'demo',
       heartbeatIntervalMs: 30_000,
@@ -359,7 +360,11 @@ describe('registerCloudCommands', () => {
     const child = new EventEmitter() as EventEmitter & { pid: number; unref: ReturnType<typeof vi.fn> };
     child.pid = process.pid;
     child.unref = vi.fn();
-    const spawnProcess = vi.fn(() => child) as never;
+    const spawned = Promise.withResolvers<void>();
+    const spawnProcess = vi.fn(() => {
+      spawned.resolve();
+      return child;
+    }) as never;
     const program = new Command();
     program.exitOverride();
     registerCloudWorkerCommands(program, {
@@ -374,8 +379,15 @@ describe('registerCloudCommands', () => {
       resolveAgentRelayCliEntrypoint: () => '/$bunfs/root/packages/cli/dist/cli/index.js',
     });
 
+    vi.useFakeTimers();
     try {
-      await program.parseAsync(['worker', 'start', '--daemon', '--once'], { from: 'user' });
+      const run = program.parseAsync(['worker', 'start', '--daemon', '--once'], { from: 'user' });
+      await spawned.promise;
+      vi.advanceTimersByTime(499);
+      expect(upsertCloudWorkerRecord).not.toHaveBeenCalled();
+      expect(child.unref).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      await run;
 
       expect(spawnProcess).toHaveBeenCalledWith(
         process.execPath,
@@ -393,11 +405,16 @@ describe('registerCloudCommands', () => {
         expect.objectContaining({ detached: true })
       );
       expect(child.unref).toHaveBeenCalledOnce();
-      expect(upsertCloudWorkerRecord).toHaveBeenCalledWith(
-        expect.objectContaining({ pid: process.pid }),
-        expect.anything()
-      );
+      if (live) {
+        expect(upsertCloudWorkerRecord).not.toHaveBeenCalled();
+      } else {
+        expect(upsertCloudWorkerRecord).toHaveBeenCalledWith(
+          expect.objectContaining({ pid: process.pid }),
+          expect.anything()
+        );
+      }
     } finally {
+      vi.useRealTimers();
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });
@@ -449,6 +466,87 @@ describe('registerCloudCommands', () => {
     }
   );
 
+  it.each(['ignored', 'false', 'throws', 'error', 'no exit'] as const)(
+    'bounds shutdown when the detached worker does not exit on SIGTERM (%s)',
+    async (outcome) => {
+      const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-worker-shutdown-'));
+      const before = process.listeners('SIGINT');
+      const child = Object.assign(new EventEmitter(), {
+        pid: process.pid,
+        unref: vi.fn(),
+        kill: vi.fn((signal: string) => {
+          if (outcome === 'throws') throw new Error('kill failed');
+          if (outcome === 'error') child.emit('error', new Error('kill failed'));
+          if (outcome === 'ignored' && signal === 'SIGKILL') child.emit('exit', null, signal);
+          return outcome !== 'false' && outcome !== 'error';
+        }),
+      });
+      cloudMocks.resolveCloudWorkerRecord.mockReturnValueOnce({
+        baseUrl: 'https://cloud.test',
+        workerId: 'wrk_1',
+        name: 'demo',
+      });
+      const program = new Command();
+      const spawned = Promise.withResolvers<void>();
+      registerCloudWorkerCommands(program, {
+        env: { AGENT_RELAY_HOME: tmpHome },
+        log: vi.fn(),
+        spawnProcess: (() => {
+          spawned.resolve();
+          return child;
+        }) as never,
+      });
+      vi.useFakeTimers();
+      try {
+        const run = program.parseAsync(['worker', 'start', '--daemon'], { from: 'user' });
+        await spawned.promise;
+        const cancel = process.listeners('SIGINT').find((listener) => !before.includes(listener))!;
+        cancel('SIGINT');
+        cancel('SIGINT');
+        vi.advanceTimersByTime(3499);
+        expect(child.kill.mock.calls).toEqual([['SIGTERM']]);
+        vi.advanceTimersByTime(1001);
+        await expect(run).rejects.toThrow(outcome === 'ignored' ? /cancelled/ : /could not confirm.*PID/);
+        expect(child.kill.mock.calls).toEqual([['SIGTERM'], ['SIGKILL']]);
+        expect(child.unref).toHaveBeenCalledTimes(outcome === 'ignored' ? 0 : 1);
+        expect(upsertCloudWorkerRecord).not.toHaveBeenCalled();
+        expect(process.listeners('SIGINT')).toEqual(before);
+        expect(child.listenerCount('error')).toBe(0);
+        expect(child.listenerCount('exit')).toBe(0);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+        fs.rmSync(tmpHome, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it.each(['../outside', '..\\outside', 'C:outside'])(
+    'rejects unsafe worker IDs before accessing daemon logs (%s)',
+    async (workerId) => {
+      const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-worker-path-'));
+      const worker = { baseUrl: 'https://cloud.test', workerId, name: 'demo' };
+      cloudMocks.resolveCloudWorkerRecord.mockReturnValueOnce(worker).mockReturnValueOnce(worker);
+      const program = new Command();
+      const spawnProcess = vi.fn(() => {
+        throw new Error('unexpected spawn');
+      });
+      registerCloudWorkerCommands(program, { env: { AGENT_RELAY_HOME: tmpHome }, spawnProcess });
+      try {
+        await expect(program.parseAsync(['worker', 'start', '--daemon'], { from: 'user' })).rejects.toThrow(
+          /Invalid worker ID/
+        );
+        await expect(program.parseAsync(['worker', 'logs'], { from: 'user' })).rejects.toThrow(
+          /Invalid worker ID/
+        );
+        expect(spawnProcess).not.toHaveBeenCalled();
+        expect(fs.readdirSync(tmpHome)).toEqual([]);
+      } finally {
+        fs.rmSync(tmpHome, { recursive: true, force: true });
+      }
+    }
+  );
+
   it('shows the first failed daemon log without a saved PID or log path', async () => {
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-worker-logs-'));
     const worker = { baseUrl: 'https://cloud.test', workerId: 'wrk_1', name: 'demo' };
@@ -472,6 +570,10 @@ describe('registerCloudCommands', () => {
       expect(upsertCloudWorkerRecord).not.toHaveBeenCalled();
       await program.parseAsync(['worker', 'logs'], { from: 'user' });
       expect(write).toHaveBeenCalledWith('failed to bootstrap');
+      if (process.platform !== 'win32') {
+        const logPath = path.join(tmpHome, 'cloud-workers', 'wrk_1.log');
+        expect(fs.statSync(logPath).mode & 0o077).toBe(0);
+      }
     } finally {
       write.mockRestore();
       fs.rmSync(tmpHome, { recursive: true, force: true });
@@ -481,16 +583,20 @@ describe('registerCloudCommands', () => {
   it.each([
     'spawn error',
     'missing pid',
+    'interrupted spawn error',
     'exit code',
     'signal',
     'clean exit',
     'completed once',
     'once with live daemon',
+    'already exited',
   ] as const)('checks daemon startup before saving the worker (%s)', async (outcome) => {
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-worker-start-'));
     const log = vi.fn();
+    const before = process.listeners('SIGINT');
     const child = Object.assign(new EventEmitter(), {
-      pid: outcome === 'missing pid' ? undefined : process.pid,
+      pid: outcome === 'missing pid' || outcome.endsWith('spawn error') ? undefined : process.pid,
+      exitCode: outcome === 'already exited' ? 17 : null,
       unref: vi.fn(),
     });
     cloudMocks.resolveCloudWorkerRecord.mockReturnValueOnce({
@@ -505,8 +611,15 @@ describe('registerCloudCommands', () => {
       log,
       spawnProcess: vi.fn(() => {
         queueMicrotask(() => {
-          if (outcome === 'missing pid') return;
-          if (outcome === 'spawn error') child.emit('error', new Error('spawn failed'));
+          if (outcome === 'already exited') return;
+          if (outcome === 'missing pid') {
+            vi.advanceTimersByTime(500);
+            return;
+          }
+          if (outcome === 'interrupted spawn error') {
+            process.listeners('SIGINT').find((listener) => !before.includes(listener))!('SIGINT');
+          }
+          if (outcome.endsWith('spawn error')) child.emit('error', new Error('spawn failed'));
           else if (outcome === 'signal') child.emit('exit', null, 'SIGTERM');
           else child.emit('exit', outcome === 'exit code' ? 1 : 0, null);
         });
@@ -516,6 +629,7 @@ describe('registerCloudCommands', () => {
     const args = ['worker', 'start', '--daemon'];
     const once = outcome === 'completed once' || outcome === 'once with live daemon';
     if (once) args.push('--once');
+    vi.useFakeTimers();
     try {
       const run = program.parseAsync(args, { from: 'user' });
       if (once) {
@@ -531,14 +645,17 @@ describe('registerCloudCommands', () => {
         expect(log).toHaveBeenCalledWith(expect.stringContaining('completed'));
       } else {
         await expect(run).rejects.toThrow(
-          outcome === 'spawn error' ? /spawn failed.*Logs/ : /Cloud worker daemon.*[Ll]ogs/
+          outcome.endsWith('spawn error') ? /spawn failed.*Logs/ : /Cloud worker daemon.*[Ll]ogs/
         );
         expect(upsertCloudWorkerRecord).not.toHaveBeenCalled();
       }
       expect(log).not.toHaveBeenCalledWith(expect.stringContaining('daemon started'));
+      expect(process.listeners('SIGINT')).toEqual(before);
       expect(child.listenerCount('error')).toBe(0);
       expect(child.listenerCount('exit')).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
     } finally {
+      vi.useRealTimers();
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });

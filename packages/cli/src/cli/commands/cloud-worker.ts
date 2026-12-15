@@ -316,6 +316,10 @@ export function createDefaultAssignmentRunner(
 const DAEMON_STARTUP_MS = 500;
 
 function daemonLogPath(workerId: string, env: NodeJS.ProcessEnv): string {
+  // Registration supplies this ID. Keep it to one filename on both POSIX and Windows.
+  if (!/^[A-Za-z0-9._-]+$/.test(workerId) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(workerId)) {
+    throw new Error('Invalid worker ID for a daemon log.');
+  }
   return path.join(cloudWorkerStateDir(env), `${workerId}.log`);
 }
 
@@ -325,22 +329,50 @@ function checkDaemonStartup(
   logPath: string
 ): Promise<number | undefined> {
   return new Promise((resolve, reject) => {
-    let shutdownTimer: ReturnType<typeof setTimeout> | undefined;
+    let cancelled = false;
+    let signalError: string | undefined;
+
+    function exited() {
+      return child.exitCode != null || child.signalCode != null;
+    }
+
+    function checkShutdown() {
+      if (exited()) return onExit(child.exitCode, child.signalCode);
+      cleanup();
+      child.unref();
+      const reason = signalError ? ` (${signalError})` : '';
+      reject(
+        new Error(
+          `Cloud worker daemon startup cancelled, but could not confirm exit of PID ${child.pid}${reason}. Logs: ${logPath}`
+        )
+      );
+    }
+
+    // A signal can fail or succeed without an exit event. Arm the next deadline
+    // first so even a synchronous exit from kill() clears the pending timer.
+    function stopChild(signal: 'SIGTERM' | 'SIGKILL') {
+      if (exited()) return onExit(child.exitCode, child.signalCode);
+      timer =
+        signal === 'SIGTERM' ? setTimeout(() => stopChild('SIGKILL'), 3500) : setTimeout(checkShutdown, 1000);
+      try {
+        if (!child.kill(signal)) signalError ??= `${signal} was not delivered`;
+      } catch (error) {
+        signalError = error instanceof Error ? error.message : String(error);
+      }
+    }
 
     // The detached worker does not receive signals sent to the parent's terminal.
-    // Wait for its exit before reporting cancellation, including for --once.
     function cancel() {
-      if (shutdownTimer) return;
+      if (cancelled) return;
+      cancelled = true;
+      // A failed spawn has no PID. Keep listening for its error until the startup deadline.
+      if (!child.pid) return;
       clearTimeout(timer);
-      shutdownTimer = setTimeout(() => {
-        if (child.exitCode == null && child.signalCode == null) child.kill('SIGKILL');
-      }, 3500);
-      child.kill('SIGTERM');
+      stopChild('SIGTERM');
     }
 
     function cleanup() {
       clearTimeout(timer);
-      clearTimeout(shutdownTimer);
       process.off('SIGINT', cancel);
       process.off('SIGTERM', cancel);
       child.off('error', onError);
@@ -348,13 +380,18 @@ function checkDaemonStartup(
     }
 
     function onError(error: Error) {
+      // kill() can emit an error without terminating the worker.
+      if (cancelled && child.pid) {
+        signalError = error.message;
+        return;
+      }
       cleanup();
       reject(new Error(`Cloud worker daemon failed to start: ${error.message}. Logs: ${logPath}`));
     }
 
     function onExit(code: number | null, signal: NodeJS.Signals | null) {
       cleanup();
-      if (shutdownTimer) {
+      if (cancelled) {
         reject(new Error(`Cloud worker daemon startup cancelled. Logs: ${logPath}`));
         return;
       }
@@ -366,8 +403,8 @@ function checkDaemonStartup(
       reject(new Error(`Cloud worker daemon exited during startup (${reason}). Logs: ${logPath}`));
     }
 
-    const timer = setTimeout(() => {
-      if (child.exitCode != null || child.signalCode != null) {
+    let timer = setTimeout(() => {
+      if (cancelled || exited()) {
         onExit(child.exitCode, child.signalCode);
       } else if (!isProcessRunning(child.pid)) {
         onError(new Error('no running process'));
@@ -378,8 +415,9 @@ function checkDaemonStartup(
     }, DAEMON_STARTUP_MS);
     process.on('SIGINT', cancel);
     process.on('SIGTERM', cancel);
-    child.once('error', onError);
+    child.on('error', onError);
     child.once('exit', onExit);
+    if (exited()) onExit(child.exitCode, child.signalCode);
   });
 }
 
@@ -390,7 +428,6 @@ async function startDaemon(input: {
 }): Promise<CloudWorkerRecord> {
   const logPath = daemonLogPath(input.worker.workerId, input.deps.env);
   await fsp.mkdir(path.dirname(logPath), { recursive: true, mode: 0o700 });
-  const logFd = fs.openSync(logPath, 'a');
   let child: ChildProcess;
   const launch = resolveAgentRelayCliChildCommand({
     execPath: process.execPath,
@@ -410,6 +447,7 @@ async function startDaemon(input: {
     cwd: input.deps.cwd(),
   });
 
+  const logFd = fs.openSync(logPath, 'a', 0o600);
   try {
     child = input.deps.spawnProcess(launch.command, launch.args, {
       detached: true,
@@ -428,8 +466,8 @@ async function startDaemon(input: {
     logPath,
     updatedAt: input.deps.now().toISOString(),
   };
-  // A quick --once run must not clear a separate daemon's live PID.
-  if (pid !== undefined || !isProcessRunning(input.worker.pid)) {
+  // An assignment may outlast the startup check. Keep tracking the persistent daemon.
+  if (!input.options.once || !isProcessRunning(input.worker.pid)) {
     upsertCloudWorkerRecord(next, input.deps.env);
   }
   return next;
