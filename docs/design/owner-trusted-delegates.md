@@ -1229,3 +1229,13 @@ starts.
   "redeem before acting" (§6.3).
 - Local socket: `POST /delegation/redeem?approval=<id>&class=<c>&target=<t>`
   redeems as the calling session's own agent.
+- Ending a locally spawned agent from inside a registered session uses
+  `agents.end` with `{"name":"<agent-name>","owner_approval":{"approval_ref":"apv_…"}}`,
+  or `agent-relay-probe end <agent-name> --approval-ref apv_…` on the session
+  socket (`POST /end`). The exact approval action is `class: "destructive"`,
+  `target: "agents.end:<agent-id>"`, where `<agent-id>` is the stable Relay
+  agent ID of the registration being ended, not its mutable name. The node
+  identifies the calling session from the kernel, redeems with that session's
+  own credential, and proceeds only when Cloud returns `ok: true` and
+  `consumed: true`. An absent, mismatched or refused approval leaves the
+  existing session guard in force. Cloud enforces single use.

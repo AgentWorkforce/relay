@@ -87,7 +87,7 @@ pub(super) fn requested_owner_approval(
 /// delivered to, across sessions): its registered agent, its current alias
 /// or a replaced alias still held, with its token; when none of them is
 /// this session's, the identity the session now sends as.
-pub(super) fn identity(
+pub(crate) fn identity(
     registration: Registration,
     token: Secret,
     received_by: &[String],

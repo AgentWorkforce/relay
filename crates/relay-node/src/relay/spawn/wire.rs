@@ -821,7 +821,7 @@ pub fn invoke(frame: &Value) -> Option<Result<Invoke, (String, String)>> {
 }
 
 /// Cloud's own rule for a spawned agent's name.
-fn valid_name(name: Option<&str>) -> Option<String> {
+pub(crate) fn valid_name(name: Option<&str>) -> Option<String> {
     let name = name?;
     let bytes = name.as_bytes();
     let valid = (1..=64).contains(&bytes.len())

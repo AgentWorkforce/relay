@@ -118,6 +118,14 @@ pub enum RelayCommands {
         #[arg(long, conflicts_with = "dev")]
         profile: Option<String>,
     },
+    /// End a locally spawned agent using an owner approval for its exact id.
+    End {
+        name: String,
+        #[arg(long)]
+        approval_ref: String,
+        #[command(flatten)]
+        target: SessionSocket,
+    },
     /// Print the relayed message whose pointer names this `REF`.
     Read {
         #[arg(value_name = "REF")]
@@ -532,6 +540,18 @@ pub fn session_command(
         RelayCommands::Agents { target } => {
             (SocketTarget::Default(target), SessionCommand::Agents, None)
         }
+        RelayCommands::End {
+            target,
+            name,
+            approval_ref,
+        } => (
+            SocketTarget::Default(target),
+            SessionCommand::End {
+                name: name.clone(),
+                approval_ref: approval_ref.clone(),
+            },
+            None,
+        ),
         RelayCommands::Whoami { target } => {
             (SocketTarget::Default(target), SessionCommand::Whoami, None)
         }
@@ -619,6 +639,7 @@ pub fn run(command: RelayCommands) -> Result<()> {
     match command {
         RelayCommands::Send { .. }
         | RelayCommands::Agents { .. }
+        | RelayCommands::End { .. }
         | RelayCommands::Whoami { .. }
         | RelayCommands::Webhook { .. }
         | RelayCommands::Register { .. }
@@ -803,6 +824,7 @@ mod tests {
     const DEFAULTED: &[&[&str]] = &[
         &["whoami"],
         &["agents"],
+        &["end", "other-agent", "--approval-ref", "apv_7Q2abcdEF"],
         &["send", "--to", "ada", "--body", "hi"],
         &["read", "0123456789ab"],
         &["fetch-attachment", "f1"],
