@@ -465,6 +465,15 @@ async fn new_registration_returns_the_persisted_native_instance_generation() {
 
 #[tokio::test]
 async fn a_live_codex_session_can_relink_after_a_plane_move() {
+    relink_plane_move(false).await;
+}
+
+#[tokio::test]
+async fn relink_uses_the_renamed_chat_name_when_the_original_is_taken() {
+    relink_plane_move(true).await;
+}
+
+async fn relink_plane_move(renamed_same_origin: bool) {
     struct StagingSignIn;
     const WORKSPACE: &str = "c6f63f49-89fa-4364-8345-5abb6811f006";
     impl CloudAccess for StagingSignIn {
@@ -520,7 +529,7 @@ async fn a_live_codex_session_can_relink_after_a_plane_move() {
         target: Target::new(SessionKind::Codex, SESSION),
         ..OpenGrok::row()
     };
-    let registration: crate::relay::store::Registration =
+    let mut registration: crate::relay::store::Registration =
         serde_json::from_value(serde_json::json!({
             "name": "layered-relink",
             "agentID": "previous-registration",
@@ -531,6 +540,24 @@ async fn a_live_codex_session_can_relink_after_a_plane_move() {
             "registeredAt": "2026-12-10T00:00:00Z",
         }))
         .unwrap();
+    let expected_name = if renamed_same_origin {
+        "renamed-relink"
+    } else {
+        "layered-relink"
+    };
+    if renamed_same_origin {
+        registration.base_url = staging.base_url.clone();
+        staging.seed_agent("layered-relink", "agent", serde_json::json!({}));
+        registration.alias = Some(
+            serde_json::from_value(serde_json::json!({
+                "name": expected_name, "agentID": "old-alias-id", "token": "old-alias-token",
+                "registeredAt": "2026-12-10T00:00:00Z",
+            }))
+            .unwrap(),
+        );
+    }
+    registration.mcp = Some("none".into());
+    registration.reply_with_final_answer = Some(false);
     core.store
         .update(|store| {
             store.cloud.as_mut().unwrap().account_workspace_id = Some(WORKSPACE.into());
@@ -557,13 +584,38 @@ async fn a_live_codex_session_can_relink_after_a_plane_move() {
         .relink_session(&session, "00000000-0000-4000-8000-000000000001")
         .await
         .is_err());
-    let linked = core.relink_session(&session, WORKSPACE).await.unwrap();
-    assert_eq!(linked.name, "layered-relink");
+    // Change both preferences while Relaycast registration is in flight.
+    let held = staging.hold("POST /v1/agents");
+    let relink = core.relink_session(&session, WORKSPACE);
+    let change_preferences = async {
+        staging
+            .wait_for("held registration", |relay| {
+                relay.held("POST /v1/agents") > 0
+            })
+            .await;
+        core.store
+            .update_latest(|store| {
+                let saved = store
+                    .registrations
+                    .iter_mut()
+                    .find(|row| row.target == session.target)
+                    .unwrap();
+                saved.mcp = Some("agent-relay-sessions".into());
+                saved.reply_with_final_answer = Some(!renamed_same_origin);
+            })
+            .unwrap();
+        held.send(true).unwrap();
+    };
+    let (linked, ()) = tokio::join!(relink, change_preferences);
+    let linked = linked.unwrap();
+    assert_eq!(linked.name, expected_name);
     assert!(!linked.already_registered);
     let now = core
         .store
         .read(|store| store.registration_for(&session.target).cloned().unwrap());
     assert_ne!(now.agent_id, "previous-registration");
+    assert_eq!(now.mcp.as_deref(), Some("agent-relay-sessions"));
+    assert_eq!(now.reply_with_final_answer, Some(!renamed_same_origin));
     assert_eq!(now.base_url, staging.base_url);
     assert_eq!(
         core.store
@@ -586,8 +638,21 @@ async fn a_live_codex_session_can_relink_after_a_plane_move() {
         staging
             .calls("POST", "/v1/agents")
             .iter()
-            .filter(|call| call.body["name"] == "layered-relink")
+            .filter(|call| call.body["name"] == expected_name)
             .count(),
         1
     );
+
+    // An already-registered renamed chat reports the canonical MCP address.
+    core.store.update_latest(|store| {
+        let saved = store.registrations.iter_mut().find(|row| row.target == session.target).unwrap();
+        saved.alias = Some(serde_json::from_value(serde_json::json!({
+            "name": "latest-visible-name", "agentID": "latest-alias-id", "token": "latest-alias-token",
+            "registeredAt": "2026-12-15T00:00:00Z",
+        })).unwrap());
+    }).unwrap();
+    let existing = core.relink_session(&session, WORKSPACE).await.unwrap();
+    assert!(existing.already_registered);
+    assert_eq!(existing.name, "latest-visible-name");
+    assert_eq!(existing.address, now.link_address(&core.machine_prefix));
 }

@@ -593,9 +593,15 @@ impl Core {
                     }
                 }
                 self.agents_changed();
-                return Ok(already_registered(&existing, &self.machine_prefix));
+                return Ok(Registered {
+                    address: existing.link_address(&self.machine_prefix),
+                    name: existing.display_name().to_owned(),
+                    already_registered: true,
+                });
             }
-            if live.is_some() {
+            // Only the name we will register can conflict. A renamed chat's
+            // original name may belong to somebody else in the destination.
+            if live.is_some() && existing.name == existing.display_name() {
                 return Err(RpcError::new(
                     ErrorKind::Conflict,
                     format!(
@@ -1028,7 +1034,7 @@ impl Core {
             integrations: None,
             route_binding,
             spawn: None,
-            mcp: relink.and_then(|(old, _)| old.mcp.clone()),
+            mcp: None,
             alias: None,
             retired_aliases: None,
             cleared: None,
@@ -1054,7 +1060,13 @@ impl Core {
                 }) {
                     return Err(busy());
                 }
-                store.add_relinked(registration.clone(), agent.token.clone())
+                let current = store.registration_for(&registration.target).expect("checked above");
+                // Preferences can change while the registration request is in
+                // flight. Carry the latest values from this locked store read.
+                let mut replacement = registration.clone();
+                replacement.mcp = current.mcp.clone();
+                replacement.reply_with_final_answer = current.reply_with_final_answer;
+                store.add_relinked(replacement, agent.token.clone())
             } else {
                 if let Some(existing) = store.registration_for(&registration.target) {
                     return Err(if existing.spawn.is_some() { spawned_session() } else { busy() });
