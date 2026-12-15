@@ -640,6 +640,14 @@ impl CodexSocketCommands {
     /// The commands through `executable` on `socket`, each as a hint names
     /// it (`SessionCommand::command_line`).
     pub fn for_probe(executable: &Path, socket: &Path) -> Option<CodexSocketCommands> {
+        Self::for_probe_with_membership(executable, socket, false)
+    }
+
+    pub(crate) fn for_probe_with_membership(
+        executable: &Path,
+        socket: &Path,
+        connect_joined: bool,
+    ) -> Option<Self> {
         use crate::relay::session_cli::{Recipient, SessionCommand};
         let send = SessionCommand::Send {
             recipient: Recipient::To("<name>".into()),
@@ -652,7 +660,7 @@ impl CodexSocketCommands {
             agents: SessionCommand::Agents.command_line(executable, socket, None)?,
             send: send.command_line(executable, socket, Some("your message"))?,
             whoami: SessionCommand::Whoami.command_line(executable, socket, None)?,
-            owner_rule: socket_owner_rule(socket, Some(executable), false)?,
+            owner_rule: socket_owner_rule(socket, Some(executable), connect_joined)?,
         })
     }
 
