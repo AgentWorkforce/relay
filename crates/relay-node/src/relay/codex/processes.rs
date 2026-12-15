@@ -135,13 +135,35 @@ pub fn thread_is_live(table: &dyn ProcessTable, uid: u32, thread: &str) -> bool 
 }
 
 /// Whether `pid` is a trusted Codex that runs queued messages for the
-/// threads it holds: the TUI, a Conductor or Paseo session's app-server, or
+/// threads it holds: the TUI, a Conductor, Orca or Paseo app-server, or
 /// the Codex desktop app's own app-server.
 pub fn drains_queue(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
     is_terminal_codex(table, pid)
         || is_conductor_codex(table, uid, pid)
         || is_paseo_codex(table, uid, pid)
+        || is_orca_codex(table, uid, pid)
         || is_codex_app_codex(table, uid, pid)
+}
+
+/// Orca native Chat runs a stdio Codex under its provider helper on macOS.
+/// Use the writer lock for liveness only. This never authorizes a caller.
+fn is_orca_codex(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
+    let Some(child) = table.process(pid).filter(|p| p.uid == uid && p.parent > 1) else {
+        return false;
+    };
+    let Some(parent) = table.process(child.parent).filter(|p| p.uid == uid) else {
+        return false;
+    };
+    table.executable(child.parent).as_deref()
+        == Some(Path::new(
+            "/Applications/Orca.app/Contents/MacOS/orca-provider-exec",
+        ))
+        && is_stdio_app_server(&table.arguments(pid))
+        && table
+            .executable(pid)
+            .is_some_and(|exe| table.is_trusted_codex(&exe))
+        && table.process(child.parent) == Some(parent)
+        && table.process(pid) == Some(child)
 }
 
 /// Whether `pid` is the Codex desktop app's own app-server (the ChatGPT
@@ -864,6 +886,56 @@ pub(crate) mod tests {
                 }
             },
         );
+        assert!(!terminal_thread_is_live(&table, UID, SESSION));
+    }
+
+    #[test]
+    fn orca_native_chat_requires_its_own_stdio_server_and_writer_lock() {
+        let table = trusted_table();
+        let helper = "/Applications/Orca.app/Contents/MacOS/orca-provider-exec";
+        let parent = |path: &str, uid| {
+            table.insert(
+                500,
+                FakeProcess {
+                    uid,
+                    executable: Some(PathBuf::from(path)),
+                    ..process(1, 5)
+                },
+            );
+        };
+        let server = |args: &[&str]| {
+            table.insert(
+                600,
+                FakeProcess {
+                    open_files: vec![lock(SESSION)],
+                    parent: 500,
+                    ..codex_process(10, args)
+                },
+            );
+        };
+        parent(helper, UID);
+        server(&["codex", "-c", "x=y", "app-server"]);
+        assert!(terminal_thread_is_live(&table, UID, SESSION));
+        assert!(!terminal_thread_is_live(&table, UID, OTHER));
+        parent(helper, UID + 1);
+        assert!(!terminal_thread_is_live(&table, UID, SESSION));
+        parent("/tmp/Orca.app/Contents/MacOS/orca-provider-exec", UID);
+        assert!(!terminal_thread_is_live(&table, UID, SESSION));
+        parent(helper, UID);
+        server(&["codex", "app-server", "--listen", "unix://"]);
+        assert!(!is_orca_codex(&table, UID, 600));
+        server(&["codex", "app-server", "proxy"]);
+        assert!(!is_orca_codex(&table, UID, 600));
+        table.insert(
+            600,
+            FakeProcess {
+                executable: Some(PathBuf::from("/tmp/codex")),
+                open_files: vec![lock(SESSION)],
+                parent: 500,
+                ..codex_process(10, &["codex", "app-server"])
+            },
+        );
+        assert!(!is_orca_codex(&table, UID, 600));
         assert!(!terminal_thread_is_live(&table, UID, SESSION));
     }
 

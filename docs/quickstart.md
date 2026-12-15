@@ -171,8 +171,8 @@ second session of the same tool in the same folder gets a short suffix
 agent can still choose its own name with the `register_agent` tool, and
 `RELAY_AGENT_NAME` sets one for every session of a tool.
 
-Using Codex in Orca? [Compare the default and shared terminal launches](harnesses/orca.md)
-if the session is missing or idle messages do not arrive.
+For Orca on macOS, see [Codex in native Chat and terminal tabs](harnesses/orca.md)
+to check discovery and idle replies.
 
 ## Across machines (hosted)
 

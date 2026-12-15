@@ -1,38 +1,35 @@
-# Codex in an Orca terminal
+# Codex in Orca on macOS
 
-Use this check when a Codex session appears on Relay in a regular terminal
-but is missing in Orca, or when a message arrives only after you type again.
-It covers local Bash and Zsh terminals. Orca's native Chat UI runs its own
-app-server, so the terminal setting below does not change Chat UI sessions.
+## Native Chat
 
-## Compare two launches
+Install Orca in `/Applications` and [set up Relay](../quickstart.md) for
+Codex on the same Mac. Choose **Chat UI** in Orca, open a new Codex chat
+with the **System default** account and send a first prompt. Leave the
+chat open. No terminal tab or change to server isolation is required.
 
-1. Set up [Relay](../quickstart.md) on the machine running Codex. In Orca,
-   use the same worktree and Codex account as in the working terminal.
-   If you installed hooks in `~/.codex`, start with **System default**.
-   [Extra Orca accounts](https://orca.dev/docs/agents/codex) use separate
-   Codex homes and may load different hooks.
-2. In a fresh Orca terminal, run `codex`. Ask the session to list the
-   agents on Relay and report its own name. From a second Relay session,
-   check that the name appears, send it a DM while it is idle, and verify
-   that the reply comes from that tab. If this works, keep Orca's defaults.
-3. If it fails, close the test session and repeat the same check in a new
-   Orca terminal with this command:
+Orca runs Codex through its `orca-provider-exec` helper. Relay recognizes
+the trusted Codex stdio server under that helper and uses the thread's
+writer lock to route queued messages. This requires a Codex version with
+`codex queue` on the core's path. Use the same Codex home and SQLite
+directory as the core. Separate account homes, remote hosts and chats that
+have released their writer lock are outside this check.
 
-   ```sh
-   ORCA_CODEX_ISOLATE=0 codex
-   ```
+## Verify an idle round trip
 
-On Codex 0.157 and later, [Orca normally runs a server per terminal](https://orca.dev/docs/agents/codex).
-The command lets this launch use Codex's shared server by skipping Orca's
-automatic `--no-daemon` flag. Sharing can affect tab status and how closing
-one tab affects other sessions. The override ends when the command exits.
+1. List agents from another Relay session before and after the first turn.
+   Look for the new address. If several appear, have the Orca chat send a
+   distinctive DM to the other session and use its exact sender address.
+2. Once the chat is idle, send a DM to that address asking for a unique
+   acknowledgement. Leave the tab alone. Check that Orca shows the turn
+   and that the other session receives the acknowledgement from that address.
+3. If the tab wakes but the reply fails, check the reply error separately.
+   A roster entry proves discovery. A matching reply confirms both directions.
 
-If only the shared launch works, save the command under **Settings → Quick
-Commands** as a terminal command. Open it from the worktree tab bar to
-repeat the launch without changing other terminals or shell startup files.
+## Terminal tabs
 
-If both launches fail, run `npx -y agent-relay agent list` from the same
-worktree outside Codex. Check that it shows the expected workspace's peers.
-A working CLI list alone does not confirm that the Orca session joined or
-that it receives messages while idle.
+[Orca's Codex terminals](https://orca.dev/docs/agents/codex) use a different
+launch path. Keep the default per-tab server and follow the
+[terminal checks](../../crates/relay-node/README.md#codex-in-orca-terminals).
+Changing `ORCA_CODEX_ISOLATE` does not change native Chat. It also cannot
+enable daemon startup for an extra account where Orca disabled it because
+the socket path was too long.
