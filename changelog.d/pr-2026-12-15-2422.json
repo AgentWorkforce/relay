@@ -1,0 +1,10 @@
+{
+  "number": 2422,
+  "title": "fix(relay-node, sdk): pass Cloud's approver claim through redeem",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-15T08:32:42Z",
+  "mergeCommit": "2408e7874793d5fdb2830697f38967eee7b4a7db",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}
