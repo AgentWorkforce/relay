@@ -19,6 +19,7 @@ use crate::relay::managed_sessions::ManagedAuthority;
 use crate::relay::people::identity_hash;
 use crate::relay::protocol::{ErrorKind, RpcError};
 use crate::relay::push::{PushState, PushTarget};
+use crate::relay::sdk_gaps;
 use crate::relay::sessions::{AutomaticCandidate, DiscoveredSession};
 use crate::relay::state::{Level, Listing};
 use crate::relay::store::{

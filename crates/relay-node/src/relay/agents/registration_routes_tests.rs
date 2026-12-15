@@ -428,6 +428,7 @@ async fn new_registration_returns_the_persisted_native_instance_generation() {
             false,
             &workspace,
             Some(REFERENCE.into()),
+            None,
         )
         .await
         .unwrap_err();
@@ -448,6 +449,7 @@ async fn new_registration_returns_the_persisted_native_instance_generation() {
             false,
             &workspace,
             Some(REFERENCE.into()),
+            None,
         )
         .await
         .unwrap();
