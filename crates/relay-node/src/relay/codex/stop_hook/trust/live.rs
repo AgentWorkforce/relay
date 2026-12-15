@@ -79,8 +79,7 @@ impl Owner {
 }
 
 /// Relative or unresolved home values provide no ownership proof.
-fn absolute(value: String) -> Result<PathBuf, String> {
-    let path = PathBuf::from(value);
+fn absolute(path: &Path) -> Result<PathBuf, String> {
     if !path.is_absolute() {
         return Err("A running Codex has an unverifiable home".into());
     }
@@ -88,37 +87,60 @@ fn absolute(value: String) -> Result<PathBuf, String> {
         .map_err(|_| "A running Codex home cannot be resolved".into())
 }
 
-/// Use the inspectable kernel environment, retaining Codex's home defaults.
+/// Resolve the home of a queue-draining terminal.
+pub(crate) fn terminal_home(
+    table: &dyn ProcessTable,
+    pid: i32,
+    default_user_home: Option<&Path>,
+) -> Result<PathBuf, String> {
+    inspect_home(table, pid, default_user_home, || {
+        ["HOME", "USERPROFILE"].into_iter().find_map(|key| {
+            table
+                .environment_var(pid, key)
+                .filter(|value| !value.trim().is_empty())
+        })
+    })
+}
+
+/// Match paths::home for a shared daemon. A Git Bash HOME can differ
+/// from the profile where the daemon keeps its default files.
 pub(crate) fn process_home(
     table: &dyn ProcessTable,
     pid: i32,
     default_user_home: Option<&Path>,
 ) -> Result<PathBuf, String> {
+    inspect_home(table, pid, default_user_home, || {
+        let profile = match table.start_clock() {
+            StartClock::Windows => table.environment_var(pid, "USERPROFILE"),
+            _ => None,
+        };
+        profile
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| table.environment_var(pid, "HOME"))
+    })
+}
+
+/// Resolve a Codex home from the inspectable kernel environment.
+fn inspect_home(
+    table: &dyn ProcessTable,
+    pid: i32,
+    default_user_home: Option<&Path>,
+    read_user_home: impl FnOnce() -> Option<String>,
+) -> Result<PathBuf, String> {
     if !table.environment_readable(pid) {
         return Err("The running Codex's home cannot be inspected".into());
     }
-    let home = match table
+    if let Some(home) = table
         .environment_var(pid, "CODEX_HOME")
-        .filter(|v| !v.trim().is_empty())
+        .filter(|value| !value.trim().is_empty())
     {
-        Some(home) => absolute(home)?,
-        None => {
-            // Match paths::home on Windows. A Git Bash HOME can differ from
-            // the profile where the native Codex keeps its default files.
-            let profile = match table.start_clock() {
-                StartClock::Windows => table.environment_var(pid, "USERPROFILE"),
-                _ => None,
-            };
-            let user_home = profile
-                .filter(|value| !value.trim().is_empty())
-                .or_else(|| table.environment_var(pid, "HOME"))
-                .map(PathBuf::from)
-                .or_else(|| default_user_home.map(Path::to_path_buf))
-                .ok_or("The running Codex's default home is unknown")?;
-            absolute(user_home.join(".codex").to_string_lossy().into_owned())?
-        }
-    };
-    Ok(home)
+        return absolute(Path::new(&home));
+    }
+    let user_home = read_user_home()
+        .map(PathBuf::from)
+        .or_else(|| default_user_home.map(Path::to_path_buf))
+        .ok_or("The running Codex's default home is unknown")?;
+    absolute(&user_home.join(".codex"))
 }
 
 /// Resolve SQLite state only for the matching owner, never an unrelated home.
@@ -131,7 +153,7 @@ pub(crate) fn sqlite_home(
         .environment_var(pid, "CODEX_SQLITE_HOME")
         .filter(|v| !v.trim().is_empty())
     {
-        Some(sqlite) => absolute(sqlite),
+        Some(sqlite) => absolute(Path::new(&sqlite)),
         None => Ok(home.to_path_buf()),
     }
 }

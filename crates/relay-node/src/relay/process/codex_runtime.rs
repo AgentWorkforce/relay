@@ -25,6 +25,11 @@ impl CodexRuntimeProof {
         self.process.pid
     }
 
+    fn is_interactive_terminal(&self, table: &dyn ProcessTable) -> bool {
+        let pid = self.process.pid;
+        table.has_terminal(pid) && is_codex_tui(table, pid)
+    }
+
     /// A terminal that owns this root chat drains its own queue. Only return
     /// the executable bound to the proof, after rechecking the live writer.
     pub(crate) fn terminal_executable(
@@ -33,15 +38,14 @@ impl CodexRuntimeProof {
         uid: u32,
         home: &Path,
     ) -> Option<&Path> {
-        let pid = self.process.pid;
-        (table.has_terminal(pid) && is_codex_tui(table, pid) && self.current(table, uid, home))
+        (self.is_interactive_terminal(table) && self.current(table, uid, home))
             .then_some(&self.executable)
     }
 
-    /// New desktop builds can leave `has_user_event` unset for a real
-    /// composer or Android Remote Control turn. Trust native attribution
-    /// from this held root rollout, never a prompt's text or role alone.
-    pub(crate) fn has_native_user_turn(&self) -> bool {
+    /// Codex can leave `has_user_event` unset for a real composer, Android
+    /// Remote Control, or terminal turn. Read its attribution in the held
+    /// root rollout. The `user` trigger requires an interactive terminal.
+    pub(crate) fn has_native_user_turn(&self, table: &dyn ProcessTable) -> bool {
         const MAX_SCAN: u64 = 512 * 1024;
         if file_birth_ns(&self.rollout) != Some(self.birth)
             || file_key(&self.rollout) != self.rollout_key
@@ -70,11 +74,13 @@ impl CodexRuntimeProof {
             let Some(turn) = payload["turn_id"].as_str() else {
                 continue;
             };
+            let user_trigger = match attribution["turn_trigger"].as_str() {
+                Some("composer" | "remote_android") => true,
+                Some("user") => self.is_interactive_terminal(table),
+                _ => false,
+            };
             if crate::relay::store::is_uuid(turn)
-                && matches!(
-                    attribution["turn_trigger"].as_str(),
-                    Some("composer" | "remote_android")
-                )
+                && user_trigger
                 && attribution["turn_id"].as_str() == Some(turn)
                 && attribution["root_turn_id"].as_str() == Some(turn)
                 && attribution
