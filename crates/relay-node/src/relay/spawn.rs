@@ -1164,8 +1164,9 @@ mod tests {
         assert_eq!(
             launched[0].text,
             format!(
-                "[via Agent Relay — spawned as @w1 (w1@test-desk-desktop) · ref {}]\n\nFix CI",
-                crate::relay::delivery::policy::MessageRef::of("spawn-inv_w1")
+                "[via Agent Relay — spawned as @w1 (w1@test-desk-desktop) · ref {}]\n{}\n\nFix CI",
+                crate::relay::delivery::policy::MessageRef::of("spawn-inv_w1"),
+                crate::relay::hosted_mcp::OWNER_RULE_IF_AVAILABLE
             ),
             "no requester when Relaycast cannot be read; no socket when it does not serve"
         );
@@ -1529,7 +1530,10 @@ mod tests {
         };
         assert_eq!(
             first_text("w1", "w1@mac-desktop", "Fix CI", &quiet),
-            "[via Agent Relay — spawned as @w1 (w1@mac-desktop) · ref 0123456789ab]\n\nFix CI"
+            format!(
+                "[via Agent Relay — spawned as @w1 (w1@mac-desktop) · ref 0123456789ab]\n{}\n\nFix CI",
+                crate::relay::hosted_mcp::OWNER_RULE_IF_AVAILABLE
+            )
         );
         assert!(first_text("w1", "w1@mac-desktop", "", &quiet).contains("Wait for a message."));
         // With a requester and the socket serving, how to reach them comes
