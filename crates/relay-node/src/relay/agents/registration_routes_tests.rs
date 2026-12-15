@@ -571,7 +571,7 @@ async fn relink_plane_move(renamed_same_origin: bool) {
     });
 
     let stale = core
-        .register_session(&session, Some("layered-relink"), None, true)
+        .register_session(&session, Some(expected_name), None, true)
         .await
         .unwrap();
     assert!(stale.already_registered);
