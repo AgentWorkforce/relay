@@ -530,10 +530,15 @@ impl Outbound {
                 let name = raw["name"].as_str().ok_or_else(|| {
                     OutboundError::new(400, "invalid_end", "Name the agent to end.")
                 })?;
-                self.core
-                    .end_spawned_agent_if_id(name, Some(&approved_id))
-                    .await
-                    .map_err(|error| OutboundError::new(403, "end_refused", error.message))?;
+                crate::relay::usage::action(
+                    &self.core,
+                    crate::relay::usage::UsageEvent::started(
+                        crate::relay::usage::UsageOperation::AgentUnregister,
+                    ),
+                    self.core.end_spawned_agent_if_id(name, Some(&approved_id)),
+                )
+                .await
+                .map_err(|error| OutboundError::new(403, "end_refused", error.message))?;
                 Ok(json!({}))
             }
             ("POST", "/register") => self.register_route(pid, uid, request).await,

@@ -333,6 +333,15 @@ mod tests {
         callers: Arc<Callers>,
         cloud: Arc<RedeemCloud>,
     ) -> Arc<Core> {
+        core_with_cloud_and_account(home, callers, cloud, None)
+    }
+
+    fn core_with_cloud_and_account(
+        home: &std::path::Path,
+        callers: Arc<Callers>,
+        cloud: Arc<RedeemCloud>,
+        account: Option<Arc<dyn crate::relay::daemon::AccountPlugin>>,
+    ) -> Arc<Core> {
         let config = Config {
             paths: CorePaths::for_socket(home.join("core.sock")).unwrap(),
             home: home.into(),
@@ -347,6 +356,7 @@ mod tests {
         let plugins = Plugins {
             sessions: callers,
             cloud,
+            account,
             ..Plugins::default()
         };
         let core = Core::with_plugins(config, plugins).0;
@@ -684,6 +694,64 @@ mod tests {
         assert!(refused.message.contains("owner_approval.approval_ref"));
         assert_eq!(callers.asked.lock().unwrap().len(), 1);
         assert!(cloud.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn socket_end_reports_the_approved_stop_to_the_account() {
+        use crate::relay::usage::{UsageOperation, UsageOutcome};
+
+        let home = tempfile::tempdir().unwrap();
+        let callers = Arc::new(Callers {
+            sessions: HashMap::from([(REGISTERED, session("registered-thread"))]),
+            ..Callers::default()
+        });
+        let cloud = Arc::new(RedeemCloud::default());
+        *cloud.answer.lock().unwrap() = json!({"ok": true, "consumed": true});
+        let account = crate::relay::test_account::TestAccount::new();
+        let usage = account.usage.clone();
+        let core = core_with_cloud_and_account(
+            home.path(),
+            callers,
+            cloud.clone(),
+            Some(account.into_plugin()),
+        );
+        let other: Registration = serde_json::from_value(json!({
+            "name": "other-agent", "agentID": "a_2",
+            "target": {"kind": "codex", "id": "other-thread"},
+            "baseURL": "https://cast.test", "registeredAt": "2026-11-01T12:00:00Z"
+        }))
+        .unwrap();
+        core.store
+            .update(|store| store.registrations.push(other))
+            .unwrap();
+        let outbound = crate::relay::outbound::Outbound::new(core, Arc::new(Direct));
+        let request = crate::relay::outbound::Request {
+            method: "POST".into(),
+            path: "/end".into(),
+            body: serde_json::to_vec(&json!({
+                "name": "other-agent",
+                "owner_approval": {"approval_ref": "apv_7Q2abcdEF"}
+            }))
+            .unwrap(),
+            ..Default::default()
+        };
+        let answer = outbound
+            .handle(REGISTERED, crate::relay::peer::current_uid(), &request)
+            .await;
+        assert_eq!(cloud.calls.lock().unwrap().len(), 1);
+        let events = usage.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].operation, UsageOperation::AgentUnregister);
+        assert_eq!(events[0].outcome, UsageOutcome::Started);
+        assert_eq!(events[1].operation, UsageOperation::AgentUnregister);
+        assert_eq!(
+            events[1].outcome,
+            if answer.is_ok() {
+                UsageOutcome::Succeeded
+            } else {
+                UsageOutcome::Failed
+            }
+        );
     }
 
     /// The reported Desktop refusal reached the bridge as `agents.end`
