@@ -64,6 +64,12 @@ npm install -g agent-relay
 
 Agent Relay has self hosting options for each primitive. We're happy to help you set up the whole system on your environment, just reach out to our team hi(at)agentrelay.com and we'll walk you through it.
 
+## Changelog
+
+Read the [generated changelog](CHANGELOG.md) for CLI, SDK, and core changes.
+For PRs targeting `trunk`, put the user-facing change in the title. The
+[changelog workflow](changelog.d/README.md) records the PR after merge.
+
 ## License
 
 Apache-2.0 - Copyright 2026 Agent Workforce Incorporated

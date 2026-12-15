@@ -472,6 +472,16 @@ jobs:
         # deterministic.
         run: npm install -g npm@11.19.1
 
+      - name: Use main for stable CLI releases
+        if: |
+          github.ref == 'refs/heads/trunk' &&
+          !inputs.dry_run &&
+          (inputs.package == 'all' || inputs.package == 'main') &&
+          steps.bump.outputs.is_prerelease != 'true'
+        run: |
+          echo "::error::Run stable CLI releases from main so the main release workflow records the changelog."
+          exit 1
+
       - name: Clean reinstall after version bump
         # Relies on the @relayflows/sdk peer override written during Version all
         # packages: without it, a major bump ERESOLVEs against that package's
