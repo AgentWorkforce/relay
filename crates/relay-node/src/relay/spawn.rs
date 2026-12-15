@@ -92,6 +92,7 @@ pub fn first_text(name: &str, address: &str, task: &str, report: &ReportBack) ->
         Some(lines) => format!("{header}\n{lines}"),
         None => header,
     };
+    let header = format!("{header}\n{}", report.owner_rule());
     if task.is_empty() {
         format!("{header}\n\nYou were started by Agent Relay with no task yet. Wait for a message.")
     } else {

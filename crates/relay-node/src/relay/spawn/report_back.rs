@@ -95,6 +95,27 @@ impl ReportBack {
         )
     }
 
+    /// Access to the owner inbox is independent of the spawn requester.
+    pub(super) fn owner_rule(&self) -> String {
+        use crate::relay::hosted_mcp;
+        let probe = self
+            .probe
+            .clone()
+            .or_else(crate::relay::outbound::fetch::probe_executable);
+        let Some(rule) = self
+            .socket
+            .as_deref()
+            .and_then(|socket| hosted_mcp::socket_owner_rule(socket, probe.as_deref(), false))
+        else {
+            return hosted_mcp::OWNER_RULE_IF_AVAILABLE.to_owned();
+        };
+        if self.codex {
+            hosted_mcp::with_socket_shell_guidance(rule, SessionKind::Codex)
+        } else {
+            rule
+        }
+    }
+
     /// The lines after the header: how to message the requester (or any
     /// agent) and list peers, without a token. `None` while the socket does
     /// not serve.
@@ -526,6 +547,19 @@ mod tests {
             lines.ends_with("If you send them nothing, your final reply is sent to them."),
             "{lines}"
         );
+    }
+
+    #[test]
+    fn spawned_sessions_are_told_how_to_raise_blockers_even_without_a_requester() {
+        let mut spawned = report(None, Some("/tmp/relay.sock"));
+        spawned.probe = Some("/tmp/agent-relay-probe".into());
+        let text =
+            crate::relay::spawn::first_text("worker", "worker@test", "Review this.", &spawned);
+        assert!(text.contains("Raise blockers immediately"));
+        assert!(text.contains("severity \"urgent\" or \"blocking\""));
+        assert!(text.contains("ask-owner-question --socket /tmp/relay.sock"));
+        assert!(text.contains("get-owner-question --socket /tmp/relay.sock"));
+        assert!(text.ends_with("\n\nReview this."));
     }
 
     #[test]

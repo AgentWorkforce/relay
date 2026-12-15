@@ -297,6 +297,20 @@ mod sandbox_rule_reach_tests {
             ),
             "fetch-attachment" => (&[("POST", "/attachments/fetch")], &["file_id"]),
             "connect-send" => (&[("POST", "/connect/send")], &["to"]),
+            "ask-owner-question" => (
+                &[
+                    ("POST", "/owner/questions"),
+                    ("POST", "/connect/owner/questions"),
+                ],
+                &["severity", "idempotency_key"],
+            ),
+            "get-owner-question" => (
+                &[
+                    ("GET", "/owner/questions"),
+                    ("GET", "/connect/owner/questions"),
+                ],
+                &["request_id"],
+            ),
             "subscribe-channel" => (
                 &[
                     ("POST", "/channels"),
@@ -472,6 +486,19 @@ mod sandbox_rule_reach_tests {
                     .collect();
                 suffixes.extend(longer);
             }
+            if pattern[1] == "ask-owner-question" {
+                let ask = vec![
+                    "--severity",
+                    "urgent",
+                    "--idempotency-key",
+                    "blocker&owner=other",
+                ];
+                suffixes.push(ask.clone());
+                suffixes.push([ask, vec!["--connect"]].concat());
+            } else if pattern[1] == "get-owner-question" {
+                suffixes.push(vec!["huq_exampleid"]);
+                suffixes.push(vec!["huq_exampleid", "--connect"]);
+            }
             // Longer, purposeful attempts at every other route.
             for (other_method, other_route) in SESSION_ROUTES {
                 suffixes.push(vec!["--method", other_method, "--path", other_route]);
@@ -563,7 +590,7 @@ mod sandbox_rule_reach_tests {
         for subcommand in crate::relay::session_cli::ALLOWED_SUBCOMMANDS {
             let argv = [
                 "agent-relay-node",
-                subcommand,
+                *subcommand,
                 "--socket",
                 "/s/relay.sock",
                 "--socket",

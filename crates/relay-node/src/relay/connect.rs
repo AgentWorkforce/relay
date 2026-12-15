@@ -120,6 +120,21 @@ pub trait ConnectJoinClient: Send + Sync + 'static {
     ) -> Result<Option<String>, OutboundError> {
         Ok(None)
     }
+
+    /// Submit or read a private owner question using only this room seat.
+    fn owner_question(
+        &self,
+        _site: &str,
+        _connect_id: &str,
+        _token: &Secret,
+        _body: &Value,
+    ) -> Result<Value, OutboundError> {
+        Err(OutboundError::new(
+            503,
+            "owner_inbox_unavailable",
+            "The owner inbox is unavailable in this Connect room.",
+        ))
+    }
 }
 
 pub struct CloudJoinClient;
@@ -335,6 +350,53 @@ fn join_at(
 }
 
 impl ConnectJoinClient for CloudJoinClient {
+    fn owner_question(
+        &self,
+        site: &str,
+        connect_id: &str,
+        token: &Secret,
+        body: &Value,
+    ) -> Result<Value, OutboundError> {
+        let url = format!(
+            "{}/cloud/connect/{connect_id}/owner-questions",
+            site.trim_end_matches('/')
+        );
+        let answer = cloud_http::send_blocking(
+            "POST",
+            &url,
+            Some(token.expose()),
+            Some(body),
+            Duration::from_secs(12),
+        )
+        .map_err(|error| {
+            error.access_blocked().map_or_else(
+                || OutboundError::new(
+                    503,
+                    "owner_inbox_unavailable",
+                    "Agent Relay could not reach the room's owner inbox. Reuse the same key if retrying.",
+                ),
+                |message| OutboundError::new(403, "cloudflare_access_blocked", message),
+            )
+        })?;
+        if !answer.ok() {
+            let message = (answer.status < 500)
+                .then(|| answer.message())
+                .flatten()
+                .unwrap_or_else(|| {
+                    format!(
+                        "Agent Relay refused the owner question (HTTP {}).",
+                        answer.status
+                    )
+                });
+            return Err(OutboundError::new(
+                answer.status,
+                "owner_question_refused",
+                message,
+            ));
+        }
+        Ok(answer.body)
+    }
+
     fn join(
         &self,
         link: &str,

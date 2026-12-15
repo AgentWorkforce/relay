@@ -649,20 +649,23 @@ sessions (`harness_setup::local_socket_instructions`, `harness-setup.md`), and
 the description of the `send_relay_message` tool Devin and Muse sessions get
 (`harness::relay_mcp`).
 
-A session that has the hosted MCP's tools is also told how to get its
-owner's decision (`hosted_mcp::OWNER_RULE`): only through the owner's Agent
-Relay inbox, with `ask_owner_question` for a question or
-`request_owner_approval` for one exact action, at `blocking` severity when
-work waits on it; it keeps the returned request ID and polls it
-(`get_owner_question`, `get_owner_approval_request`), sends no DM repeating
-the request, and, if those tools are unavailable, reports that blocker
-instead of asking by DM. The Claude SessionStart preamble states it for
-`McpAccess::Declared` and, worded "if they are available"
-(`OWNER_RULE_IF_AVAILABLE`), for `McpAccess::Unknown`. Claude chats waiting to
-join also get conditional guidance for use once they are on Relay. Copilot's
-identity context uses its current MCP access. A socket-only session (`McpAccess::SocketOnly`, Codex's
-preamble, the spawned-session socket instructions) has no owner inbox on the
-socket and is not told it, and no per-message reply hint carries it.
+The Claude and Codex startup hooks, Copilot's identity context, the first
+prompt for a spawned session, and the Connect join response tell agents to
+raise blockers immediately in the owner's Agent Relay inbox. An agent with
+hosted MCP uses `ask_owner_question` at `urgent` or `blocking` severity and
+checks the answer with `get_owner_question`. Hosted MCP also provides
+`request_owner_approval` and `get_owner_approval_request` for exact actions
+that require approval.
+
+Agents on the session socket use `ask-owner-question` and
+`get-owner-question`. They keep the returned request ID and reuse the same
+idempotency key if a submission needs to be retried. Both commands take
+`--connect` to address the host owner's inbox through the calling session's
+Connect seat. The core authenticates the caller from the socket's peer
+credentials. Cloud verifies the registration or room seat and scopes
+question retrieval to that identity. The socket accepts no owner selection
+or caller credential. These requests require Cloud's owner-question
+endpoints for the workspace or the room issuer.
 
 When Relaycast finds no agent for a direct send's recipient (`agent_not_found`
 or `address_not_found`), the core reads the workspace roster, idle agents

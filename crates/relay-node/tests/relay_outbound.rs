@@ -10,9 +10,172 @@ mod support {
 include!("support/outbound_harness.rs");
 
 #[tokio::test]
+async fn socket_owner_questions_use_the_calling_registration_and_private_cloud_inbox() {
+    let cloud = Arc::new(support::bridge::FakeCloud::new("test-owner"));
+    let h = Harness::start_inner(true, false, true, false, Some(cloud.clone())).await;
+    h.register(IN_CODEX, json!({"name":"test-codex","mcp":"none"}))
+        .await;
+    let agent = h.fake.agent("test-codex").unwrap();
+    let cloud_path = "/workspaces/50587328-441d-4acb-b8f3-dbe1b3c5de99/messaging/owner-questions";
+    cloud.answer(
+        "POST",
+        cloud_path,
+        Ok(json!({
+            "request_id": "huq_native01",
+            "status": "pending",
+            "severity": "blocking"
+        })),
+    );
+    let ask = "/owner/questions?severity=blocking&idempotency_key=branch-choice";
+    let result = h
+        .call_text(IN_CODEX, "POST", ask, "Which branch should I use?")
+        .await
+        .unwrap();
+    assert_eq!(result["request_id"], "huq_native01");
+    assert_eq!(result["status"], "pending");
+    assert_eq!(result["severity"], "blocking");
+    assert_eq!(
+        code(h.call_text(IN_CLAUDE, "POST", ask, "Which branch?").await),
+        (403, "not_a_relay_session".into())
+    );
+    assert_eq!(
+        code(
+            h.call_text(
+                IN_CODEX,
+                "POST",
+                &format!("{ask}&owner=other"),
+                "Which branch?"
+            )
+            .await
+        ),
+        (400, "invalid_owner_question".into())
+    );
+    cloud.answer(
+        "POST",
+        cloud_path,
+        Ok(json!({
+            "request_id": "huq_native01",
+            "status": "answered",
+            "severity": "blocking",
+            "answer": "Use main.",
+            "agent_token": "never-echo-this"
+        })),
+    );
+    let result = h
+        .call_text(
+            IN_CODEX,
+            "GET",
+            "/owner/questions?request_id=huq_native01",
+            "",
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["answer"], "Use main.");
+    assert!(result.get("agent_token").is_none());
+    let calls: Vec<_> = cloud
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, path, _)| path == cloud_path)
+        .cloned()
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            (
+                "POST".into(),
+                cloud_path.into(),
+                Some(json!({
+                    "agent_id": agent.id, "agent_token": agent.token,
+                    "question": "Which branch should I use?", "severity": "blocking",
+                    "idempotency_key": "branch-choice"
+                }))
+            ),
+            (
+                "POST".into(),
+                cloud_path.into(),
+                Some(json!({
+                    "agent_id": agent.id, "agent_token": agent.token, "request_id": "huq_native01"
+                }))
+            ),
+        ]
+    );
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn connect_owner_questions_use_only_the_joined_room_seat() {
+    let h = Harness::start().await;
+    let ask = "/connect/owner/questions?severity=urgent&idempotency_key=review-blocker";
+    assert_eq!(
+        code(
+            h.call_text(IN_CODEX, "POST", ask, "Which change should I review?")
+                .await
+        ),
+        (404, "connect_not_joined".into())
+    );
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link":"https://agentrelay.com/connect/connect-1"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code(
+            h.call_text(IN_CLAUDE, "POST", ask, "Which change should I review?")
+                .await
+        ),
+        (404, "connect_not_joined".into())
+    );
+    let result = h
+        .call_text(IN_CODEX, "POST", ask, "Which change should I review?")
+        .await
+        .unwrap();
+    assert_eq!(result["request_id"], "huq_connect1");
+    let result = h
+        .call_text(
+            IN_CODEX,
+            "GET",
+            "/connect/owner/questions?request_id=huq_connect1",
+            "",
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["status"], "pending");
+    let token = Secret::new(h.connect_fake.agent("connect-guest").unwrap().token);
+    let calls = h.join.owner_questions.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![
+            (
+                "https://agentrelay.com".into(),
+                "connect-1".into(),
+                token.clone(),
+                json!({
+                    "question": "Which change should I review?", "severity": "urgent",
+                    "idempotency_key": "review-blocker"
+                })
+            ),
+            (
+                "https://agentrelay.com".into(),
+                "connect-1".into(),
+                token,
+                json!({"request_id":"huq_connect1"})
+            ),
+        ]
+    );
+    assert!(h.connect_fake.calls("POST", "/v1/dm").is_empty());
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn connect_routes_join_send_report_presence_and_leave_without_an_account() {
     let h = Harness::start().await;
-    let joined = h
+    let mut joined = h
         .call(
             IN_CODEX,
             "POST",
@@ -21,6 +184,15 @@ async fn connect_routes_join_send_report_presence_and_leave_without_an_account()
         )
         .await
         .unwrap();
+    let instructions = joined
+        .as_object_mut()
+        .unwrap()
+        .remove("owner_question_instructions")
+        .unwrap();
+    let instructions = instructions.as_str().unwrap();
+    assert!(instructions.contains("Raise blockers immediately"));
+    assert!(instructions.contains("severity \"urgent\" or \"blocking\""));
+    assert!(instructions.contains("--connect"));
     assert_eq!(
         joined,
         json!({
@@ -6258,10 +6430,7 @@ async fn copilot_verified_hook_gets_late_identity_once_and_only_core_registratio
             .unwrap(),
         json!({})
     );
-    for (declared_mcp, owner_rule) in [
-        (hosted_mcp::SERVER_NAME, Some(hosted_mcp::OWNER_RULE)),
-        (hosted_mcp::NO_SERVER, None),
-    ] {
+    for declared_mcp in [hosted_mcp::SERVER_NAME, hosted_mcp::NO_SERVER] {
         h.core
             .store
             .update(|store| {
@@ -6276,10 +6445,11 @@ async fn copilot_verified_hook_gets_late_identity_once_and_only_core_registratio
             .unwrap();
         let context = answer["additionalContext"].as_str().unwrap();
         assert!(!context.contains(hosted_mcp::OWNER_RULE_IF_AVAILABLE));
-        if let Some(owner_rule) = owner_rule {
-            assert!(context.contains(owner_rule));
+        if declared_mcp == hosted_mcp::SERVER_NAME {
+            assert!(context.contains(hosted_mcp::OWNER_RULE));
         } else {
-            assert!(!context.contains("ask_owner_question"));
+            assert!(context.contains("ask_owner_question through this session's socket"));
+            assert!(context.contains("ask-owner-question --socket"));
         }
         h.sessions
             .10

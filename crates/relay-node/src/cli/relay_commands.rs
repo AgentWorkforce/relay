@@ -231,6 +231,31 @@ pub enum RelayCommands {
         #[arg(long, allow_hyphen_values = true)]
         body: Option<String>,
     },
+    /// Raise a blocker in the calling session's owner's Agent Relay inbox.
+    AskOwnerQuestion {
+        #[command(flatten)]
+        target: SessionSocket,
+        #[arg(long, value_parser = ["urgent", "blocking"])]
+        severity: String,
+        /// Reuse the same key when retrying the same question.
+        #[arg(long)]
+        idempotency_key: String,
+        /// Ask through the Relay Connect room the calling session joined.
+        #[arg(long)]
+        connect: bool,
+        /// The question. Read from standard input when omitted.
+        #[arg(long, allow_hyphen_values = true)]
+        body: Option<String>,
+    },
+    /// Read a question the calling session sent to its owner's inbox.
+    GetOwnerQuestion {
+        #[command(flatten)]
+        target: SessionSocket,
+        request_id: String,
+        /// Read the question through the calling session's Relay Connect room.
+        #[arg(long)]
+        connect: bool,
+    },
     /// Join one channel as the calling session, so its posts are delivered
     /// (`POST /channels/subscribe`), or leave it with `--remove`. With
     /// `--create` a channel that does not exist yet is created and joined
@@ -594,6 +619,33 @@ pub fn session_command(
             SessionCommand::ConnectSend { to: to.clone() },
             body.as_deref(),
         ),
+        RelayCommands::AskOwnerQuestion {
+            target,
+            severity,
+            idempotency_key,
+            connect,
+            body,
+        } => (
+            SocketTarget::Default(target),
+            SessionCommand::AskOwnerQuestion {
+                severity: severity.clone(),
+                idempotency_key: idempotency_key.clone(),
+                connect: *connect,
+            },
+            body.as_deref(),
+        ),
+        RelayCommands::GetOwnerQuestion {
+            target,
+            request_id,
+            connect,
+        } => (
+            SocketTarget::Default(target),
+            SessionCommand::GetOwnerQuestion {
+                request_id: request_id.clone(),
+                connect: *connect,
+            },
+            None,
+        ),
         RelayCommands::Read {
             socket: Some(socket),
             message_ref,
@@ -628,6 +680,9 @@ pub fn run(command: RelayCommands) -> Result<()> {
         | RelayCommands::ConnectSend { .. } => Err(user_error(
             "Name exactly one of --to, --address or --channel.",
         )),
+        RelayCommands::AskOwnerQuestion { .. } | RelayCommands::GetOwnerQuestion { .. } => {
+            unreachable!("owner question commands are handled by session_command")
+        }
         RelayCommands::Serve {
             socket,
             app_data_dir,
@@ -807,6 +862,16 @@ mod tests {
         &["read", "0123456789ab"],
         &["fetch-attachment", "f1"],
         &["connect-send", "--body", "hi"],
+        &[
+            "ask-owner-question",
+            "--severity",
+            "blocking",
+            "--idempotency-key",
+            "one",
+            "--body",
+            "Which branch?",
+        ],
+        &["get-owner-question", "huq_exampleid"],
         &["subscribe-channel", "planning"],
         &["subscribe", "owner/repo#1"],
         &["socket-request", "--method", "GET", "--path", "/whoami"],

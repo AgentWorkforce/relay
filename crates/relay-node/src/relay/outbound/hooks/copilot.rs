@@ -206,14 +206,34 @@ impl Outbound {
             return answer;
         };
         let access = self.core.relay_mcp_access(target);
-        let owner_rule = match access {
-            McpAccess::Declared => hosted_mcp::OWNER_RULE,
-            McpAccess::Unknown => hosted_mcp::OWNER_RULE_IF_AVAILABLE,
-            McpAccess::SocketOnly => "",
+        let socket_owner_rule = || {
+            let socket = self.core.plugins.relay_send.as_ref()?.serving.get()?;
+            let probe = super::super::fetch::probe_executable();
+            hosted_mcp::socket_owner_rule(&socket, probe.as_deref(), false)
+        };
+        let owner_rule = match (access, socket_owner_rule()) {
+            (McpAccess::Declared, _) => hosted_mcp::OWNER_RULE.into(),
+            (McpAccess::SocketOnly, Some(rule)) => rule,
+            (McpAccess::Unknown, Some(rule)) => format!(
+                "{} If the hosted owner tools are absent, use the session socket. {rule}",
+                hosted_mcp::OWNER_RULE_IF_AVAILABLE
+            ),
+            (_, None) => hosted_mcp::OWNER_RULE_IF_AVAILABLE.into(),
         };
         let key = format!("{binding}:{address}:{link}:{name}:{access:?}");
+        let messaging = if access == McpAccess::SocketOnly {
+            "Use the Agent Relay session socket as this chat.".to_owned()
+        } else {
+            format!(
+                "Use the agent-relay MCP tools for messaging. First call join_relay with \
+                 desktop_address=\"{link}\" and no hosted participant name. Then use \
+                 send_relay_message and the other Relay tools as this chat."
+            )
+        };
         let context = format!(
-            "This Copilot chat is on Agent Relay as @{name}, desktop address {address}. Use the agent-relay MCP tools for messaging. First call join_relay with desktop_address=\"{link}\" and no hosted participant name. Then use send_relay_message and the other Relay tools as this chat. The runtime serves multiple chats: do not borrow another chat's address or use a separate terminal's identity. {} {}",
+            "This Copilot chat is on Agent Relay as @{name}, desktop address {address}. \
+             {messaging} The runtime serves multiple chats: do not borrow another chat's address \
+             or use a separate terminal's identity. {} {}",
             owner_rule,
             hosted_mcp::NORM
         );

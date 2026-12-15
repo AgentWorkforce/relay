@@ -226,6 +226,7 @@ pub struct Capture {
     id: String,
     start: Instant,
     secret: String,
+    private_body: bool,
     finished: bool,
 }
 impl Capture {
@@ -237,13 +238,21 @@ impl Capture {
         let mut log = log().lock().unwrap_or_else(|e| e.into_inner());
         log.sequence += 1;
         let id = format!("{now}-{}", log.sequence);
+        let endpoint = scrub_text(&endpoint(url), secret);
+        // This inbox is private even in local diagnostics. A failed response
+        // can echo the question in a field or an unstructured excerpt.
+        let private_body = service == "Cloud" && endpoint.ends_with("/owner-questions");
         let entry = RequestEntry {
             id: id.clone(),
             started_at_ms: now,
             service: service.into(),
             method: method.into(),
-            endpoint: scrub_text(&endpoint(url), secret),
-            request: body(request, secret),
+            endpoint,
+            request: if private_body {
+                "[redacted]".into()
+            } else {
+                body(request, secret)
+            },
             response: "Pending…".into(),
             status: None,
             duration_ms: None,
@@ -262,11 +271,16 @@ impl Capture {
             id,
             start: Instant::now(),
             secret: secret.into(),
+            private_body,
             finished: false,
         }
     }
     pub fn finish(&mut self, status: Option<u16>, failed: bool, response: &Value) {
-        let response = body(response, &self.secret);
+        let response = if self.private_body {
+            "[redacted]".into()
+        } else {
+            body(response, &self.secret)
+        };
         if let Some(entry) = log()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -282,6 +296,28 @@ impl Capture {
         self.finished = true;
     }
 }
+
+#[cfg(test)]
+#[test]
+fn owner_question_diagnostics_keep_status_and_hide_both_bodies() {
+    let mut capture = Capture::start(
+        "Cloud",
+        "POST",
+        "https://agentrelay.com/cloud/connect/test/owner-questions",
+        &json!({"question":"private", "agent_token":"private"}),
+        "credential",
+    );
+    capture.finish(Some(502), true, &json!({"excerpt":"private reply"}));
+    let entry = snapshot()
+        .entries
+        .into_iter()
+        .find(|entry| entry.id == capture.id)
+        .unwrap();
+    assert_eq!(entry.status, Some(502));
+    assert_eq!(entry.request, "[redacted]");
+    assert_eq!(entry.response, "[redacted]");
+}
+
 impl Drop for Capture {
     fn drop(&mut self) {
         if !self.finished {
