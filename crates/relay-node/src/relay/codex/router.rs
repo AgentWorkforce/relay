@@ -232,6 +232,10 @@ pub trait CodexRoutes: Send + Sync {
     fn t3_supported(&self) -> bool {
         false
     }
+    /// Whether `thread` is owned by a verified T3 Code backend.
+    fn t3_owns(&self, _thread: &str) -> bool {
+        false
+    }
     fn t3_turn(
         &self,
         _thread: &str,
@@ -275,6 +279,8 @@ pub const HIDDEN_TURN_PENDING: &str =
     "Waiting — the session holds the message; its turn starts when the session is idle";
 pub const BEHIND_HIDDEN: &str = "Waiting — behind an earlier relay message the session holds";
 pub const BEHIND_QUEUE: &str = "Waiting — earlier Codex queue messages must finish first.";
+pub const T3_QUEUE_UNSUPPORTED: &str =
+    "T3 Code does not expose a queue-only route; `thread send` can answer pending questions mid-turn.";
 
 /// How long a handoff is given to show up in the rollout.
 pub(crate) const HANDOFF_GRACE: Duration = Duration::from_secs(45);
@@ -477,6 +483,11 @@ impl CodexRouter {
         self.inject_using(thread, message_id, text, &|| None, (true, true, true))
     }
 
+    /// Whether `thread` is owned by a verified T3 Code backend on this host.
+    pub fn is_t3_thread(&self, thread: &str) -> bool {
+        self.routes.t3_owns(thread)
+    }
+
     /// Queues `text` for `thread`'s next turn boundary without mid-turn hooks,
     /// steering, or stall interrupts.
     pub fn inject_queued(
@@ -563,7 +574,11 @@ impl CodexRouter {
             None => return InjectOutcome::Waiting(QUEUE_UNREADABLE.into()),
         }
         if !spawned && routes.t3_supported() {
-            if let Some(outcome) = self.t3_turn(thread, message_id, text) {
+            if !allow_recovery {
+                if routes.t3_owns(thread) {
+                    return InjectOutcome::Refused(T3_QUEUE_UNSUPPORTED.into());
+                }
+            } else if let Some(outcome) = self.t3_turn(thread, message_id, text) {
                 return outcome;
             }
         }

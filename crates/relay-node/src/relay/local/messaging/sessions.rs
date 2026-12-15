@@ -95,10 +95,15 @@ impl MessagingHarness for CodexHarness {
         target.kind == SessionKind::Codex
     }
 
-    fn capabilities(&self, _target: &Target) -> MessagingCapabilities {
+    fn capabilities(&self, target: &Target) -> MessagingCapabilities {
+        let queue_support = if self.injector.codex.is_t3_thread(&target.id) {
+            DeliverySupport::unsupported(crate::relay::codex::router::T3_QUEUE_UNSUPPORTED)
+        } else {
+            DeliverySupport::native("Codex FIFO queue / app-server (no mid-turn hook)")
+        };
         capabilities_with_queue(
             "Codex router (app-server / desktop window / queue)",
-            DeliverySupport::native("Codex FIFO queue / app-server (no mid-turn hook)"),
+            queue_support,
             "Codex interrupt is reserved for stall recovery",
             "Codex PreToolUse only escalates user questions",
         )

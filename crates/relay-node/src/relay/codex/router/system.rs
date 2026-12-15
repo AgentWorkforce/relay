@@ -238,6 +238,17 @@ impl CodexRoutes for SystemCodexRoutes {
         self.table.start_clock() == crate::relay::process::StartClock::Windows
     }
 
+    fn t3_owns(&self, thread: &str) -> bool {
+        self.t3_supported()
+            && super::super::t3::verified_thread(
+                &self.config,
+                self.table.as_ref(),
+                self.uid,
+                thread,
+            )
+            .is_some()
+    }
+
     fn t3_turn(
         &self,
         thread: &str,
