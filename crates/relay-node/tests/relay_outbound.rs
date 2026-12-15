@@ -6472,7 +6472,7 @@ async fn copilot_verified_hook_gets_late_identity_once_and_only_core_registratio
         .unwrap()["additionalContext"]
         .as_str()
         .unwrap()
-        .contains("join_relay"));
+        .contains("ask-owner-question --socket"));
     body["relayEvent"] = json!("invalid");
     assert_eq!(
         code(h.call(4500, "POST", "/copilot/hook", body.clone()).await).0,
@@ -6483,6 +6483,7 @@ async fn copilot_verified_hook_gets_late_identity_once_and_only_core_registratio
         .store
         .update(|store| {
             let mut registration = store.registration_for(&chat.target).unwrap().clone();
+            registration.mcp = Some(hosted_mcp::SERVER_NAME.into());
             registration.alias = Some(agent_relay_node::relay::store::AgentAlias {
                 owner_input_generation: None,
                 name: "copilot-renamed".into(),
