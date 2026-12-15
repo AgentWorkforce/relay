@@ -48,6 +48,11 @@ pub enum SessionCommand {
     },
     /// `agents`: `GET /agents`.
     Agents,
+    /// `end`: `POST /end`, with an exact owner approval reference.
+    End {
+        name: String,
+        approval_ref: String,
+    },
     /// `whoami`: `GET /whoami`.
     Whoami,
     /// `webhook [--revoke]`: `POST` (or, with `revoke`, `DELETE`)
@@ -55,7 +60,9 @@ pub enum SessionCommand {
     /// webhook. Not in [`ALLOWED_SUBCOMMANDS`]: its secret lets anyone who
     /// holds it inject into the session, so a relayed message must not be
     /// able to have a sandboxed session mint one without a person approving.
-    Webhook { revoke: bool },
+    Webhook {
+        revoke: bool,
+    },
     /// `register`: `POST /register`, identifying only the calling process.
     Register {
         name: Option<String>,
@@ -63,16 +70,27 @@ pub enum SessionCommand {
         mcp: Option<String>,
     },
     /// `read <ref>`: `GET /messages?ref=<ref>`.
-    Read { message_ref: String },
-    SentDeliveries { message_id: String },
+    Read {
+        message_ref: String,
+    },
+    SentDeliveries {
+        message_id: String,
+    },
     /// `fetch-attachment <file-id>`: `POST /attachments/fetch`.
-    FetchAttachment { file_id: String },
+    FetchAttachment {
+        file_id: String,
+    },
     /// `connect-send [--to <name>]`: `POST /connect/send`.
-    ConnectSend { to: Option<String> },
+    ConnectSend {
+        to: Option<String>,
+    },
     /// `subscribe-channel <channel> [--remove]`: `POST` (or, with
     /// `remove`, `DELETE`) `/channels/subscribe`, joining or leaving one
     /// channel as the calling session.
-    SubscribeChannel { channel: String, remove: bool },
+    SubscribeChannel {
+        channel: String,
+        remove: bool,
+    },
     /// `subscribe-channel <channel> --create [--topic <text>]`: `POST
     /// /channels`, creating the channel and joining it (an existing one is
     /// joined) as the calling session.
@@ -99,9 +117,10 @@ impl SessionRequest {
 
 /// The subcommands Codex's sandbox rules allow (`SandboxRules`), each only
 /// on this core's own session socket.
-pub const ALLOWED_SUBCOMMANDS: [&str; 8] = [
+pub const ALLOWED_SUBCOMMANDS: [&str; 9] = [
     "send",
     "agents",
+    "end",
     "whoami",
     "register",
     "read",
@@ -160,6 +179,7 @@ impl SessionCommand {
         match self {
             SessionCommand::Send { .. } => "send",
             SessionCommand::Agents => "agents",
+            SessionCommand::End { .. } => "end",
             SessionCommand::Whoami => "whoami",
             SessionCommand::Webhook { .. } => "webhook",
             SessionCommand::Register { .. } => "register",
@@ -203,6 +223,13 @@ impl SessionCommand {
                 method: "GET",
                 path: "/agents".into(),
             }),
+            SessionCommand::End { .. } => {
+                self.typed_body()?;
+                Ok(SessionRequest {
+                    method: "POST",
+                    path: "/end".into(),
+                })
+            }
             SessionCommand::Whoami => Ok(SessionRequest {
                 method: "GET",
                 path: "/whoami".into(),
@@ -297,6 +324,17 @@ impl SessionCommand {
     /// caller-supplied JSON, session id, target or process id is accepted:
     /// the server identifies the session from the kernel peer PID and UID.
     pub fn typed_body(&self) -> Result<Option<Vec<u8>>> {
+        if let SessionCommand::End { name, approval_ref } = self {
+            if crate::relay::agents::normalize_name(name).as_deref() != Some(name.as_str())
+                || !crate::relay::delegation::is_approval_id(approval_ref)
+            {
+                return Err(refuse("Name one agent and a valid --approval-ref."));
+            }
+            return Ok(Some(serde_json::to_vec(&serde_json::json!({
+                "name": name,
+                "owner_approval": {"approval_ref": approval_ref}
+            }))?));
+        }
         let SessionCommand::Register {
             name,
             description,
@@ -361,6 +399,9 @@ impl SessionCommand {
                 parts
             }
             SessionCommand::Agents | SessionCommand::Whoami => Vec::new(),
+            SessionCommand::End { name, approval_ref } => {
+                vec![name.as_str(), "--approval-ref", approval_ref.as_str()]
+            }
             SessionCommand::Webhook { revoke } => {
                 if *revoke {
                     vec!["--revoke"]
@@ -697,6 +738,14 @@ mod tests {
                 "/send?channel=%23swarm&thread_id=123",
             ),
             (SessionCommand::Agents, "GET", "/agents"),
+            (
+                SessionCommand::End {
+                    name: "other-agent".into(),
+                    approval_ref: "apv_7Q2abcdEF".into(),
+                },
+                "POST",
+                "/end",
+            ),
             (SessionCommand::Whoami, "GET", "/whoami"),
             (
                 SessionCommand::Webhook { revoke: false },
@@ -780,6 +829,32 @@ mod tests {
             let request = command.request().unwrap();
             assert_eq!((request.method, request.path.as_str()), (method, path));
         }
+    }
+
+    #[test]
+    fn end_only_sends_a_name_and_approval_reference() {
+        let command = SessionCommand::End {
+            name: "other-agent".into(),
+            approval_ref: "apv_7Q2abcdEF".into(),
+        };
+        assert_eq!(
+            command.typed_body().unwrap().unwrap(),
+            br#"{"name":"other-agent","owner_approval":{"approval_ref":"apv_7Q2abcdEF"}}"#
+        );
+        for name in ["", "@other-agent", "other agent", "../other"] {
+            assert!(SessionCommand::End {
+                name: name.into(),
+                approval_ref: "apv_7Q2abcdEF".into()
+            }
+            .request()
+            .is_err());
+        }
+        assert!(SessionCommand::End {
+            name: "other-agent".into(),
+            approval_ref: "apv_bad".into()
+        }
+        .request()
+        .is_err());
     }
 
     // No value can add a query parameter, change the route or reach

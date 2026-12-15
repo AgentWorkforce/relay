@@ -514,6 +514,23 @@ impl Outbound {
             ("POST", "/delegation/redeem") => {
                 self.redeem_delegation_route(pid, uid, &request.query).await
             }
+            ("POST", "/end") => {
+                // Check the socket's kernel caller before using the bridge's
+                // approval guard. The JSON body names the target and receipt.
+                self.authorize(pid, uid).await?;
+                let fields = payload(request, Purpose::Json)?;
+                crate::relay::server::call_from(
+                    &self.core,
+                    &crate::relay::daemon::CallContext {
+                        peer_pid: Some(pid),
+                        connection_id: None,
+                    },
+                    "agents.end",
+                    Value::Object(fields),
+                )
+                .await
+                .map_err(|error| OutboundError::new(403, "end_refused", error.message))
+            }
             ("POST", "/register") => self.register_route(pid, uid, request).await,
             ("POST", "/channels") => self.create_channel_route(pid, uid, request).await,
             ("POST" | "DELETE", "/channels/subscribe") => {

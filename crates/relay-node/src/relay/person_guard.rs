@@ -17,9 +17,11 @@
 //! agent, or one using the stored sign-in directly, is not stopped by it.
 
 use crate::relay::daemon::{CallContext, Core};
+use crate::relay::delegation::{is_approval_id, Action, Redeemed};
 use crate::relay::outbound::caller_session;
 use crate::relay::protocol::{ErrorKind, RpcError};
 use crate::relay::sessions::CallerMiss;
+use serde_json::Value;
 
 /// What a person send's caller is to the guard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,8 +108,79 @@ pub async fn admit_person_control(core: &Core, context: &CallContext) -> Result<
             ErrorKind::Refused,
             "This call changes the person's agents, and it comes from inside an agent \
              session on this computer. Ask the person to make this change in Agent Relay, \
-             or use `agent-relay-probe` for the session's own registration.",
+             or use `agent-relay-probe` for the session's own registration. To end a spawned agent, \
+             supply owner_approval.approval_ref to agents.end (or `agent-relay-probe end`).",
         )),
+    }
+}
+
+/// The exact Cloud action for ending a locally spawned agent. Use the stable
+/// registration id, rather than a mutable display name, in the approval.
+pub fn end_action(agent_id: &str) -> Action {
+    Action {
+        class: "destructive".into(),
+        target: format!("agents.end:{agent_id}"),
+        conditions: Vec::new(),
+        note: None,
+    }
+}
+
+/// Only a named, registered session can spend its approval on `agents.end`.
+/// An unattributed process cannot borrow the person's authority or an agent's
+/// credential. Cloud checks the exact action and consumes it before dispatch.
+pub async fn admit_agent_end(
+    core: &Core,
+    context: &CallContext,
+    raw: &Value,
+) -> Result<Option<String>, RpcError> {
+    let refused = || {
+        RpcError::new(
+            ErrorKind::Refused,
+            "An agent session may call agents.end only with owner_approval.approval_ref \
+         redeemed for the exact destructive agents.end:<agent-id> action.",
+        )
+    };
+    let Some(pid) = context.peer_pid else {
+        return Ok(None);
+    };
+    let session = match caller_session(core, pid).await {
+        Ok(session) => session,
+        Err(CallerMiss::NotASession) => return Ok(None),
+        Err(_) => return Err(refused()),
+    };
+    let approval = raw
+        .get("owner_approval")
+        .and_then(Value::as_object)
+        .filter(|object| object.len() == 1)
+        .and_then(|object| object.get("approval_ref"))
+        .and_then(Value::as_str)
+        .filter(|id| is_approval_id(id))
+        .ok_or_else(refused)?;
+    let name = raw
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(refused)?;
+    let own_registration = core
+        .once_spawns_save(|store| store.registration_for(&session.target).cloned())
+        .await
+        .ok_or_else(refused)?;
+    let (identity, token) = core
+        .agent_credential(&own_registration.name)
+        .ok_or_else(refused)?;
+    if identity.target != session.target {
+        return Err(refused());
+    }
+    let ended = core
+        .store
+        .read(|store| store.registration_named(name).cloned())
+        .ok_or_else(refused)?;
+    let action = end_action(&ended.agent_id);
+    match core
+        .redeem_delegation(&identity, &token, approval, &action)
+        .await
+    {
+        Redeemed::Ok { consumed: true, .. } => Ok(Some(ended.agent_id)),
+        _ => Err(refused()),
     }
 }
 
@@ -129,16 +202,49 @@ pub async fn admit_person_send(core: &Core, context: &CallContext) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relay::cloud_session::{CloudAccess, CloudAccount, CloudError};
     use crate::relay::daemon::{Config, Plugins};
     use crate::relay::delivery::DeliveryTiming;
     use crate::relay::paths::CorePaths;
     use crate::relay::push::PushTiming;
     use crate::relay::sessions::{DiscoveredSession, SessionDirectory, UnreadableSessionFile};
     use crate::relay::store::{Registration, SessionKind, Target};
+    use futures_util::future::BoxFuture;
     use serde_json::json;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+
+    #[derive(Default)]
+    struct RedeemCloud {
+        answer: Mutex<Value>,
+        calls: Mutex<Vec<Value>>,
+    }
+
+    impl CloudAccess for RedeemCloud {
+        fn account(&self) -> Option<CloudAccount> {
+            Some(CloudAccount {
+                site_url: "https://cast.test".into(),
+                workspace_id: "ws_1".into(),
+                user_id: None,
+            })
+        }
+
+        fn agent_owner(&self) -> Option<crate::relay::cloud_session::AgentOwner> {
+            None
+        }
+
+        fn request(
+            &self,
+            _: &'static str,
+            _: String,
+            body: Option<Value>,
+        ) -> BoxFuture<'_, Result<Value, CloudError>> {
+            self.calls.lock().unwrap().push(body.unwrap_or_default());
+            let answer = self.answer.lock().unwrap().clone();
+            Box::pin(async move { Ok(answer) })
+        }
+    }
 
     const REGISTERED: i32 = 4101;
     const UNREGISTERED: i32 = 4102;
@@ -193,7 +299,11 @@ mod tests {
         }
     }
 
-    fn core(home: &std::path::Path, callers: Arc<Callers>) -> Arc<Core> {
+    fn core_with_cloud(
+        home: &std::path::Path,
+        callers: Arc<Callers>,
+        cloud: Arc<RedeemCloud>,
+    ) -> Arc<Core> {
         let config = Config {
             paths: CorePaths::for_socket(home.join("core.sock")).unwrap(),
             home: home.into(),
@@ -207,6 +317,7 @@ mod tests {
         };
         let plugins = Plugins {
             sessions: callers,
+            cloud,
             ..Plugins::default()
         };
         let core = Core::with_plugins(config, plugins).0;
@@ -219,9 +330,19 @@ mod tests {
         }))
         .unwrap();
         core.store
-            .update(|store| store.registrations.push(registration))
+            .update(|store| {
+                store.registrations.push(registration);
+                store.tokens.insert(
+                    "codex-api".into(),
+                    crate::relay::workspace::Secret::new("at_own"),
+                );
+            })
             .unwrap();
         core
+    }
+
+    fn core(home: &std::path::Path, callers: Arc<Callers>) -> Arc<Core> {
+        core_with_cloud(home, callers, Arc::new(RedeemCloud::default()))
     }
 
     fn from(pid: Option<i32>) -> CallContext {
@@ -328,7 +449,12 @@ mod tests {
                         .await
                         .unwrap_err();
                 assert_eq!(refused.data.kind, ErrorKind::Refused, "{method} {pid}");
-                assert!(refused.message.contains("person's agents"), "{method}");
+                assert!(
+                    refused.message.contains("person's agents")
+                        || (method == "agents.end"
+                            && refused.message.contains("owner_approval.approval_ref")),
+                    "{method}"
+                );
             }
         }
         // Nothing changed: the registration is still there under its name.
@@ -354,6 +480,84 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn agent_end_requires_redeemed_approval_for_the_exact_target() {
+        let home = tempfile::tempdir().unwrap();
+        let callers = Arc::new(Callers {
+            sessions: HashMap::from([
+                (REGISTERED, session("registered-thread")),
+                (UNREGISTERED, session("unregistered-thread")),
+            ]),
+            ..Callers::default()
+        });
+        let cloud = Arc::new(RedeemCloud::default());
+        let core = core_with_cloud(home.path(), callers, cloud.clone());
+        let other: Registration = serde_json::from_value(json!({
+            "name": "other-agent", "agentID": "a_2",
+            "target": {"kind": "codex", "id": "other-thread"},
+            "baseURL": "https://cast.test", "registeredAt": "2026-11-01T12:00:00Z"
+        }))
+        .unwrap();
+        core.store
+            .update(|store| store.registrations.push(other))
+            .unwrap();
+        let context = from(Some(REGISTERED));
+        let missing = json!({"name": "other-agent"});
+        assert_eq!(
+            admit_agent_end(&core, &context, &missing)
+                .await
+                .unwrap_err()
+                .data
+                .kind,
+            ErrorKind::Refused
+        );
+        assert!(cloud.calls.lock().unwrap().is_empty());
+
+        let unregistered = from(Some(UNREGISTERED));
+        let approved =
+            json!({"name": "other-agent", "owner_approval": {"approval_ref": "apv_7Q2abcdEF"}});
+        assert!(admit_agent_end(&core, &unregistered, &approved)
+            .await
+            .is_err());
+        assert!(cloud.calls.lock().unwrap().is_empty());
+
+        *cloud.answer.lock().unwrap() = json!({"ok": false, "reason": "out_of_scope"});
+        assert!(admit_agent_end(&core, &context, &approved).await.is_err());
+        {
+            let calls = cloud.calls.lock().unwrap();
+            assert_eq!(calls[0]["recipient_agent_id"], "a_1");
+            assert_eq!(
+                calls[0]["action"],
+                json!({"class": "destructive", "target": "agents.end:a_2"})
+            );
+        }
+
+        *cloud.answer.lock().unwrap() = json!({"ok": true, "consumed": true});
+        assert_eq!(
+            admit_agent_end(&core, &context, &approved).await.unwrap(),
+            Some("a_2".into())
+        );
+        *cloud.answer.lock().unwrap() = json!({"ok": true, "consumed": false});
+        assert!(admit_agent_end(&core, &context, &approved).await.is_err());
+        // The same receipt for a different target is checked against that
+        // target; Cloud's out_of_scope verdict keeps it refused.
+        *cloud.answer.lock().unwrap() = json!({"ok": false, "reason": "out_of_scope"});
+        let wrong_target =
+            json!({"name": "codex-api", "owner_approval": {"approval_ref": "apv_7Q2abcdEF"}});
+        assert!(admit_agent_end(&core, &context, &wrong_target)
+            .await
+            .is_err());
+        {
+            let calls = cloud.calls.lock().unwrap();
+            assert_eq!(calls.last().unwrap()["action"]["target"], "agents.end:a_1");
+        }
+        let changed = core
+            .end_spawned_agent_if_id("other-agent", Some("a_1"))
+            .await
+            .unwrap_err();
+        assert_eq!(changed.data.kind, ErrorKind::Refused);
     }
 
     #[tokio::test]
