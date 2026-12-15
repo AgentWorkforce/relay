@@ -280,18 +280,15 @@ impl CodexRoutes for SystemCodexRoutes {
         let table = self.table.as_ref();
         let host = processes::conductor_executable(table, self.uid, thread)
             .or_else(|| processes::codex_app_executable(table, self.uid, thread));
-        let Some(executable) = host
-            .as_deref()
-            .filter(|executable| self.supports_queue(executable))
-            .or(self.config.executable.as_deref())
-        else {
-            return Err(QueueError::NotInstalled);
-        };
-        if !self.supports_queue(executable) {
-            return Err(QueueError::NotInstalled);
-        }
+        let executable = host
+            .iter()
+            .chain(self.config.executable.iter())
+            .find(|path| self.supports_queue(path))
+            .cloned()
+            .or_else(|| self.terminal_queue_executable(thread))
+            .ok_or(QueueError::NotInstalled)?;
         match self.runner.run_in_home(
-            executable,
+            &executable,
             &queue::arguments(&self.spelled(thread), text),
             QUEUE_TIMEOUT,
             &self.config.home,
@@ -312,6 +309,38 @@ impl CodexRoutes for SystemCodexRoutes {
 
     fn cleanup(&self, thread: &str, message_ref: &str) {
         queue::remove_owned(&self.config, thread, message_ref);
+    }
+}
+
+impl SystemCodexRoutes {
+    /// Orca can launch a Codex that the background core cannot find on PATH.
+    /// Borrow only the verified terminal's binary, never its environment or
+    /// its launch flags. In particular, `codex queue` rejects `--no-daemon`.
+    fn terminal_queue_executable(&self, thread: &str) -> Option<PathBuf> {
+        use super::super::stop_hook::trust::live;
+        use crate::relay::process::codex_runtime_proofs;
+
+        let table = self.table.as_ref();
+        let home = self.config.home.canonicalize().ok()?;
+        let proof = codex_runtime_proofs(table, self.uid, &home)
+            .into_iter()
+            .find(|proof| proof.thread().eq_ignore_ascii_case(thread))?;
+        let pid = proof.process_id();
+        if live::process_home(table, pid, None).ok()? != home
+            || live::sqlite_home(table, pid, &home).ok()?
+                != self.config.sqlite_home.canonicalize().ok()?
+        {
+            return None;
+        }
+        let executable = proof.terminal_executable(table, self.uid, &home)?;
+        if self.config.executable.as_deref() == Some(executable) || !self.supports_queue(executable)
+        {
+            return None;
+        }
+        // The support probe may have taken seconds.
+        proof
+            .terminal_executable(table, self.uid, &home)
+            .map(Path::to_owned)
     }
 }
 

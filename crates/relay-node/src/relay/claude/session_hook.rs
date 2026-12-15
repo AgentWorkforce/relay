@@ -1105,6 +1105,26 @@ mod tests {
     }
 
     #[test]
+    fn npm_native_claude_is_found_by_its_executable() {
+        // `npm i -g @anthropic-ai/claude-code` runs the native binary from
+        // the package's `bin/claude.exe`, whatever its arguments say.
+        let table = processes(&["claude-code-session"], true);
+        let mut claude = table.process_record(100).unwrap();
+        claude.executable =
+            Some("/usr/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe".into());
+        table.insert(100, claude.clone());
+        assert_eq!(claude_ancestor(&table, 200), Some(100));
+        assert!(has_person(&table, 200));
+        // A `claude.exe` elsewhere is not Claude Code outside Windows.
+        claude.executable = Some("/usr/local/bin/claude.exe".into());
+        table.insert(100, claude);
+        assert_eq!(
+            claude_ancestor(&table, 200),
+            if cfg!(windows) { Some(100) } else { None }
+        );
+    }
+
+    #[test]
     fn automatic_activation_tells_claude_it_joins_without_asking() {
         let body = br#"{"ok":true,"data":{"auto_activate":true,"allow_self_registration":true,"session":{"registered":false,"auto_activates":true}}}"#;
         assert_eq!(read_status(200, body), StatusRead::Joining);
