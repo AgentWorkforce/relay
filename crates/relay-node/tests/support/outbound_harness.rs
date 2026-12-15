@@ -99,6 +99,7 @@ struct FakeJoin {
     calls: Mutex<Vec<JoinCall>>,
     /// Cloud's current expiry for the Connect, as its roster reports it.
     expiry: Mutex<Result<Option<String>, OutboundError>>,
+    owner_questions: Mutex<Vec<(String, String, Secret, Value)>>,
 }
 
 /// One participant of Cloud's roster.
@@ -126,6 +127,7 @@ impl FakeJoin {
             read_sites: Mutex::default(),
             calls: Mutex::default(),
             expiry: Mutex::new(Ok(None)),
+            owner_questions: Mutex::default(),
         }
     }
 
@@ -172,6 +174,22 @@ impl FakeJoin {
 }
 
 impl ConnectJoinClient for FakeJoin {
+    fn owner_question(
+        &self,
+        site: &str,
+        connect_id: &str,
+        token: &Secret,
+        body: &Value,
+    ) -> Result<Value, OutboundError> {
+        self.owner_questions.lock().unwrap().push((
+            site.into(),
+            connect_id.into(),
+            token.clone(),
+            body.clone(),
+        ));
+        Ok(json!({"request_id":"huq_connect1","status":"pending","severity":"urgent"}))
+    }
+
     fn join(
         &self,
         link: &str,
@@ -254,19 +272,19 @@ impl Harness {
     }
 
     async fn start_full(serve: bool, agent_led_defaults_at_start: bool) -> Harness {
-        Harness::start_inner(serve, agent_led_defaults_at_start, true, false).await
+        Harness::start_inner(serve, agent_led_defaults_at_start, true, false, None).await
     }
 
     /// A core whose person never chose Auto-activate: live sessions join
     /// on their own in the background.
     async fn start_unchosen() -> Harness {
-        Harness::start_inner(true, false, false, false).await
+        Harness::start_inner(true, false, false, false, None).await
     }
 
     /// A gate-only install: the account's workspace names a relaygate (the
     /// fake) and no key, and the sign-in hands out a device token.
     async fn start_gate() -> Harness {
-        Harness::start_inner(true, false, true, true).await
+        Harness::start_inner(true, false, true, true, None).await
     }
 
     async fn start_inner(
@@ -274,6 +292,7 @@ impl Harness {
         agent_led_defaults_at_start: bool,
         opt_out: bool,
         gate: bool,
+        cloud_access: Option<Arc<support::bridge::FakeCloud>>,
     ) -> Harness {
         let fake = FakeRelaycast::start(Behaviour::default()).await;
         let connect_fake = FakeRelaycast::start(Behaviour::default()).await;
@@ -325,6 +344,15 @@ impl Harness {
             WORKSPACE_KEY,
             &fake.base_url,
         );
+        if let Some(account) = cloud_access
+            .as_ref()
+            .and_then(|cloud| cloud.account.lock().unwrap().clone())
+        {
+            let path = home.join("app-data/injectable-agents.json");
+            let mut store: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            store["cloud"]["accountWorkspaceID"] = json!(account.workspace_id);
+            std::fs::write(path, serde_json::to_vec(&store).unwrap()).unwrap();
+        }
         // These fixtures register sessions by hand: an explicit opt-out keeps
         // default automatic activation from registering them first.
         if opt_out && !agent_led_defaults_at_start {
@@ -407,7 +435,9 @@ impl Harness {
                 serving: serving.clone(),
                 agent_led_defaults_at_start,
             }),
-            cloud: if gate {
+            cloud: if let Some(cloud) = cloud_access {
+                cloud
+            } else if gate {
                 let cloud = support::bridge::FakeCloud::new("user-1");
                 *cloud.device_token.lock().unwrap() =
                     Some(Secret::new("sh_at_test_device_session"));

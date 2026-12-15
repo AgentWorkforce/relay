@@ -245,6 +245,28 @@ mod socket_request_tests {
         }
     }
 
+    #[test]
+    fn generated_owner_question_commands_keep_hyphen_prefixed_keys() {
+        use crate::relay::session_cli::SessionCommand;
+        use std::path::Path;
+        for key in ["release", "-release"] {
+            let question = SessionCommand::AskOwnerQuestion {
+                severity: "blocking".into(),
+                idempotency_key: key.into(),
+                connect: true,
+            };
+            let line = question
+                .command_line(Path::new("/probe"), Path::new("/s/relay.sock"), None)
+                .unwrap();
+            let cli = Cli::try_parse_from(line.split_whitespace()).unwrap();
+            let Commands::Node(command) = cli.command else {
+                panic!("session command expected");
+            };
+            let (_, parsed, _) = relay_commands::session_command(&command).unwrap();
+            assert_eq!(parsed, question);
+        }
+    }
+
     // Review on #2019: the read Codex's sandbox rules allow names the
     // socket, and `--dev` cannot point it at another one.
     #[test]
@@ -297,6 +319,20 @@ mod sandbox_rule_reach_tests {
             ),
             "fetch-attachment" => (&[("POST", "/attachments/fetch")], &["file_id"]),
             "connect-send" => (&[("POST", "/connect/send")], &["to"]),
+            "ask-owner-question" => (
+                &[
+                    ("POST", "/owner/questions"),
+                    ("POST", "/connect/owner/questions"),
+                ],
+                &["severity", "idempotency_key"],
+            ),
+            "get-owner-question" => (
+                &[
+                    ("GET", "/owner/questions"),
+                    ("GET", "/connect/owner/questions"),
+                ],
+                &["request_id"],
+            ),
             "subscribe-channel" => (
                 &[
                     ("POST", "/channels"),
@@ -472,6 +508,19 @@ mod sandbox_rule_reach_tests {
                     .collect();
                 suffixes.extend(longer);
             }
+            if pattern[1] == "ask-owner-question" {
+                let ask = vec![
+                    "--severity",
+                    "urgent",
+                    "--idempotency-key",
+                    "blocker&owner=other",
+                ];
+                suffixes.push(ask.clone());
+                suffixes.push([ask, vec!["--connect"]].concat());
+            } else if pattern[1] == "get-owner-question" {
+                suffixes.push(vec!["huq_exampleid"]);
+                suffixes.push(vec!["huq_exampleid", "--connect"]);
+            }
             // Longer, purposeful attempts at every other route.
             for (other_method, other_route) in SESSION_ROUTES {
                 suffixes.push(vec!["--method", other_method, "--path", other_route]);
@@ -563,7 +612,7 @@ mod sandbox_rule_reach_tests {
         for subcommand in crate::relay::session_cli::ALLOWED_SUBCOMMANDS {
             let argv = [
                 "agent-relay-node",
-                subcommand,
+                *subcommand,
                 "--socket",
                 "/s/relay.sock",
                 "--socket",

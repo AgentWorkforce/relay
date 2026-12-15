@@ -217,6 +217,45 @@ pub trait CloudAccess: Send + Sync + 'static {
         Box::pin(async { None })
     }
 
+    /// Sends a body containing a registration credential only as the exact
+    /// account and sign-in generation that authorized it. Keeps the HTTP
+    /// status and response metadata for the bound caller.
+    fn request_for_account<'a>(
+        &'a self,
+        account: &'a CloudAccount,
+        generation: u64,
+        method: &'static str,
+        path: String,
+        body: Value,
+    ) -> BoxFuture<'a, Result<Answer, CloudError>> {
+        Box::pin(async move {
+            let still_bound = || {
+                self.account().as_ref() == Some(account)
+                    && self.may_sync_identities()
+                    && self.identity_sync_generation() == generation
+            };
+            if !still_bound() {
+                return Err(CloudError::Rejected);
+            }
+            let (site, bearer) = self.credential(None).await.ok_or(CloudError::Rejected)?;
+            if site != account.site_url || !still_bound() {
+                return Err(CloudError::Rejected);
+            }
+            let reply = api_answer(&site, &bearer, method, &path, Some(body.clone())).await?;
+            if reply.status != 401 || !still_bound() {
+                return Ok(reply);
+            }
+            let (site, bearer) = self
+                .credential(Some(bearer))
+                .await
+                .ok_or(CloudError::Rejected)?;
+            if site != account.site_url || !still_bound() {
+                return Err(CloudError::Rejected);
+            }
+            api_answer(&site, &bearer, method, &path, Some(body)).await
+        })
+    }
+
     /// The desktop's sign-in session bearer (`sh_at_…`), refreshed by the
     /// plugin if near expiry; `None` when signed out. A gate-only install
     /// enrols its agents at relaygate with it; it is sent nowhere else.
@@ -353,19 +392,29 @@ pub async fn api(
     path: &str,
     body: Option<Value>,
 ) -> Result<Value, CloudError> {
-    let answer = cloud_http::send(
+    let answer = api_answer(site_url, bearer, method, path, body).await?;
+    if answer.ok() {
+        Ok(answer.body)
+    } else {
+        Err(status_error(&answer))
+    }
+}
+
+async fn api_answer(
+    site_url: &str,
+    bearer: &Secret,
+    method: &'static str,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Answer, CloudError> {
+    Ok(cloud_http::send(
         method,
         format!("{}{path}", api_base(site_url)),
         Some(bearer.expose().to_string()),
         body,
         timeout_for(path),
     )
-    .await?;
-    if answer.ok() {
-        Ok(answer.body)
-    } else {
-        Err(status_error(&answer))
-    }
+    .await?)
 }
 
 /// Trades the refresh token for a new session. Cloud rotates the refresh
@@ -511,12 +560,70 @@ pub fn identity_from_whoami(value: Value) -> Result<Identity, CloudError> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn private_request_rejects_a_sign_in_change_while_holding_its_credential() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        struct ChangingCredential {
+            account: CloudAccount,
+            generation: AtomicU64,
+        }
+        impl CloudAccess for ChangingCredential {
+            fn account(&self) -> Option<CloudAccount> {
+                Some(self.account.clone())
+            }
+            fn agent_owner(&self) -> Option<AgentOwner> {
+                None
+            }
+            fn identity_sync_generation(&self) -> u64 {
+                self.generation.load(Ordering::SeqCst)
+            }
+            fn request(
+                &self,
+                _: &'static str,
+                _: String,
+                _: Option<Value>,
+            ) -> BoxFuture<'_, Result<Value, CloudError>> {
+                panic!("a private request must never use an unpinned credential")
+            }
+            fn credential(&self, _: Option<Secret>) -> BoxFuture<'_, Option<(String, Secret)>> {
+                Box::pin(async move {
+                    self.generation.fetch_add(1, Ordering::SeqCst);
+                    Some((self.account.site_url.clone(), Secret::new("fixture-bearer")))
+                })
+            }
+        }
+        let cloud = ChangingCredential {
+            account: CloudAccount {
+                site_url: "http://127.0.0.1:1".into(),
+                workspace_id: "workspace".into(),
+                user_id: Some("owner".into()),
+            },
+            generation: AtomicU64::new(1),
+        };
+        assert_eq!(
+            cloud
+                .request_for_account(
+                    &cloud.account,
+                    1,
+                    "POST",
+                    "/owner-questions".into(),
+                    json!({"request_id": "huq_fixture01"}),
+                )
+                .await,
+            Err(CloudError::Rejected)
+        );
+    }
+
     /// Control's gate-only refusal is told apart from any other 403, in
     /// its flat shape (the messaging identity route) and as an envelope;
     /// the gate it names is kept only when it is a valid origin.
     #[test]
     fn a_gate_only_refusal_names_its_gate() {
-        let answer = |status: u16, body: Value| Answer { status, body };
+        let answer = |status: u16, body: Value| Answer {
+            status,
+            body,
+            retry_after_secs: None,
+        };
         let flat = answer(
             403,
             json!({"error": "gate_only", "message": "Use relaygate",

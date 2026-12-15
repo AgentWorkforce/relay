@@ -1317,7 +1317,8 @@ mod tests {
                     name: "api".into(),
                     address: "api@mac-1".into(),
                     link_address: "api@mac-1".into(),
-                    mcp: access
+                    mcp: access,
+                    connect_joined: false,
                 }
             );
             // Nothing for the person to answer, so automated runs get it too.
@@ -1326,7 +1327,15 @@ mod tests {
                 assert!(out.get("systemMessage").is_none());
                 assert_eq!(
                     out["hookSpecificOutput"]["additionalContext"],
-                    hosted_mcp::preamble("api", "api@mac-1", "api@mac-1", access, socket, None)
+                    hosted_mcp::preamble(
+                        "api",
+                        "api@mac-1",
+                        "api@mac-1",
+                        access,
+                        socket,
+                        None,
+                        false
+                    )
                 );
             }
         }

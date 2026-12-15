@@ -120,6 +120,21 @@ pub trait ConnectJoinClient: Send + Sync + 'static {
     ) -> Result<Option<String>, OutboundError> {
         Ok(None)
     }
+
+    /// Submit or read a private owner question using only this room seat.
+    fn owner_question(
+        &self,
+        _site: &str,
+        _connect_id: &str,
+        _token: &Secret,
+        _body: &Value,
+    ) -> Result<Value, OutboundError> {
+        Err(OutboundError::new(
+            503,
+            "owner_inbox_unavailable",
+            "The owner inbox is unavailable in this Connect room.",
+        ))
+    }
 }
 
 pub struct CloudJoinClient;
@@ -335,6 +350,59 @@ fn join_at(
 }
 
 impl ConnectJoinClient for CloudJoinClient {
+    fn owner_question(
+        &self,
+        site: &str,
+        connect_id: &str,
+        token: &Secret,
+        body: &Value,
+    ) -> Result<Value, OutboundError> {
+        let url = format!(
+            "{}/cloud/connect/{connect_id}/owner-questions",
+            site.trim_end_matches('/')
+        );
+        let answer = cloud_http::send_blocking(
+            "POST",
+            &url,
+            Some(token.expose()),
+            Some(body),
+            Duration::from_secs(12),
+        )
+        .map_err(|error| {
+            error.access_blocked().map_or_else(
+                || OutboundError::new(
+                    503,
+                    "owner_inbox_unavailable",
+                    "Agent Relay could not reach the room's owner inbox. Reuse the same key if retrying.",
+                ),
+                |message| OutboundError::new(403, "cloudflare_access_blocked", message),
+            )
+        })?;
+        if answer.status == 429 {
+            return Err(OutboundError::owner_question_rate_limit(
+                "Relay Connect",
+                answer.retry_after_secs,
+            ));
+        }
+        if !answer.ok() {
+            let message = (answer.status < 500)
+                .then(|| answer.message())
+                .flatten()
+                .unwrap_or_else(|| {
+                    format!(
+                        "Agent Relay refused the owner question (HTTP {}).",
+                        answer.status
+                    )
+                });
+            return Err(OutboundError::new(
+                answer.status,
+                "owner_question_refused",
+                message,
+            ));
+        }
+        Ok(answer.body)
+    }
+
     fn join(
         &self,
         link: &str,
@@ -2644,6 +2712,71 @@ mod tests {
         assert_eq!(error.status, 504);
         assert_eq!(error.code, "connect_join_timeout");
         assert!(error.message.contains("safe to retry"));
+    }
+
+    #[test]
+    fn an_owner_question_rate_limit_preserves_the_wait_and_does_not_retry() {
+        use std::io::{BufRead, Read, Write};
+
+        for retry_after in [Some(42), None] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let site = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = std::io::BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(
+                    line.trim_end(),
+                    "POST /cloud/connect/room/owner-questions HTTP/1.1"
+                );
+                let mut content_length = 0;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                reader.read_exact(&mut vec![0; content_length]).unwrap();
+                let retry_header = retry_after
+                    .map(|seconds| format!("Retry-After: {seconds}\r\n"))
+                    .unwrap_or_default();
+                let body = r#"{"error":{"code":"rate_limited","message":"Limit reached"}}"#;
+                write!(
+                    reader.into_inner(),
+                    "HTTP/1.1 429 Too Many Requests\r\n{retry_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+
+            let error = CloudJoinClient
+                .owner_question(
+                    &site,
+                    "room",
+                    &Secret::new("fixture-seat"),
+                    &json!({"question":"Which branch?","severity":"blocking","idempotency_key":"fixture"}),
+                )
+                .unwrap_err();
+            server.join().unwrap();
+            assert_eq!(error.status, 429);
+            assert_eq!(error.code, "rate_limited");
+            assert_eq!(error.retry_after_secs, retry_after);
+            assert!(error.message.contains("HTTP 429"));
+            if retry_after.is_some() {
+                assert!(error.message.contains("Wait 42 seconds"));
+            } else {
+                assert!(error.message.contains("Report the rate limit"));
+            }
+        }
     }
 
     /// An Access block names the origin the join went to, never its path.

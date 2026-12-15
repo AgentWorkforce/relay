@@ -19,6 +19,7 @@ const MAX_BODY: u64 = 4 * 1024 * 1024;
 pub struct Answer {
     pub status: u16,
     pub body: Value,
+    pub retry_after_secs: Option<u64>,
 }
 
 impl Answer {
@@ -94,6 +95,7 @@ pub fn sendable(url: &str) -> bool {
 pub struct Raw {
     pub status: u16,
     pub body: Vec<u8>,
+    pub retry_after_secs: Option<u64>,
 }
 
 /// Why a raw request got no answer.
@@ -259,6 +261,9 @@ fn send_raw_with_access(
         };
         let status = response.status();
         received_status = Some(status);
+        let retry_after_secs = response
+            .header("Retry-After")
+            .and_then(|value| super::integrations::retry_after_seconds(value, chrono::Utc::now()));
         let access_answer = AccessAnswer::of(&response);
         let mut bytes = Vec::new();
         response
@@ -282,6 +287,7 @@ fn send_raw_with_access(
         Ok(Raw {
             status,
             body: bytes,
+            retry_after_secs,
         })
     })();
     match &result {
@@ -327,6 +333,7 @@ pub fn send_blocking_with_headers(
     Ok(Answer {
         status: raw.status,
         body,
+        retry_after_secs: raw.retry_after_secs,
     })
 }
 
@@ -649,7 +656,11 @@ mod tests {
 
     #[test]
     fn a_failure_keeps_only_cloud_s_one_line_message() {
-        let answer = |body| Answer { status: 400, body };
+        let answer = |body| Answer {
+            status: 400,
+            body,
+            retry_after_secs: None,
+        };
         assert_eq!(
             answer(json!({"error": {"message": "Workspace not found"}})).message(),
             Some("Workspace not found".into())
@@ -672,11 +683,13 @@ mod tests {
         let answer = Answer {
             status: 200,
             body: json!({"ok": true, "data": {"a": 1}}),
+            retry_after_secs: None,
         };
         assert_eq!(answer.inner(), &json!({"a": 1}));
         let bare = Answer {
             status: 200,
             body: json!({"a": 2}),
+            retry_after_secs: None,
         };
         assert_eq!(bare.inner(), &json!({"a": 2}));
     }
