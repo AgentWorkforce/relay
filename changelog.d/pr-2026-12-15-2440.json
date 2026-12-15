@@ -1,0 +1,10 @@
+{
+  "number": 2440,
+  "title": "fix(relay-node): Claude hooks run without Git Bash on Windows (customer-success #8/#4)",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-15T21:15:59Z",
+  "mergeCommit": "dcb72310dad207799fb18f19988fe26859494e67",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}
