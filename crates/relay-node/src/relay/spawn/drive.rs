@@ -1383,14 +1383,17 @@ impl Core {
         if registration.target.kind == crate::relay::store::SessionKind::Codex
             && registration.spawn.is_none()
         {
+            let supported = crate::relay::native_continuation::supported();
+            if !supported {
+                return codex_owner_route_absent(false, None);
+            }
             let (directory, target) = (self.plugins.sessions.clone(), registration.target.clone());
-            return tokio::task::spawn_blocking(move || {
-                directory.codex_app_host_owns_input(&target)
-            })
-            .await
-            .ok()
-            .flatten()
-                == Some(true);
+            let host_owns =
+                tokio::task::spawn_blocking(move || directory.codex_app_host_owns_input(&target))
+                    .await
+                    .ok()
+                    .flatten();
+            return codex_owner_route_absent(supported, host_owns);
         }
         if registration.target.kind != crate::relay::store::SessionKind::ClaudeTerminal
             || registration.spawn.is_some()
@@ -1679,5 +1682,38 @@ impl Core {
             "{harness} approval reply from {}: {result:?}",
             approver.describe()
         ))
+    }
+}
+
+/// Whether a person-opened (not spawned) Codex chat has no owner-native
+/// route, so the owner's fresh DM takes its peer inbox (turn hook or queue).
+/// Where native continuation is unsupported (Windows has no verified Codex
+/// window-router transport), there is no owner route at all: selecting native
+/// input would only end in a permanent refusal and the message would never
+/// reach the chat. Elsewhere only a recognized app host that owns the input
+/// makes it absent; unknown is never absent.
+fn codex_owner_route_absent(native_supported: bool, host_owns_input: Option<bool>) -> bool {
+    !native_supported || host_owns_input == Some(true)
+}
+
+#[cfg(test)]
+mod codex_owner_route_tests {
+    use super::codex_owner_route_absent;
+
+    // An iOS owner DM to a Windows Codex Desktop chat was refused for good
+    // ("Native mobile continuation was disabled or its session changed.")
+    // because the unknown app host did not count as absent.
+    #[test]
+    fn unsupported_native_continuation_has_no_codex_owner_route() {
+        assert!(codex_owner_route_absent(false, None));
+        assert!(codex_owner_route_absent(false, Some(false)));
+        assert!(codex_owner_route_absent(false, Some(true)));
+    }
+
+    #[test]
+    fn supported_platforms_keep_unknown_hosts_on_the_native_route() {
+        assert!(!codex_owner_route_absent(true, None));
+        assert!(!codex_owner_route_absent(true, Some(false)));
+        assert!(codex_owner_route_absent(true, Some(true)));
     }
 }
