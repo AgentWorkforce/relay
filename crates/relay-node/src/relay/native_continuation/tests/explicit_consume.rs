@@ -894,7 +894,12 @@ async fn native_consumption_peer_late_input_survives_restart_and_preserves_accep
     assert_eq!(row.consumption.as_ref().unwrap().consume_turn_id, "provider-verified-later-turn");
     assert_eq!(native.peer_attempts.load(Ordering::SeqCst), 1);
     restarted.retry_native_consumptions().await;
-    assert_eq!(restarted.store.read(|store| store.native_reads.as_ref().unwrap()[0].clone()), row);
+    assert_eq!(
+        restarted
+            .store
+            .read(|store| store.native_reads.as_ref().unwrap()[0].clone()),
+        row
+    );
     assert_eq!(server.calls("POST", &consume_path).len(), 1);
 }
 
@@ -960,6 +965,26 @@ async fn native_consumption_failed_post_delivery_store_save_recovers_after_retry
         .is_none());
     assert_eq!(native.peer_attempts.load(Ordering::SeqCst), 1);
     *cloud.user.lock().unwrap() = original_user;
+    // A changed target cannot bypass the pending original by selecting a new
+    // recovery filename and handing the same delivery to another session.
+    let mut replacement = registration.clone();
+    replacement.target.id = "replacement-session".into();
+    restarted
+        .store
+        .update_latest(|store| store.update(replacement))
+        .unwrap();
+    restarted
+        .handle_native_fixture(&delivery, &registration)
+        .await;
+    assert!(journal.exists());
+    assert_eq!(native.peer_attempts.load(Ordering::SeqCst), 1);
+    assert!(restarted
+        .native_settlement_reservation(&registration, &id)
+        .is_none());
+    restarted
+        .store
+        .update_latest(|store| store.update(registration.clone()))
+        .unwrap();
     restarted
         .handle_native_fixture(&delivery, &registration)
         .await;

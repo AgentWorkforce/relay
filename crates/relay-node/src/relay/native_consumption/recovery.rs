@@ -140,21 +140,11 @@ fn authority_scope(registration: &Registration) -> String {
         .unwrap(),
     )
 }
-fn journal_path(
-    core: &Core,
-    base: &str,
-    recipient: &str,
-    session: &str,
-    delivery: &str,
-) -> PathBuf {
-    let key = serde_json::to_string(&(
-        "relay.native-input-recovery.v1",
-        base,
-        recipient,
-        session,
-        delivery,
-    ))
-    .unwrap();
+// A pending original must fence the delivery even after its target changes.
+// The original session/gate remains frozen in the entry, never in its lookup.
+fn journal_path(core: &Core, base: &str, recipient: &str, delivery: &str) -> PathBuf {
+    let key = serde_json::to_string(&("relay.native-input-recovery.v1", base, recipient, delivery))
+        .unwrap();
     journal_root(core).join(format!("{}.json", text_digest(&key)))
 }
 fn failed(path: &Path, error: impl std::fmt::Display) -> StoreError {
@@ -234,7 +224,6 @@ impl Core {
             self,
             &registration.base_url,
             &registration.agent_id,
-            &registration.target.id,
             &delivery.id,
         );
         let lock_path = journal_root(self).join("journal.lock");
@@ -294,7 +283,6 @@ impl Core {
             self,
             &registration.base_url,
             &registration.agent_id,
-            &registration.target.id,
             &delivery.id,
         );
         match load(&path) {
