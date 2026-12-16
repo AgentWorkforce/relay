@@ -102,33 +102,57 @@ pub fn is_t3_chat(
     registry: &Registry,
 ) -> bool {
     if table.start_clock() == StartClock::Windows {
-        return windows_t3_chat(table, session);
+        return windows_t3_chat(table, session, registry);
     }
     is_structured_chat_process(table, session.pid) && hosted_by(table, session, registry, is_t3_app)
 }
 
 /// Windows cannot observe another process's terminal attachment. Require the
-/// SDK's two stream-json flags and a direct launch by T3's desktop backend.
-fn windows_t3_chat(table: &dyn ProcessTable, session: &TerminalSession) -> bool {
+/// SDK's two stream-json flags and a bounded launch chain from T3's backend.
+fn windows_t3_chat(
+    table: &dyn ProcessTable,
+    session: &TerminalSession,
+    registry: &Registry,
+) -> bool {
     if session.kind.as_deref() != Some("interactive") {
+        t3_code::rejected("claude", session.pid, "registry kind is not interactive");
         return false;
     }
     let table = table.uncached().unwrap_or(table);
     let Some(process) = table.process(session.pid) else {
+        t3_code::rejected("claude", session.pid, "agent process missing");
         return false;
     };
     let arguments = table.arguments(session.pid);
-    session
+    let reason = if !session
         .proc_start
         .as_deref()
         .is_some_and(|start| claude_start_matches(StartClock::Windows, start, &process))
-        && stream_json(&arguments, "--input-format")
-        && stream_json(&arguments, "--output-format")
-        && !print_mode(&arguments)
-        && table.is_trusted_claude(session.pid)
-        && t3_code::windows_backend(table, process.uid, process.parent).is_some()
-        && table.process(session.pid) == Some(process)
-        && !table.zombie(session.pid)
+    {
+        Some("agent start time mismatch")
+    } else if !stream_json(&arguments, "--input-format")
+        || !stream_json(&arguments, "--output-format")
+        || print_mode(&arguments)
+    {
+        Some("requires stream-json input/output without print mode")
+    } else if !table.is_trusted_claude(session.pid) {
+        Some("untrusted Claude executable")
+    } else {
+        t3_code::windows_backend_for_agent(table, process.uid, session.pid, &|pid| {
+            registry.sessions.iter().any(|other| other.pid == pid)
+                || registry.unreadable.iter().any(|other| other.pid == pid)
+        })
+        .err()
+    };
+    if let Some(reason) = reason {
+        t3_code::rejected("claude", session.pid, reason);
+        return false;
+    }
+    let current = table.process(session.pid) == Some(process) && !table.zombie(session.pid);
+    if !current {
+        t3_code::rejected("claude", session.pid, "agent incarnation changed or exited");
+    }
+    current
 }
 
 fn stream_json(arguments: &[String], option: &str) -> bool {
@@ -460,7 +484,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_t3_only_recognizes_direct_structured_child_of_the_packaged_backend() {
+    fn windows_t3_recognizes_bounded_wrappers_but_refuses_nested_sessions() {
         let host = r"C:\Users\me\AppData\Local\Programs\T3 Code (Beta)\T3 Code (Beta).exe";
         let entry = r"C:\Users\me\AppData\Local\Programs\T3 Code (Beta)\resources\server.asar\apps\server\dist\bin.mjs";
         let table = FakeProcesses {
@@ -493,6 +517,60 @@ mod tests {
         let mut nested = session(13, Some("interactive"));
         nested.proc_start = top.proc_start.clone();
         assert!(!is_t3_chat(&table, &nested, &registry(&[&top, &nested])));
+        for (wrappers, accepted) in [
+            (vec!["cmd.exe"], true),
+            (vec!["node.exe", "cmd.exe"], true),
+            (vec!["cmd.exe"; 4], true),
+            (vec!["cmd.exe"; 5], false),
+            (vec!["foreign.exe"], false),
+        ] {
+            let mut parent = 11;
+            for (index, wrapper) in wrappers.iter().rev().enumerate() {
+                let pid = 20 + index as i32;
+                table.insert(
+                    pid,
+                    FakeProcess {
+                        arguments: vec![
+                            (*wrapper).into(),
+                            r"C:\npm\node_modules\@anthropic-ai\claude-code\cli.js".into(),
+                        ],
+                        ..process(parent, Some(&format!(r"C:\Program Files\nodejs\{wrapper}")))
+                    },
+                );
+                parent = pid;
+            }
+            table.processes.lock().unwrap().get_mut(&12).unwrap().parent = parent;
+            assert_eq!(
+                is_t3_chat(&table, &top, &registry(&[&top])),
+                accepted,
+                "{wrappers:?}"
+            );
+            if accepted {
+                let registered_wrapper = session(parent, Some("interactive"));
+                assert!(!is_t3_chat(
+                    &table,
+                    &top,
+                    &registry(&[&top, &registered_wrapper])
+                ));
+                let unreadable = Registry {
+                    sessions: vec![top.clone()],
+                    unreadable: vec![UnreadableSessionFile {
+                        pid: parent,
+                        path: "/unreadable".into(),
+                        error: "unreadable".into(),
+                    }],
+                };
+                assert!(!is_t3_chat(&table, &top, &unreadable));
+                table
+                    .processes
+                    .lock()
+                    .unwrap()
+                    .get_mut(&parent)
+                    .unwrap()
+                    .uid = 99;
+                assert!(!is_t3_chat(&table, &top, &registry(&[&top])));
+            }
+        }
         top.proc_start = Some("999".into());
         assert!(!is_t3_chat(&table, &top, &registry(&[&top])));
         assert!(!is_t3_app(Path::new(
