@@ -2632,7 +2632,7 @@ mod tests {
         let message = "fleet-message";
         let text = format!(
             "[via Agent Relay — from @fixture · ref {}]\nbody",
-            MessageRef::of(message)
+            crate::relay::delivery::policy::MessageRef::of(message)
         );
         let write = |home: &Path, session: &str, turn: &str| {
             let directory = home.join("sessions/2026/12/16");
