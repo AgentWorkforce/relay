@@ -143,9 +143,12 @@ fn authority_scope(registration: &Registration) -> String {
 // A pending original must fence the delivery even after its target changes.
 // The original session/gate remains frozen in the entry, never in its lookup.
 fn journal_path(core: &Core, base: &str, recipient: &str, delivery: &str) -> PathBuf {
+    journal_root(core).join(journal_name(base, recipient, delivery))
+}
+fn journal_name(base: &str, recipient: &str, delivery: &str) -> String {
     let key = serde_json::to_string(&("relay.native-input-recovery.v1", base, recipient, delivery))
         .unwrap();
-    journal_root(core).join(format!("{}.json", text_digest(&key)))
+    format!("{}.json", text_digest(&key))
 }
 fn failed(path: &Path, error: impl std::fmt::Display) -> StoreError {
     StoreError::Write {
@@ -169,7 +172,12 @@ fn load(path: &Path) -> Result<Option<RecoveredInput>, StoreError> {
     }
     let entry: RecoveredInput =
         serde_json::from_slice(&bytes).map_err(|_| failed(path, "invalid recovery record"))?;
-    if !entry.valid() {
+    let expected = journal_name(
+        &entry.attempt.base_url,
+        &entry.attempt.recipient_id,
+        &entry.attempt.delivery_id,
+    );
+    if !entry.valid() || path.file_name() != Some(std::ffi::OsStr::new(&expected)) {
         return Err(failed(path, "inconsistent recovery record"));
     }
     Ok(Some(entry))
@@ -289,7 +297,9 @@ impl Core {
             Ok(None) => false,
             Err(_) => true,
             Ok(Some(entry)) => {
-                if entry.attempt.message_id == delivery.message_id {
+                if entry.attempt.delivery_id == delivery.id
+                    && entry.attempt.message_id == delivery.message_id
+                {
                     let _ = self.install_recovered_input(&path, &entry, registration);
                 }
                 true
