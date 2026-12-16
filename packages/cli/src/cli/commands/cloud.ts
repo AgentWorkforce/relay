@@ -54,6 +54,10 @@ const CLOUD_SYNC_PATCH_EXCLUDES = [
   '.workflow-context/**',
 ] as const;
 
+/**
+ * Build Git arguments that exclude Relay-owned workflow files.
+ * @returns Arguments to pass directly to Git without shell quoting.
+ */
 export function buildCloudSyncPatchExcludeArgs(): string[] {
   return CLOUD_SYNC_PATCH_EXCLUDES.map((pattern) => `--exclude=${pattern}`);
 }
