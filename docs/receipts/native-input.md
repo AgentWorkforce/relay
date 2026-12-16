@@ -26,15 +26,26 @@ ambiguous or unsupported rollouts retain unknown read state. Claude and other
 adapters retain their existing behavior until an exact verified input signal is
 implemented; the separate trusted Codex helper-read producer remains available.
 
-## Qualification still required
+## Qualification
 
-- Existing owned disposable native session against an isolated actual Engine.
-- Genuine consume followed by original-sender disconnect/reconnect recovery.
-- Foreign sender cannot recover the private positive receipt.
-- iPad Accepted/Read rendering with the app and iOS owners.
+The owned native journey passed on 2026-12-16 at clean Core source
+`5e1a675190359efe2f7580e0044b36f755e5d3e1`: actual Codex input, canonical
+acceptance without Read, later explicit consumption, recipient Core instance
+reopen, original-sender native-node disconnect/reconnect recovery and foreign
+sender HTTP 404. Delivery preparation changed only `machinePrefix`; comparing
+the immutable authority scope allowed that metadata refresh.
 
-Fixture/store tests cover the source and outbox invariants only. They do not
-qualify a live native journey, a shipped build or an SLA.
+[Recorded proof](qa/native-reconnect-proof.json) pins the source, compiled Engine
+receipt module and dirty #732 source delta. The
+[render fixture](qa/native-read-render-fixture.json) substitutes synthetic
+identifiers in the actual positive canonical row and must never be submitted
+as API evidence. Four preceding ACK-only trials are retained outside Git as
+negative evidence.
+
+The journey uses a synthetic account adapter and a disposable Codex 0.172.0
+operator. It qualifies a Core instance reopen within one process, not an OS
+restart, Desktop sign-in, shipped application or device SLA. Verified Claude
+submit and iPad Accepted/Read render evidence remain open with their owners.
 
 ## Opt-in native journey
 
