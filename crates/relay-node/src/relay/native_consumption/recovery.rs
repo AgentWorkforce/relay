@@ -242,6 +242,10 @@ impl Core {
                 message_pointer::authenticate(&entry.binding.ingress_bytes())
                     .ok_or_else(|| failed(&path, "could not bind original input store"))?;
             self.write_input_recovery(&path, &entry)?;
+            self.native_unsaved_inputs
+                .lock()
+                .unwrap()
+                .insert(path.clone(), entry);
             Ok(true)
         };
         match reserve() {
@@ -276,11 +280,19 @@ impl Core {
         );
         match outcome {
             InjectOutcome::Retry(_) | InjectOutcome::Waiting(_) | InjectOutcome::Refused(_) => {
-                let _ = std::fs::remove_file(path);
+                let _ = std::fs::remove_file(&path);
+                self.native_unsaved_inputs.lock().unwrap().remove(&path);
             }
             InjectOutcome::Delivered => {}
             _ => {
-                if let Ok(Some(mut entry)) = load(&path) {
+                let memory = self
+                    .native_unsaved_inputs
+                    .lock()
+                    .unwrap()
+                    .get(&path)
+                    .cloned();
+                if let Ok(Some(mut entry)) = memory.map(Some).map(Ok).unwrap_or_else(|| load(&path))
+                {
                     entry.binding.input_store = self
                         .plugins
                         .injector
@@ -294,9 +306,7 @@ impl Core {
                             .lock()
                             .unwrap()
                             .insert(path.clone(), entry.clone());
-                        if self.write_input_recovery(&path, &entry).is_ok() {
-                            self.native_unsaved_inputs.lock().unwrap().remove(&path);
-                        }
+                        let _ = self.write_input_recovery(&path, &entry);
                     }
                 }
             }
@@ -342,7 +352,13 @@ impl Core {
         if let Some(lock) = &lock {
             let _ = lock.lock_exclusive();
         }
-        let mut entry = match load(&path)? {
+        let memory = self
+            .native_unsaved_inputs
+            .lock()
+            .unwrap()
+            .get(&path)
+            .cloned();
+        let mut entry = match memory.map(Some).map(Ok).unwrap_or_else(|| load(&path))? {
             Some(entry) if entry.matches(registration, delivery, text, account) => entry,
             Some(_) => return Err(failed(&path, "conflicting original input")),
             None => {
