@@ -386,7 +386,7 @@ impl Action {
                 if !named(branch) || !commit {
                     return None;
                 }
-                format!("push {} to {branch}", &sha[..8])
+                format!("push {} without force to {branch}", &sha[..8])
             }
         };
         Some((repo, words))

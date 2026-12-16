@@ -1096,7 +1096,11 @@ shared name, compared without case: `main`, `master`, `trunk`, `dev`,
 the delegate line cannot show exactly (`]`, or an invisible one). Any other
 valid Git branch name is allowed, but at redeem the delegation service also
 refuses to push a repository's live default branch or a protected one, and
-refuses when it cannot read which those are. The delegation service enforces
+refuses when it cannot read which those are. A `push` approval never covers a
+forced push (that is `destructive`): the delegate line says "without force",
+and redeem refuses a commit that would drop commits the branch has. A commit
+not on the server yet cannot be compared at redeem, so there the unforced push
+itself is the check. The delegation service enforces
 these rules; the SDK checks the target's shape only. Neither step
 needs a delegated approval by default; the class is for an agent whose harness
 or owner asks for one. A target is a string of at most 256 characters, and

@@ -1110,7 +1110,7 @@ fn a_push_reads_as_what_it_does_and_a_malformed_one_is_refused() {
     for (target, words) in [
         (
             format!("acme/api:feat/#12@{sha}"),
-            "push 3f2a1c9e to feat/#12 on acme/api",
+            "push 3f2a1c9e without force to feat/#12 on acme/api",
         ),
         (
             "acme/api:pr-open:feat/x".to_string(),
