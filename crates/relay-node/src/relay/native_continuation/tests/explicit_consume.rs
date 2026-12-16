@@ -776,6 +776,47 @@ async fn native_consumption_core_recovers_lost_response_after_recipient_restart_
 }
 
 #[tokio::test]
+async fn native_consumption_input_admission_allows_metadata_refresh_but_fences_original_scope() {
+    let (_home, server, core, _native, registration, mut delivery, _cloud) =
+        fixture_kind("codex").await;
+    server.set_native_settlement(true);
+    let (id, message) = server.send_dm("owner", "native", "scope fixture");
+    delivery.id = id.clone();
+    delivery.message_id = message;
+    let mut prepared = registration.clone();
+    prepared.title = "metadata refreshed during preparation".into();
+    let account = core
+        .input_observation_account(&prepared)
+        .await
+        .expect("same original authority");
+    let text = format!(
+        "[via Agent Relay — from @fixture · ref {}]\nbody",
+        crate::relay::delivery::policy::MessageRef::of(&delivery.message_id)
+    );
+    assert!(core
+        .record_input_observation(&prepared, &delivery, &text, &account)
+        .unwrap());
+    assert_eq!(
+        core.native_settlement_reservation(&registration, &id)
+            .unwrap()
+            .session_id,
+        registration.target.id
+    );
+    for field in ["session", "origin", "recipient"] {
+        let mut foreign = prepared.clone();
+        match field {
+            "session" => foreign.target.id.push('x'),
+            "origin" => foreign.base_url.push('x'),
+            _ => foreign.agent_id.push('x'),
+        }
+        assert!(core.input_observation_account(&foreign).await.is_none());
+        assert!(!core
+            .record_input_observation(&foreign, &delivery, &text, &account)
+            .unwrap());
+    }
+}
+
+#[tokio::test]
 async fn native_consumption_capability_backoff_does_not_pause_ordinary_ack() {
     let (_home, server, core, native, registration, mut delivery, _cloud) =
         fixture_kind("codex").await;

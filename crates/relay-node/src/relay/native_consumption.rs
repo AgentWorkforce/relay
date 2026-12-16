@@ -18,6 +18,23 @@ fn input_gate_note(reason: &str) {
     }
 }
 
+// Preparation can refresh descriptive metadata. Receipt authority follows
+// the immutable recipient and original endpoint/session, not its title.
+fn input_recipient_matches(current: &Registration, original: &Registration) -> bool {
+    current.agent_id == original.agent_id
+        && current.base_url == original.base_url
+        && current.target == original.target
+        && current.gate == original.gate
+        && current.spawn.is_none()
+        && original.spawn.is_none()
+}
+
+fn input_recipient_current(store: &Store, registration: &Registration) -> bool {
+    store
+        .credential_for_agent_id(&registration.agent_id)
+        .is_some_and(|(current, _)| input_recipient_matches(&current, registration))
+}
+
 fn recipient_retirement_key(base: &str, recipient: &str, session: &str) -> String {
     // Names are reusable; recipient IDs are immutable within one origin.
     // A new origin or recipient ID is a distinct scope for the same session.
@@ -392,7 +409,7 @@ impl Store {
         account: &CloudAccount,
     ) -> bool {
         if registration.target.kind != crate::relay::store::SessionKind::Codex
-            || !credential_current(self, registration)
+            || !input_recipient_current(self, registration)
             || crate::relay::delivery::policy::MessageRef::in_text(text).as_deref()
                 != Some(&crate::relay::delivery::policy::MessageRef::of(
                     &delivery.message_id,
@@ -519,7 +536,25 @@ impl Core {
         let credential = self
             .store
             .read(|store| store.credential_for_agent_id(&registration.agent_id));
-        let Some((current, token)) = credential.filter(|(current, _)| current == registration)
+        #[cfg(test)]
+        if let Some((current, _)) = &credential {
+            if current != registration
+                && std::env::var("RECEIPTS_OWNED_NATIVE_QA").as_deref() == Ok("yes")
+            {
+                let a = serde_json::to_value(current).unwrap();
+                let b = serde_json::to_value(registration).unwrap();
+                let fields: BTreeSet<_> = a
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .chain(b.as_object().unwrap().keys())
+                    .filter(|key| a[*key] != b[*key])
+                    .collect();
+                eprintln!("native QA: changed registration fields: {fields:?}");
+            }
+        }
+        let Some((current, token)) =
+            credential.filter(|(current, _)| input_recipient_matches(current, registration))
         else {
             #[cfg(test)]
             input_gate_note("recipient credential missing or registration changed");
@@ -567,7 +602,7 @@ impl Core {
             return Ok(false);
         }
         self.store.update_latest(|store| {
-            if !credential_current(store, registration) {
+            if !input_recipient_current(store, registration) {
                 return false;
             }
             store.record_input_observation(registration, delivery, text, account)
