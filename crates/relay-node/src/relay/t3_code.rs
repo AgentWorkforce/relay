@@ -225,19 +225,19 @@ fn windows_launcher_path(path: &Path) -> Option<String> {
 pub(super) fn rejected(provider: &'static str, pid: i32, reason: &'static str) {
     // Discovery polls frequently. Emit each unchanged rejection once per
     // bounded cache window, rather than rotating core.log on every scan.
-    type Rejections = std::collections::BTreeMap<(&'static str, i32), &'static str>;
+    type Rejections = std::collections::BTreeSet<(&'static str, i32, &'static str)>;
     static SEEN: std::sync::OnceLock<std::sync::Mutex<Rejections>> = std::sync::OnceLock::new();
     let mut seen = SEEN
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if seen.get(&(provider, pid)) == Some(&reason) {
+    if seen.contains(&(provider, pid, reason)) {
         return;
     }
     if seen.len() >= 128 {
         seen.clear();
     }
-    seen.insert((provider, pid), reason);
+    seen.insert((provider, pid, reason));
     drop(seen);
     // Deliberately omit argv, paths, profile and chat identifiers.
     crate::relay::diagnostics::write(format_args!(
