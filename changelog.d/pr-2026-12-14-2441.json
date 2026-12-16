@@ -1,0 +1,10 @@
+{
+  "number": 2441,
+  "title": "fix(relay-node): keep Orca Codex terminals reachable for idle messages",
+  "author": "willwashburn",
+  "mergedAt": "2026-12-14T23:34:40Z",
+  "mergeCommit": "842174a2dc26846443c608c6efb62c82561ef2d3",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

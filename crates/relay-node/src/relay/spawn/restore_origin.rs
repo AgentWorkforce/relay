@@ -83,13 +83,19 @@ pub(super) fn restorable(
 ) -> Option<SpawnOrigin> {
     let invocation = matching_invocation(row, remote, node)?;
     let receipt = scope.load(app_data, invocation).ok()??;
+    // The profile the receipt's answer recorded, so a restored `interactive`
+    // spawn stays one and a full-access one keeps its policy. A receipt from
+    // an older core records none, and nothing is inferred then.
+    let profile = receipt.approval_profile();
     receipt.confirms(&row.name, codex::ID).then(|| SpawnOrigin {
         node_id: node.node_id.clone(),
         node_name: node.node_name.clone(),
         invocation_id: invocation.to_owned(),
         harness: codex::ID.name().into(),
-        approval_profile: None,
-        codex_full_access: false,
+        approval_profile: profile.map(|(profile, _)| profile),
+        approval_profile_defaulted: profile.is_some_and(|(_, defaulted)| defaulted),
+        codex_full_access: profile
+            .is_some_and(|(profile, _)| profile == crate::relay::spawn::wire::ApprovalProfile::FullAccess),
         requester: None,
         launcher: None,
         process: None,

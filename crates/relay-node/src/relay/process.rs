@@ -378,7 +378,10 @@ pub fn trusted_grok_executable(executable: &Path) -> bool {
 
 /// The file that makes `pid` Claude Code, from the kernel's executable: the
 /// executable itself when it is named `claude` (`claude.exe` on Windows) or
-/// is a native-installer build `…/claude/versions/<version>`; or, under a
+/// is a native-installer build `…/claude/versions/<version>`; npm's native
+/// binary, once resolved to `…/@anthropic-ai/claude-code/bin/claude.exe`
+/// (the name it has on every platform; a `claude.exe` anywhere else is
+/// not Claude Code outside Windows); or, under a
 /// JavaScript runtime (`node`, `bun`), the script it runs, once resolved to
 /// a file inside Anthropic's `@anthropic-ai/claude-code` package.
 pub fn claude_program_file(
@@ -389,6 +392,11 @@ pub fn claude_program_file(
     let name = executable.file_name()?.to_str()?;
     if crate::relay::claude_dirs::is_claude_name(name) {
         return Some(executable.to_path_buf());
+    }
+    if name == "claude.exe" {
+        return std::fs::canonicalize(executable)
+            .ok()
+            .filter(|program| crate::relay::claude_dirs::is_npm_native_claude(program));
     }
     let parent = executable.parent();
     let versions = parent
@@ -1815,6 +1823,8 @@ mod tests {
             "/usr/bin/python3",
             "/home/me/versions/2.1.319",
             "/home/me/claude/other/2.1.319",
+            "/usr/bin/claude.exe",
+            "/nonexistent/@anthropic-ai/claude-code/bin/claude.exe",
         ] {
             assert_eq!(
                 claude_program_file(Path::new(executable), &args(&["claude"]), None),
@@ -1915,6 +1925,84 @@ mod tests {
             },
         );
         assert!(!trusted_claude_process(&table, 300));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn npm_native_claude_is_trusted_only_inside_anthropics_package() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let executable = |path: &Path, mode: u32| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            std::fs::canonicalize(path).unwrap()
+        };
+        // `npm i -g @anthropic-ai/claude-code` links its platform binary to
+        // `bin/claude.exe`, which the kernel reports as the executable.
+        let native = executable(
+            &root
+                .path()
+                .join("lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"),
+            0o755,
+        );
+        assert_eq!(
+            claude_program_file(&native, &[], None),
+            Some(native.clone())
+        );
+        // A path that reaches it through a link resolves to the package.
+        let link = root.path().join("claude.exe");
+        std::os::unix::fs::symlink(&native, &link).unwrap();
+        assert_eq!(claude_program_file(&link, &[], None), Some(native.clone()));
+        let table = FakeProcesses::default();
+        let at = |executable: &Path| FakeProcess {
+            parent: 1,
+            uid: UID,
+            start: 1,
+            executable: Some(executable.to_path_buf()),
+            ..FakeProcess::default()
+        };
+        table.insert(300, at(&native));
+        assert!(trusted_claude_process(&table, 300));
+        // Writable by its group or others: not trusted.
+        for mode in [0o775, 0o757] {
+            std::fs::set_permissions(&native, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(!trusted_claude_process(&table, 300), "{mode:o}");
+        }
+        // A `claude.exe` anywhere but the package's `bin` is not Claude
+        // Code, however safe its permissions.
+        for elsewhere in [
+            "bin/claude.exe",
+            "lib/node_modules/@anthropic-ai/claude-code/claude.exe",
+            "lib/node_modules/@anthropic-ai/other/bin/claude.exe",
+            "lib/node_modules/claude-code/bin/claude.exe",
+            "lib/node_modules/@anthropic-ai/claude-code/bin/x/claude.exe",
+        ] {
+            let path = executable(&root.path().join(elsewhere), 0o755);
+            assert_eq!(claude_program_file(&path, &[], None), None, "{elsewhere}");
+            table.insert(300, at(&path));
+            assert!(!trusted_claude_process(&table, 300), "{elsewhere}");
+        }
+        // A link named for the package that leads elsewhere is judged by
+        // its target.
+        let decoy = root
+            .path()
+            .join("decoy/@anthropic-ai/claude-code/bin/claude.exe");
+        std::fs::create_dir_all(decoy.parent().unwrap()).unwrap();
+        let outside = executable(&root.path().join("outside/claude.exe"), 0o755);
+        std::os::unix::fs::symlink(&outside, &decoy).unwrap();
+        assert_eq!(claude_program_file(&decoy, &[], None), None);
+        // Missing: nothing to resolve.
+        assert_eq!(
+            claude_program_file(
+                &root
+                    .path()
+                    .join("gone/@anthropic-ai/claude-code/bin/claude.exe"),
+                &[],
+                None
+            ),
+            None
+        );
     }
 
     const CHILD: &str = "019a0000-0000-7000-8000-000000000003";

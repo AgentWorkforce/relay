@@ -149,9 +149,11 @@ pub fn drains_queue(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
 /// whose parent runs from the same app bundle as its executable. It holds
 /// every chat the app has open and, like Conductor's, runs a chat's queued
 /// messages as soon as the chat is idle, which the app shows as a turn
-/// (verified with the ChatGPT app 26.1120 and its Codex 0.171). The app no
-/// longer runs the window router (`ipc`), so the queue is the route into its
-/// chats. Only macOS app bundles are recognised.
+/// (verified with the ChatGPT app 26.1120 and its Codex 0.171, and the
+/// Windows Codex app 26.1212). The app no longer runs the window router
+/// (`ipc`), so the queue is the route into its chats. On Windows, only the
+/// Codex MSIX package's own app-server and parent are recognised in the
+/// system-protected default install folder.
 pub fn is_codex_app_codex(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
     let Some(process) = table.process(pid).filter(|p| p.uid == uid) else {
         return false;
@@ -159,9 +161,11 @@ pub fn is_codex_app_codex(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool 
     let Some(executable) = table.executable(pid) else {
         return false;
     };
-    let Some(bundle) = outer_app_bundle(&executable) else {
+    let bundle = outer_app_bundle(&executable);
+    let windows_package = windows_codex_app_package(&executable);
+    if bundle.is_none() && windows_package.is_none() {
         return false;
-    };
+    }
     if !is_stdio_app_server(&table.arguments(pid)) || !table.is_trusted_codex(&executable) {
         return false;
     }
@@ -169,8 +173,18 @@ pub fn is_codex_app_codex(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool 
         .process(process.parent)
         .filter(|parent| parent.uid == uid && process.parent > 1)
         .and_then(|_| table.executable(process.parent))
-        .and_then(|parent| outer_app_bundle(&parent))
-        .is_some_and(|parent_bundle| parent_bundle == bundle)
+        .is_some_and(|parent| {
+            bundle
+                .as_ref()
+                .is_some_and(|bundle| outer_app_bundle(&parent).as_ref() == Some(bundle))
+                || windows_package.as_ref().is_some_and(|package| {
+                    parent
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        .to_ascii_lowercase()
+                        == format!("{package}/app/chatgpt.exe")
+                })
+        })
         && table.process(pid) == Some(process)
 }
 
@@ -229,6 +243,29 @@ fn outer_app_bundle(path: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// The default protected MSIX folder containing the Windows Codex app's own
+/// app-server. A package-shaped path on another drive is not proof that
+/// Windows installed it there, so other volumes fail closed until their
+/// package identity can be verified. Both relative executable paths match.
+fn windows_codex_app_package(executable: &Path) -> Option<String> {
+    let path = executable
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let (drive, rest) = path.split_once(":/program files/windowsapps/")?;
+    if drive != "c" {
+        return None;
+    }
+    let (package, relative) = rest.split_once('/')?;
+    if !package.starts_with("openai.codex_")
+        || !package.ends_with("__2p2nqsd0c76g0")
+        || relative != "app/resources/codex.exe"
+    {
+        return None;
+    }
+    Some(format!("{drive}:/program files/windowsapps/{package}"))
 }
 
 /// A trusted Codex app-server owned by Paseo. Paseo keeps one such server
@@ -1025,6 +1062,89 @@ pub(crate) mod tests {
             },
         );
         assert!(!is_codex_app_codex(&table, UID, 600));
+    }
+
+    #[test]
+    fn the_windows_codex_apps_own_app_server_drains_its_chats_queue() {
+        // Forward slashes let the cross-platform fake inspect the basename;
+        // production Windows paths with backslashes use the same classifier.
+        let package = "C:/Program Files/WindowsApps/OpenAI.Codex_26.1212.2500.0_x64__2p2nqsd0c76g0";
+        let bundled = PathBuf::from(format!("{package}/app/resources/codex.exe"));
+        let parent = PathBuf::from(format!("{package}/app/ChatGPT.exe"));
+        let table = FakeProcesses::default();
+        table.trust(bundled.clone());
+        table.insert(
+            500,
+            FakeProcess {
+                executable: Some(parent.clone()),
+                ..process(1, 5)
+            },
+        );
+        let server = || FakeProcess {
+            executable: Some(bundled.clone()),
+            open_files: vec![lock(SESSION)],
+            parent: 500,
+            ..codex_process(
+                10,
+                &[
+                    "codex.exe",
+                    "-c",
+                    "features.code_mode_host=true",
+                    "app-server",
+                ],
+            )
+        };
+        table.insert(600, server());
+        assert!(windows_codex_app_package(&bundled).is_some());
+        assert!(is_stdio_app_server(&table.arguments(600)));
+        assert!(table.is_trusted_codex(&bundled));
+        assert_eq!(table.executable(500), Some(parent.clone()));
+        assert!(is_codex_app_codex(&table, UID, 600));
+        assert!(terminal_thread_is_live(&table, UID, SESSION));
+        assert_eq!(
+            codex_app_executable(&table, UID, SESSION),
+            Some(bundled.clone())
+        );
+        assert_eq!(codex_caller_thread(&table, 600, UID), None);
+
+        for wrong_parent in [
+            r"C:\Users\me\ChatGPT.exe".to_string(),
+            format!("{package}/app/Other.exe"),
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_25.1_x64__2p2nqsd0c76g0\app\ChatGPT.exe"
+                .to_string(),
+        ] {
+            table.insert(
+                500,
+                FakeProcess {
+                    executable: Some(PathBuf::from(&wrong_parent)),
+                    ..process(1, 5)
+                },
+            );
+            assert!(!is_codex_app_codex(&table, UID, 600), "{wrong_parent}");
+        }
+        table.insert(
+            500,
+            FakeProcess {
+                executable: Some(parent),
+                uid: UID + 1,
+                ..process(1, 5)
+            },
+        );
+        assert!(!is_codex_app_codex(&table, UID, 600));
+
+        for wrong_server in [
+            r"C:\Users\me\codex.exe".to_string(),
+            format!("{package}/app/codex.exe"),
+            r"C:\Program Files\WindowsApps\Other_26.1212_x64__2p2nqsd0c76g0\app\resources\codex.exe".to_string(),
+            r"D:\Program Files\WindowsApps\OpenAI.Codex_26.1212.2500.0_x64__2p2nqsd0c76g0\app\resources\codex.exe".to_string(),
+            r"D:\WindowsApps\OpenAI.Codex_26.1212.2500.0_x64__2p2nqsd0c76g0\app\resources\codex.exe".to_string(),
+        ] {
+            assert_eq!(windows_codex_app_package(Path::new(&wrong_server)), None);
+        }
+        assert!(windows_codex_app_package(Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1212.2500.0_x64__2p2nqsd0c76g0\app\resources\codex.exe"
+        ))
+        .is_some());
     }
 
     // Unix paths: macOS app bundles are recognised only there.

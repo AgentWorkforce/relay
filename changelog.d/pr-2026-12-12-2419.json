@@ -1,0 +1,10 @@
+{
+  "number": 2419,
+  "title": "fix(core): recheck and defer unwritten Devin admissions",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-12T02:20:06Z",
+  "mergeCommit": "463083cb95a31f795bd442e1b852775bd21e271c",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

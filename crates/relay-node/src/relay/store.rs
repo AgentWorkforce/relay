@@ -517,6 +517,10 @@ pub struct ArchivedSession {
 /// A Relaycast leftover whose removal failed, retried until it is gone.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PendingCleanup {
+    /// A rollback may remove only this exact remote agent, never a later
+    /// registration that reuses its name. Absent on legacy name cleanups.
+    #[serde(rename = "agentID", default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     pub kind: CleanupKind,
     pub name: String,
     #[serde(rename = "baseURL")]
@@ -803,6 +807,10 @@ pub enum ReplyBinding {
     /// (mention, thread reply). The reply goes to that thread, which others
     /// read: allowed as a thread reply, never reported as direct.
     Thread,
+    /// The parent came from the requested exact address, in a channel thread
+    /// that others read: refused, however the address was learned. An exact
+    /// address asks for one agent, and the reply would reach them all.
+    SharedThread,
     /// No sender was recorded (a parent saved before destinations were
     /// kept, or a delivery that named none): refused, fail closed.
     Unrecorded,
@@ -845,7 +853,7 @@ impl ReplyRoute {
     }
 
     /// The DM conversation channel, when the parent is in one.
-    fn dm_channel(&self) -> Option<&str> {
+    pub(crate) fn dm_channel(&self) -> Option<&str> {
         self.channel_id
             .as_deref()
             .filter(|c| c.starts_with(crate::relay::spawn::drive::ONE_TO_ONE_DM_CHANNEL))
@@ -897,7 +905,10 @@ impl ReplyRoute {
             || (self.kind.as_deref() == Some("thread-reply") && self.dm_channel().is_some());
         if !in_dm {
             return match self.kind.as_deref() {
-                Some("mention") | Some("thread-reply") => ReplyBinding::Thread,
+                Some("mention") | Some("thread-reply") => match endpoint {
+                    Endpoint::Name(_) => ReplyBinding::Thread,
+                    Endpoint::Address(_) => ReplyBinding::SharedThread,
+                },
                 _ => ReplyBinding::Unverifiable,
             };
         }
@@ -1382,7 +1393,22 @@ impl Store {
 
     /// Adds `registration`, replacing only the same session's earlier one.
     /// Refused (false) when another session holds the name.
-    pub fn add(&mut self, mut registration: Registration, token: Secret) -> bool {
+    pub fn add(&mut self, registration: Registration, token: Secret) -> bool {
+        self.add_registration(registration, token, true)
+    }
+
+    /// The old aliases belong to a displaced relay. Let their presence expire
+    /// without sending any cleanup to that relay.
+    pub(super) fn add_relinked(&mut self, registration: Registration, token: Secret) -> bool {
+        self.add_registration(registration, token, false)
+    }
+
+    fn add_registration(
+        &mut self,
+        mut registration: Registration,
+        token: Secret,
+        clean_aliases: bool,
+    ) -> bool {
         if self
             .name_holder(&registration.name, &registration.target)
             .is_some()
@@ -1424,7 +1450,9 @@ impl Store {
         for name in &replaced {
             self.tokens.remove(name);
         }
-        self.queue_replaced_aliases(&registration);
+        if clean_aliases {
+            self.queue_replaced_aliases(&registration);
+        }
         self.registrations
             .retain(|r| r.target != registration.target);
         self.forget_activation_blocker(&registration.target.key());
