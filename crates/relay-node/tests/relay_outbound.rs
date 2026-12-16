@@ -3554,6 +3554,7 @@ async fn a_name_taken_by_another_agent_never_confirms_a_thread_replys_address() 
     let h = Harness::start().await;
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;
     let alice = h.fake.seed_agent("alice", "agent", json!({}));
+    let lookups = h.fake.calls("GET", "/v1/dm/conversations").len();
     record_thread_reply_parent(&h, "m_thread", ("alice", "agent_gone"), "dmch_x");
     assert_eq!(
         code(
@@ -3567,6 +3568,8 @@ async fn a_name_taken_by_another_agent_never_confirms_a_thread_replys_address() 
         ),
         (409, "reply_target_unverified".into())
     );
+    // Refused on the id itself, not later for want of a conversation.
+    assert_eq!(h.fake.calls("GET", "/v1/dm/conversations").len(), lookups);
     assert_eq!(reply_effects(&h, "m_thread"), (0, 0, 0));
     h.stop().await;
 }

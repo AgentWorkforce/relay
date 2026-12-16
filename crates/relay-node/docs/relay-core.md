@@ -919,6 +919,12 @@ agents into its session (through the `Injector`) and settles it:
 - Removing an agent waits for its delivery in flight, through its name and
   its alias; nothing is injected for it after the removal returns, and both
   names leave Relaycast together.
+- A named reply to a thread reply at its sender's exact address: Relaycast's
+  thread-reply event has the sender's id and name but no address, so the core
+  asks for the agent under that name and takes its address only while the agent
+  still has the recorded id (`Core::with_confirmed_address`). Otherwise the
+  send is refused `reply_target_unverified`. That the conversation is private
+  to the two is checked afterwards, as for any named reply to a direct message.
 - One name per session. A rename (or `POST /register` with a new name from a
   registered session) records the new name as `alias` in the registration,
   with its own Relaycast agent id and token, and makes it the session's only
