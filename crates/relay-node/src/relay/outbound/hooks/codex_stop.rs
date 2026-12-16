@@ -160,8 +160,8 @@ impl Outbound {
                 .and_then(|(name, address, link_address)| {
                     let commands = self.codex_socket_commands()?;
                     Some(json!({"hookSpecificOutput":{"hookEventName":"PostToolUse",
-                    "additionalContext": crate::relay::hosted_mcp::codex_preamble(
-                        Some((name.as_str(),address.as_str(),link_address.as_str())), &commands)}}))
+                    "additionalContext": self.codex_identity_text(
+                        &target, Some((name, address, link_address)), &commands)}}))
                 })
         } else {
             None
@@ -473,7 +473,8 @@ impl Outbound {
                 }
             }
         }
-        let text = crate::relay::hosted_mcp::codex_preamble(
+        let text = self.codex_identity_text(
+            &session.target,
             identity.as_ref().map(|(name, address, link_address)| {
                 (name.as_str(), address.as_str(), link_address.as_str())
             }),
@@ -494,6 +495,23 @@ impl Outbound {
             });
         }
         Ok(answer)
+    }
+
+    /// What the Codex session `target` is told about itself: an agent
+    /// spawned here gets its own text (`codex_spawned_preamble`).
+    fn codex_identity_text(
+        &self,
+        target: &Target,
+        identity: Option<(&str, &str, &str)>,
+        commands: &crate::relay::hosted_mcp::CodexSocketCommands,
+    ) -> String {
+        use crate::relay::hosted_mcp::{codex_preamble, codex_spawned_preamble};
+        match identity {
+            Some((name, address, _)) if self.core.is_spawned(target) => {
+                codex_spawned_preamble((name, address), commands)
+            }
+            identity => codex_preamble(identity, commands),
+        }
     }
 
     /// The probe commands on this core's serving session socket, naming the

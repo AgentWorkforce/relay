@@ -1105,6 +1105,27 @@ mod tests {
         assert_eq!(as_peer(&with_owner_line(&relayed("m8"))), relayed("m8"));
     }
 
+    // A message kept before an upgrade reworded the lines: still rechecked
+    // with Relaycast, and without its line when that proves nothing.
+    #[test]
+    fn a_line_an_earlier_core_wrote_is_rechecked_and_never_shown_unproven() {
+        let peer = relayed("m1");
+        for text in crate::relay::delivery::policy::previous_lines::framed(&peer) {
+            let record = Kept {
+                owner: "claude-a".into(),
+                message_id: "m1".into(),
+                message_ref: MessageRef::of("m1"),
+                text: text.clone(),
+                kept_at_ms: NOW,
+                framing: Some(Framing::of(&text).as_str().into()),
+                seal: Some("another core's".into()),
+            };
+            assert!(needs_recheck(&record), "{text}");
+            assert_eq!(record.verified_framing(), Framing::Peer);
+            assert_eq!(record.shown_text(), peer);
+        }
+    }
+
     // With no random key, nothing verifies: not a record sealed under the
     // all-zero key, nor under any other.
     #[test]

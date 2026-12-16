@@ -2000,6 +2000,46 @@ async fn an_expired_connect_is_never_adopted() {
     h.stop().await;
 }
 
+// An agent spawned here is never synced to the hosted MCP, so it is given
+// the socket alone; told to join first, it was refused and messaged no one.
+#[tokio::test]
+async fn a_starting_spawned_codex_is_given_the_socket_and_never_join_relay() {
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    h.core
+        .store
+        .update(|store| {
+            let registration = store
+                .registrations
+                .iter_mut()
+                .find(|r| r.name == "codex-api")
+                .unwrap();
+            registration.spawn = serde_json::from_value(json!({"nodeID": "node",
+                "nodeName": "desk", "invocationID": "inv", "harness": "codex"}))
+            .unwrap();
+        })
+        .unwrap();
+    let answer = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/codex/stop-hook",
+            json!({"session_id": CODEX, "hook_event_name": "SessionStart"}),
+        )
+        .await
+        .unwrap();
+    let text = answer["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(text.starts_with("This session is on Agent Relay as @codex-api (codex-api@"));
+    let send = format!("send --socket '{}' --to '<name>'", h.relay_socket.display());
+    assert!(text.contains(&send), "{text}");
+    assert!(text.contains("do not call join_relay"), "{text}");
+    assert!(!text.contains("desktop_address="), "{text}");
+    assert!(!text.contains("verified_native"), "{text}");
+    h.stop().await;
+}
+
 // OutboundTests.testSendsAddressWithIdempotencyKey,
 // test_sends_with_the_calling_sessions_own_token and test_sends_by_name_too.
 // A fresh Codex asked to DM an agent reached for the "Agent Relay in
@@ -3545,6 +3585,74 @@ async fn a_thread_replys_sender_is_answered_at_its_exact_address() {
         (409, "reply_target_not_direct".into())
     );
     assert_eq!(reply_effects(&h, &parent), (1, 0, 0));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_node_scoped_key_confirms_a_thread_replys_address_through_control() {
+    // Such a key never goes to Relaycast: Control brokers the lookup.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    let alice = h.fake.seed_agent("alice", "agent", json!({}));
+    let (delivery, parent) = h.fake.send_private_dm("alice", "codex-api", "Push it.");
+    eventually("delivered", || {
+        h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
+    })
+    .await;
+    let conversation = h.fake.messages().last().unwrap().conversation.clone();
+    let channel = format!("dmch_{}", conversation.trim_start_matches("dm_"));
+    let broker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control = format!("http://{}", broker.local_addr().unwrap());
+    let body = json!({"ok": true, "data": {"id": alice.id, "name": "alice", "type": "agent",
+        "address": alice.address}})
+    .to_string();
+    let asked = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = broker.accept().await.unwrap();
+            let mut head = vec![0; 8192];
+            let read = stream.read(&mut head).await.unwrap();
+            let head = String::from_utf8_lossy(&head[..read]).into_owned();
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(answer.as_bytes()).await.unwrap();
+            if head.starts_with("GET /relay-node/v1/agents/alice ") {
+                return;
+            }
+        }
+    });
+    h.core
+        .store
+        .update(|store| {
+            store.reply_routes = None;
+            let registration = store
+                .registrations
+                .iter_mut()
+                .find(|r| r.name == "codex-api")
+                .unwrap();
+            registration.workspace_key = Some(agent_relay_node::relay::workspace::Secret::new(
+                "sh_wk_fixture0123456789",
+            ));
+            registration.control_url = Some(control);
+        })
+        .unwrap();
+    record_thread_reply_parent(&h, &parent, ("alice", &alice.id), &channel);
+    let sent = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"address": alice.address, "text": "Pushed.", "reply_to": parent}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent["reply"]["recipient_checked"], true, "{sent}");
+    tokio::time::timeout(Duration::from_secs(5), asked)
+        .await
+        .expect("Control was asked")
+        .unwrap();
     h.stop().await;
 }
 

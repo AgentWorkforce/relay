@@ -844,7 +844,13 @@ impl Core {
         ) else {
             return route;
         };
-        let Ok(http) = sdk_gaps::http(&registration.base_url, key) else {
+        // A node-scoped key reaches Relaycast only through Control's broker.
+        let workspace = crate::relay::workspace::workspace_route(
+            &registration.base_url,
+            key,
+            registration.control_url.as_deref(),
+        );
+        let Ok(http) = sdk_gaps::route_http(&workspace) else {
             return route;
         };
         let asked = tokio::time::timeout(PAIR_LOOKUP_WAIT, sdk_gaps::get_agent(&http, name)).await;
