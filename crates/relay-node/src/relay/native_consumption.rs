@@ -140,6 +140,8 @@ pub struct ReadBinding {
     /// Full original input for read-only observation after delivery settlement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_store: Option<crate::relay::inject::InputStore>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +185,7 @@ impl ReadBinding {
             accepted: attempt.acceptance.clone()?,
             ingress_seal: String::new(),
             input_text: None,
+            input_store: None,
         };
         binding.ingress_seal = message_pointer::authenticate(&binding.ingress_bytes())?;
         Some(binding)
@@ -190,7 +193,7 @@ impl ReadBinding {
 
     fn ingress_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(&(
-            "relay.native-read-ingress.v1",
+            "relay.native-read-ingress.v2",
             &self.base_url,
             &self.recipient_id,
             &self.delivery_id,
@@ -200,6 +203,7 @@ impl ReadBinding {
             &self.workspace_id,
             &self.user_id,
             &self.accepted,
+            &self.input_store,
         ))
         .unwrap_or_default()
     }
@@ -701,8 +705,9 @@ impl Core {
             let target = registration.target.clone();
             let message = binding.accepted.message_id.clone();
             let text = text.clone();
+            let input_store = binding.input_store.clone();
             let Ok(Some(turn)) = tokio::task::spawn_blocking(move || {
-                injector.consumed_input(&target, &message, &text)
+                injector.consumed_input_in_store(&target, &message, &text, input_store.as_ref())
             })
             .await
             else {

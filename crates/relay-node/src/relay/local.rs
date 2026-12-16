@@ -936,6 +936,9 @@ pub struct LocalInjector {
     /// Routers are retained by their kernel-proven process binding so a
     /// Waiting handoff keeps its duplicate fence across Connect polls.
     fleet_codex: Arc<Mutex<HashMap<String, FleetCodexRouter>>>,
+    input_stores: Arc<
+        Mutex<std::collections::VecDeque<((String, String), crate::relay::inject::InputStore)>>,
+    >,
     serving: ServingPath,
     /// Runs `claude --cloud`, with the agents' environment.
     claude: claude::SystemRunner,
@@ -1226,6 +1229,7 @@ impl LocalInjector {
                 )
             }),
             fleet_codex: Arc::new(Mutex::default()),
+            input_stores: Arc::new(Mutex::default()),
             serving,
             claude: claude::SystemRunner::default(),
             managed: None,
@@ -1984,10 +1988,69 @@ impl Injector for LocalInjector {
     }
 
     fn consumed_input(&self, target: &Target, message_id: &str, text: &str) -> Option<String> {
+        self.consumed_input_in_store(target, message_id, text, None)
+    }
+
+    fn input_store(
+        &self,
+        target: &Target,
+        message_id: &str,
+    ) -> Option<crate::relay::inject::InputStore> {
         if target.kind != SessionKind::Codex {
             return None;
         }
-        rollout::consumed_input(&self.config.codex, &target.id, message_id, text)
+        let key = (target.key(), message_id.into());
+        let original = self
+            .input_stores
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|(original, _)| *original == key)
+            .map(|(_, store)| store.clone());
+        if original.is_some() {
+            return original;
+        }
+        if self
+            .fleet_codex
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&target.key())
+        {
+            return Some(crate::relay::inject::InputStore::Unavailable);
+        }
+        // Direct desktop/native routes use this immutable default router.
+        Some(
+            self.codex
+                .input_store()
+                .unwrap_or(crate::relay::inject::InputStore::Unavailable),
+        )
+    }
+
+    fn consumed_input_in_store(
+        &self,
+        target: &Target,
+        message_id: &str,
+        text: &str,
+        store: Option<&crate::relay::inject::InputStore>,
+    ) -> Option<String> {
+        if target.kind != SessionKind::Codex {
+            return None;
+        }
+        let config = match store {
+            Some(crate::relay::inject::InputStore::Codex { home, sqlite_home })
+                if home.is_absolute() && sqlite_home.is_absolute() =>
+            {
+                CodexConfig {
+                    home: home.clone(),
+                    sqlite_home: sqlite_home.clone(),
+                    executable: None,
+                    ipc_socket: home.join("ipc/ipc.sock"),
+                }
+            }
+            Some(_) => return None,
+            None => self.config.codex.clone(),
+        };
+        rollout::consumed_input(&config, &target.id, message_id, text)
     }
 
     fn inject(&self, target: &Target, message_id: &str, text: &str) -> InjectOutcome {
@@ -2558,6 +2621,93 @@ mod tests {
             .caller(pid)
             .ok()
             .map(|session| session.target)
+    }
+
+    #[test]
+    fn native_consumption_original_fleet_store_survives_worker_exit_and_replacement() {
+        use crate::relay::inject::InputStore;
+        let world = world();
+        let original = world._temp.path().join("original-worker");
+        let replacement = world._temp.path().join("replacement-worker");
+        let message = "fleet-message";
+        let text = format!(
+            "[via Agent Relay — from @fixture · ref {}]\nbody",
+            MessageRef::of(message)
+        );
+        let write = |home: &Path, session: &str, turn: &str| {
+            let directory = home.join("sessions/2026/12/16");
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join(format!("rollout-2026-12-16T08-00-00-{THREAD}.jsonl")), format!("{}\n{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":session}}),
+                serde_json::json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":session,"turn_id":turn,
+                    "item":{"type":"UserMessage","content":[{"type":"text","text":text}]}}}))).unwrap();
+        };
+        write(&original, THREAD, "original-turn");
+        write(&replacement, THREAD, "replacement-turn");
+        let original_config = CodexConfig {
+            home: original.clone(),
+            sqlite_home: world._temp.path().join("original-sqlite"),
+            executable: None,
+            ipc_socket: original.join("unused.sock"),
+        };
+        let route = CodexRouter::new(Arc::new(SystemCodexRoutes::new(
+            original_config,
+            Arc::new(UnreadProcesses),
+            UID,
+        )));
+        let snapshot = route.input_store().unwrap();
+        let target = Target::new(SessionKind::Codex, THREAD);
+        let injector = LocalInjector::new(
+            world.sessions.config.clone(),
+            Arc::new(UnreadProcesses),
+            CodexRouter::new(Arc::new(UnusedCodexRoutes)),
+            ServingPath::default(),
+        );
+        injector.remember_input_store(&target, message, snapshot.clone());
+        // A later route for the same message cannot replace the first store.
+        injector.remember_input_store(
+            &target,
+            message,
+            InputStore::Codex {
+                home: replacement.clone(),
+                sqlite_home: replacement.clone(),
+            },
+        );
+        assert_eq!(
+            injector.input_store(&target, message),
+            Some(snapshot.clone())
+        );
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        drop(injector);
+        let restored: InputStore = serde_json::from_slice(&bytes).unwrap();
+        // No process or broker lookup is permitted after restart/worker exit.
+        let restarted = LocalInjector::new(
+            world.sessions.config.clone(),
+            Arc::new(UnreadProcesses),
+            CodexRouter::new(Arc::new(UnusedCodexRoutes)),
+            ServingPath::default(),
+        );
+        assert_eq!(
+            restarted.input_store(&target, message),
+            Some(InputStore::Unavailable)
+        );
+        assert_eq!(
+            restarted
+                .consumed_input_in_store(&target, message, &text, Some(&restored))
+                .as_deref(),
+            Some("original-turn")
+        );
+        write(
+            &original,
+            "11111111-2222-3333-4444-555555555556",
+            "foreign-turn",
+        );
+        assert!(
+            restarted
+                .consumed_input_in_store(&target, message, &text, Some(&restored))
+                .is_none(),
+            "an invalid original must never fall back to the replacement worker"
+        );
     }
 
     #[test]

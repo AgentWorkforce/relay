@@ -78,11 +78,24 @@ impl CodexHarness {
             }
             FleetCodexResolutionRouter::NotManaged => self.injector.codex.clone(),
         };
-        if hooks {
+        let input_store = router
+            .input_store()
+            .unwrap_or(crate::relay::inject::InputStore::Unavailable);
+        let outcome = if hooks {
             router.inject_with(&target.id, &payload.id, &payload.text, &pointer)
         } else {
             router.inject_queued(&target.id, &payload.id, &payload.text, &pointer, false)
+        };
+        if matches!(
+            outcome,
+            InjectOutcome::Delivered
+                | InjectOutcome::Accepted(_)
+                | InjectOutcome::WaitingForTurn(_)
+        ) {
+            self.injector
+                .remember_input_store(target, &payload.id, input_store);
         }
+        outcome
     }
 }
 

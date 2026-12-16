@@ -2,6 +2,22 @@
 use super::*;
 
 impl LocalInjector {
+    pub(super) fn remember_input_store(
+        &self,
+        target: &Target,
+        message: &str,
+        store: crate::relay::inject::InputStore,
+    ) {
+        let key = (target.key(), message.into());
+        let mut pending = self.input_stores.lock().unwrap_or_else(|p| p.into_inner());
+        if pending.iter().any(|(original, _)| *original == key) {
+            return;
+        }
+        if pending.len() >= 1_000 {
+            pending.pop_front();
+        }
+        pending.push_back((key, store));
+    }
     pub(super) fn fleet_codex_router(&self, target: &Target) -> FleetCodexResolutionRouter {
         match self.fleet_codex_binding(target) {
             FleetCodexResolution::NotManaged => {

@@ -863,10 +863,20 @@ async fn native_consumption_peer_late_input_survives_restart_and_preserves_accep
     let (home, server, core, native, registration, mut delivery, cloud) = fixture_kind("codex").await;
     server.set_native_settlement(true);
     let (id, message) = server.send_dm("owner", "native", "synthetic peer input");
-    delivery.id = id.clone(); delivery.message_id = message; delivery.sender = None; delivery.sender_id = None;
+    delivery.id = id.clone();
+    delivery.message_id = message;
+    delivery.sender = None;
+    delivery.sender_id = None;
     *native.allowed_peer.lock().unwrap() = Some(delivery.message_id.clone());
+    let original_store = crate::relay::inject::InputStore::Codex {
+        home: home.path().join("original-worker"),
+        sqlite_home: home.path().join("original-sqlite"),
+    };
+    *native.input_store_snapshot.lock().unwrap() = Some(original_store.clone());
     core.handle_native_fixture(&delivery, &registration).await;
-    let acceptance = core.native_settlement_reservation(&registration, &id).unwrap();
+    let acceptance = core
+        .native_settlement_reservation(&registration, &id)
+        .unwrap();
     assert!(acceptance.confirmed);
     assert!(acceptance.acceptance.as_ref().unwrap().turn_id.is_none());
     assert!(server.calls("POST", &format!("/v1/deliveries/{id}/ack")).is_empty());
@@ -875,9 +885,23 @@ async fn native_consumption_peer_late_input_survives_restart_and_preserves_accep
     assert!(server.calls("POST", &consume_path).is_empty());
     assert!(core.store.read(|store| store.native_reads.as_ref().unwrap()[0].consumption.is_none()));
     drop(core);
-    let (restarted, _) = Core::with_plugins(config(home.path()), Plugins {
-        cloud, injector: native.clone(), ..Plugins::default()
-    });
+    let (restarted, _) = Core::with_plugins(
+        config(home.path()),
+        Plugins {
+            cloud,
+            injector: native.clone(),
+            ..Plugins::default()
+        },
+    );
+    assert_eq!(
+        restarted
+            .store
+            .read(|store| store.native_reads.as_ref().unwrap()[0]
+                .binding
+                .input_store
+                .clone()),
+        Some(original_store)
+    );
     *native.input_turn.lock().unwrap() = Some("provider-verified-later-turn".into());
     restarted.retry_native_consumptions().await;
     assert!(restarted

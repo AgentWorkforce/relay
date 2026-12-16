@@ -116,9 +116,12 @@ exactly once, rejects existing checkpoints, and emits a fresh challenge. Both
 sender checkpoints must echo that epoch and challenge. An interrupted run is
 retained as evidence; start a new observer epoch after the prior Core run ends.
 
-The input observer currently supports the Core's configured local Codex store.
-Fleet workers with a separate `CODEX_HOME` remain explicitly unknown until a
-durable original-store binding is implemented; no later worker's home is guessed.
+The observation retains the original Codex home and SQLite home from the
+router that took that exact message. Verified fleet routers supply their own
+homes. Those paths survive worker exit and Core restart; observation does not
+look up a replacement worker. Missing or unverified store identity stays
+unknown. Legacy observations without a stored identity use only the Core's
+configured local store.
 
 ## Offline registration failure regression
 

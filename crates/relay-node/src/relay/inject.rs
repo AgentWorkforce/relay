@@ -10,6 +10,14 @@ use crate::relay::outbound;
 use crate::relay::store::{Registration, Target};
 use std::path::PathBuf;
 
+/// Original provider stores captured from the route that took the input.
+/// Read-only observation must never resolve a replacement worker's home.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum InputStore {
+    Codex { home: PathBuf, sqlite_home: PathBuf },
+    Unavailable,
+}
+
 /// What happened to one injection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InjectOutcome {
@@ -191,6 +199,20 @@ pub trait Injector: Send + Sync + 'static {
     /// Queue acceptance, hidden history and socket writes cannot implement this.
     fn consumed_input(&self, _target: &Target, _message_id: &str, _text: &str) -> Option<String> {
         None
+    }
+
+    fn input_store(&self, _target: &Target, _message_id: &str) -> Option<InputStore> {
+        None
+    }
+
+    fn consumed_input_in_store(
+        &self,
+        target: &Target,
+        message_id: &str,
+        text: &str,
+        _store: Option<&InputStore>,
+    ) -> Option<String> {
+        self.consumed_input(target, message_id, text)
     }
 
     /// Puts `text` into the session through the session's own route.

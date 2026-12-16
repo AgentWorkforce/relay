@@ -67,6 +67,9 @@ pub struct T3Handoff {
 
 /// The routes into a thread and what the router reads about it.
 pub trait CodexRoutes: Send + Sync {
+    fn input_store(&self) -> Option<crate::relay::inject::InputStore> {
+        None
+    }
     /// An exact live desktop-window client, never merely a loaded thread.
     fn native_window_owner(&self, _thread: &str) -> Option<String> {
         None
@@ -304,6 +307,9 @@ pub struct CodexRouter {
 }
 
 impl CodexRouter {
+    pub(crate) fn input_store(&self) -> Option<crate::relay::inject::InputStore> {
+        self.routes.input_store()
+    }
     pub fn new(routes: Arc<dyn CodexRoutes>) -> CodexRouter {
         CodexRouter {
             routes,

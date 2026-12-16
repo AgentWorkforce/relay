@@ -125,6 +125,7 @@ struct Native {
     peer_attempts: std::sync::atomic::AtomicUsize,
     peer_save_fault: Mutex<Option<std::path::PathBuf>>,
     input_turn: Mutex<Option<String>>,
+    input_store_snapshot: Mutex<Option<crate::relay::inject::InputStore>>,
     busy_save_fault: Mutex<Option<std::path::PathBuf>>,
     store_block: Mutex<Option<BlockFixtureStore>>,
     reserved: AtomicBool,
@@ -134,6 +135,9 @@ struct Native {
     fast_routes: Mutex<Vec<bool>>,
 }
 impl Injector for Native {
+    fn input_store(&self, _: &Target, _: &str) -> Option<crate::relay::inject::InputStore> {
+        self.input_store_snapshot.lock().unwrap().clone()
+    }
     fn inject(&self, _: &Target, message_id: &str, _: &str) -> InjectOutcome {
         if self.allowed_peer.lock().unwrap().as_deref() == Some(message_id) {
             self.peer_attempts.fetch_add(1, Ordering::SeqCst);

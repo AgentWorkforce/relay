@@ -243,9 +243,17 @@ impl Core {
             Some(entry) if entry.matches(registration, delivery, text, account) => entry,
             Some(_) => return Err(failed(&path, "conflicting original input")),
             None => {
-                let Some(entry) = RecoveredInput::new(registration, delivery, text, account) else {
+                let Some(mut entry) = RecoveredInput::new(registration, delivery, text, account)
+                else {
                     return Ok(false);
                 };
+                entry.binding.input_store = self
+                    .plugins
+                    .injector
+                    .input_store(&registration.target, &delivery.message_id);
+                entry.binding.ingress_seal =
+                    message_pointer::authenticate(&entry.binding.ingress_bytes())
+                        .ok_or_else(|| failed(&path, "could not bind original input store"))?;
                 crate::platform::fs::write_atomic(&path, &serde_json::to_vec(&entry).unwrap())
                     .map_err(|error| failed(&path, error))?;
                 entry

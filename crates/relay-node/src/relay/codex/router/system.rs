@@ -2,6 +2,12 @@
 use super::*;
 
 impl CodexRoutes for SystemCodexRoutes {
+    fn input_store(&self) -> Option<crate::relay::inject::InputStore> {
+        Some(crate::relay::inject::InputStore::Codex {
+            home: self.config.home.clone(),
+            sqlite_home: self.config.sqlite_home.clone(),
+        })
+    }
     fn progress(&self, thread: &str) -> Option<super::super::stall::Progress> {
         self.turn_progress(thread)
     }
