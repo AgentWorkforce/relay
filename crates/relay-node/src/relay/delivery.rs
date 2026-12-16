@@ -1786,7 +1786,7 @@ impl Core {
             self.keep_waiting(
                 registration,
                 delivery,
-                &InjectOutcome::Waiting("Waiting for the native receipt recovery journal.".into()),
+                &InjectOutcome::Waiting("Waiting to save delivery confirmation.".into()),
             );
             return;
         }
@@ -1821,7 +1821,7 @@ impl Core {
                                 registration,
                                 delivery,
                                 &InjectOutcome::Accepted(
-                                    "Waiting to save the original input observation.".into(),
+                                    "Waiting to save delivery confirmation.".into(),
                                 ),
                             );
                             return;
