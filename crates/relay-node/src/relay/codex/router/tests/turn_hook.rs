@@ -463,6 +463,12 @@ fn native_consumption_receipt_continuation_finishes_untaken_hook_after_router_re
     let inbox = Arc::new(StopHookInbox::with_turns(turns));
     inbox.set_ready(true);
     let router = CodexRouter::new(fake.clone()).with_stop_hook(inbox);
+    let _ = router.continue_input_handoff(THREAD, "receipt-offer", TEXT, &|| None, false);
+    assert_eq!(
+        count(&fake.app_sends),
+        0,
+        "an admission hold permits observation only"
+    );
     assert_eq!(
         router.continue_input_handoff(THREAD, "receipt-offer", TEXT, &|| None, true),
         InjectOutcome::Delivered

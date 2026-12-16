@@ -457,7 +457,7 @@ impl Core {
         path: &Path,
         entry: &RecoveredInput,
         registration: &Registration,
-        resume_untaken_offer: bool,
+        resume_delivery: Option<&Delivery>,
     ) -> RecoveredInput {
         if entry.handover_confirmed
             || entry.scope != authority_scope(registration)
@@ -475,7 +475,23 @@ impl Core {
         let target = registration.target.clone();
         let message = entry.attempt.message_id.clone();
         let input_store = entry.binding.input_store.clone();
+        let resume = resume_delivery.cloned();
+        let core = self.arc();
+        let original = registration.clone();
+        let account = entry.binding.account();
         let proof = tokio::task::spawn_blocking(move || {
+            // Recheck on the blocking thread that may finish an untaken
+            // offer, immediately before the original route is called.
+            let resume_untaken_offer = resume.as_ref().is_some_and(|delivery| {
+                core.as_ref().is_some_and(|core| {
+                    !core.stopping()
+                        && core.native_account_current(&account)
+                        && core
+                            .store
+                            .read(|store| input_recipient_current(store, &original))
+                        && core.hand_over_held(&original, delivery).is_none()
+                })
+            });
             matches!(
                 injector.progress_input_handoff(
                     &target,
@@ -530,12 +546,7 @@ impl Core {
                     && entry.attempt.message_id == delivery.message_id
                 {
                     let entry = self
-                        .observe_uncertain_input(
-                            &path,
-                            &entry,
-                            registration,
-                            self.hand_over_held(registration, delivery).is_none(),
-                        )
+                        .observe_uncertain_input(&path, &entry, registration, Some(delivery))
                         .await;
                     let _ = self.install_recovered_input(&path, &entry, registration);
                 }
@@ -580,7 +591,7 @@ impl Core {
                 continue;
             };
             let entry = self
-                .observe_uncertain_input(&path, &entry, &registration, false)
+                .observe_uncertain_input(&path, &entry, &registration, None)
                 .await;
             let _ = self.install_recovered_input(&path, &entry, &registration);
         }
