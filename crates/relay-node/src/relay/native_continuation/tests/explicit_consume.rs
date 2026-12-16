@@ -776,6 +776,34 @@ async fn native_consumption_core_recovers_lost_response_after_recipient_restart_
 }
 
 #[tokio::test]
+async fn native_consumption_capability_backoff_does_not_pause_ordinary_ack() {
+    let (_home, server, core, native, registration, mut delivery, _cloud) =
+        fixture_kind("codex").await;
+    server.set_native_settlement(true);
+    server.set_api_error(
+        "GET /v1/deliveries/capabilities",
+        Some((429, "rate_limited")),
+    );
+    server.set_api_retry_after(Some("60"));
+    for n in 0..2 {
+        let (id, message) = server.send_dm("owner", "native", &format!("peer input {n}"));
+        delivery.id = id.clone();
+        delivery.message_id = message;
+        delivery.sender = None;
+        delivery.sender_id = None;
+        *native.allowed_peer.lock().unwrap() = Some(delivery.message_id.clone());
+        core.handle_native_fixture(&delivery, &registration).await;
+        assert!(!server
+            .calls("POST", &format!("/v1/deliveries/{id}/ack"))
+            .is_empty());
+        assert!(core
+            .native_settlement_reservation(&registration, &id)
+            .is_none());
+    }
+    assert_eq!(server.calls("GET", "/v1/deliveries/capabilities").len(), 1);
+}
+
+#[tokio::test]
 async fn native_consumption_peer_delivery_preserves_legacy_ack_without_capability() {
     let (_home, server, core, native, registration, mut delivery, _cloud) = fixture_kind("codex").await;
     let (id, message) = server.send_dm("owner", "native", "synthetic peer input");
@@ -811,7 +839,15 @@ async fn native_consumption_peer_late_input_survives_restart_and_preserves_accep
     });
     *native.input_turn.lock().unwrap() = Some("provider-verified-later-turn".into());
     restarted.retry_native_consumptions().await;
-    let row = restarted.store.read(|store| store.native_reads.as_ref().unwrap()[0].clone());
+    assert!(restarted
+        .store
+        .read(|store| store.native_reads.as_ref().unwrap()[0]
+            .consumption
+            .is_some()));
+    restarted.retry_native_consumptions().await;
+    let row = restarted
+        .store
+        .read(|store| store.native_reads.as_ref().unwrap()[0].clone());
     assert!(row.confirmed);
     assert_eq!(row.binding.accepted, acceptance.acceptance.unwrap());
     assert_eq!(row.consumption.as_ref().unwrap().consume_turn_id, "provider-verified-later-turn");

@@ -156,6 +156,7 @@ pub struct Core {
     pub store: StoreHandle,
     #[doc(hidden)]
     pub plugins: Plugins,
+    pub(crate) native_input_cursor: std::sync::atomic::AtomicUsize,
     /// Retry fences for native selections whose durable save failed.
     /// Separate from the store so a failed pin cannot poison later writes.
     pub(crate) owner_input_unsaved: Mutex<std::collections::BTreeSet<(String, String, String)>>,
@@ -337,6 +338,7 @@ impl Core {
             session_snapshot: Default::default(),
             runtime_presence: Default::default(),
             roster_revision: std::sync::atomic::AtomicU64::new(0),
+            native_input_cursor: Default::default(),
             owner_input_unsaved: Mutex::default(),
             #[cfg(test)]
             owner_input_clock: std::sync::atomic::AtomicI64::new(0),

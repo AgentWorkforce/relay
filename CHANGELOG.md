@@ -5,11 +5,7 @@ All notable changes to Agent Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased - Minor]
-
-### Added
-
-- `agent-relay-node`: existing Codex sessions produce explicit read receipts when the provider records the complete injected message as a completed turn input. Queue acceptance and inferred history matches retain unknown read state.
+## [Unreleased]
 
 ## [18.23.0] - 2026-12-15
 

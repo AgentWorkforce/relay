@@ -208,6 +208,23 @@ impl ReadBinding {
     }
 }
 
+fn expired_confirmation(attempt: &PendingNativeSettlement, reads: &[NativeRead], now: i64) -> bool {
+    if !attempt.confirmed {
+        return false;
+    }
+    let old = attempt
+        .acceptance
+        .as_ref()
+        .and_then(|accepted| chrono::DateTime::parse_from_rfc3339(&accepted.observed_at).ok())
+        .is_some_and(|at| now.saturating_sub(at.timestamp_millis()) > message_pointer::LIFETIME_MS);
+    old && !reads.iter().any(|row| {
+        ((row.consumption.is_some() && !row.confirmed) || row.conflicted)
+            && row.binding.base_url == attempt.base_url
+            && row.binding.recipient_id == attempt.recipient_id
+            && row.binding.delivery_id == attempt.delivery_id
+    })
+}
+
 impl Store {
     /// Called only by explicit local removal/replacement or final alias
     /// release. Missing credentials, offline sessions and HTTP failures do
@@ -332,6 +349,34 @@ impl Store {
         true
     }
 
+    pub(crate) fn has_expired_native_confirmations(&self) -> bool {
+        let now = chrono::Utc::now().timestamp_millis();
+        self.pending_native_settlements
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|attempt| {
+                expired_confirmation(
+                    attempt,
+                    self.native_reads.as_deref().unwrap_or_default(),
+                    now,
+                )
+            })
+    }
+    pub(crate) fn prune_native_confirmations(&mut self) -> bool {
+        let now = chrono::Utc::now().timestamp_millis();
+        if let Some(reads) = &mut self.native_reads {
+            prune_reads(reads);
+        }
+        let reads = self.native_reads.as_deref().unwrap_or_default();
+        let Some(pending) = self.pending_native_settlements.as_mut() else {
+            return false;
+        };
+        let before = pending.len();
+        pending.retain(|attempt| !expired_confirmation(attempt, reads, now));
+        pending.len() != before
+    }
+
     fn record_input_observation(
         &mut self,
         registration: &Registration,
@@ -396,14 +441,14 @@ impl Store {
             return false;
         };
         binding.input_text = Some(text.into());
-        // Publish all evidence and the no-reinjection marker atomically. A
-        // conflict/capacity failure cannot leave a partial settlement behind.
-        let mut next = self.clone();
-        if !next.record_native_settlement(attempt) || !next.bind_native_read(binding.clone()) {
+        // Publish acceptance and the no-reinjection marker atomically. Read
+        // admission may fail independently without downgrading acceptance.
+        if !self.record_native_settlement(attempt) {
             return false;
         }
-        *self = next;
-        true
+        // Delivery acceptance survives observation-capacity exhaustion. Read
+        // stays unknown, while the selected native mode never becomes an ACK.
+        self.bind_native_read(binding)
     }
 
     fn acknowledge_native_read(&mut self, binding: &ReadBinding, turn: &ReadTurn) -> bool {
@@ -448,6 +493,34 @@ impl Store {
 }
 
 impl Core {
+    pub(crate) async fn input_observation_account(
+        &self,
+        registration: &Registration,
+    ) -> Option<CloudAccount> {
+        if registration.target.kind != crate::relay::store::SessionKind::Codex
+            || registration.spawn.is_some()
+        {
+            return None;
+        }
+        let account = self.native_continuation_account()?;
+        let (current, token) = self
+            .store
+            .read(|store| store.credential_for_agent_id(&registration.agent_id))
+            .filter(|(current, _)| current == registration)?;
+        let workspace = self.relaycast_registration_scope(&current, &token);
+        let capability = workspace.operation("native-input-capability");
+        if !self.relaycast_write_allowed(&workspace) || !self.relaycast_write_allowed(&capability) {
+            return None;
+        }
+        let discovery = async {
+            let http = sdk_gaps::http(&current.base_url, &token)?;
+            sdk_gaps::supports_delivery_settlement(&http).await
+        }
+        .await;
+        self.observe_relaycast_result(&capability, &discovery);
+        (matches!(discovery, Ok(true)) && self.native_account_current(&account)).then_some(account)
+    }
+
     /// Save the original ingress after confirmed injection, keeping Read
     /// unknown until the provider records a completed full input item.
     pub(crate) fn record_input_observation(
@@ -455,6 +528,7 @@ impl Core {
         registration: &Registration,
         delivery: &crate::relay::delivery::policy::Delivery,
         text: &str,
+        account: &CloudAccount,
     ) -> Result<bool, StoreError> {
         if registration.target.kind != crate::relay::store::SessionKind::Codex
             || crate::relay::delivery::policy::MessageRef::in_text(text).as_deref()
@@ -464,14 +538,11 @@ impl Core {
         {
             return Ok(false);
         }
-        let Some(account) = self.native_continuation_account() else {
-            return Ok(false);
-        };
         self.store.update_latest(|store| {
             if !credential_current(store, registration) {
                 return false;
             }
-            store.record_input_observation(registration, delivery, text, &account)
+            store.record_input_observation(registration, delivery, text, account)
         })
     }
 
@@ -551,9 +622,21 @@ impl Core {
         let rows = self
             .store
             .read(|store| store.native_reads.clone().unwrap_or_default());
-        for row in rows.into_iter().filter(|row| {
-            !row.conflicted && row.consumption.is_none() && row.binding.input_text.is_some()
-        }) {
+        let rows: Vec<_> = rows
+            .into_iter()
+            .filter(|row| {
+                !row.conflicted && row.consumption.is_none() && row.binding.input_text.is_some()
+            })
+            .collect();
+        if rows.is_empty() {
+            return;
+        }
+        let start = self
+            .native_input_cursor
+            .fetch_add(8, std::sync::atomic::Ordering::Relaxed)
+            % rows.len();
+        let batch = rows.len().min(8);
+        for row in rows.iter().cycle().skip(start).take(batch).cloned() {
             if self.stopping() {
                 return;
             }
@@ -602,10 +685,21 @@ impl Core {
     }
 
     pub(crate) async fn retry_native_consumptions(&self) {
-        self.observe_pending_inputs().await;
-        let pending = self
-            .store
-            .read(|store| store.native_reads.clone().unwrap_or_default());
+        if self.store.read(Store::has_expired_native_confirmations) {
+            let _ = self
+                .store
+                .update_latest(|store| store.prune_native_confirmations());
+        }
+        let pending = self.store.read(|store| {
+            store
+                .native_reads
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .filter(|row| !row.conflicted && !row.confirmed && row.consumption.is_some())
+                .cloned()
+                .collect::<Vec<_>>()
+        });
         for attempt in pending
             .into_iter()
             .filter(|row| !row.conflicted && !row.confirmed && row.consumption.is_some())
@@ -669,6 +763,7 @@ impl Core {
                 });
             }
         }
+        self.observe_pending_inputs().await;
     }
 
     fn consumption_current(&self, attempt: &NativeRead, registration: &Registration) -> bool {
@@ -947,6 +1042,78 @@ mod tests {
             "registeredAt":"2026-12-05T00:00:00Z"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn native_consumption_full_read_journal_preserves_native_acceptance() {
+        let (_dir, row, _kept, _turn) = fixture();
+        let mut store = Store::default();
+        let registration = registration(&row.binding);
+        store.add(
+            registration.clone(),
+            crate::relay::workspace::Secret::new("at_fake"),
+        );
+        for n in 0..MAX_READS {
+            let mut binding = row.binding.clone();
+            binding.delivery_id = format!("full-{n}");
+            assert!(store.bind_native_read(binding));
+        }
+        let delivery = crate::relay::delivery::policy::Delivery {
+            id: "overflow".into(),
+            message_id: "new-message".into(),
+            ..Default::default()
+        };
+        let text = format!(
+            "[via Agent Relay · ref {}]\nbody",
+            crate::relay::delivery::policy::MessageRef::of(&delivery.message_id)
+        );
+        assert!(!store.record_input_observation(
+            &registration,
+            &delivery,
+            &text,
+            &row.binding.account()
+        ));
+        assert!(store.was_injected(&delivery.id));
+        let pending = store.pending_native_settlements.as_ref().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].message_id, delivery.message_id);
+        assert!(pending[0].acceptance.is_some());
+        assert_eq!(store.native_reads.as_ref().unwrap().len(), MAX_READS);
+    }
+
+    #[test]
+    fn native_consumption_confirmation_expiry_keeps_unfinished_and_conflicted_reads() {
+        let (_dir, mut row, _kept, turn) = fixture();
+        row.binding.accepted.observed_at = (chrono::Utc::now()
+            - chrono::Duration::milliseconds(message_pointer::LIFETIME_MS + 1_000))
+        .to_rfc3339();
+        let mut store = Store::default();
+        store.native_reads = Some(vec![row.clone()]);
+        assert!(store.acknowledge_native_read(&row.binding, &turn));
+        let attempt = PendingNativeSettlement {
+            delivery_id: row.binding.delivery_id.clone(),
+            recipient_id: row.binding.recipient_id.clone(),
+            base_url: row.binding.base_url.clone(),
+            session_id: row.binding.accepted.session_id.clone(),
+            message_id: row.binding.accepted.message_id.clone(),
+            acceptance: Some(row.binding.accepted.clone()),
+            confirmed: true,
+            ready_to_submit: false,
+        };
+        store.pending_native_settlements = Some(vec![attempt]);
+        assert!(!store.has_expired_native_confirmations());
+        store.native_reads.as_mut().unwrap()[0].confirmed = true;
+        store.native_reads.as_mut().unwrap()[0].conflicted = true;
+        assert!(!store.has_expired_native_confirmations());
+        store.native_reads.as_mut().unwrap()[0].conflicted = false;
+        assert!(store.has_expired_native_confirmations());
+        assert!(store.prune_native_confirmations());
+        assert!(store
+            .pending_native_settlements
+            .as_ref()
+            .unwrap()
+            .is_empty());
+        assert!(store.native_reads.as_ref().unwrap().is_empty());
     }
 
     #[test]

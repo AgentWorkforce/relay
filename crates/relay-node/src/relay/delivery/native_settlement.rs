@@ -51,7 +51,14 @@ impl Core {
 
     pub(super) async fn retry_native_settlements(&self) {
         let pending = self.store.read(|store| {
-            store.pending_native_settlements.clone().unwrap_or_default()
+            store
+                .pending_native_settlements
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .filter(|attempt| !attempt.confirmed)
+                .cloned()
+                .collect::<Vec<_>>()
         });
         for attempt in pending.into_iter().filter(|attempt| !attempt.confirmed) {
             let Some(acceptance) = attempt.acceptance.as_ref() else {

@@ -46,17 +46,75 @@ fn read(path: &Path) -> Value {
 fn word<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().expect("missing QA fixture field")
 }
-fn marker(root: &Path, name: &str) {
-    std::fs::write(root.join(name), b"verified\n").unwrap();
+fn claim_epoch(root: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    for name in [
+        "accepted.marker",
+        "sender-disconnected.marker",
+        "consume-confirmed.marker",
+        "sender-recovered.marker",
+    ] {
+        if root.join(name).exists() {
+            return Err(std::io::Error::other("stale native QA checkpoint"));
+        }
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(root.join("test-claimed.marker"))?
+        .write_all(b"claimed")
 }
-async fn await_marker(root: &Path, name: &str) {
+fn marker(root: &Path, name: &str, run: &str, challenge: &str) {
+    std::fs::write(
+        root.join(name),
+        serde_json::to_vec(&json!({"run_id":run,"challenge":challenge})).unwrap(),
+    )
+    .unwrap();
+}
+fn marker_matches(value: &Value, run: &str, challenge: &str) -> bool {
+    value["run_id"] == run && value["challenge"] == challenge
+}
+async fn await_marker(root: &Path, name: &str, run: &str, challenge: &str) {
     tokio::time::timeout(Duration::from_secs(120), async {
-        while !root.join(name).exists() {
+        loop {
+            if let Ok(bytes) = std::fs::read(root.join(name)) {
+                if serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .is_some_and(|value| marker_matches(&value, run, challenge))
+                {
+                    break;
+                }
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
-    .expect("owned sender operator did not reach checkpoint");
+    .expect("owned sender operator did not reach current run checkpoint");
+}
+
+#[test]
+fn native_qa_epoch_rejects_stale_checkpoints_and_duplicate_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("sender-recovered.marker"), b"old").unwrap();
+    assert!(claim_epoch(dir.path()).is_err());
+    std::fs::remove_file(dir.path().join("sender-recovered.marker")).unwrap();
+    assert!(claim_epoch(dir.path()).is_ok());
+    assert!(claim_epoch(dir.path()).is_err());
+    assert!(!marker_matches(
+        &json!({"run_id":"old","challenge":"old"}),
+        "new",
+        "new"
+    ));
+    assert!(!marker_matches(
+        &json!({"run_id":"new","challenge":"old"}),
+        "new",
+        "new"
+    ));
+    assert!(marker_matches(
+        &json!({"run_id":"new","challenge":"new"}),
+        "new",
+        "new"
+    ));
 }
 
 #[tokio::test]
@@ -69,6 +127,13 @@ async fn owned_native_consume_sender_reconnect_qa() {
     let engine = read(&root.join("engine.public.json"));
     assert!(engine["loopback_only"] == true && engine["synthetic_actors"] == 3);
     let fixture = read(&root.join("journey.private.json"));
+    let epoch = read(&root.join("active-run.public.json"));
+    let run = word(&epoch, "run_id");
+    assert!(run.len() == 64 && run.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let checkpoints = root.join("runs").join(run);
+    claim_epoch(&checkpoints).expect("native QA epoch already used; start a fresh observer run");
+    let challenge = crate::relay::store::random_uuid();
+
     let operator = &fixture["operator"];
     assert!(operator["ready"] == true);
     let origin = word(&fixture, "origin");
@@ -149,6 +214,11 @@ async fn owned_native_consume_sender_reconnect_qa() {
     crate::relay::codex::compact::set_enabled(false);
     let delivery =
         Delivery::from_queue_item(&fixture["delivery"]).expect("recipient queue delivery missing");
+    assert_eq!(
+        word(&epoch, "delivery_sha256"),
+        text_digest(&delivery.id),
+        "observer epoch belongs to another delivery"
+    );
     let until = tokio::time::Instant::now() + Duration::from_secs(120);
     loop {
         core.handle_native_fixture(&delivery, &registration).await;
@@ -158,6 +228,8 @@ async fn owned_native_consume_sender_reconnect_qa() {
         {
             break;
         }
+        assert!(!core.store.read(|store| store.was_handled(&delivery.id)),
+            "delivery settled without native receipt reservation; inspect capability/admission diagnostics");
         assert!(
             tokio::time::Instant::now() < until,
             "native injection did not reach canonical acceptance"
@@ -172,8 +244,8 @@ async fn owned_native_consume_sender_reconnect_qa() {
         .read(|store| store.native_reads.as_ref().unwrap()[0]
             .consumption
             .is_none()));
-    marker(&root, "accepted.marker");
-    await_marker(&root, "sender-disconnected.marker").await;
+    marker(&checkpoints, "accepted.marker", run, &challenge);
+    await_marker(&checkpoints, "sender-disconnected.marker", run, &challenge).await;
     // Restart only the owned recipient Core. The native provider is retained.
     drop(core);
     let (restarted, _) = Core::with_plugins(config, plugins());
@@ -204,8 +276,8 @@ async fn owned_native_consume_sender_reconnect_qa() {
         serde_json::to_vec(consumption).unwrap(),
     )
     .unwrap();
-    marker(&root, "consume-confirmed.marker");
-    await_marker(&root, "sender-recovered.marker").await;
+    marker(&checkpoints, "consume-confirmed.marker", run, &challenge);
+    await_marker(&checkpoints, "sender-recovered.marker", run, &challenge).await;
     restarted.retry_native_consumptions().await;
     assert!(
         restarted

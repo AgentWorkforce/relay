@@ -1,7 +1,7 @@
 //! Exact completed input events, independent of inferred rollout turn matches.
 use super::*;
 use std::sync::{LazyLock, Mutex};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 const LIMIT: u64 = 32 * 1024 * 1024;
 const CACHED_FILES: usize = 32;
@@ -15,6 +15,7 @@ struct Fingerprint {
 struct Cached {
     fingerprint: Fingerprint,
     index: InputIndex,
+    used: Instant,
 }
 static INPUTS: LazyLock<Mutex<HashMap<PathBuf, Cached>>> = LazyLock::new(Default::default);
 
@@ -41,9 +42,10 @@ pub(crate) fn consumed_input(
     }
     let mut cache = INPUTS.lock().unwrap_or_else(|error| error.into_inner());
     if let Some(entry) = cache
-        .get(&path)
+        .get_mut(&path)
         .filter(|entry| entry.fingerprint == fingerprint)
     {
+        entry.used = Instant::now();
         return entry.index.turn_for(session, message_id, injected);
     }
     let mut bytes = Vec::new();
@@ -53,11 +55,29 @@ pub(crate) fn consumed_input(
     }
     let index = InputIndex::parse(&bytes);
     let result = index.turn_for(session, message_id, injected);
-    if cache.len() >= CACHED_FILES {
-        cache.clear();
-    }
-    cache.insert(path, Cached { fingerprint, index });
+    cache_input(
+        &mut cache,
+        path,
+        Cached {
+            fingerprint,
+            index,
+            used: Instant::now(),
+        },
+    );
     result
+}
+
+fn cache_input(cache: &mut HashMap<PathBuf, Cached>, path: PathBuf, entry: Cached) {
+    if cache.len() >= CACHED_FILES && !cache.contains_key(&path) {
+        if let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, row)| row.used)
+            .map(|(path, _)| path.clone())
+        {
+            cache.remove(&oldest);
+        }
+    }
+    cache.insert(path, entry);
 }
 
 #[derive(Default)]
@@ -174,6 +194,34 @@ fn input_turn(bytes: &[u8], session: &str, message_id: &str, injected: &str) -> 
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn overflow_keeps_hot_indexes_and_replaces_only_one_cold_file() {
+        let mut cache = HashMap::new();
+        let now = Instant::now();
+        let entry = |used| Cached {
+            fingerprint: Fingerprint {
+                identity: (0, 0),
+                len: 0,
+                modified: None,
+            },
+            index: InputIndex::default(),
+            used,
+        };
+        for n in 0..CACHED_FILES {
+            cache_input(&mut cache, PathBuf::from(n.to_string()), entry(now));
+        }
+        cache.get_mut(&PathBuf::from("0")).unwrap().used = now - std::time::Duration::from_secs(1);
+        cache_input(&mut cache, PathBuf::from("overflow"), entry(now));
+        assert_eq!(cache.len(), CACHED_FILES);
+        assert!(!cache.contains_key(&PathBuf::from("0")));
+        assert!(cache.contains_key(&PathBuf::from("1")));
+        cache_input(&mut cache, PathBuf::from("1"), entry(now));
+        assert_eq!(
+            cache.len(),
+            CACHED_FILES,
+            "refreshing a file evicts nothing"
+        );
+    }
     fn fixture(kind: &str, session: &str, turn: &str, text: &str) -> Vec<u8> {
         let field = if kind == "HookPrompt" {
             "fragments"

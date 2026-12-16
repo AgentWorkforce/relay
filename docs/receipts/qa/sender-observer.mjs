@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
@@ -107,6 +107,7 @@ const open = () =>
     ws.once('close', () => {
       clearTimeout(timeout);
       clearInterval(beat);
+      reject(Error('Native sender socket closed before registration completed'));
     });
   });
 const close = (ws) =>
@@ -118,13 +119,20 @@ const close = (ws) =>
       resolve();
     }, 3000).unref();
   });
+let checkpointRoot, runId, challenge;
 const wait = async (name) => {
   const end = Date.now() + 900000;
-  while (!existsSync(root + name)) {
+  for (;;) {
+    if (existsSync(checkpointRoot + name)) {
+      const marker = JSON.parse(readFileSync(checkpointRoot + name));
+      if (marker.run_id === runId && (!challenge || marker.challenge === challenge)) return marker;
+    }
     if (Date.now() > end) throw Error('Native checkpoint timeout: ' + name);
-    await new Promise((r) => setTimeout(r, 100));
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
 };
+const signal = (name) => writeFileSync(checkpointRoot + name, JSON.stringify({ run_id: runId, challenge }));
+
 const rows = (data) => (Array.isArray(data) ? data : (data?.deliveries ?? data?.messages ?? []));
 let ws,
   stage = 'sender-connect';
@@ -185,8 +193,18 @@ try {
   const path = `/v1/messages/${message}/deliveries`;
   writeFileSync(root + 'journey-ready.marker', 'ready\n');
   console.log('Original sender connected; one synthetic delivery prepared.');
+  runId = randomBytes(32).toString('hex');
+  checkpointRoot = root + 'runs/' + runId + '/';
+  mkdirSync(checkpointRoot, { recursive: true, mode: 0o700 });
+  writeFileSync(
+    root + 'active-run.public.json',
+    JSON.stringify({ run_id: runId, delivery_sha256: createHash('sha256').update(id).digest('hex') })
+  );
   stage = 'await-native-acceptance';
-  await wait('accepted.marker');
+  const acceptedMarker = await wait('accepted.marker');
+  challenge = acceptedMarker.challenge;
+  if (typeof challenge !== 'string' || !/^[a-f0-9-]{36}$/.test(challenge))
+    throw Error('Invalid native test challenge');
   const before = await call(path, actors['original-sender'].token);
   const pre = rows(before.data).find((r) => (r.id ?? r.delivery_id) === id);
   if (
@@ -199,7 +217,7 @@ try {
   stage = 'sender-disconnect';
   await close(ws);
   ws = null;
-  writeFileSync(root + 'sender-disconnected.marker', 'disconnected\n');
+  signal('sender-disconnected.marker');
   stage = 'await-native-consumption';
   await wait('consume-confirmed.marker');
   stage = 'sender-reconnect';
@@ -229,6 +247,7 @@ try {
   const digest = (v) => createHash('sha256').update(v).digest('hex');
   const proof = {
     at: new Date().toISOString(),
+    checkpoint_run_id: runId,
     actual_engine: true,
     engine_source: enginePin.source,
     engine_source_revision_is_baseline: enginePin.source_revision_is_baseline,
@@ -260,7 +279,7 @@ try {
     claude_submit_proof: false,
   };
   writeFileSync(root + 'native-proof.public.json', JSON.stringify(proof, null, 2));
-  writeFileSync(root + 'sender-recovered.marker', 'recovered\n');
+  signal('sender-recovered.marker');
   await close(ws);
   console.log('Genuine native consume, recipient restart, sender reconnect and foreign isolation verified.');
 } catch (error) {

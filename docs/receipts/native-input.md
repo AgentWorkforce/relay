@@ -41,9 +41,17 @@ qualify a live native journey, a shipped build or an SLA.
 The ignored `owned_native_consume_sender_reconnect_qa` test uses a separate
 owned Codex profile, real `LocalInjector` and provider rollout, actual Engine
 HTTP endpoints, and a synthetic account adapter. Its fixture directory must
-contain private `journey.private.json` credentials and delivery, plus
-`engine.public.json` with the pinned loopback Engine and synthetic actor count.
-Keep those private fixtures outside Git. The native operator must already be
+contain these operator inputs:
+
+- `actors.private.json`: `origin`, workspace `key`, `workspace.workspace_id`, and
+  `actors` entries named `original-sender`, `recipient` and `foreign-sender`,
+  each with `id`, `name` and `token`.
+- `operator.private.json`: `ready:true`, the isolated Codex `profile` path and
+  its pinned `thread_id`.
+- `engine.public.json`: `loopback_only:true`, `synthetic_actors:3` and source pins.
+
+The observer creates `journey.private.json` with the original delivery. Keep
+private inputs and that retained journey outside Git. The native operator must already be
 running in its read-only disposable workspace.
 
 Run `qa/sender-observer.mjs` with `RECEIPTS_OWNED_NATIVE_QA=yes`,
@@ -72,3 +80,12 @@ recipient journal in a new Core instance and checks stable retry identity.
 This covers a Core instance reopen within one test process, rather than an OS
 process restart. The synthetic account adapter does not qualify Desktop sign-in
 or a shipped application, and this journey supplies no Claude or iPad proof.
+
+Each observer run allocates a fresh checkpoint epoch. The Core test claims it
+exactly once, rejects existing checkpoints, and emits a fresh challenge. Both
+sender checkpoints must echo that epoch and challenge. An interrupted run is
+retained as evidence; start a new observer epoch after the prior Core run ends.
+
+The input observer currently supports the Core's configured local Codex store.
+Fleet workers with a separate `CODEX_HOME` remain explicitly unknown until a
+durable original-store binding is implemented; no later worker's home is guessed.

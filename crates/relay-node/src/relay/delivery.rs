@@ -1770,12 +1770,50 @@ impl Core {
         let journal = self
             .claude_delivery
             .records_outcome(registration, &delivery.id);
+        // All confirmed routes converge below, including routes observed before
+        // deliver_session_text reaches its ordinary injection continuation.
+        let input_text = self
+            .input_observation_account(registration)
+            .await
+            .map(|account| (account, text.clone()));
+        #[cfg(test)]
+        if std::env::var("RECEIPTS_OWNED_NATIVE_QA").as_deref() == Ok("yes") {
+            eprintln!(
+                "native QA: receipt capability selected={}",
+                input_text.is_some()
+            );
+        }
         let outcome = self
             .deliver_session_text(registration, delivery, text, source)
             .await;
         let prefix = self.machine_prefix.clone();
         match outcome {
             InjectOutcome::Delivered => {
+                if !self.has_pending_native_settlement(registration, &delivery.id) {
+                    if let Some((account, text)) = &input_text {
+                        let admitted =
+                            self.record_input_observation(registration, delivery, text, account);
+                        #[cfg(test)]
+                        if std::env::var("RECEIPTS_OWNED_NATIVE_QA").as_deref() == Ok("yes") {
+                            eprintln!(
+                                "native QA: receipt observation admitted={}",
+                                matches!(admitted, Ok(true))
+                            );
+                        }
+                        if admitted.is_err()
+                            || !self.has_pending_native_settlement(registration, &delivery.id)
+                        {
+                            self.keep_waiting(
+                                registration,
+                                delivery,
+                                &InjectOutcome::Accepted(
+                                    "Waiting to save the original input observation.".into(),
+                                ),
+                            );
+                            return;
+                        }
+                    }
+                }
                 self.settled(&delivery.id);
                 if journal {
                     let _ = self.claude_delivery.consume(

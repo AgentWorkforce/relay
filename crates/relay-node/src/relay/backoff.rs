@@ -67,6 +67,13 @@ impl WorkspaceScope {
         &self.key
     }
 
+    pub(crate) fn operation(&self, operation: &str) -> Self {
+        Self {
+            key: format!("{}:operation:{operation}", self.key),
+            label: self.label.clone(),
+        }
+    }
+
     fn write_admission(&self) -> Self {
         Self {
             key: format!("{}:write-admission", self.key),

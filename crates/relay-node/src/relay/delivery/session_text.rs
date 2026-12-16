@@ -362,31 +362,6 @@ impl Core {
             InputSource::Teammate => super::policy::without_leader_line(&text),
             _ => text,
         };
-        // Negotiate before reserving settlement: older Engines must retain
-        // their ordinary ACK, and no missing capability may strand delivery.
-        let input_receipts = if registered.target.kind == crate::relay::store::SessionKind::Codex
-            && registered.spawn.is_none()
-            && self.native_continuation_account().is_some()
-        {
-            let credential = self
-                .store
-                .read(|store| store.credential_for_agent_id(&registered.agent_id));
-            if let Some((current, token)) = credential.filter(|(current, _)| current == &registered)
-            {
-                let discovery = async {
-                    let http = crate::relay::sdk_gaps::http(&current.base_url, &token)?;
-                    crate::relay::sdk_gaps::supports_delivery_settlement(&http).await
-                }
-                .await;
-                let scope = self.relaycast_registration_scope(&current, &token);
-                self.observe_relaycast_result(&scope, &discovery);
-                matches!(discovery, Ok(true))
-            } else {
-                false
-            }
-        } else {
-            false
-        };
         tokio::task::spawn_blocking(move || {
             if let Some(authority) = &authority {
                 if let Err(failure) = authority.check(&core, &held) {
@@ -419,16 +394,6 @@ impl Core {
             } else {
                 spawner.deliver_registered(&*injector, &registered, &route, &text)
             };
-            if input_receipts && matches!(outcome, InjectOutcome::Delivered) {
-                if core
-                    .record_input_observation(&registered, &routed, &text)
-                    .is_err()
-                {
-                    return InjectOutcome::Accepted(
-                        "Waiting to save the input observation.".into(),
-                    );
-                }
-            }
             core.record_devin_offer(&held, &routed, &text, &outcome);
             outcome
         })
