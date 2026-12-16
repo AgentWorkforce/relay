@@ -56,7 +56,27 @@ impl Core {
     /// or take over; removal's delivery locks keep a new turn from starting
     /// between the last check and the stop.
     pub async fn end_spawned_agent(&self, name: &str) -> Result<(), RpcError> {
+        self.end_spawned_agent_if_id(name, None).await
+    }
+
+    /// The approved bridge path pins the target identity while the action
+    /// lock is held, so a renamed or replaced registration cannot spend an
+    /// approval for another agent.
+    pub async fn end_spawned_agent_if_id(
+        &self,
+        name: &str,
+        expected_id: Option<&str>,
+    ) -> Result<(), RpcError> {
         let _agent = self.lock_spawn_action(name).await;
+        if let Some(expected_id) = expected_id {
+            let current = self.registration_named(name)?;
+            if current.agent_id != expected_id {
+                return Err(RpcError::new(
+                    ErrorKind::Refused,
+                    "The approved agent changed before it could be ended.",
+                ));
+            }
+        }
         self.unregister_with_integrations(name, RemovalMode::EndSpawned)
             .await
     }

@@ -20,6 +20,7 @@ pub const SESSION_ROUTES: &[(&str, &str)] = &[
     ("POST", "/messages/consume"),
     ("POST", "/send"),
     ("POST", "/delegation/redeem"),
+    ("POST", "/end"),
     ("POST", "/delegation/withdraw"),
     ("POST", "/register"),
     ("POST", "/channels"),

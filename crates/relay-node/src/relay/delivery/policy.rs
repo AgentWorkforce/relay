@@ -835,14 +835,20 @@ fn is_delegate_line(line: &str) -> bool {
 /// [`delegate_line`] right under it, or right under the core's own owner or
 /// leader line. The line anywhere else, in the body included, is not.
 pub fn delegate_framed(text: &str) -> bool {
+    delegate_approval_line(text).is_some()
+}
+
+/// The delegate line from Core's relayed framing, including its redeemable
+/// approval ID. A line inside the message body is never part of this frame.
+pub(crate) fn delegate_approval_line(text: &str) -> Option<&str> {
     let mut lines = text.split('\n');
     if !lines.next().is_some_and(relayed_input) {
-        return false;
+        return None;
     }
     match lines.next() {
-        Some(second) if is_delegate_line(second) => true,
-        Some(_) if framed_by_core(text) => lines.next().is_some_and(is_delegate_line),
-        _ => false,
+        Some(second) if is_delegate_line(second) => Some(second),
+        Some(_) if framed_by_core(text) => lines.next().filter(|line| is_delegate_line(line)),
+        _ => None,
     }
 }
 

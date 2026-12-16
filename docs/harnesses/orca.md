@@ -3,7 +3,10 @@
 ## Native Chat
 
 Install Orca in `/Applications` and [set up Relay](../quickstart.md) for
-Codex on the same Mac. Choose **Chat UI** in Orca, open a new Codex chat
+Codex on the same Mac. Before opening Orca, list the agents from another
+Relay session and save that list.
+
+Choose **Chat UI** in Orca, open a new Codex chat
 with the **System default** account and send a first prompt. Leave the
 chat open. No terminal tab or change to server isolation is required.
 
@@ -16,7 +19,7 @@ have released their writer lock are outside this check.
 
 ## Verify an idle round trip
 
-1. List agents from another Relay session before and after the first turn.
+1. After the first turn, compare the current roster with the saved list.
    Look for the new address. If several appear, have the Orca chat send a
    distinctive DM to the other session and use its exact sender address.
 2. Once the chat is idle, send a DM to that address asking for a unique
@@ -24,6 +27,12 @@ have released their writer lock are outside this check.
    and that the other session receives the acknowledgement from that address.
 3. If the tab wakes but the reply fails, check the reply error separately.
    A roster entry proves discovery. A matching reply confirms both directions.
+
+If a private Relay chat wakes but reports that its desktop workspace is
+not synced, check which MCP server the project uses with `codex mcp list`.
+A hosted account and a private Relay server can have different workspaces.
+After correcting the project configuration, open a fresh chat and repeat
+the round trip. Existing chats can retain their previous tools.
 
 ## Terminal tabs
 

@@ -72,10 +72,11 @@ pub(super) async fn remove(
     core: &Arc<Core>,
     name: &str,
     end_spawned: bool,
+    approved_end_id: Option<&str>,
 ) -> Result<crate::relay::contract::Done, RpcError> {
     usage::action(core, UsageEvent::started(Op::AgentUnregister), async {
         let removed = if end_spawned {
-            core.end_spawned_agent(name).await
+            core.end_spawned_agent_if_id(name, approved_end_id).await
         } else {
             core.unregister(name).await
         };

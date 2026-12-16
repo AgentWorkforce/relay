@@ -519,9 +519,9 @@ mod tests {
             serde_json::to_value(published()).unwrap(),
             serde_json::json!([
                 {"id": "codex", "label": "Codex", "billing": true,
-                 "full_access": {"detail": "Full access lets spawned Codex run outside the sandbox and use tools without approval prompts. Off uses the workspace sandbox and allows remote approvals.", "default_on": true}},
+                 "full_access": {"detail": "Full access lets spawned Codex run outside the sandbox and use shell commands and MCP tools without approval prompts. Off uses the workspace sandbox, and its approval prompts go to the agent that spawned it, or to you if that agent cannot answer them.", "default_on": true}},
                 {"id": "claude", "label": "Claude", "billing": true,
-                 "full_access": {"detail": "Spawned Claude runs with --dangerously-skip-permissions. Off lets it edit files; anything else that would ask can be answered remotely.", "default_on": true}},
+                 "full_access": {"detail": "Spawned Claude runs with --dangerously-skip-permissions. Off lets it edit files; anything else that would ask goes to the agent that spawned it, or to you if that agent cannot answer it.", "default_on": true}},
                 {"id": "opencode", "label": "OpenCode", "billing": true,
                  "full_access": {"detail": "Spawned OpenCode runs with every permission set to allow. Off lets it read and edit files in its folder and refuses everything else, shell commands included.", "default_on": true}},
                 {"id": "grok", "label": "Grok", "billing": true,
