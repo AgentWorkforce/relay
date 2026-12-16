@@ -7,15 +7,21 @@ injected text and its original message reference, with one nonempty turn ID.
 A Stop hook's `HookPrompt` must exactly match the text plus the same authority
 framing used by the hook. Multiple matching turns disable this proof.
 
-This path publishes `native_accepted`, then `explicit_consume`, through the
-existing recipient-authenticated delivery endpoints. The durable store records
-both evidence identities and the no-reinjection marker together. Retry waits
-for canonical acceptance and positive capability discovery. Only canonical
-Engine snapshots may display Read.
+Positive capability discovery selects the recipient-authenticated settlement
+path before any reservation is written. Unsupported or unavailable discovery
+keeps ordinary delivery handling. Confirmed injection records `native_accepted`
+with no inferred turn, the original full input observation and a no-reinjection
+marker atomically. The observation survives delivery settlement and restart.
+Read-only polling of that pinned session can later record `explicit_consume`,
+retaining the acceptance payload and supplying the verified `consume_turn_id`.
+Consumption retry waits for canonical acceptance and positive capability
+discovery. Only canonical Engine snapshots may display Read.
 
 Hidden history matches, PostToolUse developer history without a completed input
 event, queue acceptance/drain, socket writes, output and ACKs do not qualify.
-Pointer-only input does not match the full text. Missing, oversized (over 32 MiB),
+Pointer-only input does not match the full text; the separate trusted helper
+read may still attest consumption. A T3 input may carry only the known leading
+tool-origin notice, which is removed before exact full-text comparison. Missing, oversized (over 32 MiB),
 ambiguous or unsupported rollouts retain unknown read state. Claude and other
 adapters retain their existing behavior until an exact verified input signal is
 implemented; the separate trusted Codex helper-read producer remains available.

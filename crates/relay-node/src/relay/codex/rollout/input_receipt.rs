@@ -75,7 +75,7 @@ fn input_turn(bytes: &[u8], session: &str, message_id: &str, injected: &str) -> 
         } else {
             injected.to_string()
         };
-        if parts[0]["text"].as_str() != Some(expected.as_str()) {
+        if parts[0]["text"].as_str().map(super::without_t3_tool_notice) != Some(expected.as_str()) {
             continue;
         }
         let turn = payload["turn_id"]
@@ -142,6 +142,37 @@ mod tests {
             .is_none());
         }
     }
+    #[test]
+    fn t3_full_input_accepts_only_the_known_leading_tool_notice() {
+        let text = format!(
+            "[via Agent Relay — from @fixture · ref {}]\nbody",
+            MessageRef::of("message")
+        );
+        let wrapped = format!("[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n{text}");
+        assert_eq!(
+            input_turn(
+                &fixture("UserMessage", "session", "turn", &wrapped),
+                "session",
+                "message",
+                &text
+            )
+            .as_deref(),
+            Some("turn")
+        );
+        assert!(input_turn(
+            &fixture(
+                "UserMessage",
+                "session",
+                "turn",
+                &format!("unknown notice\n{text}")
+            ),
+            "session",
+            "message",
+            &text
+        )
+        .is_none());
+    }
+
     #[test]
     fn acceptance_history_output_and_queue_activity_are_not_reads() {
         let text = format!(
