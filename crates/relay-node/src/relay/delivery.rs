@@ -1726,7 +1726,7 @@ impl Core {
         // A delegate's owner approval, attested by Cloud and verified here,
         // puts the delegate line under a peer's attribution
         // (`relay::delegation`), before the hand-over and so before the
-        // acknowledgement. Any failure leaves it a peer's message.
+        // acknowledgement. In public staging an unverified approval gets a notice.
         let text = match source {
             // Every relayed source but the verified owner's own message: the
             // spawning agent's or a leader's frame keeps its line, and the
@@ -1740,6 +1740,10 @@ impl Core {
                 self.with_delegation(registration, delivery, token, text)
                     .await
             }
+            _ if delivery.has_owner_approval => crate::relay::delegation::approval_failure_notice(
+                text,
+                crate::relay::delegation::VerificationFailure::UnsupportedSource,
+            ),
             _ => text,
         };
         let terminal = via_integration

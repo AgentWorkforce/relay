@@ -1,0 +1,10 @@
+{
+  "number": 2400,
+  "title": "fix(core): claim Devin inbox deliveries exclusively",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-10T08:27:14Z",
+  "mergeCommit": "46890f694c1b4ff659a3d8049659a586279930a6",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}
