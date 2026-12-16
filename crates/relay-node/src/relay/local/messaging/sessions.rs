@@ -5,7 +5,7 @@ use super::super::{FleetCodexResolutionRouter, LocalInjector};
 use crate::relay::harness::messaging::{
     DeliverySupport, FramingPolicy, MessagePayload, MessagingCapabilities, MessagingHarness,
 };
-use crate::relay::inject::InjectOutcome;
+use crate::relay::inject::{InjectOutcome, Injector};
 use crate::relay::store::{SessionKind, Target};
 use crate::relay::{cursor_cli, devin};
 use std::sync::Arc;
