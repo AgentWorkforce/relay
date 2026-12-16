@@ -11,7 +11,7 @@ pub const CLAIM_UNRECORDED: &str =
 
 impl CodexRouter {
     /// The running-turn inbox, when it keeps its claims on disk.
-    fn turns(&self) -> Option<&TurnInbox> {
+    pub(super) fn turns(&self) -> Option<&TurnInbox> {
         self.stop_hook
             .as_deref()
             .map(|inbox| inbox.turns())
