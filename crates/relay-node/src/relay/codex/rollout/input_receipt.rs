@@ -1,92 +1,173 @@
 //! Exact completed input events, independent of inferred rollout turn matches.
 use super::*;
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
+
+const LIMIT: u64 = 32 * 1024 * 1024;
+const CACHED_FILES: usize = 32;
+const MAX_INPUTS: usize = 10_000;
+#[derive(Clone, PartialEq, Eq)]
+struct Fingerprint {
+    identity: (u64, u64),
+    len: u64,
+    modified: Option<SystemTime>,
+}
+struct Cached {
+    fingerprint: Fingerprint,
+    index: InputIndex,
+}
+static INPUTS: LazyLock<Mutex<HashMap<PathBuf, Cached>>> = LazyLock::new(Default::default);
 
 /// Only a completed full input item in the pinned session proves consumption.
-/// Hidden history, task start, client IDs and references alone are insufficient.
+/// Cache by file incarnation/size/modification so many pending messages in one
+/// session do not repeatedly read and parse the same unchanged rollout.
 pub(crate) fn consumed_input(
     config: &CodexConfig,
     session: &str,
     message_id: &str,
     injected: &str,
 ) -> Option<String> {
-    let path = rollout_path(config, session)?;
     use std::io::Read;
-    // Bound a synchronous receipt scan independently of transcript size.
-    // Oversized rollouts retain unknown state rather than blocking delivery.
-    const LIMIT: u64 = 32 * 1024 * 1024;
-    let file = std::fs::File::open(path).ok()?;
-    if file.metadata().ok()?.len() > LIMIT {
+    let path = rollout_path(config, session)?;
+    let file = std::fs::File::open(&path).ok()?;
+    let metadata = file.metadata().ok()?;
+    let fingerprint = Fingerprint {
+        identity: file_identity(&metadata),
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    };
+    if fingerprint.len > LIMIT {
         return None;
+    }
+    let mut cache = INPUTS.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(entry) = cache
+        .get(&path)
+        .filter(|entry| entry.fingerprint == fingerprint)
+    {
+        return entry.index.turn_for(session, message_id, injected);
     }
     let mut bytes = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > LIMIT {
         return None;
     }
-    input_turn(&bytes, session, message_id, injected)
+    let index = InputIndex::parse(&bytes);
+    let result = index.turn_for(session, message_id, injected);
+    if cache.len() >= CACHED_FILES {
+        cache.clear();
+    }
+    cache.insert(path, Cached { fingerprint, index });
+    result
 }
 
-fn input_turn(bytes: &[u8], session: &str, message_id: &str, injected: &str) -> Option<String> {
-    let reference = MessageRef::of(message_id);
-    if MessageRef::in_text(injected).as_deref() != Some(&reference) {
-        return None;
-    }
-    let mut pinned = false;
-    let mut found: Option<String> = None;
-    // Ignore a partial last line even when it happens to contain valid JSON.
-    for line in bytes
-        .split_inclusive(|b| *b == b'\n')
-        .filter(|line| line.ends_with(b"\n"))
-    {
-        let Ok(row) = serde_json::from_slice::<Value>(line) else {
-            continue;
-        };
-        if row["type"] == "session_meta" {
-            if row["payload"]["id"].as_str() != Some(session) {
-                return None;
+#[derive(Default)]
+struct InputIndex {
+    session: Option<String>,
+    invalid: bool,
+    // Kind plus full-text digest; None permanently disables an ambiguous input.
+    turns: HashMap<(bool, String), Option<String>>,
+}
+impl InputIndex {
+    fn parse(bytes: &[u8]) -> Self {
+        let mut index = Self::default();
+        for line in bytes
+            .split_inclusive(|b| *b == b'\n')
+            .filter(|line| line.ends_with(b"\n"))
+        {
+            let Ok(row) = serde_json::from_slice::<Value>(line) else {
+                continue;
+            };
+            if row["type"] == "session_meta" {
+                let Some(session) = row["payload"]["id"].as_str() else {
+                    index.invalid = true;
+                    break;
+                };
+                if index.session.as_deref().is_some_and(|old| old != session) {
+                    index.invalid = true;
+                    break;
+                }
+                index.session = Some(session.into());
             }
-            pinned = true;
+            if index.session.is_none()
+                || row["type"] != "event_msg"
+                || row["payload"]["type"] != "item_completed"
+            {
+                continue;
+            }
+            let payload = &row["payload"];
+            if payload
+                .get("thread_id")
+                .is_some_and(|id| id.as_str() != index.session.as_deref())
+            {
+                index.invalid = true;
+                break;
+            }
+            let item = &payload["item"];
+            let (hook, parts) = match item["type"].as_str() {
+                Some("UserMessage") => (false, item["content"].as_array()),
+                Some("HookPrompt") => (true, item["fragments"].as_array()),
+                _ => continue,
+            };
+            let Some(parts) = parts.filter(|parts| parts.len() == 1) else {
+                continue;
+            };
+            let Some(text) = parts[0]["text"].as_str().map(super::without_t3_tool_notice) else {
+                continue;
+            };
+            let key = (hook, crate::relay::native_consumption::text_digest(text));
+            let turn = payload["turn_id"]
+                .as_str()
+                .filter(|turn| !turn.trim().is_empty())
+                .map(str::to_string);
+            index
+                .turns
+                .entry(key)
+                .and_modify(|old| {
+                    if *old != turn {
+                        *old = None;
+                    }
+                })
+                .or_insert(turn);
+            if index.turns.len() > MAX_INPUTS {
+                index.invalid = true;
+                index.turns.clear();
+                break;
+            }
         }
-        if !pinned || row["type"] != "event_msg" || row["payload"]["type"] != "item_completed" {
-            continue;
-        }
-        let payload = &row["payload"];
-        if payload
-            .get("thread_id")
-            .is_some_and(|id| id.as_str() != Some(session))
+        index
+    }
+    fn turn_for(&self, session: &str, message: &str, injected: &str) -> Option<String> {
+        if self.invalid
+            || self.session.as_deref() != Some(session)
+            || MessageRef::in_text(injected).as_deref() != Some(&MessageRef::of(message))
         {
             return None;
         }
-        let item = &payload["item"];
-        let parts = match item["type"].as_str() {
-            Some("UserMessage") => item["content"].as_array(),
-            Some("HookPrompt") => item["fragments"].as_array(),
-            _ => None,
-        };
-        // Do not match one excerpt of a multi-part or altered input.
-        let Some(parts) = parts.filter(|parts| parts.len() == 1) else {
-            continue;
-        };
-        let expected = if item["type"] == "HookPrompt" {
-            crate::relay::codex::turn_hook::framed_with_note(
-                injected,
-                crate::relay::codex::compact::PEER_AUTHORITY_NOTE,
-            )
-        } else {
-            injected.to_string()
-        };
-        if parts[0]["text"].as_str().map(super::without_t3_tool_notice) != Some(expected.as_str()) {
-            continue;
+        let framed = crate::relay::codex::turn_hook::framed_with_note(
+            injected,
+            crate::relay::codex::compact::PEER_AUTHORITY_NOTE,
+        );
+        let mut found: Option<String> = None;
+        for (hook, text) in [(false, injected), (true, framed.as_str())] {
+            let Some(turn) = self
+                .turns
+                .get(&(hook, crate::relay::native_consumption::text_digest(text)))
+            else {
+                continue;
+            };
+            let turn = turn.as_ref()?;
+            if found.as_ref().is_some_and(|old| old != turn) {
+                return None;
+            }
+            found = Some(turn.clone());
         }
-        let turn = payload["turn_id"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())?;
-        if found.as_deref().is_some_and(|old| old != turn) {
-            return None;
-        }
-        found = Some(turn.into());
+        found
     }
-    found
+}
+
+#[cfg(test)]
+fn input_turn(bytes: &[u8], session: &str, message_id: &str, injected: &str) -> Option<String> {
+    InputIndex::parse(bytes).turn_for(session, message_id, injected)
 }
 
 #[cfg(test)]
@@ -174,9 +255,96 @@ mod tests {
     }
 
     #[test]
+    fn file_cache_observes_late_appends_and_replaced_rollouts() {
+        use std::io::Write;
+        let home = tempfile::tempdir().unwrap();
+        let config = CodexConfig {
+            home: home.path().into(),
+            sqlite_home: home.path().into(),
+            executable: None,
+            ipc_socket: home.path().join("unused.sock"),
+        };
+        let session = "01a0e91e-da81-7632-8367-789d27af58bd";
+        let directory = home.path().join("sessions/2026/12/16");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!("rollout-2026-12-16T08-00-00-{session}.jsonl"));
+        let text = format!(
+            "[via Agent Relay — from @fixture · ref {}]\nbody",
+            MessageRef::of("message")
+        );
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                json!({"type":"session_meta","payload":{"id":session}})
+            ),
+        )
+        .unwrap();
+        assert!(consumed_input(&config, session, "message", &text).is_none());
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&fixture("UserMessage", session, "turn", &text))
+            .unwrap();
+        assert_eq!(
+            consumed_input(&config, session, "message", &text).as_deref(),
+            Some("turn")
+        );
+        assert_eq!(
+            consumed_input(&config, session, "message", &text).as_deref(),
+            Some("turn")
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&fixture("UserMessage", session, "different-turn", &text))
+            .unwrap();
+        assert!(consumed_input(&config, session, "message", &text).is_none());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, fixture("UserMessage", session, "fresh-turn", &text)).unwrap();
+        assert_eq!(
+            consumed_input(&config, session, "message", &text).as_deref(),
+            Some("fresh-turn")
+        );
+    }
+
+    #[test]
+    fn completed_input_rejects_partial_items_and_foreign_event_sessions() {
+        let text = format!(
+            "[via Agent Relay — from @fixture · ref {}]\nbody",
+            MessageRef::of("message")
+        );
+        let bytes = fixture("UserMessage", "session", "turn", &text);
+        let rows: Vec<Value> = bytes
+            .split(|b| *b == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        let mut wrong = rows.clone();
+        wrong[1]["payload"]["thread_id"] = json!("foreign");
+        let encode = |rows: Vec<Value>| {
+            rows.into_iter()
+                .map(|row| format!("{row}\n"))
+                .collect::<String>()
+        };
+        assert!(input_turn(encode(wrong).as_bytes(), "session", "message", &text).is_none());
+        let mut multipart = rows.clone();
+        multipart[1]["payload"]["item"]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"text","text":"extra input"}));
+        assert!(input_turn(encode(multipart).as_bytes(), "session", "message", &text).is_none());
+        let mut foreign_meta = rows;
+        foreign_meta.push(json!({"type":"session_meta","payload":{"id":"foreign"}}));
+        assert!(input_turn(encode(foreign_meta).as_bytes(), "session", "message", &text).is_none());
+    }
+
+    #[test]
     fn acceptance_history_output_and_queue_activity_are_not_reads() {
         let text = format!(
-            "[via Agent Relay — ref {}]\nbody",
+            "[via Agent Relay — from @fixture · ref {}]\nbody",
             MessageRef::of("message")
         );
         let mut bytes = fixture("AgentMessage", "session", "turn", &text);
