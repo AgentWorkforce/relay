@@ -997,10 +997,18 @@ mod tests {
         assert_eq!(routed["full_access_available"], false);
         let off = answer(codex::ID, None, ApprovalProfile::Requester, false);
         assert_eq!(off["prompts_to"], "machine_owner");
-        assert!(off["full_access_note"].as_str().unwrap().contains("go to the machine owner"));
+        assert!(off["full_access_note"]
+            .as_str()
+            .unwrap()
+            .contains("go to the machine owner"));
         let refused = answer(opencode::ID, None, ApprovalProfile::Requester, true);
         assert_eq!(refused["prompts_to"], "refused");
-        let asked = answer(codex::ID, Some(ApprovalProfile::Interactive), ApprovalProfile::Interactive, true);
+        let asked = answer(
+            codex::ID,
+            Some(ApprovalProfile::Interactive),
+            ApprovalProfile::Interactive,
+            true,
+        );
         assert_eq!(asked["prompts_to"], "machine_owner");
         assert_eq!(asked["approval_profile_source"], "requested");
         assert!(asked.get("full_access_note").is_none());

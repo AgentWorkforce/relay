@@ -1362,6 +1362,10 @@ impl Outbound {
             (Some((_, route)), Some(endpoint)) => {
                 use crate::relay::store::ReplyBinding;
                 let refuse = |code: &str, why: &str| Err(OutboundError::new(409, code, why));
+                let route = &self
+                    .core
+                    .with_confirmed_address(&registration, route, endpoint)
+                    .await;
                 let verified_direct = match route.binding(endpoint) {
                     ReplyBinding::Mismatched => {
                         return refuse(

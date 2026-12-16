@@ -817,6 +817,45 @@ impl Core {
         }
     }
 
+    /// `route` with its sender's exact address, when `endpoint` names that
+    /// address and the route was recorded without one: a thread reply's event
+    /// names its sender by id and name only, so a session answering it at the
+    /// sender's address was refused whoever the sender was. Relaycast is
+    /// asked for the agent under the recorded name, and its address counts
+    /// only while that agent still has the recorded immutable id. Anything
+    /// else (no id, another agent under the name, no answer) leaves the route
+    /// as it was, and the send refused. It confirms an address only: whether
+    /// the conversation is private is still checked afterwards.
+    pub(crate) async fn with_confirmed_address(
+        &self,
+        registration: &Registration,
+        route: &crate::relay::store::ReplyRoute,
+        endpoint: &crate::relay::links::Endpoint,
+    ) -> crate::relay::store::ReplyRoute {
+        let mut route = route.clone();
+        let crate::relay::links::Endpoint::Address(_) = endpoint else {
+            return route;
+        };
+        let (None, Some(id), Some(name), Some(key)) = (
+            &route.peer_address,
+            &route.peer_id,
+            &route.peer_name,
+            &registration.workspace_key,
+        ) else {
+            return route;
+        };
+        let Ok(http) = sdk_gaps::http(&registration.base_url, key) else {
+            return route;
+        };
+        let asked = tokio::time::timeout(PAIR_LOOKUP_WAIT, sdk_gaps::get_agent(&http, name)).await;
+        if let Ok(Ok(Some(agent))) = asked {
+            if agent["id"].as_str() == Some(id.as_str()) {
+                route.peer_address = agent["address"].as_str().map(str::to_string);
+            }
+        }
+        route
+    }
+
     /// Whether the reply `delivery` from `sender_id` came in the private
     /// 1:1 conversation of `registration` and the sender: the conversation
     /// that carried it when the delivery names its channel, else every 1:1
@@ -942,7 +981,11 @@ impl Core {
         // A requester another prompt just found and saved, though the
         // caller's copy predates it.
         let mut current = registration.clone();
-        if let Some(spawn) = current.spawn.as_mut().filter(|spawn| spawn.requester.is_none()) {
+        if let Some(spawn) = current
+            .spawn
+            .as_mut()
+            .filter(|spawn| spawn.requester.is_none())
+        {
             let saved = self.store.read(|store| {
                 store
                     .registrations
@@ -1006,7 +1049,9 @@ impl Core {
             if lookup.none_recorded {
                 return Some(current);
             }
-            lookup.waiting.retain(|_, first| first.elapsed() < PLAN_KEPT);
+            lookup
+                .waiting
+                .retain(|_, first| first.elapsed() < PLAN_KEPT);
             lookup.waiting.entry(reference.to_string()).or_insert(now);
             if lookup
                 .last

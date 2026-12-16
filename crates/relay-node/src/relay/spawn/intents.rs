@@ -559,12 +559,18 @@ pub(super) mod tests {
         let read: Intent = serde_json::from_value(saved.clone()).unwrap();
         assert!(read.approval_profile_defaulted);
         let target = Target::new(SessionKind::Codex, &read.session_id);
-        let origin = read.registration("worker", target, None, ("node", "desk")).spawn.unwrap();
+        let origin = read
+            .registration("worker", target, None, ("node", "desk"))
+            .spawn
+            .unwrap();
         assert!(origin.approval_profile_defaulted);
         let origin = serde_json::to_value(&origin).unwrap();
         assert_eq!(origin["approvalProfileDefaulted"], true);
         let mut older = origin.clone();
-        older.as_object_mut().unwrap().remove("approvalProfileDefaulted");
+        older
+            .as_object_mut()
+            .unwrap()
+            .remove("approvalProfileDefaulted");
         let older: crate::relay::store::SpawnOrigin = serde_json::from_value(older).unwrap();
         assert!(!older.approval_profile_defaulted);
     }
