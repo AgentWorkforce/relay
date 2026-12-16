@@ -142,6 +142,8 @@ describe('relay init', () => {
     const key = readWorkspaceStore().workspaces.local?.key;
     expect(key).toBeDefined();
     expect(boundOrigin(key as string)).toBe('http://127.0.0.1:8787');
+    expect(logs[0]).toContain('You are responsible for your agents’ actions.');
+    expect(logs[0]).toContain('Antigravity sends that content to Google.');
     expect(logs.join('\n')).toContain('No account needed');
 
     await run();

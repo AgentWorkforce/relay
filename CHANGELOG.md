@@ -30,6 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Wake idle Antigravity App chats through a managed sidecar (#2408, khaliqgant, 2026-12-11)
 - Bound Antigravity Stop hook wait to five seconds (#2405, khaliqgant, 2026-12-10)
 
+### Changed
+
+- Existing Antigravity sessions require Cloud to verify the sender and recipient belong to the same person before delivering a Relay message.
+- `relay init` now explains that users are responsible for their agents’ actions and that Relay content delivered through Antigravity goes to Google.
+
 ### Fixed
 
 - `agent-relay-node`: a Relay message a GitHub Copilot app chat's stop hook continues with is no longer held for up to an hour and reported failed. Copilot 1.6.2 starts that turn only after its next stop hook returns, which waited for the next Relay message; while the handed-over message has no Copilot receipt, that next stop now returns at once, and the delivery's 30 s proof window restarts from that release, for at most 2 minutes after the handoff. Nothing is handed over or sent twice.

@@ -2625,6 +2625,9 @@ export function registerInitCommand(
         // the person's home and its relay home.
         assertProjectRoot(projectRoot());
         assertProjectRoot(deps.toolContext().projectRoot);
+        deps.log(
+          'You are responsible for your agents’ actions. When Relay delivers content to an Antigravity session, Antigravity sends that content to Google.'
+        );
         if (o.interactive) {
           if (!deps.isInteractive()) {
             throw new Error(
