@@ -232,6 +232,10 @@ pub trait CodexRoutes: Send + Sync {
     fn t3_supported(&self) -> bool {
         false
     }
+    /// Whether `thread` is owned by a verified T3 Code backend.
+    fn t3_owns(&self, _thread: &str) -> bool {
+        false
+    }
     fn t3_turn(
         &self,
         _thread: &str,
@@ -275,6 +279,8 @@ pub const HIDDEN_TURN_PENDING: &str =
     "Waiting — the session holds the message; its turn starts when the session is idle";
 pub const BEHIND_HIDDEN: &str = "Waiting — behind an earlier relay message the session holds";
 pub const BEHIND_QUEUE: &str = "Waiting — earlier Codex queue messages must finish first.";
+pub const T3_QUEUE_UNSUPPORTED: &str =
+    "T3 Code does not expose a queue-only route; `thread send` can answer pending questions mid-turn.";
 
 /// How long a handoff is given to show up in the rollout.
 pub(crate) const HANDOFF_GRACE: Duration = Duration::from_secs(45);
@@ -454,7 +460,7 @@ impl CodexRouter {
     /// Relay Connect observes an accepted handoff only through the queue
     /// and the rollout (`observe`). Blocking.
     pub fn inject(&self, thread: &str, message_id: &str, text: &str) -> InjectOutcome {
-        self.inject_using(thread, message_id, text, &|| None, false, false)
+        self.inject_using(thread, message_id, text, &|| None, (false, false, true))
     }
 
     /// `inject` for a registered agent, which a running turn's hook may
@@ -469,12 +475,30 @@ impl CodexRouter {
         text: &str,
         pointer: &dyn Fn() -> Option<String>,
     ) -> InjectOutcome {
-        self.inject_using(thread, message_id, text, pointer, false, true)
+        self.inject_using(thread, message_id, text, pointer, (false, true, true))
     }
 
     /// Only the registered native-spawn path grants permission to resume.
     pub fn inject_spawned(&self, thread: &str, message_id: &str, text: &str) -> InjectOutcome {
-        self.inject_using(thread, message_id, text, &|| None, true, true)
+        self.inject_using(thread, message_id, text, &|| None, (true, true, true))
+    }
+
+    /// Whether `thread` is owned by a verified T3 Code backend on this host.
+    pub fn is_t3_thread(&self, thread: &str) -> bool {
+        self.routes.t3_owns(thread)
+    }
+
+    /// Queues `text` for `thread`'s next turn boundary without mid-turn hooks,
+    /// steering, or stall interrupts.
+    pub fn inject_queued(
+        &self,
+        thread: &str,
+        message_id: &str,
+        text: &str,
+        pointer: &dyn Fn() -> Option<String>,
+        spawned: bool,
+    ) -> InjectOutcome {
+        self.inject_using(thread, message_id, text, pointer, (spawned, false, false))
     }
 
     fn inject_using(
@@ -483,8 +507,7 @@ impl CodexRouter {
         message_id: &str,
         text: &str,
         pointer: &dyn Fn() -> Option<String>,
-        spawned: bool,
-        hooks: bool,
+        (spawned, hooks, allow_recovery): (bool, bool, bool),
     ) -> InjectOutcome {
         if !queue::is_thread_id(thread) {
             return InjectOutcome::Refused("not a Codex thread id".into());
@@ -551,7 +574,11 @@ impl CodexRouter {
             None => return InjectOutcome::Waiting(QUEUE_UNREADABLE.into()),
         }
         if !spawned && routes.t3_supported() {
-            if let Some(outcome) = self.t3_turn(thread, message_id, text) {
+            if !allow_recovery {
+                if routes.t3_owns(thread) {
+                    return InjectOutcome::Refused(T3_QUEUE_UNSUPPORTED.into());
+                }
+            } else if let Some(outcome) = self.t3_turn(thread, message_id, text) {
                 return outcome;
             }
         }
@@ -564,7 +591,9 @@ impl CodexRouter {
             CodexRoutes::app_server
         };
         for route in [app_server, CodexRoutes::window] {
-            if let Some(outcome) = self.host_turn(route, thread, message_id, text, spawned) {
+            if let Some(outcome) =
+                self.host_turn(route, thread, message_id, text, (spawned, allow_recovery))
+            {
                 return outcome;
             }
         }
@@ -579,17 +608,23 @@ impl CodexRouter {
 
     /// A turn through one host while the thread is idle, claimed first for
     /// a route other than the hook; `None` when the host does not have it.
-    /// A busy thread waits for its turn (`wait_for_turn`).
+    /// A busy thread waits for its turn (`wait_for_turn_with`).
     fn host_turn(
         &self,
         route: fn(&(dyn CodexRoutes + 'static), &str, &str, &str) -> Result<bool, TurnError>,
         thread: &str,
         message_id: &str,
         text: &str,
-        spawned: bool,
+        (spawned, allow_recovery): (bool, bool),
     ) -> Option<InjectOutcome> {
         if !self.routes.idle(thread) {
-            return Some(self.wait_for_turn(thread, message_id, text, spawned));
+            return Some(self.wait_for_turn_with(
+                thread,
+                message_id,
+                text,
+                spawned,
+                allow_recovery,
+            ));
         }
         let claim = match self.claim_host_probe(message_id) {
             Ok(claim) => claim,
@@ -1948,6 +1983,51 @@ mod tests {
         let routes = SystemCodexRoutes::with_runner(config, Arc::new(table), UID, runner.clone());
         assert!(routes.terminal_live(THREAD));
         assert!(!routes.conductor_owned(THREAD));
+        assert_eq!(routes.queue_send(THREAD, "hello"), Ok(()));
+        let runs = runner.runs.lock().unwrap().clone();
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().all(|run| run.0 == bundled));
+        assert_eq!(runs[0].1, ["queue", "--help"]);
+        assert_eq!(runs[1].1, ["queue", "--thread", THREAD, "--message=hello"]);
+    }
+
+    #[test]
+    fn a_windows_codex_app_chat_uses_its_own_queue_binary() {
+        use crate::relay::codex::processes::tests::{lock, process};
+        let home = tempfile::tempdir().unwrap();
+        let package = "C:/Program Files/WindowsApps/OpenAI.Codex_26.1212.2500.0_x64__2p2nqsd0c76g0";
+        let bundled = PathBuf::from(format!("{package}/app/resources/codex.exe"));
+        let table = crate::relay::process::FakeProcesses::default();
+        table.trust(bundled.clone());
+        table.insert(
+            501,
+            FakeProcess {
+                executable: Some(PathBuf::from(format!("{package}/app/ChatGPT.exe"))),
+                ..process(1, 6)
+            },
+        );
+        table.insert(
+            600,
+            FakeProcess {
+                executable: Some(bundled.clone()),
+                parent: 501,
+                open_files: vec![lock(THREAD)],
+                ..codex_process(
+                    10,
+                    &["codex.exe", "app-server", "--analytics-default-enabled"],
+                )
+            },
+        );
+        let ok = || RunOutcome::Exited {
+            code: 0,
+            stdout: format!("Queued message q1 for thread {THREAD}.\n"),
+            stderr: String::new(),
+        };
+        let runner = Arc::new(FakeRunner::answering([ok(), ok()]));
+        let mut config = config(home.path());
+        config.executable = None;
+        let routes = SystemCodexRoutes::with_runner(config, Arc::new(table), UID, runner.clone());
+        assert!(routes.terminal_live(THREAD));
         assert_eq!(routes.queue_send(THREAD, "hello"), Ok(()));
         let runs = runner.runs.lock().unwrap().clone();
         assert_eq!(runs.len(), 2);

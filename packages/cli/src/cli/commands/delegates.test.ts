@@ -124,6 +124,7 @@ describe('agent-relay delegates', () => {
   it('checks scopes, expiry and the workspace before asking Cloud', async () => {
     expect(() => parseScope('approve_all=*')).toThrow();
     expect(() => parseScope('merge=')).toThrow();
+    expect(parseScope('push=AgentWorkforce/*')).toEqual([{ class: 'push', targets: ['AgentWorkforce/*'] }]);
     expect(parseScope('config_change=*')).toEqual([{ class: 'config_change', targets: ['*'] }]);
     // A target keeps every `=` after the first.
     expect(parseScope('external_comms=https://example.com/send?team=ops')).toEqual([

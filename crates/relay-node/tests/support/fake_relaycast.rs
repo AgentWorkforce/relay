@@ -11,7 +11,7 @@
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -212,6 +212,9 @@ struct World {
     gate: Gate,
     /// `GET /v1/workspace/leaders`'s data, once set; 404 before.
     leaders: Option<Value>,
+    /// `GET /v1/actions/spawn/invocations/<id>`'s data, by invocation id;
+    /// 404 for any other.
+    invocations: HashMap<String, Value>,
 }
 
 /// What the fake relaygate keeps: each enrolled name's recovery proof and
@@ -785,6 +788,16 @@ impl FakeRelaycast {
     /// Forgets an agent as if Relaycast had already deleted it.
     pub fn forget_agent(&self, name: &str) {
         self.shared.lock().unwrap().world.agents.remove(name);
+    }
+
+    /// What `GET /v1/actions/spawn/invocations/<id>` answers as its data,
+    /// with the workspace key; `None` answers 404.
+    pub fn set_invocation(&self, id: &str, data: Option<Value>) {
+        let invocations = &mut self.shared.lock().unwrap().world.invocations;
+        match data {
+            Some(data) => invocations.insert(id.to_string(), data),
+            None => invocations.remove(id),
+        };
     }
 
     /// What `GET /v1/workspace/leaders` answers as its data, with the
@@ -1401,6 +1414,15 @@ fn route(
         };
     }
     match (method, segments.as_slice()) {
+        ("GET", ["v1", "actions", "spawn", "invocations", _]) if !workspace_key => {
+            error(401, "unauthorized")
+        }
+        ("GET", ["v1", "actions", "spawn", "invocations", id]) => {
+            match shared.world.invocations.get(*id) {
+                Some(data) => ok(data.clone()),
+                None => error(404, "not_found"),
+            }
+        }
         ("GET", ["v1", "workspace", "leaders"]) if !workspace_key => error(401, "unauthorized"),
         ("GET", ["v1", "workspace", "leaders"]) => match &shared.world.leaders {
             Some(data) => ok(data.clone()),
@@ -1516,6 +1538,16 @@ fn route(
                 json!({"id": agent.id, "name": agent.name, "type": agent.kind,
                 "status": "online", "persona": null, "metadata": agent.metadata}),
             )
+        }
+        ("POST", ["v1", "agents", "release-exact"]) if workspace_key => {
+            let name = body["name"].as_str().unwrap_or_default();
+            let expected = body["expected_agent_id"].as_str().unwrap_or_default();
+            if world.agents.get(name).is_some_and(|agent| agent.id != expected) {
+                return error(409, "agent_identity_mismatch");
+            }
+            world.agents.remove(name);
+            ok(json!({ "invocation_id": format!("release-{expected}"), "action_name": "release",
+                "status": "completed", "input": body, "created_at": CREATED_AT }))
         }
         ("DELETE", ["v1", "agents", name]) if workspace_key => {
             if world.undeletable.iter().any(|n| n == name) {

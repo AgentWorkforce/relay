@@ -1,0 +1,10 @@
+{
+  "number": 2403,
+  "title": "Generate the Relay changelog from append-only records",
+  "author": "AgentRelayBot",
+  "mergedAt": "2026-12-15T08:05:44Z",
+  "mergeCommit": "1d0e80c88ea6ec6e5af0ba6a60fff69c732699c2",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

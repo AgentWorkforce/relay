@@ -184,6 +184,11 @@ struct Fixture {
     owner: Delivery,
 }
 async fn fixture(kind: SessionKind, mobile: bool) -> Fixture {
+    fixture_of(kind, mobile, true).await
+}
+
+/// [`fixture`], its session spawned here or opened by a person.
+async fn fixture_of(kind: SessionKind, mobile: bool, spawned: bool) -> Fixture {
     let server = fake_relaycast::FakeRelaycast::start(Default::default()).await;
     let owner = server.seed_agent("owner", "human", json!({}));
     let requester = server.seed_agent("requester", "agent", json!({}));
@@ -230,6 +235,9 @@ async fn fixture(kind: SessionKind, mobile: bool) -> Fixture {
             "harness":harness,"requester":{"name":requester.name,"agentID":requester.id}}
     })).unwrap();
     registration.target.kind = kind;
+    if !spawned {
+        registration.spawn = None;
+    }
     core.store
         .update(|store| {
             store.cloud = Some(CloudWorkspace {
@@ -475,8 +483,7 @@ async fn deliver(f: &Fixture, delivery: &Delivery) -> (InputSource, String) {
 #[tokio::test]
 async fn copilot_session_text_uses_compact_reply_routing_and_claude_cloud_keeps_its_hint() {
     for kind in [SessionKind::Copilot, SessionKind::ClaudeCloud] {
-        let mut f = fixture(kind, false).await;
-        f.registration.spawn = None;
+        let f = fixture_of(kind, false, false).await;
         let mut delivery = f.requester.clone();
         delivery.message_id = "42".into();
         delivery.sender_address = Some("requester@remote".into());
@@ -497,6 +504,17 @@ async fn copilot_session_text_uses_compact_reply_routing_and_claude_cloud_keeps_
             "{text}"
         );
         assert!(text.contains("send_relay_message to=\"requester@remote\" reply_to=\"42\""));
+        // In a channel thread others read, an exact address is refused: the
+        // reply command names the sender instead.
+        let mut shared = delivery.clone();
+        shared.reason = Some("thread-reply".into());
+        shared.channel_id = Some("ch_team".into());
+        let lines = f.core.dm_reply_lines(&f.registration, &shared).await;
+        let lines = lines.unwrap();
+        assert!(
+            lines.contains("send_relay_message to=\"requester\" reply_to=\"42\""),
+            "{lines}"
+        );
         assert!(text.contains(&format!("join_relay desktop_address=\"{link_address}\"")));
         if kind == SessionKind::Copilot {
             assert!(text.contains("Never switch connectors; report failure."));
