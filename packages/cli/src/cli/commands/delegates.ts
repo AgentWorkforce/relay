@@ -34,6 +34,7 @@ export const DELEGATION_CLASSES = [
   'external_comms',
   'prompt_approval',
   'config_change',
+  'push',
 ] as const;
 
 const WORKSPACE_PATTERN =

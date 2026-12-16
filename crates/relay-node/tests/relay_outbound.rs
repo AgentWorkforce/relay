@@ -2000,6 +2000,53 @@ async fn an_expired_connect_is_never_adopted() {
     h.stop().await;
 }
 
+// An agent spawned here is not synced to the hosted MCP: told to join there
+// first, it was refused and messaged no one. The socket comes first.
+#[tokio::test]
+async fn a_starting_spawned_codex_messages_through_the_socket_without_joining() {
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    h.core
+        .store
+        .update(|store| {
+            let registration = store
+                .registrations
+                .iter_mut()
+                .find(|r| r.name == "codex-api")
+                .unwrap();
+            registration.spawn = serde_json::from_value(json!({"nodeID": "node",
+                "nodeName": "desk", "invocationID": "inv", "harness": "codex"}))
+            .unwrap();
+        })
+        .unwrap();
+    let answer = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/codex/stop-hook",
+            json!({"session_id": CODEX, "hook_event_name": "SessionStart"}),
+        )
+        .await
+        .unwrap();
+    let text = answer["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(text.starts_with("This session is on Agent Relay as @codex-api (codex-api@"));
+    let send = format!("send --socket '{}' --to '<name>'", h.relay_socket.display());
+    assert!(text.contains(&send), "{text}");
+    assert!(text.contains("which need no join"), "{text}");
+    assert!(
+        text.find(&send).unwrap() < text.find("join_relay").unwrap(),
+        "{text}"
+    );
+    assert!(
+        text.contains("that does not affect these commands, so keep using them"),
+        "{text}"
+    );
+    assert!(!text.contains("The local registration alone"), "{text}");
+    h.stop().await;
+}
+
 // OutboundTests.testSendsAddressWithIdempotencyKey,
 // test_sends_with_the_calling_sessions_own_token and test_sends_by_name_too.
 // A fresh Codex asked to DM an agent reached for the "Agent Relay in
@@ -3434,6 +3481,256 @@ async fn a_reply_into_a_shared_or_group_conversation_is_never_a_direct_reply() {
         (409, "reply_target_unverified".into())
     );
     assert_eq!(reply_effects(&h, &group), (0, before.1, before.2));
+    h.stop().await;
+}
+
+/// A parent recorded as Relaycast's thread-reply event gives it: the
+/// sender's id and name, never its address.
+fn record_thread_reply_parent(h: &Harness, parent: &str, peer: (&str, &str), channel: &str) {
+    h.core
+        .store
+        .update(|store| {
+            let id = store
+                .registrations
+                .iter()
+                .find(|r| r.name == "codex-api")
+                .unwrap()
+                .agent_id
+                .clone();
+            store.reply_routes.get_or_insert_with(Vec::new).push(
+                agent_relay_node::relay::store::ReplyRoute {
+                    agent_id: id,
+                    message_id: parent.into(),
+                    peer_name: Some(peer.0.into()),
+                    peer_address: None,
+                    peer_id: Some(peer.1.into()),
+                    kind: Some("thread-reply".into()),
+                    channel_id: Some(channel.into()),
+                },
+            );
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_thread_replys_sender_is_answered_at_its_exact_address() {
+    // The agent that spawned a session answers in the session's own thread.
+    // That event has no sender address, so a reply at the spawner's address
+    // was always refused `reply_target_unverified`.
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    let alice = h.fake.seed_agent("alice", "agent", json!({}));
+    let bob = h.fake.seed_agent("bob", "agent", json!({}));
+    let (delivery, parent) = h.fake.send_private_dm("alice", "codex-api", "Push it.");
+    eventually("delivered", || {
+        h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
+    })
+    .await;
+    let conversation = h.fake.messages().last().unwrap().conversation.clone();
+    let channel = format!("dmch_{}", conversation.trim_start_matches("dm_"));
+    h.core
+        .store
+        .update(|store| store.reply_routes = None)
+        .unwrap();
+    record_thread_reply_parent(&h, &parent, ("alice", &alice.id), &channel);
+
+    // Another agent's address is not this parent's sender.
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"address": bob.address, "text": "x", "reply_to": parent})
+            )
+            .await
+        ),
+        (409, "reply_target_mismatch".into())
+    );
+    // Relaycast cannot be asked: still refused, nothing sent.
+    h.fake
+        .set_api_error("GET /v1/agents/alice", Some((503, "unavailable")));
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"address": alice.address, "text": "x", "reply_to": parent})
+            )
+            .await
+        ),
+        (409, "reply_target_unverified".into())
+    );
+    h.fake.set_api_error("GET /v1/agents/alice", None);
+    assert_eq!(reply_effects(&h, &parent), (0, 0, 0));
+
+    let sent = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"address": alice.address, "text": "Pushed.", "reply_to": parent}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent["reply"]["recipient_checked"], true, "{sent}");
+    assert_eq!(reply_effects(&h, &parent), (1, 0, 0));
+
+    // A third agent in the conversation still refuses it.
+    h.fake.add_dm_participant("alice", "codex-api", "bob");
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"address": alice.address, "text": "x", "reply_to": parent})
+            )
+            .await
+        ),
+        (409, "reply_target_not_direct".into())
+    );
+    assert_eq!(reply_effects(&h, &parent), (1, 0, 0));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_node_scoped_key_confirms_a_thread_replys_address_through_control() {
+    // Such a key never goes to Relaycast: Control brokers the lookup.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    let alice = h.fake.seed_agent("alice", "agent", json!({}));
+    let (delivery, parent) = h.fake.send_private_dm("alice", "codex-api", "Push it.");
+    eventually("delivered", || {
+        h.fake.delivery_state(&delivery).map(|d| d.state).as_deref() == Some("acked")
+    })
+    .await;
+    let conversation = h.fake.messages().last().unwrap().conversation.clone();
+    let channel = format!("dmch_{}", conversation.trim_start_matches("dm_"));
+    let broker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control = format!("http://{}", broker.local_addr().unwrap());
+    let body = json!({"ok": true, "data": {"id": alice.id, "name": "alice", "type": "agent",
+        "address": alice.address}})
+    .to_string();
+    let asked = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = broker.accept().await.unwrap();
+            let mut head = vec![0; 8192];
+            let read = stream.read(&mut head).await.unwrap();
+            let head = String::from_utf8_lossy(&head[..read]).into_owned();
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(answer.as_bytes()).await.unwrap();
+            if head.starts_with("GET /relay-node/v1/agents/alice ") {
+                return;
+            }
+        }
+    });
+    h.core
+        .store
+        .update(|store| {
+            store.reply_routes = None;
+            let registration = store
+                .registrations
+                .iter_mut()
+                .find(|r| r.name == "codex-api")
+                .unwrap();
+            registration.workspace_key = Some(agent_relay_node::relay::workspace::Secret::new(
+                "sh_wk_fixture0123456789",
+            ));
+            registration.control_url = Some(control);
+        })
+        .unwrap();
+    record_thread_reply_parent(&h, &parent, ("alice", &alice.id), &channel);
+    let sent = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/send",
+            json!({"address": alice.address, "text": "Pushed.", "reply_to": parent}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent["reply"]["recipient_checked"], true, "{sent}");
+    tokio::time::timeout(Duration::from_secs(5), asked)
+        .await
+        .expect("Control was asked")
+        .unwrap();
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_shared_threads_reply_is_never_confirmed_at_an_exact_address() {
+    // Others read a channel thread, and no pair check runs for one: the
+    // address is not looked up, and nothing reaches the thread.
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    let alice = h.fake.seed_agent("alice", "agent", json!({}));
+    let lookups = h.fake.calls("GET", "/v1/agents/alice").len();
+    record_thread_reply_parent(&h, "m_thread", ("alice", &alice.id), "ch_team");
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"address": alice.address, "text": "x", "reply_to": "m_thread"})
+            )
+            .await
+        ),
+        (409, "reply_target_unverified".into())
+    );
+    assert_eq!(h.fake.calls("GET", "/v1/agents/alice").len(), lookups);
+    // Relaycast's event can carry the address itself: refused all the same.
+    h.core
+        .store
+        .update(|store| {
+            store.reply_routes.as_mut().unwrap()[0].peer_address = Some(alice.address.clone())
+        })
+        .unwrap();
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"address": alice.address, "text": "x", "reply_to": "m_thread"})
+            )
+            .await
+        ),
+        (409, "reply_target_not_direct".into())
+    );
+    assert_eq!(reply_effects(&h, "m_thread"), (0, 0, 0));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_name_taken_by_another_agent_never_confirms_a_thread_replys_address() {
+    // The name and address are the ones recorded, the immutable id is not.
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    let alice = h.fake.seed_agent("alice", "agent", json!({}));
+    let lookups = h.fake.calls("GET", "/v1/dm/conversations").len();
+    record_thread_reply_parent(&h, "m_thread", ("alice", "agent_gone"), "dmch_x");
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"address": alice.address, "text": "x", "reply_to": "m_thread"})
+            )
+            .await
+        ),
+        (409, "reply_target_unverified".into())
+    );
+    // Refused on the id itself, not later for want of a conversation.
+    assert_eq!(h.fake.calls("GET", "/v1/dm/conversations").len(), lookups);
+    assert_eq!(reply_effects(&h, "m_thread"), (0, 0, 0));
     h.stop().await;
 }
 

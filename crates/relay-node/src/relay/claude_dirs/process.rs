@@ -41,6 +41,19 @@ pub(crate) fn is_claude_name(name: &str) -> bool {
     }
 }
 
+/// Whether `path` ends in npm's native Claude Code binary,
+/// `@anthropic-ai/claude-code/bin/claude.exe`, the name the package gives it
+/// on every platform. Its postinstall links or copies the platform package's
+/// binary there, so the kernel reports that path as the executable. The
+/// components are compared as given: callers that trust the answer pass a
+/// canonical path.
+pub(crate) fn is_npm_native_claude(path: &Path) -> bool {
+    let mut components = path.components().rev().map(|part| part.as_os_str());
+    ["claude.exe", "bin", "claude-code", "@anthropic-ai"]
+        .iter()
+        .all(|expected| components.next().is_some_and(|part| part == *expected))
+}
+
 /// A Claude Code process: `claude` by its first or second argument (the
 /// native binary, or `node …/claude`), or Anthropic's Node package.
 /// Whether `pid` runs Claude Code: its first or second argument is named

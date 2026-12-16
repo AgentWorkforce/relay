@@ -14,8 +14,8 @@
 //! delivery's, and that it has not expired; it then writes
 //! `policy::delegate_line` as the message's second line. Anything else
 //! (the setting off, a gate-only install, no sign-in, Cloud's `none`, an
-//! unreachable Cloud, a bad signature) leaves the message an ordinary
-//! peer's, never dropped, and logs why.
+//! unreachable Cloud, a bad signature) leaves the message deliverable.
+//! Public staging adds a non-authoritative notice with the reason.
 //!
 //! The person chooses whose delegates count with
 //! [`SETTING`] (`delegated_approvals_from`): `off`, `own_owner` or
@@ -32,7 +32,7 @@
 
 use crate::relay::cloud_session::{segment, CloudError};
 use crate::relay::daemon::Core;
-use crate::relay::delivery::policy::Delivery;
+use crate::relay::delivery::policy::{is_control_or_newline, Delivery};
 use crate::relay::store::{Registration, Store};
 use crate::relay::workspace::Secret;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -57,7 +57,7 @@ pub const SPAWN_SETTING: &str = "spawn_delegate_approvals";
 pub const GATE_ONLY: &str = "Approvals from owners' delegates are not available on this computer: it reaches its workspace only through relaygate, without the Agent Relay Cloud session that attests them.";
 
 /// The action classes an approval may name (wire contract v1, §16.1).
-pub const CLASSES: [&str; 10] = [
+pub const CLASSES: [&str; 11] = [
     "merge",
     "pr_ops",
     "deploy",
@@ -68,11 +68,17 @@ pub const CLASSES: [&str; 10] = [
     "external_comms",
     PROMPT_APPROVAL,
     CONFIG_CHANGE,
+    PUSH,
 ];
 
 /// The class of operations on a pull request, targeting
 /// `owner/repo#N:<op>`.
 pub const PR_OPS: &str = "pr_ops";
+
+/// The class of pushing one commit to a feature branch
+/// (`owner/repo:<branch>@<sha40>`) or opening a pull request from one
+/// (`owner/repo:pr-open:<head>[-><base>]`).
+pub const PUSH: &str = "push";
 
 /// The class whose one action changes one setting of the recipient session
 /// (`<agent id>:<setting>=<value>`, exact): single use, redeemed right
@@ -341,6 +347,51 @@ impl Action {
         Some((pull, words))
     }
 
+    /// A `push` action's target as (repository, operation in words):
+    /// `owner/repo:<branch>@<sha40>` or `owner/repo:pr-open:<head>[-><base>]`.
+    /// `None` for another class or a malformed target. Shape only: which
+    /// branches may be pushed is Cloud's to decide, at attest and at redeem.
+    pub fn push_op(&self) -> Option<(&str, String)> {
+        if self.class != PUSH {
+            return None;
+        }
+        let (repo, rest) = self.target.split_once(':')?;
+        let named = |value: &str| {
+            !value.is_empty()
+                && !value.chars().any(|c| {
+                    matches!(c, ':' | '*')
+                        || c.is_whitespace()
+                        || crate::relay::delivery::policy::is_control_or_newline(c)
+                })
+        };
+        let (owner, name) = repo.split_once('/')?;
+        if !named(owner) || !named(name) || repo.contains('#') || name.contains('/') {
+            return None;
+        }
+        let words = match rest.strip_prefix("pr-open:") {
+            Some(heads) => match heads.split_once("->") {
+                None if named(heads) => format!("open a pull request from {heads}"),
+                Some((head, base)) if named(head) && named(base) && !base.contains("->") => {
+                    format!("open a pull request from {head} into {base}")
+                }
+                _ => return None,
+            },
+            None => {
+                // A branch may hold `@`: the commit follows the last one.
+                let (branch, sha) = rest.rsplit_once('@')?;
+                let commit = sha.len() == 40
+                    && sha
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+                if !named(branch) || !commit {
+                    return None;
+                }
+                format!("push {} without force to {branch}", &sha[..8])
+            }
+        };
+        Some((repo, words))
+    }
+
     /// The action in words, as the delegate line lists it: `merge X if CI
     /// is green and head is 3f2a1c9e`, or for a `config_change`, `change
     /// <setting> to <value> on @<agent id>`.
@@ -360,7 +411,7 @@ impl Action {
                 one_line(value),
                 one_line(agent)
             ),
-            None => match self.pr_op() {
+            None => match self.pr_op().or_else(|| self.push_op()) {
                 Some((pull, op)) => format!("{} on {} {exact}", one_line(&op), one_line(pull)),
                 None => format!("{} {}", one_line(&self.class), one_line(&self.target)),
             },
@@ -431,6 +482,86 @@ impl Claims {
 pub struct Attestation {
     pub claims: Claims,
     pub jws: String,
+}
+
+/// Why an attached approval could not be verified for this delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VerificationFailure {
+    Disabled,
+    GateOnly,
+    SignedOut,
+    CloudRefusedSignIn,
+    DesktopCredentialRequired,
+    DesktopProofRequired,
+    DesktopProofUnavailable,
+    WorkspaceMembershipRequired,
+    WorkspaceMembershipUnavailable,
+    CloudUnavailable,
+    NoDelegateGrant,
+    RecipientPolicy,
+    ApprovalUnavailable,
+    CloudRefused,
+    KeysUnreadable,
+    NoPublishedKeys,
+    UnknownKey,
+    InvalidAttestation,
+    UnsupportedSource,
+}
+
+impl VerificationFailure {
+    fn from_cloud_reason(reason: &str) -> Self {
+        match reason {
+            "not_enabled" => Self::Disabled,
+            "not_delegate" => Self::NoDelegateGrant,
+            "recipient_policy" => Self::RecipientPolicy,
+            "not_pending" | "no_approval" => Self::ApprovalUnavailable,
+            "unavailable" => Self::CloudUnavailable,
+            _ => Self::CloudRefused,
+        }
+    }
+
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::Disabled => "delegated approvals are disabled",
+            Self::GateOnly => "this installation reaches Relay through relaygate only",
+            Self::SignedOut => "desktop is not signed in to Agent Relay Cloud",
+            Self::CloudRefusedSignIn => "Cloud refused the desktop sign-in for this workspace",
+            Self::DesktopCredentialRequired => {
+                "Cloud requires a desktop credential for this workspace"
+            }
+            Self::DesktopProofRequired => "Cloud requires verified desktop sign-in",
+            Self::DesktopProofUnavailable => "Cloud could not check desktop sign-in proof",
+            Self::WorkspaceMembershipRequired => "Cloud requires current workspace membership",
+            Self::WorkspaceMembershipUnavailable => "Cloud could not check workspace membership",
+            Self::CloudUnavailable => "Cloud attestation is unavailable",
+            Self::NoDelegateGrant => "Cloud found no eligible delegate grant for the sender",
+            Self::RecipientPolicy => "recipient policy does not accept this approval",
+            Self::ApprovalUnavailable => "Cloud could not retrieve the pending approval",
+            Self::CloudRefused => "Cloud refused to attest the approval",
+            Self::KeysUnreadable => "Cloud delegation keys could not be read",
+            Self::NoPublishedKeys => "Cloud publishes no usable delegation keys",
+            Self::UnknownKey => "Cloud did not publish the attestation's signing key",
+            Self::InvalidAttestation => "the signed attestation failed verification",
+            Self::UnsupportedSource => "this delivery route does not verify delegated approvals",
+        }
+    }
+}
+
+const PUBLIC_STAGING_SITE: &str = "https://app.public-staging.agentrelay.com";
+
+pub(crate) fn approval_failure_notice(text: String, failure: VerificationFailure) -> String {
+    approval_failure_notice_for_site(text, failure, crate::relay::links::built_in_site_url())
+}
+
+fn approval_failure_notice_for_site(
+    text: String,
+    failure: VerificationFailure,
+    site: &str,
+) -> String {
+    if site == PUBLIC_STAGING_SITE {
+        return crate::relay::delivery::policy::with_unverified_approval_line(&text, failure);
+    }
+    text
 }
 
 /// What this delivery must match for an attestation to count.
@@ -558,8 +689,9 @@ pub fn verify(jws: &str, keys: &KeySet, expected: Expected<'_>) -> Result<Claims
                 && action.conditions.iter().all(Condition::is_valid)
                 && (action.class != CONFIG_CHANGE || action.config_change().is_some())
                 && (action.class != PR_OPS || action.pr_op().is_some())
+                && (action.class != PUSH || action.push_op().is_some())
                 && (action.class != PROMPT_APPROVAL || action.conditions.is_empty())
-                && (action.class != CONFIG_CHANGE
+                && (!matches!(action.class.as_str(), CONFIG_CHANGE | PUSH)
                     || action.conditions.iter().all(|c| c.kind == "not_before"))
         });
     // A config change is always single use.
@@ -703,12 +835,16 @@ impl Keys {
             Some(fetch) => fetch().await,
             None => fetch_site_keys().await,
         };
+        let keys = jwks
+            .filter(|jwks| jwks["keys"].is_array())
+            .map(|jwks| KeySet::parse(&jwks));
         *self
             .failed_at
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = jwks.is_none().then(Instant::now);
-        let jwks = jwks?;
-        let keys = KeySet::parse(&jwks);
+            .unwrap_or_else(PoisonError::into_inner) = keys.is_none().then(Instant::now);
+        let keys = keys?;
+        // An empty JWKS is an authoritative answer. Replace the prior set
+        // so a refresh that withdraws all keys does not keep trusting them.
         *self.cached.lock().unwrap_or_else(PoisonError::into_inner) =
             Some((Instant::now(), keys.clone()));
         Some(keys)
@@ -810,10 +946,13 @@ pub fn owner_approval_json(raw: &str) -> Result<serde_json::Map<String, Value>, 
 pub enum Redeemed {
     /// Met: `consumed` when a single-use approval was used up by it;
     /// `checked`, for a pull request, the commit Cloud checked
-    /// (`{head_sha}`), to pin the merge to.
+    /// (`{head_sha}`), to pin the merge to; `approver`, when the approval
+    /// came from a granted approver, who it is and who granted it
+    /// (see [`approver_claim`]).
     Ok {
         consumed: bool,
         checked: Option<Value>,
+        approver: Option<Value>,
     },
     /// Cloud's reason code, or `unavailable`; with `condition_unmet`, the
     /// conditions that do not hold yet (the approval is not consumed).
@@ -832,9 +971,18 @@ impl Redeemed {
         match self {
             Redeemed::Ok {
                 consumed,
-                checked: Some(checked),
-            } => json!({"ok": true, "consumed": consumed, "checked": checked}),
-            Redeemed::Ok { consumed, .. } => json!({"ok": true, "consumed": consumed}),
+                checked,
+                approver,
+            } => {
+                let mut value = json!({"ok": true, "consumed": consumed});
+                if let Some(checked) = checked {
+                    value["checked"] = checked.clone();
+                }
+                if let Some(approver) = approver {
+                    value["approver"] = approver.clone();
+                }
+                value
+            }
             Redeemed::Refused { reason, unmet } if unmet.is_empty() => {
                 json!({"ok": false, "reason": reason})
             }
@@ -845,12 +993,81 @@ impl Redeemed {
     }
 }
 
+/// Cloud's `approver` claim on a redeemed approval from a granted approver
+/// (`{grant_id, agent_id, address, granted_by, granted_by_standing?}`),
+/// rebuilt with only those fields. Agents read it to tell whether an
+/// approver counts (the approval rules require it, with
+/// `granted_by_standing: "code_owner"`), so a malformed claim is dropped
+/// whole, never repaired: a missing or empty id, a field that is not a
+/// string of at most 256 characters, a control or line-separator character
+/// ([`is_control_or_newline`]) or any Unicode format character
+/// ([`is_format_char`]), or a standing other than `code_owner` or `none`.
+/// An absent standing stays absent; it is not a code owner's OK.
+pub(crate) fn approver_claim(answer: &Value) -> Option<Value> {
+    let claim = answer.get("approver")?.as_object()?;
+    let field = |name: &str| {
+        claim
+            .get(name)?
+            .as_str()
+            .filter(|value| {
+                !value.is_empty()
+                    && value.chars().nth(256).is_none()
+                    && !value
+                        .chars()
+                        .any(|c| is_control_or_newline(c) || is_format_char(c))
+            })
+            .map(str::to_string)
+    };
+    let mut rebuilt = serde_json::Map::new();
+    for name in ["grant_id", "agent_id", "address", "granted_by"] {
+        rebuilt.insert(name.into(), Value::String(field(name)?));
+    }
+    match claim.get("granted_by_standing") {
+        None => {}
+        Some(Value::String(standing)) if standing == "code_owner" || standing == "none" => {
+            rebuilt.insert(
+                "granted_by_standing".into(),
+                Value::String(standing.clone()),
+            );
+        }
+        Some(_) => return None,
+    }
+    Some(Value::Object(rebuilt))
+}
+
+/// Whether `c` is a Unicode format character (general category `Cf`; the same
+/// set in Unicode 16 and 17), such as U+061C ARABIC LETTER MARK or a tag
+/// character. [`is_control_or_newline`] covers only some of them, and
+/// `char::is_control` none, so an approver claim checks the whole category, as
+/// the SDK does with `\p{Cf}`.
+fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{AD}' | '\u{600}'..='\u{605}' | '\u{61C}' | '\u{6DD}' | '\u{70F}'
+        | '\u{890}'..='\u{891}' | '\u{8E2}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}'
+        | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{110BD}' | '\u{110CD}'
+        | '\u{13430}'..='\u{1343F}' | '\u{1BCA0}'..='\u{1BCA3}'
+        | '\u{1D173}'..='\u{1D17A}' | '\u{E0001}' | '\u{E0020}'..='\u{E007F}')
+}
+
 /// An approval id as Cloud issues them: `apv_` and 8 to 64 letters and
 /// digits.
 pub fn is_approval_id(value: &str) -> bool {
     value.strip_prefix("apv_").is_some_and(|rest| {
         (8..=64).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_alphanumeric())
     })
+}
+
+/// Cloud's reason as the log shows it: the code itself when it is one
+/// (lowercase letters and underscores, at most 64), never other text.
+fn reason_code(reason: &str) -> &str {
+    let is_code = !reason.is_empty()
+        && reason.len() <= 64
+        && reason.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    match is_code {
+        true => reason,
+        false => "no reason code",
+    }
 }
 
 fn log(message: std::fmt::Arguments<'_>) {
@@ -866,35 +1083,29 @@ impl Core {
             .then_some(GATE_ONLY)
     }
 
-    /// Cloud's attestation of `delegation`'s owner approval for
-    /// `registration`, verified, when the delivery carries one
-    /// (`has_owner_approval`), the setting is not `off`, the install is not
-    /// gate-only and the desktop is signed in. Every other outcome is
-    /// `None`, logged when a call was made or refused.
-    pub(crate) async fn attest_delegation(
+    /// Verifies an attached owner approval for this recipient. Callers check
+    /// `has_owner_approval` before asking for an attestation.
+    pub(super) async fn attest_delegation(
         &self,
         registration: &Registration,
         delivery: &Delivery,
         token: &Secret,
-    ) -> Option<Attestation> {
-        if !delivery.has_owner_approval {
-            return None;
-        }
+    ) -> Result<Attestation, VerificationFailure> {
         let accept = self.store.read(accept);
         let id = &delivery.message_id;
         if accept == Accept::Off {
             log(format_args!("message {id}: {SETTING} is off"));
-            return None;
+            return Err(VerificationFailure::Disabled);
         }
         if self.delegation_unavailable().is_some() {
             log(format_args!(
                 "message {id}: not available on a gate-only install"
             ));
-            return None;
+            return Err(VerificationFailure::GateOnly);
         }
         let Some(account) = self.plugins.cloud.account() else {
             log(format_args!("message {id}: not signed in to Agent Relay"));
-            return None;
+            return Err(VerificationFailure::SignedOut);
         };
         let path = format!(
             "/workspaces/{}/messaging/delegation",
@@ -909,20 +1120,65 @@ impl Core {
         let answer = match self.plugins.cloud.request("POST", path, Some(body)).await {
             Ok(answer) => answer,
             Err(error) => {
-                let reason = match error {
-                    CloudError::Status { status, .. } => format!("HTTP {status}"),
-                    other => other.to_string(),
+                let failure = match &error {
+                    CloudError::SignedOut => VerificationFailure::SignedOut,
+                    CloudError::Status {
+                        status: 403,
+                        message: Some(message),
+                    } if account.site_url == PUBLIC_STAGING_SITE => match message.as_str() {
+                        "desktop_credential_required" => {
+                            VerificationFailure::DesktopCredentialRequired
+                        }
+                        "desktop_proof_required" => VerificationFailure::DesktopProofRequired,
+                        "desktop_proof_unavailable" => VerificationFailure::DesktopProofUnavailable,
+                        "workspace_membership_required" => {
+                            VerificationFailure::WorkspaceMembershipRequired
+                        }
+                        "workspace_membership_unavailable" => {
+                            VerificationFailure::WorkspaceMembershipUnavailable
+                        }
+                        _ => VerificationFailure::CloudRefusedSignIn,
+                    },
+                    CloudError::Rejected
+                    | CloudError::Status {
+                        status: 401 | 403, ..
+                    } => VerificationFailure::CloudRefusedSignIn,
+                    CloudError::GateOnly { .. } => VerificationFailure::GateOnly,
+                    _ => VerificationFailure::CloudUnavailable,
                 };
-                log(format_args!("message {id}: Cloud did not attest: {reason}"));
-                return None;
+                if let CloudError::Status { status, .. } = error {
+                    if account.site_url == PUBLIC_STAGING_SITE {
+                        log(format_args!(
+                            "message {id}: Cloud did not attest: HTTP {status} ({})",
+                            failure.description(),
+                        ));
+                    } else {
+                        log(format_args!(
+                            "message {id}: Cloud did not attest: HTTP {status}"
+                        ));
+                    }
+                } else {
+                    log(format_args!(
+                        "message {id}: Cloud did not attest: {}",
+                        failure.description()
+                    ));
+                }
+                return Err(failure);
             }
         };
         let jws = match (answer["verdict"].as_str(), answer["attestation"].as_str()) {
             (Some("delegate"), Some(jws)) => jws.to_string(),
             _ => {
-                let reason = answer["reason"].as_str().unwrap_or("none");
-                log(format_args!("message {id}: no delegate verdict: {reason}"));
-                return None;
+                let reason = answer["reason"].as_str().unwrap_or_default();
+                let failure = VerificationFailure::from_cloud_reason(reason);
+                // Cloud's own code too: several share one description, and
+                // `unavailable` is Cloud's answer, not a failed request.
+                log(format_args!(
+                    "message {id}: no delegate verdict: {} ({})",
+                    failure.description(),
+                    reason_code(reason)
+                ));
+                return Err(failure);
             }
         };
         let kid = key_id(&jws).unwrap_or_default();
@@ -930,8 +1186,13 @@ impl Core {
             log(format_args!(
                 "message {id}: Cloud's delegation keys could not be read"
             ));
-            return None;
+            return Err(VerificationFailure::KeysUnreadable);
         };
+        if keys.keys.is_empty() {
+            let failure = VerificationFailure::NoPublishedKeys;
+            log(format_args!("message {id}: {}", failure.description()));
+            return Err(failure);
+        }
         let expected = Expected {
             workspace_id: &account.workspace_id,
             message_id: &delivery.message_id,
@@ -950,31 +1211,52 @@ impl Core {
                 log(format_args!(
                     "message {id}: {SETTING} no longer accepts this approval"
                 ));
-                None
+                Err(VerificationFailure::RecipientPolicy)
             }
             Ok(claims) => {
                 log(format_args!(
                     "message {id}: verified approval {} (grant {}, jti {})",
                     claims.approval_id, claims.grant_id, claims.jti
                 ));
-                Some(Attestation { claims, jws })
+                Ok(Attestation { claims, jws })
             }
             Err(refusal) => {
                 log(format_args!("message {id}: attestation refused: {refusal}"));
-                None
+                Err(match refusal {
+                    Refusal::UnknownKey => VerificationFailure::UnknownKey,
+                    _ => VerificationFailure::InvalidAttestation,
+                })
             }
         }
     }
 
     /// `text` with the delegate line (`policy::delegate_line`) under its
-    /// attribution when Cloud attests the delivery's owner approval
-    /// ([`Self::attest_delegation`]); otherwise `text` as it is.
+    /// attribution when Cloud attests the attached approval, or a notice
+    /// naming why it could not be verified.
     pub(crate) async fn with_delegation(
         &self,
         registration: &Registration,
         delivery: &Delivery,
         token: &Secret,
         text: String,
+    ) -> String {
+        self.with_delegation_for_site(
+            registration,
+            delivery,
+            token,
+            text,
+            crate::relay::links::built_in_site_url(),
+        )
+        .await
+    }
+
+    async fn with_delegation_for_site(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+        token: &Secret,
+        text: String,
+        site: &str,
     ) -> String {
         use crate::relay::delivery::policy::{delegate_framed, with_delegate_line};
         // An owner or leader frame keeps its line; a verified delegate line
@@ -984,9 +1266,8 @@ impl Core {
         }
         match self.attest_delegation(registration, delivery, token).await {
             // A config_change only ever changes this session, and never its
-            // delegation settings (Cloud refuses these too): otherwise the
-            // message stays a peer's.
-            Some(attestation)
+            // delegation settings (Cloud refuses these too).
+            Ok(attestation)
                 if attestation.claims.actions.iter().any(|action| {
                     action.config_change().is_some_and(|(agent, setting, _)| {
                         agent != registration.agent_id
@@ -998,9 +1279,9 @@ impl Core {
                     "message {}: a config_change of another agent or of a delegation setting",
                     delivery.message_id
                 ));
-                text
+                approval_failure_notice_for_site(text, VerificationFailure::RecipientPolicy, site)
             }
-            Some(attestation) => {
+            Ok(attestation) => {
                 self.delegation_recipients.remember(
                     &attestation.claims.approval_id,
                     &attestation.claims.recipient_agent_id,
@@ -1008,7 +1289,7 @@ impl Core {
                 let delegate = delivery.sender.as_deref().unwrap_or("a teammate");
                 with_delegate_line(&text, delegate, &attestation.claims)
             }
-            None => text,
+            Err(failure) => approval_failure_notice_for_site(text, failure, site),
         }
     }
 
@@ -1053,6 +1334,7 @@ impl Core {
                 Redeemed::Ok {
                     consumed: answer["consumed"].as_bool() == Some(true),
                     checked,
+                    approver: approver_claim(&answer),
                 }
             }
             Ok(answer) => {

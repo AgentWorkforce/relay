@@ -118,60 +118,6 @@ pub(super) fn can_reply(config: &LocalConfig, table: &dyn ProcessTable, target: 
     }
 }
 
-/// One delivery into a Devin or Cursor CLI session. Each one's inbox is the
-/// session's own queue, so no binding can point it at another session.
-pub(super) fn inject(
-    config: &LocalConfig,
-    table: &dyn ProcessTable,
-    target: &Target,
-    message_id: &str,
-    text: &str,
-) -> InjectOutcome {
-    match target.kind {
-        SessionKind::Droid => crate::relay::harness::droid::deliver(
-            &crate::relay::droid::DroidConfig::from_local(config),
-            table,
-            &target.id,
-            message_id,
-            text,
-        )
-        .unwrap_or_else(|| {
-            InjectOutcome::Waiting("The Relay-owned Droid runtime is not running.".into())
-        }),
-        SessionKind::Devin => {
-            match devin::send_with_legacy_dev(
-                &config.devin,
-                table,
-                config.uid,
-                &target.id,
-                message_id,
-                text,
-                config.development_build,
-            ) {
-                // Nothing local holds the session: a remote source may still
-                // reach a cloud session. `None` keeps the local answer — a
-                // stopped local session is waiting, not lost.
-                InjectOutcome::Waiting(reason) => config
-                    .sources
-                    .remote
-                    .send(config, target, text)
-                    .unwrap_or(InjectOutcome::Waiting(reason)),
-                outcome => outcome,
-            }
-        }
-        // Agent Relay's inbox for the session, which its hooks drain.
-        SessionKind::CursorCli => cursor_cli::send(
-            &config.cursor,
-            table,
-            config.uid,
-            &target.id,
-            message_id,
-            text,
-        ),
-        _ => InjectOutcome::Refused("This session is not held by a file.".into()),
-    }
-}
-
 /// Shared runtimes without a readable per-chat tag cannot name a socket caller.
 /// In particular, Copilot's MCP/tool process may not choose a held chat or borrow
 /// an enclosing session's inherited identity.
@@ -251,8 +197,20 @@ mod droid_hold_tests {
         let target = Target::new(SessionKind::Droid, session);
         assert!(!can_reply(&config, &table, &target));
         assert!(crate::relay::droid::discover(&droid, &table).is_empty());
+        let injector = LocalInjector::new(
+            config,
+            Arc::new(table),
+            CodexRouter::new(Arc::new(
+                crate::relay::codex::router::SystemCodexRoutes::new(
+                    CodexConfig::from_env(&|_| None, home.path()),
+                    Arc::new(FakeProcesses::default()),
+                    0,
+                ),
+            )),
+            ServingPath::default(),
+        );
         assert!(
-            matches!(inject(&config, &table, &target, "one", "synthetic held turn"), InjectOutcome::Refused(reason) if reason == STARTUP_ISOLATION_GUIDANCE)
+            matches!(injector.inject(&target, "one", "synthetic held turn"), InjectOutcome::Refused(reason) if reason == STARTUP_ISOLATION_GUIDANCE)
         );
         assert_eq!(
             listener.accept().unwrap_err().kind(),

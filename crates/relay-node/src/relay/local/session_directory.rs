@@ -348,12 +348,17 @@ impl LocalSessions {
         .map(|mut rows| {
             let hook_ready = self.codex_hook.as_ref().is_some_and(|hook| hook.is_ready());
             for (mut session, proof) in self.codex_runtime_sessions() {
-                // Runtime presence alone does not promise delivery. The
-                // trusted hook is a route into the next running turn, and
-                // the current proof still binds the root user chat, its
-                // owner, process incarnation, writer lock and rollout.
-                session.live = hook_ready
-                    && proof.current(&*self.table, self.config.uid, &self.config.codex.home);
+                // A root chat can fall outside the recent page while its
+                // terminal (e.g. Orca's per-tab Codex) still drains the queue.
+                // Other runtime-only chats need the trusted turn hook.
+                let home = &self.config.codex.home;
+                session.live = if hook_ready {
+                    proof.current(&*self.table, self.config.uid, home)
+                } else {
+                    proof
+                        .terminal_executable(&*self.table, self.config.uid, home)
+                        .is_some()
+                };
                 if let Some(row) = rows.iter_mut().find(|row| row.target == session.target) {
                     row.live |= session.live;
                 } else {

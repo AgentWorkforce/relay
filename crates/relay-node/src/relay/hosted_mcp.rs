@@ -67,7 +67,8 @@ impl McpAccess {
 
 impl Core {
     /// What the session `target` can use: socket commands alone for a
-    /// Relay Connect guest, the tools when Cloud reported a hosted MCP link
+    /// Relay Connect guest or an agent spawned here ([`Self::is_spawned`]),
+    /// the tools when Cloud reported a hosted MCP link
     /// to it, otherwise what its registration declared.
     ///
     /// Cursor's own MCP calls name no chat. Only when the account's Cursor
@@ -77,7 +78,7 @@ impl Core {
     /// session gets the tools only then, and only when its registration
     /// declared them (or Cloud reported its link); otherwise the socket.
     pub fn relay_mcp_access(&self, target: &Target) -> McpAccess {
-        if self.connect_for(target).is_some() {
+        if self.connect_for(target).is_some() || self.is_spawned(target) {
             return McpAccess::SocketOnly;
         }
         if target.kind == SessionKind::CursorCli {
@@ -95,6 +96,18 @@ impl Core {
             };
         }
         self.declared_mcp_access(target)
+    }
+
+    /// Whether `target` is an agent this computer spawned. Desktop does
+    /// not sync one to the hosted MCP as a chat's identity, taken over or
+    /// not, so `join_relay` refuses it ("not synced to your desktop
+    /// account"); it is given the session socket's commands instead.
+    pub(crate) fn is_spawned(&self, target: &Target) -> bool {
+        self.store.read(|store| {
+            store
+                .registration_for(target)
+                .is_some_and(|registration| registration.spawn.is_some())
+        })
     }
 
     /// The tools when Cloud reported a hosted MCP link made since `target`
@@ -632,12 +645,46 @@ pub fn codex_preamble(
         send = commands.send,
         whoami = commands.whoami,
     );
-    let text = if cfg!(target_os = "macos") {
+    let text = with_codex_shell_rule(text);
+    format!("{text} {NORM}")
+}
+
+/// [`codex_preamble`] for an agent this computer spawned: the session
+/// socket's commands first, which always act as it. Desktop does not sync a
+/// spawned agent to the hosted MCP as a chat (`Core::is_spawned`), so told to
+/// link there first it was refused, and messaged no one. Linking is still
+/// named, for the tools only the MCP has, but its refusal stops nothing.
+pub fn codex_spawned_preamble(
+    (name, address, link_address): (&str, &str, &str),
+    commands: &CodexSocketCommands,
+) -> String {
+    let text = format!(
+        "This session is on Agent Relay as @{} ({}), an agent started by Agent Relay. Message \
+         other agents with these commands, which need no join: list them with {agents} and send a \
+         DM with {send} (the body is the message; --address <address> in place of --to <name> \
+         names an agent by its address, and --reply-to <message id> answers beneath a message). \
+         {whoami} reports this session's name. Use the agent-relay MCP tools only for what these \
+         commands cannot do, and only after join_relay desktop_address=\"{}\" returns \
+         linked=desktop. It may refuse an agent started by Agent Relay, saying that this chat is \
+         not synced: that does not affect these commands, so keep using them. \
+         {QUOTING_RULE} {ROUTE_RULE}",
+        argument(name),
+        argument(address),
+        argument(link_address),
+        agents = commands.agents,
+        send = commands.send,
+        whoami = commands.whoami,
+    );
+    let text = with_codex_shell_rule(text);
+    format!("{text} {NORM}")
+}
+
+fn with_codex_shell_rule(text: String) -> String {
+    if cfg!(target_os = "macos") {
         format!("{text} {CODEX_MACOS_SHELL_RULE}")
     } else {
         text
-    };
-    format!("{text} {NORM}")
+    }
 }
 
 #[cfg(test)]
@@ -728,6 +775,28 @@ mod tests {
         ] {
             let (core, _temp) = core_with(&cursor, mcp, Some(true));
             assert_eq!(core.relay_mcp_access(&cursor), expected, "{mcp:?}");
+        }
+    }
+
+    #[test]
+    fn an_agent_spawned_here_gets_the_socket_whatever_it_declared() {
+        let claude = Target::new(
+            SessionKind::ClaudeTerminal,
+            "a41cbfce-e202-4f59-822e-9d8dc86a1a9a",
+        );
+        let (core, _temp) = core_with(&claude, Some(SERVER_NAME), Some(true));
+        assert_eq!(core.relay_mcp_access(&claude), McpAccess::Declared);
+        for taken_over in [None, Some("2026-12-16T12:00:00Z")] {
+            core.store
+                .update(|store| {
+                    store.registrations[0].spawn = serde_json::from_value(serde_json::json!({
+                        "nodeID": "node", "nodeName": "desk", "invocationID": "inv",
+                        "harness": "claude", "takenOverAt": taken_over,
+                    }))
+                    .unwrap();
+                })
+                .unwrap();
+            assert_eq!(core.relay_mcp_access(&claude), McpAccess::SocketOnly);
         }
     }
 
