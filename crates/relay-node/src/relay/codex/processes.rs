@@ -152,7 +152,8 @@ pub fn drains_queue(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
 /// (verified with the ChatGPT app 26.1120 and its Codex 0.171, and the
 /// Windows Codex app 26.1212). The app no longer runs the window router
 /// (`ipc`), so the queue is the route into its chats. On Windows, only the
-/// Codex MSIX package's own app-server and parent are recognised.
+/// Codex MSIX package's own app-server and parent are recognised in the
+/// system-protected default install folder.
 pub fn is_codex_app_codex(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
     let Some(process) = table.process(pid).filter(|p| p.uid == uid) else {
         return false;
@@ -244,16 +245,17 @@ fn outer_app_bundle(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// The protected MSIX package containing the Windows Codex app's own
-/// app-server. The package family and both relative executable paths must
-/// match; an arbitrary `codex.exe` in a writable directory cannot qualify.
+/// The default protected MSIX folder containing the Windows Codex app's own
+/// app-server. A package-shaped path on another drive is not proof that
+/// Windows installed it there, so other volumes fail closed until their
+/// package identity can be verified. Both relative executable paths match.
 fn windows_codex_app_package(executable: &Path) -> Option<String> {
     let path = executable
         .to_string_lossy()
         .replace('\\', "/")
         .to_ascii_lowercase();
     let (drive, rest) = path.split_once(":/program files/windowsapps/")?;
-    if drive.len() != 1 || !drive.as_bytes()[0].is_ascii_alphabetic() {
+    if drive != "c" {
         return None;
     }
     let (package, relative) = rest.split_once('/')?;
@@ -1134,6 +1136,8 @@ pub(crate) mod tests {
             r"C:\Users\me\codex.exe".to_string(),
             format!("{package}/app/codex.exe"),
             r"C:\Program Files\WindowsApps\Other_26.1212_x64__2p2nqsd0c76g0\app\resources\codex.exe".to_string(),
+            r"D:\Program Files\WindowsApps\OpenAI.Codex_26.1212.2500.0_x64__2p2nqsd0c76g0\app\resources\codex.exe".to_string(),
+            r"D:\WindowsApps\OpenAI.Codex_26.1212.2500.0_x64__2p2nqsd0c76g0\app\resources\codex.exe".to_string(),
         ] {
             assert_eq!(windows_codex_app_package(Path::new(&wrong_server)), None);
         }
