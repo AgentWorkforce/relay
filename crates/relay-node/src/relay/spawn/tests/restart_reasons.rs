@@ -134,11 +134,15 @@ async fn restoring_lost_origin_requires_both_the_local_receipt_and_remote_identi
     let core = core(home.path(), Arc::new(FakeSpawner::default()));
     spawn(&core, "w1").await;
     let mut row = named(&core, "w1");
-    let mut expected = row.spawn.take().unwrap();
+    let expected = row.spawn.take().unwrap();
+    // The receipt records the profile the spawn ran under, so recovery
+    // restores it, with Codex's full access, rather than dropping it.
     assert!(expected.codex_full_access);
-    // This legacy receipt proves the spawn identity and folder, but does
-    // not record its access policy. Recovery must not infer full access.
-    expected.codex_full_access = false;
+    assert_eq!(
+        expected.approval_profile,
+        Some(wire::ApprovalProfile::FullAccess)
+    );
+    assert!(expected.approval_profile_defaulted);
     let scope = super::completions::Scope::workspace(&core.workspace().unwrap());
     let mut remote = json!({"id":"agent_w1","name":"w1",
         "metadata":{"fleet":{"node_id":node().node_id,"invocation_id":"inv_w1"}}});
@@ -334,4 +338,73 @@ async fn recovery_never_keeps_a_failed_launch_whose_receipt_was_not_saved() {
         "a failed launch is not promoted to a successful agent"
     );
     assert!(spawner.stopped.lock().unwrap().contains(&target));
+}
+
+// A lost origin restored from its receipt stays `interactive`: its spawning
+// agent must never become able to answer its prompts.
+#[tokio::test]
+async fn a_restored_interactive_spawn_stays_interactive() {
+    let home = tempfile::tempdir().unwrap();
+    let core = core(home.path(), Arc::new(FakeSpawner::default()));
+    let (link, sent) = NodeLink::detached(node());
+    let _frames = relaycast(link.clone(), sent);
+    let mut asked = request("w1");
+    asked.approval_profile = Some(wire::ApprovalProfile::Interactive);
+    let answer = core.clone().answer_spawn(link, asked).await;
+    assert_eq!(answer["output"]["approval_profile"], "interactive");
+    let mut row = named(&core, "w1");
+    row.spawn = None;
+    let scope = super::completions::Scope::workspace(&core.workspace().unwrap());
+    let remote = json!({"id":"agent_w1","name":"w1",
+        "metadata":{"fleet":{"node_id":node().node_id,"invocation_id":"inv_w1"}}});
+    let restored = super::restore_origin::restorable(
+        &row,
+        &remote,
+        &node(),
+        &scope,
+        &core.config.app_data_dir,
+    )
+    .unwrap();
+    assert_eq!(
+        restored.approval_profile,
+        Some(wire::ApprovalProfile::Interactive)
+    );
+    assert!(!restored.approval_profile_defaulted);
+    assert!(!restored.codex_full_access);
+}
+
+// A receipt from an older core records no profile: its origin is restored
+// without one, and without Codex full access, never inferring either.
+#[tokio::test]
+async fn a_legacy_receipt_restores_without_an_inferred_profile() {
+    let home = tempfile::tempdir().unwrap();
+    let core = core(home.path(), Arc::new(FakeSpawner::default()));
+    spawn(&core, "w1").await;
+    let mut row = named(&core, "w1");
+    row.name = "w2".into();
+    row.agent_id = "agent_w2".into();
+    row.spawn = None;
+    let scope = super::completions::Scope::workspace(&core.workspace().unwrap());
+    let mut legacy = request("w2");
+    legacy.invocation_id = "inv_legacy".into();
+    scope
+        .save(
+            &core.config.app_data_dir,
+            &legacy,
+            wire::spawned("w2", Some(&core.config.home)),
+        )
+        .unwrap();
+    let remote = json!({"id":"agent_w2","name":"w2",
+        "metadata":{"fleet":{"node_id":node().node_id,"invocation_id":"inv_legacy"}}});
+    let restored = super::restore_origin::restorable(
+        &row,
+        &remote,
+        &node(),
+        &scope,
+        &core.config.app_data_dir,
+    )
+    .unwrap();
+    assert_eq!(restored.approval_profile, None);
+    assert!(!restored.approval_profile_defaulted);
+    assert!(!restored.codex_full_access);
 }

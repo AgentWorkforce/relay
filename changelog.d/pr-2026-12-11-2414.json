@@ -1,0 +1,10 @@
+{
+  "number": 2414,
+  "title": "fix(core): route managed Devin ACP requests to Desktop",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-11T19:49:26Z",
+  "mergeCommit": "6357f8b4b4da17ea57671a5753ba01775c928b59",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

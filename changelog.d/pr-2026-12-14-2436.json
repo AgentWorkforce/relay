@@ -1,0 +1,10 @@
+{
+  "number": 2436,
+  "title": "Show when a delivered owner approval could not be verified",
+  "author": "AgentRelayBot",
+  "mergedAt": "2026-12-14T11:44:00Z",
+  "mergeCommit": "3a99cff686895cc6456597d2f1682d620b0e2410",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

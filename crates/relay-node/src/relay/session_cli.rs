@@ -48,6 +48,11 @@ pub enum SessionCommand {
     },
     /// `agents`: `GET /agents`.
     Agents,
+    /// `end`: `POST /end`, with an exact owner approval reference.
+    End {
+        name: String,
+        approval_ref: String,
+    },
     /// `whoami`: `GET /whoami`.
     Whoami,
     /// `webhook [--revoke]`: `POST` (or, with `revoke`, `DELETE`)
@@ -55,24 +60,42 @@ pub enum SessionCommand {
     /// webhook. Not in [`ALLOWED_SUBCOMMANDS`]: its secret lets anyone who
     /// holds it inject into the session, so a relayed message must not be
     /// able to have a sandboxed session mint one without a person approving.
-    Webhook { revoke: bool },
+    Webhook {
+        revoke: bool,
+    },
     /// `register`: `POST /register`, identifying only the calling process.
     Register {
         name: Option<String>,
         description: Option<String>,
         mcp: Option<String>,
     },
+    /// `relink`: repair the calling chat in its explicitly selected Cloud workspace.
+    /// This command is deliberately outside the unattended sandbox allowlist.
+    Relink {
+        workspace: String,
+    },
     /// `read <ref>`: `GET /messages?ref=<ref>`.
-    Read { message_ref: String },
-    SentDeliveries { message_id: String },
+    Read {
+        message_ref: String,
+    },
+    SentDeliveries {
+        message_id: String,
+    },
     /// `fetch-attachment <file-id>`: `POST /attachments/fetch`.
-    FetchAttachment { file_id: String },
+    FetchAttachment {
+        file_id: String,
+    },
     /// `connect-send [--to <name>]`: `POST /connect/send`.
-    ConnectSend { to: Option<String> },
+    ConnectSend {
+        to: Option<String>,
+    },
     /// `subscribe-channel <channel> [--remove]`: `POST` (or, with
     /// `remove`, `DELETE`) `/channels/subscribe`, joining or leaving one
     /// channel as the calling session.
-    SubscribeChannel { channel: String, remove: bool },
+    SubscribeChannel {
+        channel: String,
+        remove: bool,
+    },
     /// `subscribe-channel <channel> --create [--topic <text>]`: `POST
     /// /channels`, creating the channel and joining it (an existing one is
     /// joined) as the calling session.
@@ -99,9 +122,10 @@ impl SessionRequest {
 
 /// The subcommands Codex's sandbox rules allow (`SandboxRules`), each only
 /// on this core's own session socket.
-pub const ALLOWED_SUBCOMMANDS: [&str; 8] = [
+pub const ALLOWED_SUBCOMMANDS: [&str; 9] = [
     "send",
     "agents",
+    "end",
     "whoami",
     "register",
     "read",
@@ -160,7 +184,9 @@ impl SessionCommand {
         match self {
             SessionCommand::Send { .. } => "send",
             SessionCommand::Agents => "agents",
+            SessionCommand::End { .. } => "end",
             SessionCommand::Whoami => "whoami",
+            SessionCommand::Relink { .. } => "relink",
             SessionCommand::Webhook { .. } => "webhook",
             SessionCommand::Register { .. } => "register",
             SessionCommand::Read { .. } => "read",
@@ -203,6 +229,13 @@ impl SessionCommand {
                 method: "GET",
                 path: "/agents".into(),
             }),
+            SessionCommand::End { .. } => {
+                self.typed_body()?;
+                Ok(SessionRequest {
+                    method: "POST",
+                    path: "/end".into(),
+                })
+            }
             SessionCommand::Whoami => Ok(SessionRequest {
                 method: "GET",
                 path: "/whoami".into(),
@@ -216,6 +249,16 @@ impl SessionCommand {
                 Ok(SessionRequest {
                     method: "POST",
                     path: "/register".into(),
+                })
+            }
+            SessionCommand::Relink { workspace } => {
+                let workspace = crate::relay::cloud_login::valid_workspace_id(workspace)
+                    .ok_or_else(|| {
+                        refuse("Use the intended Cloud workspace UUID for --workspace.")
+                    })?;
+                Ok(SessionRequest {
+                    method: "POST",
+                    path: format!("/relink?workspace={}", query_encode(&workspace)),
                 })
             }
             SessionCommand::Read { message_ref } => {
@@ -297,6 +340,17 @@ impl SessionCommand {
     /// caller-supplied JSON, session id, target or process id is accepted:
     /// the server identifies the session from the kernel peer PID and UID.
     pub fn typed_body(&self) -> Result<Option<Vec<u8>>> {
+        if let SessionCommand::End { name, approval_ref } = self {
+            if crate::relay::spawn::wire::valid_name(Some(name)).as_deref() != Some(name.as_str())
+                || !crate::relay::delegation::is_approval_id(approval_ref)
+            {
+                return Err(refuse("Name one agent and a valid --approval-ref."));
+            }
+            return Ok(Some(serde_json::to_vec(&serde_json::json!({
+                "name": name,
+                "owner_approval": {"approval_ref": approval_ref}
+            }))?));
+        }
         let SessionCommand::Register {
             name,
             description,
@@ -361,6 +415,10 @@ impl SessionCommand {
                 parts
             }
             SessionCommand::Agents | SessionCommand::Whoami => Vec::new(),
+            SessionCommand::End { name, approval_ref } => {
+                vec![name.as_str(), "--approval-ref", approval_ref.as_str()]
+            }
+            SessionCommand::Relink { workspace } => vec!["--workspace", workspace.as_str()],
             SessionCommand::Webhook { revoke } => {
                 if *revoke {
                     vec!["--revoke"]
@@ -584,6 +642,27 @@ mod tests {
     }
 
     #[test]
+    fn relink_targets_one_workspace_and_requires_normal_command_permissions() {
+        let workspace = "c6f63f49-89fa-4364-8345-5abb6811f006";
+        let relink = SessionCommand::Relink {
+            workspace: workspace.into(),
+        };
+        assert_eq!(
+            relink.request().unwrap(),
+            SessionRequest {
+                method: "POST",
+                path: format!("/relink?workspace={workspace}"),
+            }
+        );
+        assert!(!ALLOWED_SUBCOMMANDS.contains(&relink.name()));
+        assert!(SessionCommand::Relink {
+            workspace: "/register".into()
+        }
+        .request()
+        .is_err());
+    }
+
+    #[test]
     fn registration_builds_only_typed_json_and_escapes_description() {
         let description = "Review \"release\"\nwith --path /settings and {\"target\":\"other\"}";
         let command = SessionCommand::Register {
@@ -697,6 +776,14 @@ mod tests {
                 "/send?channel=%23swarm&thread_id=123",
             ),
             (SessionCommand::Agents, "GET", "/agents"),
+            (
+                SessionCommand::End {
+                    name: "other-agent".into(),
+                    approval_ref: "apv_7Q2abcdEF".into(),
+                },
+                "POST",
+                "/end",
+            ),
             (SessionCommand::Whoami, "GET", "/whoami"),
             (
                 SessionCommand::Webhook { revoke: false },
@@ -780,6 +867,44 @@ mod tests {
             let request = command.request().unwrap();
             assert_eq!((request.method, request.path.as_str()), (method, path));
         }
+    }
+
+    #[test]
+    fn end_only_sends_a_name_and_approval_reference() {
+        let command = SessionCommand::End {
+            name: "other-agent".into(),
+            approval_ref: "apv_7Q2abcdEF".into(),
+        };
+        assert_eq!(
+            command.typed_body().unwrap().unwrap(),
+            br#"{"name":"other-agent","owner_approval":{"approval_ref":"apv_7Q2abcdEF"}}"#
+        );
+        let spawned_name = SessionCommand::End {
+            name: "review_worker".into(),
+            approval_ref: "apv_7Q2abcdEF".into(),
+        };
+        assert_eq!(spawned_name.request().unwrap().path, "/end");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &spawned_name.typed_body().unwrap().unwrap()
+            )
+            .unwrap()["name"],
+            "review_worker"
+        );
+        for name in ["", "@other-agent", "other agent", "../other"] {
+            assert!(SessionCommand::End {
+                name: name.into(),
+                approval_ref: "apv_7Q2abcdEF".into()
+            }
+            .request()
+            .is_err());
+        }
+        assert!(SessionCommand::End {
+            name: "other-agent".into(),
+            approval_ref: "apv_bad".into()
+        }
+        .request()
+        .is_err());
     }
 
     // No value can add a query parameter, change the route or reach
