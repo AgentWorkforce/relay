@@ -250,11 +250,14 @@ impl Core {
                 entry.binding.input_store = self
                     .plugins
                     .injector
-                    .input_store(&registration.target, &delivery.message_id);
+                    .input_store(&registration.target, &delivery.message_id)
+                    .map(crate::relay::inject::InputStore::checked);
                 entry.binding.ingress_seal =
                     message_pointer::authenticate(&entry.binding.ingress_bytes())
                         .ok_or_else(|| failed(&path, "could not bind original input store"))?;
-                crate::platform::fs::write_atomic(&path, &serde_json::to_vec(&entry).unwrap())
+                let bytes = serde_json::to_vec(&entry)
+                    .map_err(|_| failed(&path, "could not encode delivery confirmation"))?;
+                crate::platform::fs::write_atomic(&path, &bytes)
                     .map_err(|error| failed(&path, error))?;
                 entry
             }

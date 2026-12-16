@@ -18,6 +18,22 @@ pub enum InputStore {
     Unavailable,
 }
 
+impl InputStore {
+    pub(crate) fn checked(self) -> Self {
+        match &self {
+            Self::Codex { home, sqlite_home }
+                if home.is_absolute()
+                    && sqlite_home.is_absolute()
+                    && home.to_str().is_some()
+                    && sqlite_home.to_str().is_some() =>
+            {
+                self
+            }
+            _ => Self::Unavailable,
+        }
+    }
+}
+
 /// What happened to one injection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InjectOutcome {
