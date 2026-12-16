@@ -82,7 +82,13 @@ impl CodexHarness {
             .injector
             .codex_input_router_matches(target, &payload.id, &router)
         {
-            return InjectOutcome::Waiting("Waiting for the original Codex worker.".into());
+            // No provider call happened. Retire this preparation so a fresh
+            // attempt can bind the replacement instead of pinning it forever.
+            self.injector
+                .abandon_input_store_preparation(target, &payload.id, true);
+            return InjectOutcome::Waiting(
+                "Waiting for the Codex worker to be prepared again.".into(),
+            );
         }
         let input_store = router
             .input_store()

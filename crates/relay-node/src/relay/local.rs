@@ -2846,6 +2846,111 @@ mod tests {
     }
 
     #[test]
+    fn native_consumption_changed_worker_before_handover_can_reprepare_and_deliver_once() {
+        use crate::relay::inject::InputStore;
+        struct Routes {
+            store: InputStore,
+            sends: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl crate::relay::codex::router::CodexRoutes for Routes {
+            fn input_store(&self) -> Option<InputStore> {
+                Some(self.store.clone())
+            }
+            fn recorded(&self, _: &str, _: &str) -> bool {
+                false
+            }
+            fn queue_waiting(&self, _: &str, _: &str) -> Option<bool> {
+                Some(false)
+            }
+            fn relay_waiting(&self, _: &str) -> Option<bool> {
+                Some(false)
+            }
+            fn idle(&self, _: &str) -> bool {
+                true
+            }
+            fn app_server(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<bool, crate::relay::codex::app_server::TurnError> {
+                self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(true)
+            }
+            fn window(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<bool, crate::relay::codex::app_server::TurnError> {
+                Ok(false)
+            }
+            fn terminal_live(&self, _: &str) -> bool {
+                false
+            }
+            fn queue_send(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<(), crate::relay::codex::router::QueueError> {
+                panic!("unexpected queue write")
+            }
+            fn cleanup(&self, _: &str, _: &str) {}
+        }
+        let world = world();
+        let source = |name: &str| InputStore::Codex {
+            home: world._temp.path().join(name),
+            sqlite_home: world._temp.path().join(name).join("sqlite"),
+        };
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let original = CodexRouter::new(Arc::new(Routes {
+            store: source("original"),
+            sends: sends.clone(),
+        }));
+        let replacement = CodexRouter::new(Arc::new(Routes {
+            store: source("replacement"),
+            sends: sends.clone(),
+        }));
+        let injector = LocalInjector::new(
+            world.sessions.config.clone(),
+            world.table.clone(),
+            replacement,
+            ServingPath::default(),
+        );
+        let target = Target::new(SessionKind::Codex, THREAD);
+        let message = "changed-before-first-handover";
+        assert_eq!(
+            injector.pin_codex_input_router(&target, message, &original),
+            source("original")
+        );
+        assert!(matches!(
+            injector.inject(&target, message, "body"),
+            InjectOutcome::Waiting(_)
+        ));
+        assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!injector
+            .input_route_pins
+            .lock()
+            .unwrap()
+            .contains(&(target.key(), message.into())));
+        assert!(!injector
+            .input_stores
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(key, _)| *key == (target.key(), message.into())));
+        assert_eq!(
+            injector.prepare_input_store(&target, message),
+            Some(source("replacement"))
+        );
+        assert_eq!(
+            injector.inject(&target, message, "body"),
+            InjectOutcome::Delivered
+        );
+        assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn fleet_codex_binding_finds_the_kernel_proven_descendant_and_home() {
         let world = world();
         world.table.insert(500, process(1, 50));
