@@ -1362,6 +1362,10 @@ impl Outbound {
             (Some((_, route)), Some(endpoint)) => {
                 use crate::relay::store::ReplyBinding;
                 let refuse = |code: &str, why: &str| Err(OutboundError::new(409, code, why));
+                let route = &self
+                    .core
+                    .with_confirmed_address(&registration, route, endpoint)
+                    .await;
                 let verified_direct = match route.binding(endpoint) {
                     ReplyBinding::Mismatched => {
                         return refuse(
@@ -1379,6 +1383,12 @@ impl Outbound {
                         return refuse(
                             "reply_target_unverified",
                             "The requested recipient cannot be confirmed as this reply parent's only other participant. Reply with the sender's name in a direct conversation, or send a new message without \"reply_to\".",
+                        )
+                    }
+                    ReplyBinding::SharedThread => {
+                        return refuse(
+                            "reply_target_not_direct",
+                            "That reply parent is in a channel thread others read, so the reply would not go only to that address. Answer in the thread with \"channel\" and \"thread_id\" or the sender's name, or send a new message without \"reply_to\".",
                         )
                     }
                     ReplyBinding::Thread => false,

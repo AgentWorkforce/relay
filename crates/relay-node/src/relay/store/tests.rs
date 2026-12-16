@@ -2932,6 +2932,20 @@ fn thread_parents_are_thread_replies_and_channel_posts_are_refused() {
     );
     assert_eq!(route.destination(), "parent_conversation");
 
+    // With the address known, from the push itself or a mention's queue
+    // entry: others read the thread, so an exact address is refused too.
+    for (id, reason) in [("m4", "thread-reply"), ("m5", "mention")] {
+        let mut addressed = delivery(id, reason);
+        addressed.channel_id = Some("ch_1".into());
+        addressed.sender_address = Some("alice@node-2".into());
+        store.record_reply_route_for("a1", &addressed);
+        let route = store.reply_route("a1", id).unwrap();
+        let at = |address: &str| route.binding(&Endpoint::Address(address.into()));
+        assert_eq!(at("alice@node-2"), ReplyBinding::SharedThread, "{reason}");
+        assert_eq!(at("alice@node-3"), ReplyBinding::Mismatched, "{reason}");
+        assert!(addressed.in_shared_thread());
+    }
+
     // A thread reply inside a DM conversation is a DM candidate.
     let mut dm_thread = dm_from_alice("m7", Some("dmch_alice_me"));
     dm_thread.reason = Some("thread-reply".into());

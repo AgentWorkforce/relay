@@ -807,6 +807,10 @@ pub enum ReplyBinding {
     /// (mention, thread reply). The reply goes to that thread, which others
     /// read: allowed as a thread reply, never reported as direct.
     Thread,
+    /// The parent came from the requested exact address, in a channel thread
+    /// that others read: refused, however the address was learned. An exact
+    /// address asks for one agent, and the reply would reach them all.
+    SharedThread,
     /// No sender was recorded (a parent saved before destinations were
     /// kept, or a delivery that named none): refused, fail closed.
     Unrecorded,
@@ -849,7 +853,7 @@ impl ReplyRoute {
     }
 
     /// The DM conversation channel, when the parent is in one.
-    fn dm_channel(&self) -> Option<&str> {
+    pub(crate) fn dm_channel(&self) -> Option<&str> {
         self.channel_id
             .as_deref()
             .filter(|c| c.starts_with(crate::relay::spawn::drive::ONE_TO_ONE_DM_CHANNEL))
@@ -901,7 +905,10 @@ impl ReplyRoute {
             || (self.kind.as_deref() == Some("thread-reply") && self.dm_channel().is_some());
         if !in_dm {
             return match self.kind.as_deref() {
-                Some("mention") | Some("thread-reply") => ReplyBinding::Thread,
+                Some("mention") | Some("thread-reply") => match endpoint {
+                    Endpoint::Name(_) => ReplyBinding::Thread,
+                    Endpoint::Address(_) => ReplyBinding::SharedThread,
+                },
                 _ => ReplyBinding::Unverifiable,
             };
         }

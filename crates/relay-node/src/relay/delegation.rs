@@ -1058,6 +1058,18 @@ pub fn is_approval_id(value: &str) -> bool {
     })
 }
 
+/// Cloud's reason as the log shows it: the code itself when it is one
+/// (lowercase letters and underscores, at most 64), never other text.
+fn reason_code(reason: &str) -> &str {
+    let is_code = !reason.is_empty()
+        && reason.len() <= 64
+        && reason.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    match is_code {
+        true => reason,
+        false => "no reason code",
+    }
+}
+
 fn log(message: std::fmt::Arguments<'_>) {
     crate::relay::diagnostics::write(format_args!("relay: delegate approval: {message}"));
 }
@@ -1157,12 +1169,14 @@ impl Core {
         let jws = match (answer["verdict"].as_str(), answer["attestation"].as_str()) {
             (Some("delegate"), Some(jws)) => jws.to_string(),
             _ => {
-                let failure = VerificationFailure::from_cloud_reason(
-                    answer["reason"].as_str().unwrap_or_default(),
-                );
+                let reason = answer["reason"].as_str().unwrap_or_default();
+                let failure = VerificationFailure::from_cloud_reason(reason);
+                // Cloud's own code too: several share one description, and
+                // `unavailable` is Cloud's answer, not a failed request.
                 log(format_args!(
-                    "message {id}: no delegate verdict: {}",
-                    failure.description()
+                    "message {id}: no delegate verdict: {} ({})",
+                    failure.description(),
+                    reason_code(reason)
                 ));
                 return Err(failure);
             }
