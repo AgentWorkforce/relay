@@ -101,3 +101,22 @@ retained as evidence; start a new observer epoch after the prior Core run ends.
 The input observer currently supports the Core's configured local Codex store.
 Fleet workers with a separate `CODEX_HOME` remain explicitly unknown until a
 durable original-store binding is implemented; no later worker's home is guessed.
+
+## Offline registration failure regression
+
+The sender observer also has an offline test using an owned loopback WebSocket
+and a mocked Engine binding endpoint. It closes the socket after receiving the
+registration request, before sending any registration response. The observer
+must exit with an explicit failure record and must not send a message. No
+Engine process or provider login is used.
+
+```sh
+RECEIPTS_OFFLINE_QA_DIR="$owned_external_scratch" \
+  node --test docs/receipts/qa/sender-observer.test.mjs
+```
+
+The scratch directory must already exist. On this Mac, use the T7 task scratch
+directory. [Recorded offline evidence](qa/offline-close-proof.json) pins the
+observer source and records the rejected early close. The test removes its
+private fixture after closing its owned server and retains only the public
+result in the supplied scratch directory.
