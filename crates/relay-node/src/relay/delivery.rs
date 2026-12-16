@@ -1531,6 +1531,9 @@ impl Core {
             return;
         }
         let (registration, token) = (&registration, &token);
+        if self.recover_input_handoff(registration, delivery).await {
+            return;
+        }
         let waiting = {
             let mut state = self.delivery.lock().unwrap();
             match state.retries.get_mut(&delivery.id) {
@@ -1770,12 +1773,86 @@ impl Core {
         let journal = self
             .claude_delivery
             .records_outcome(registration, &delivery.id);
+        // All confirmed routes converge below, including routes observed before
+        // deliver_session_text reaches its ordinary injection continuation.
+        let mut input_text = self
+            .input_observation_account(registration)
+            .await
+            .map(|account| (account, text.clone()));
+        if !self.has_pending_native_settlement(registration, &delivery.id) {
+            if let Some((account, text)) = &input_text {
+                match self
+                    .prepare_input_observation(registration, delivery, text, account)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => input_text = None,
+                    Err(_) => {
+                        self.keep_waiting(
+                            registration,
+                            delivery,
+                            &InjectOutcome::Waiting(
+                                "Waiting to save delivery confirmation.".into(),
+                            ),
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+        #[cfg(test)]
+        if std::env::var("RECEIPTS_OWNED_NATIVE_QA").as_deref() == Ok("yes") {
+            eprintln!(
+                "native QA: receipt capability selected={}",
+                input_text.is_some()
+            );
+        }
         let outcome = self
             .deliver_session_text(registration, delivery, text, source)
             .await;
+        if input_text.is_some() {
+            self.finish_input_attempt(registration, delivery, &outcome);
+            if matches!(outcome, InjectOutcome::InDoubt(_)) {
+                // A terminal legacy failure would prevent native settlement
+                // if the provider later confirms this uncertain handover.
+                self.record(
+                    registration,
+                    delivery,
+                    DeliveryOutcome::InDoubt,
+                    Some("Waiting for the session to confirm delivery.".into()),
+                );
+                self.drain_later(registration, 5.2);
+                return;
+            }
+        }
         let prefix = self.machine_prefix.clone();
         match outcome {
             InjectOutcome::Delivered => {
+                if !self.has_pending_native_settlement(registration, &delivery.id) {
+                    if let Some((account, text)) = &input_text {
+                        let admitted =
+                            self.record_input_observation(registration, delivery, text, account);
+                        #[cfg(test)]
+                        if std::env::var("RECEIPTS_OWNED_NATIVE_QA").as_deref() == Ok("yes") {
+                            eprintln!(
+                                "native QA: receipt observation admitted={}",
+                                matches!(admitted, Ok(true))
+                            );
+                        }
+                        if admitted.is_err()
+                            || !self.has_pending_native_settlement(registration, &delivery.id)
+                        {
+                            self.keep_waiting(
+                                registration,
+                                delivery,
+                                &InjectOutcome::Accepted(
+                                    "Waiting to save delivery confirmation.".into(),
+                                ),
+                            );
+                            return;
+                        }
+                    }
+                }
                 self.settled(&delivery.id);
                 if journal {
                     let _ = self.claude_delivery.consume(

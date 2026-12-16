@@ -10,6 +10,30 @@ use crate::relay::outbound;
 use crate::relay::store::{Registration, Target};
 use std::path::PathBuf;
 
+/// Original provider stores captured from the route that took the input.
+/// Read-only observation must never resolve a replacement worker's home.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum InputStore {
+    Codex { home: PathBuf, sqlite_home: PathBuf },
+    Unavailable,
+}
+
+impl InputStore {
+    pub(crate) fn checked(self) -> Self {
+        match &self {
+            Self::Codex { home, sqlite_home }
+                if home.is_absolute()
+                    && sqlite_home.is_absolute()
+                    && home.to_str().is_some()
+                    && sqlite_home.to_str().is_some() =>
+            {
+                self
+            }
+            _ => Self::Unavailable,
+        }
+    }
+}
+
 /// What happened to one injection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InjectOutcome {
@@ -185,6 +209,56 @@ pub trait Injector: Send + Sync + 'static {
         _accepted: &(dyn Fn(crate::relay::codex::TurnReceipt) + Send + Sync),
     ) -> InjectOutcome {
         self.inject_native(registration, route, text, admit)
+    }
+
+    /// Provider-confirmed full input item in this exact session and turn.
+    /// Queue acceptance, hidden history and socket writes cannot implement this.
+    fn consumed_input(&self, _target: &Target, _message_id: &str, _text: &str) -> Option<String> {
+        None
+    }
+
+    fn input_store(&self, _target: &Target, _message_id: &str) -> Option<InputStore> {
+        None
+    }
+
+    /// Resolve and freeze the actual input route before its first submission.
+    fn prepare_input_store(&self, target: &Target, message_id: &str) -> Option<InputStore> {
+        self.input_store(target, message_id)
+    }
+
+    /// Release a receipt-only route pin when admission falls back before dispatch.
+    fn abandon_input_store_preparation(
+        &self,
+        _target: &Target,
+        _message_id: &str,
+        _not_submitted: bool,
+    ) {
+    }
+
+    /// The original binding is durable; pending route tracking can be freed.
+    fn input_store_persisted(&self, _target: &Target, _message_id: &str) {}
+
+    /// Progress only the original handoff. New submissions require positive
+    /// provider proof that its original offer was not taken; otherwise observe.
+    fn progress_input_handoff(
+        &self,
+        _target: &Target,
+        _message_id: &str,
+        _text: &str,
+        _store: Option<&InputStore>,
+        _resume_untaken_offer: bool,
+    ) -> Option<InjectOutcome> {
+        None
+    }
+
+    fn consumed_input_in_store(
+        &self,
+        target: &Target,
+        message_id: &str,
+        text: &str,
+        _store: Option<&InputStore>,
+    ) -> Option<String> {
+        self.consumed_input(target, message_id, text)
     }
 
     /// Puts `text` into the session through the session's own route.
