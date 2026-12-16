@@ -178,6 +178,18 @@ impl RelaycastBackoff {
             .any(|entry| entry.retry_at > now)
     }
 
+    #[cfg(test)]
+    pub(crate) fn expire_for_test(&self, workspace: &WorkspaceScope) {
+        let mut entries = self.entries.lock().unwrap();
+        let admission = workspace.write_admission();
+        for key in [&workspace.key, &admission.key] {
+            if let Some(entry) = entries.get_mut(key) {
+                entry.retry_at = Instant::now() - Duration::from_millis(1);
+                entry.probe_until = None;
+            }
+        }
+    }
+
     /// The time left in the workspace's pause, without claiming the recheck
     /// that `remaining` hands the first caller after it: a pass of reads
     /// that holds that recheck asks this before each further read.

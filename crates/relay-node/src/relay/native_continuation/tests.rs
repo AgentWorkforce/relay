@@ -123,6 +123,7 @@ struct Native {
     refused_message: Mutex<Option<String>>,
     allowed_peer: Mutex<Option<String>>,
     peer_attempts: std::sync::atomic::AtomicUsize,
+    peer_save_fault: Mutex<Option<std::path::PathBuf>>,
     input_turn: Mutex<Option<String>>,
     busy_save_fault: Mutex<Option<std::path::PathBuf>>,
     store_block: Mutex<Option<BlockFixtureStore>>,
@@ -136,6 +137,9 @@ impl Injector for Native {
     fn inject(&self, _: &Target, message_id: &str, _: &str) -> InjectOutcome {
         if self.allowed_peer.lock().unwrap().as_deref() == Some(message_id) {
             self.peer_attempts.fetch_add(1, Ordering::SeqCst);
+            if let Some(path) = self.peer_save_fault.lock().unwrap().take() {
+                *self.store_block.lock().unwrap() = Some(BlockFixtureStore::new(path));
+            }
             return InjectOutcome::Delivered;
         }
         panic!("unexpected peer input for fixture message {message_id}")

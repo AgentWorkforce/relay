@@ -897,3 +897,219 @@ async fn native_consumption_peer_late_input_survives_restart_and_preserves_accep
     assert_eq!(restarted.store.read(|store| store.native_reads.as_ref().unwrap()[0].clone()), row);
     assert_eq!(server.calls("POST", &consume_path).len(), 1);
 }
+
+#[tokio::test]
+async fn native_consumption_failed_post_delivery_store_save_recovers_after_retry_and_restart() {
+    let (home, server, core, native, registration, mut delivery, cloud) =
+        fixture_kind("codex").await;
+    server.set_native_settlement(true);
+    let (id, message) = server.send_dm("owner", "native", "post-delivery save failure");
+    delivery.id = id.clone();
+    delivery.message_id = message;
+    delivery.sender = None;
+    delivery.sender_id = None;
+    *native.allowed_peer.lock().unwrap() = Some(delivery.message_id.clone());
+    *native.peer_save_fault.lock().unwrap() = Some(
+        core.config
+            .app_data_dir
+            .join(crate::relay::app_store::STORE_FILE),
+    );
+    core.handle_native_fixture(&delivery, &registration).await;
+    assert_eq!(native.peer_attempts.load(Ordering::SeqCst), 1);
+    assert!(core
+        .native_settlement_reservation(&registration, &id)
+        .is_none());
+    let journal = std::fs::read_dir(core.config.app_data_dir.join("native-input-recovery"))
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .unwrap();
+    let original: Value = serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+    // A retry while the main store remains unavailable cannot hand over again.
+    core.handle_native_fixture(&delivery, &registration).await;
+    assert_eq!(native.peer_attempts.load(Ordering::SeqCst), 1);
+    assert!(server
+        .calls("POST", &format!("/v1/deliveries/{id}/ack"))
+        .is_empty());
+    assert!(server
+        .calls("POST", &format!("/v1/deliveries/{id}/settle"))
+        .is_empty());
+    drop(core);
+    drop(native.store_block.lock().unwrap().take());
+    let original_user = cloud.user.lock().unwrap().take();
+    let (restarted, _) = Core::with_plugins(
+        config(home.path()),
+        Plugins {
+            cloud: cloud.clone(),
+            injector: native.clone(),
+            ..Plugins::default()
+        },
+    );
+    assert!(restarted
+        .native_settlement_reservation(&registration, &id)
+        .is_none());
+    restarted
+        .handle_native_fixture(&delivery, &registration)
+        .await;
+    assert!(
+        journal.exists(),
+        "a missing original account must not adopt the handover"
+    );
+    assert!(restarted
+        .native_settlement_reservation(&registration, &id)
+        .is_none());
+    assert_eq!(native.peer_attempts.load(Ordering::SeqCst), 1);
+    *cloud.user.lock().unwrap() = original_user;
+    restarted
+        .handle_native_fixture(&delivery, &registration)
+        .await;
+    let recovered = restarted
+        .native_settlement_reservation(&registration, &id)
+        .unwrap();
+    assert!(recovered.confirmed);
+    assert_eq!(
+        serde_json::to_value(&recovered.acceptance).unwrap(),
+        original["attempt"]["acceptance"]
+    );
+    assert_eq!(
+        native.peer_attempts.load(Ordering::SeqCst),
+        1,
+        "restart must recover the handover, never repeat it"
+    );
+    assert!(
+        !journal.exists(),
+        "remove recovery record only after main-store commit"
+    );
+    for action in ["ack", "consume", "fail"] {
+        assert!(server
+            .calls("POST", &format!("/v1/deliveries/{id}/{action}"))
+            .is_empty());
+    }
+    let writes = server.calls("POST", &format!("/v1/deliveries/{id}/settle"));
+    assert_eq!(writes.len(), 1);
+    let mut expected = original["attempt"]["acceptance"].clone();
+    expected["kind"] = json!("native_accepted");
+    assert_eq!(writes[0].body, expected);
+}
+
+#[tokio::test]
+async fn native_consumption_pending_settlement_fences_delivery_after_injected_marker_eviction() {
+    let (home, server, core, native, registration, mut delivery, cloud) =
+        fixture_kind("codex").await;
+    server.set_native_settlement(true);
+    let (id, message) = server.send_dm("owner", "native", "pending marker eviction");
+    delivery.id = id.clone();
+    delivery.message_id = message;
+    delivery.sender = None;
+    delivery.sender_id = None;
+    *native.allowed_peer.lock().unwrap() = Some(delivery.message_id.clone());
+    let request = format!("POST /v1/deliveries/{id}/settle");
+    server.set_api_error(&request, Some((503, "temporarily_unavailable")));
+    core.handle_native_fixture(&delivery, &registration).await;
+    let first = core
+        .native_settlement_reservation(&registration, &id)
+        .unwrap();
+    assert!(!first.confirmed);
+    core.store
+        .update_latest(|store| {
+            store.injected_delivery_ids = std::iter::once(id.clone())
+                .chain(
+                    (1..crate::relay::store::REMEMBERED_DELIVERIES).map(|n| format!("newer-{n}")),
+                )
+                .collect();
+            store.record_injected("evicts-oldest");
+            assert!(!store.was_handled(&id));
+        })
+        .unwrap();
+    core.retry_native_consumptions().await;
+    assert_eq!(
+        core.native_settlement_reservation(&registration, &id)
+            .unwrap(),
+        first
+    );
+    core.handle_native_fixture(&delivery, &registration).await;
+    assert_eq!(native.peer_attempts.load(Ordering::SeqCst), 1);
+    drop(core);
+    let (restarted, _) = Core::with_plugins(
+        config(home.path()),
+        Plugins {
+            cloud,
+            injector: native.clone(),
+            ..Plugins::default()
+        },
+    );
+    assert!(!restarted.store.read(|store| store.was_handled(&id)));
+    assert_eq!(
+        restarted
+            .native_settlement_reservation(&registration, &id)
+            .unwrap(),
+        first
+    );
+    server.set_api_error(&request, None);
+    restarted
+        .handle_native_fixture(&delivery, &registration)
+        .await;
+    let recovered = restarted
+        .native_settlement_reservation(&registration, &id)
+        .unwrap();
+    assert!(recovered.confirmed);
+    assert_eq!(recovered.acceptance, first.acceptance);
+    assert_eq!(native.peer_attempts.load(Ordering::SeqCst), 1);
+    assert!(server
+        .calls("POST", &format!("/v1/deliveries/{id}/ack"))
+        .is_empty());
+    let writes = server.calls("POST", &format!("/v1/deliveries/{id}/settle"));
+    assert!(writes.len() >= 2);
+    let mut expected = serde_json::to_value(&first.acceptance).unwrap();
+    expected["kind"] = json!("native_accepted");
+    assert!(writes.iter().all(|write| write.body == expected));
+}
+
+#[tokio::test]
+async fn native_consumption_discovery_does_not_claim_workspace_probe() {
+    let (_home, server, core, _native, registration, _delivery, _cloud) =
+        fixture_kind("codex").await;
+    server.set_native_settlement(true);
+    let (_, token) = core
+        .store
+        .read(|store| store.credential_for_agent_id(&registration.agent_id))
+        .unwrap();
+    let workspace = core.relaycast_registration_scope(&registration, &token);
+    let capability = workspace.operation("native-input-capability");
+    server.set_api_error(
+        "GET /v1/deliveries/capabilities",
+        Some((429, "rate_limited")),
+    );
+    assert!(core
+        .input_observation_account(&registration)
+        .await
+        .is_none());
+    assert_eq!(server.calls("GET", "/v1/deliveries/capabilities").len(), 1);
+    core.relaycast_backoff
+        .record_write_pause(&workspace, Some(Duration::from_secs(60)));
+    core.relaycast_backoff.expire_for_test(&workspace);
+    assert!(core
+        .input_observation_account(&registration)
+        .await
+        .is_none());
+    assert_eq!(server.calls("GET", "/v1/deliveries/capabilities").len(), 1);
+    assert!(
+        core.relaycast_write_allowed(&workspace),
+        "capability backoff must leave workspace probe for a real write"
+    );
+    core.relaycast_backoff.record_write_success(&workspace);
+    core.relaycast_backoff.expire_for_test(&capability);
+    server.set_api_error("GET /v1/deliveries/capabilities", None);
+    core.relaycast_backoff
+        .record_write_pause(&workspace, Some(Duration::from_secs(60)));
+    core.relaycast_backoff.expire_for_test(&workspace);
+    assert!(core
+        .input_observation_account(&registration)
+        .await
+        .is_some());
+    assert_eq!(server.calls("GET", "/v1/deliveries/capabilities").len(), 2);
+    assert!(
+        core.relaycast_write_allowed(&workspace),
+        "successful discovery must leave workspace probe for settlement"
+    );
+}

@@ -11,6 +11,9 @@ use std::collections::BTreeSet;
 
 const MAX_READS: usize = 1_000;
 
+mod recovery;
+use recovery::RecoveredInput;
+
 #[cfg(test)]
 fn input_gate_note(reason: &str) {
     if std::env::var("RECEIPTS_OWNED_NATIVE_QA").as_deref() == Ok("yes") {
@@ -401,6 +404,7 @@ impl Store {
         pending.len() != before
     }
 
+    #[cfg(test)]
     fn record_input_observation(
         &mut self,
         registration: &Registration,
@@ -436,43 +440,10 @@ impl Store {
                 && existing.binding.account() == *account
                 && existing.binding.input_text.as_deref() == Some(text);
         }
-        let attempt = PendingNativeSettlement {
-            delivery_id: delivery.id.clone(),
-            recipient_id: registration.agent_id.clone(),
-            base_url: registration.base_url.clone(),
-            session_id: registration.target.id.clone(),
-            message_id: delivery.message_id.clone(),
-            confirmed: false,
-            ready_to_submit: false,
-            acceptance: Some(NativeDeliveryAcceptance {
-                message_id: delivery.message_id.clone(),
-                evidence_id: crate::relay::store::random_uuid(),
-                adapter: "codex".into(),
-                session_id: registration.target.id.clone(),
-                turn_id: None,
-                source_at: None,
-                source_authority: None,
-                observed_at: chrono::Utc::now()
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            }),
-        };
-        let Some(mut binding) = ReadBinding::from_acceptance(
-            &attempt,
-            account,
-            crate::relay::delivery::policy::MessageRef::of(&delivery.message_id),
-            text,
-        ) else {
+        let Some(entry) = RecoveredInput::new(registration, delivery, text, account) else {
             return false;
         };
-        binding.input_text = Some(text.into());
-        // Publish acceptance and the no-reinjection marker atomically. Read
-        // admission may fail independently without downgrading acceptance.
-        if !self.record_native_settlement(attempt) {
-            return false;
-        }
-        // Delivery acceptance survives observation-capacity exhaustion. Read
-        // stays unknown, while the selected native mode never becomes an ACK.
-        self.bind_native_read(binding)
+        entry.install(self, registration)
     }
 
     fn acknowledge_native_read(&mut self, binding: &ReadBinding, turn: &ReadTurn) -> bool {
@@ -562,7 +533,9 @@ impl Core {
         };
         let workspace = self.relaycast_registration_scope(&current, &token);
         let capability = workspace.operation("native-input-capability");
-        if !self.relaycast_write_allowed(&workspace) || !self.relaycast_write_allowed(&capability) {
+        if self.relaycast_backoff.write_paused(&workspace)
+            || !self.relaycast_write_allowed(&capability)
+        {
             #[cfg(test)]
             input_gate_note("workspace or capability backoff");
             return None;
@@ -601,12 +574,7 @@ impl Core {
         {
             return Ok(false);
         }
-        self.store.update_latest(|store| {
-            if !input_recipient_current(store, registration) {
-                return false;
-            }
-            store.record_input_observation(registration, delivery, text, account)
-        })
+        self.persist_input_observation(registration, delivery, text, account)
     }
 
     pub(crate) fn has_native_read_binding(&self, registration: &Registration, kept: &Kept) -> bool {

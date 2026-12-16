@@ -1531,6 +1531,9 @@ impl Core {
             return;
         }
         let (registration, token) = (&registration, &token);
+        if self.recover_input_handoff(registration, delivery) {
+            return;
+        }
         let waiting = {
             let mut state = self.delivery.lock().unwrap();
             match state.retries.get_mut(&delivery.id) {
@@ -1776,6 +1779,17 @@ impl Core {
             .input_observation_account(registration)
             .await
             .map(|account| (account, text.clone()));
+        if input_text.is_some()
+            && !self.has_pending_native_settlement(registration, &delivery.id)
+            && !self.input_recovery_ready()
+        {
+            self.keep_waiting(
+                registration,
+                delivery,
+                &InjectOutcome::Waiting("Waiting for the native receipt recovery journal.".into()),
+            );
+            return;
+        }
         #[cfg(test)]
         if std::env::var("RECEIPTS_OWNED_NATIVE_QA").as_deref() == Ok("yes") {
             eprintln!(

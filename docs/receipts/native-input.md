@@ -26,6 +26,24 @@ ambiguous or unsupported rollouts retain unknown read state. Claude and other
 adapters retain their existing behavior until an exact verified input signal is
 implemented; the separate trusted Codex helper-read producer remains available.
 
+## Failed-store recovery
+
+A confirmed handover first writes its exact original acceptance and input to
+an independent private recovery journal, atomically with file and directory
+sync. The main agent-store commit follows. If that commit fails, queue retries
+and a reopened Core import the same evidence before any injection or legacy
+ACK path. Recovery requires the original account and recipient/session/gate
+scope. The journal entry is removed only after the main store holds acceptance;
+read-capacity exhaustion may still leave Read unknown.
+
+Recovery admission pauses when 1,000 pending entries are present. Unfinished
+records are not evicted. Capability discovery checks workspace pauses without
+claiming a write probe and keeps its own failure backoff isolated.
+
+QA checkpoint writers publish complete JSON by atomic rename. An unconfirmed
+native reservation remains eligible for retry until the test deadline; ordinary
+ACK fallback still fails the native journey.
+
 ## Qualification
 
 The owned native journey passed on 2026-12-16 at clean Core source

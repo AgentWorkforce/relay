@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
@@ -131,7 +131,16 @@ const wait = async (name) => {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
 };
-const signal = (name) => writeFileSync(checkpointRoot + name, JSON.stringify({ run_id: runId, challenge }));
+const publishJson = (target, value) => {
+  const temporary = target + '.' + randomBytes(16).toString('hex') + '.tmp';
+  try {
+    writeFileSync(temporary, JSON.stringify(value), { mode: 0o600, flag: 'wx' });
+    renameSync(temporary, target);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+};
+const signal = (name) => publishJson(checkpointRoot + name, { run_id: runId, challenge });
 
 const rows = (data) => (Array.isArray(data) ? data : (data?.deliveries ?? data?.messages ?? []));
 let ws,
@@ -196,10 +205,10 @@ try {
   runId = randomBytes(32).toString('hex');
   checkpointRoot = root + 'runs/' + runId + '/';
   mkdirSync(checkpointRoot, { recursive: true, mode: 0o700 });
-  writeFileSync(
-    root + 'active-run.public.json',
-    JSON.stringify({ run_id: runId, delivery_sha256: createHash('sha256').update(id).digest('hex') })
-  );
+  publishJson(root + 'active-run.public.json', {
+    run_id: runId,
+    delivery_sha256: createHash('sha256').update(id).digest('hex'),
+  });
   stage = 'await-native-acceptance';
   const acceptedMarker = await wait('accepted.marker');
   challenge = acceptedMarker.challenge;

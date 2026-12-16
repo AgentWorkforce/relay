@@ -65,12 +65,88 @@ fn claim_epoch(root: &Path) -> std::io::Result<()> {
         .write_all(b"claimed")
 }
 fn marker(root: &Path, name: &str, run: &str, challenge: &str) {
-    std::fs::write(
-        root.join(name),
-        serde_json::to_vec(&json!({"run_id":run,"challenge":challenge})).unwrap(),
+    crate::platform::fs::write_atomic(
+        &root.join(name),
+        &serde_json::to_vec(&json!({"run_id":run,"challenge":challenge})).unwrap(),
     )
     .unwrap();
 }
+fn acceptance_checkpoint(handled: bool, reservation: Option<&PendingNativeSettlement>) -> bool {
+    assert!(!handled || reservation.is_some(),
+        "delivery settled without native receipt reservation; inspect capability/admission diagnostics");
+    reservation.is_some_and(|row| row.confirmed)
+}
+
+#[test]
+fn native_qa_acceptance_checkpoint_allows_pending_settlement_retry() {
+    let mut reservation = PendingNativeSettlement {
+        delivery_id: "qa-delivery".into(),
+        recipient_id: "qa-recipient".into(),
+        base_url: "http://127.0.0.1".into(),
+        session_id: "qa-session".into(),
+        message_id: "qa-message".into(),
+        acceptance: None,
+        confirmed: false,
+        ready_to_submit: false,
+    };
+    assert!(
+        !acceptance_checkpoint(true, Some(&reservation)),
+        "an accepted handover may still await HTTP confirmation"
+    );
+    reservation.confirmed = true;
+    assert!(acceptance_checkpoint(true, Some(&reservation)));
+    assert!(!acceptance_checkpoint(false, None));
+    assert!(
+        std::panic::catch_unwind(|| acceptance_checkpoint(true, None)).is_err(),
+        "ordinary ACK fallback must still fail the native journey"
+    );
+}
+
+#[test]
+fn native_qa_checkpoint_publication_never_exposes_partial_json() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("accepted.marker");
+    marker(
+        dir.path(),
+        "accepted.marker",
+        "run",
+        &"initial".repeat(10_000),
+    );
+    let done = AtomicBool::new(false);
+    let reads = AtomicUsize::new(0);
+    let started = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let initial: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(initial["run_id"], "run");
+            reads.fetch_add(1, Ordering::SeqCst);
+            started.wait();
+            while !done.load(Ordering::SeqCst) {
+                let value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap())
+                    .expect("partial checkpoint JSON became visible");
+                assert_eq!(value["run_id"], "run");
+                assert!(value["challenge"]
+                    .as_str()
+                    .is_some_and(|text| text.len() >= 50_000));
+                reads.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        started.wait();
+        for n in 0..20 {
+            marker(
+                dir.path(),
+                "accepted.marker",
+                "run",
+                &format!("{n}{}", "later".repeat(10_000)),
+            );
+        }
+        done.store(true, Ordering::SeqCst);
+    });
+    assert!(reads.load(Ordering::SeqCst) > 0);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
 fn marker_matches(value: &Value, run: &str, challenge: &str) -> bool {
     value["run_id"] == run && value["challenge"] == challenge
 }
@@ -228,14 +304,13 @@ async fn owned_native_consume_sender_reconnect_qa() {
     let until = tokio::time::Instant::now() + Duration::from_secs(120);
     loop {
         core.handle_native_fixture(&delivery, &registration).await;
-        if core
-            .native_settlement_reservation(&registration, &delivery.id)
-            .is_some_and(|row| row.confirmed)
-        {
+        let reservation = core.native_settlement_reservation(&registration, &delivery.id);
+        if acceptance_checkpoint(
+            core.store.read(|store| store.was_handled(&delivery.id)),
+            reservation.as_ref(),
+        ) {
             break;
         }
-        assert!(!core.store.read(|store| store.was_handled(&delivery.id)),
-            "delivery settled without native receipt reservation; inspect capability/admission diagnostics");
         assert!(
             tokio::time::Instant::now() < until,
             "native injection did not reach canonical acceptance"
