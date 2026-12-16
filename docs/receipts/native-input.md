@@ -76,7 +76,8 @@ for a deliberately new scenario after recording the prior outcome.
 Then run the ignored test through the machine's heavy-work queue:
 
 ```sh
-~/.local/bin/aw-heavy -- env RECEIPTS_OWNED_NATIVE_QA=yes \
+~/.local/bin/aw-heavy -- env -u CODEX_THREAD_ID -u CODEX_TOOL_CALL_ID \
+  -u CODEX_TURN_ID RECEIPTS_OWNED_NATIVE_QA=yes \
   RECEIPTS_NATIVE_QA_DIR="$qa_dir" \
   cargo test --manifest-path crates/relay-node/Cargo.toml --lib \
   --no-default-features --locked owned_native_consume_sender_reconnect_qa \
