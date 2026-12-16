@@ -3664,6 +3664,32 @@ async fn a_node_scoped_key_confirms_a_thread_replys_address_through_control() {
 }
 
 #[tokio::test]
+async fn a_shared_threads_reply_is_never_confirmed_at_an_exact_address() {
+    // Others read a channel thread, and no pair check runs for one: the
+    // address is not looked up, and nothing reaches the thread.
+    let h = Harness::start().await;
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    let alice = h.fake.seed_agent("alice", "agent", json!({}));
+    let lookups = h.fake.calls("GET", "/v1/agents/alice").len();
+    record_thread_reply_parent(&h, "m_thread", ("alice", &alice.id), "ch_team");
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"address": alice.address, "text": "x", "reply_to": "m_thread"})
+            )
+            .await
+        ),
+        (409, "reply_target_unverified".into())
+    );
+    assert_eq!(h.fake.calls("GET", "/v1/agents/alice").len(), lookups);
+    assert_eq!(reply_effects(&h, "m_thread"), (0, 0, 0));
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_name_taken_by_another_agent_never_confirms_a_thread_replys_address() {
     // The name and address are the ones recorded, the immutable id is not.
     let h = Harness::start().await;

@@ -849,7 +849,7 @@ impl ReplyRoute {
     }
 
     /// The DM conversation channel, when the parent is in one.
-    fn dm_channel(&self) -> Option<&str> {
+    pub(crate) fn dm_channel(&self) -> Option<&str> {
         self.channel_id
             .as_deref()
             .filter(|c| c.starts_with(crate::relay::spawn::drive::ONE_TO_ONE_DM_CHANNEL))

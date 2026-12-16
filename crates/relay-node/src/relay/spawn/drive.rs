@@ -825,7 +825,8 @@ impl Core {
     /// only while that agent still has the recorded immutable id. Anything
     /// else (no id, another agent under the name, no answer) leaves the route
     /// as it was, and the send refused. It confirms an address only: whether
-    /// the conversation is private is still checked afterwards.
+    /// the conversation is private is still checked afterwards, so a parent
+    /// in a shared thread, which has no such check, is left as it was too.
     pub(crate) async fn with_confirmed_address(
         &self,
         registration: &Registration,
@@ -836,6 +837,9 @@ impl Core {
         let crate::relay::links::Endpoint::Address(_) = endpoint else {
             return route;
         };
+        if route.dm_channel().is_none() {
+            return route;
+        }
         let (None, Some(id), Some(name), Some(key)) = (
             &route.peer_address,
             &route.peer_id,
@@ -987,11 +991,7 @@ impl Core {
         // A requester another prompt just found and saved, though the
         // caller's copy predates it.
         let mut current = registration.clone();
-        if let Some(spawn) = current
-            .spawn
-            .as_mut()
-            .filter(|spawn| spawn.requester.is_none())
-        {
+        if let Some(spawn) = current.spawn.as_mut().filter(|spawn| spawn.requester.is_none()) {
             let saved = self.store.read(|store| {
                 store
                     .registrations
@@ -1055,9 +1055,7 @@ impl Core {
             if lookup.none_recorded {
                 return Some(current);
             }
-            lookup
-                .waiting
-                .retain(|_, first| first.elapsed() < PLAN_KEPT);
+            lookup.waiting.retain(|_, first| first.elapsed() < PLAN_KEPT);
             lookup.waiting.entry(reference.to_string()).or_insert(now);
             if lookup
                 .last

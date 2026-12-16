@@ -925,6 +925,8 @@ agents into its session (through the `Injector`) and settles it:
   still has the recorded id (`Core::with_confirmed_address`). Otherwise the
   send is refused `reply_target_unverified`. That the conversation is private
   to the two is checked afterwards, as for any named reply to a direct message.
+  A parent in a channel thread is never looked up: others read that thread, so
+  it is answered with `thread_id`.
 - One name per session. A rename (or `POST /register` with a new name from a
   registered session) records the new name as `alias` in the registration,
   with its own Relaycast agent id and token, and makes it the session's only

@@ -94,9 +94,8 @@ pub(super) fn restorable(
         harness: codex::ID.name().into(),
         approval_profile: profile.map(|(profile, _)| profile),
         approval_profile_defaulted: profile.is_some_and(|(_, defaulted)| defaulted),
-        codex_full_access: profile.is_some_and(|(profile, _)| {
-            profile == crate::relay::spawn::wire::ApprovalProfile::FullAccess
-        }),
+        codex_full_access: profile
+            .is_some_and(|(profile, _)| profile == crate::relay::spawn::wire::ApprovalProfile::FullAccess),
         requester: None,
         launcher: None,
         process: None,

@@ -642,10 +642,7 @@ impl Core {
             ),
         );
         self.request_drain(&request.name);
-        Ok(completions::spawned_output(
-            &registration,
-            self.spawner_answers(),
-        ))
+        Ok(completions::spawned_output(&registration, self.spawner_answers()))
     }
 }
 
