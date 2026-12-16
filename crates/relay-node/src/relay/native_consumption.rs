@@ -619,24 +619,33 @@ impl Core {
     }
 
     async fn observe_pending_inputs(&self) {
-        let rows = self
-            .store
-            .read(|store| store.native_reads.clone().unwrap_or_default());
-        let rows: Vec<_> = rows
-            .into_iter()
-            .filter(|row| {
-                !row.conflicted && row.consumption.is_none() && row.binding.input_text.is_some()
-            })
-            .collect();
-        if rows.is_empty() {
-            return;
-        }
-        let start = self
-            .native_input_cursor
-            .fetch_add(8, std::sync::atomic::Ordering::Relaxed)
-            % rows.len();
-        let batch = rows.len().min(8);
-        for row in rows.iter().cycle().skip(start).take(batch).cloned() {
+        let rows = self.store.read(|store| {
+            let eligible: Vec<_> = store
+                .native_reads
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .filter(|row| {
+                    !row.conflicted && row.consumption.is_none() && row.binding.input_text.is_some()
+                })
+                .collect();
+            if eligible.is_empty() {
+                return Vec::new();
+            }
+            let start = self
+                .native_input_cursor
+                .fetch_add(8, std::sync::atomic::Ordering::Relaxed)
+                % eligible.len();
+            let count = eligible.len().min(8);
+            eligible
+                .into_iter()
+                .cycle()
+                .skip(start)
+                .take(count)
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        for row in rows {
             if self.stopping() {
                 return;
             }
