@@ -47,7 +47,7 @@ pub const DESCRIPTOR: Descriptor = Descriptor {
     id: ID,
     label: "Claude",
     full_access: Some(FullAccess {
-        detail: "Spawned Claude runs with --dangerously-skip-permissions. Off lets it edit files; anything else that would ask can be answered remotely.",
+        detail: "Spawned Claude runs with --dangerously-skip-permissions. Off lets it edit files; anything else that would ask goes to the agent that spawned it, or to you if that agent cannot answer it.",
         default: true,
     }),
     billing: true,
@@ -182,8 +182,7 @@ impl ClaudeAdapter {
     }
 
     fn log_state(&self, session_id: &str) -> Option<WorkState> {
-        let tail = read_tail(&channel::log_path(&self.logs, session_id), LOG_TAIL)?;
-        log_state(&tail)
+        session_log_state(&self.logs, session_id)
     }
 
     /// A native turn into a spawned Claude's own input, once it is idle.
@@ -197,27 +196,7 @@ impl ClaudeAdapter {
         message: &Message,
         admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> InjectOutcome {
-        if !channel::reading(&self.logs, session) {
-            return InjectOutcome::Waiting("Claude is not running".into());
-        }
-        if requests::waiting(session) {
-            return InjectOutcome::WaitingForTurn(
-                "Claude is waiting for an answer to its request".into(),
-            );
-        }
-        if channel::starting(&self.logs, session)
-            || self.log_state(session) != Some(WorkState::Idle)
-        {
-            return InjectOutcome::WaitingForTurn("Claude is finishing its current turn".into());
-        }
-        match channel::submit_checked(&self.logs, session, message.text, message.message_id, admit)
-        {
-            Ok(()) => InjectOutcome::Delivered,
-            Err(SendError::Admission(outcome)) => outcome,
-            Err(SendError::Closed) => InjectOutcome::Waiting("Claude is not running".into()),
-            Err(SendError::NotWritten(reason)) => InjectOutcome::Retry(reason),
-            Err(SendError::Partial(reason)) => InjectOutcome::InDoubt(reason),
-        }
+        deliver_native_checked(&self.logs, session, message.text, message.message_id, admit)
     }
 
     fn observe_one(&self, agent: &Watched) -> Observation {
@@ -570,6 +549,53 @@ fn event_state(event: &Value) -> Option<WorkState> {
         | "control_response"
         | "control_cancel_request" => None,
         _ => Some(WorkState::Working),
+    }
+}
+
+/// Current turn state from `session_id`'s stream-json output log.
+fn session_log_state(logs: &Path, session_id: &str) -> Option<WorkState> {
+    let tail = read_tail(&channel::log_path(logs, session_id), LOG_TAIL)?;
+    log_state(&tail)
+}
+
+/// Writes a native user turn into a spawned Claude's stream-json stdin FIFO
+/// once it is idle.
+pub(crate) fn deliver_native(
+    logs: &Path,
+    session: &str,
+    text: &str,
+    message_id: &str,
+) -> InjectOutcome {
+    deliver_native_checked(logs, session, text, message_id, &|| true)
+}
+
+/// Writes a native user turn into a spawned Claude's stream-json stdin FIFO
+/// once it is idle, checking `admit` immediately before writing.
+pub(crate) fn deliver_native_checked(
+    logs: &Path,
+    session: &str,
+    text: &str,
+    message_id: &str,
+    admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+) -> InjectOutcome {
+    if !channel::reading(logs, session) {
+        return InjectOutcome::Waiting("Claude is not running".into());
+    }
+    if requests::waiting(session) {
+        return InjectOutcome::WaitingForTurn(
+            "Claude is waiting for an answer to its request".into(),
+        );
+    }
+    if channel::starting(logs, session) || session_log_state(logs, session) != Some(WorkState::Idle)
+    {
+        return InjectOutcome::WaitingForTurn("Claude is finishing its current turn".into());
+    }
+    match channel::submit_checked(logs, session, text, message_id, admit) {
+        Ok(()) => InjectOutcome::Delivered,
+        Err(SendError::Admission(outcome)) => outcome,
+        Err(SendError::Closed) => InjectOutcome::Waiting("Claude is not running".into()),
+        Err(SendError::NotWritten(reason)) => InjectOutcome::Retry(reason),
+        Err(SendError::Partial(reason)) => InjectOutcome::InDoubt(reason),
     }
 }
 

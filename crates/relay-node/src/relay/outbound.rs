@@ -60,6 +60,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub mod channels;
 mod connect_send;
 mod delegation;
+pub(crate) use delegation::identity as delegation_identity;
 pub(crate) mod fetch;
 mod hints;
 mod hooks;
@@ -514,7 +515,34 @@ impl Outbound {
             ("POST", "/delegation/redeem") => {
                 self.redeem_delegation_route(pid, uid, &request.query).await
             }
+            ("POST", "/end") => {
+                // Keep the session proved by the kernel lookup. A second
+                // caller lookup could lose attribution and serve as person.
+                let (session, _, _) = self.authorize(pid, uid).await?;
+                self.admit(&session.target.key())?;
+                let fields = payload(request, Purpose::Json)?;
+                let raw = Value::Object(fields);
+                let approved_id = crate::relay::person_guard::redeem_agent_end_for_session(
+                    &self.core, &session, &raw,
+                )
+                .await
+                .map_err(|error| OutboundError::new(403, "end_refused", error.message))?;
+                let name = raw["name"].as_str().ok_or_else(|| {
+                    OutboundError::new(400, "invalid_end", "Name the agent to end.")
+                })?;
+                crate::relay::usage::action(
+                    &self.core,
+                    crate::relay::usage::UsageEvent::started(
+                        crate::relay::usage::UsageOperation::AgentUnregister,
+                    ),
+                    self.core.end_spawned_agent_if_id(name, Some(&approved_id)),
+                )
+                .await
+                .map_err(|error| OutboundError::new(403, "end_refused", error.message))?;
+                Ok(json!({}))
+            }
             ("POST", "/register") => self.register_route(pid, uid, request).await,
+            ("POST", "/relink") => self.relink(pid, uid, request).await,
             ("POST", "/channels") => self.create_channel_route(pid, uid, request).await,
             ("POST" | "DELETE", "/channels/subscribe") => {
                 self.channel_subscription(pid, uid, request).await
@@ -1334,6 +1362,10 @@ impl Outbound {
             (Some((_, route)), Some(endpoint)) => {
                 use crate::relay::store::ReplyBinding;
                 let refuse = |code: &str, why: &str| Err(OutboundError::new(409, code, why));
+                let route = &self
+                    .core
+                    .with_confirmed_address(&registration, route, endpoint)
+                    .await;
                 let verified_direct = match route.binding(endpoint) {
                     ReplyBinding::Mismatched => {
                         return refuse(
@@ -1351,6 +1383,12 @@ impl Outbound {
                         return refuse(
                             "reply_target_unverified",
                             "The requested recipient cannot be confirmed as this reply parent's only other participant. Reply with the sender's name in a direct conversation, or send a new message without \"reply_to\".",
+                        )
+                    }
+                    ReplyBinding::SharedThread => {
+                        return refuse(
+                            "reply_target_not_direct",
+                            "That reply parent is in a channel thread others read, so the reply would not go only to that address. Answer in the thread with \"channel\" and \"thread_id\" or the sender's name, or send a new message without \"reply_to\".",
                         )
                     }
                     ReplyBinding::Thread => false,
@@ -1769,6 +1807,38 @@ impl Outbound {
             "address": registered.address,
             "session_id": session.target.id,
             "direct_delivery": self.setup.session_delivers_directly(session.target.kind),
+            "already_registered": registered.already_registered,
+        }))
+    }
+
+    async fn relink(&self, pid: i32, uid: u32, request: &Request) -> Result<Value, OutboundError> {
+        let workspace = match request.query.as_slice() {
+            [(key, value)] if key == "workspace" => {
+                crate::relay::cloud_login::valid_workspace_id(value)
+            }
+            _ => None,
+        }
+        .ok_or_else(|| {
+            OutboundError::new(
+                400,
+                "invalid_workspace",
+                "Relink requires the intended Cloud workspace UUID.",
+            )
+        })?;
+        let session = self.identify(pid, uid).await?;
+        if !is_supported_kind(session.target.kind) || !self.core.allows_self_registration() {
+            return Err(OutboundError::new(403, "not_allowed", "This chat cannot register itself on Agent Relay. Check its Desktop integration and self-registration setting."));
+        }
+        self.admit(&session.target.key())?;
+        let registered = self
+            .core
+            .relink_session(&session, &workspace)
+            .await
+            .map_err(|error| OutboundError::from_rpc(&error, "relink_failed"))?;
+        Ok(json!({
+            "name": registered.name,
+            "address": registered.address,
+            "workspace_id": workspace,
             "already_registered": registered.already_registered,
         }))
     }

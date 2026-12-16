@@ -289,6 +289,7 @@ mod sandbox_rule_reach_tests {
                 ],
             ),
             "agents" => (&[("GET", "/agents")], &[]),
+            "end" => (&[("POST", "/end")], &[]),
             "whoami" => (&[("GET", "/whoami")], &[]),
             "register" => (&[("POST", "/register")], &[]),
             "read" => (
@@ -487,6 +488,9 @@ mod sandbox_rule_reach_tests {
                 ]);
                 suffixes.push(vec!["0123456789ab", "--path", other_route]);
                 suffixes.push(vec!["--to", other_route, "--body", "x"]);
+            }
+            if pattern[1] == "end" {
+                suffixes.push(vec!["other-agent", "--approval-ref", "apv_7Q2abcdEF"]);
             }
             let mut ran = 0;
             for suffix in &suffixes {
