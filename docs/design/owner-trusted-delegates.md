@@ -1084,15 +1084,26 @@ characters, no `*`). A `prompt_approval` target is
 `owner/repo#N:<op>` (§5.1), so it covers operations on an existing PR only.
 A `push` target in an approval is `owner/repo:<branch>@<sha40>` (push that
 commit to that branch) or `owner/repo:pr-open:<head>[-><base>]` (open a PR,
-which has no number yet). The branch pushed, and a PR's head, never has a
-shared name such as `main`, `trunk` or `release/*`; a PR's base may. At redeem
-the delegation service also refuses to push a repository's live default branch
-or a protected one. Neither step
+which has no number yet). A `push` grant is `owner/repo` or `owner/*`, and
+covers both forms, for any allowed branch, in the repositories it names; no
+other grant form is valid. The branch pushed, and a PR's head, never has a
+shared name, compared without case: `main`, `master`, `trunk`, `dev`,
+`develop`, `development`, `production`, `prod`, `live`, `staging`, `stage`,
+`stable`, `next`, `canary`, `alpha`, `beta`, `preview`, `release`, `deploy`,
+`gh-pages`, or anything under `release/`, `releases/`, `deploy/`,
+`trunk-train/` or `gh-readonly-queue/`. A PR's base may. No branch may hold
+`->`, start with `refs/`, `heads/`, `remotes/` or `tags/`, or hold a character
+the delegate line cannot show exactly (`]`, or an invisible one). Any other
+valid Git branch name is allowed, but at redeem the delegation service also
+refuses to push a repository's live default branch or a protected one, and
+refuses when it cannot read which those are. The delegation service enforces
+these rules; the SDK checks the target's shape only. Neither step
 needs a delegated approval by default; the class is for an agent whose harness
 or owner asks for one. A target is a string of at most 256 characters, and
 `*` is a wildcard for one path segment or a whole segment of `owner/repo`,
 `service:env` and similar targets. `owner/*` covers `owner/x` and `owner/x#12`.
-An exact target covers only itself plus, for `owner/repo`, `owner/repo#N`.
+An exact target covers only itself plus, for `owner/repo`, `owner/repo#N`
+and, for `push`, the repository's `push` targets.
 Always `single_use` (per action, §5.1): `release`, `deploy` (every
 environment), `secret_change`, `destructive`, `spend`, `config_change`. No class needs Tier O by default (§15, items A, B and G). An org can still require it for any class with
 `require_tier_o`.
