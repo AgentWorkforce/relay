@@ -517,6 +517,10 @@ pub struct ArchivedSession {
 /// A Relaycast leftover whose removal failed, retried until it is gone.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PendingCleanup {
+    /// A rollback may remove only this exact remote agent, never a later
+    /// registration that reuses its name. Absent on legacy name cleanups.
+    #[serde(rename = "agentID", default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     pub kind: CleanupKind,
     pub name: String,
     #[serde(rename = "baseURL")]
@@ -1382,7 +1386,22 @@ impl Store {
 
     /// Adds `registration`, replacing only the same session's earlier one.
     /// Refused (false) when another session holds the name.
-    pub fn add(&mut self, mut registration: Registration, token: Secret) -> bool {
+    pub fn add(&mut self, registration: Registration, token: Secret) -> bool {
+        self.add_registration(registration, token, true)
+    }
+
+    /// The old aliases belong to a displaced relay. Let their presence expire
+    /// without sending any cleanup to that relay.
+    pub(super) fn add_relinked(&mut self, registration: Registration, token: Secret) -> bool {
+        self.add_registration(registration, token, false)
+    }
+
+    fn add_registration(
+        &mut self,
+        mut registration: Registration,
+        token: Secret,
+        clean_aliases: bool,
+    ) -> bool {
         if self
             .name_holder(&registration.name, &registration.target)
             .is_some()
@@ -1424,7 +1443,9 @@ impl Store {
         for name in &replaced {
             self.tokens.remove(name);
         }
-        self.queue_replaced_aliases(&registration);
+        if clean_aliases {
+            self.queue_replaced_aliases(&registration);
+        }
         self.registrations
             .retain(|r| r.target != registration.target);
         self.forget_activation_blocker(&registration.target.key());

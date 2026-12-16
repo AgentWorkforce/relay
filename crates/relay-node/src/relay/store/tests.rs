@@ -667,6 +667,7 @@ fn another_sessions_name_is_never_displaced() {
 fn pending_cleanups_are_recorded_once() {
     let mut store = Store::default();
     let cleanup = PendingCleanup {
+        agent_id: None,
         kind: CleanupKind::Channel,
         name: "agent-events-1".into(),
         base_url: DEFAULT_BASE_URL.into(),
@@ -675,12 +676,36 @@ fn pending_cleanups_are_recorded_once() {
     store.add_pending_cleanup(cleanup.clone());
     store.add_pending_cleanup(cleanup);
     store.add_pending_cleanup(PendingCleanup {
+        agent_id: None,
         kind: CleanupKind::Agent,
         name: "old-name".into(),
         base_url: DEFAULT_BASE_URL.into(),
         workspace_key: token("rk_live_k"),
     });
     assert_eq!(store.pending_cleanups.unwrap().len(), 2);
+}
+
+#[test]
+fn relink_cleanup_identity_survives_serialization() {
+    let cleanup = PendingCleanup {
+        agent_id: Some("created-by-relink".into()),
+        kind: CleanupKind::Agent,
+        name: "reused-name".into(),
+        base_url: DEFAULT_BASE_URL.into(),
+        workspace_key: token("rk_live_k"),
+    };
+    let mut json = serde_json::to_value(&cleanup).unwrap();
+    assert_eq!(
+        serde_json::from_value::<PendingCleanup>(json.clone()).unwrap(),
+        cleanup
+    );
+    json.as_object_mut().unwrap().remove("agentID");
+    assert_eq!(
+        serde_json::from_value::<PendingCleanup>(json)
+            .unwrap()
+            .agent_id,
+        None
+    );
 }
 
 // testSelfRegistrationMarkerAndOptOutRoundTrip,
@@ -1421,6 +1446,7 @@ fn a_merge_never_queues_a_kept_agent_for_removal() {
     let mut theirs = base.clone();
     for name in ["agent", "old-name"] {
         theirs.add_pending_cleanup(PendingCleanup {
+            agent_id: None,
             kind: CleanupKind::Agent,
             name: name.into(),
             base_url: DEFAULT_BASE_URL.into(),
@@ -2394,12 +2420,14 @@ fn rotate_workspace_key_rewrites_saved_copies_for_the_origin() {
     other_key.workspace_key = Some(Secret::new("rk_live_elsewhere"));
     store.registrations = vec![rotated, other_origin, other_key];
     store.add_pending_cleanup(PendingCleanup {
+        agent_id: None,
         kind: CleanupKind::Agent,
         name: "stale".into(),
         base_url: DEFAULT_BASE_URL.into(),
         workspace_key: Secret::new("rk_live_old"),
     });
     store.add_pending_cleanup(PendingCleanup {
+        agent_id: None,
         kind: CleanupKind::Channel,
         name: "untouched".into(),
         base_url: DEFAULT_BASE_URL.into(),

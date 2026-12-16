@@ -1539,6 +1539,16 @@ fn route(
                 "status": "online", "persona": null, "metadata": agent.metadata}),
             )
         }
+        ("POST", ["v1", "agents", "release-exact"]) if workspace_key => {
+            let name = body["name"].as_str().unwrap_or_default();
+            let expected = body["expected_agent_id"].as_str().unwrap_or_default();
+            if world.agents.get(name).is_some_and(|agent| agent.id != expected) {
+                return error(409, "agent_identity_mismatch");
+            }
+            world.agents.remove(name);
+            ok(json!({ "invocation_id": format!("release-{expected}"), "action_name": "release",
+                "status": "completed", "input": body, "created_at": CREATED_AT }))
+        }
         ("DELETE", ["v1", "agents", name]) if workspace_key => {
             if world.undeletable.iter().any(|n| n == name) {
                 return error(503, "unavailable");

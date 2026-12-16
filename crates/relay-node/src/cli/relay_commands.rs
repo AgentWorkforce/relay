@@ -212,6 +212,14 @@ pub enum RelayCommands {
         #[arg(long, value_parser = ["agent-relay-sessions", "none"])]
         mcp: Option<String>,
     },
+    /// Repair the calling chat's Desktop registration after a workspace or site move.
+    Relink {
+        #[command(flatten)]
+        target: SessionSocket,
+        /// The Cloud workspace UUID this computer is already signed in to.
+        #[arg(long)]
+        workspace: String,
+    },
     /// Fetch an attachment the calling session was sent but did not get in
     /// time (`POST /attachments/fetch`).
     FetchAttachment {
@@ -555,6 +563,13 @@ pub fn session_command(
         RelayCommands::Whoami { target } => {
             (SocketTarget::Default(target), SessionCommand::Whoami, None)
         }
+        RelayCommands::Relink { target, workspace } => (
+            SocketTarget::Default(target),
+            SessionCommand::Relink {
+                workspace: workspace.clone(),
+            },
+            None,
+        ),
         RelayCommands::Webhook { socket, revoke } => (
             SocketTarget::Given(socket),
             SessionCommand::Webhook { revoke: *revoke },
@@ -641,6 +656,7 @@ pub fn run(command: RelayCommands) -> Result<()> {
         | RelayCommands::Agents { .. }
         | RelayCommands::End { .. }
         | RelayCommands::Whoami { .. }
+        | RelayCommands::Relink { .. }
         | RelayCommands::Webhook { .. }
         | RelayCommands::Register { .. }
         | RelayCommands::SubscribeChannel { .. }
