@@ -1,0 +1,28 @@
+name: Linux unsigned check
+on:
+  push:
+    branches: [ci/linuyc-unsigned-1216]
+permissions: {}
+jobs:
+  check:
+    runs-on: linuyc-relay-core
+    timeout-minutes: 35
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_BUILD_JOBS: '6'
+      AGENT_RELAY_TELEMETRY_DISABLED: '1'
+    steps:
+      - name: Fetch and verify the public main commit without credentials
+        run: |
+          set -euo pipefail
+          test "$(uname -sm)" = "Linux x86_64"
+          test ! -e "$HOME/.previous-job"
+          touch "$HOME/.previous-job"
+          git init -q .
+          git fetch --no-tags --depth=1 https://github.com/AgentWorkforce/relay.git refs/heads/main
+          git checkout --detach FETCH_HEAD
+          git rev-parse HEAD
+      - name: Compile the Linux relay node
+        working-directory: crates/relay-node
+        run: cargo build --locked
