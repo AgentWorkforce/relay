@@ -1197,6 +1197,12 @@ async fn native_consumption_journal_write_failure_retains_handover_and_restart_i
     delivery.sender = None;
     delivery.sender_id = None;
     *native.allowed_peer.lock().unwrap() = Some(delivery.message_id.clone());
+    let original_store = crate::relay::inject::InputStore::Codex {
+        home: home.path().join("original-worker"),
+        sqlite_home: home.path().join("original-sqlite"),
+    };
+    *native.input_store_snapshot.lock().unwrap() = Some(original_store.clone());
+    *native.required_input_store.lock().unwrap() = Some(original_store.clone());
     let root = core.config.app_data_dir.join("native-input-recovery");
     *native.peer_journal_fault.lock().unwrap() = Some(root.clone());
     *native.peer_save_fault.lock().unwrap() = Some(
@@ -1215,6 +1221,11 @@ async fn native_consumption_journal_write_failure_retains_handover_and_restart_i
         original["handover_confirmed"], false,
         "publication after Delivered must fail in this fixture"
     );
+    assert_eq!(
+        original["binding"]["input_store"],
+        serde_json::to_value(&original_store).unwrap(),
+        "the correct original store must already be durable before the handover"
+    );
     assert_eq!(core.native_unsaved_inputs.lock().unwrap().len(), 1);
     core.handle_native_fixture(&delivery, &registration).await;
     assert_eq!(native.peer_attempts.load(Ordering::SeqCst), 1);
@@ -1224,6 +1235,11 @@ async fn native_consumption_journal_write_failure_retains_handover_and_restart_i
     drop(core);
     crate::platform::fs::set_mode(&root, 0o700).unwrap();
     drop(native.store_block.lock().unwrap().take());
+    *native.input_store_snapshot.lock().unwrap() = Some(crate::relay::inject::InputStore::Codex {
+        home: home.path().join("replacement-worker"),
+        sqlite_home: home.path().join("replacement-sqlite"),
+    });
+
     let (restarted, _) = Core::with_plugins(
         config(home.path()),
         Plugins {
@@ -1257,6 +1273,16 @@ async fn native_consumption_journal_write_failure_retains_handover_and_restart_i
         .native_settlement_reservation(&restored, &id)
         .unwrap();
     assert!(acceptance.confirmed);
+    assert_eq!(
+        restarted
+            .store
+            .read(|store| store.native_reads.as_ref().unwrap()[0]
+                .binding
+                .input_store
+                .clone()),
+        Some(original_store)
+    );
+
     assert_eq!(
         serde_json::to_value(&acceptance.acceptance).unwrap(),
         original["attempt"]["acceptance"]

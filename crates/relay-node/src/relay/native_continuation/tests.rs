@@ -130,6 +130,7 @@ struct Native {
     handoff_probes: std::sync::atomic::AtomicUsize,
     input_turn: Mutex<Option<String>>,
     input_store_snapshot: Mutex<Option<crate::relay::inject::InputStore>>,
+    required_input_store: Mutex<Option<crate::relay::inject::InputStore>>,
     busy_save_fault: Mutex<Option<std::path::PathBuf>>,
     store_block: Mutex<Option<BlockFixtureStore>>,
     reserved: AtomicBool,
@@ -178,6 +179,24 @@ impl Injector for Native {
             return None;
         }
         self.input_turn.lock().unwrap().clone()
+    }
+    fn consumed_input_in_store(
+        &self,
+        target: &Target,
+        message: &str,
+        text: &str,
+        store: Option<&crate::relay::inject::InputStore>,
+    ) -> Option<String> {
+        if self
+            .required_input_store
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|expected| Some(expected) != store)
+        {
+            return None;
+        }
+        self.consumed_input(target, message, text)
     }
     fn final_answer(&self, _: &Target, _: &str) -> Option<String> {
         None
