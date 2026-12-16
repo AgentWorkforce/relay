@@ -925,8 +925,14 @@ agents into its session (through the `Injector`) and settles it:
   still has the recorded id (`Core::with_confirmed_address`). Otherwise the
   send is refused `reply_target_unverified`. That the conversation is private
   to the two is checked afterwards, as for any named reply to a direct message.
-  A parent in a channel thread is never looked up: others read that thread, so
-  it is answered with `thread_id`.
+  A parent in a channel thread is never looked up, and is refused at an exact
+  address even when the event or queue entry carried one
+  (`reply_target_not_direct`): others read that thread, so it is answered with
+  `thread_id` or by the sender's name, as its reply command says.
+- A kept message has the core's own owner or leader line in the wording earlier
+  cores wrote (`policy::as_worded_before`), and `read` shows it in today's. A
+  core rolled back to recognizes only the old wording, and takes the line out
+  when it cannot prove it.
 - One name per session. A rename (or `POST /register` with a new name from a
   registered session) records the new name as `alias` in the registration,
   with its own Relaycast agent id and token, and makes it the session's only

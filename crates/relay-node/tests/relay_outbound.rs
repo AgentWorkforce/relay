@@ -3685,6 +3685,25 @@ async fn a_shared_threads_reply_is_never_confirmed_at_an_exact_address() {
         (409, "reply_target_unverified".into())
     );
     assert_eq!(h.fake.calls("GET", "/v1/agents/alice").len(), lookups);
+    // Relaycast's event can carry the address itself: refused all the same.
+    h.core
+        .store
+        .update(|store| {
+            store.reply_routes.as_mut().unwrap()[0].peer_address = Some(alice.address.clone())
+        })
+        .unwrap();
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/send",
+                json!({"address": alice.address, "text": "x", "reply_to": "m_thread"})
+            )
+            .await
+        ),
+        (409, "reply_target_not_direct".into())
+    );
     assert_eq!(reply_effects(&h, "m_thread"), (0, 0, 0));
     h.stop().await;
 }

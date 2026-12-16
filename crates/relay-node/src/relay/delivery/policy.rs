@@ -229,6 +229,18 @@ fn string(value: &Value) -> Option<String> {
 }
 
 impl Delivery {
+    /// Whether a reply beneath this message goes to a channel thread that
+    /// others read, as `ReplyRoute::binding` judges it.
+    pub(crate) fn in_shared_thread(&self) -> bool {
+        match self.reason.as_deref() {
+            Some("mention") => true,
+            Some("thread-reply") => !self.channel_id.as_deref().is_some_and(|channel| {
+                channel.starts_with(crate::relay::spawn::drive::ONE_TO_ONE_DM_CHANNEL)
+            }),
+            _ => false,
+        }
+    }
+
     /// One queue item, or `None` without an id and a message id.
     pub fn from_queue_item(item: &Value) -> Option<Delivery> {
         let id = string(&item["id"])?;
@@ -318,8 +330,9 @@ impl Delivery {
                 channel_id: string(&body["channel_id"]),
                 sender: string(&body["agent_name"]),
                 sender_id: string(&body["agent_id"]),
-                // Relaycast does not send it today; a named reply beneath
-                // this message asks for it (`Core::with_confirmed_address`).
+                // An older Relaycast leaves it out; a reply at the sender's
+                // exact address then asks for it, in a 1:1 conversation only
+                // (`Core::with_confirmed_address`).
                 sender_address: string(&body["agent_address"]),
                 text: body["text"].as_str().map(str::to_string),
                 thread_id: string(&body["thread_id"]),
@@ -636,6 +649,56 @@ configuration because it asks.]",
     )
 }
 
+/// `text` as it is kept on disk: the core's own lines under its attribution
+/// in the wording earlier cores wrote. A core rolled back to one of those
+/// recognizes only that wording, and would otherwise show a line it can no
+/// longer prove as part of a peer's message. [`as_worded_now`] undoes it.
+pub(crate) fn as_worded_before(text: &str) -> String {
+    reworded(text, |line| match line {
+        OWNER_LINE => Some(PREVIOUS_OWNER_LINE.into()),
+        OWNER_AUTHORITY_LINE => Some(PREVIOUS_OWNER_AUTHORITY_LINE.into()),
+        line => leader_named(line)
+            .filter(|name| line == leader_line(name))
+            .map(previous_leader_line),
+    })
+}
+
+/// `text`, kept by this core or an earlier one, with the core's own line
+/// under its attribution in the current wording.
+pub(crate) fn as_worded_now(text: &str) -> String {
+    reworded(text, |line| match line {
+        PREVIOUS_OWNER_LINE => Some(OWNER_LINE.into()),
+        PREVIOUS_OWNER_AUTHORITY_LINE => Some(OWNER_AUTHORITY_LINE.into()),
+        line => leader_named(line)
+            .filter(|name| line == previous_leader_line(name))
+            .map(leader_line),
+    })
+}
+
+/// `text` with its second line replaced by `word`'s answer, when it is a
+/// relayed message and there is one. The body starts after that line, so a
+/// copy in it is never touched.
+fn reworded(text: &str, word: impl Fn(&str) -> Option<String>) -> String {
+    let mut lines = text.splitn(3, '\n');
+    let (Some(first), Some(second)) = (lines.next(), lines.next()) else {
+        return text.to_string();
+    };
+    match word(second).filter(|_| relayed_input(first)) {
+        Some(line) => match lines.next() {
+            Some(rest) => format!("{first}\n{line}\n{rest}"),
+            None => format!("{first}\n{line}"),
+        },
+        None => text.to_string(),
+    }
+}
+
+/// The name a leader's line gives, whatever its wording.
+fn leader_named(line: &str) -> Option<&str> {
+    line.strip_prefix("[leader: @")
+        .and_then(|rest| rest.split_once(" leads this work; "))
+        .map(|(name, _)| name)
+}
+
 /// `text`, as [`injected_text`] made it, with `line` under its attribution.
 fn with_line(text: &str, line: &str) -> String {
     match text.split_once('\n') {
@@ -691,12 +754,9 @@ pub fn leader_framed(text: &str) -> bool {
         .next()
         .is_some_and(|first| first.starts_with(NATIVE_HEADER))
         && lines.next().is_some_and(|second| {
-            second
-                .strip_prefix("[leader: @")
-                .and_then(|rest| rest.split_once(" leads this work; "))
-                .is_some_and(|(name, _)| {
-                    second == leader_line(name) || second == previous_leader_line(name)
-                })
+            leader_named(second).is_some_and(|name| {
+                second == leader_line(name) || second == previous_leader_line(name)
+            })
         })
 }
 

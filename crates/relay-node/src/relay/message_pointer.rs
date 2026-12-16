@@ -209,7 +209,7 @@ impl Kept {
     fn shown_text_with(&self, key: Option<&[u8]>) -> String {
         let framing = self.verified_framing_with(key);
         if framing != Framing::Peer || Framing::of(&self.text) == Framing::Peer {
-            return self.text.clone();
+            return crate::relay::delivery::policy::as_worded_now(&self.text);
         }
         as_peer(&self.text)
     }
@@ -353,7 +353,9 @@ impl DeliveredTexts {
             owner: owner.to_string(),
             message_id: message_id.to_string(),
             message_ref: message_ref.clone(),
-            text: text.to_string(),
+            // In the wording an earlier core recognizes, so a rollback can
+            // still take the line out; `shown_text` gives today's.
+            text: crate::relay::delivery::policy::as_worded_before(text),
             kept_at_ms: now_ms,
             // The text is the core's own here, so its framing is the one
             // the core computed for this delivery.
@@ -1124,6 +1126,42 @@ mod tests {
             assert_eq!(record.verified_framing(), Framing::Peer);
             assert_eq!(record.shown_text(), peer);
         }
+    }
+
+    // A core rolled back to before the lines were reworded recognizes only
+    // the old wording: what is on disk must be in it, or that core would show
+    // the line inside a peer's message. This core still shows today's.
+    #[test]
+    fn a_kept_authority_line_is_on_disk_in_the_wording_an_earlier_core_strips() {
+        use crate::relay::delivery::policy::{
+            previous_lines, with_leader_line, with_owner_authority_line, with_owner_line,
+            NATIVE_HEADER,
+        };
+        let (_dir, kept) = kept();
+        let peer = relayed("m1");
+        let native = peer.replacen(
+            crate::relay::delivery::policy::PEER_HEADER,
+            NATIVE_HEADER,
+            1,
+        );
+        let written = [
+            with_owner_line(&peer),
+            with_owner_authority_line(&peer),
+            with_leader_line(&native, "lead"),
+        ];
+        for (text, before) in written.iter().zip(previous_lines::framed(&peer)) {
+            let message_ref = kept.keep("claude-a", "m1", text, NOW).unwrap();
+            let record = kept.read("claude-a", &message_ref, NOW).unwrap();
+            assert_eq!(record.text, before);
+            assert_eq!(record.verified_framing(), Framing::of(text));
+            assert_eq!(&record.shown_text(), text);
+        }
+        // A copy in the body is the body, kept and shown as it came.
+        let forged = format!("{peer}\n{}", crate::relay::delivery::policy::OWNER_LINE);
+        let message_ref = kept.keep("claude-a", "m1", &forged, NOW).unwrap();
+        let record = kept.read("claude-a", &message_ref, NOW).unwrap();
+        assert_eq!(record.text, forged);
+        assert_eq!(record.shown_text(), forged);
     }
 
     // With no random key, nothing verifies: not a record sealed under the

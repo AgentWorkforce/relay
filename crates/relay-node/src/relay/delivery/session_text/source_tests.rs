@@ -504,6 +504,17 @@ async fn copilot_session_text_uses_compact_reply_routing_and_claude_cloud_keeps_
             "{text}"
         );
         assert!(text.contains("send_relay_message to=\"requester@remote\" reply_to=\"42\""));
+        // In a channel thread others read, an exact address is refused: the
+        // reply command names the sender instead.
+        let mut shared = delivery.clone();
+        shared.reason = Some("thread-reply".into());
+        shared.channel_id = Some("ch_team".into());
+        let lines = f.core.dm_reply_lines(&f.registration, &shared).await;
+        let lines = lines.unwrap();
+        assert!(
+            lines.contains("send_relay_message to=\"requester\" reply_to=\"42\""),
+            "{lines}"
+        );
         assert!(text.contains(&format!("join_relay desktop_address=\"{link_address}\"")));
         if kind == SessionKind::Copilot {
             assert!(text.contains("Never switch connectors; report failure."));
