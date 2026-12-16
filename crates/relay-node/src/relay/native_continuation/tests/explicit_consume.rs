@@ -1528,3 +1528,35 @@ async fn native_consumption_pending_handoff_can_confirm_delivery_without_read_af
         .calls("POST", &format!("/v1/deliveries/{id}/ack"))
         .is_empty());
 }
+
+#[tokio::test]
+async fn native_consumption_unavailable_original_store_keeps_ordinary_delivery() {
+    let (_home, server, core, native, registration, mut delivery, _cloud) =
+        fixture_kind("codex").await;
+    server.set_native_settlement(true);
+    let (id, message) = server.send_dm("owner", "native", "untracked input source");
+    delivery.id = id.clone();
+    delivery.message_id = message;
+    delivery.sender = None;
+    delivery.sender_id = None;
+    *native.allowed_peer.lock().unwrap() = Some(delivery.message_id.clone());
+    *native.input_store_snapshot.lock().unwrap() =
+        Some(crate::relay::inject::InputStore::Unavailable);
+    core.handle_native_fixture(&delivery, &registration).await;
+    assert_eq!(native.peer_attempts.load(Ordering::SeqCst), 1);
+    assert!(core.store.read(|store| store.was_handled(&id)));
+    assert!(core
+        .native_settlement_reservation(&registration, &id)
+        .is_none());
+    assert_eq!(
+        server
+            .calls("POST", &format!("/v1/deliveries/{id}/ack"))
+            .len(),
+        1
+    );
+    for action in ["settle", "consume"] {
+        assert!(server
+            .calls("POST", &format!("/v1/deliveries/{id}/{action}"))
+            .is_empty());
+    }
+}

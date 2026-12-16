@@ -218,6 +218,17 @@ impl Core {
             tokio::task::spawn_blocking(move || injector.prepare_input_store(&target, &message))
                 .await
                 .unwrap_or(Some(crate::relay::inject::InputStore::Unavailable));
+        if matches!(
+            input_store,
+            Some(crate::relay::inject::InputStore::Unavailable)
+        ) {
+            self.plugins.injector.abandon_input_store_preparation(
+                &registration.target,
+                &delivery.message_id,
+                false,
+            );
+            return Ok(false);
+        }
         let reserve = || -> Result<bool, StoreError> {
             let root = journal_root(self);
             let lock = crate::platform::fs::open_private_lock(&root.join("journal.lock"))
