@@ -210,6 +210,12 @@ async fn owned_native_consume_sender_reconnect_qa() {
     assert!(registration.target.id == session && registration.base_url == origin);
     let http = sdk_gaps::http(origin, &token).unwrap();
     assert!(sdk_gaps::supports_delivery_settlement(&http).await.unwrap());
+    assert!(
+        core.input_observation_account(&registration)
+            .await
+            .is_some(),
+        "native receipt capability must be selected before any QA injection"
+    );
     let _flag = crate::relay::codex::compact::FLAG_LOCK.lock().unwrap();
     crate::relay::codex::compact::set_enabled(false);
     let delivery =

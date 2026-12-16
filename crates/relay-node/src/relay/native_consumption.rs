@@ -11,6 +11,13 @@ use std::collections::BTreeSet;
 
 const MAX_READS: usize = 1_000;
 
+#[cfg(test)]
+fn input_gate_note(reason: &str) {
+    if std::env::var("RECEIPTS_OWNED_NATIVE_QA").as_deref() == Ok("yes") {
+        eprintln!("native QA: input receipt gate: {reason}");
+    }
+}
+
 fn recipient_retirement_key(base: &str, recipient: &str, session: &str) -> String {
     // Names are reusable; recipient IDs are immutable within one origin.
     // A new origin or recipient ID is a distinct scope for the same session.
@@ -500,16 +507,29 @@ impl Core {
         if registration.target.kind != crate::relay::store::SessionKind::Codex
             || registration.spawn.is_some()
         {
+            #[cfg(test)]
+            input_gate_note("unsupported target or managed spawn");
             return None;
         }
-        let account = self.native_continuation_account()?;
-        let (current, token) = self
+        let Some(account) = self.native_continuation_account() else {
+            #[cfg(test)]
+            input_gate_note("no current account");
+            return None;
+        };
+        let credential = self
             .store
-            .read(|store| store.credential_for_agent_id(&registration.agent_id))
-            .filter(|(current, _)| current == registration)?;
+            .read(|store| store.credential_for_agent_id(&registration.agent_id));
+        let Some((current, token)) = credential.filter(|(current, _)| current == registration)
+        else {
+            #[cfg(test)]
+            input_gate_note("recipient credential missing or registration changed");
+            return None;
+        };
         let workspace = self.relaycast_registration_scope(&current, &token);
         let capability = workspace.operation("native-input-capability");
         if !self.relaycast_write_allowed(&workspace) || !self.relaycast_write_allowed(&capability) {
+            #[cfg(test)]
+            input_gate_note("workspace or capability backoff");
             return None;
         }
         let discovery = async {
@@ -518,6 +538,14 @@ impl Core {
         }
         .await;
         self.observe_relaycast_result(&capability, &discovery);
+        #[cfg(test)]
+        if !matches!(discovery, Ok(true)) {
+            input_gate_note("capability unavailable");
+        }
+        #[cfg(test)]
+        if !self.native_account_current(&account) {
+            input_gate_note("account changed during discovery");
+        }
         (matches!(discovery, Ok(true)) && self.native_account_current(&account)).then_some(account)
     }
 
