@@ -1,0 +1,208 @@
+//! Explicitly opted-in journey against an owned real Engine and native Codex.
+//! The QA account adapter supplies synthetic scope; injection and observation
+//! use the production LocalInjector, process table and provider rollout.
+use super::*;
+use crate::relay::{
+    cloud_session::{AgentOwner, CloudAccess, CloudError},
+    daemon::{Config, Plugins},
+    delivery::policy::Delivery,
+    local::{LocalConfig, LocalInjector},
+    paths::CorePaths,
+    process::SystemProcesses,
+    push::PushTiming,
+    store::CloudWorkspace,
+    workspace::Secret,
+};
+use futures_util::future::BoxFuture;
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+struct QaAccount(CloudAccount);
+impl CloudAccess for QaAccount {
+    fn account(&self) -> Option<CloudAccount> {
+        Some(self.0.clone())
+    }
+    fn agent_owner(&self) -> Option<AgentOwner> {
+        None
+    }
+    fn request(
+        &self,
+        _: &'static str,
+        _: String,
+        _: Option<Value>,
+    ) -> BoxFuture<'_, Result<Value, CloudError>> {
+        Box::pin(async { Err(CloudError::SignedOut) })
+    }
+}
+fn read(path: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).expect("owned QA fixture missing"))
+        .expect("invalid QA fixture")
+}
+fn word<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key].as_str().expect("missing QA fixture field")
+}
+fn marker(root: &Path, name: &str) {
+    std::fs::write(root.join(name), b"verified\n").unwrap();
+}
+async fn await_marker(root: &Path, name: &str) {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while !root.join(name).exists() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("owned sender operator did not reach checkpoint");
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly owned real Engine and disposable authenticated native operator"]
+async fn owned_native_consume_sender_reconnect_qa() {
+    assert!(std::env::var("RECEIPTS_OWNED_NATIVE_QA").as_deref() == Ok("yes"));
+    let root = PathBuf::from(
+        std::env::var("RECEIPTS_NATIVE_QA_DIR").expect("owned QA directory required"),
+    );
+    let engine = read(&root.join("engine.public.json"));
+    assert!(engine["loopback_only"] == true && engine["synthetic_actors"] == 3);
+    let fixture = read(&root.join("journey.private.json"));
+    let operator = &fixture["operator"];
+    assert!(operator["ready"] == true);
+    let origin = word(&fixture, "origin");
+    assert!(origin.starts_with("http://127.0.0.1:"));
+    let actor = &fixture["actors"]["recipient"];
+    let session = word(operator, "thread_id");
+    let home = root.join("core");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut env = BTreeMap::new();
+    env.insert("PATH".into(), "/opt/homebrew/bin:/usr/bin:/bin".into());
+    env.insert("CODEX_HOME".into(), word(operator, "profile").into());
+    env.insert("CODEX_SQLITE_HOME".into(), word(operator, "profile").into());
+    let config = Config {
+        paths: CorePaths::for_socket(home.join("qa.sock")).unwrap(),
+        home: home.clone(),
+        app_data_dir: home.join("data"),
+        env: env.clone(),
+        version: "receipt-owned-qa".into(),
+        host_name: "receipt-owned-qa".into(),
+        rediscover_every: Duration::from_secs(3600),
+        push_timing: PushTiming::default(),
+        delivery_timing: Default::default(),
+    };
+    let local = LocalConfig::from_env(&|key| env.get(key).cloned(), &home);
+    let table = Arc::new(SystemProcesses::default());
+    let routes = Arc::new(crate::relay::codex::SystemCodexRoutes::new(
+        local.codex.clone(),
+        table.clone(),
+        crate::relay::peer::current_uid(),
+    ));
+    let injector = Arc::new(LocalInjector::new(
+        local,
+        table,
+        crate::relay::codex::CodexRouter::new(routes),
+        Default::default(),
+    ));
+    let cloud = Arc::new(QaAccount(CloudAccount {
+        site_url: origin.into(),
+        workspace_id: word(&fixture["workspace"], "workspace_id").into(),
+        user_id: Some("owned-synthetic-qa".into()),
+    }));
+    let plugins = || Plugins {
+        cloud: cloud.clone(),
+        injector: injector.clone(),
+        ..Default::default()
+    };
+    let (core, _) = Core::with_plugins(config.clone(), plugins());
+    let registration: Registration = serde_json::from_value(json!({
+        "name": actor["name"], "agentID": actor["id"], "target":{"kind":"codex","id":session},
+        "title":"Owned synthetic receipt QA", "baseURL":origin, "workspaceKey": fixture["key"],
+        "registeredAt":"2026-12-16T08:00:00Z"
+    }))
+    .unwrap();
+    core.store
+        .update(|store| {
+            store.cloud = Some(CloudWorkspace {
+                key: Secret::new(word(&fixture, "key")),
+                base_url: origin.into(),
+                ..Default::default()
+            });
+            store.mobile_native_continuation = Some(false);
+            store.mobile_claude_handoff = Some(false);
+            store.show_relay_messages = Some(true);
+            store.add(registration.clone(), Secret::new(word(actor, "token")));
+        })
+        .unwrap();
+    assert!(core.rediscover_workspace());
+    let _flag = crate::relay::codex::compact::FLAG_LOCK.lock().unwrap();
+    crate::relay::codex::compact::set_enabled(false);
+    let delivery =
+        Delivery::from_queue_item(&fixture["delivery"]).expect("recipient queue delivery missing");
+    let until = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        core.handle_native_fixture(&delivery, &registration).await;
+        if core
+            .native_settlement_reservation(&registration, &delivery.id)
+            .is_some_and(|row| row.confirmed)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < until,
+            "native injection did not reach canonical acceptance"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let acceptance = core
+        .native_settlement_reservation(&registration, &delivery.id)
+        .unwrap();
+    assert!(core
+        .store
+        .read(|store| store.native_reads.as_ref().unwrap()[0]
+            .consumption
+            .is_none()));
+    marker(&root, "accepted.marker");
+    await_marker(&root, "sender-disconnected.marker").await;
+    // Restart only the owned recipient Core. The native provider is retained.
+    drop(core);
+    let (restarted, _) = Core::with_plugins(config, plugins());
+    let until = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        restarted.retry_native_consumptions().await;
+        if restarted
+            .store
+            .read(|store| store.native_reads.as_ref().unwrap()[0].confirmed)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < until,
+            "completed native input did not produce canonical consumption"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let row = restarted
+        .store
+        .read(|store| store.native_reads.as_ref().unwrap()[0].clone());
+    assert!(row.binding.accepted == acceptance.acceptance.unwrap());
+    let consumption = row.consumption.as_ref().unwrap();
+    assert!(consumption.evidence.evidence_id != row.binding.accepted.evidence_id);
+    assert!(consumption.evidence.turn_id == row.binding.accepted.turn_id);
+    std::fs::write(
+        root.join("consume.private.json"),
+        serde_json::to_vec(consumption).unwrap(),
+    )
+    .unwrap();
+    marker(&root, "consume-confirmed.marker");
+    await_marker(&root, "sender-recovered.marker").await;
+    restarted.retry_native_consumptions().await;
+    assert!(
+        restarted
+            .store
+            .read(|store| store.native_reads.as_ref().unwrap()[0].clone())
+            == row
+    );
+    println!("real native input, canonical consume, recipient restart and original sender recovery verified");
+}
