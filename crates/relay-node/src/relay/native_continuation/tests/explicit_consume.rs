@@ -1371,3 +1371,61 @@ async fn native_consumption_capability_plan_limit_has_no_workspace_pause_notice(
     let workspace = core.relaycast_registration_scope(&registration, &token);
     assert!(core.relaycast_write_allowed(&workspace));
 }
+
+#[tokio::test]
+async fn native_consumption_uncertain_handover_avoids_legacy_terminal_settlement() {
+    let (home, server, core, native, registration, mut delivery, cloud) =
+        fixture_kind("codex").await;
+    server.set_native_settlement(true);
+    let (id, message) = server.send_dm("owner", "native", "uncertain native input");
+    delivery.id = id.clone();
+    delivery.message_id = message;
+    delivery.sender = None;
+    delivery.sender_id = None;
+    *native.allowed_peer.lock().unwrap() = Some(delivery.message_id.clone());
+    *native.peer_outcome.lock().unwrap() =
+        Some(InjectOutcome::InDoubt("provider response was lost".into()));
+    core.handle_native_fixture(&delivery, &registration).await;
+    core.handle_native_fixture(&delivery, &registration).await;
+    assert_eq!(native.peer_attempts.load(Ordering::SeqCst), 1);
+    assert!(core
+        .native_settlement_reservation(&registration, &id)
+        .is_none());
+    assert!(!core.store.read(|store| store.was_handled(&id)));
+    for action in ["ack", "fail", "settle", "consume"] {
+        assert!(server
+            .calls("POST", &format!("/v1/deliveries/{id}/{action}"))
+            .is_empty());
+    }
+    drop(core);
+    let (restarted, _) = Core::with_plugins(
+        config(home.path()),
+        Plugins {
+            cloud,
+            injector: native.clone(),
+            ..Plugins::default()
+        },
+    );
+    restarted
+        .handle_native_fixture(&delivery, &registration)
+        .await;
+    assert!(restarted
+        .native_settlement_reservation(&registration, &id)
+        .is_none());
+    *native.input_turn.lock().unwrap() = Some("verified-after-lost-response".into());
+    restarted
+        .handle_native_fixture(&delivery, &registration)
+        .await;
+    assert!(
+        restarted
+            .native_settlement_reservation(&registration, &id)
+            .unwrap()
+            .confirmed
+    );
+    assert_eq!(native.peer_attempts.load(Ordering::SeqCst), 1);
+    for action in ["ack", "fail"] {
+        assert!(server
+            .calls("POST", &format!("/v1/deliveries/{id}/{action}"))
+            .is_empty());
+    }
+}

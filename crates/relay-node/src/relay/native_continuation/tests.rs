@@ -125,6 +125,7 @@ struct Native {
     peer_attempts: std::sync::atomic::AtomicUsize,
     peer_save_fault: Mutex<Option<std::path::PathBuf>>,
     peer_journal_fault: Mutex<Option<std::path::PathBuf>>,
+    peer_outcome: Mutex<Option<InjectOutcome>>,
     input_turn: Mutex<Option<String>>,
     input_store_snapshot: Mutex<Option<crate::relay::inject::InputStore>>,
     busy_save_fault: Mutex<Option<std::path::PathBuf>>,
@@ -148,7 +149,12 @@ impl Injector for Native {
             if let Some(root) = self.peer_journal_fault.lock().unwrap().take() {
                 crate::platform::fs::set_mode(&root, 0o500).unwrap();
             }
-            return InjectOutcome::Delivered;
+            return self
+                .peer_outcome
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(InjectOutcome::Delivered);
         }
         panic!("unexpected peer input for fixture message {message_id}")
     }

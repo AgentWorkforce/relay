@@ -1809,6 +1809,18 @@ impl Core {
             .await;
         if input_text.is_some() {
             self.finish_input_attempt(registration, delivery, &outcome);
+            if matches!(outcome, InjectOutcome::InDoubt(_)) {
+                // A terminal legacy failure would prevent native settlement
+                // if the provider later confirms this uncertain handover.
+                self.record(
+                    registration,
+                    delivery,
+                    DeliveryOutcome::InDoubt,
+                    Some("Waiting for the session to confirm delivery.".into()),
+                );
+                self.drain_later(registration, 5.2);
+                return;
+            }
         }
         let prefix = self.machine_prefix.clone();
         match outcome {
