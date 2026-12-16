@@ -188,13 +188,38 @@ fn windows_wrapper(table: &dyn ProcessTable, pid: i32) -> bool {
     match executable.rsplit('/').next() {
         Some("cmd.exe") => true,
         Some("node.exe") => table.arguments(pid).get(1).is_some_and(|script| {
-            let script = windows_path(Path::new(script));
-            matches!(script.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic())
-                && (script.ends_with("/node_modules/@openai/codex/bin/codex.js")
-                    || script.ends_with("/node_modules/@anthropic-ai/claude-code/cli.js"))
+            let Some(script) = windows_launcher_path(Path::new(script)) else {
+                return false;
+            };
+            script.ends_with("/node_modules/@openai/codex/bin/codex.js")
+                || script.ends_with("/node_modules/@anthropic-ai/claude-code/cli.js")
         }),
         _ => false,
     }
+}
+
+// npm's project-local .cmd shim passes `<project>/node_modules/.bin/../…`.
+// Normalize lexically because discovery tests run on Unix too; Path's native
+// component parser there does not understand Windows drives or separators.
+fn windows_launcher_path(path: &Path) -> Option<String> {
+    let path = windows_path(path);
+    if !matches!(path.as_bytes(), [drive, b':', b'/', ..] if drive.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut normalized = vec![&path[..2]];
+    for component in path[3..].split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if normalized.len() == 1 {
+                    return None;
+                }
+                normalized.pop();
+            }
+            component => normalized.push(component),
+        }
+    }
+    Some(normalized.join("/"))
 }
 
 pub(super) fn rejected(provider: &'static str, pid: i32, reason: &'static str) {
@@ -325,6 +350,36 @@ mod tests {
                     .start = 101;
                 assert!(!check(), "reused parent pid newer than child");
             }
+        }
+    }
+
+    #[test]
+    fn npm_launchers_accept_local_shim_paths_and_normalize_before_matching() {
+        let table = FakeProcesses::default();
+        for (script, accepted) in [
+            (
+                r"C:\project\node_modules\.bin\..\@openai\codex\bin\codex.js",
+                true,
+            ),
+            (
+                r"C:\project\node_modules\.bin\..\@anthropic-ai\claude-code\cli.js",
+                true,
+            ),
+            (
+                r"C:\project\node_modules\@openai\codex\bin\..\..\..\..\sdk.js",
+                false,
+            ),
+            (r"C:\..\node_modules\@openai\codex\bin\codex.js", false),
+        ] {
+            table.insert(
+                20,
+                FakeProcess {
+                    executable: Some(r"C:\Program Files\nodejs\node.exe".into()),
+                    arguments: vec!["node.exe".into(), script.into()],
+                    ..Default::default()
+                },
+            );
+            assert_eq!(windows_wrapper(&table, 20), accepted, "{script}");
         }
     }
 

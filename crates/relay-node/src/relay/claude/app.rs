@@ -532,7 +532,7 @@ mod tests {
                     FakeProcess {
                         arguments: vec![
                             (*wrapper).into(),
-                            r"C:\npm\node_modules\@anthropic-ai\claude-code\cli.js".into(),
+                            r"C:\npm\node_modules\.bin\..\@anthropic-ai\claude-code\cli.js".into(),
                         ],
                         ..process(parent, Some(&format!(r"C:\Program Files\nodejs\{wrapper}")))
                     },

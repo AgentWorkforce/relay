@@ -603,7 +603,7 @@ mod tests {
                         executable: Some(format!(r"C:\Program Files\nodejs\{wrapper}").into()),
                         arguments: vec![
                             (*wrapper).into(),
-                            r"C:\npm\node_modules\@openai\codex\bin\codex.js".into(),
+                            r"C:\npm\node_modules\.bin\..\@openai\codex\bin\codex.js".into(),
                             "app-server".into(),
                         ],
                         ..Default::default()
