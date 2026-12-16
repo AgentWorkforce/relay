@@ -1560,3 +1560,30 @@ async fn native_consumption_unavailable_original_store_keeps_ordinary_delivery()
             .is_empty());
     }
 }
+
+#[tokio::test]
+async fn native_consumption_unframed_or_foreign_reference_never_reserves_input_observation() {
+    let (_home, server, core, native, registration, delivery, _cloud) = fixture_kind("codex").await;
+    server.set_native_settlement(true);
+    let account = core.input_observation_account(&registration).await.unwrap();
+    let wrong = format!(
+        "[via Agent Relay — from @fixture · ref {}]\nbody",
+        crate::relay::delivery::policy::MessageRef::of("another-message")
+    );
+    for text in ["unframed native owner input", wrong.as_str()] {
+        assert!(!core
+            .prepare_input_observation(&registration, &delivery, text, &account)
+            .await
+            .unwrap());
+    }
+    assert!(!core
+        .config
+        .app_data_dir
+        .join("native-input-recovery")
+        .exists());
+    assert!(core.native_unsaved_inputs.lock().unwrap().is_empty());
+    assert!(core
+        .native_settlement_reservation(&registration, &delivery.id)
+        .is_none());
+    assert_eq!(native.peer_attempts.load(Ordering::SeqCst), 0);
+}

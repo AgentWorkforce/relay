@@ -202,6 +202,11 @@ impl Core {
         text: &str,
         account: &CloudAccount,
     ) -> Result<bool, StoreError> {
+        if registration.target.kind != crate::relay::store::SessionKind::Codex
+            || MessageRef::in_text(text).as_deref() != Some(&MessageRef::of(&delivery.message_id))
+        {
+            return Ok(false);
+        }
         let path = journal_path(
             self,
             &registration.base_url,
