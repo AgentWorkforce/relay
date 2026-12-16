@@ -1084,8 +1084,10 @@ characters, no `*`). A `prompt_approval` target is
 `owner/repo#N:<op>` (§5.1), so it covers operations on an existing PR only.
 A `push` target in an approval is `owner/repo:<branch>@<sha40>` (push that
 commit to that branch) or `owner/repo:pr-open:<head>[-><base>]` (open a PR,
-which has no number yet). It never names a main, default or protected branch:
-the delegation service refuses those at attest and at redeem. Neither step
+which has no number yet). The branch pushed, and a PR's head, never has a
+shared name such as `main`, `trunk` or `release/*`; a PR's base may. At redeem
+the delegation service also refuses to push a repository's live default branch
+or a protected one. Neither step
 needs a delegated approval by default; the class is for an agent whose harness
 or owner asks for one. A target is a string of at most 256 characters, and
 `*` is a wildcard for one path segment or a whole segment of `owner/repo`,
