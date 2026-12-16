@@ -150,6 +150,7 @@ impl Registration {
 
     fn cleanup_of(&self, alias: &AgentAlias) -> Option<PendingCleanup> {
         Some(PendingCleanup {
+            agent_id: None,
             kind: CleanupKind::Agent,
             name: alias.name.clone(),
             base_url: self.base_url.clone(),

@@ -147,6 +147,51 @@ pub async fn update_agent_status(
     .await
 }
 
+/// Removes a failed registration only while its name still names the
+/// immutable agent we created. A later holder of that name is left alone.
+pub async fn delete_agent_if_id(
+    base_url: &str,
+    key: &Secret,
+    name: &str,
+    agent_id: &str,
+) -> relaycast::Result<()> {
+    let http = sdk_gaps::http(base_url, key)?;
+    if sdk_gaps::get_agent(&http, name)
+        .await?
+        .as_ref()
+        .is_some_and(|agent| agent["id"].as_str() == Some(agent_id))
+    {
+        let result = workspace_client(base_url, key)?
+            .release_agent_exact(
+                relaycast::types::ExactReleaseAgentRequest {
+                    name: name.into(),
+                    expected_agent_id: agent_id.into(),
+                    reason: Some("Rollback of an unsaved Desktop relink".into()),
+                    delete_agent: Some(true),
+                    expected_token_hash: None,
+                },
+                format!("desktop-relink-rollback-{agent_id}"),
+            )
+            .await;
+        match result {
+            Ok(receipt)
+                if receipt.status == relaycast::types::ActionInvocationStatus::Completed =>
+            {
+                Ok(())
+            }
+            // The name changed between the GET and the mutation. The server's
+            // immutable-ID fence left the new holder alone; ours is gone.
+            Err(error) if error.code() == Some("agent_identity_mismatch") => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) => Err(RelayError::InvalidResponse(
+                "Relink rollback has not completed; retry the same exact release.".into(),
+            )),
+        }
+    } else {
+        Ok(())
+    }
+}
+
 /// Removes the agent, freeing its name.
 pub async fn delete_agent(base_url: &str, key: &Secret, name: &str) -> relaycast::Result<()> {
     crate::relay::request_log::observe(

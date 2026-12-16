@@ -78,6 +78,7 @@ impl SandboxRules {
             let justification = match pattern[1].as_str() {
                 "send" => "Sends a message as this session through Agent Relay",
                 "agents" => "Lists the agents this session can message",
+                "end" => "Ends one spawned agent only after its exact owner approval is redeemed",
                 "whoami" => "Shows this session's own name on Agent Relay",
                 "register" => "Registers only this native session through Agent Relay's self-registration checks",
                 "read" => "Reads a message Agent Relay relayed to this session",

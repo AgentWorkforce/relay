@@ -693,6 +693,7 @@ fn intent(target: Option<Target>, process: Option<SpawnedProcess>) -> Intent {
         name: "o1".into(),
         harness: ID,
         approval_profile: None,
+        approval_profile_defaulted: false,
         codex_full_access: false,
         node_id: "node_desktop_1".into(),
         node_name: "mac-desktop".into(),
