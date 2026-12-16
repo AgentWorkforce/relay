@@ -480,10 +480,21 @@ impl CodexRouter {
                 .stop_hook
                 .as_ref()
                 .is_some_and(|inbox| inbox.is_held(message_id));
-        if resume_untaken_offer && offered {
-            // inject_with atomically claims/withdraws the offer before another
-            // route can take it; a racing hook claim remains observation-only.
-            self.inject_with(thread, message_id, text, pointer)
+        if offered {
+            if resume_untaken_offer {
+                // inject_with atomically claims/withdraws the offer before
+                // another route can take it; a racing hook stays observable.
+                self.inject_with(thread, message_id, text, pointer)
+            } else {
+                let reference = MessageRef::of(message_id);
+                if self.routes.recorded(thread, &reference) {
+                    self.delivered(thread, message_id, &reference)
+                } else {
+                    // This is positively untaken, not an accepted handover
+                    // missing its recording. Do not start a recording grace.
+                    InjectOutcome::WaitingForTurn(super::turn_hook::WAITING.into())
+                }
+            }
         } else {
             self.observe(thread, message_id)
         }
