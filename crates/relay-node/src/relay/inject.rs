@@ -235,6 +235,9 @@ pub trait Injector: Send + Sync + 'static {
     ) {
     }
 
+    /// The original binding is durable; pending route tracking can be freed.
+    fn input_store_persisted(&self, _target: &Target, _message_id: &str) {}
+
     /// Progress only the original handoff. New submissions require positive
     /// provider proof that its original offer was not taken; otherwise observe.
     fn progress_input_handoff(

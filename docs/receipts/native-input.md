@@ -44,8 +44,9 @@ main store holds acceptance. Read-capacity exhaustion may leave Read unknown. Pe
 bindings are resolved from the actual fleet router before dispatch and saved in
 the durable intent. The handover rechecks that the prepared store still matches;
 a replacement worker cannot overwrite it. Bindings are retained without
-eviction; at their tracking limit, later fleet
-inputs remain unknown rather than adopting a replacement worker’s store.
+eviction until durable admission completes, then released for later inputs. At
+their tracking limit, later fleet inputs remain unknown rather than adopting a
+replacement worker’s store.
 
 Unfinished records are not evicted. At 1,000 pending entries, or when a fresh key
 is confirmed absent but the journal is unavailable, new messages use ordinary

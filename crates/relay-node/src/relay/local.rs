@@ -2061,6 +2061,15 @@ impl Injector for LocalInjector {
         }
     }
 
+    fn input_store_persisted(&self, target: &Target, message_id: &str) {
+        let key = (target.key(), message_id.into());
+        self.input_route_pins.lock().unwrap().remove(&key);
+        self.input_stores
+            .lock()
+            .unwrap()
+            .retain(|(original, _)| *original != key);
+    }
+
     fn progress_input_handoff(
         &self,
         target: &Target,
@@ -2743,6 +2752,13 @@ mod tests {
             Some(snapshot.clone())
         );
         let bytes = serde_json::to_vec(&snapshot).unwrap();
+        injector.input_store_persisted(&target, message);
+        injector.remember_input_store(&target, "admitted-after-persistence", snapshot.clone());
+        assert_eq!(
+            injector.input_store(&target, "admitted-after-persistence"),
+            Some(snapshot.clone())
+        );
+        assert_eq!(injector.input_stores.lock().unwrap().len(), 1_000);
         drop(injector);
         let restored: InputStore = serde_json::from_slice(&bytes).unwrap();
         // No process or broker lookup is permitted after restart/worker exit.

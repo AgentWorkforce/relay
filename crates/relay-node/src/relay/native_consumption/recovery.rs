@@ -434,6 +434,9 @@ impl Core {
         if saved {
             let _ = std::fs::remove_file(path);
             self.native_unsaved_inputs.lock().unwrap().remove(path);
+            self.plugins
+                .injector
+                .input_store_persisted(&registration.target, &entry.attempt.message_id);
         }
         Ok(admitted)
     }
