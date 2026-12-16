@@ -390,6 +390,38 @@ mod tests {
     }
 
     #[test]
+    fn separate_worker_home_is_unknown_to_the_configured_local_store() {
+        let local = tempfile::tempdir().unwrap();
+        let worker = tempfile::tempdir().unwrap();
+        let config = |home: &std::path::Path| CodexConfig {
+            home: home.into(),
+            sqlite_home: home.into(),
+            executable: None,
+            ipc_socket: home.join("unused.sock"),
+        };
+        let session = "01a0e91e-da81-7632-8367-789d27af58bd";
+        let directory = worker.path().join("sessions/2026/12/16");
+        std::fs::create_dir_all(&directory).unwrap();
+        let text = format!(
+            "[via Agent Relay — from @fixture · ref {}]\nbody",
+            MessageRef::of("message")
+        );
+        std::fs::write(
+            directory.join(format!("rollout-2026-12-16T08-00-00-{session}.jsonl")),
+            fixture("UserMessage", session, "worker-turn", &text),
+        )
+        .unwrap();
+        assert!(
+            consumed_input(&config(local.path()), session, "message", &text).is_none(),
+            "a later or foreign worker home must never be guessed for an original local binding"
+        );
+        assert_eq!(
+            consumed_input(&config(worker.path()), session, "message", &text).as_deref(),
+            Some("worker-turn")
+        );
+    }
+
+    #[test]
     fn acceptance_history_output_and_queue_activity_are_not_reads() {
         let text = format!(
             "[via Agent Relay — from @fixture · ref {}]\nbody",
