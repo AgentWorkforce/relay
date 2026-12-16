@@ -138,7 +138,12 @@ impl Core {
     ) -> Option<String> {
         let injector = self.plugins.injector.clone();
         let target = registration.target.clone();
-        let address = delivery.sender_address.clone();
+        // An exact address in a thread others read is refused
+        // (`ReplyBinding::SharedThread`): answered there by name.
+        let address = delivery
+            .sender_address
+            .clone()
+            .filter(|_| !delivery.in_shared_thread());
         let to = address.is_none().then(|| delivery.sender.clone()).flatten();
         let parent = delivery.message_id.clone();
         let recipient = address.clone().or_else(|| to.clone())?;

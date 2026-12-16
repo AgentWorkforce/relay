@@ -55,6 +55,10 @@ pub struct FakeProcesses {
     /// Claude Code session record may name them. Every other process counts
     /// as Claude Code wherever a record names it.
     pub untrusted_claude: std::sync::Mutex<std::collections::HashSet<i32>>,
+    /// Judge Claude Code as the real tables do, by the kernel executable a
+    /// process reports and its file (`trusted_claude_process`), instead of
+    /// by `untrusted_claude`.
+    pub kernel_claude: std::sync::atomic::AtomicBool,
     pub clock: Option<StartClock>,
     /// Processes whose environment the kernel would not let this user read.
     pub unreadable_environment: std::sync::Mutex<std::collections::HashSet<i32>>,
@@ -203,6 +207,12 @@ impl ProcessTable for FakeProcesses {
                 .contains(executable)
     }
     fn is_trusted_claude(&self, pid: i32) -> bool {
+        if self
+            .kernel_claude
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return super::trusted_claude_process(self, pid);
+        }
         !self
             .untrusted_claude
             .lock()
