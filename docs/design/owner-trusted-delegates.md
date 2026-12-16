@@ -171,6 +171,7 @@ A grant lists classes. Each class can be narrowed by a target pattern.
 | `external_comms`  | post publicly, email customers                                                                                           | channel                                                                                                                                                                                                                         | Tier D                                     |
 | `config_change`   | change the recipient session's own permissions, sandbox, approval profile, instructions, skills, hooks or Relay settings | `<agent id>:<setting>=<value>`, exact, never a wildcard; grants list agent ids or `*` for the agent part only                                                                                                                   | single-use                                 |
 | `prompt_approval` | approve or deny one pending core permission request (#2238's set, §9.3)                                                  | `<session agent id>:<request ref>:approve` or `:deny`; grants use `<agent id>:*` or `*`                                                                                                                                         | Tier D; answers one request; no conditions |
+| `push`            | push a commit to a feature branch, or open a PR from one                                                                 | `owner/repo:<branch>@<sha40>` or `owner/repo:pr-open:<head>[-><base>]`; grants use `owner/repo` or `owner/*`                                                                                                                    | Tier D                                     |
 
 The classes are a closed enum, versioned with the protocol, so no free-form
 classes. `owner_approval.actions[]` entries are `{class, target, conditions?, note?}`
@@ -1075,18 +1076,38 @@ to this document first.
 ### 16.1 Action classes
 
 `merge`, `pr_ops`, `deploy`, `release`, `secret_change`, `destructive`,
-`spend`, `external_comms`, `prompt_approval`, `config_change`. A
+`spend`, `external_comms`, `prompt_approval`, `config_change`, `push`. A
 `config_change` target is `<agent id>:<setting>=<value>` (exact, at most 256
 characters, no `*`). A `prompt_approval` target is
 `<agent id>:<request ref>:approve` or `:deny` in an approval, and
 `<agent id>:*` or `*` in a grant. A `pr_ops` target in an approval is
 `owner/repo#N:<op>` (§5.1), so it covers operations on an existing PR only.
-Opening a new PR needs no delegated approval in v1: it changes nothing that
-can't be undone, and the PR has no number yet. A target for opening PRs (for
-example `owner/repo:open:<head branch>`) is a follow-up. A target is a string of at most 256 characters, and
+A `push` target in an approval is `owner/repo:<branch>@<sha40>` (push that
+commit to that branch) or `owner/repo:pr-open:<head>[-><base>]` (open a PR,
+which has no number yet). A `push` grant is `owner/repo` or `owner/*`, and
+covers both forms, for any allowed branch, in the repositories it names; no
+other grant form is valid. The branch pushed, and a PR's head, never has a
+shared name, compared without case: `main`, `master`, `trunk`, `dev`,
+`develop`, `development`, `production`, `prod`, `live`, `staging`, `stage`,
+`stable`, `next`, `canary`, `alpha`, `beta`, `preview`, `release`, `deploy`,
+`gh-pages`, or anything under `release/`, `releases/`, `deploy/`,
+`trunk-train/` or `gh-readonly-queue/`. A PR's base may. No branch may hold
+`->`, start with `refs/`, `heads/`, `remotes/` or `tags/`, or hold a character
+the delegate line cannot show exactly (`]`, or an invisible one). Any other
+valid Git branch name is allowed, but at redeem the delegation service also
+refuses to push a repository's live default branch or a protected one, and
+refuses when it cannot read which those are. A `push` approval never covers a
+forced push (that is `destructive`): the delegate line says "without force",
+and redeem refuses a commit that would drop commits the branch has. A commit
+not on the server yet cannot be compared at redeem, so there the unforced push
+itself is the check. The delegation service enforces
+these rules; the SDK checks the target's shape only. Neither step
+needs a delegated approval by default; the class is for an agent whose harness
+or owner asks for one. A target is a string of at most 256 characters, and
 `*` is a wildcard for one path segment or a whole segment of `owner/repo`,
 `service:env` and similar targets. `owner/*` covers `owner/x` and `owner/x#12`.
-An exact target covers only itself plus, for `owner/repo`, `owner/repo#N`.
+An exact target covers only itself plus, for `owner/repo`, `owner/repo#N`
+and, for `push`, the repository's `push` targets.
 Always `single_use` (per action, §5.1): `release`, `deploy` (every
 environment), `secret_change`, `destructive`, `spend`, `config_change`. No class needs Tier O by default (§15, items A, B and G). An org can still require it for any class with
 `require_tier_o`.
@@ -1096,7 +1117,7 @@ Conditions (§5.5) are `{type, …}` with `type` in `ci_green`, `head_sha`
 `mergeable` and `not_before` (`at`: RFC 3339). An action has at most 5. The
 `ci_green`, `head_sha`, `reviews_approved` and `mergeable` types are valid
 only on `owner/repo#N` targets. `prompt_approval` takes no conditions, and
-`config_change` takes only `not_before`.
+`config_change` and `push` take only `not_before`.
 
 ### 16.2 Relaycast
 

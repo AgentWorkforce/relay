@@ -1095,6 +1095,80 @@ fn a_config_change_reads_as_one_change_redeemed_first_and_narrows_the_limit() {
 }
 
 #[test]
+fn a_push_reads_as_what_it_does_and_a_malformed_one_is_refused() {
+    let signer = Signer::new();
+    let keys = keys(&signer);
+    let now = now();
+    let sha = "3f2a1c9e".repeat(5);
+    let push = |target: &str, conditions: Value| {
+        with(
+            claims(),
+            "actions",
+            json!([{"class": "push", "target": target, "conditions": conditions}]),
+        )
+    };
+    for (target, words) in [
+        (
+            format!("acme/api:feat/#12@{sha}"),
+            "push 3f2a1c9e without force to feat/#12 on acme/api",
+        ),
+        (
+            "acme/api:pr-open:feat/x".to_string(),
+            "open a pull request from feat/x on acme/api",
+        ),
+        (
+            "acme/api:pr-open:feat/x->main".to_string(),
+            "open a pull request from feat/x into main on acme/api",
+        ),
+    ] {
+        let verified = verify(
+            &signer.sign(KID, &push(&target, json!([]))),
+            &keys,
+            expected(now),
+        )
+        .unwrap();
+        assert_eq!(
+            verified.actions[0].words(),
+            format!("{words} (redeem as push {target})")
+        );
+    }
+    for target in [
+        "acme/api:feat/x".to_string(),
+        "acme/api:feat/x@abc123".to_string(),
+        format!("acme/api:@{sha}"),
+        format!("acme/api:*@{sha}"),
+        format!("acme/api:feat/x:main@{sha}"),
+        format!("acme:feat/x@{sha}"),
+        "acme/api#12".to_string(),
+        "acme/api:pr-open:".to_string(),
+        "acme/api:pr-open:feat/x->".to_string(),
+        "acme/api:pr-open:a->b->c".to_string(),
+    ] {
+        assert_eq!(
+            verify(
+                &signer.sign(KID, &push(&target, json!([]))),
+                &keys,
+                expected(now)
+            ),
+            Err(Refusal::Claims),
+            "{target}"
+        );
+    }
+    // No pull request to check: only `not_before` applies.
+    assert_eq!(
+        verify(
+            &signer.sign(
+                KID,
+                &push("acme/api:pr-open:feat/x", json!([{"type": "ci_green"}]))
+            ),
+            &keys,
+            expected(now)
+        ),
+        Err(Refusal::Claims)
+    );
+}
+
+#[test]
 fn a_malformed_config_change_target_is_refused() {
     let signer = Signer::new();
     let keys = keys(&signer);

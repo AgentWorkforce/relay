@@ -38,7 +38,7 @@ pub(super) fn redeem_query(query: &[(String, String)]) -> Result<(String, Action
         .filter(|class| CLASSES.contains(class))
         .filter(|class| *class != PROMPT_APPROVAL)
         .ok_or_else(|| {
-            invalid("Name the action's class: ?class= one of merge, pr_ops, deploy, release, secret_change, destructive, spend, external_comms. A prompt_approval is applied by Agent Relay itself.")
+            invalid("Name the action's class: ?class= one of merge, pr_ops, deploy, release, secret_change, destructive, spend, external_comms, push. A prompt_approval is applied by Agent Relay itself.")
         })?;
     let target = last(query, "target")
         .map(str::trim)
