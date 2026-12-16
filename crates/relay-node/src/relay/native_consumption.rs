@@ -1064,7 +1064,7 @@ mod tests {
             ..Default::default()
         };
         let text = format!(
-            "[via Agent Relay · ref {}]\nbody",
+            "[via Agent Relay — from @fixture · ref {}]\nbody",
             crate::relay::delivery::policy::MessageRef::of(&delivery.message_id)
         );
         assert!(!store.record_input_observation(
