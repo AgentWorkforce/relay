@@ -71,7 +71,7 @@ function jsonResponse(events: Record<string, unknown>[], latestSeq: number, next
 }
 
 /** Deliver headers immediately but keep the body open until the fetch is aborted. */
-const stalledBodyFetch: typeof fetch = async (_input, init) => {
+const STALLED_BODY_FETCH: typeof fetch = async (_input, init) => {
   const signal = init?.signal;
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -417,7 +417,7 @@ describe('createObserverEventSource', () => {
         observerToken: 'ot_live_test',
         baseUrl: 'https://api.example.test',
         createLiveStream: () => live.stream,
-        fetch: phase === 'request' ? stalledRequest : stalledBodyFetch,
+        fetch: phase === 'request' ? stalledRequest : STALLED_BODY_FETCH,
         backfillTimeoutMs: 50,
         onError,
         onCursor: (seq) => cursors.push(seq),
@@ -454,7 +454,7 @@ describe('createObserverEventSource', () => {
       const cursors: number[] = [];
       const fetchImpl = vi
         .fn<typeof fetch>()
-        .mockImplementationOnce(stalledBodyFetch)
+        .mockImplementationOnce(STALLED_BODY_FETCH)
         .mockImplementationOnce(async () => {
           await new Promise((resolve) => setTimeout(resolve, 40));
           return jsonResponse([logRow(1, 'm1'), logRow(2, 'm2')], 2);
