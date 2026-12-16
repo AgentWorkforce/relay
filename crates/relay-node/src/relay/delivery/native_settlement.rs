@@ -50,7 +50,7 @@ impl Core {
     }
 
     pub(super) async fn retry_native_settlements(&self) {
-        self.recover_input_handoffs();
+        self.recover_input_handoffs().await;
         let pending = self.store.read(|store| {
             store
                 .pending_native_settlements

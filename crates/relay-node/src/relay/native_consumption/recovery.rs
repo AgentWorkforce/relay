@@ -1,14 +1,20 @@
-//! Write-ahead recovery of confirmed input handovers when the main store fails.
+//! Write-ahead intent and recovery of native input handovers.
 use super::*;
 use crate::relay::delivery::policy::{Delivery, MessageRef};
 use fs2::FileExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct RecoveredInput {
+pub(crate) struct RecoveredInput {
+    #[serde(default = "confirmed_legacy_handover")]
+    handover_confirmed: bool,
     scope: String,
     attempt: PendingNativeSettlement,
     binding: ReadBinding,
+}
+
+fn confirmed_legacy_handover() -> bool {
+    true
 }
 
 impl RecoveredInput {
@@ -48,6 +54,7 @@ impl RecoveredInput {
         };
         binding.input_text = Some(text.into());
         Some(Self {
+            handover_confirmed: true,
             scope: authority_scope(registration),
             attempt,
             binding,
@@ -90,7 +97,8 @@ impl RecoveredInput {
     }
 
     pub(super) fn install(&self, store: &mut Store, registration: &Registration) -> bool {
-        if !self.valid()
+        if !self.handover_confirmed
+            || !self.valid()
             || self.scope != authority_scope(registration)
             || registration.target.kind != crate::relay::store::SessionKind::Codex
             || !input_recipient_current(store, registration)
@@ -184,20 +192,115 @@ fn load(path: &Path) -> Result<Option<RecoveredInput>, StoreError> {
 }
 
 impl Core {
-    pub(crate) fn input_recovery_ready(&self) -> bool {
-        let root = journal_root(self);
-        let Ok(_lock) = crate::platform::fs::open_private_lock(&root.join("journal.lock")) else {
-            return false;
+    /// Reserve before dispatch. Failure is ordinary-delivery fallback only
+    /// after this exact key was positively observed absent; existing or unreadable
+    /// originals always remain fenced by recover_input_handoff.
+    pub(crate) fn prepare_input_observation(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+        text: &str,
+        account: &CloudAccount,
+    ) -> Result<bool, StoreError> {
+        let path = journal_path(
+            self,
+            &registration.base_url,
+            &registration.agent_id,
+            &delivery.id,
+        );
+        if load(&path)?.is_some() {
+            return Err(failed(&path, "original input already reserved"));
+        }
+        let reserve = || -> Result<bool, StoreError> {
+            let root = journal_root(self);
+            let lock = crate::platform::fs::open_private_lock(&root.join("journal.lock"))
+                .map_err(|e| failed(&path, e))?;
+            lock.lock_exclusive().map_err(|e| failed(&path, e))?;
+            if load(&path)?.is_some() {
+                return Err(failed(&path, "original input already reserved"));
+            }
+            let files = std::fs::read_dir(&root).map_err(|e| failed(&path, e))?;
+            if files
+                .filter_map(Result::ok)
+                .filter(|f| f.path().extension().is_some_and(|e| e == "json"))
+                .take(MAX_READS)
+                .count()
+                >= MAX_READS
+            {
+                return Ok(false);
+            }
+            let Some(mut entry) = RecoveredInput::new(registration, delivery, text, account) else {
+                return Ok(false);
+            };
+            entry.handover_confirmed = false;
+            entry.binding.input_store = self
+                .plugins
+                .injector
+                .input_store(&registration.target, &delivery.message_id)
+                .map(crate::relay::inject::InputStore::checked);
+            entry.binding.ingress_seal =
+                message_pointer::authenticate(&entry.binding.ingress_bytes())
+                    .ok_or_else(|| failed(&path, "could not bind original input store"))?;
+            self.write_input_recovery(&path, &entry)?;
+            Ok(true)
         };
-        let Ok(files) = std::fs::read_dir(root) else {
-            return false;
-        };
-        files
-            .filter_map(Result::ok)
-            .filter(|file| file.path().extension().is_some_and(|ext| ext == "json"))
-            .take(MAX_READS)
-            .count()
-            < MAX_READS
+        match reserve() {
+            Ok(saved) => Ok(saved),
+            Err(error) => match load(&path) {
+                Ok(None) => Ok(false),
+                _ => Err(error),
+            },
+        }
+    }
+
+    fn write_input_recovery(&self, path: &Path, entry: &RecoveredInput) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec(entry)
+            .map_err(|_| failed(path, "could not encode delivery confirmation"))?;
+        crate::platform::fs::write_atomic(path, &bytes).map_err(|error| failed(path, error))
+    }
+
+    /// A known rejection may be retried. Accepted/uncertain input is observed
+    /// after restart and is never sent again just because a save was lost.
+    pub(crate) fn finish_input_attempt(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+        outcome: &crate::relay::inject::InjectOutcome,
+    ) {
+        use crate::relay::inject::InjectOutcome;
+        let path = journal_path(
+            self,
+            &registration.base_url,
+            &registration.agent_id,
+            &delivery.id,
+        );
+        match outcome {
+            InjectOutcome::Retry(_) | InjectOutcome::Waiting(_) | InjectOutcome::Refused(_) => {
+                let _ = std::fs::remove_file(path);
+            }
+            InjectOutcome::Delivered => {}
+            _ => {
+                if let Ok(Some(mut entry)) = load(&path) {
+                    entry.binding.input_store = self
+                        .plugins
+                        .injector
+                        .input_store(&registration.target, &delivery.message_id)
+                        .map(crate::relay::inject::InputStore::checked);
+                    if let Some(seal) =
+                        message_pointer::authenticate(&entry.binding.ingress_bytes())
+                    {
+                        entry.binding.ingress_seal = seal;
+                        self.native_unsaved_inputs
+                            .lock()
+                            .unwrap()
+                            .insert(path.clone(), entry.clone());
+                        if self.write_input_recovery(&path, &entry).is_ok() {
+                            self.native_unsaved_inputs.lock().unwrap().remove(&path);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn persist_input_observation(
@@ -235,33 +338,35 @@ impl Core {
             &delivery.id,
         );
         let lock_path = journal_root(self).join("journal.lock");
-        let lock = crate::platform::fs::open_private_lock(&lock_path)
-            .map_err(|error| failed(&path, error))?;
-        lock.lock_exclusive()
-            .map_err(|error| failed(&path, error))?;
-        let entry = match load(&path)? {
+        let lock = crate::platform::fs::open_private_lock(&lock_path).ok();
+        if let Some(lock) = &lock {
+            let _ = lock.lock_exclusive();
+        }
+        let mut entry = match load(&path)? {
             Some(entry) if entry.matches(registration, delivery, text, account) => entry,
             Some(_) => return Err(failed(&path, "conflicting original input")),
             None => {
-                let Some(mut entry) = RecoveredInput::new(registration, delivery, text, account)
-                else {
+                let Some(entry) = RecoveredInput::new(registration, delivery, text, account) else {
                     return Ok(false);
                 };
-                entry.binding.input_store = self
-                    .plugins
-                    .injector
-                    .input_store(&registration.target, &delivery.message_id)
-                    .map(crate::relay::inject::InputStore::checked);
-                entry.binding.ingress_seal =
-                    message_pointer::authenticate(&entry.binding.ingress_bytes())
-                        .ok_or_else(|| failed(&path, "could not bind original input store"))?;
-                let bytes = serde_json::to_vec(&entry)
-                    .map_err(|_| failed(&path, "could not encode delivery confirmation"))?;
-                crate::platform::fs::write_atomic(&path, &bytes)
-                    .map_err(|error| failed(&path, error))?;
                 entry
             }
         };
+        entry.handover_confirmed = true;
+        entry.binding.input_store = self
+            .plugins
+            .injector
+            .input_store(&registration.target, &delivery.message_id)
+            .map(crate::relay::inject::InputStore::checked);
+        entry.binding.ingress_seal = message_pointer::authenticate(&entry.binding.ingress_bytes())
+            .ok_or_else(|| failed(&path, "could not bind original input store"))?;
+        // The durable pre-dispatch intent fences a restart; the exact confirmed
+        // payload also survives a publication failure in this running Core.
+        self.native_unsaved_inputs
+            .lock()
+            .unwrap()
+            .insert(path.clone(), entry.clone());
+        let _ = self.write_input_recovery(&path, &entry);
         self.install_recovered_input(&path, &entry, registration)
     }
 
@@ -274,6 +379,16 @@ impl Core {
         if !self.native_account_current(&entry.binding.account()) {
             return Ok(false);
         }
+        if entry.scope != authority_scope(registration)
+            || !self
+                .store
+                .read(|store| input_recipient_current(store, registration))
+        {
+            return Ok(false);
+        }
+        if !entry.handover_confirmed {
+            return Ok(false);
+        }
         let admitted = self
             .store
             .update_latest(|store| entry.install(store, registration))?;
@@ -282,35 +397,79 @@ impl Core {
             .is_some_and(|row| row.acceptance == entry.attempt.acceptance);
         if saved {
             let _ = std::fs::remove_file(path);
+            self.native_unsaved_inputs.lock().unwrap().remove(path);
         }
         Ok(admitted)
     }
 
+    async fn observe_uncertain_input(
+        &self,
+        path: &Path,
+        entry: &RecoveredInput,
+        registration: &Registration,
+    ) -> RecoveredInput {
+        if entry.handover_confirmed
+            || entry.scope != authority_scope(registration)
+            || !self.native_account_current(&entry.binding.account())
+            || !self
+                .store
+                .read(|store| input_recipient_current(store, registration))
+        {
+            return entry.clone();
+        }
+        let Some(text) = entry.binding.input_text.clone() else {
+            return entry.clone();
+        };
+        let injector = self.plugins.injector.clone();
+        let target = registration.target.clone();
+        let message = entry.attempt.message_id.clone();
+        let input_store = entry.binding.input_store.clone();
+        let proof = tokio::task::spawn_blocking(move || {
+            injector.consumed_input_in_store(&target, &message, &text, input_store.as_ref())
+        })
+        .await;
+        if !matches!(proof, Ok(Some(ref turn)) if !turn.trim().is_empty()) {
+            return entry.clone();
+        }
+        let mut confirmed = entry.clone();
+        confirmed.handover_confirmed = true;
+        self.native_unsaved_inputs
+            .lock()
+            .unwrap()
+            .insert(path.into(), confirmed.clone());
+        let _ = self.write_input_recovery(path, &confirmed);
+        confirmed
+    }
+
     /// Presence alone fences reinjection, including unreadable or temporarily
     /// unauthorised originals. Never replace one with a new account or session.
-    pub(crate) fn recover_input_handoff(
+    pub(crate) async fn recover_input_handoff(
         &self,
         registration: &Registration,
         delivery: &Delivery,
     ) -> bool {
-        if registration.target.kind != crate::relay::store::SessionKind::Codex
-            || registration.spawn.is_some()
-        {
-            return false;
-        }
         let path = journal_path(
             self,
             &registration.base_url,
             &registration.agent_id,
             &delivery.id,
         );
-        match load(&path) {
+        let memory = self
+            .native_unsaved_inputs
+            .lock()
+            .unwrap()
+            .get(&path)
+            .cloned();
+        match memory.map(Some).map(Ok).unwrap_or_else(|| load(&path)) {
             Ok(None) => false,
             Err(_) => true,
             Ok(Some(entry)) => {
                 if entry.attempt.delivery_id == delivery.id
                     && entry.attempt.message_id == delivery.message_id
                 {
+                    let entry = self
+                        .observe_uncertain_input(&path, &entry, registration)
+                        .await;
                     let _ = self.install_recovered_input(&path, &entry, registration);
                 }
                 true
@@ -318,16 +477,17 @@ impl Core {
         }
     }
 
-    pub(crate) fn recover_input_handoffs(&self) {
-        let Ok(files) = std::fs::read_dir(journal_root(self)) else {
-            return;
-        };
-        let mut paths: Vec<_> = files
+    pub(crate) async fn recover_input_handoffs(&self) {
+        let mut paths: Vec<_> = std::fs::read_dir(journal_root(self))
+            .into_iter()
+            .flatten()
             .filter_map(Result::ok)
             .map(|file| file.path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
             .collect();
+        paths.extend(self.native_unsaved_inputs.lock().unwrap().keys().cloned());
         paths.sort();
+        paths.dedup();
         if paths.is_empty() {
             return;
         }
@@ -337,7 +497,13 @@ impl Core {
             % paths.len();
         let count = paths.len().min(8);
         for path in paths.into_iter().cycle().skip(start).take(count) {
-            let Ok(Some(entry)) = load(&path) else {
+            let memory = self
+                .native_unsaved_inputs
+                .lock()
+                .unwrap()
+                .get(&path)
+                .cloned();
+            let Ok(Some(entry)) = memory.map(Some).map(Ok).unwrap_or_else(|| load(&path)) else {
                 continue;
             };
             let Some((registration, _)) = self
@@ -346,6 +512,9 @@ impl Core {
             else {
                 continue;
             };
+            let entry = self
+                .observe_uncertain_input(&path, &entry, &registration)
+                .await;
             let _ = self.install_recovered_input(&path, &entry, &registration);
         }
     }

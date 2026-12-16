@@ -1531,7 +1531,7 @@ impl Core {
             return;
         }
         let (registration, token) = (&registration, &token);
-        if self.recover_input_handoff(registration, delivery) {
+        if self.recover_input_handoff(registration, delivery).await {
             return;
         }
         let waiting = {
@@ -1775,20 +1775,27 @@ impl Core {
             .records_outcome(registration, &delivery.id);
         // All confirmed routes converge below, including routes observed before
         // deliver_session_text reaches its ordinary injection continuation.
-        let input_text = self
+        let mut input_text = self
             .input_observation_account(registration)
             .await
             .map(|account| (account, text.clone()));
-        if input_text.is_some()
-            && !self.has_pending_native_settlement(registration, &delivery.id)
-            && !self.input_recovery_ready()
-        {
-            self.keep_waiting(
-                registration,
-                delivery,
-                &InjectOutcome::Waiting("Waiting to save delivery confirmation.".into()),
-            );
-            return;
+        if !self.has_pending_native_settlement(registration, &delivery.id) {
+            if let Some((account, text)) = &input_text {
+                match self.prepare_input_observation(registration, delivery, text, account) {
+                    Ok(true) => {}
+                    Ok(false) => input_text = None,
+                    Err(_) => {
+                        self.keep_waiting(
+                            registration,
+                            delivery,
+                            &InjectOutcome::Waiting(
+                                "Waiting to save delivery confirmation.".into(),
+                            ),
+                        );
+                        return;
+                    }
+                }
+            }
         }
         #[cfg(test)]
         if std::env::var("RECEIPTS_OWNED_NATIVE_QA").as_deref() == Ok("yes") {
@@ -1800,6 +1807,9 @@ impl Core {
         let outcome = self
             .deliver_session_text(registration, delivery, text, source)
             .await;
+        if input_text.is_some() {
+            self.finish_input_attempt(registration, delivery, &outcome);
+        }
         let prefix = self.machine_prefix.clone();
         match outcome {
             InjectOutcome::Delivered => {

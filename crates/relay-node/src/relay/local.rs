@@ -2664,6 +2664,15 @@ mod tests {
             ServingPath::default(),
         );
         injector.remember_input_store(&target, message, snapshot.clone());
+        // Crossing the tracking limit must not evict an unfinished original.
+        for n in 0..1_001 {
+            injector.remember_input_store(&target, &format!("later-{n}"), snapshot.clone());
+        }
+        assert_eq!(injector.input_stores.lock().unwrap().len(), 1_000);
+        assert_eq!(
+            injector.input_store(&target, "later-1000"),
+            Some(InputStore::Unavailable)
+        );
         // A later route for the same message cannot replace the first store.
         injector.remember_input_store(
             &target,

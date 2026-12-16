@@ -190,6 +190,14 @@ impl RelaycastBackoff {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn hold_for_test(&self, workspace: &WorkspaceScope) {
+        if let Some(entry) = self.entries.lock().unwrap().get_mut(&workspace.key) {
+            entry.retry_at = Instant::now() + Duration::from_secs(86_400);
+            entry.probe_until = None;
+        }
+    }
+
     /// The time left in the workspace's pause, without claiming the recheck
     /// that `remaining` hands the first caller after it: a pass of reads
     /// that holds that recheck asks this before each further read.

@@ -14,7 +14,9 @@ impl LocalInjector {
             return;
         }
         if pending.len() >= 1_000 {
-            pending.pop_front();
+            // An unfinished original cannot become a replacement worker's
+            // store after eviction. Untracked fleet inputs stay unknown.
+            return;
         }
         pending.push_back((key, store));
     }

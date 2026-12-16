@@ -846,21 +846,34 @@ async fn native_consumption_capability_backoff_does_not_pause_ordinary_ack() {
 
 #[tokio::test]
 async fn native_consumption_peer_delivery_preserves_legacy_ack_without_capability() {
-    let (_home, server, core, native, registration, mut delivery, _cloud) = fixture_kind("codex").await;
+    let (_home, server, core, native, registration, mut delivery, _cloud) =
+        fixture_kind("codex").await;
     let (id, message) = server.send_dm("owner", "native", "synthetic peer input");
-    delivery.id = id.clone(); delivery.message_id = message; delivery.sender = None; delivery.sender_id = None;
+    delivery.id = id.clone();
+    delivery.message_id = message;
+    delivery.sender = None;
+    delivery.sender_id = None;
     *native.allowed_peer.lock().unwrap() = Some(delivery.message_id.clone());
     core.handle_native_fixture(&delivery, &registration).await;
     assert_eq!(native.peer_attempts.load(Ordering::SeqCst), 1);
-    assert!(core.native_settlement_reservation(&registration, &id).is_none());
-    assert!(core.store.read(|store| store.native_reads.as_deref().unwrap_or_default().is_empty()));
-    assert!(!server.calls("POST", &format!("/v1/deliveries/{id}/ack")).is_empty());
-    assert!(server.calls("POST", &format!("/v1/deliveries/{id}/consume")).is_empty());
+    assert!(core
+        .native_settlement_reservation(&registration, &id)
+        .is_none());
+    assert!(core
+        .store
+        .read(|store| store.native_reads.as_deref().unwrap_or_default().is_empty()));
+    assert!(!server
+        .calls("POST", &format!("/v1/deliveries/{id}/ack"))
+        .is_empty());
+    assert!(server
+        .calls("POST", &format!("/v1/deliveries/{id}/consume"))
+        .is_empty());
 }
 
 #[tokio::test]
 async fn native_consumption_peer_late_input_survives_restart_and_preserves_acceptance() {
-    let (home, server, core, native, registration, mut delivery, cloud) = fixture_kind("codex").await;
+    let (home, server, core, native, registration, mut delivery, cloud) =
+        fixture_kind("codex").await;
     server.set_native_settlement(true);
     let (id, message) = server.send_dm("owner", "native", "synthetic peer input");
     delivery.id = id.clone();
@@ -879,11 +892,17 @@ async fn native_consumption_peer_late_input_survives_restart_and_preserves_accep
         .unwrap();
     assert!(acceptance.confirmed);
     assert!(acceptance.acceptance.as_ref().unwrap().turn_id.is_none());
-    assert!(server.calls("POST", &format!("/v1/deliveries/{id}/ack")).is_empty());
+    assert!(server
+        .calls("POST", &format!("/v1/deliveries/{id}/ack"))
+        .is_empty());
     core.retry_native_consumptions().await;
     let consume_path = format!("/v1/deliveries/{id}/consume");
     assert!(server.calls("POST", &consume_path).is_empty());
-    assert!(core.store.read(|store| store.native_reads.as_ref().unwrap()[0].consumption.is_none()));
+    assert!(core
+        .store
+        .read(|store| store.native_reads.as_ref().unwrap()[0]
+            .consumption
+            .is_none()));
     drop(core);
     let (restarted, _) = Core::with_plugins(
         config(home.path()),
@@ -915,7 +934,10 @@ async fn native_consumption_peer_late_input_survives_restart_and_preserves_accep
         .read(|store| store.native_reads.as_ref().unwrap()[0].clone());
     assert!(row.confirmed);
     assert_eq!(row.binding.accepted, acceptance.acceptance.unwrap());
-    assert_eq!(row.consumption.as_ref().unwrap().consume_turn_id, "provider-verified-later-turn");
+    assert_eq!(
+        row.consumption.as_ref().unwrap().consume_turn_id,
+        "provider-verified-later-turn"
+    );
     assert_eq!(native.peer_attempts.load(Ordering::SeqCst), 1);
     restarted.retry_native_consumptions().await;
     assert_eq!(
@@ -1134,6 +1156,7 @@ async fn native_consumption_discovery_does_not_claim_workspace_probe() {
         .await
         .is_none());
     assert_eq!(server.calls("GET", "/v1/deliveries/capabilities").len(), 1);
+    core.relaycast_backoff.hold_for_test(&capability);
     core.relaycast_backoff
         .record_write_pause(&workspace, Some(Duration::from_secs(60)));
     core.relaycast_backoff.expire_for_test(&workspace);
@@ -1161,4 +1184,190 @@ async fn native_consumption_discovery_does_not_claim_workspace_probe() {
         core.relaycast_write_allowed(&workspace),
         "successful discovery must leave workspace probe for settlement"
     );
+}
+
+#[tokio::test]
+async fn native_consumption_journal_write_failure_retains_handover_and_restart_intent() {
+    let (home, server, core, native, registration, mut delivery, cloud) =
+        fixture_kind("codex").await;
+    server.set_native_settlement(true);
+    let (id, message) = server.send_dm("owner", "native", "journal publication failure");
+    delivery.id = id.clone();
+    delivery.message_id = message;
+    delivery.sender = None;
+    delivery.sender_id = None;
+    *native.allowed_peer.lock().unwrap() = Some(delivery.message_id.clone());
+    let root = core.config.app_data_dir.join("native-input-recovery");
+    *native.peer_journal_fault.lock().unwrap() = Some(root.clone());
+    *native.peer_save_fault.lock().unwrap() = Some(
+        core.config
+            .app_data_dir
+            .join(crate::relay::app_store::STORE_FILE),
+    );
+    core.handle_native_fixture(&delivery, &registration).await;
+    let journal = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "json"))
+        .unwrap();
+    let original: Value = serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+    assert_eq!(
+        original["handover_confirmed"], false,
+        "publication after Delivered must fail in this fixture"
+    );
+    assert_eq!(core.native_unsaved_inputs.lock().unwrap().len(), 1);
+    core.handle_native_fixture(&delivery, &registration).await;
+    assert_eq!(native.peer_attempts.load(Ordering::SeqCst), 1);
+    assert!(server
+        .calls("POST", &format!("/v1/deliveries/{id}/settle"))
+        .is_empty());
+    drop(core);
+    crate::platform::fs::set_mode(&root, 0o700).unwrap();
+    drop(native.store_block.lock().unwrap().take());
+    let (restarted, _) = Core::with_plugins(
+        config(home.path()),
+        Plugins {
+            cloud,
+            injector: native.clone(),
+            ..Plugins::default()
+        },
+    );
+    // Restoring spawn metadata must not bypass an original existing-session fence.
+    let mut restored = registration.clone();
+    restored.spawn = Some(serde_json::from_value(json!({
+        "nodeID":"fixture-node", "nodeName":"fixture-node", "invocationID":"fixture-invocation", "harness":"codex"
+    })).unwrap());
+    restarted
+        .store
+        .update_latest(|store| store.update(restored.clone()))
+        .unwrap();
+    restarted.handle_native_fixture(&delivery, &restored).await;
+    assert_eq!(native.peer_attempts.load(Ordering::SeqCst), 1);
+    assert!(
+        restarted
+            .native_settlement_reservation(&restored, &id)
+            .is_none(),
+        "intent alone is not Delivered"
+    );
+    assert!(journal.exists());
+    // The exact provider input is the only promotion of an uncertain handover.
+    *native.input_turn.lock().unwrap() = Some("verified-recovery-turn".into());
+    restarted.handle_native_fixture(&delivery, &restored).await;
+    let acceptance = restarted
+        .native_settlement_reservation(&restored, &id)
+        .unwrap();
+    assert!(acceptance.confirmed);
+    assert_eq!(
+        serde_json::to_value(&acceptance.acceptance).unwrap(),
+        original["attempt"]["acceptance"]
+    );
+    assert_eq!(native.peer_attempts.load(Ordering::SeqCst), 1);
+    assert!(!journal.exists());
+    for action in ["ack", "fail"] {
+        assert!(server
+            .calls("POST", &format!("/v1/deliveries/{id}/{action}"))
+            .is_empty());
+    }
+}
+
+#[tokio::test]
+async fn native_consumption_fresh_delivery_falls_back_when_journal_unavailable_or_full() {
+    for full in [false, true] {
+        let (_home, server, core, native, registration, mut delivery, _cloud) =
+            fixture_kind("codex").await;
+        server.set_native_settlement(true);
+        let (id, message) = server.send_dm("owner", "native", "fresh ordinary fallback");
+        delivery.id = id.clone();
+        delivery.message_id = message;
+        delivery.sender = None;
+        delivery.sender_id = None;
+        *native.allowed_peer.lock().unwrap() = Some(delivery.message_id.clone());
+        let root = core.config.app_data_dir.join("native-input-recovery");
+        std::fs::create_dir_all(&root).unwrap();
+        if full {
+            for n in 0..1000 {
+                std::fs::write(root.join(format!("retained-{n}.json")), b"{}").unwrap();
+            }
+        } else {
+            std::fs::create_dir(root.join("journal.lock")).unwrap();
+        }
+        core.handle_native_fixture(&delivery, &registration).await;
+        assert_eq!(native.peer_attempts.load(Ordering::SeqCst), 1);
+        assert!(core.store.read(|store| store.was_handled(&id)));
+        assert!(core
+            .native_settlement_reservation(&registration, &id)
+            .is_none());
+        assert_eq!(
+            server
+                .calls("POST", &format!("/v1/deliveries/{id}/ack"))
+                .len(),
+            1
+        );
+        for action in ["settle", "consume"] {
+            assert!(server
+                .calls("POST", &format!("/v1/deliveries/{id}/{action}"))
+                .is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_consumption_unreadable_original_still_fences_injection() {
+    let (_home, server, core, native, registration, mut delivery, _cloud) =
+        fixture_kind("codex").await;
+    server.set_native_settlement(true);
+    let (id, message) = server.send_dm("owner", "native", "unreadable original");
+    delivery.id = id.clone();
+    delivery.message_id = message;
+    delivery.sender = None;
+    delivery.sender_id = None;
+    *native.allowed_peer.lock().unwrap() = Some(delivery.message_id.clone());
+    let text = format!(
+        "[via Agent Relay — from @fixture · ref {}]\nbody",
+        crate::relay::delivery::policy::MessageRef::of(&delivery.message_id)
+    );
+    let account = core.input_observation_account(&registration).await.unwrap();
+    assert!(core
+        .prepare_input_observation(&registration, &delivery, &text, &account)
+        .unwrap());
+    let root = core.config.app_data_dir.join("native-input-recovery");
+    let journal = std::fs::read_dir(root)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "json"))
+        .unwrap();
+    std::fs::write(&journal, b"incomplete original").unwrap();
+    core.handle_native_fixture(&delivery, &registration).await;
+    assert_eq!(native.peer_attempts.load(Ordering::SeqCst), 0);
+    assert!(!core.store.read(|store| store.was_handled(&id)));
+    for action in ["ack", "settle", "consume"] {
+        assert!(server
+            .calls("POST", &format!("/v1/deliveries/{id}/{action}"))
+            .is_empty());
+    }
+}
+
+#[tokio::test]
+async fn native_consumption_capability_plan_limit_has_no_workspace_pause_notice() {
+    let (_home, server, core, _native, registration, _delivery, _cloud) =
+        fixture_kind("codex").await;
+    server.set_api_error(
+        "GET /v1/deliveries/capabilities",
+        Some((429, "plan_limit_exceeded")),
+    );
+    let mut events = core.hub.subscribe();
+    assert!(core
+        .input_observation_account(&registration)
+        .await
+        .is_none());
+    assert_eq!(server.calls("GET", "/v1/deliveries/capabilities").len(), 1);
+    while let Ok(event) = events.try_recv() {
+        assert!(!event.data.to_string().contains("messages are paused"));
+    }
+    let (_, token) = core
+        .store
+        .read(|s| s.credential_for_agent_id(&registration.agent_id))
+        .unwrap();
+    let workspace = core.relaycast_registration_scope(&registration, &token);
+    assert!(core.relaycast_write_allowed(&workspace));
 }

@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 const MAX_READS: usize = 1_000;
 
 mod recovery;
-use recovery::RecoveredInput;
+pub(crate) use recovery::RecoveredInput;
 
 #[cfg(test)]
 fn input_gate_note(reason: &str) {
@@ -28,8 +28,6 @@ fn input_recipient_matches(current: &Registration, original: &Registration) -> b
         && current.base_url == original.base_url
         && current.target == original.target
         && current.gate == original.gate
-        && current.spawn.is_none()
-        && original.spawn.is_none()
 }
 
 fn input_recipient_current(store: &Store, registration: &Registration) -> bool {
@@ -549,7 +547,13 @@ impl Core {
             sdk_gaps::supports_delivery_settlement(&http).await
         }
         .await;
-        self.observe_relaycast_result(&capability, &discovery);
+        // Discovery is an optional operation, not a workspace message pause.
+        match &discovery {
+            Ok(_) => self.relaycast_backoff.record_success(&capability),
+            Err(error) => {
+                let _ = self.relaycast_backoff.record_error(&capability, error);
+            }
+        }
         #[cfg(test)]
         if !matches!(discovery, Ok(true)) {
             input_gate_note("capability unavailable");

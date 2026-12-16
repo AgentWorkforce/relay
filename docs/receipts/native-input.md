@@ -28,17 +28,23 @@ implemented; the separate trusted Codex helper-read producer remains available.
 
 ## Failed-store recovery
 
-A confirmed handover first writes its exact original acceptance and input to
-an independent private recovery journal, atomically with file and directory
-sync. The main agent-store commit follows. If that commit fails, queue retries
-and a reopened Core import the same evidence before any injection or legacy
-ACK path. Recovery requires the original account and recipient/session/gate
-scope. The journal entry is removed only after the main store holds acceptance;
-read-capacity exhaustion may still leave Read unknown.
+Before native dispatch, Core atomically reserves the exact delivery and original
+input in a private journal. Confirmed injection promotes that intent to its
+original acceptance; a separate in-memory fence retains the confirmation if
+publication fails. The main agent-store commit follows. Queue retries recover
+that confirmation before injection or legacy ACK. After a restart, an uncertain
+intent is observed against exact provider input evidence and is never resent.
+Recovery requires the original account and recipient/session/gate; refreshed
+spawn metadata does not change that fence. The entry is removed only after the
+main store holds acceptance. Read-capacity exhaustion may leave Read unknown. Pending original worker-store
+bindings are also retained without eviction; at their tracking limit, later fleet
+inputs remain unknown rather than adopting a replacement worker’s store.
 
-Recovery admission pauses when 1,000 pending entries are present. Unfinished
-records are not evicted. Capability discovery checks workspace pauses without
-claiming a write probe and keeps its own failure backoff isolated.
+Unfinished records are not evicted. At 1,000 pending entries, or when a fresh key
+is confirmed absent but the journal is unavailable, new messages use ordinary
+delivery with unknown Read. Existing or unreadable originals remain fenced.
+Capability discovery checks workspace pauses without claiming a write probe and
+keeps its failure backoff and notices isolated from ordinary delivery.
 
 QA checkpoint writers publish complete JSON by atomic rename. An unconfirmed
 native reservation remains eligible for retry until the test deadline; ordinary
