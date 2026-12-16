@@ -136,6 +136,15 @@ async fn owned_native_consume_sender_reconnect_qa() {
         })
         .unwrap();
     assert!(core.rediscover_workspace());
+    // Discovery normalizes registration metadata (including machine prefix).
+    // Delivery in production receives this current authoritative store view.
+    let (registration, token) = core
+        .store
+        .read(|store| store.credential_for_agent_id(word(actor, "id")))
+        .expect("current QA recipient missing");
+    assert!(registration.target.id == session && registration.base_url == origin);
+    let http = sdk_gaps::http(origin, &token).unwrap();
+    assert!(sdk_gaps::supports_delivery_settlement(&http).await.unwrap());
     let _flag = crate::relay::codex::compact::FLAG_LOCK.lock().unwrap();
     crate::relay::codex::compact::set_enabled(false);
     let delivery =
