@@ -57,7 +57,7 @@ pub const SPAWN_SETTING: &str = "spawn_delegate_approvals";
 pub const GATE_ONLY: &str = "Approvals from owners' delegates are not available on this computer: it reaches its workspace only through relaygate, without the Agent Relay Cloud session that attests them.";
 
 /// The action classes an approval may name (wire contract v1, §16.1).
-pub const CLASSES: [&str; 10] = [
+pub const CLASSES: [&str; 11] = [
     "merge",
     "pr_ops",
     "deploy",
@@ -68,11 +68,17 @@ pub const CLASSES: [&str; 10] = [
     "external_comms",
     PROMPT_APPROVAL,
     CONFIG_CHANGE,
+    PUSH,
 ];
 
 /// The class of operations on a pull request, targeting
 /// `owner/repo#N:<op>`.
 pub const PR_OPS: &str = "pr_ops";
+
+/// The class of pushing one commit to a feature branch
+/// (`owner/repo:<branch>@<sha40>`) or opening a pull request from one
+/// (`owner/repo:pr-open:<head>[-><base>]`).
+pub const PUSH: &str = "push";
 
 /// The class whose one action changes one setting of the recipient session
 /// (`<agent id>:<setting>=<value>`, exact): single use, redeemed right
@@ -341,6 +347,51 @@ impl Action {
         Some((pull, words))
     }
 
+    /// A `push` action's target as (repository, operation in words):
+    /// `owner/repo:<branch>@<sha40>` or `owner/repo:pr-open:<head>[-><base>]`.
+    /// `None` for another class or a malformed target. Shape only: which
+    /// branches may be pushed is Cloud's to decide, at attest and at redeem.
+    pub fn push_op(&self) -> Option<(&str, String)> {
+        if self.class != PUSH {
+            return None;
+        }
+        let (repo, rest) = self.target.split_once(':')?;
+        let named = |value: &str| {
+            !value.is_empty()
+                && !value.chars().any(|c| {
+                    matches!(c, ':' | '*')
+                        || c.is_whitespace()
+                        || crate::relay::delivery::policy::is_control_or_newline(c)
+                })
+        };
+        let (owner, name) = repo.split_once('/')?;
+        if !named(owner) || !named(name) || repo.contains('#') || name.contains('/') {
+            return None;
+        }
+        let words = match rest.strip_prefix("pr-open:") {
+            Some(heads) => match heads.split_once("->") {
+                None if named(heads) => format!("open a pull request from {heads}"),
+                Some((head, base)) if named(head) && named(base) && !base.contains("->") => {
+                    format!("open a pull request from {head} into {base}")
+                }
+                _ => return None,
+            },
+            None => {
+                // A branch may hold `@`: the commit follows the last one.
+                let (branch, sha) = rest.rsplit_once('@')?;
+                let commit = sha.len() == 40
+                    && sha
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+                if !named(branch) || !commit {
+                    return None;
+                }
+                format!("push {} to {branch}", &sha[..8])
+            }
+        };
+        Some((repo, words))
+    }
+
     /// The action in words, as the delegate line lists it: `merge X if CI
     /// is green and head is 3f2a1c9e`, or for a `config_change`, `change
     /// <setting> to <value> on @<agent id>`.
@@ -360,7 +411,7 @@ impl Action {
                 one_line(value),
                 one_line(agent)
             ),
-            None => match self.pr_op() {
+            None => match self.pr_op().or_else(|| self.push_op()) {
                 Some((pull, op)) => format!("{} on {} {exact}", one_line(&op), one_line(pull)),
                 None => format!("{} {}", one_line(&self.class), one_line(&self.target)),
             },
@@ -638,8 +689,9 @@ pub fn verify(jws: &str, keys: &KeySet, expected: Expected<'_>) -> Result<Claims
                 && action.conditions.iter().all(Condition::is_valid)
                 && (action.class != CONFIG_CHANGE || action.config_change().is_some())
                 && (action.class != PR_OPS || action.pr_op().is_some())
+                && (action.class != PUSH || action.push_op().is_some())
                 && (action.class != PROMPT_APPROVAL || action.conditions.is_empty())
-                && (action.class != CONFIG_CHANGE
+                && (!matches!(action.class.as_str(), CONFIG_CHANGE | PUSH)
                     || action.conditions.iter().all(|c| c.kind == "not_before"))
         });
     // A config change is always single use.

@@ -434,6 +434,25 @@ describe('delegate approvals', () => {
         { single_use: true }
       )
     ).toBeUndefined();
+    const sha = 'a'.repeat(40);
+    for (const target of [
+      `acme/api:feat/#12@${sha}`,
+      'acme/api:pr-open:feat/x',
+      'acme/api:pr-open:feat/x->main',
+    ]) {
+      expect(one({ class: 'push', target }), target).toBeDefined();
+      expect(one({ class: 'push', target, conditions: [{ type: 'ci_green' }] }), target).toBeUndefined();
+    }
+    for (const target of [
+      'acme/api:feat/x',
+      `acme/api:*@${sha}`,
+      `acme/api:a:b@${sha}`,
+      'acme/api#12',
+      'acme/api:pr-open:a->b->c',
+      'acme/api:pr-open:a->',
+    ]) {
+      expect(one({ class: 'push', target }), target).toBeUndefined();
+    }
     expect(parsePrOpsTarget('acme//api#12:close')).toBeUndefined();
     expect(parsePrOpsTarget('acme/api#12:label=help wanted')).toEqual({
       pull: 'acme/api#12',
