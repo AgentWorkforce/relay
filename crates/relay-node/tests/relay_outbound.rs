@@ -2000,10 +2000,10 @@ async fn an_expired_connect_is_never_adopted() {
     h.stop().await;
 }
 
-// An agent spawned here is never synced to the hosted MCP, so it is given
-// the socket alone; told to join first, it was refused and messaged no one.
+// An agent spawned here is not synced to the hosted MCP: told to join there
+// first, it was refused and messaged no one. The socket comes first.
 #[tokio::test]
-async fn a_starting_spawned_codex_is_given_the_socket_and_never_join_relay() {
+async fn a_starting_spawned_codex_messages_through_the_socket_without_joining() {
     let h = Harness::start().await;
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;
     h.core
@@ -2034,9 +2034,16 @@ async fn a_starting_spawned_codex_is_given_the_socket_and_never_join_relay() {
     assert!(text.starts_with("This session is on Agent Relay as @codex-api (codex-api@"));
     let send = format!("send --socket '{}' --to '<name>'", h.relay_socket.display());
     assert!(text.contains(&send), "{text}");
-    assert!(text.contains("do not call join_relay"), "{text}");
-    assert!(!text.contains("desktop_address="), "{text}");
-    assert!(!text.contains("verified_native"), "{text}");
+    assert!(text.contains("which need no join"), "{text}");
+    assert!(
+        text.find(&send).unwrap() < text.find("join_relay").unwrap(),
+        "{text}"
+    );
+    assert!(
+        text.contains("that does not affect these commands, so keep using them"),
+        "{text}"
+    );
+    assert!(!text.contains("The local registration alone"), "{text}");
     h.stop().await;
 }
 

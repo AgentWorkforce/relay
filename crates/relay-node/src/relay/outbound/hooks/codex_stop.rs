@@ -507,8 +507,8 @@ impl Outbound {
     ) -> String {
         use crate::relay::hosted_mcp::{codex_preamble, codex_spawned_preamble};
         match identity {
-            Some((name, address, _)) if self.core.is_spawned(target) => {
-                codex_spawned_preamble((name, address), commands)
+            Some(identity) if self.core.is_spawned(target) => {
+                codex_spawned_preamble(identity, commands)
             }
             identity => codex_preamble(identity, commands),
         }

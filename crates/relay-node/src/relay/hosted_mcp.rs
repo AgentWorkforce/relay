@@ -98,9 +98,9 @@ impl Core {
         self.declared_mcp_access(target)
     }
 
-    /// Whether `target` is an agent this computer spawned. Desktop never
-    /// syncs one to the hosted MCP as a chat's identity, taken over or not,
-    /// so `join_relay` always refuses it ("not synced to your desktop
+    /// Whether `target` is an agent this computer spawned. Desktop does
+    /// not sync one to the hosted MCP as a chat's identity, taken over or
+    /// not, so `join_relay` refuses it ("not synced to your desktop
     /// account"); it is given the session socket's commands instead.
     pub(crate) fn is_spawned(&self, target: &Target) -> bool {
         self.store.read(|store| {
@@ -650,22 +650,27 @@ pub fn codex_preamble(
 }
 
 /// [`codex_preamble`] for an agent this computer spawned: the session
-/// socket's commands alone. The hosted MCP never has its identity
-/// (`Core::is_spawned`), so told to link there first it reported that its
-/// desktop identity could not be verified and messaged no one.
+/// socket's commands first, which always act as it. Desktop does not sync a
+/// spawned agent to the hosted MCP as a chat (`Core::is_spawned`), so told to
+/// link there first it was refused, and messaged no one. Linking is still
+/// named, for the tools only the MCP has, but its refusal stops nothing.
 pub fn codex_spawned_preamble(
-    (name, address): (&str, &str),
+    (name, address, link_address): (&str, &str, &str),
     commands: &CodexSocketCommands,
 ) -> String {
     let text = format!(
         "This session is on Agent Relay as @{} ({}), an agent started by Agent Relay. Message \
-         other agents only with these commands: list them with {agents} and send a DM with {send} \
-         (the body is the message; --address <address> in place of --to <name> names an agent by \
-         its address, and --reply-to <message id> answers beneath a message). {whoami} reports \
-         this session's name. The agent-relay MCP tools cannot act as this session: do not call \
-         join_relay or send_relay_message. {QUOTING_RULE} {ROUTE_RULE}",
+         other agents with these commands, which need no join: list them with {agents} and send a \
+         DM with {send} (the body is the message; --address <address> in place of --to <name> \
+         names an agent by its address, and --reply-to <message id> answers beneath a message). \
+         {whoami} reports this session's name. Use the agent-relay MCP tools only for what these \
+         commands cannot do, and only after join_relay desktop_address=\"{}\" returns \
+         linked=desktop. It may refuse an agent started by Agent Relay, saying that this chat is \
+         not synced: that does not affect these commands, so keep using them. \
+         {QUOTING_RULE} {ROUTE_RULE}",
         argument(name),
         argument(address),
+        argument(link_address),
         agents = commands.agents,
         send = commands.send,
         whoami = commands.whoami,
