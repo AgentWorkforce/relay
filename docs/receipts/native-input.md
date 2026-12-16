@@ -33,11 +33,18 @@ input in a private journal. Confirmed injection promotes that intent to its
 original acceptance; a separate in-memory fence retains the confirmation if
 publication fails. The main agent-store commit follows. Queue retries recover
 that confirmation before injection or legacy ACK. After a restart, an uncertain
-intent is observed against exact provider input evidence and is never resent.
+intent is observed against the original provider's delivery confirmation or exact
+input evidence. A still-untaken hook offer may safely finish its original route:
+the hook claim is atomically checked before another route takes it. Taken,
+missing or unreadable claims never authorize another submission. Delivery-only
+confirmation, including a terminal pointer, does not create Read.
 Recovery requires the original account and recipient/session/gate; refreshed
 spawn metadata does not change that fence. The entry is removed only after the
 main store holds acceptance. Read-capacity exhaustion may leave Read unknown. Pending original worker-store
-bindings are also retained without eviction; at their tracking limit, later fleet
+bindings are resolved from the actual fleet router before dispatch and saved in
+the durable intent. The handover rechecks that the prepared store still matches;
+a replacement worker cannot overwrite it. Bindings are retained without
+eviction; at their tracking limit, later fleet
 inputs remain unknown rather than adopting a replacement worker’s store.
 
 Unfinished records are not evicted. At 1,000 pending entries, or when a fresh key

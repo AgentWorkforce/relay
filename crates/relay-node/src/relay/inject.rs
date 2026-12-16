@@ -221,6 +221,33 @@ pub trait Injector: Send + Sync + 'static {
         None
     }
 
+    /// Resolve and freeze the actual input route before its first submission.
+    fn prepare_input_store(&self, target: &Target, message_id: &str) -> Option<InputStore> {
+        self.input_store(target, message_id)
+    }
+
+    /// Release a receipt-only route pin when admission falls back before dispatch.
+    fn abandon_input_store_preparation(
+        &self,
+        _target: &Target,
+        _message_id: &str,
+        _not_submitted: bool,
+    ) {
+    }
+
+    /// Progress only the original handoff. New submissions require positive
+    /// provider proof that its original offer was not taken; otherwise observe.
+    fn progress_input_handoff(
+        &self,
+        _target: &Target,
+        _message_id: &str,
+        _text: &str,
+        _store: Option<&InputStore>,
+        _resume_untaken_offer: bool,
+    ) -> Option<InjectOutcome> {
+        None
+    }
+
     fn consumed_input_in_store(
         &self,
         target: &Target,

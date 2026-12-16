@@ -462,6 +462,33 @@ impl CodexRouter {
         InjectOutcome::Accepted(QUEUE_UNREADABLE.into())
     }
 
+    /// Observe the original delivery independently of full model-input Read
+    /// evidence. Only an existing, untaken hook offer may finish routing; an
+    /// absent, taken or unreadable claim never authorizes another submission.
+    pub(crate) fn continue_input_handoff(
+        &self,
+        thread: &str,
+        message_id: &str,
+        text: &str,
+        pointer: &dyn Fn() -> Option<String>,
+        resume_untaken_offer: bool,
+    ) -> InjectOutcome {
+        let offered = self
+            .turns()
+            .is_some_and(|turns| turns.claimed(message_id) == super::turn_hook::Claimed::Offered)
+            || self
+                .stop_hook
+                .as_ref()
+                .is_some_and(|inbox| inbox.is_held(message_id));
+        if resume_untaken_offer && offered {
+            // inject_with atomically claims/withdraws the offer before another
+            // route can take it; a racing hook claim remains observation-only.
+            self.inject_with(thread, message_id, text, pointer)
+        } else {
+            self.observe(thread, message_id)
+        }
+    }
+
     /// Puts `text` into `thread`, never through a running turn's hook:
     /// Relay Connect observes an accepted handoff only through the queue
     /// and the rollout (`observe`). Blocking.

@@ -2,6 +2,102 @@
 use super::*;
 
 impl LocalInjector {
+    pub(super) fn pin_codex_input_router(
+        &self,
+        target: &Target,
+        message: &str,
+        router: &CodexRouter,
+    ) -> crate::relay::inject::InputStore {
+        use crate::relay::inject::InputStore;
+        let selected = router
+            .input_store()
+            .unwrap_or(InputStore::Unavailable)
+            .checked();
+        self.remember_input_store(target, message, selected);
+        if self
+            .input_stores
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(key, _)| *key == (target.key(), message.into()))
+        {
+            self.input_route_pins
+                .lock()
+                .unwrap()
+                .insert((target.key(), message.into()));
+        }
+        self.input_stores
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(key, _)| *key == (target.key(), message.into()))
+            .map(|(_, store)| store.clone())
+            .unwrap_or(InputStore::Unavailable)
+    }
+
+    pub(super) fn codex_input_router_matches(
+        &self,
+        target: &Target,
+        message: &str,
+        router: &CodexRouter,
+    ) -> bool {
+        if !self
+            .input_route_pins
+            .lock()
+            .unwrap()
+            .contains(&(target.key(), message.into()))
+        {
+            return true;
+        }
+        use crate::relay::inject::InputStore;
+        let original = self
+            .input_stores
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(key, _)| *key == (target.key(), message.into()))
+            .map(|(_, store)| store.clone());
+        !matches!(original, Some(InputStore::Codex { .. })) || original == router.input_store()
+    }
+
+    pub(super) fn original_input_router(
+        &self,
+        store: Option<&crate::relay::inject::InputStore>,
+    ) -> Option<Arc<CodexRouter>> {
+        use crate::relay::inject::InputStore;
+        let Some(InputStore::Codex { home, sqlite_home }) = store else {
+            return None;
+        };
+        if !home.is_absolute() || !sqlite_home.is_absolute() {
+            return None;
+        }
+        if self.codex.input_store().as_ref() == store {
+            return Some(self.codex.clone());
+        }
+        if let Some(router) = self
+            .fleet_codex
+            .lock()
+            .unwrap()
+            .values()
+            .map(|cached| cached.router.clone())
+            .find(|r| r.input_store().as_ref() == store)
+        {
+            return Some(router);
+        }
+        Some(Arc::new(CodexRouter::new(Arc::new(
+            SystemCodexRoutes::new(
+                CodexConfig {
+                    home: home.clone(),
+                    sqlite_home: sqlite_home.clone(),
+                    executable: None,
+                    ipc_socket: home.join("ipc/ipc.sock"),
+                },
+                self.table.clone(),
+                self.config.uid,
+            ),
+        ))))
+    }
+
     pub(super) fn remember_input_store(
         &self,
         target: &Target,

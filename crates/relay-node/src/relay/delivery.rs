@@ -1781,7 +1781,10 @@ impl Core {
             .map(|account| (account, text.clone()));
         if !self.has_pending_native_settlement(registration, &delivery.id) {
             if let Some((account, text)) = &input_text {
-                match self.prepare_input_observation(registration, delivery, text, account) {
+                match self
+                    .prepare_input_observation(registration, delivery, text, account)
+                    .await
+                {
                     Ok(true) => {}
                     Ok(false) => input_text = None,
                     Err(_) => {

@@ -78,6 +78,12 @@ impl CodexHarness {
             }
             FleetCodexResolutionRouter::NotManaged => self.injector.codex.clone(),
         };
+        if !self
+            .injector
+            .codex_input_router_matches(target, &payload.id, &router)
+        {
+            return InjectOutcome::Waiting("Waiting for the original Codex worker.".into());
+        }
         let input_store = router
             .input_store()
             .unwrap_or(crate::relay::inject::InputStore::Unavailable);

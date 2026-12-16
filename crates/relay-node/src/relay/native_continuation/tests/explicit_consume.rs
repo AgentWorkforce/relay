@@ -1329,6 +1329,7 @@ async fn native_consumption_unreadable_original_still_fences_injection() {
     let account = core.input_observation_account(&registration).await.unwrap();
     assert!(core
         .prepare_input_observation(&registration, &delivery, &text, &account)
+        .await
         .unwrap());
     let root = core.config.app_data_dir.join("native-input-recovery");
     let journal = std::fs::read_dir(root)
@@ -1428,4 +1429,76 @@ async fn native_consumption_uncertain_handover_avoids_legacy_terminal_settlement
             .calls("POST", &format!("/v1/deliveries/{id}/{action}"))
             .is_empty());
     }
+}
+
+#[tokio::test]
+async fn native_consumption_pending_handoff_can_confirm_delivery_without_read_after_restart() {
+    let (home, server, core, native, registration, mut delivery, cloud) =
+        fixture_kind("codex").await;
+    server.set_native_settlement(true);
+    let (id, message) = server.send_dm("owner", "native", "pending pointer delivery");
+    delivery.id = id.clone();
+    delivery.message_id = message;
+    delivery.sender = None;
+    delivery.sender_id = None;
+    *native.allowed_peer.lock().unwrap() = Some(delivery.message_id.clone());
+    *native.peer_outcome.lock().unwrap() = Some(InjectOutcome::WaitingForTurn(
+        "original provider owns the handoff".into(),
+    ));
+    let source = crate::relay::inject::InputStore::Codex {
+        home: home.path().join("original-worker"),
+        sqlite_home: home.path().join("original-sqlite"),
+    };
+    *native.input_store_snapshot.lock().unwrap() = Some(source.clone());
+    core.handle_native_fixture(&delivery, &registration).await;
+    assert!(core
+        .native_settlement_reservation(&registration, &id)
+        .is_none());
+    let root = core.config.app_data_dir.join("native-input-recovery");
+    let path = std::fs::read_dir(root)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "json"))
+        .unwrap();
+    let intent: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(
+        intent["binding"]["input_store"],
+        serde_json::to_value(&source).unwrap()
+    );
+    drop(core);
+    let (restarted, _) = Core::with_plugins(
+        config(home.path()),
+        Plugins {
+            cloud,
+            injector: native.clone(),
+            ..Plugins::default()
+        },
+    );
+    native.handoff_delivered.store(true, Ordering::SeqCst);
+    restarted
+        .handle_native_fixture(&delivery, &registration)
+        .await;
+    assert!(
+        restarted
+            .native_settlement_reservation(&registration, &id)
+            .unwrap()
+            .confirmed
+    );
+    restarted.retry_native_consumptions().await;
+    assert_eq!(native.peer_attempts.load(Ordering::SeqCst), 1);
+    assert!(native.handoff_probes.load(Ordering::SeqCst) > 0);
+    let row = restarted
+        .store
+        .read(|store| store.native_reads.as_ref().unwrap()[0].clone());
+    assert!(
+        row.consumption.is_none(),
+        "delivery confirmation is not Read"
+    );
+    assert_eq!(row.binding.input_store, Some(source));
+    assert!(server
+        .calls("POST", &format!("/v1/deliveries/{id}/consume"))
+        .is_empty());
+    assert!(server
+        .calls("POST", &format!("/v1/deliveries/{id}/ack"))
+        .is_empty());
 }

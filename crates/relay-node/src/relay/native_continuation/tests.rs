@@ -126,6 +126,8 @@ struct Native {
     peer_save_fault: Mutex<Option<std::path::PathBuf>>,
     peer_journal_fault: Mutex<Option<std::path::PathBuf>>,
     peer_outcome: Mutex<Option<InjectOutcome>>,
+    handoff_delivered: AtomicBool,
+    handoff_probes: std::sync::atomic::AtomicUsize,
     input_turn: Mutex<Option<String>>,
     input_store_snapshot: Mutex<Option<crate::relay::inject::InputStore>>,
     busy_save_fault: Mutex<Option<std::path::PathBuf>>,
@@ -139,6 +141,19 @@ struct Native {
 impl Injector for Native {
     fn input_store(&self, _: &Target, _: &str) -> Option<crate::relay::inject::InputStore> {
         self.input_store_snapshot.lock().unwrap().clone()
+    }
+    fn progress_input_handoff(
+        &self,
+        _: &Target,
+        message: &str,
+        _: &str,
+        _: Option<&crate::relay::inject::InputStore>,
+        _: bool,
+    ) -> Option<InjectOutcome> {
+        self.handoff_probes.fetch_add(1, Ordering::SeqCst);
+        (self.allowed_peer.lock().unwrap().as_deref() == Some(message)
+            && self.handoff_delivered.load(Ordering::SeqCst))
+        .then_some(InjectOutcome::Delivered)
     }
     fn inject(&self, _: &Target, message_id: &str, _: &str) -> InjectOutcome {
         if self.allowed_peer.lock().unwrap().as_deref() == Some(message_id) {

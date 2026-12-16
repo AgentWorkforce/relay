@@ -195,7 +195,7 @@ impl Core {
     /// Reserve before dispatch. Failure is ordinary-delivery fallback only
     /// after this exact key was positively observed absent; existing or unreadable
     /// originals always remain fenced by recover_input_handoff.
-    pub(crate) fn prepare_input_observation(
+    pub(crate) async fn prepare_input_observation(
         &self,
         registration: &Registration,
         delivery: &Delivery,
@@ -211,6 +211,13 @@ impl Core {
         if load(&path)?.is_some() {
             return Err(failed(&path, "original input already reserved"));
         }
+        let injector = self.plugins.injector.clone();
+        let target = registration.target.clone();
+        let message = delivery.message_id.clone();
+        let input_store =
+            tokio::task::spawn_blocking(move || injector.prepare_input_store(&target, &message))
+                .await
+                .unwrap_or(Some(crate::relay::inject::InputStore::Unavailable));
         let reserve = || -> Result<bool, StoreError> {
             let root = journal_root(self);
             let lock = crate::platform::fs::open_private_lock(&root.join("journal.lock"))
@@ -233,10 +240,8 @@ impl Core {
                 return Ok(false);
             };
             entry.handover_confirmed = false;
-            entry.binding.input_store = self
-                .plugins
-                .injector
-                .input_store(&registration.target, &delivery.message_id)
+            entry.binding.input_store = input_store
+                .clone()
                 .map(crate::relay::inject::InputStore::checked);
             entry.binding.ingress_seal =
                 message_pointer::authenticate(&entry.binding.ingress_bytes())
@@ -248,13 +253,21 @@ impl Core {
                 .insert(path.clone(), entry);
             Ok(true)
         };
-        match reserve() {
+        let result = match reserve() {
             Ok(saved) => Ok(saved),
             Err(error) => match load(&path) {
                 Ok(None) => Ok(false),
                 _ => Err(error),
             },
+        };
+        if !matches!(result, Ok(true)) {
+            self.plugins.injector.abandon_input_store_preparation(
+                &registration.target,
+                &delivery.message_id,
+                false,
+            );
         }
+        result
     }
 
     fn write_input_recovery(&self, path: &Path, entry: &RecoveredInput) -> Result<(), StoreError> {
@@ -280,6 +293,13 @@ impl Core {
         );
         match outcome {
             InjectOutcome::Retry(_) | InjectOutcome::Waiting(_) | InjectOutcome::Refused(_) => {
+                if !matches!(outcome, InjectOutcome::Waiting(_)) {
+                    self.plugins.injector.abandon_input_store_preparation(
+                        &registration.target,
+                        &delivery.message_id,
+                        true,
+                    );
+                }
                 let _ = std::fs::remove_file(&path);
                 self.native_unsaved_inputs.lock().unwrap().remove(&path);
             }
@@ -423,6 +443,7 @@ impl Core {
         path: &Path,
         entry: &RecoveredInput,
         registration: &Registration,
+        resume_untaken_offer: bool,
     ) -> RecoveredInput {
         if entry.handover_confirmed
             || entry.scope != authority_scope(registration)
@@ -441,10 +462,21 @@ impl Core {
         let message = entry.attempt.message_id.clone();
         let input_store = entry.binding.input_store.clone();
         let proof = tokio::task::spawn_blocking(move || {
-            injector.consumed_input_in_store(&target, &message, &text, input_store.as_ref())
+            matches!(
+                injector.progress_input_handoff(
+                    &target,
+                    &message,
+                    &text,
+                    input_store.as_ref(),
+                    resume_untaken_offer
+                ),
+                Some(crate::relay::inject::InjectOutcome::Delivered)
+            ) || injector
+                .consumed_input_in_store(&target, &message, &text, input_store.as_ref())
+                .is_some_and(|turn| !turn.trim().is_empty())
         })
         .await;
-        if !matches!(proof, Ok(Some(ref turn)) if !turn.trim().is_empty()) {
+        if !matches!(proof, Ok(true)) {
             return entry.clone();
         }
         let mut confirmed = entry.clone();
@@ -484,7 +516,12 @@ impl Core {
                     && entry.attempt.message_id == delivery.message_id
                 {
                     let entry = self
-                        .observe_uncertain_input(&path, &entry, registration)
+                        .observe_uncertain_input(
+                            &path,
+                            &entry,
+                            registration,
+                            self.hand_over_held(registration, delivery).is_none(),
+                        )
                         .await;
                     let _ = self.install_recovered_input(&path, &entry, registration);
                 }
@@ -529,7 +566,7 @@ impl Core {
                 continue;
             };
             let entry = self
-                .observe_uncertain_input(&path, &entry, &registration)
+                .observe_uncertain_input(&path, &entry, &registration, false)
                 .await;
             let _ = self.install_recovered_input(&path, &entry, &registration);
         }
