@@ -122,6 +122,8 @@ struct Native {
     busy: AtomicBool,
     refused_message: Mutex<Option<String>>,
     allowed_peer: Mutex<Option<String>>,
+    peer_attempts: std::sync::atomic::AtomicUsize,
+    input_turn: Mutex<Option<String>>,
     busy_save_fault: Mutex<Option<std::path::PathBuf>>,
     store_block: Mutex<Option<BlockFixtureStore>>,
     reserved: AtomicBool,
@@ -133,9 +135,14 @@ struct Native {
 impl Injector for Native {
     fn inject(&self, _: &Target, message_id: &str, _: &str) -> InjectOutcome {
         if self.allowed_peer.lock().unwrap().as_deref() == Some(message_id) {
+            self.peer_attempts.fetch_add(1, Ordering::SeqCst);
             return InjectOutcome::Delivered;
         }
         panic!("unexpected peer input for fixture message {message_id}")
+    }
+    fn consumed_input(&self, _: &Target, message_id: &str, _: &str) -> Option<String> {
+        if self.allowed_peer.lock().unwrap().as_deref() != Some(message_id) { return None; }
+        self.input_turn.lock().unwrap().clone()
     }
     fn final_answer(&self, _: &Target, _: &str) -> Option<String> {
         None

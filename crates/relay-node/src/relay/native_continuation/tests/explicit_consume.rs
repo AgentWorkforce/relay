@@ -774,3 +774,49 @@ async fn native_consumption_core_recovers_lost_response_after_recipient_restart_
         "dropping an original evidence field cannot be an exact replay"
     );
 }
+
+#[tokio::test]
+async fn native_consumption_peer_delivery_preserves_legacy_ack_without_capability() {
+    let (_home, server, core, native, registration, mut delivery, _cloud) = fixture_kind("codex").await;
+    let (id, message) = server.send_dm("owner", "native", "synthetic peer input");
+    delivery.id = id.clone(); delivery.message_id = message; delivery.sender = None; delivery.sender_id = None;
+    *native.allowed_peer.lock().unwrap() = Some(delivery.message_id.clone());
+    core.handle_native_fixture(&delivery, &registration).await;
+    assert_eq!(native.peer_attempts.load(Ordering::SeqCst), 1);
+    assert!(core.native_settlement_reservation(&registration, &id).is_none());
+    assert!(core.store.read(|store| store.native_reads.as_deref().unwrap_or_default().is_empty()));
+    assert!(!server.calls("POST", &format!("/v1/deliveries/{id}/ack")).is_empty());
+    assert!(server.calls("POST", &format!("/v1/deliveries/{id}/consume")).is_empty());
+}
+
+#[tokio::test]
+async fn native_consumption_peer_late_input_survives_restart_and_preserves_acceptance() {
+    let (home, server, core, native, registration, mut delivery, cloud) = fixture_kind("codex").await;
+    server.set_native_settlement(true);
+    let (id, message) = server.send_dm("owner", "native", "synthetic peer input");
+    delivery.id = id.clone(); delivery.message_id = message; delivery.sender = None; delivery.sender_id = None;
+    *native.allowed_peer.lock().unwrap() = Some(delivery.message_id.clone());
+    core.handle_native_fixture(&delivery, &registration).await;
+    let acceptance = core.native_settlement_reservation(&registration, &id).unwrap();
+    assert!(acceptance.confirmed);
+    assert!(acceptance.acceptance.as_ref().unwrap().turn_id.is_none());
+    assert!(server.calls("POST", &format!("/v1/deliveries/{id}/ack")).is_empty());
+    core.retry_native_consumptions().await;
+    let consume_path = format!("/v1/deliveries/{id}/consume");
+    assert!(server.calls("POST", &consume_path).is_empty());
+    assert!(core.store.read(|store| store.native_reads.as_ref().unwrap()[0].consumption.is_none()));
+    drop(core);
+    let (restarted, _) = Core::with_plugins(config(home.path()), Plugins {
+        cloud, injector: native.clone(), ..Plugins::default()
+    });
+    *native.input_turn.lock().unwrap() = Some("provider-verified-later-turn".into());
+    restarted.retry_native_consumptions().await;
+    let row = restarted.store.read(|store| store.native_reads.as_ref().unwrap()[0].clone());
+    assert!(row.confirmed);
+    assert_eq!(row.binding.accepted, acceptance.acceptance.unwrap());
+    assert_eq!(row.consumption.as_ref().unwrap().consume_turn_id, "provider-verified-later-turn");
+    assert_eq!(native.peer_attempts.load(Ordering::SeqCst), 1);
+    restarted.retry_native_consumptions().await;
+    assert_eq!(restarted.store.read(|store| store.native_reads.as_ref().unwrap()[0].clone()), row);
+    assert_eq!(server.calls("POST", &consume_path).len(), 1);
+}

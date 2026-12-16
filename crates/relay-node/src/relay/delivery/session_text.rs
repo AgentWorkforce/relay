@@ -366,6 +366,7 @@ impl Core {
         // their ordinary ACK, and no missing capability may strand delivery.
         let input_receipts = if registered.target.kind == crate::relay::store::SessionKind::Codex
             && registered.spawn.is_none()
+            && self.native_continuation_account().is_some()
         {
             let credential = self
                 .store
