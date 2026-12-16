@@ -440,6 +440,7 @@ impl Outbound {
             })
         };
         let mut identity = registered();
+        let mut pending_activation = false;
         if identity.is_none() && self.core.spawning_targets().contains(&session.target) {
             // A thread a spawn here started is that spawn's agent: it waits
             // for the spawn's registration, never one of its own.
@@ -471,14 +472,30 @@ impl Outbound {
                     tokio::time::sleep(JOIN_POLL).await;
                     identity = registered();
                 }
+                pending_activation = identity.is_none();
             }
         }
-        let text = crate::relay::hosted_mcp::codex_preamble(
+        let mut text = crate::relay::hosted_mcp::codex_preamble(
             identity.as_ref().map(|(name, address, link_address)| {
                 (name.as_str(), address.as_str(), link_address.as_str())
             }),
             &commands,
         );
+        // A native chat can start before its first prompt is indexed. Until
+        // the first tool call refreshes the identity, the initial join advice
+        // can be stale. Reading a delivered reference verifies its recipient
+        // at the socket and never registers a session.
+        if pending_activation {
+            if let Some(reader) = crate::relay::message_pointer::configured_reader() {
+                text.push_str(&format!(
+                    "\nAutomatic registration is still pending at startup. If a later Agent Relay \
+                     message arrives with a 12-digit hex reference, read that delivery with \
+                     {reader} <ref> using only those 12 hex digits. This read checks the recipient \
+                     and needs no MCP tools. It does not join a session. If refused, stop and \
+                     report the error."
+                ));
+            }
+        }
         let mut answer = json!({"hookSpecificOutput": {
             "hookEventName": SESSION_START,
             "additionalContext": text,
