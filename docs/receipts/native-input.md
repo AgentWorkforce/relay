@@ -35,3 +35,40 @@ implemented; the separate trusted Codex helper-read producer remains available.
 
 Fixture/store tests cover the source and outbox invariants only. They do not
 qualify a live native journey, a shipped build or an SLA.
+
+## Opt-in native journey
+
+The ignored `owned_native_consume_sender_reconnect_qa` test uses a separate
+owned Codex profile, real `LocalInjector` and provider rollout, actual Engine
+HTTP endpoints, and a synthetic account adapter. Its fixture directory must
+contain private `journey.private.json` credentials and delivery, plus
+`engine.public.json` with the pinned loopback Engine and synthetic actor count.
+Keep those private fixtures outside Git. The native operator must already be
+running in its read-only disposable workspace.
+
+Run `qa/sender-observer.mjs` with `RECEIPTS_OWNED_NATIVE_QA=yes`,
+`RECEIPTS_NATIVE_QA_DIR` and `RELAYCAST_ENGINE_PACKAGE_JSON` pointing to that
+owned fixture and installed Engine package. The observer registers and binds
+an owned sender node, checks native node registration, and prepares one
+idempotent synthetic delivery. A retained journey file resumes that same
+message; it does not send another. Use a distinct `RECEIPTS_QA_SEND_KEY` only
+for a deliberately new scenario after recording the prior outcome.
+
+Then run the ignored test through the machine's heavy-work queue:
+
+```sh
+~/.local/bin/aw-heavy -- env RECEIPTS_OWNED_NATIVE_QA=yes \
+  RECEIPTS_NATIVE_QA_DIR="$qa_dir" \
+  cargo test --manifest-path crates/relay-node/Cargo.toml --lib \
+  --no-default-features --locked owned_native_consume_sender_reconnect_qa \
+  -- --ignored --nocapture --test-threads=1
+```
+
+The sender observer verifies acceptance without explicit consumption, closes
+its registered node connection, reconnects after genuine consumption, checks
+all canonical evidence bindings and unchanged acceptance, and requires a
+foreign sender's snapshot request to return 404. The Core test reopens the
+recipient journal in a new Core instance and checks stable retry identity.
+This covers a Core instance reopen within one test process, rather than an OS
+process restart. The synthetic account adapter does not qualify Desktop sign-in
+or a shipped application, and this journey supplies no Claude or iPad proof.
