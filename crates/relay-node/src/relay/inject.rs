@@ -187,6 +187,12 @@ pub trait Injector: Send + Sync + 'static {
         self.inject_native(registration, route, text, admit)
     }
 
+    /// Provider-confirmed full input item in this exact session and turn.
+    /// Queue acceptance, hidden history and socket writes cannot implement this.
+    fn consumed_input(&self, _target: &Target, _message_id: &str, _text: &str) -> Option<String> {
+        None
+    }
+
     /// Puts `text` into the session through the session's own route.
     fn inject(&self, target: &Target, message_id: &str, text: &str) -> InjectOutcome;
 

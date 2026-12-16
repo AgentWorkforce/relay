@@ -394,6 +394,20 @@ impl Core {
             } else {
                 spawner.deliver_registered(&*injector, &registered, &route, &text)
             };
+            if matches!(outcome, InjectOutcome::Delivered) && registered.spawn.is_none() {
+                if let Some(turn) =
+                    injector.consumed_input(&registered.target, &routed.message_id, &text)
+                {
+                    if core
+                        .record_completed_input(&registered, &routed, &text, &turn)
+                        .is_err()
+                    {
+                        return InjectOutcome::Accepted(
+                            "Waiting to save the completed input receipt.".into(),
+                        );
+                    }
+                }
+            }
             core.record_devin_offer(&held, &routed, &text, &outcome);
             outcome
         })

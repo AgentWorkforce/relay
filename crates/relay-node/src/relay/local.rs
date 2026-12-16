@@ -1983,6 +1983,13 @@ impl Injector for LocalInjector {
         self.inject_native(registration, route, text, admit)
     }
 
+    fn consumed_input(&self, target: &Target, message_id: &str, text: &str) -> Option<String> {
+        if target.kind != SessionKind::Codex {
+            return None;
+        }
+        rollout::consumed_input(&self.config.codex, &target.id, message_id, text)
+    }
+
     fn inject(&self, target: &Target, message_id: &str, text: &str) -> InjectOutcome {
         self.deliver_via_messaging(
             target,
