@@ -909,29 +909,33 @@ async function setupServer(deps: InitCommandDependencies, choice: ServerChoice):
     assertOriginBindingsWritable(origin);
     const relay = await deps.createWorkspace(name, origin);
     if (!relay.workspaceKey) throw new Error('The hosted service did not return a workspace key.');
+    let saved: ReturnType<typeof saveWorkspace>;
+    let workspaceId: string | undefined;
     try {
       guardCredentialOrigin(relay.workspaceKey, origin, process.env, 'derived');
-      const { lines, ...saved } = saveWorkspace(name, relay.workspaceKey, activation);
-      return await moveRunningCore(deps, {
-        ...saved,
-        workspaceId: await workspaceIdOf(deps, origin, relay.workspaceKey),
-        mode: 'hosted',
-        origin,
-        headline: `Created hosted workspace "${name}".`,
-        details: [
-          ...(desktop
-            ? [`On ${new URL(origin).hostname}, the only server the desktop app here works with.`]
-            : []),
-          ...(choice.name ? [] : [`Named after you and this folder; pass --name to choose another.`]),
-          ...lines,
-          'On another machine, run this in the project to join it and connect its agent tools ' +
-            '(treat this key like a password):',
-          `  ${joinCommand(relay.workspaceKey, origin, deps.cliVersion)}`,
-        ],
-      });
+      workspaceId = await workspaceIdOf(deps, origin, relay.workspaceKey);
+      saved = saveWorkspace(name, relay.workspaceKey, activation);
     } catch (error) {
       throw createdWorkspaceFailure(error, { name, workspaceKey: relay.workspaceKey, baseUrl: origin });
     }
+    const { lines, ...record } = saved;
+    return moveRunningCore(deps, {
+      ...record,
+      workspaceId,
+      mode: 'hosted',
+      origin,
+      headline: `Created hosted workspace "${name}".`,
+      details: [
+        ...(desktop
+          ? [`On ${new URL(origin).hostname}, the only server the desktop app here works with.`]
+          : []),
+        ...(choice.name ? [] : [`Named after you and this folder; pass --name to choose another.`]),
+        ...lines,
+        'On another machine, run this in the project to join it and connect its agent tools ' +
+          '(treat this key like a password):',
+        `  ${joinCommand(relay.workspaceKey, origin, deps.cliVersion)}`,
+      ],
+    });
   }
 
   const origin = await ensureLocalServer(deps, choice.port);
@@ -961,7 +965,7 @@ async function setupServer(deps: InitCommandDependencies, choice: ServerChoice):
       if (!relay.workspaceKey) throw new Error('The local server did not return a workspace key.');
       workspaceKey = relay.workspaceKey;
       createdWorkspaceKey = workspaceKey;
-    guardCredentialOrigin(workspaceKey, origin, process.env, 'derived');
+      guardCredentialOrigin(workspaceKey, origin, process.env, 'derived');
       workspaceId = await workspaceIdOf(deps, origin, workspaceKey);
     }
     const { lines, ...saved } = saveWorkspace(name, workspaceKey);

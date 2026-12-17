@@ -408,13 +408,14 @@ describe('registerWorkspaceCommands', () => {
       const { program, deps } = createHarness();
       vi.mocked(deps.createWorkspace).mockResolvedValueOnce({ workspaceKey: 'rk_live_recover_me' } as never);
       vi.mocked(persistWorkspaceSession).mockImplementationOnce(() => {
-        throw new Error('store is unavailable');
+        throw new Error('store is unavailable for rk_live_recover_me');
       });
       await expect(
         program.parseAsync(['node', 'agent-relay', 'workspace', 'create', 'fresh'])
       ).rejects.toThrow('exit:1');
       const message = vi.mocked(deps.error).mock.calls.flat().join('\n');
       expect(message).not.toContain('rk_live_recover_me');
+      expect(message).toContain('store is unavailable');
       const file = /saved to (\S+\.json)/.exec(message)?.[1];
       expect(file).toBeDefined();
       expect(JSON.parse(fs.readFileSync(file!, 'utf8'))).toMatchObject({

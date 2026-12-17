@@ -65,6 +65,23 @@ describe('loadLocalEnv', () => {
     expect(env.AGENT_RELAY_PROJECT).toBeUndefined();
   });
 
+  it.each([
+    ['RELAY_API_KEY', 'RELAY_WORKSPACE_KEY'],
+    ['RELAY_API_KEY', 'AGENT_RELAY_WORKSPACE_KEY'],
+    ['RELAY_AGENT_TOKEN', 'RELAY_WORKSPACE_KEY'],
+    ['RELAY_WORKSPACE_KEY', 'RELAY_AGENT_TOKEN'],
+    ['RELAYHISTORY_TOKEN', 'RELAYHISTORY_ACCESS_TOKEN'],
+  ])('keeps launch %s ahead of a lone project %s', (launchName, projectName) => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-local-env-'));
+    folders.push(folder);
+    fs.writeFileSync(path.join(folder, '.env'), `${projectName}=project-credential\n`);
+    const env: NodeJS.ProcessEnv = { [launchName]: 'launch-credential' };
+    loadLocalEnv(folder, env);
+    expect(localEnvCredential(projectName, env)).toBeUndefined();
+    expect(env[launchName]).toBe('launch-credential');
+    expect(env[projectName]).toBeUndefined();
+  });
+
   it('ignores an address without its credential before a dummy server receives anything', async () => {
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-local-env-'));
     folders.push(folder);

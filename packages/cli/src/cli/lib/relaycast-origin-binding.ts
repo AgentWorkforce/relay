@@ -331,7 +331,9 @@ export function acceptDerivedDestination(
   baseUrl: string | undefined,
   env: NodeJS.ProcessEnv = process.env
 ): void {
-  const bound = boundOrigin(credential, env);
+  // A newly issued credential belongs to the server that issued it. The
+  // prefix is only a fallback for older, unrecorded credentials, not a record.
+  const bound = readBindings(env).origins[fingerprint(credential)];
   const destination = baseUrl ? new URL(baseUrl).origin : UNBOUND_CREDENTIAL_ORIGIN;
   if (!bound) {
     if (baseUrl && isBindableOrigin(destination)) bindOrigin(credential, baseUrl, env);

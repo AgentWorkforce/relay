@@ -178,7 +178,10 @@ export function loadLocalEnv(cwd: string = process.cwd(), env: NodeJS.ProcessEnv
       continue;
     }
     if (credentials.has(key)) {
-      if (!hasEnvironmentName(env, key)) standalone.set(key, value);
+      const launchCredentialInGroup = Object.values(ADDRESS_CREDENTIALS).some(
+        (names) => names.includes(key) && names.some((name) => hasEnvironmentName(original, name))
+      );
+      if (!launchCredentialInGroup) standalone.set(key, value);
       continue;
     }
     if (!hasEnvironmentName(env, key)) {
