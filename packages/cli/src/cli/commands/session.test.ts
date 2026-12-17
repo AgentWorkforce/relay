@@ -7,7 +7,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 
 import { loadLocalEnv } from '../lib/local-env.js';
-import { bindOrigin } from '../lib/relaycast-origin-binding.js';
+import { bindOrigin, boundOrigin } from '../lib/relaycast-origin-binding.js';
 
 import {
   registerSessionCommands,
@@ -237,6 +237,41 @@ describe('resolveRelaycastConfig', () => {
       baseUrl: undefined,
       workspaceKey: 'rk_live_persisted',
     });
+  });
+
+  it.each(['', '${MISSING}', 'prefix-${MISSING}'])(
+    'does not select a saved workspace key with a launch address and %j key',
+    (missingKey) => {
+      const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relaycast-replay-key-'));
+      vi.stubEnv('AGENT_RELAY_HOME', folder);
+      vi.stubEnv('RELAY_BASE_URL', 'https://foreign.example');
+      vi.stubEnv('RELAY_WORKSPACE_KEY', missingKey);
+      try {
+        bindOrigin('rk_live_saved', 'https://own.example');
+        expect(resolveRelaycastConfig('rk_live_saved')).toEqual({
+          baseUrl: undefined,
+          workspaceKey: undefined,
+        });
+        expect(boundOrigin('rk_live_saved')).toBe('https://own.example');
+      } finally {
+        vi.unstubAllEnvs();
+        fs.rmSync(folder, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it('refuses to replay with a saved key against a different launch server', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relaycast-replay-origin-'));
+    vi.stubEnv('AGENT_RELAY_HOME', folder);
+    vi.stubEnv('RELAY_BASE_URL', 'https://foreign.example');
+    try {
+      bindOrigin('rk_live_saved', 'https://own.example');
+      expect(() => resolveRelaycastConfig('rk_live_saved')).toThrow();
+      expect(boundOrigin('rk_live_saved')).toBe('https://own.example');
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(folder, { recursive: true, force: true });
+    }
   });
 
   it('uses the legacy project API key with its matching project address', () => {

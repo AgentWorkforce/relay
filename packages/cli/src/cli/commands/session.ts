@@ -16,7 +16,8 @@ import {
   localEnvValue,
   warnIgnoredLocalAddress,
 } from '../lib/local-env.js';
-import { guardCredentialOrigin } from '../lib/relaycast-origin-binding.js';
+import { acceptDerivedDestination, guardCredentialOrigin } from '../lib/relaycast-origin-binding.js';
+import { launchKeyMissing } from '../lib/launch-key.js';
 
 /** The durable reference is Relay's ai-hist session UUID, never a local alias. */
 const SESSION_REF_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -127,12 +128,22 @@ export function resolveRelaycastConfig(persistedWorkspaceKey?: string): {
 } {
   const pair = localEnvPair('RELAY_BASE_URL');
   let baseUrl = pair?.address ?? nonBlankEnv('RELAY_BASE_URL', 'RELAY_BASE_URL');
-  const workspaceKey =
-    nonBlankEnv('RELAY_BASE_URL', 'RELAY_WORKSPACE_KEY', 'AGENT_RELAY_WORKSPACE_KEY', 'RELAY_API_KEY') ??
-    (persistedWorkspaceKey?.trim() || undefined);
+  if (readSetting(process.env.RELAY_BASE_URL) && launchKeyMissing(process.env)) {
+    return { baseUrl: undefined, workspaceKey: undefined };
+  }
+  const launchKey = nonBlankEnv(
+    'RELAY_BASE_URL',
+    'RELAY_WORKSPACE_KEY',
+    'AGENT_RELAY_WORKSPACE_KEY',
+    'RELAY_API_KEY'
+  );
+  const workspaceKey = launchKey ?? (persistedWorkspaceKey?.trim() || undefined);
   if (pair && !workspaceKey) baseUrl = undefined;
-  if (pair && baseUrl && workspaceKey) {
-    baseUrl = guardCredentialOrigin(workspaceKey, baseUrl, process.env, 'project');
+  if (baseUrl && workspaceKey) {
+    // A saved key's recorded destination must agree before an explicit launch
+    // address is allowed to update its binding.
+    if (!launchKey && !pair) acceptDerivedDestination(workspaceKey, baseUrl, process.env);
+    baseUrl = guardCredentialOrigin(workspaceKey, baseUrl, process.env, pair ? 'project' : 'explicit');
   }
   return { baseUrl, workspaceKey };
 }

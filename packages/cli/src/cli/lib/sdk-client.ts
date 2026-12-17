@@ -19,6 +19,7 @@ import {
 import { savedAgentToken } from './agent-token-store.js';
 import { localEnvCredential, localEnvCredentials, localEnvPair } from './local-env.js';
 import { explicitIdentityOption, explicitUrlOption } from './explicit-url-option.js';
+import { launchKeyMissing, WORKSPACE_KEY_NAMES } from './launch-key.js';
 import {
   acceptDerivedDestination,
   configuredOrigin,
@@ -69,19 +70,15 @@ export function resolveWorkspaceSelection(options: SdkClientOptions = {}): Works
   const launchEnv = { ...env(options) };
   // A named launch key is intentional. With a launch address, an unresolved
   // value must never be replaced by a key from the person's saved workspace.
-  const workspaceKeyNames = ['RELAY_WORKSPACE_KEY', 'AGENT_RELAY_WORKSPACE_KEY', 'RELAY_API_KEY'] as const;
   if (
     readSetting(launchEnv.RELAY_BASE_URL) &&
     options.workspaceKey === undefined &&
-    options.token === undefined &&
-    !workspaceKeyNames.some((name) => readSetting(launchEnv[name]))
+    options.token === undefined
   ) {
-    const missingName = workspaceKeyNames.find(
-      (name) => launchEnv[name] !== undefined && !readSetting(launchEnv[name])
-    );
+    const missingName = launchKeyMissing(launchEnv);
     if (missingName) throw new Error(`${missingName} is set but empty or an unresolved placeholder.`);
   }
-  for (const name of workspaceKeyNames) {
+  for (const name of WORKSPACE_KEY_NAMES) {
     if (launchEnv[name] !== undefined && !readSetting(launchEnv[name])) delete launchEnv[name];
   }
   return resolveCloudWorkspaceSelection({
@@ -392,13 +389,7 @@ export function createAgentRelay(options: SdkClientOptions = {}): AgentRelayAgen
   // every ambient workspace-key source so invited humans cannot accidentally
   // inherit the local owner's rk_live credential from this project or machine.
   if (token) {
-    const address = resolveAddressWithSource(
-      options.baseUrlSource === 'minted'
-        ? undefined
-        : selectionForTransport({ ...options, ignorePersistedRelaycastTarget: true }),
-      token,
-      options
-    );
+    const address = resolveAddressWithSource(undefined, token, options);
     return new AgentRelay({
       agentToken: token,
       // An agent token is already scoped by the caller, whether supplied by a

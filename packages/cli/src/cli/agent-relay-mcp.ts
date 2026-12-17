@@ -38,6 +38,7 @@ import { z } from 'zod';
 import { declaredWorkforceMetadata } from './lib/registration-metadata.js';
 import { isBundledBunEntrypointPath } from './lib/agent-relay-mcp-command.js';
 import { localEnvCredential, localEnvCredentialMatches, localEnvPair } from './lib/local-env.js';
+import { launchKeyMissing } from './lib/launch-key.js';
 import {
   boundOrigin,
   guardCredentialOrigin,
@@ -2231,11 +2232,7 @@ export async function startAgentRelayMcpStdio(options: AgentRelayMcpServerOption
 
 export function optionsFromEnv(): AgentRelayMcpServerOptions {
   const launchAddress = readSetting(process.env.RELAY_BASE_URL);
-  const hasMissingLaunchWorkspaceKey = [
-    process.env.RELAY_WORKSPACE_KEY,
-    process.env.AGENT_RELAY_WORKSPACE_KEY,
-    process.env.RELAY_API_KEY,
-  ].some((value) => value !== undefined && !readSetting(value));
+  const hasMissingLaunchWorkspaceKey = Boolean(launchKeyMissing(process.env));
   let workspaceKey =
     resolveEnv('RELAY_WORKSPACE_KEY') ??
     resolveEnv('AGENT_RELAY_WORKSPACE_KEY') ??

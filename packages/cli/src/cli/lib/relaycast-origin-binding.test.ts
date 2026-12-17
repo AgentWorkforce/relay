@@ -580,6 +580,22 @@ describe('Relaycast credential origin binding', () => {
     expect(fs.readFileSync(originBindingsPath(envWith()), 'utf8')).toContain('https://relay.corp.test');
   });
 
+  it.each(['', '${MISSING}'])(
+    'uses an explicit agent token despite a %j launch workspace key',
+    (missingKey) => {
+      const env = envWith({
+        RELAY_BASE_URL: 'https://agent.example',
+        RELAY_WORKSPACE_KEY: missingKey,
+        RELAY_AGENT_TOKEN: SELF_HOSTED_TOKEN,
+      });
+      writeWorkspaceStore({ active: 'saved', workspaces: { saved: { key: SELF_HOSTED_KEY } } }, env);
+      bindOrigin(SELF_HOSTED_KEY, 'https://original.example', env);
+      expect(() => createAgentRelay({ env })).not.toThrow();
+      expect(boundOrigin(SELF_HOSTED_TOKEN, env)).toBe('https://agent.example');
+      expect(boundOrigin(SELF_HOSTED_KEY, env)).toBe('https://original.example');
+    }
+  );
+
   it('records nothing for a hosted URL', () => {
     resolveWorkspaceTransport({
       workspaceKey: 'rk_live_hosted_explicit',
@@ -947,5 +963,23 @@ describe('network: a self-hosted credential never reaches the hosted gateway', (
 
     expect(requests.length).toBeGreaterThan(0);
     expect(hostedRequests()).toEqual([]);
+  });
+
+  it('sends agent me through the launch token when the workspace key is unresolved', async () => {
+    const env = envWith({
+      RELAY_BASE_URL: selfHostedOrigin,
+      RELAY_WORKSPACE_KEY: '${MISSING}',
+      RELAY_AGENT_TOKEN: SELF_HOSTED_TOKEN,
+    });
+    writeWorkspaceStore({ active: 'saved', workspaces: { saved: { key: SELF_HOSTED_KEY } } }, env);
+    bindOrigin(SELF_HOSTED_KEY, 'https://original.example', env);
+
+    await createAgentRelay({ env })
+      .agents.me()
+      .catch(() => undefined);
+
+    expect(requests.length).toBeGreaterThan(0);
+    expect(requests.every((url) => url.startsWith(selfHostedOrigin))).toBe(true);
+    expect(boundOrigin(SELF_HOSTED_KEY, env)).toBe('https://original.example');
   });
 });
