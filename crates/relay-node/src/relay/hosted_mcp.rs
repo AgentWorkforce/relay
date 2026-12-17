@@ -679,6 +679,32 @@ pub fn codex_spawned_preamble(
     format!("{text} {NORM}")
 }
 
+/// What a Codex chat on Windows is told again after a compaction: reply
+/// through the MCP. A probe command that Codex runs inside its sandbox there
+/// cannot be traced to this chat (the core attributes a socket call by its
+/// process tree), so the core refuses it as not a Relay session.
+pub const CODEX_WINDOWS_COMPACTION_RULE: &str = "This chat's earlier context was compacted. \
+    On this Windows computer, reply to Agent Relay messages with this computer's agent-relay MCP \
+    send_relay_message tool (after join_relay as described above). Do not use the \
+    agent-relay-probe socket commands from inside Codex's sandbox: there they cannot identify \
+    this chat and are refused as not_a_relay_session.";
+
+/// The rule [`with_codex_compaction_rule`] adds: only on Windows, where
+/// the socket commands fail inside Codex's sandbox. Elsewhere the preamble
+/// already says how to reply.
+pub fn codex_compaction_rule(windows: bool) -> Option<&'static str> {
+    windows.then_some(CODEX_WINDOWS_COMPACTION_RULE)
+}
+
+/// `text`, the SessionStart context, with the compaction rule after it
+/// when the session started from a compaction (`compacted`).
+pub fn with_codex_compaction_rule(text: String, compacted: bool, windows: bool) -> String {
+    match codex_compaction_rule(windows).filter(|_| compacted) {
+        Some(rule) => format!("{text} {rule}"),
+        None => text,
+    }
+}
+
 fn with_codex_shell_rule(text: String) -> String {
     if cfg!(target_os = "macos") {
         format!("{text} {CODEX_MACOS_SHELL_RULE}")
@@ -691,6 +717,21 @@ fn with_codex_shell_rule(text: String) -> String {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// cs#30: after a compaction, a Codex chat on Windows is told to reply
+    /// with the MCP's send_relay_message, not the probe inside the sandbox;
+    /// other platforms, and other SessionStarts, get the text unchanged.
+    #[test]
+    fn only_a_windows_compaction_adds_the_mcp_reply_rule() {
+        let text = "This session is on Agent Relay as @a (a@m).".to_string();
+        let restored = with_codex_compaction_rule(text.clone(), true, true);
+        assert_eq!(restored, format!("{text} {CODEX_WINDOWS_COMPACTION_RULE}"));
+        assert!(restored.contains("agent-relay MCP send_relay_message tool"));
+        assert!(restored.contains("Do not use the agent-relay-probe socket commands"));
+        assert_eq!(with_codex_compaction_rule(text.clone(), true, false), text);
+        assert_eq!(with_codex_compaction_rule(text.clone(), false, true), text);
+        assert_eq!(with_codex_compaction_rule(text.clone(), false, false), text);
+    }
 
     /// A core whose store holds one registration for `target` declaring
     /// `mcp`, with an account whose Cursor calls are (or are not) attested.

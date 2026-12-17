@@ -336,9 +336,24 @@ pub(crate) fn other_builds_hint(directory: &Path, build: &Build) -> Option<Strin
 const STOP_HOOK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long it waits at SessionStart, where the core may first put the
-/// session on the relay (`outbound::codex_hook`); within the hook's own
-/// ten-second limit in `hooks.json`.
-const SESSION_START_TIMEOUT: Duration = Duration::from_secs(8);
+/// session on the relay (`outbound::codex_hook`): Codex's limit for the hook
+/// (`codex::stop_hook::HOOK_TIMEOUT_SECS`) less [`hook_start_margin`], so a
+/// slow start never gets the hook stopped while it waits.
+pub(crate) const SESSION_START_TIMEOUT: Duration = session_start_timeout(cfg!(windows));
+
+/// The part of Codex's hook limit kept back for everything around the
+/// SessionStart request: Codex starting the hook (through `cmd.exe` on
+/// Windows, where starting a process is slower, and more so after a
+/// compaction), reading its input, finding the socket and writing the answer.
+pub(crate) const fn hook_start_margin(windows: bool) -> Duration {
+    Duration::from_secs(if windows { 4 } else { 2 })
+}
+
+/// [`SESSION_START_TIMEOUT`] on Windows (`true`) or elsewhere.
+pub(crate) const fn session_start_timeout(windows: bool) -> Duration {
+    Duration::from_secs(crate::relay::codex::stop_hook::HOOK_TIMEOUT_SECS)
+        .saturating_sub(hook_start_margin(windows))
+}
 
 /// Agent Relay's Codex hook (`codex::stop_hook`), run after each tool call
 /// (PostToolUse), as a turn ends (Stop), as a session starts (SessionStart)
@@ -355,8 +370,37 @@ const SESSION_START_TIMEOUT: Duration = Duration::from_secs(8);
 pub fn codex_stop_hook(socket: Option<&Path>, build: &Build) -> Result<()> {
     let mut input = Vec::new();
     let _ = std::io::stdin().take(4 << 20).read_to_end(&mut input);
-    let (answer, receipt) = (|| -> Result<(Value, Option<(std::path::PathBuf, Vec<u8>)>)> {
-        let hook: Value = serde_json::from_slice(&input)?;
+    let (answer, receipt) = codex_hook_answer(&input, socket, build, SESSION_START_TIMEOUT);
+    let mut stdout = std::io::stdout();
+    write_codex_hook_answer(&mut stdout, &answer, || {
+        if let Some((socket, body)) = receipt {
+            // Output is already flushed; acknowledgement cannot replace it
+            // with {} or extend the normal hook budget substantially.
+            let _ = socket_response(
+                &socket,
+                "POST",
+                "/codex/stop-hook",
+                &body,
+                Duration::from_millis(250),
+            );
+        }
+    })
+}
+
+/// The core's socket and the body to acknowledge a startup answer with.
+type StartupReceipt = (std::path::PathBuf, Vec<u8>);
+
+/// The answer [`codex_stop_hook`] prints for the hook's `input`, and the
+/// startup receipt to acknowledge once it is printed: `{}` for any failure,
+/// a SessionStart that took longer than `session_start` included.
+fn codex_hook_answer(
+    input: &[u8],
+    socket: Option<&Path>,
+    build: &Build,
+    session_start: Duration,
+) -> (Value, Option<StartupReceipt>) {
+    (|| -> Result<(Value, Option<StartupReceipt>)> {
+        let hook: Value = serde_json::from_slice(input)?;
         let question = hook["hook_event_name"] == crate::relay::codex::stop_hook::QUESTION_EVENT;
         let mut body = json!({
             "session_id": hook["session_id"],
@@ -371,11 +415,16 @@ pub fn codex_stop_hook(socket: Option<&Path>, build: &Build) -> Result<()> {
             body["tool_name"] = hook["tool_name"].clone();
             body["tool_input"] = hook["tool_input"].clone();
         }
+        // Why the session started (startup, resume, clear or compact): the
+        // core restores the reply guidance a compaction dropped.
+        if hook["hook_event_name"] == "SessionStart" && hook["source"].is_string() {
+            body["source"] = hook["source"].clone();
+        }
         let body = serde_json::to_vec(&body)?;
         let timeout = if question {
             QUESTION_HOOK_WAIT
         } else if hook["hook_event_name"] == "SessionStart" {
-            SESSION_START_TIMEOUT
+            session_start
         } else {
             STOP_HOOK_TIMEOUT
         };
@@ -402,22 +451,12 @@ pub fn codex_stop_hook(socket: Option<&Path>, build: &Build) -> Result<()> {
     })()
     .ok()
     .filter(|(answer, _)| answer.is_object())
-    .unwrap_or_else(|| (json!({}), None));
-    let mut stdout = std::io::stdout();
-    write_codex_hook_answer(&mut stdout, &answer, || {
-        if let Some((socket, body)) = receipt {
-            // Output is already flushed; acknowledgement cannot replace it
-            // with {} or extend the normal hook budget substantially.
-            let _ = socket_response(
-                &socket,
-                "POST",
-                "/codex/stop-hook",
-                &body,
-                Duration::from_millis(250),
-            );
-        }
-    })
+    .unwrap_or_else(|| (json!({}), None))
 }
+
+/// What the hook reports when Codex cannot be given its answer.
+pub(crate) const CODEX_HOOK_WRITE_FAILED: &str = "Agent Relay hook could not write its answer to \
+    Codex (the hook was stopped or its output closed).";
 
 /// Flush context to the host before acknowledging the startup response.
 fn write_codex_hook_answer(
@@ -425,9 +464,12 @@ fn write_codex_hook_answer(
     answer: &Value,
     acknowledge: impl FnOnce(),
 ) -> Result<()> {
-    stdout.write_all(&serde_json::to_vec(answer)?)?;
-    stdout.write_all(b"\n")?;
-    stdout.flush()?;
+    let mut line = serde_json::to_vec(answer)?;
+    line.push(b'\n');
+    stdout
+        .write_all(&line)
+        .and_then(|()| stdout.flush())
+        .map_err(|_| SafeError(CODEX_HOOK_WRITE_FAILED.into()))?;
     acknowledge();
     Ok(())
 }
@@ -1158,6 +1200,123 @@ mod tests {
                 });
             assert_eq!(result.is_ok(), !fail_write && !fail_flush);
             assert_eq!(acknowledged, result.is_ok());
+            // cs#30: a hook whose output is gone says so, not "check your
+            // connection" (`cli::main`'s generic line).
+            if let Err(error) = result {
+                assert_eq!(
+                    error.downcast_ref::<SafeError>().unwrap().0,
+                    CODEX_HOOK_WRITE_FAILED
+                );
+            }
+        }
+        assert_eq!(
+            CODEX_HOOK_WRITE_FAILED,
+            "Agent Relay hook could not write its answer to Codex (the hook was stopped or its \
+             output closed)."
+        );
+    }
+
+    /// cs#30: the whole SessionStart hook run stays within Codex's limit for
+    /// it, with room for `cmd.exe` and the process start on Windows; other
+    /// platforms keep their eight seconds.
+    #[test]
+    fn the_session_start_wait_stays_within_codex_hook_limit() {
+        let limit = Duration::from_secs(crate::relay::codex::stop_hook::HOOK_TIMEOUT_SECS);
+        for windows in [true, false] {
+            let wait = session_start_timeout(windows);
+            assert!(!wait.is_zero(), "windows={windows}");
+            assert!(
+                wait + hook_start_margin(windows) <= limit,
+                "windows={windows}"
+            );
+        }
+        assert!(hook_start_margin(true) >= Duration::from_secs(4));
+        assert_eq!(session_start_timeout(true), Duration::from_secs(6));
+        assert_eq!(session_start_timeout(false), Duration::from_secs(8));
+        assert_eq!(SESSION_START_TIMEOUT, session_start_timeout(cfg!(windows)));
+    }
+
+    /// cs#30: a core that does not answer a SessionStart within the wait
+    /// gets `{}` printed, and the hook succeeds (exit 0), so Codex goes on.
+    #[test]
+    fn a_session_start_past_its_wait_prints_an_empty_answer() {
+        let (_directory, socket, held) = serve_once(|stream| async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            drop(stream);
+        });
+        let input = serde_json::to_vec(
+            &json!({"session_id": "019a0000-0000-7000-8000-000000000001",
+            "hook_event_name": "SessionStart", "source": "compact", "cwd": "/w"}),
+        )
+        .unwrap();
+        let started = Instant::now();
+        let (answer, receipt) = codex_hook_answer(
+            &input,
+            Some(&socket),
+            &Build::Production,
+            Duration::from_millis(200),
+        );
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        assert_eq!(answer, json!({}));
+        assert!(receipt.is_none());
+        let mut output = Vec::new();
+        write_codex_hook_answer(&mut output, &answer, || {}).unwrap();
+        assert_eq!(output, b"{}\n");
+        held.join().unwrap();
+    }
+
+    /// A SessionStart names its source to the core, which restores the
+    /// reply guidance after a compaction; other events send no source.
+    #[test]
+    fn the_session_start_source_reaches_the_core() {
+        for (event, source) in [("SessionStart", Some("compact")), ("Stop", None)] {
+            let (_directory, socket, served) = serve_once(|stream| async move {
+                let (read, mut write) = stream.into_split();
+                let mut reader = tokio::io::BufReader::new(read);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    if let Some(value) = line.strip_prefix("Content-Length: ") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body)
+                    .await
+                    .unwrap();
+                let answer = br#"{"ok":true,"data":{}}"#;
+                write
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                            answer.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                write.write_all(answer).await.unwrap();
+                serde_json::from_slice::<Value>(&body).unwrap()
+            });
+            let input = serde_json::to_vec(
+                &json!({"session_id": "019a0000-0000-7000-8000-000000000001",
+                "hook_event_name": event, "source": "compact"}),
+            )
+            .unwrap();
+            let (answer, _) = codex_hook_answer(
+                &input,
+                Some(&socket),
+                &Build::Production,
+                Duration::from_secs(5),
+            );
+            assert_eq!(answer, json!({}));
+            let sent = served.join().unwrap();
+            assert_eq!(sent["hook_event_name"], event);
+            assert_eq!(sent["source"].as_str(), source, "{event}");
         }
     }
 

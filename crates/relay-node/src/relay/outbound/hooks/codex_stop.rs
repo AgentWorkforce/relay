@@ -18,11 +18,24 @@ use std::time::Duration;
 /// compact or fork), as Codex names it in the hook's input.
 const SESSION_START: &str = "SessionStart";
 
-/// How long a starting session that the core is putting on the relay by
-/// itself waits for its registration, so the preamble can name it. The
-/// hook's own client waits longer for a SessionStart answer
-/// (`cli::codex_stop_hook`).
-const JOIN_WAIT: Duration = Duration::from_secs(5);
+/// How long, from the request's arrival, a starting session that the core
+/// is putting on the relay by itself waits for its registration, so the
+/// preamble can name it: the hook client's SessionStart wait
+/// (`cli::SESSION_START_TIMEOUT`, itself within Codex's hook limit) less
+/// [`ANSWER_MARGIN`].
+const JOIN_WAIT: Duration = join_wait(crate::relay::cli::SESSION_START_TIMEOUT);
+
+/// Time kept back from the hook client's wait for answering once the wait
+/// for a registration ends.
+const ANSWER_MARGIN: Duration = Duration::from_secs(3);
+
+/// [`JOIN_WAIT`] for a hook client that waits `client`.
+const fn join_wait(client: Duration) -> Duration {
+    client.saturating_sub(ANSWER_MARGIN)
+}
+
+/// The SessionStart source Codex names after compacting a thread.
+const COMPACT_SOURCE: &str = "compact";
 
 /// How often that wait looks again.
 const JOIN_POLL: Duration = Duration::from_millis(250);
@@ -133,7 +146,8 @@ impl Outbound {
                 .and_then(Value::as_str)
                 .filter(|cwd| std::path::Path::new(cwd).is_absolute())
                 .map(str::to_string);
-            return self.codex_session_start(pid, thread, cwd).await;
+            let compacted = fields.get("source").and_then(Value::as_str) == Some(COMPACT_SOURCE);
+            return self.codex_session_start(pid, thread, cwd, compacted).await;
         }
         if event_name == Some(crate::relay::codex::stop_hook::QUESTION_EVENT) {
             return self.codex_question_hook(pid, thread, fields).await;
@@ -375,13 +389,17 @@ impl Outbound {
     /// relay, so for one that activation admits the pass runs now, and the
     /// answer waits briefly for its name. `cwd` is the folder Codex names in
     /// the hook's input, which activation checks when the directory does
-    /// not know the thread yet.
+    /// not know the thread yet. Its waits for a registration end
+    /// [`JOIN_WAIT`] after the request arrived. After a compaction (`compacted`) the context also
+    /// restores how to reply (`hosted_mcp::codex_compaction_rule`).
     async fn codex_session_start(
         &self,
         pid: i32,
         thread: String,
         cwd: Option<String>,
+        compacted: bool,
     ) -> Result<Value, OutboundError> {
+        let deadline = tokio::time::Instant::now() + JOIN_WAIT;
         let directory = self.core.plugins.sessions.clone();
         let trusted_host =
             tokio::task::spawn_blocking(move || directory.trusted_codex_discovery_signal(pid))
@@ -443,11 +461,14 @@ impl Outbound {
         if identity.is_none() && self.core.spawning_targets().contains(&session.target) {
             // A thread a spawn here started is that spawn's agent: it waits
             // for the spawn's registration, never one of its own.
-            identity = self
-                .core
-                .saved_spawn_registration(&session.target)
-                .await
-                .and(registered());
+            identity = tokio::time::timeout_at(
+                deadline,
+                self.core.saved_spawn_registration(&session.target),
+            )
+            .await
+            .ok()
+            .flatten()
+            .and(registered());
         } else if identity.is_none() {
             if !self.setup.auto_activates(&session).await {
                 if self.core.workspace().is_none()
@@ -466,7 +487,6 @@ impl Outbound {
                 // next poll. It goes on by itself if the answer stops waiting.
                 let core = self.core.clone();
                 tokio::spawn(async move { core.activate_new_sessions().await });
-                let deadline = tokio::time::Instant::now() + JOIN_WAIT;
                 while identity.is_none() && tokio::time::Instant::now() < deadline {
                     tokio::time::sleep(JOIN_POLL).await;
                     identity = registered();
@@ -479,6 +499,13 @@ impl Outbound {
                 (name.as_str(), address.as_str(), link_address.as_str())
             }),
             &commands,
+        );
+        // An agent spawned here keeps its socket commands: the MCP may
+        // refuse it as an unsynced chat.
+        let text = crate::relay::hosted_mcp::with_codex_compaction_rule(
+            text,
+            compacted && !self.core.is_spawned(&session.target),
+            cfg!(windows),
         );
         let mut answer = json!({"hookSpecificOutput": {
             "hookEventName": SESSION_START,
@@ -744,6 +771,68 @@ mod tests {
             .core
             .store
             .read(|store| store.registrations.is_empty()));
+    }
+
+    /// cs#30: the core's wait for a registration ends with time left for
+    /// the hook client to get the answer within its own SessionStart wait,
+    /// which is within Codex's hook limit. Other platforms keep five seconds.
+    #[test]
+    fn the_join_wait_leaves_the_hook_client_time_to_answer() {
+        use crate::relay::cli::{hook_start_margin, session_start_timeout};
+        let limit = Duration::from_secs(crate::relay::codex::stop_hook::HOOK_TIMEOUT_SECS);
+        for windows in [true, false] {
+            let client = session_start_timeout(windows);
+            let wait = join_wait(client);
+            assert!(!wait.is_zero(), "windows={windows}");
+            assert!(wait + ANSWER_MARGIN <= client, "windows={windows}");
+            assert!(
+                hook_start_margin(windows) + wait + ANSWER_MARGIN <= limit,
+                "windows={windows}"
+            );
+        }
+        assert_eq!(
+            join_wait(session_start_timeout(true)),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            join_wait(session_start_timeout(false)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            JOIN_WAIT,
+            join_wait(crate::relay::cli::SESSION_START_TIMEOUT)
+        );
+    }
+
+    /// cs#30: a SessionStart after a compaction gets the same context as a
+    /// startup, plus, on Windows only, the rule to reply through the MCP.
+    #[tokio::test]
+    async fn a_compaction_session_start_restores_the_reply_guidance() {
+        let (_temp, outbound, _) = fixture();
+        let send = outbound.core.plugins.relay_send.as_ref().unwrap();
+        send.serving.set(Some(send.socket.clone()));
+        let mut contexts = Vec::new();
+        for source in ["startup", "compact"] {
+            let start =
+                json!({"session_id": THREAD, "hook_event_name": "SessionStart", "source": source});
+            let answer = outbound
+                .codex_stop_hook(42, outbound.uid, start.as_object().unwrap())
+                .await
+                .unwrap();
+            contexts.push(
+                answer["hookSpecificOutput"]["additionalContext"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        let rule = crate::relay::hosted_mcp::CODEX_WINDOWS_COMPACTION_RULE;
+        assert!(!contexts[0].contains(rule));
+        if cfg!(windows) {
+            assert_eq!(contexts[1], format!("{} {rule}", contexts[0]));
+        } else {
+            assert_eq!(contexts[1], contexts[0]);
+        }
     }
 
     #[tokio::test]
