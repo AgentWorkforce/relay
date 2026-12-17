@@ -191,6 +191,11 @@ function resolveAddressWithSource(
   // A workspace can reject a project address and retain its recorded server.
   // An agent acting in that workspace must follow the server actually chosen.
   if (inherited && trimOrUndefined(inherited.baseUrl) !== trimOrUndefined(chosen.baseUrl)) {
+    // A person-selected server may never be replaced by the workspace's
+    // inherited server. Refuse the call before sending the agent token.
+    if (explicit) {
+      throw new Error('The requested Relaycast base URL does not match the selected workspace server.');
+    }
     chosen = { baseUrl: inherited.baseUrl, source: 'derived' };
   }
   const label = 'The Relaycast base URL (--base-url or RELAY_BASE_URL)';
