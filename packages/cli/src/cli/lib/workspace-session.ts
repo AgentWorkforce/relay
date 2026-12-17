@@ -57,7 +57,10 @@ export function validateWorkspaceSessionName(name: string): string {
  */
 export function resolveWorkspaceSessionKey(options: WorkspaceSessionOptions = {}): string | undefined {
   const env = options.env ?? process.env;
-  return resolveWorkspaceKeyWithSource({ ...options, env: { ...env, ...localEnvCredentials(env) } })?.key;
+  return resolveWorkspaceKeyWithSource({
+    ...options,
+    env: { ...localEnvCredentials('RELAY_BASE_URL', env), ...env },
+  })?.key;
 }
 
 export interface PersistWorkspaceSessionResult {

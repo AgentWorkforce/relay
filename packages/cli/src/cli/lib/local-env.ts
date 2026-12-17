@@ -67,18 +67,28 @@ export function localEnvPair(
   return loadedPairs.get(env)?.get(addressName);
 }
 
-/** Project credentials without a project URL remain available only to this process. */
-export function localEnvCredential(name: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
-  for (const pair of loadedPairs.get(env)?.values() ?? []) {
-    if (pair.credentials[name] !== undefined) return pair.credentials[name];
-  }
-  return standaloneCredentials.get(env)?.get(name);
+/** Read only credentials for this service's accepted connection or lone settings. */
+export function localEnvCredential(
+  name: string,
+  addressName: string,
+  env: NodeJS.ProcessEnv = process.env
+): string | undefined {
+  if (!ADDRESS_CREDENTIALS[addressName]?.includes(name)) return undefined;
+  return (
+    loadedPairs.get(env)?.get(addressName)?.credentials[name] ?? standaloneCredentials.get(env)?.get(name)
+  );
 }
 
-/** Credentials from a project file for resolvers that accept an env object. */
-export function localEnvCredentials(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
-  const values = Object.fromEntries(standaloneCredentials.get(env) ?? []);
-  for (const pair of loadedPairs.get(env)?.values() ?? []) Object.assign(values, pair.credentials);
+/** Credentials from this service's project connection for env-backed resolvers. */
+export function localEnvCredentials(
+  addressName: string,
+  env: NodeJS.ProcessEnv = process.env
+): Record<string, string> {
+  const names = ADDRESS_CREDENTIALS[addressName] ?? [];
+  const values = Object.fromEntries(
+    [...(standaloneCredentials.get(env) ?? [])].filter(([name]) => names.includes(name))
+  );
+  Object.assign(values, loadedPairs.get(env)?.get(addressName)?.credentials);
   return values;
 }
 

@@ -204,6 +204,17 @@ describe('Relaycast credential origin binding', () => {
     expect(resolveWorkspaceTransport({ env }).workspaceKey).toBe('rk_live_launch');
   });
 
+  it('does not use a history pair token for Relay when a launch workspace key is set', () => {
+    const env = envWith({ RELAY_WORKSPACE_KEY: 'rk_live_launch' });
+    fs.writeFileSync(
+      path.join(project, '.env'),
+      'RELAYHISTORY_URL=https://history.example\nRELAY_AGENT_TOKEN=at_live_project\n'
+    );
+    loadLocalEnv(project, env);
+    expect(resolveWorkspaceTransport({ env }).workspaceKey).toBe('rk_live_launch');
+    expect(resolveAgentToken({ env })).toBeUndefined();
+  });
+
   it.each([
     ['ar_ws_new', 'https://relay.corp.test', 'https://relay.corp.test'],
     ['ar_ws_new', UNBOUND_CREDENTIAL_ORIGIN, undefined],

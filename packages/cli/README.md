@@ -78,13 +78,16 @@ The repository pin always beats the machine-global active workspace, so
 already pinned one.
 
 The CLI reads supported connection settings from a `.env` file in the current
-folder. Put an address and its credential in that file together, for example
+folder. If you set an address there, put its credential in the same file, for example
 `RELAY_BASE_URL` with `RELAY_WORKSPACE_KEY` or `RELAYHISTORY_URL` with
 `RELAYHISTORY_TOKEN`. An address with no credential or two possible credentials
 is ignored. An HTTP address on a local network is also ignored; project HTTP
 addresses must use localhost or a loopback IP. If another credential is
 selected, the CLI ignores the project address and writes one line to stderr
-with the reason. A saved credential keeps its saved address. To choose an
+with the reason. A credential without an address stays available only in the
+CLI process. Relay and Relayhistory each use only their own `.env` connection;
+a credential from the launching environment takes precedence within its service.
+A saved credential keeps its saved address. To choose an
 address explicitly, set it in the launching environment. Runtime options,
 executable paths and install locations must also be set in the launching
 environment. Unrelated `.env` entries, such as `POSTHOG_*` or `NODE_OPTIONS`,

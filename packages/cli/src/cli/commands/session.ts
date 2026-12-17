@@ -78,9 +78,9 @@ export function trustedStoredBaseUrl(value: string): string | undefined {
   return undefined;
 }
 
-function nonBlankEnv(...names: string[]): string | undefined {
+function nonBlankEnv(addressName: string, ...names: string[]): string | undefined {
   for (const name of names) {
-    const value = (process.env[name] ?? localEnvCredential(name))?.trim();
+    const value = (process.env[name] ?? localEnvCredential(name, addressName))?.trim();
     if (value) return value;
   }
   return undefined;
@@ -100,9 +100,9 @@ export function resolveRelayhistoryConfig(storedAuth: StoredRelayhistoryAuth | n
   token: string | undefined;
 } {
   const pair = localEnvPair('RELAYHISTORY_URL');
-  let baseUrl = pair?.address ?? nonBlankEnv('RELAYHISTORY_URL') ?? storedAuth?.baseUrl;
+  let baseUrl = pair?.address ?? nonBlankEnv('RELAYHISTORY_URL', 'RELAYHISTORY_URL') ?? storedAuth?.baseUrl;
   const token =
-    RELAYHISTORY_TOKEN_ENV_VARS.map((name) => pair?.credentials[name] ?? nonBlankEnv(name)).find(Boolean) ??
+    RELAYHISTORY_TOKEN_ENV_VARS.map((name) => nonBlankEnv('RELAYHISTORY_URL', name)).find(Boolean) ??
     storedAuth?.token;
   if (!localEnvCredentialMatches('RELAYHISTORY_URL', token)) baseUrl = storedAuth?.baseUrl;
   if (
@@ -126,12 +126,9 @@ export function resolveRelaycastConfig(persistedWorkspaceKey?: string): {
   workspaceKey: string | undefined;
 } {
   const pair = localEnvPair('RELAY_BASE_URL');
-  let baseUrl = pair?.address ?? nonBlankEnv('RELAY_BASE_URL');
+  let baseUrl = pair?.address ?? nonBlankEnv('RELAY_BASE_URL', 'RELAY_BASE_URL');
   const workspaceKey =
-    pair?.credentials.RELAY_WORKSPACE_KEY ??
-    pair?.credentials.AGENT_RELAY_WORKSPACE_KEY ??
-    pair?.credentials.RELAY_API_KEY ??
-    nonBlankEnv('RELAY_WORKSPACE_KEY', 'AGENT_RELAY_WORKSPACE_KEY', 'RELAY_API_KEY') ??
+    nonBlankEnv('RELAY_BASE_URL', 'RELAY_WORKSPACE_KEY', 'AGENT_RELAY_WORKSPACE_KEY', 'RELAY_API_KEY') ??
     (persistedWorkspaceKey?.trim() || undefined);
   if (pair && !workspaceKey) baseUrl = undefined;
   if (pair && baseUrl && workspaceKey) {

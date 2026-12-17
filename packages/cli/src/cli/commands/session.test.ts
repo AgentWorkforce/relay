@@ -163,6 +163,30 @@ describe('resolveRelayhistoryConfig', () => {
     expect(config).toEqual({ baseUrl: 'https://history.agentrelay.com', token: 'rth_at_production' });
   });
 
+  it('does not use a Relay pair token for history with or without a launch history token', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relayhistory-pair-scope-'));
+    fs.writeFileSync(
+      path.join(folder, '.env'),
+      'RELAY_BASE_URL=https://relay.example\nRELAY_AGENT_TOKEN=at_live_project\n'
+    );
+    try {
+      loadLocalEnv(folder);
+      expect(resolveRelayhistoryConfig({ baseUrl: 'https://history.saved', token: 'rth_at_saved' })).toEqual({
+        baseUrl: 'https://history.saved',
+        token: 'rth_at_saved',
+      });
+      process.env.RELAYHISTORY_TOKEN = 'rth_at_launch';
+      expect(resolveRelayhistoryConfig({ baseUrl: 'https://history.saved', token: 'rth_at_saved' })).toEqual({
+        baseUrl: 'https://history.saved',
+        token: 'rth_at_launch',
+      });
+    } finally {
+      fs.writeFileSync(path.join(folder, '.env'), '');
+      loadLocalEnv(folder);
+      fs.rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
   it('does not send a saved token to a project address even when copied into .env', async () => {
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relayhistory-local-env-'));
     let requests = 0;

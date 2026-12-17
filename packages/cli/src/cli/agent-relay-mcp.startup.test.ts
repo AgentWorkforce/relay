@@ -405,6 +405,18 @@ async function loadAgentRelayMcpModule(options: LoadOptions = {}) {
 }
 
 beforeEach(() => {
+  for (const name of [
+    'RELAY_BASE_URL',
+    'RELAY_WORKSPACE_KEY',
+    'AGENT_RELAY_WORKSPACE_KEY',
+    'RELAY_API_KEY',
+    'RELAY_AGENT_TOKEN',
+    'RELAYHISTORY_URL',
+    'RELAYHISTORY_TOKEN',
+    'RELAYHISTORY_ACCESS_TOKEN',
+  ]) {
+    vi.stubEnv(name, undefined);
+  }
   vi.stubEnv('AGENT_RELAY_HARNESS', '');
   vi.stubEnv('AGENT_RELAY_ORCHESTRATOR_HARNESS', '');
   vi.stubEnv('RELAYCAST_HARNESS', '');

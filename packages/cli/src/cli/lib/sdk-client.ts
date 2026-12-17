@@ -66,7 +66,7 @@ export function resolveWorkspaceSelection(options: SdkClientOptions = {}): Works
   const projectRoot = explicitProject ? path.resolve(explicitProject) : options.projectRoot;
   return resolveCloudWorkspaceSelection({
     workspaceKey: options.workspaceKey,
-    env: { ...env(options), ...localEnvCredentials(env(options)) },
+    env: { ...localEnvCredentials('RELAY_BASE_URL', env(options)), ...env(options) },
     ...(projectRoot ? { projectRoot } : {}),
   });
 }
@@ -353,7 +353,7 @@ export function resolveAgentToken(options: SdkClientOptions = {}): string | unde
     return saved;
   }
   return trimOrUndefined(
-    env(options).RELAY_AGENT_TOKEN ?? localEnvCredential('RELAY_AGENT_TOKEN', env(options))
+    env(options).RELAY_AGENT_TOKEN ?? localEnvCredential('RELAY_AGENT_TOKEN', 'RELAY_BASE_URL', env(options))
   );
 }
 

@@ -494,7 +494,9 @@ type RegisterAgentWithRebindArgs = {
 /** Return env var value, or undefined if missing / an unresolved ${...} template. */
 function resolveEnv(key: string): string | undefined {
   const pair = localEnvPair('RELAY_BASE_URL');
-  const value = (key === 'RELAY_BASE_URL' ? pair?.address : localEnvCredential(key)) ?? process.env[key];
+  const value =
+    process.env[key] ??
+    (key === 'RELAY_BASE_URL' ? pair?.address : localEnvCredential(key, 'RELAY_BASE_URL'));
   const trimmed = value?.trim();
   if (!trimmed || isUnresolvedEnvTemplate(trimmed)) return undefined;
   return trimmed;
