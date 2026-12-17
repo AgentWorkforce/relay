@@ -121,6 +121,52 @@ it('ignores an unfinished install and publishes only a verified staged package',
   expect(fs.readdirSync(path.dirname(prefix)).filter((name) => name.startsWith('.18.23.0-'))).toEqual([]);
 });
 
+it('continues when an old npm folder is busy and cleans it on a later no-install run', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-busy-cli-'));
+  folders.push(home);
+  const prefix = path.join(home, 'relay', 'cli', '18.23.0');
+  fs.mkdirSync(path.dirname(prefix), { recursive: true });
+  const abandoned = fs.mkdtempSync(path.join(path.dirname(prefix), '.18.23.0-'));
+  const ctx: ToolContext = {
+    home,
+    projectRoot: path.join(home, 'project'),
+    env: { AGENT_RELAY_HOME: path.join(home, 'relay') },
+  };
+  const run = vi.fn((_command: string, _args: string[], options: { cwd: string }) => {
+    const packageRoot = path.join(options.cwd, 'node_modules', 'agent-relay');
+    fs.mkdirSync(path.join(packageRoot, 'dist', 'cli'), { recursive: true });
+    fs.writeFileSync(
+      path.join(packageRoot, 'package.json'),
+      JSON.stringify({ name: 'agent-relay', version: '18.23.0' })
+    );
+    fs.writeFileSync(path.join(packageRoot, 'dist', 'cli', 'index.js'), '');
+    return Buffer.alloc(0);
+  });
+  const realRemove = fs.rmSync.bind(fs);
+  const remove = vi.spyOn(fs, 'rmSync').mockImplementation((file, options) => {
+    if (String(file) === abandoned) {
+      throw Object.assign(new Error('folder is busy'), { code: 'ENOTEMPTY' });
+    }
+    return realRemove(file, options);
+  });
+  const install = () =>
+    ensureManagedCli(ctx, '18.23.0', {
+      node: process.execPath,
+      npm: process.execPath,
+      run: run as never,
+      verify: vi.fn(() => Buffer.alloc(0)) as never,
+    });
+  try {
+    expect(install().args[0]).toContain(path.join(prefix, 'node_modules', 'agent-relay'));
+    expect(fs.existsSync(abandoned)).toBe(true);
+  } finally {
+    remove.mockRestore();
+  }
+  expect(install().args[0]).toContain(path.join(prefix, 'node_modules', 'agent-relay'));
+  expect(fs.existsSync(abandoned)).toBe(false);
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
 it.skipIf(process.platform === 'win32')('saves a stable Node symlink from the clean PATH', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-node-path-'));
   folders.push(home);

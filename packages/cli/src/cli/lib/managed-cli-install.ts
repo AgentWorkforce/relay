@@ -12,6 +12,14 @@ const ENTRY = path.join('node_modules', PACKAGE, 'dist', 'cli', 'index.js');
 const READY = '.ready';
 const INSTALL_WAIT_MS = 240_000;
 
+/** An npm install failure is distinct from a Relay API connection failure. */
+export class ManagedCliInstallError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ManagedCliInstallError';
+  }
+}
+
 /** npm must not inherit a project's package settings or executable folders. */
 export function installEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const clean: NodeJS.ProcessEnv = {};
@@ -168,7 +176,9 @@ export function safeNpmInstall(
     );
   } catch (error) {
     const target = spec.startsWith(`${PACKAGE}@`) ? 'Relay for MCP' : spec;
-    throw new Error(`Installing ${target} failed.${npmErrorTail(error)} Check npm and run relay init again.`);
+    throw new ManagedCliInstallError(
+      `Installing ${target} failed.${npmErrorTail(error)} Check npm and run relay init again.`
+    );
   }
 }
 
@@ -200,13 +210,17 @@ export function ensureManagedCli(
   const entry = withFileLock(
     prefix,
     () => {
-      const ready = installedEntry(prefix, version);
-      if (ready) return ready;
       const parent = path.dirname(prefix);
       for (const name of fs.readdirSync(parent)) {
-        if (name.startsWith(`.${version}-`))
+        if (!name.startsWith(`.${version}-`)) continue;
+        try {
           fs.rmSync(path.join(parent, name), { recursive: true, force: true });
+        } catch {
+          // A prior npm process may still hold this folder. A later init retries cleanup.
+        }
       }
+      const ready = installedEntry(prefix, version);
+      if (ready) return ready;
       const staging = fs.mkdtempSync(path.join(parent, `.${version}-`));
       try {
         fs.chmodSync(staging, 0o700);
@@ -234,7 +248,11 @@ export function ensureManagedCli(
         if (!installed) throw new Error('Relay MCP install was not completed. Run relay init again.');
         return installed;
       } finally {
-        fs.rmSync(staging, { recursive: true, force: true });
+        try {
+          fs.rmSync(staging, { recursive: true, force: true });
+        } catch {
+          // A child may still hold it; the next init retries under the install lock.
+        }
       }
     },
     INSTALL_WAIT_MS
