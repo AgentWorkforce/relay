@@ -4,7 +4,12 @@ import path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { desktopAppInstalled, foreignCoreRunning, startDesktopCore } from './desktop-presence.js';
+import {
+  desktopAppInstalled,
+  findDesktopProbe,
+  foreignCoreRunning,
+  startDesktopCore,
+} from './desktop-presence.js';
 import type { CoreClient } from './relay-node.js';
 
 let home: string;
@@ -80,6 +85,32 @@ describe('desktopAppInstalled', () => {
     });
     expect(desktopAppInstalled('win32', home, {}, inHome)).toBe(false);
     expect(desktopAppInstalled('freebsd', home, {}, inHome)).toBe(false);
+  });
+});
+
+describe('findDesktopProbe', () => {
+  it('prefers the installed macOS helper to PATH', () => {
+    const installed = path.join(home, '.agentworkforce', 'desktop', 'bin', 'agent-relay-probe');
+    expect(
+      findDesktopProbe(
+        'darwin',
+        home,
+        {},
+        (candidate) => candidate === installed,
+        () => '/path/probe'
+      )
+    ).toBe(installed);
+  });
+  it('uses PATH after installed locations', () => {
+    expect(
+      findDesktopProbe(
+        'linux',
+        home,
+        {},
+        () => false,
+        () => '/path/probe'
+      )
+    ).toBe('/path/probe');
   });
 });
 

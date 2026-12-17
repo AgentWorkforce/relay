@@ -51,6 +51,7 @@ import { registerCapabilitiesCommands } from './commands/capabilities.js';
 import { registerFleetCommands } from './commands/fleet.js';
 import { registerSkillsCommands } from './commands/skills.js';
 import { registerProductSurfaceCommands } from './commands/product-surfaces.js';
+import { isHelperVerb, registerDesktopHelperCommands, runDesktopHelper } from './commands/desktop-helper.js';
 
 dotenvConfig({ quiet: true });
 
@@ -434,6 +435,7 @@ export function createProgram(options: { name?: string } = {}): Command {
   // command tree; nothing about those commands is reimplemented here. Loading
   // is lazy, so this costs an unrelated invocation nothing.
   registerProductSurfaceCommands(program);
+  registerDesktopHelperCommands(program);
 
   program
     .command('mcp')
@@ -501,6 +503,13 @@ export async function runCli(argv: string[] = process.argv): Promise<Command> {
       return exitAfterFlush(1);
     }
     throw err;
+  }
+  // Bypass Commander for helper verbs. It otherwise consumes --help and can
+  // reorder unknown options. Skip telemetry because links and room IDs are secrets.
+  if (isHelperVerb(argv[2])) {
+    const program = createProgram({ name: resolveProgramName(argv) });
+    process.exitCode = runDesktopHelper(argv[2], argv.slice(3));
+    return program;
   }
   maybeRunUpdateCheck(VERSION, argv);
   const orchestratorHarness = propagateTelemetryContextToChildren();

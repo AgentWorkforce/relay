@@ -11,7 +11,37 @@ import {
   type CoreStatus,
 } from './relay-node.js';
 import { originBindingsPath } from './relaycast-origin-binding.js';
-import { isUsableBinary } from './install-paths.js';
+import { findExecutableOnPath, isUsableBinary } from './install-paths.js';
+
+/** Find the installed Desktop helper before trying PATH. */
+export function findDesktopProbe(
+  platform: NodeJS.Platform = process.platform,
+  home: string = os.homedir(),
+  env: NodeJS.ProcessEnv = process.env,
+  usable: (file: string) => boolean = isUsableBinary,
+  onPath: (name: string) => string | null = findExecutableOnPath
+): string | null {
+  const name = platform === 'win32' ? 'agent-relay-probe.exe' : 'agent-relay-probe';
+  const prefix = env.AGENT_RELAY_PREFIX?.trim() || path.join(home, '.local', 'lib', 'agent-relay');
+  const local = env.LOCALAPPDATA?.trim();
+  const candidates = [
+    env.AGENT_RELAY_PROBE?.trim(),
+    path.join(home, '.agentworkforce', 'desktop', 'bin', name),
+    ...(platform === 'darwin'
+      ? [
+          `/Applications/Agent Relay.app/Contents/MacOS/${name}`,
+          path.join(home, 'Applications', 'Agent Relay.app', 'Contents', 'MacOS', name),
+        ]
+      : []),
+    ...(platform === 'linux'
+      ? [path.join(prefix, 'current', name), path.join('/usr', 'lib', 'agent-relay', name)]
+      : []),
+    ...(platform === 'win32' && local
+      ? [path.join(local, 'Programs', 'AgentRelay', 'core', 'current', name)]
+      : []),
+  ].filter((candidate): candidate is string => Boolean(candidate));
+  return candidates.find(usable) ?? onPath(name);
+}
 
 function subdirectories(dir: string): string[] {
   try {
