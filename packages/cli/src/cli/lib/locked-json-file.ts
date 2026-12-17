@@ -57,7 +57,7 @@ function lockIsStale(lock: string): boolean {
  * @param fn - The complete read-modify-write; it must be synchronous.
  * @returns Whatever `fn` returns.
  */
-export function withFileLock<T>(file: string, fn: () => T): T {
+export function withFileLock<T>(file: string, fn: () => T, timeoutMs = LOCK_TIMEOUT_MS): T {
   const lock = `${file}.lock`;
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   // Read the clock only under contention, so an uncontended update has no
@@ -76,7 +76,7 @@ export function withFileLock<T>(file: string, fn: () => T): T {
       continue;
     }
     startedAt ??= Date.now();
-    if (Date.now() - startedAt >= LOCK_TIMEOUT_MS) {
+    if (Date.now() - startedAt >= timeoutMs) {
       throw new Error(
         `Timed out waiting for ${lock}. If no other agent-relay command is running, remove it and retry.`
       );

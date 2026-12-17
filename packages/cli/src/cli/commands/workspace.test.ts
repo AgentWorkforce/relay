@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { bindOrigin, boundOrigin } from '../lib/relaycast-origin-binding.js';
+import { loadLocalEnv } from '../lib/local-env.js';
 
 vi.mock('@agent-relay/cloud', () => ({
   ARMADILLO_RELAYCAST_ORIGIN: 'https://armadillo.agentrelay.com',
@@ -180,7 +181,10 @@ describe('registerWorkspaceCommands', () => {
 
   it('workspace create uses cast with the desktop app here, armadillo without it', async () => {
     const { program, deps } = createHarness();
-    vi.mocked(deps.createWorkspace).mockResolvedValue({ workspaceKey: 'rk_live_cast' } as never);
+    vi.mocked(deps.createWorkspace)
+      .mockResolvedValueOnce({ workspaceKey: 'rk_live_arm' } as never)
+      .mockResolvedValueOnce({ workspaceKey: 'rk_live_cast' } as never)
+      .mockResolvedValueOnce({ workspaceKey: 'rk_live_own' } as never);
 
     await program.parseAsync(['node', 'agent-relay', 'workspace', 'create', 'plain']);
     expect(deps.createWorkspace).toHaveBeenLastCalledWith('plain', 'https://armadillo.agentrelay.com');
@@ -335,6 +339,90 @@ describe('registerWorkspaceCommands', () => {
 
       expect(deps.createWorkspace).toHaveBeenCalledWith('fresh', 'https://armadillo.agentrelay.com');
       expect(boundOrigin('rk_live_fresh')).toBe('https://armadillo.agentrelay.com');
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('workspace create binds a new key to an explicit server even when a different project key names it', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-create-home-'));
+    const project = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-create-project-'));
+    vi.stubEnv('AGENT_RELAY_HOME', home);
+    fs.writeFileSync(
+      path.join(project, '.env'),
+      'RELAY_BASE_URL=https://chosen.example/\nRELAY_WORKSPACE_KEY=project-only-key\n'
+    );
+    loadLocalEnv(project);
+    try {
+      const { program, deps } = createHarness();
+      vi.mocked(deps.createWorkspace).mockResolvedValueOnce({
+        workspaceKey: 'rk_live_new_on_chosen',
+      } as never);
+      await program.parseAsync([
+        'node',
+        'agent-relay',
+        'workspace',
+        'create',
+        'fresh',
+        '--base-url',
+        'https://chosen.example',
+      ]);
+      expect(boundOrigin('rk_live_new_on_chosen')).toBe('https://chosen.example');
+    } finally {
+      fs.rmSync(path.join(project, '.env'));
+      loadLocalEnv(project);
+      vi.unstubAllEnvs();
+      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it('workspace create accepts an explicit legacy hosted URL', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-create-home-'));
+    vi.stubEnv('AGENT_RELAY_HOME', home);
+    try {
+      const { program, deps } = createHarness();
+      vi.mocked(deps.createWorkspace).mockResolvedValueOnce({ workspaceKey: 'rk_live_legacy_new' } as never);
+      await program.parseAsync([
+        'node',
+        'agent-relay',
+        'workspace',
+        'create',
+        'fresh',
+        '--base-url',
+        'https://cast.agentrelay.com',
+      ]);
+      expect(deps.createWorkspace).toHaveBeenCalledWith('fresh', 'https://cast.agentrelay.com');
+      expect(vi.mocked(deps.error)).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a newly created key in a private recovery file when persistence fails', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-create-home-'));
+    vi.stubEnv('AGENT_RELAY_HOME', home);
+    try {
+      const { program, deps } = createHarness();
+      vi.mocked(deps.createWorkspace).mockResolvedValueOnce({ workspaceKey: 'rk_live_recover_me' } as never);
+      vi.mocked(persistWorkspaceSession).mockImplementationOnce(() => {
+        throw new Error('store is unavailable for rk_live_recover_me');
+      });
+      await expect(
+        program.parseAsync(['node', 'agent-relay', 'workspace', 'create', 'fresh'])
+      ).rejects.toThrow('exit:1');
+      const message = vi.mocked(deps.error).mock.calls.flat().join('\n');
+      expect(message).not.toContain('rk_live_recover_me');
+      expect(message).toContain('store is unavailable');
+      const file = /saved to (\S+\.json)/.exec(message)?.[1];
+      expect(file).toBeDefined();
+      expect(JSON.parse(fs.readFileSync(file!, 'utf8'))).toMatchObject({
+        workspaceKey: 'rk_live_recover_me',
+      });
+      expect(fs.statSync(file!).mode & 0o777).toBe(0o600);
+      fs.rmSync(file!);
     } finally {
       vi.unstubAllEnvs();
       fs.rmSync(home, { recursive: true, force: true });

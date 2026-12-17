@@ -16,6 +16,7 @@ import {
 } from '@agent-relay/cloud/workspace-key';
 
 import { savedAgentToken } from './agent-token-store.js';
+import { localEnvCredential, localEnvCredentials, localEnvPair } from './local-env.js';
 import {
   acceptDerivedDestination,
   configuredOrigin,
@@ -31,6 +32,8 @@ export interface SdkClientOptions {
   /** Non-authoritative session URL used only when no persisted route or explicit URL exists. */
   fallbackBaseUrl?: string;
   baseUrl?: string;
+  /** The server that minted a new credential is derived from a verified workspace connection. */
+  baseUrlSource?: 'minted';
   env?: NodeJS.ProcessEnv;
   /** Explicit project root for nested invocations such as packages/web. */
   projectRoot?: string;
@@ -63,7 +66,7 @@ export function resolveWorkspaceSelection(options: SdkClientOptions = {}): Works
   const projectRoot = explicitProject ? path.resolve(explicitProject) : options.projectRoot;
   return resolveCloudWorkspaceSelection({
     workspaceKey: options.workspaceKey,
-    env: env(options),
+    env: { ...env(options), ...localEnvCredentials(env(options)) },
     ...(projectRoot ? { projectRoot } : {}),
   });
 }
@@ -107,7 +110,11 @@ export function resolveBaseUrl(options: SdkClientOptions = {}): string | undefin
 /** The URL the caller asked for, untrimmed, so a set-but-empty value is visible. */
 function requestedBaseUrl(options: SdkClientOptions): string | undefined {
   if (options.baseUrl !== undefined) return options.baseUrl;
-  return trimOrUndefined(options.fallbackBaseUrl) ?? env(options).RELAY_BASE_URL;
+  return (
+    trimOrUndefined(options.fallbackBaseUrl) ??
+    localEnvPair('RELAY_BASE_URL', env(options))?.address ??
+    env(options).RELAY_BASE_URL
+  );
 }
 
 function selectionCredential(selection: WorkspaceSelection): string {
@@ -119,7 +126,7 @@ function hasConfiguredBaseUrl(options: SdkClientOptions): boolean {
   return Boolean(
     trimOrUndefined(options.baseUrl) ??
     trimOrUndefined(options.fallbackBaseUrl) ??
-    trimOrUndefined(env(options).RELAY_BASE_URL)
+    trimOrUndefined(localEnvPair('RELAY_BASE_URL', env(options))?.address ?? env(options).RELAY_BASE_URL)
   );
 }
 
@@ -144,7 +151,7 @@ function guardedBaseUrl(
   credential: string | undefined,
   resolved: string | undefined,
   options: SdkClientOptions,
-  mode: 'requested' | 'derived' = 'requested'
+  mode: 'requested' | 'derived' | 'minted' = 'requested'
 ): string | undefined {
   const requested = resolved ?? requestedBaseUrl(options);
   const label = 'The Relaycast base URL (--base-url or RELAY_BASE_URL)';
@@ -152,12 +159,25 @@ function guardedBaseUrl(
     configuredOrigin(requested, label);
     return resolved;
   }
+  if (mode === 'minted') {
+    configuredOrigin(resolved, label);
+    return guardCredentialOrigin(credential, resolved, env(options), 'minted');
+  }
   if (mode === 'derived') {
     configuredOrigin(resolved, label);
     acceptDerivedDestination(credential, resolved, env(options));
     return resolved;
   }
-  return guardCredentialOrigin(credential, requested, env(options));
+  return guardCredentialOrigin(
+    credential,
+    requested,
+    env(options),
+    options.baseUrl !== undefined || options.fallbackBaseUrl !== undefined
+      ? 'explicit'
+      : localEnvPair('RELAY_BASE_URL', env(options))
+        ? 'project'
+        : 'explicit'
+  );
 }
 
 function selectionForTransport(options: SdkClientOptions): WorkspaceSelection | undefined {
@@ -180,7 +200,9 @@ function resolveBaseUrlForSelection(
 ): string | undefined {
   const persisted = validatePersistedRelaycastBaseUrl(selection);
   const explicit = trimOrUndefined(options.baseUrl);
-  const fallback = trimOrUndefined(options.fallbackBaseUrl) ?? trimOrUndefined(env(options).RELAY_BASE_URL);
+  const fallback =
+    trimOrUndefined(options.fallbackBaseUrl) ??
+    trimOrUndefined(localEnvPair('RELAY_BASE_URL', env(options))?.address ?? env(options).RELAY_BASE_URL);
   const requested = explicit ?? fallback;
   // Precedence is explicit --base-url (validated against a persisted route),
   // then the persisted route, fallbackBaseUrl, and finally RELAY_BASE_URL.
@@ -330,7 +352,9 @@ export function resolveAgentToken(options: SdkClientOptions = {}): string | unde
     }
     return saved;
   }
-  return trimOrUndefined(env(options).RELAY_AGENT_TOKEN);
+  return trimOrUndefined(
+    env(options).RELAY_AGENT_TOKEN ?? localEnvCredential('RELAY_AGENT_TOKEN', env(options))
+  );
 }
 
 /** Workspace-scoped client (no agent token). */
@@ -378,11 +402,14 @@ export function createAgentRelay(options: SdkClientOptions = {}): AgentRelayAgen
       // may choose the token's origin.
       baseUrl: guardedBaseUrl(
         token,
-        resolveBaseUrlForSelection(
-          selectionForTransport({ ...options, ignorePersistedRelaycastTarget: true }),
-          options
-        ),
-        options
+        options.baseUrlSource === 'minted'
+          ? options.baseUrl
+          : resolveBaseUrlForSelection(
+              selectionForTransport({ ...options, ignorePersistedRelaycastTarget: true }),
+              options
+            ),
+        options,
+        options.baseUrlSource === 'minted' ? 'minted' : 'requested'
       ),
     });
   }

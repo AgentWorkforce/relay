@@ -1,5 +1,6 @@
 import { getProjectPaths, isRelayHomeDir, RelayHomeProjectError } from '@agent-relay/config';
 import { resolveWorkspaceKeyWithSource } from '@agent-relay/cloud/workspace-key';
+import { localEnvCredentials } from './local-env.js';
 
 import {
   readProjectWorkspaceSession,
@@ -55,7 +56,8 @@ export function validateWorkspaceSessionName(name: string): string {
  * wins, then the project pin, then the machine-global active workspace.
  */
 export function resolveWorkspaceSessionKey(options: WorkspaceSessionOptions = {}): string | undefined {
-  return resolveWorkspaceKeyWithSource(options)?.key;
+  const env = options.env ?? process.env;
+  return resolveWorkspaceKeyWithSource({ ...options, env: { ...env, ...localEnvCredentials(env) } })?.key;
 }
 
 export interface PersistWorkspaceSessionResult {

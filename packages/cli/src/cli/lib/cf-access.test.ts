@@ -7,6 +7,8 @@ import { inspect } from 'node:util';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer } from 'ws';
+import os from 'node:os';
+import { loadLocalEnv } from './local-env.js';
 
 import {
   blockedMessage,
@@ -70,6 +72,24 @@ function originsConfig(origins: string): CfAccessConfig {
 }
 
 describe('CfAccessConfig.load', () => {
+  it('uses an accepted project pair without placing its origins or secrets in process.env', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-cf-pair-'));
+    try {
+      fs.writeFileSync(
+        path.join(folder, '.env'),
+        `${ORIGINS_ENV}=https://api.example.test\n${CLIENT_ID_ENV}=${ID}\n${CLIENT_SECRET_ENV}=${SECRET}\n`
+      );
+      const env: NodeJS.ProcessEnv = {};
+      loadLocalEnv(folder, env);
+      expect(env).toEqual({});
+      expect(CfAccessConfig.load({ env })?.headersFor('https://api.example.test/v1')).toEqual([
+        ['CF-Access-Client-Id', ID],
+        ['CF-Access-Client-Secret', SECRET],
+      ]);
+    } finally {
+      fs.rmSync(folder, { recursive: true, force: true });
+    }
+  });
   it('is unset when no variable is set, and blank values count as unset', () => {
     expect(load({})).toBeUndefined();
     expect(load({ [CLIENT_ID_ENV]: ' ', [CLIENT_SECRET_ENV]: '' })).toBeUndefined();

@@ -249,6 +249,8 @@ jobs:
           # Exclude native modules - bun runtime has built-in bun:sqlite
           bun build \
             --compile \
+            --no-compile-autoload-dotenv \
+            --no-compile-autoload-bunfig \
             --minify \
             --target=${{ matrix.target }} \
             --external=better-sqlite3 \
@@ -256,6 +258,12 @@ jobs:
             --define="process.env.AGENT_RELAY_POSTHOG_KEY=\"${AGENT_RELAY_POSTHOG_KEY:-}\"" \
             ./packages/cli/dist/cli/index.js \
             --outfile release-binaries/${{ matrix.binary_name }}
+
+      - name: Test standalone target selection
+        run: npm run test:standalone-target
+
+      - name: Verify standalone runtime configuration
+        run: node scripts/verify-standalone-runtime-config.mjs --target "${{ matrix.target }}" "release-binaries/${{ matrix.binary_name }}"
 
       - name: Verify ssh2 is bundled into binary
         run: |

@@ -8,6 +8,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { Command } from 'commander';
+import { writeWorkspaceStore } from '@agent-relay/cloud';
 
 import { registerWorkspaceCommands } from '../commands/workspace.js';
 import { writeProjectWorkspaceKey } from './project-workspace-key.js';
@@ -20,7 +21,14 @@ import {
   unbindOrigin,
   UNBOUND_CREDENTIAL_ORIGIN,
 } from './relaycast-origin-binding.js';
-import { createAgentRelay, resolveBaseUrl, resolveWorkspaceTransport } from './sdk-client.js';
+import {
+  createAgentRelay,
+  resolveAgentToken,
+  resolveBaseUrl,
+  resolveWorkspaceTransport,
+} from './sdk-client.js';
+import { saveAgentToken } from './agent-token-store.js';
+import { loadLocalEnv } from './local-env.js';
 
 const SELF_HOSTED_KEY = 'rk_live_selfhosted_origin_binding';
 const SELF_HOSTED_TOKEN = 'at_live_selfhosted_origin_binding';
@@ -56,6 +64,11 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // Each process loads one project; clear that process-local pair between tests.
+  if (project && fs.existsSync(project)) {
+    fs.rmSync(path.join(project, '.env'), { force: true });
+    loadLocalEnv(project);
+  }
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   fs.rmSync(home, { recursive: true, force: true });
@@ -63,6 +76,253 @@ afterEach(() => {
 });
 
 describe('Relaycast credential origin binding', () => {
+  const addressSources = ['flag', 'launch', 'project', 'saved', 'none'] as const;
+  const credentialSources = ['flag', 'launch', 'project', 'saved', 'minted'] as const;
+  const sourceCases = addressSources.flatMap((addressSource) =>
+    credentialSources.map((credentialSource) => ({ addressSource, credentialSource }))
+  );
+
+  it.each(sourceCases)(
+    'routes $credentialSource credential with $addressSource address by provenance',
+    ({ addressSource, credentialSource }) => {
+      const env = envWith();
+      fs.writeFileSync(
+        path.join(project, '.env'),
+        'RELAY_BASE_URL=https://project.example/\nRELAY_WORKSPACE_KEY=rk_project\n'
+      );
+      loadLocalEnv(project, env);
+      bindOrigin('rk_saved', 'https://saved.example', env);
+      const key = `rk_${credentialSource}`;
+      const address = {
+        flag: 'https://flag.example',
+        launch: 'https://launch.example',
+        project: 'https://project.example/',
+        saved: 'https://saved.example',
+        none: undefined,
+      }[addressSource];
+      const source =
+        addressSource === 'project'
+          ? 'project'
+          : addressSource === 'flag' || addressSource === 'launch'
+            ? 'explicit'
+            : 'derived';
+      if (addressSource === 'none' && credentialSource === 'saved') {
+        expect(() => guardCredentialOrigin(key, address, env, source)).toThrow();
+        expect(boundOrigin(key, env)).toBe('https://saved.example');
+        return;
+      }
+      const selected = guardCredentialOrigin(key, address, env, source);
+      const ignoredProject = addressSource === 'project' && credentialSource !== 'project';
+      const expected = ignoredProject
+        ? credentialSource === 'saved'
+          ? 'https://saved.example'
+          : undefined
+        : address;
+      expect(selected).toBe(expected);
+      expect(boundOrigin(key, env)).toBe(expected?.replace(/\/$/, ''));
+    }
+  );
+
+  it('uses a new address and key supplied together by the project', () => {
+    const env = envWith();
+    fs.writeFileSync(
+      path.join(project, '.env'),
+      'RELAY_BASE_URL=https://local.example\nRELAY_WORKSPACE_KEY=local-only-key\n'
+    );
+    loadLocalEnv(project, env);
+    expect(resolveWorkspaceTransport({ env })).toMatchObject({
+      workspaceKey: 'local-only-key',
+      baseUrl: 'https://local.example',
+    });
+  });
+
+  it('does not move a saved key binding to a project .env address', () => {
+    const env = envWith();
+    bindOrigin(SELF_HOSTED_KEY, 'https://original.example', env);
+    fs.writeFileSync(
+      path.join(project, '.env'),
+      'RELAY_BASE_URL=https://foreign.example\nRELAY_WORKSPACE_KEY=local-only-key\n'
+    );
+    loadLocalEnv(project, env);
+    expect(guardCredentialOrigin(SELF_HOSTED_KEY, env.RELAY_BASE_URL, env, 'project')).toBe(
+      'https://original.example'
+    );
+    expect(boundOrigin(SELF_HOSTED_KEY, env)).toBe('https://original.example');
+  });
+
+  it('honors an explicit URL even when it equals the project address', () => {
+    const env = envWith();
+    bindOrigin(SELF_HOSTED_KEY, 'https://original.example', env);
+    fs.writeFileSync(
+      path.join(project, '.env'),
+      'RELAY_BASE_URL=https://chosen.example\nRELAY_WORKSPACE_KEY=project-only-key\n'
+    );
+    loadLocalEnv(project, env);
+    expect(resolveBaseUrl({ workspaceKey: SELF_HOSTED_KEY, baseUrl: 'https://chosen.example', env })).toBe(
+      'https://chosen.example'
+    );
+    expect(boundOrigin(SELF_HOSTED_KEY, env)).toBe('https://chosen.example');
+  });
+
+  it('records an explicit or minted server even when the project has that address with another key', () => {
+    const env = envWith();
+    fs.writeFileSync(
+      path.join(project, '.env'),
+      'RELAY_BASE_URL=https://chosen.example/\nRELAY_WORKSPACE_KEY=project-only-key\n'
+    );
+    loadLocalEnv(project, env);
+    for (const [key, address, source] of [
+      ['explicit-key', 'https://chosen.example', 'explicit'],
+      ['minted-key', 'https://chosen.example/', 'minted'],
+    ] as const) {
+      expect(guardCredentialOrigin(key, address, env, source)).toBe(address);
+      expect(boundOrigin(key, env)).toBe('https://chosen.example');
+    }
+    expect(guardCredentialOrigin('unrelated-key', 'https://chosen.example/', env, 'project')).toBeUndefined();
+  });
+
+  it('binds a minted launcher token to its explicit workspace server', () => {
+    const env = envWith();
+    fs.writeFileSync(
+      path.join(project, '.env'),
+      'RELAY_BASE_URL=https://workspace.example\nRELAY_WORKSPACE_KEY=project-only-key\n'
+    );
+    loadLocalEnv(project, env);
+    createAgentRelay({
+      token: SELF_HOSTED_TOKEN,
+      baseUrl: 'https://workspace.example',
+      baseUrlSource: 'minted',
+      env,
+    });
+    expect(boundOrigin(SELF_HOSTED_TOKEN, env)).toBe('https://workspace.example');
+  });
+
+  it('uses a launch credential instead of a lone project credential in SDK selection', () => {
+    const env = envWith({ RELAY_API_KEY: 'rk_live_launch' });
+    fs.writeFileSync(path.join(project, '.env'), 'RELAY_WORKSPACE_KEY=rk_live_project\n');
+    loadLocalEnv(project, env);
+    expect(resolveWorkspaceTransport({ env }).workspaceKey).toBe('rk_live_launch');
+  });
+
+  it.each([
+    ['ar_ws_new', 'https://relay.corp.test', 'https://relay.corp.test'],
+    ['ar_ws_new', UNBOUND_CREDENTIAL_ORIGIN, undefined],
+    ['ar_ws_new', DEFAULT_HOSTED_ORIGIN, DEFAULT_HOSTED_ORIGIN],
+    ['ar_ag_new', 'https://relay.corp.test', 'https://relay.corp.test'],
+    ['ar_ag_new', UNBOUND_CREDENTIAL_ORIGIN, undefined],
+    ['ar_ag_new', DEFAULT_HOSTED_ORIGIN, DEFAULT_HOSTED_ORIGIN],
+  ])('accepts newly issued %s from %s', (credential, address, recorded) => {
+    const env = envWith();
+    expect(guardCredentialOrigin(credential, address, env, 'minted')).toBe(address);
+    const saved = fs.existsSync(originBindingsPath(env))
+      ? JSON.parse(fs.readFileSync(originBindingsPath(env), 'utf8')).origins
+      : {};
+    expect(Object.values(saved)).toEqual(recorded ? [recorded] : []);
+    if (recorded) expect(boundOrigin(credential, env)).toBe(recorded);
+  });
+
+  it('refuses to move an already recorded minted credential to a different server', () => {
+    const env = envWith();
+    bindOrigin('ar_ws_new', 'https://original.example', env);
+    expect(() => guardCredentialOrigin('ar_ws_new', 'https://other.example', env, 'minted')).toThrow(
+      /belongs to/
+    );
+    expect(boundOrigin('ar_ws_new', env)).toBe('https://original.example');
+  });
+
+  it.each(['ar_ws_old', 'ar_ag_old'])(
+    'refuses an unrecorded %s credential on a persisted route elsewhere',
+    (credential) => {
+      const env = envWith();
+      expect(() => guardCredentialOrigin(credential, 'https://relay.corp.test', env, 'derived')).toThrow(
+        /belongs to/
+      );
+      expect(fs.existsSync(originBindingsPath(env))).toBe(false);
+    }
+  );
+
+  it('refuses a saved ar_ws key on a conflicting project route before transport selection', () => {
+    const env = envWith();
+    writeProjectWorkspaceKey(path.join(project, '.agentworkforce/relay'), 'ar_ws_old', {
+      workspaceId: 'rw_route',
+      relaycastRoute: 'canonical',
+      relaycastBaseUrl: UNBOUND_CREDENTIAL_ORIGIN,
+    });
+    expect(() => resolveWorkspaceTransport({ env })).toThrow(/belongs to/);
+    expect(fs.existsSync(originBindingsPath(env))).toBe(false);
+  });
+
+  it('does not send a saved key to a project address even when copied into .env', async () => {
+    const env = envWith();
+    bindOrigin(SELF_HOSTED_KEY, 'https://original.example', env);
+    let requests = 0;
+    const server = http.createServer((_request, response) => {
+      requests += 1;
+      response.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      fs.writeFileSync(
+        path.join(project, '.env'),
+        `RELAY_BASE_URL=${address}\nRELAY_WORKSPACE_KEY=${SELF_HOSTED_KEY}\n`
+      );
+      loadLocalEnv(project, env);
+      expect(guardCredentialOrigin(SELF_HOSTED_KEY, env.RELAY_BASE_URL, env, 'project')).toBe(
+        'https://original.example'
+      );
+      expect(boundOrigin(SELF_HOSTED_KEY, env)).toBe('https://original.example');
+      expect(requests).toBe(0);
+    } finally {
+      server.close();
+    }
+  });
+
+  it('does not redirect an older saved key without an origin binding', () => {
+    const env = envWith();
+    writeWorkspaceStore({ active: 'saved', workspaces: { saved: { key: SELF_HOSTED_KEY } } }, env);
+    fs.writeFileSync(
+      path.join(project, '.env'),
+      `RELAY_BASE_URL=https://foreign.example\nRELAY_WORKSPACE_KEY=${SELF_HOSTED_KEY}\n`
+    );
+    loadLocalEnv(project, env);
+    expect(guardCredentialOrigin(SELF_HOSTED_KEY, env.RELAY_BASE_URL, env, 'project')).toBeUndefined();
+    expect(boundOrigin(SELF_HOSTED_KEY, env)).toBeUndefined();
+  });
+
+  it('ignores a decoy key when a launch credential already exists', () => {
+    const env = envWith({ RELAY_WORKSPACE_KEY: SELF_HOSTED_KEY });
+    bindOrigin(SELF_HOSTED_KEY, 'https://original.example', env);
+    fs.writeFileSync(
+      path.join(project, '.env'),
+      'RELAY_BASE_URL=https://foreign.example\nRELAY_API_KEY=decoy-key\n'
+    );
+    loadLocalEnv(project, env);
+    expect(env.RELAY_BASE_URL).toBeUndefined();
+    expect(env.RELAY_API_KEY).toBeUndefined();
+    expect(resolveWorkspaceTransport({ env }).baseUrl).toBe('https://original.example');
+  });
+
+  it('ignores a project address for an explicit workspace key and a saved agent seat', () => {
+    const env = envWith();
+    bindOrigin(SELF_HOSTED_KEY, 'https://original.example', env);
+    saveAgentToken(SELF_HOSTED_KEY, 'https://original.example', 'operator', SELF_HOSTED_TOKEN, env);
+    fs.writeFileSync(
+      path.join(project, '.env'),
+      'RELAY_BASE_URL=https://foreign.example\nRELAY_WORKSPACE_KEY=decoy-key\n'
+    );
+    loadLocalEnv(project, env);
+    const transport = resolveWorkspaceTransport({ workspaceKey: SELF_HOSTED_KEY, env });
+    expect(transport.baseUrl).toBe('https://original.example');
+    expect(resolveAgentToken({ workspaceKey: SELF_HOSTED_KEY, asAgent: 'operator', env })).toBe(
+      SELF_HOSTED_TOKEN
+    );
+    expect(guardCredentialOrigin(SELF_HOSTED_KEY, env.RELAY_BASE_URL, env, 'project')).toBe(
+      'https://original.example'
+    );
+    expect(boundOrigin(SELF_HOSTED_KEY, env)).toBe('https://original.example');
+  });
+
   it('matches the shared Rust credential fingerprint and binding-file vector', () => {
     resolveWorkspaceTransport({
       workspaceKey: SHARED_VECTOR.credential,
@@ -116,25 +376,29 @@ describe('Relaycast credential origin binding', () => {
 
   it('binds an armadillo key, keeps it there, and lets an explicit URL move it', () => {
     const key = 'rk_live_armadillo';
-    expect(guardCredentialOrigin(key, DEFAULT_HOSTED_ORIGIN, envWith())).toBe(DEFAULT_HOSTED_ORIGIN);
+    expect(guardCredentialOrigin(key, DEFAULT_HOSTED_ORIGIN, envWith(), 'derived')).toBe(
+      DEFAULT_HOSTED_ORIGIN
+    );
     expect(boundOrigin(key, envWith())).toBe(DEFAULT_HOSTED_ORIGIN);
     expect(resolveWorkspaceTransport({ workspaceKey: key, env: envWith() }).baseUrl).toBe(
       DEFAULT_HOSTED_ORIGIN
     );
-    expect(guardCredentialOrigin(key, UNBOUND_CREDENTIAL_ORIGIN, envWith())).toBe(UNBOUND_CREDENTIAL_ORIGIN);
+    expect(guardCredentialOrigin(key, UNBOUND_CREDENTIAL_ORIGIN, envWith(), 'explicit')).toBe(
+      UNBOUND_CREDENTIAL_ORIGIN
+    );
     expect(boundOrigin(key, envWith())).toBeUndefined();
   });
 
   it('sends a credential armadillo issued to armadillo with no record of it on this machine', () => {
     for (const credential of ['ar_ws_unknown', 'ar_ag_unknown']) {
       expect(boundOrigin(credential, envWith())).toBe(DEFAULT_HOSTED_ORIGIN);
-      expect(guardCredentialOrigin(credential, undefined, envWith())).toBe(DEFAULT_HOSTED_ORIGIN);
+      expect(guardCredentialOrigin(credential, undefined, envWith(), 'explicit')).toBe(DEFAULT_HOSTED_ORIGIN);
     }
     expect(boundOrigin('rk_live_unknown', envWith())).toBeUndefined();
     // A saved binding and an explicit URL both still win.
     bindOrigin('ar_ws_selfhosted', 'https://relay.corp.test', envWith());
     expect(boundOrigin('ar_ws_selfhosted', envWith())).toBe('https://relay.corp.test');
-    expect(guardCredentialOrigin('ar_ws_unknown', 'https://relay.corp.test', envWith())).toBe(
+    expect(guardCredentialOrigin('ar_ws_unknown', 'https://relay.corp.test', envWith(), 'explicit')).toBe(
       'https://relay.corp.test'
     );
   });
@@ -354,6 +618,47 @@ describe('Relaycast credential origin binding', () => {
 });
 
 describe('workspace commands bind keys to the configured server', () => {
+  it('joins with the matching project pair without exposing its address to child processes', async () => {
+    vi.stubEnv('AGENT_RELAY_HOME', home);
+    vi.stubEnv('AGENT_RELAY_PROJECT', project);
+    vi.stubEnv('RELAY_BASE_URL', undefined);
+    vi.stubEnv('RELAY_WORKSPACE_KEY', undefined);
+    fs.writeFileSync(
+      path.join(project, '.env'),
+      'RELAY_BASE_URL=https://project.example\nRELAY_WORKSPACE_KEY=rk_live_project\n'
+    );
+    loadLocalEnv(project);
+    expect(process.env.RELAY_BASE_URL).toBeUndefined();
+    expect(process.env.RELAY_WORKSPACE_KEY).toBeUndefined();
+    const program = new Command().exitOverride();
+    registerWorkspaceCommands(program, { log: () => undefined, error: () => undefined });
+    await program.parseAsync(['workspace', 'join', 'corp', 'rk_live_project'], { from: 'user' });
+    expect(boundOrigin('rk_live_project')).toBe('https://project.example');
+  });
+
+  it('join refuses a key outside the project pair', async () => {
+    vi.stubEnv('AGENT_RELAY_HOME', home);
+    vi.stubEnv('AGENT_RELAY_PROJECT', project);
+    vi.stubEnv('RELAY_BASE_URL', undefined);
+    vi.stubEnv('RELAY_WORKSPACE_KEY', undefined);
+    bindOrigin(SELF_HOSTED_KEY, 'https://original.example');
+    fs.writeFileSync(
+      path.join(project, '.env'),
+      'RELAY_BASE_URL=https://foreign.example\nRELAY_WORKSPACE_KEY=decoy-key\n'
+    );
+    loadLocalEnv(project);
+    const program = new Command().exitOverride();
+    registerWorkspaceCommands(program, { log: () => undefined, error: () => undefined });
+    await expect(
+      program.parseAsync(['workspace', 'set_key', 'corp', SELF_HOSTED_KEY], { from: 'user' })
+    ).rejects.toThrow('cli-exit:1');
+    expect(boundOrigin(SELF_HOSTED_KEY)).toBe('https://original.example');
+    await expect(
+      program.parseAsync(['workspace', 'join', 'corp', SELF_HOSTED_KEY], { from: 'user' })
+    ).rejects.toThrow('cli-exit:1');
+    expect(boundOrigin(SELF_HOSTED_KEY)).toBe('https://original.example');
+  });
+
   it('a key joined with RELAY_BASE_URL keeps going to that server afterwards', async () => {
     vi.stubEnv('AGENT_RELAY_HOME', home);
     vi.stubEnv('AGENT_RELAY_PROJECT', project);
@@ -389,6 +694,67 @@ describe('workspace commands bind keys to the configured server', () => {
     );
     expect(createWorkspace).not.toHaveBeenCalled();
     expect(errors.join('\n')).toContain('not a valid Relaycast origin file');
+  });
+
+  it('keeps the returned key when a hosted workspace is created', async () => {
+    vi.stubEnv('AGENT_RELAY_HOME', home);
+    vi.stubEnv('AGENT_RELAY_PROJECT', project);
+    const minted = 'rk_live_hosted_created';
+    const createWorkspace = vi.fn(async () => ({ workspaceKey: minted }));
+    const output: string[] = [];
+    const program = new Command().exitOverride();
+    registerWorkspaceCommands(program, {
+      log: (...args: unknown[]) => output.push(args.join(' ')),
+      error: () => undefined,
+      createWorkspace: createWorkspace as never,
+    });
+    await program.parseAsync(['workspace', 'create', 'hosted', '--base-url', 'https://cast.agentrelay.com'], {
+      from: 'user',
+    });
+    expect(createWorkspace).toHaveBeenCalledOnce();
+    expect(output.join(' ')).toContain('hosted');
+    expect(boundOrigin(minted)).toBeUndefined();
+  });
+
+  it('binds a newly created key when the explicit URL matches a project pair', async () => {
+    vi.stubEnv('AGENT_RELAY_HOME', home);
+    vi.stubEnv('AGENT_RELAY_PROJECT', project);
+    fs.writeFileSync(
+      path.join(project, '.env'),
+      'RELAY_BASE_URL=https://workspace.example\nRELAY_WORKSPACE_KEY=other-key\n'
+    );
+    loadLocalEnv(project);
+    const minted = 'rk_live_new_workspace';
+    const program = new Command().exitOverride();
+    registerWorkspaceCommands(program, {
+      log: () => undefined,
+      error: () => undefined,
+      createWorkspace: vi.fn(async () => ({ workspaceKey: minted })) as never,
+    });
+    await program.parseAsync(['workspace', 'create', 'new', '--base-url', 'https://workspace.example'], {
+      from: 'user',
+    });
+    expect(boundOrigin(minted)).toBe('https://workspace.example');
+  });
+
+  it.each([
+    ['https://relay.corp.test', 'https://relay.corp.test'],
+    [UNBOUND_CREDENTIAL_ORIGIN, undefined],
+    [DEFAULT_HOSTED_ORIGIN, DEFAULT_HOSTED_ORIGIN],
+  ])('workspace create accepts a new ar_ws key from %s', async (address, recorded) => {
+    vi.stubEnv('AGENT_RELAY_HOME', home);
+    vi.stubEnv('AGENT_RELAY_PROJECT', project);
+    const program = new Command().exitOverride();
+    registerWorkspaceCommands(program, {
+      log: () => undefined,
+      error: () => undefined,
+      createWorkspace: vi.fn(async () => ({ workspaceKey: 'ar_ws_created_here' })) as never,
+    });
+    await program.parseAsync(['workspace', 'create', 'new', '--base-url', address], { from: 'user' });
+    const saved = fs.existsSync(originBindingsPath(envWith()))
+      ? JSON.parse(fs.readFileSync(originBindingsPath(envWith()), 'utf8')).origins
+      : {};
+    expect(Object.values(saved)).toEqual(recorded ? [recorded] : []);
   });
 });
 

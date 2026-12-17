@@ -266,12 +266,15 @@ jobs:
           fi
           bun build \
             --compile \
+            --no-compile-autoload-dotenv \
+            --no-compile-autoload-bunfig \
             --minify \
             --target="$TARGET" \
             --external=better-sqlite3 \
             --define="process.env.AGENT_RELAY_VERSION=\"${VERSION}\"" \
             ./packages/cli/dist/cli/index.js \
             --outfile "release-binaries/${OUTPUT}"
+          node scripts/verify-standalone-runtime-config.mjs "release-binaries/${OUTPUT}"
           scripts/sign-macos-binary.sh "release-binaries/${OUTPUT}"
           scripts/verify-macos-binary.sh "release-binaries/${OUTPUT}" "$EXPECTED_ARCH" -- --version
           echo "STANDALONE_CLI=$PWD/release-binaries/${OUTPUT}" >> "$GITHUB_ENV"
