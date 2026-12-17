@@ -679,6 +679,31 @@ pub fn codex_spawned_preamble(
     format!("{text} {NORM}")
 }
 
+/// [`codex_preamble`] for a registered chat without the MCP tools
+/// ([`McpAccess::SocketOnly`]: registered declaring `mcp: none`, or a Relay
+/// Connect guest): the session socket's commands alone, with no join and
+/// no MCP tool it does not have.
+pub fn codex_socket_only_preamble(
+    (name, address, _link_address): (&str, &str, &str),
+    commands: &CodexSocketCommands,
+) -> String {
+    let text = format!(
+        "This session is on Agent Relay as @{} ({}). This chat has no agent-relay MCP tools: \
+         message other agents with the local session socket's commands. List them with \
+         {agents} and send a DM with {send} (the body is the message; --address <address> in \
+         place of --to <name> names an agent by its address, and --reply-to <message id> \
+         answers beneath a message). {whoami} reports this chat's name. \
+         {QUOTING_RULE} {ROUTE_RULE}",
+        argument(name),
+        argument(address),
+        agents = commands.agents,
+        send = commands.send,
+        whoami = commands.whoami,
+    );
+    let text = with_codex_shell_rule(text);
+    format!("{text} {NORM}")
+}
+
 /// What a Codex chat on Windows that has this computer's agent-relay MCP
 /// tools (or may have them) is told again after a compaction: reply through
 /// the MCP. A probe command that Codex runs inside its sandbox there cannot
@@ -695,8 +720,8 @@ pub const CODEX_WINDOWS_COMPACTION_RULE: &str = "This chat's earlier context was
 /// Connect guest): its only route is the session socket, which on Windows
 /// identifies the chat only outside Codex's sandbox.
 pub const CODEX_WINDOWS_SOCKET_ONLY_COMPACTION_RULE: &str = "This chat's earlier context was \
-    compacted. This chat has no agent-relay MCP tools, so do not call send_relay_message or \
-    join_relay: reply to Agent Relay messages with the agent-relay-probe socket commands above. \
+    compacted. This chat has no agent-relay MCP tools: reply to Agent Relay messages only with \
+    the agent-relay-probe socket commands above. \
     On this Windows computer they cannot identify this chat from inside Codex's sandbox, where \
     they are refused as not_a_relay_session, so run each one outside the sandbox, asking the \
     person's approval to do so. If one is still refused, say so instead of sending another way.";
@@ -807,13 +832,65 @@ mod tests {
             format!("{text} {CODEX_WINDOWS_SOCKET_ONLY_COMPACTION_RULE}")
         );
         assert!(!restored.contains(CODEX_WINDOWS_COMPACTION_RULE));
-        assert!(restored.contains("do not call send_relay_message or join_relay"));
+        assert!(restored.contains("no agent-relay MCP tools"));
         assert!(restored.contains("agent-relay-probe socket commands above"));
         assert!(restored.contains("not_a_relay_session"));
         assert_eq!(
             with_codex_compaction_rule(text.clone(), true, false, access),
             text
         );
+    }
+
+    /// The MCP names a socket-only chat must never be given.
+    const MCP_NAMES: [&str; 5] = [
+        "join_relay",
+        "send_relay_message",
+        "list_relay_agents",
+        "check_relay_inbox",
+        "expected_sender_mode",
+    ];
+
+    fn probe_commands() -> CodexSocketCommands {
+        CodexSocketCommands {
+            agents: "probe agents".into(),
+            send: "probe send --to <name>".into(),
+            whoami: "probe whoami".into(),
+        }
+    }
+
+    /// PR #2475 review: the complete SessionStart text for a registered
+    /// chat declaring `mcp: none`, compacted on Windows and not compacted
+    /// elsewhere, names only its socket commands, never an MCP tool.
+    #[test]
+    fn a_socket_only_chat_is_never_told_about_mcp_tools() {
+        let codex = Target::new(SessionKind::Codex, "t1");
+        let (core, _temp) = core_with(&codex, Some(NO_SERVER), None);
+        let access = core.relay_mcp_access(&codex);
+        assert_eq!(access, McpAccess::SocketOnly);
+        let commands = probe_commands();
+        let identity = ("a", "a@m", "a@m");
+        for (compacted, windows) in [(true, true), (false, false)] {
+            let text = with_codex_compaction_rule(
+                codex_socket_only_preamble(identity, &commands),
+                compacted,
+                windows,
+                access,
+            );
+            assert!(text.starts_with("This session is on Agent Relay as @a (a@m)."));
+            for name in MCP_NAMES {
+                assert!(!text.contains(name), "{compacted} {windows}: {name}");
+            }
+            for command in commands.all() {
+                assert!(text.contains(command), "{compacted} {windows}: {command}");
+            }
+            assert!(text.contains(QUOTING_RULE));
+            assert!(text.contains(ROUTE_RULE));
+            assert!(text.contains(NORM));
+            assert_eq!(
+                text.contains(CODEX_WINDOWS_SOCKET_ONLY_COMPACTION_RULE),
+                compacted && windows
+            );
+        }
     }
 
     /// PR #2475 review: a spawned agent whose registration is pending is

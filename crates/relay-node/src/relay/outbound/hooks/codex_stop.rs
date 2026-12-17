@@ -536,17 +536,24 @@ impl Outbound {
     }
 
     /// What the Codex session `target` is told about itself: an agent
-    /// spawned here gets its own text (`codex_spawned_preamble`).
+    /// spawned here gets its own text (`codex_spawned_preamble`), and a
+    /// registered chat without the MCP tools only its socket commands
+    /// (`codex_socket_only_preamble`).
     fn codex_identity_text(
         &self,
         target: &Target,
         identity: Option<(&str, &str, &str)>,
         commands: &crate::relay::hosted_mcp::CodexSocketCommands,
     ) -> String {
-        use crate::relay::hosted_mcp::{codex_preamble, codex_spawned_preamble};
+        use crate::relay::hosted_mcp::{
+            codex_preamble, codex_socket_only_preamble, codex_spawned_preamble, McpAccess,
+        };
         match identity {
             Some(identity) if self.core.is_spawned(target) => {
                 codex_spawned_preamble(identity, commands)
+            }
+            Some(identity) if self.core.relay_mcp_access(target) == McpAccess::SocketOnly => {
+                codex_socket_only_preamble(identity, commands)
             }
             identity => codex_preamble(identity, commands),
         }
@@ -887,6 +894,115 @@ mod tests {
                 "{source}"
             );
         }
+    }
+
+    /// Registers THREAD declaring `mcp` (absent when `None`) and returns
+    /// its SessionStart context for `source`, with the identity it names.
+    async fn session_start_context(
+        outbound: &Outbound,
+        mcp: Option<&str>,
+        source: &str,
+    ) -> (String, (String, String, String)) {
+        let send = outbound.core.plugins.relay_send.as_ref().unwrap();
+        send.serving.set(Some(send.socket.clone()));
+        let mut registration = json!({
+            "name":"codex-api", "agentID":"agent-1",
+            "target":{"kind":"codex", "id":THREAD}, "title":"API",
+            "baseURL":"https://cast.test", "registeredAt":"2026-11-02T00:00:00Z"
+        });
+        if let Some(mcp) = mcp {
+            registration["mcp"] = json!(mcp);
+        }
+        let registration = serde_json::from_value(registration).unwrap();
+        outbound
+            .core
+            .store
+            .update(|s| {
+                assert!(s.add(registration, Secret::new("fixture-only")));
+            })
+            .unwrap();
+        let identity = outbound.core.store.read(|s| {
+            let r = s
+                .registration_for(&Target::new(SessionKind::Codex, THREAD))
+                .unwrap();
+            (
+                r.display_name().to_string(),
+                r.current_address(&outbound.core.machine_prefix),
+                r.link_address(&outbound.core.machine_prefix),
+            )
+        });
+        let start =
+            json!({"session_id": THREAD, "hook_event_name": "SessionStart", "source": source});
+        let answer = outbound
+            .codex_stop_hook(42, outbound.uid, start.as_object().unwrap())
+            .await
+            .unwrap();
+        let context = answer["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        (context, identity)
+    }
+
+    /// PR #2475 review: a registered chat declaring `mcp: none` gets only
+    /// its socket commands at SessionStart, compacted or not: no join and
+    /// no MCP tool.
+    #[tokio::test]
+    async fn a_socket_only_codex_session_start_names_no_mcp_tool() {
+        use crate::relay::hosted_mcp::{
+            codex_socket_only_preamble, CODEX_WINDOWS_SOCKET_ONLY_COMPACTION_RULE,
+        };
+        for source in ["startup", "compact"] {
+            let (_temp, outbound, _) = fixture();
+            let (context, (name, address, link)) =
+                session_start_context(&outbound, Some("none"), source).await;
+            let commands = outbound.codex_socket_commands().unwrap();
+            let preamble = codex_socket_only_preamble(
+                (name.as_str(), address.as_str(), link.as_str()),
+                &commands,
+            );
+            if cfg!(windows) && source == "compact" {
+                assert_eq!(
+                    context,
+                    format!("{preamble} {CODEX_WINDOWS_SOCKET_ONLY_COMPACTION_RULE}")
+                );
+            } else {
+                assert_eq!(context, preamble, "{source}");
+            }
+            for tool in [
+                "join_relay",
+                "send_relay_message",
+                "list_relay_agents",
+                "check_relay_inbox",
+                "expected_sender_mode",
+            ] {
+                assert!(!context.contains(tool), "{source}: {tool}");
+            }
+            for command in commands.all() {
+                assert!(context.contains(command), "{source}: {command}");
+            }
+        }
+    }
+
+    /// A registered chat that declared the MCP tools keeps `codex_preamble`.
+    #[tokio::test]
+    async fn a_declared_codex_session_start_keeps_the_mcp_preamble() {
+        let (_temp, outbound, _) = fixture();
+        let (context, (name, address, link)) = session_start_context(
+            &outbound,
+            Some(crate::relay::hosted_mcp::SERVER_NAME),
+            "startup",
+        )
+        .await;
+        let commands = outbound.codex_socket_commands().unwrap();
+        assert_eq!(
+            context,
+            crate::relay::hosted_mcp::codex_preamble(
+                Some((name.as_str(), address.as_str(), link.as_str())),
+                &commands
+            )
+        );
+        assert!(context.contains("join_relay desktop_address="));
     }
 
     #[tokio::test]
