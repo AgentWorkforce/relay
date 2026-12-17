@@ -1,6 +1,13 @@
 # Fast path: run the release-gating checks and build every release artifact on
-# GitHub-hosted runners. Anyone with write access (people or agents) may start
-# it; nothing runs until Khaliq approves the fast-path environment.
+# GitHub-hosted runners.
+#
+# Normal CI is always the default. There is no automatic fast-path logic
+# anywhere: nothing dispatches this workflow on its own, and no agent or
+# script may choose it. It runs only when the owner (Khaliq) has explicitly
+# said in conversation to use the fast path. Whoever dispatches it records
+# his quoted words, and where he said them, in the required owner_instruction
+# input; the first job fails if it is empty and writes it to the run summary.
+# There is no separate GitHub environment approval.
 #
 # It publishes nothing. npm publishing uses trusted publishing (OIDC bound to
 # publish.yml), so the fast path builds the workspace at the checked-in
@@ -20,6 +27,12 @@ on:
       reason:
         description: Why this needs the fast path
         required: true
+      owner_instruction:
+        description: >-
+          The owner's quoted words authorizing this fast-path run, and where he
+          said them (for example the conversation or session and the time)
+        type: string
+        required: true
 permissions:
   contents: read
 concurrency:
@@ -32,13 +45,27 @@ env:
   RUST_BACKTRACE: '1'
 jobs:
   gate:
-    name: Approve and resolve ref
-    environment: fast-path
+    name: Record owner instruction and resolve ref
     runs-on: ubuntu-24.04
     outputs:
       sha: ${{ steps.sha.outputs.sha }}
       version: ${{ steps.sha.outputs.version }}
     steps:
+      # Passed through env and written with printf: the text is never
+      # interpolated into the script.
+      - name: Require and record the owner instruction
+        env:
+          OWNER_INSTRUCTION: ${{ inputs.owner_instruction }}
+        run: |
+          set -euo pipefail
+          if [ -z "${OWNER_INSTRUCTION//[[:space:]]/}" ]; then
+            echo "::error::owner_instruction is empty. The fast path runs only on the owner's explicit instruction: record his quoted words and where he said them."
+            exit 1
+          fi
+          {
+            printf '%s\n\n' '## Owner instruction'
+            printf '%s\n' "$OWNER_INSTRUCTION"
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
