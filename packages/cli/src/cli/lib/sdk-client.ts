@@ -52,7 +52,6 @@ function trimOrUndefined(value: string | undefined): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
-/** Ignore unresolved launch templates without accepting them as URLs or keys. */
 /** Where a resolved workspace key came from, in precedence order. */
 export type { WorkspaceKeySource };
 export type { WorkspaceSelection };

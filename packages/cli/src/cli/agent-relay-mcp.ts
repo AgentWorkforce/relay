@@ -1100,6 +1100,7 @@ function registerAgentRelayTools(
         throw new Error('Workspace created, but the response did not include a workspace key.');
       }
       const workspaceName = extractWorkspaceName(workspace, requestedName);
+      createdWorkspaceServers.set(workspaceKey, new URL(baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN).origin);
       try {
         guardCredentialOrigin(workspaceKey, baseUrl, process.env, 'minted');
       } catch (error) {
@@ -1112,8 +1113,6 @@ function registerAgentRelayTools(
             'Keep the returned workspace key and server address; this session was not changed.',
         });
       }
-
-      createdWorkspaceServers.set(workspaceKey, new URL(baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN).origin);
 
       setSession({
         workspaceKey,
@@ -1177,6 +1176,11 @@ function registerAgentRelayTools(
         throw new Error(
           'This session uses a project .env connection; only its matching workspace key can be set.'
         );
+      }
+      if (createdHere) {
+        // The first recording attempt may have failed after the server made
+        // this key. Retry that binding before changing the active session.
+        guardCredentialOrigin(key, baseUrl, process.env, 'minted');
       }
       // This server's clients keep the URL it started with, so a key that
       // belongs elsewhere is refused rather than sent to the wrong server.

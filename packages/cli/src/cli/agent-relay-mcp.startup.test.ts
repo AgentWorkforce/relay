@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 type LoadOptions = {
+  failOriginRecordingOnce?: boolean;
   connectThrows?: boolean;
   forceEntrypoint?: boolean;
   persistedWorkspaceKey?: string;
@@ -38,6 +39,7 @@ function assertToolsListDiscoversAndStripsMetadata(
 
 async function loadAgentRelayMcpModule(options: LoadOptions = {}) {
   vi.resetModules();
+  vi.doUnmock('./lib/relaycast-origin-binding.js');
 
   const originalArgv = process.argv;
   if (options.forceEntrypoint) {
@@ -374,6 +376,23 @@ async function loadAgentRelayMcpModule(options: LoadOptions = {}) {
     resolveWorkspaceSessionKey,
     validateWorkspaceSessionName,
   }));
+
+  if (options.failOriginRecordingOnce) {
+    vi.doMock('./lib/relaycast-origin-binding.js', async (importOriginal) => {
+      const real = await importOriginal<typeof import('./lib/relaycast-origin-binding.js')>();
+      let failed = false;
+      return {
+        ...real,
+        guardCredentialOrigin: (...args: Parameters<typeof real.guardCredentialOrigin>) => {
+          if (!failed && args[0] === 'rk_live_created' && args[3] === 'minted') {
+            failed = true;
+            throw new Error('origin store unavailable');
+          }
+          return real.guardCredentialOrigin(...args);
+        },
+      };
+    });
+  }
 
   const mod = await import('./agent-relay-mcp.js');
   if (options.forceEntrypoint) {
@@ -1177,7 +1196,7 @@ describe('createAgentRelayMcpServer', () => {
       'RELAY_BASE_URL=https://relay.example.com/\nRELAY_AGENT_TOKEN=at_live_project_only\n'
     );
     try {
-      const { mod, mocks } = await loadAgentRelayMcpModule();
+      const { mod, mocks } = await loadAgentRelayMcpModule({ failOriginRecordingOnce: true });
       const { loadLocalEnv, localEnvPair } = await import('./lib/local-env.js');
       const { boundOrigin } = await import('./lib/relaycast-origin-binding.js');
       loadLocalEnv(project);
@@ -1185,11 +1204,15 @@ describe('createAgentRelayMcpServer', () => {
       const options = mod.optionsFromEnv();
       expect(options.baseUrlSource).toBe('project');
       mod.createAgentRelayMcpServer(options);
-      await mocks.serverInstances[0].tools.get('create_workspace')?.handler({ name: 'Created Workspace' });
-      expect(boundOrigin('rk_live_created')).toBe('https://relay.example.com');
+      const created = await mocks.serverInstances[0].tools
+        .get('create_workspace')
+        ?.handler({ name: 'Created Workspace' });
+      expect(created.structuredContent.warning).toContain('could not be recorded');
+      expect(boundOrigin('rk_live_created')).toBeUndefined();
       await expect(
         mocks.serverInstances[0].tools.get('set_workspace_key')?.handler({ workspace_key: 'rk_live_created' })
       ).resolves.toBeDefined();
+      expect(boundOrigin('rk_live_created')).toBe('https://relay.example.com');
       await expect(
         mocks.serverInstances[0].tools.get('set_workspace_key')?.handler({ workspace_key: 'rk_live_other' })
       ).rejects.toThrow('matching workspace key');
