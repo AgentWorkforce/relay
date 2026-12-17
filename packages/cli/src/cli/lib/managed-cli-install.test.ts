@@ -27,6 +27,35 @@ it('keeps package settings and project launchers out of the install environment'
   expect(clean.NODE_OPTIONS).toBeUndefined();
 });
 
+it('uses an absolute npm prefix even when the configured folder is relative', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-relative-prefix-'));
+  folders.push(home);
+  const absolute = path.join(home, 'installed');
+  const relative = path.relative(process.cwd(), absolute);
+  const run = vi.fn((_binary: string, args: string[], options: { cwd: string }) => {
+    expect(options.cwd).toBe(absolute);
+    expect(args[args.indexOf('--prefix') + 1]).toBe(absolute);
+    return Buffer.alloc(0);
+  });
+  safeNpmInstall(
+    relative,
+    'agent-relay@18.23.0',
+    { home, projectRoot: path.join(home, 'project'), env: {} },
+    { npm: process.execPath, run: run as never }
+  );
+  expect(run).toHaveBeenCalledOnce();
+});
+
+it('does not save a temporary Node executable for MCP', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-temporary-node-'));
+  folders.push(home);
+  expect(() =>
+    ensureManagedCli({ home, projectRoot: path.join(home, 'project'), env: {} }, '18.23.0', {
+      node: path.join(home, '_npx', 'copy', 'node'),
+    })
+  ).toThrow('temporary or project folder');
+});
+
 it('installs an exact CLI version privately and repairs a changed Node path', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-managed-cli-'));
   folders.push(home);

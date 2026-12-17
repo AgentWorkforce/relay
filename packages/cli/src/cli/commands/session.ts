@@ -10,6 +10,7 @@ import { defaultExit } from '../lib/exit.js';
 import { resolveWorkspaceSessionKey } from '../lib/workspace-session.js';
 import { describeError } from '../lib/describe-error.js';
 import {
+  localEnvCredential,
   localEnvCredentialMatches,
   localEnvPair,
   localEnvValue,
@@ -79,7 +80,7 @@ export function trustedStoredBaseUrl(value: string): string | undefined {
 
 function nonBlankEnv(...names: string[]): string | undefined {
   for (const name of names) {
-    const value = process.env[name]?.trim();
+    const value = (process.env[name] ?? localEnvCredential(name))?.trim();
     if (value) return value;
   }
   return undefined;
@@ -129,11 +130,12 @@ export function resolveRelaycastConfig(persistedWorkspaceKey?: string): {
   const workspaceKey =
     pair?.credentials.RELAY_WORKSPACE_KEY ??
     pair?.credentials.AGENT_RELAY_WORKSPACE_KEY ??
-    nonBlankEnv('RELAY_WORKSPACE_KEY', 'AGENT_RELAY_WORKSPACE_KEY') ??
+    pair?.credentials.RELAY_API_KEY ??
+    nonBlankEnv('RELAY_WORKSPACE_KEY', 'AGENT_RELAY_WORKSPACE_KEY', 'RELAY_API_KEY') ??
     (persistedWorkspaceKey?.trim() || undefined);
   if (pair && !workspaceKey) baseUrl = undefined;
   if (pair && baseUrl && workspaceKey) {
-    baseUrl = guardCredentialOrigin(workspaceKey, baseUrl);
+    baseUrl = guardCredentialOrigin(workspaceKey, baseUrl, process.env, 'project');
   }
   return { baseUrl, workspaceKey };
 }

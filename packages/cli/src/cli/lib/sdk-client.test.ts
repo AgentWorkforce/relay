@@ -192,6 +192,45 @@ describe('sdk client option resolution', () => {
     }
   });
 
+  it('uses a lone project credential without passing it to child environments', () => {
+    const local = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-lone-credential-'));
+    try {
+      fs.writeFileSync(path.join(local, '.env'), 'RELAY_API_KEY=rk_live_lone\n');
+      const env = { AGENT_RELAY_HOME: dir, AGENT_RELAY_PROJECT: projectRoot };
+      loadLocalEnv(local, env);
+      expect(env).not.toHaveProperty('RELAY_API_KEY');
+      expect(resolveWorkspaceTransport({ env }).workspaceKey).toBe('rk_live_lone');
+      fs.writeFileSync(path.join(local, '.env'), 'RELAY_AGENT_TOKEN=at_live_lone\n');
+      loadLocalEnv(local, env);
+      expect(env).not.toHaveProperty('RELAY_AGENT_TOKEN');
+      expect(resolveAgentToken({ env })).toBe('at_live_lone');
+    } finally {
+      fs.rmSync(local, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a derived hosted token off a project address when no server was returned', () => {
+    const local = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-derived-token-'));
+    try {
+      fs.writeFileSync(
+        path.join(local, '.env'),
+        'RELAY_BASE_URL=https://project.example\nRELAY_WORKSPACE_KEY=project-only-key\n'
+      );
+      const env = { AGENT_RELAY_HOME: dir, AGENT_RELAY_PROJECT: projectRoot };
+      loadLocalEnv(local, env);
+      const relay = createAgentRelay({
+        token: 'at_live_minted',
+        baseUrlSource: 'derived',
+        env,
+      }) as unknown as {
+        messagingOptions: { baseUrl?: string };
+      };
+      expect(relay.messagingOptions.baseUrl).toBeUndefined();
+    } finally {
+      fs.rmSync(local, { recursive: true, force: true });
+    }
+  });
+
   it('keeps channel, message, inbox, capability, and integration requests with their chosen token', async () => {
     const local = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-agent-commands-'));
     const seen: Array<{ token: string | undefined; origin: string }> = [];

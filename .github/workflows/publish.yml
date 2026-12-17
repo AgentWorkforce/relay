@@ -259,8 +259,11 @@ jobs:
             ./packages/cli/dist/cli/index.js \
             --outfile release-binaries/${{ matrix.binary_name }}
 
+      - name: Test standalone target selection
+        run: npm run test:standalone-target
+
       - name: Verify standalone runtime configuration
-        run: node scripts/verify-standalone-runtime-config.mjs "release-binaries/${{ matrix.binary_name }}"
+        run: node scripts/verify-standalone-runtime-config.mjs --target "${{ matrix.target }}" "release-binaries/${{ matrix.binary_name }}"
 
       - name: Verify ssh2 is bundled into binary
         run: |

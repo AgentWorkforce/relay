@@ -7,11 +7,11 @@ import { maskSecret } from '../lib/redact.js';
 import { desktopPresent } from '../lib/desktop-presence.js';
 import { printJson, runSdk, withSdkDefaults, type SdkCommandDeps } from '../lib/sdk-command.js';
 import { readWorkspaceStore, setWorkspaceKey } from '../lib/workspace-store.js';
+import { createdWorkspaceFailure } from '../lib/workspace-key-recovery.js';
 import { localEnvCredentialMatches, localEnvValue, warnIgnoredLocalAddress } from '../lib/local-env.js';
 import {
   assertOriginBindingsWritable,
   configuredBaseUrl,
-  bindOrigin,
   boundOrigin,
   DEFAULT_HOSTED_ORIGIN,
   guardCredentialOrigin,
@@ -56,7 +56,7 @@ function bindKeyToConfiguredServer(key: string): void {
   }
   const configured = projectAddress ?? process.env.RELAY_BASE_URL;
   if (configured !== undefined) {
-    guardCredentialOrigin(key, configured);
+    guardCredentialOrigin(key, configured, process.env, projectAddress ? 'project' : 'explicit');
   }
 }
 
@@ -66,8 +66,11 @@ function bindKeyToConfiguredServer(key: string): void {
  * `--key` alone joins. A bound key is never pointed anywhere else.
  */
 function joinServerFlag(key: string): string {
-  const configured = (localEnvValue('RELAY_BASE_URL') ?? process.env.RELAY_BASE_URL)?.trim();
-  const selected = configured ? guardCredentialOrigin(key, configured) : boundOrigin(key);
+  const projectAddress = localEnvValue('RELAY_BASE_URL');
+  const configured = (projectAddress ?? process.env.RELAY_BASE_URL)?.trim();
+  const selected = configured
+    ? guardCredentialOrigin(key, configured, process.env, projectAddress ? 'project' : 'explicit')
+    : boundOrigin(key);
   const baseUrl = selected?.trim();
   if (!baseUrl) return '';
   try {
@@ -172,15 +175,25 @@ export function registerWorkspaceCommands(
         // cannot be bound afterwards would be lost or sent to the wrong server.
         if (baseUrl) assertOriginBindingsWritable(baseUrl);
         const relay = await deps.createWorkspace(workspaceName, requestedBaseUrl?.trim());
-        if (relay.workspaceKey && baseUrl) {
-          // The server that minted this key is the only one it may be sent to.
-          if (o.baseUrl !== undefined) bindOrigin(relay.workspaceKey, baseUrl);
-          else guardCredentialOrigin(relay.workspaceKey, baseUrl);
+        let previousActive: string | undefined;
+        let persisted: ReturnType<typeof persistWorkspaceSession>;
+        try {
+          if (relay.workspaceKey && baseUrl) {
+            // The server that minted this key is the only one it may be sent to.
+            guardCredentialOrigin(relay.workspaceKey, baseUrl, process.env, 'derived');
+          }
+          previousActive = readWorkspaceStore().active;
+          persisted = relay.workspaceKey
+            ? persistWorkspaceSession({ name: workspaceName, workspaceKey: relay.workspaceKey })
+            : {};
+        } catch (error) {
+          if (!relay.workspaceKey) throw error;
+          throw createdWorkspaceFailure(error, {
+            name: workspaceName,
+            workspaceKey: relay.workspaceKey,
+            baseUrl: requestedBaseUrl,
+          });
         }
-        const previousActive = readWorkspaceStore().active;
-        const persisted = relay.workspaceKey
-          ? persistWorkspaceSession({ name: workspaceName, workspaceKey: relay.workspaceKey })
-          : {};
         if (relay.workspaceKey && previousActive && previousActive !== workspaceName) {
           deps.error(`⚠  Active workspace changed: ${previousActive} → ${workspaceName}`);
           deps.error('   Restore with: agent-relay workspace restore');

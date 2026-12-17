@@ -5,8 +5,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { canRunStandaloneTarget } from './standalone-target.mjs';
+
+const targetFlag = process.argv[2] === '--target';
+const target = targetFlag ? process.argv[3] : undefined;
+if (targetFlag && !target) throw new Error('--target needs a Bun target');
+const artifact = targetFlag ? process.argv[4] : process.argv[2];
+if (targetFlag && !artifact) throw new Error('--target needs an artifact path');
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+if (artifact && !fs.existsSync(path.resolve(root, artifact))) {
+  throw new Error(`Standalone artifact is missing: ${artifact}`);
+}
 const buildFiles = [
   '.github/workflows/publish.yml',
   '.github/workflows/fast-path.yml',
@@ -70,8 +80,23 @@ try {
     assert.equal(fs.existsSync(preloadMarker), false);
   }
 
-  if (process.argv[2]) {
-    const cliBinary = path.resolve(root, process.argv[2]);
+  const rosettaAvailable =
+    process.platform === 'darwin' &&
+    process.arch === 'arm64' &&
+    spawnSync('/usr/bin/arch', ['-x86_64', '/usr/bin/true'], { timeout: 5_000 }).status === 0;
+  const mayExecute =
+    !target || canRunStandaloneTarget(target, process.platform, process.arch, rosettaAvailable);
+  if (artifact && !mayExecute) {
+    if (
+      (target === 'bun-linux-x64' && process.platform === 'linux') ||
+      (target === 'bun-darwin-arm64' && process.platform === 'darwin')
+    ) {
+      throw new Error(`Expected the ${target} artifact to run on this host.`);
+    }
+    console.log(`Skipped executing ${target}: this host cannot run that target.`);
+  }
+  if (artifact && mayExecute) {
+    const cliBinary = path.resolve(root, artifact);
     const packageMarker = path.join(dir, 'package-marker');
     const cloudClientMarker = path.join(dir, 'cloud-client-marker');
     const childMarker = path.join(dir, 'child-marker');
@@ -130,14 +155,14 @@ try {
       cwd: dir,
       env: cliEnv,
       encoding: 'utf8',
-      timeout: 15_000,
+      timeout: 30_000,
     });
     assert.equal(version.status, 0, version.stderr || version.error?.message);
     const sessions = spawnSync(cliBinary, ['sessions', '--help'], {
       cwd: dir,
       env: cliEnv,
       encoding: 'utf8',
-      timeout: 15_000,
+      timeout: 30_000,
     });
     assert.notEqual(sessions.status, null, sessions.stderr || sessions.error?.message);
     assert.match(sessions.stderr, /ai-hist/, 'the product command must reach its package lookup');

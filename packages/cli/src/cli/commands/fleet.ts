@@ -529,7 +529,11 @@ export function registerFleetCommands(
         // rejects that pair), matching the spawn path's minted-token client.
         const relay = deps.sdk.createAgentRelay(
           launcherName
-            ? { token, baseUrl: resolveWorkspaceTransport(clientOptions).baseUrl }
+            ? {
+                token,
+                baseUrl: resolveWorkspaceTransport(clientOptions).baseUrl,
+                baseUrlSource: 'derived' as const,
+              }
             : { ...clientOptions, token }
         );
         const invocation = await relay.messaging.commands.getInvocation('spawn', invocationId);
@@ -1214,9 +1218,16 @@ export function registerFleetCommands(
           // only on `workspaceRelay`, where it mints and releases that token;
           // passing both authorities to the agent client is rejected by the
           // SDK and would prevent every sandbox placement from dispatching.
+          const launcherOptions = sandbox?.relaycastTarget
+            ? relaycastClientOptions
+            : legacyWorkspaceClientOptions;
           const relay = deps.sdk.createAgentRelay(
-            sandbox
-              ? { token: agentToken, baseUrl: relaycastClientOptions.baseUrl }
+            launcherName
+              ? {
+                  token: agentToken,
+                  baseUrl: resolveWorkspaceTransport(launcherOptions).baseUrl,
+                  baseUrlSource: 'derived' as const,
+                }
               : { ...relaycastClientOptions, token: agentToken }
           );
           // Placement alone only proves the node accepted the dispatch. A node

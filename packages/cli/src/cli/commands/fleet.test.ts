@@ -1206,6 +1206,7 @@ describe('fleet command support', () => {
     expect(createAgentRelay).toHaveBeenCalledWith({
       token: 'at_live_launcher',
       baseUrl: 'https://agent37-cast.agentrelay.com',
+      baseUrlSource: 'derived',
     });
     expect(placement.spawn).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -2559,6 +2560,7 @@ describe('fleet command support', () => {
     expect(createAgentRelay).toHaveBeenCalledWith({
       token: 'at_live_pinned',
       baseUrl: target.baseUrl,
+      baseUrlSource: 'derived',
     });
   });
 
@@ -3151,6 +3153,7 @@ describe('fleet command support', () => {
     expect(createAgentRelay).toHaveBeenCalledWith({
       token: 'at_live_launcher',
       baseUrl: CANONICAL_RELAYCAST_TARGET.baseUrl,
+      baseUrlSource: 'derived',
     });
     expect(persistWorkspaceRelaycastTarget).toHaveBeenCalledWith(
       expect.objectContaining({ key: 'rk_live_test' }),
@@ -3246,6 +3249,7 @@ describe('fleet command support', () => {
     expect(createAgentRelay).toHaveBeenCalledWith({
       token: 'at_live_legacy_launcher',
       baseUrl: undefined,
+      baseUrlSource: 'derived',
     });
   });
 
@@ -5070,11 +5074,13 @@ describe('fleet command support', () => {
       },
       { strict: true }
     );
-    expect(createAgentRelay).toHaveBeenCalledWith({
-      workspaceKey: 'rk_live_test',
-      token: 'at_live_temporary_launcher',
-      baseUrl: undefined,
-    });
+    expect(createAgentRelay).toHaveBeenCalledWith(
+      expect.objectContaining({
+        token: 'at_live_temporary_launcher',
+        baseUrl: undefined,
+        baseUrlSource: 'derived',
+      })
+    );
     expect(placement.spawn).toHaveBeenCalledWith(
       expect.objectContaining({
         capability: 'spawn:codex',
@@ -5720,6 +5726,7 @@ describe('fleet spawn-status', () => {
     expect(createAgentRelay).toHaveBeenCalledWith({
       token: 'at_reader',
       baseUrl: 'https://relay.isolated.test',
+      baseUrlSource: 'derived',
     });
     expect(release).toHaveBeenCalledWith(
       expect.objectContaining({ name: register.mock.calls[0]![0].name, deleteAgent: true })

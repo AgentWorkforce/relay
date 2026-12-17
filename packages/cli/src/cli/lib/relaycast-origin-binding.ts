@@ -279,17 +279,22 @@ export function configuredBaseUrl(value: string | undefined, label: string): str
  * @param credential - Workspace key or agent token about to be sent.
  * @param requestedBaseUrl - The URL the caller explicitly chose, if any.
  * @param env - Environment used to locate the bindings file.
+ * @param source - Where the caller obtained the URL. A project address is only
+ *   usable with its paired credential; explicit and derived addresses are not
+ *   inferred from matching URL text.
  * @returns The base URL to use, or `undefined` for the SDK's default.
  */
 export function guardCredentialOrigin(
   credential: string,
   requestedBaseUrl: string | undefined,
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  source: 'explicit' | 'project' | 'derived'
 ): string | undefined {
-  if (
-    localEnvValue('RELAY_BASE_URL', env) !== undefined &&
-    requestedBaseUrl?.trim() === localEnvValue('RELAY_BASE_URL', env)?.trim()
-  ) {
+  if (source === 'derived') {
+    acceptDerivedDestination(credential, requestedBaseUrl, env);
+    return requestedBaseUrl?.trim();
+  }
+  if (source === 'project') {
     if (!localEnvCredentialMatches('RELAY_BASE_URL', credential, env)) return boundOrigin(credential, env);
     const existing = boundOrigin(credential, env);
     if (!existing && isSavedWorkspaceCredential(credential, env)) {

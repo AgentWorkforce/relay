@@ -6,12 +6,10 @@ const LOCAL_SETTINGS = new Set([
   'AGENT_RELAY_CF_ACCESS_CLIENT_SECRET',
   'AGENT_RELAY_CF_ACCESS_ORIGINS',
   'AGENT_RELAY_ORG_ID',
-  'AGENT_RELAY_PROJECT',
   'AGENT_RELAY_TELEMETRY_DISABLED',
   'AGENT_RELAY_USER_ID',
   'AGENT_RELAY_WORKSPACE_KEY',
   'DO_NOT_TRACK',
-  'GITLAB_TOKEN',
   'RELAY_AGENT_NAME',
   'RELAY_AGENT_TOKEN',
   'RELAY_API_KEY',
@@ -24,6 +22,7 @@ const LOCAL_SETTINGS = new Set([
 ]);
 
 const loadedValues = new WeakMap<NodeJS.ProcessEnv, Map<string, string>>();
+const standaloneCredentials = new WeakMap<NodeJS.ProcessEnv, Map<string, string>>();
 export interface LocalEnvPair {
   address: string;
   credentials: Readonly<Record<string, string>>;
@@ -55,12 +54,32 @@ export function warnIgnoredLocalAddress(
   process.stderr.write(`Ignoring ${safeName} from .env: ${reason}.\n`);
 }
 
-/** Accepted project settings, kept outside process.env and passed only to their callers. */
+/**
+ * Return an accepted project connection pair kept outside the process environment.
+ * @param addressName - Name of the address setting.
+ * @param env - Environment that loaded the project file.
+ * @returns The paired address and credential, if accepted.
+ */
 export function localEnvPair(
   addressName: string,
   env: NodeJS.ProcessEnv = process.env
 ): LocalEnvPair | undefined {
   return loadedPairs.get(env)?.get(addressName);
+}
+
+/** Project credentials without a project URL remain available only to this process. */
+export function localEnvCredential(name: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  for (const pair of loadedPairs.get(env)?.values() ?? []) {
+    if (pair.credentials[name] !== undefined) return pair.credentials[name];
+  }
+  return standaloneCredentials.get(env)?.get(name);
+}
+
+/** Credentials from a project file for resolvers that accept an env object. */
+export function localEnvCredentials(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const values = Object.fromEntries(standaloneCredentials.get(env) ?? []);
+  for (const pair of loadedPairs.get(env)?.values() ?? []) Object.assign(values, pair.credentials);
+  return values;
 }
 
 /** A project address is usable only with the credential loaded beside it. */
@@ -90,6 +109,7 @@ export function loadLocalEnv(cwd: string = process.cwd(), env: NodeJS.ProcessEnv
   const local: Record<string, string> = {};
   dotenvConfig({ path: path.join(cwd, '.env'), processEnv: local, quiet: true });
   const loaded = new Map<string, string>();
+  const standalone = new Map<string, string>();
   const pairs = new Map<string, LocalEnvPair>();
   const original = { ...env };
   // The file command uses its own environment-backed SDK. Keep these project
@@ -157,18 +177,16 @@ export function loadLocalEnv(cwd: string = process.cwd(), env: NodeJS.ProcessEnv
     if (blockedCredentials.has(key)) {
       continue;
     }
-    if (
-      credentials.has(key) &&
-      Object.values(ADDRESS_CREDENTIALS).some(
-        (group) => group.includes(key) && group.some((name) => hasEnvironmentName(original, name))
-      )
-    )
+    if (credentials.has(key)) {
+      if (!hasEnvironmentName(env, key)) standalone.set(key, value);
       continue;
+    }
     if (!hasEnvironmentName(env, key)) {
       env[key] = value;
       loaded.set(key, value);
     }
   }
   loadedValues.set(env, loaded);
+  standaloneCredentials.set(env, standalone);
   loadedPairs.set(env, pairs);
 }

@@ -14,6 +14,8 @@ export interface AgentRelayMcpServerOptions {
   /** @deprecated Use workspaceKey. */
   apiKey?: string;
   baseUrl?: string;
+  /** Provenance captured when the MCP process starts; session changes cannot alter it. */
+  baseUrlSource?: 'explicit' | 'project' | 'derived';
   agentToken?: string;
   agentName?: string;
   agentType?: AgentType;

@@ -32,6 +32,7 @@
     "start": "node packages/cli/dist/cli/index.js",
     "pretest": "npm run build",
     "test": "vitest run",
+    "test:standalone-target": "node --test scripts/standalone-target.test.mjs",
     "pretest:coverage": "npm run build",
     "test:coverage": "vitest run --coverage",
     "test:watch": "vitest",

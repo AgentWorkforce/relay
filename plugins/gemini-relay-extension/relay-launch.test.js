@@ -9,6 +9,14 @@ import { fileURLToPath } from 'node:url';
 
 import { relayChildOptions, stableRelayCli } from './relay-launch.js';
 
+test('published extension file lists include the local launcher', () => {
+  const prpm = JSON.parse(fs.readFileSync(new URL('../../prpm.json', import.meta.url), 'utf8'));
+  const gemini = prpm.packages.find((entry) => entry.name === 'gemini-relay-extension');
+  assert.ok(gemini.files.includes('plugins/gemini-relay-extension/relay-launch.js'));
+  const npm = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
+  assert.ok(npm.files.includes('relay-launch.js'));
+});
+
 const extensionDir = path.dirname(fileURLToPath(import.meta.url));
 
 test('a project launcher is skipped before choosing a lasting CLI', () => {
@@ -28,8 +36,24 @@ test('a project launcher is skipped before choosing a lasting CLI', () => {
       fs.realpathSync(path.join(lastingBin, 'agent-relay'))
     );
     assert.equal(relayChildOptions(env, extensionDir).options.cwd, os.homedir());
-    assert.equal(relayChildOptions(env, extensionDir).options.env.PATH, lastingBin);
+    assert.equal(relayChildOptions(env, extensionDir).options.env.PATH, fs.realpathSync(lastingBin));
     assert.equal(stableRelayCli({ PATH: projectBin, PWD: project }, extensionDir), undefined);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a relative PATH entry is saved as an absolute directory', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-gemini-relative-'));
+  try {
+    const bin = path.join(root, 'bin');
+    fs.mkdirSync(bin);
+    const name = process.platform === 'win32' ? 'agent-relay.cmd' : 'agent-relay';
+    fs.writeFileSync(path.join(bin, name), 'exit 0\n', { mode: 0o755 });
+    const relative = path.relative(process.cwd(), bin);
+    const found = stableRelayCli({ PATH: relative }, extensionDir);
+    assert.equal(found?.path, fs.realpathSync(bin));
+    assert.equal(found?.file, fs.realpathSync(path.join(bin, name)));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

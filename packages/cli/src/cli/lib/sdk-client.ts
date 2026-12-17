@@ -16,7 +16,7 @@ import {
 } from '@agent-relay/cloud/workspace-key';
 
 import { savedAgentToken } from './agent-token-store.js';
-import { localEnvPair } from './local-env.js';
+import { localEnvCredential, localEnvCredentials, localEnvPair } from './local-env.js';
 import {
   acceptDerivedDestination,
   configuredOrigin,
@@ -32,6 +32,8 @@ export interface SdkClientOptions {
   /** Non-authoritative session URL used only when no persisted route or explicit URL exists. */
   fallbackBaseUrl?: string;
   baseUrl?: string;
+  /** The server that minted a new credential is derived from a verified workspace connection. */
+  baseUrlSource?: 'derived';
   env?: NodeJS.ProcessEnv;
   /** Explicit project root for nested invocations such as packages/web. */
   projectRoot?: string;
@@ -62,10 +64,9 @@ export type WorkspaceTransport = {
 export function resolveWorkspaceSelection(options: SdkClientOptions = {}): WorkspaceSelection | undefined {
   const explicitProject = trimOrUndefined(env(options).AGENT_RELAY_PROJECT);
   const projectRoot = explicitProject ? path.resolve(explicitProject) : options.projectRoot;
-  const pair = localEnvPair('RELAY_BASE_URL', env(options));
   return resolveCloudWorkspaceSelection({
     workspaceKey: options.workspaceKey,
-    env: pair ? { ...env(options), ...pair.credentials } : env(options),
+    env: { ...env(options), ...localEnvCredentials(env(options)) },
     ...(projectRoot ? { projectRoot } : {}),
   });
 }
@@ -163,7 +164,16 @@ function guardedBaseUrl(
     acceptDerivedDestination(credential, resolved, env(options));
     return resolved;
   }
-  return guardCredentialOrigin(credential, requested, env(options));
+  return guardCredentialOrigin(
+    credential,
+    requested,
+    env(options),
+    options.baseUrl !== undefined || options.fallbackBaseUrl !== undefined
+      ? 'explicit'
+      : localEnvPair('RELAY_BASE_URL', env(options))
+        ? 'project'
+        : 'explicit'
+  );
 }
 
 function selectionForTransport(options: SdkClientOptions): WorkspaceSelection | undefined {
@@ -339,8 +349,7 @@ export function resolveAgentToken(options: SdkClientOptions = {}): string | unde
     return saved;
   }
   return trimOrUndefined(
-    env(options).RELAY_AGENT_TOKEN ??
-      localEnvPair('RELAY_BASE_URL', env(options))?.credentials.RELAY_AGENT_TOKEN
+    env(options).RELAY_AGENT_TOKEN ?? localEnvCredential('RELAY_AGENT_TOKEN', env(options))
   );
 }
 
@@ -389,11 +398,14 @@ export function createAgentRelay(options: SdkClientOptions = {}): AgentRelayAgen
       // may choose the token's origin.
       baseUrl: guardedBaseUrl(
         token,
-        resolveBaseUrlForSelection(
-          selectionForTransport({ ...options, ignorePersistedRelaycastTarget: true }),
-          options
-        ),
-        options
+        options.baseUrlSource === 'derived'
+          ? options.baseUrl
+          : resolveBaseUrlForSelection(
+              selectionForTransport({ ...options, ignorePersistedRelaycastTarget: true }),
+              options
+            ),
+        options,
+        options.baseUrlSource === 'derived' ? 'derived' : 'requested'
       ),
     });
   }

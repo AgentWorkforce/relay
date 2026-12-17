@@ -177,17 +177,18 @@ agent can still choose its own name with the `register_agent` tool, and
 
 On the first machine, run `relay init --hosted`. It creates a hosted
 workspace, named after you and the folder unless you pass `--name`, and prints
-one command. Run that command in the project folder on each other machine; it
-needs only Node.js. It joins the workspace under the name it has there and
-connects that machine's agent tools, the same way `relay init` did on the
-first one:
+one command. On each other machine, start it from a new empty folder or a
+project you trust; it needs only Node.js. Then use the installed command in
+the target project to join the workspace and connect that machine's agent tools:
 
 ```bash
 npx -y agent-relay@next init --url https://armadillo.agentrelay.com --key '<key>'
 ```
 
-Run this first command from a new empty folder or a project you trust. `npx`
-can use packages and npm settings from the current project before Relay starts.
+`npx` can use packages and npm settings from the current project before Relay starts.
+Install a lasting command with `npm install -g agent-relay@next`. Then switch to the target project and run the installed
+`agent-relay init --scope project --url https://armadillo.agentrelay.com --key '<key>'`
+there to repair that project's agent entries.
 
 With Relay installed, `relay init --url https://armadillo.agentrelay.com --key
 '<key>'` does the same. In Windows Command Prompt, leave out the quotes around

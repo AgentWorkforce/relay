@@ -36,7 +36,7 @@ import {
 import { z } from 'zod';
 import { declaredWorkforceMetadata } from './lib/registration-metadata.js';
 import { isBundledBunEntrypointPath } from './lib/agent-relay-mcp-command.js';
-import { localEnvCredentialMatches, localEnvPair } from './lib/local-env.js';
+import { localEnvCredential, localEnvCredentialMatches, localEnvPair } from './lib/local-env.js';
 import {
   boundOrigin,
   guardCredentialOrigin,
@@ -494,7 +494,7 @@ type RegisterAgentWithRebindArgs = {
 /** Return env var value, or undefined if missing / an unresolved ${...} template. */
 function resolveEnv(key: string): string | undefined {
   const pair = localEnvPair('RELAY_BASE_URL');
-  const value = (key === 'RELAY_BASE_URL' ? pair?.address : pair?.credentials[key]) ?? process.env[key];
+  const value = (key === 'RELAY_BASE_URL' ? pair?.address : localEnvCredential(key)) ?? process.env[key];
   const trimmed = value?.trim();
   if (!trimmed || isUnresolvedEnvTemplate(trimmed)) return undefined;
   return trimmed;
@@ -1065,6 +1065,7 @@ function registerAgentRelayTools(
   getSession: () => SessionState,
   setSession: SessionSetter,
   baseUrl: string | undefined,
+  baseUrlSource: 'explicit' | 'project' | 'derived',
   strictAgentName: boolean | undefined,
   preferredAgentName: string | undefined,
   forcedAgentType: AgentType | undefined,
@@ -1102,6 +1103,17 @@ function registerAgentRelayTools(
         throw new Error('Workspace created, but the response did not include a workspace key.');
       }
       const workspaceName = extractWorkspaceName(workspace, requestedName);
+      try {
+        guardCredentialOrigin(workspaceKey, baseUrl, process.env, 'derived');
+      } catch (error) {
+        return jsonContent({
+          workspaceKey,
+          workspaceName,
+          warning:
+            `Workspace created, but its server could not be recorded locally: ${describeError(error)}. ` +
+            'Keep the returned workspace key and server address; this session was not changed.',
+        });
+      }
 
       setSession({
         workspaceKey,
@@ -1158,7 +1170,7 @@ function registerAgentRelayTools(
       if (!key.startsWith('rk_live_') && !key.startsWith('ar_ws_')) {
         throw new Error('Workspace key must start with "rk_live_" or "ar_ws_"');
       }
-      if (!localEnvCredentialMatches('RELAY_BASE_URL', key)) {
+      if (baseUrlSource === 'project' && !localEnvCredentialMatches('RELAY_BASE_URL', key)) {
         throw new Error(
           'This session uses a project .env connection; only its matching workspace key can be set.'
         );
@@ -1868,6 +1880,7 @@ export function createAgentRelayMcpServer(options: AgentRelayMcpServerOptions): 
     getSession,
     setSession,
     options.baseUrl,
+    options.baseUrlSource ?? 'explicit',
     options.strictAgentName,
     options.agentName,
     options.agentType,
@@ -2244,12 +2257,21 @@ export function optionsFromEnv(): AgentRelayMcpServerOptions {
   // server (by `relay init`, `workspace join`, …) only ever goes back to it,
   // so the MCP server never sends it to the hosted default.
   const credential = workspaceKey ?? agentToken;
+  const pair = localEnvPair('RELAY_BASE_URL');
+  const projectAddressSelected =
+    credential !== undefined && pair !== undefined && Object.values(pair.credentials).includes(credential);
+  const launchAddress = process.env.RELAY_BASE_URL?.trim() || undefined;
+  const baseUrlSource = projectAddressSelected ? 'project' : launchAddress ? 'explicit' : 'derived';
+  const requestedAddress = projectAddressSelected
+    ? pair?.address
+    : (launchAddress ?? (credential ? boundOrigin(credential) : undefined));
   const baseUrl = credential
-    ? guardCredentialOrigin(credential, resolveEnv('RELAY_BASE_URL'))
-    : resolveEnv('RELAY_BASE_URL');
+    ? guardCredentialOrigin(credential, requestedAddress, process.env, baseUrlSource)
+    : requestedAddress;
   return {
     workspaceKey,
     baseUrl,
+    baseUrlSource,
     agentToken,
     agentName,
     agentType: normalizeAgentType(resolveEnv('RELAY_AGENT_TYPE')),

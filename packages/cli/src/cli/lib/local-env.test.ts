@@ -5,7 +5,7 @@ import path from 'node:path';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 
-import { loadLocalEnv, localEnvCredentialMatches, localEnvPair } from './local-env.js';
+import { loadLocalEnv, localEnvCredential, localEnvCredentialMatches, localEnvPair } from './local-env.js';
 
 const folders: string[] = [];
 afterEach(() => {
@@ -22,6 +22,7 @@ describe('loadLocalEnv', () => {
         'RELAY_BASE_URL=https://example.invalid',
         'RELAY_WORKSPACE_KEY=example-key',
         'AGENT_RELAY_CF_ACCESS_CLIENT_ID=example-id',
+        'AGENT_RELAY_PROJECT=../other-project',
         'AGENT_RELAY_DATA_DIR=./local-data',
         'RELAYFLOWD_BIN=./local-bin',
         'AGENT_RELAY_MCP_COMMAND=./local-command',
@@ -40,12 +41,28 @@ describe('loadLocalEnv', () => {
     loadLocalEnv(folder, env);
     expect(env).toEqual({
       NODE_OPTIONS: '--trace-warnings',
-      AGENT_RELAY_CF_ACCESS_CLIENT_ID: 'example-id',
     });
     expect(localEnvPair('RELAY_BASE_URL', env)).toEqual({
       address: 'https://example.invalid',
       credentials: { RELAY_WORKSPACE_KEY: 'example-key' },
     });
+  });
+
+  it('keeps unpaired project credentials and the project selector out of child environments', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-local-env-'));
+    folders.push(folder);
+    fs.writeFileSync(
+      path.join(folder, '.env'),
+      'RELAY_AGENT_TOKEN=project-agent\nRELAY_API_KEY=project-key\nGITLAB_TOKEN=project-gitlab\nAGENT_RELAY_PROJECT=../other-project\n'
+    );
+    const env: NodeJS.ProcessEnv = {};
+    loadLocalEnv(folder, env);
+    expect(env.RELAY_AGENT_TOKEN).toBeUndefined();
+    expect(env.RELAY_API_KEY).toBeUndefined();
+    expect(localEnvCredential('RELAY_AGENT_TOKEN', env)).toBe('project-agent');
+    expect(localEnvCredential('RELAY_API_KEY', env)).toBe('project-key');
+    expect(env.GITLAB_TOKEN).toBeUndefined();
+    expect(env.AGENT_RELAY_PROJECT).toBeUndefined();
   });
 
   it('ignores an address without its credential before a dummy server receives anything', async () => {

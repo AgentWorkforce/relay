@@ -23,7 +23,12 @@ const RELAYHISTORY_ENV_VARS = [
   'RELAYHISTORY_ACCESS_TOKEN',
   'RELAY_AGENT_TOKEN',
 ];
-const RELAYCAST_ENV_VARS = ['RELAY_BASE_URL', 'RELAY_WORKSPACE_KEY', 'AGENT_RELAY_WORKSPACE_KEY'];
+const RELAYCAST_ENV_VARS = [
+  'RELAY_BASE_URL',
+  'RELAY_WORKSPACE_KEY',
+  'AGENT_RELAY_WORKSPACE_KEY',
+  'RELAY_API_KEY',
+];
 
 describe('registerSessionCommands', () => {
   afterEach(() => {
@@ -199,6 +204,29 @@ describe('resolveRelaycastConfig', () => {
       baseUrl: 'https://relay.example.com',
       workspaceKey: 'rk_live_explicit',
     });
+  });
+
+  it('uses the legacy project API key with its matching project address', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relaycast-project-alias-'));
+    vi.stubEnv('AGENT_RELAY_HOME', folder);
+    vi.stubEnv('RELAY_BASE_URL', undefined);
+    vi.stubEnv('RELAY_API_KEY', undefined);
+    fs.writeFileSync(
+      path.join(folder, '.env'),
+      'RELAY_BASE_URL=https://project.example\nRELAY_API_KEY=rk_live_legacy\n'
+    );
+    try {
+      loadLocalEnv(folder);
+      expect(resolveRelaycastConfig()).toEqual({
+        baseUrl: 'https://project.example',
+        workspaceKey: 'rk_live_legacy',
+      });
+    } finally {
+      fs.writeFileSync(path.join(folder, '.env'), '');
+      loadLocalEnv(folder);
+      vi.unstubAllEnvs();
+      fs.rmSync(folder, { recursive: true, force: true });
+    }
   });
 
   it('falls back to the persisted workspace selection used by other Relay commands', () => {

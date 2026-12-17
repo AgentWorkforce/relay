@@ -4,7 +4,13 @@ import path from 'node:path';
 
 import { redactCredentialValues } from '@agent-relay/cloud/redact';
 
-import { findOnPath, projectPackagePath, type McpLaunch, type ToolContext } from './agent-tools-mcp.js';
+import {
+  findOnPath,
+  isEphemeralPath,
+  projectPackagePath,
+  type McpLaunch,
+  type ToolContext,
+} from './agent-tools-mcp.js';
 import { withFileLock } from './locked-json-file.js';
 
 const PACKAGE = 'agent-relay';
@@ -72,12 +78,21 @@ function usableNode(env: NodeJS.ProcessEnv, projectRoot: string): string {
       fs.existsSync(installed) &&
       (!executable || fs.realpathSync(installed) === fs.realpathSync(executable)) &&
       !insideProject(installed, projectRoot) &&
-      !projectPackagePath(installed, projectRoot)
+      !projectPackagePath(installed, projectRoot) &&
+      !isEphemeralPath(installed) &&
+      !isEphemeralPath(fs.realpathSync(installed))
     ) {
       return installed;
     }
   }
-  if (executable && path.isAbsolute(executable) && fs.existsSync(executable)) return executable;
+  if (
+    executable &&
+    path.isAbsolute(executable) &&
+    fs.existsSync(executable) &&
+    !isEphemeralPath(executable) &&
+    !isEphemeralPath(fs.realpathSync(executable))
+  )
+    return executable;
   throw new Error('Node.js is needed to start Relay MCP. Install Node.js and run relay init again.');
 }
 
@@ -131,13 +146,20 @@ export interface ManagedCliInstallOptions {
   stdio?: 'ignore' | 'pipe' | ['ignore', number, number];
 }
 
-/** Run npm away from the project, with only installed executables and package settings. */
+/**
+ * Run npm from an absolute install folder with project package settings removed.
+ * @param prefix - Destination for the installed package.
+ * @param spec - Exact package specification.
+ * @param ctx - Home, project root, and launch environment.
+ * @param options - Test and runtime overrides for npm and Node.
+ */
 export function safeNpmInstall(
   prefix: string,
   spec: string,
   ctx: ToolContext,
   options: ManagedCliInstallOptions = {}
 ): void {
+  const absolutePrefix = path.resolve(prefix);
   const clean = installEnvironment(ctx.env);
   const npm = options.npm ?? findOnPath(process.platform === 'win32' ? 'npm.cmd' : 'npm', clean);
   if (!npm || !path.isAbsolute(npm) || projectPackagePath(fs.realpathSync(npm), ctx.projectRoot)) {
@@ -152,8 +174,8 @@ export function safeNpmInstall(
   if (npmScript && !fs.existsSync(npmScript) && !options.run) {
     throw new Error('npm is needed to install Relay. Install npm and run relay init again.');
   }
-  fs.mkdirSync(prefix, { recursive: true, mode: 0o700 });
-  fs.chmodSync(prefix, 0o700);
+  fs.mkdirSync(absolutePrefix, { recursive: true, mode: 0o700 });
+  fs.chmodSync(absolutePrefix, 0o700);
   try {
     (options.run ?? execFileSync)(
       npmScript ? (options.node ?? usableNode(clean, ctx.projectRoot)) : npm,
@@ -161,14 +183,14 @@ export function safeNpmInstall(
         ...(npmScript ? [npmScript] : []),
         'install',
         '--prefix',
-        prefix,
+        absolutePrefix,
         '--no-audit',
         '--no-fund',
         '--omit=dev',
         spec,
       ],
       {
-        cwd: prefix,
+        cwd: absolutePrefix,
         env: clean,
         stdio: options.stdio ?? 'pipe',
         timeout: 180_000,
@@ -182,6 +204,13 @@ export function safeNpmInstall(
   }
 }
 
+/**
+ * Install and verify one exact CLI version in Relay's private folder.
+ * @param ctx - Home, project root, and launch environment.
+ * @param version - Published CLI version to install.
+ * @param options - Test and runtime overrides for npm and Node.
+ * @returns A lasting MCP launcher using the selected Node executable.
+ */
 export function ensureManagedCli(
   ctx: ToolContext,
   version: string,
@@ -195,14 +224,16 @@ export function ensureManagedCli(
   const clean = installEnvironment(ctx.env);
   const node = options.node ?? usableNode(clean, ctx.projectRoot);
   if (
+    isEphemeralPath(node) ||
+    (fs.existsSync(node) && isEphemeralPath(fs.realpathSync(node))) ||
     projectPackagePath(node, ctx.projectRoot) ||
     (fs.existsSync(node) && insideProject(node, ctx.projectRoot))
   ) {
     throw new Error(
-      'Node.js from this project cannot be saved for Relay MCP. Install Node.js outside the project and run relay init again.'
+      'Node.js from a temporary or project folder cannot be saved for Relay MCP. Install Node.js outside it and run relay init again.'
     );
   }
-  const prefix = path.join(
+  const prefix = path.resolve(
     ctx.env.AGENT_RELAY_HOME ?? path.join(ctx.home, '.agentworkforce', 'relay'),
     'cli',
     version

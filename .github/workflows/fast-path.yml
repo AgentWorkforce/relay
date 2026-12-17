@@ -437,8 +437,10 @@ jobs:
             --define="process.env.AGENT_RELAY_POSTHOG_KEY=\"${AGENT_RELAY_POSTHOG_KEY:-}\"" \
             ./packages/cli/dist/cli/index.js \
             --outfile "$BIN"
+      - name: Test standalone target selection
+        run: npm run test:standalone-target
       - name: Verify standalone runtime configuration
-        run: node scripts/verify-standalone-runtime-config.mjs "$BIN"
+        run: node scripts/verify-standalone-runtime-config.mjs --target "$TARGET" "$BIN"
       - name: Verify ssh2 is bundled into binary
         run: |
           if ! strings "$BIN" | grep -q 'ssh-userauth'; then

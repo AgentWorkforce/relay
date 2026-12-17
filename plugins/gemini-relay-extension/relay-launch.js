@@ -35,16 +35,17 @@ export function stableRelayCli(env, extensionDir) {
   const openedProject = projectFolder(env.PWD || '');
   const extension = canonical(extensionDir);
   const names = process.platform === 'win32' ? ['agent-relay.exe', 'agent-relay.cmd'] : ['agent-relay'];
-  const safeDirs = (env.PATH || '').split(path.delimiter).filter((dir) => {
-    const realDir = canonical(dir);
-    return Boolean(
-      realDir &&
-      !(openedProject && within(realDir, openedProject)) &&
-      !(extension && within(realDir, extension)) &&
-      !/(^|[\\/])node_modules[\\/]\.bin$/i.test(realDir) &&
-      !/(^|[\\/])(?:_npx|bunx-[^\\/]+)([\\/]|$)/i.test(realDir)
+  const safeDirs = (env.PATH || '')
+    .split(path.delimiter)
+    .map(canonical)
+    .filter(
+      (realDir) =>
+        realDir &&
+        !(openedProject && within(realDir, openedProject)) &&
+        !(extension && within(realDir, extension)) &&
+        !/(^|[\\/])node_modules[\\/]\.bin$/i.test(realDir) &&
+        !/(^|[\\/])(?:_npx|bunx-[^\\/]+)([\\/]|$)/i.test(realDir)
     );
-  });
   for (const dir of safeDirs) {
     for (const name of names) {
       const file = path.join(dir, name);
