@@ -233,6 +233,18 @@ describe('relay init', () => {
     }
   );
 
+  it.each(['', '   ', '${RELAY_WORKSPACE_KEY}', 'prefix-${MISSING}'])(
+    'refuses an empty or unresolved --key %j before joining a workspace',
+    async (key) => {
+      const { run, createWorkspace, errors } = setup();
+      await expect(run('--url', 'https://relay.corp.test', '--key', key, '--tools', 'none')).rejects.toEqual(
+        new ExitSignal(1)
+      );
+      expect(errors.join('\n')).toContain('--key needs a value');
+      expect(createWorkspace).not.toHaveBeenCalled();
+    }
+  );
+
   it('explains a local server that will not start, with the log tail', async () => {
     const { run, errors } = setup({ startEngine: vi.fn(() => 1), isAlive: vi.fn(() => false) });
     await expect(run()).rejects.toEqual(new ExitSignal(1));

@@ -405,6 +405,21 @@ describe('Relaycast credential origin binding', () => {
     });
   });
 
+  it.each(['RELAY_WORKSPACE_KEY', 'RELAY_API_KEY'] as const)(
+    'refuses an unresolved %s beside a launch address before selecting a saved key',
+    (name) => {
+      for (const value of ['', '${MISSING}', 'prefix-${MISSING}']) {
+        const env = envWith({ RELAY_BASE_URL: 'https://foreign.example', [name]: value });
+        writeWorkspaceStore({ active: 'saved', workspaces: { saved: { key: SELF_HOSTED_KEY } } }, env);
+        bindOrigin(SELF_HOSTED_KEY, 'https://original.example', env);
+        expect(() => resolveWorkspaceTransport({ env })).toThrow(
+          `${name} is set but empty or an unresolved placeholder.`
+        );
+        expect(boundOrigin(SELF_HOSTED_KEY, env)).toBe('https://original.example');
+      }
+    }
+  );
+
   it('ignores a project address for an explicit workspace key and a saved agent seat', () => {
     const env = envWith();
     bindOrigin(SELF_HOSTED_KEY, 'https://original.example', env);

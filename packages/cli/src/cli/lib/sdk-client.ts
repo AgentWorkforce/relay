@@ -67,7 +67,21 @@ export function resolveWorkspaceSelection(options: SdkClientOptions = {}): Works
   const explicitProject = readSetting(env(options).AGENT_RELAY_PROJECT);
   const projectRoot = explicitProject ? path.resolve(explicitProject) : options.projectRoot;
   const launchEnv = { ...env(options) };
-  for (const name of ['RELAY_WORKSPACE_KEY', 'AGENT_RELAY_WORKSPACE_KEY', 'RELAY_API_KEY']) {
+  // A named launch key is intentional. With a launch address, an unresolved
+  // value must never be replaced by a key from the person's saved workspace.
+  const workspaceKeyNames = ['RELAY_WORKSPACE_KEY', 'AGENT_RELAY_WORKSPACE_KEY', 'RELAY_API_KEY'] as const;
+  if (
+    readSetting(launchEnv.RELAY_BASE_URL) &&
+    options.workspaceKey === undefined &&
+    options.token === undefined &&
+    !workspaceKeyNames.some((name) => readSetting(launchEnv[name]))
+  ) {
+    const missingName = workspaceKeyNames.find(
+      (name) => launchEnv[name] !== undefined && !readSetting(launchEnv[name])
+    );
+    if (missingName) throw new Error(`${missingName} is set but empty or an unresolved placeholder.`);
+  }
+  for (const name of workspaceKeyNames) {
     if (launchEnv[name] !== undefined && !readSetting(launchEnv[name])) delete launchEnv[name];
   }
   return resolveCloudWorkspaceSelection({

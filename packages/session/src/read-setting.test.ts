@@ -7,5 +7,7 @@ describe('readSetting', () => {
     expect(readSetting(undefined)).toBeUndefined();
     expect(readSetting('   ')).toBeUndefined();
     expect(readSetting(' ${SETTING} ')).toBeUndefined();
+    expect(readSetting('prefix-${SETTING}')).toBeUndefined();
+    expect(readSetting('${SETTING:-${FALLBACK}}')).toBeUndefined();
   });
 });

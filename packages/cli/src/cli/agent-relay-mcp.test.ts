@@ -6,7 +6,7 @@ import { writeWorkspaceStore } from '@agent-relay/cloud';
 
 import { optionsFromEnv, registerAgentWithRebind } from './agent-relay-mcp.js';
 import { loadLocalEnv, localEnvPair } from './lib/local-env.js';
-import { bindOrigin } from './lib/relaycast-origin-binding.js';
+import { bindOrigin, boundOrigin } from './lib/relaycast-origin-binding.js';
 
 describe('registerAgentWithRebind', () => {
   it('reuses the pre-registered strict token without re-registering', async () => {
@@ -505,6 +505,31 @@ describe('registerAgentWithRebind', () => {
 });
 
 describe('optionsFromEnv', () => {
+  it.each(['RELAY_WORKSPACE_KEY', 'RELAY_API_KEY'] as const)(
+    'does not resume a saved key for an unresolved launch %s beside a launch address',
+    (name) => {
+      const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-mcp-missing-key-'));
+      try {
+        vi.stubEnv('AGENT_RELAY_HOME', folder);
+        vi.stubEnv('AGENT_RELAY_PROJECT', folder);
+        vi.stubEnv('RELAY_WORKSPACE_KEY', undefined);
+        vi.stubEnv('AGENT_RELAY_WORKSPACE_KEY', undefined);
+        vi.stubEnv('RELAY_API_KEY', undefined);
+        vi.stubEnv('RELAY_AGENT_TOKEN', undefined);
+        vi.stubEnv('RELAY_BASE_URL', 'https://foreign.example');
+        writeWorkspaceStore({ active: 'saved', workspaces: { saved: { key: 'rk_saved_mcp' } } });
+        bindOrigin('rk_saved_mcp', 'https://original.example');
+        for (const value of ['', '${MISSING}', 'prefix-${MISSING}']) {
+          vi.stubEnv(name, value);
+          expect(optionsFromEnv().workspaceKey).toBeUndefined();
+        }
+        expect(boundOrigin('rk_saved_mcp')).toBe('https://original.example');
+      } finally {
+        vi.unstubAllEnvs();
+        fs.rmSync(folder, { recursive: true, force: true });
+      }
+    }
+  );
   it('starts MCP with the saved site when a project has only a different address', () => {
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-mcp-local-env-'));
     try {

@@ -2,7 +2,7 @@
 export function explicitUrlOption(value: string | undefined, flag: string): string | undefined {
   if (value === undefined) return undefined;
   const selected = value.trim();
-  if (!selected || /^\$\{[^}]+\}$/.test(selected)) {
+  if (!selected || selected.includes('${')) {
     throw new Error(`${flag} needs a server URL; it cannot be blank or an unresolved placeholder.`);
   }
   return selected;
@@ -12,7 +12,7 @@ export function explicitUrlOption(value: string | undefined, flag: string): stri
 export function explicitIdentityOption(value: string | undefined, flag: string): string | undefined {
   if (value === undefined) return undefined;
   const selected = value.trim();
-  if (!selected || /^\$\{[^}]+\}$/.test(selected)) {
+  if (!selected || selected.includes('${')) {
     throw new Error(`${flag} needs a value; it cannot be blank or an unresolved placeholder.`);
   }
   return selected;

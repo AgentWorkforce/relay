@@ -2230,12 +2230,18 @@ export async function startAgentRelayMcpStdio(options: AgentRelayMcpServerOption
 }
 
 export function optionsFromEnv(): AgentRelayMcpServerOptions {
+  const launchAddress = readSetting(process.env.RELAY_BASE_URL);
+  const hasMissingLaunchWorkspaceKey = [
+    process.env.RELAY_WORKSPACE_KEY,
+    process.env.AGENT_RELAY_WORKSPACE_KEY,
+    process.env.RELAY_API_KEY,
+  ].some((value) => value !== undefined && !readSetting(value));
   let workspaceKey =
     resolveEnv('RELAY_WORKSPACE_KEY') ??
     resolveEnv('AGENT_RELAY_WORKSPACE_KEY') ??
     resolveEnv('RELAY_API_KEY');
   let resumedPersistedWorkspace = false;
-  if (!workspaceKey) {
+  if (!workspaceKey && !(launchAddress && hasMissingLaunchWorkspaceKey)) {
     try {
       workspaceKey = resolveWorkspaceSessionKey();
       resumedPersistedWorkspace = Boolean(workspaceKey);
@@ -2260,7 +2266,6 @@ export function optionsFromEnv(): AgentRelayMcpServerOptions {
   const pair = localEnvPair('RELAY_BASE_URL');
   const projectAddressSelected =
     credential !== undefined && pair !== undefined && Object.values(pair.credentials).includes(credential);
-  const launchAddress = readSetting(process.env.RELAY_BASE_URL);
   const requestedSource = projectAddressSelected ? 'project' : launchAddress ? 'explicit' : 'derived';
   const requestedAddress = projectAddressSelected
     ? pair?.address
