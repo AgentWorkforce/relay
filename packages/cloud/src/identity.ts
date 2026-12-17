@@ -54,8 +54,9 @@ const IDENTITY_FILE_NAME = 'cloud-identity.json';
 /** Canonical identity file path, for display in `whoami` / `session` output. */
 export const IDENTITY_FILE_PATH = path.join(DEFAULT_DATA_DIR, IDENTITY_FILE_NAME);
 
+/** Resolve cloud identity storage from AGENT_RELAY_DATA_DIR, then AGENT_RELAY_HOME, then the default data directory. */
 export function identityFilePath(env: NodeJS.ProcessEnv = process.env): string {
-  const dataDir = env.AGENT_RELAY_DATA_DIR?.trim() || DEFAULT_DATA_DIR;
+  const dataDir = env.AGENT_RELAY_DATA_DIR?.trim() || env.AGENT_RELAY_HOME?.trim() || DEFAULT_DATA_DIR;
   return path.join(dataDir, IDENTITY_FILE_NAME);
 }
 
