@@ -256,7 +256,7 @@ pub fn from_requester(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::host::CoreHost;
     use super::invoke::{register_error, SpawnError};
     use super::launch::{Launch, LaunchError, TaskHandoff};
@@ -1973,7 +1973,11 @@ mod tests {
         assert!(named(&core, "w1").spawn.is_some());
     }
 
-    fn interrupted(name: &str, registered: bool, target: Option<Target>) -> intents::Intent {
+    pub(crate) fn interrupted(
+        name: &str,
+        registered: bool,
+        target: Option<Target>,
+    ) -> intents::Intent {
         intents::Intent {
             invocation_id: format!("inv_{name}"),
             gate_launch: false,

@@ -458,7 +458,12 @@ impl Outbound {
             })
         };
         let mut identity = registered();
+        // Whether the core is putting this session on the relay by itself:
+        // `Some(true)` as a spawn's agent, `Some(false)` by activation. If
+        // the wait ends first, its registration is pending, not absent.
+        let mut joining = None;
         if identity.is_none() && self.core.spawning_targets().contains(&session.target) {
+            joining = Some(true);
             // A thread a spawn here started is that spawn's agent: it waits
             // for the spawn's registration, never one of its own.
             identity = tokio::time::timeout_at(
@@ -487,25 +492,35 @@ impl Outbound {
                 // next poll. It goes on by itself if the answer stops waiting.
                 let core = self.core.clone();
                 tokio::spawn(async move { core.activate_new_sessions().await });
+                joining = Some(false);
                 while identity.is_none() && tokio::time::Instant::now() < deadline {
                     tokio::time::sleep(JOIN_POLL).await;
                     identity = registered();
                 }
             }
         }
-        let text = self.codex_identity_text(
-            &session.target,
-            identity.as_ref().map(|(name, address, link_address)| {
-                (name.as_str(), address.as_str(), link_address.as_str())
-            }),
-            &commands,
-        );
+        let text = match (identity.as_ref(), joining) {
+            // Registration pending: never the join advice of a chat that is
+            // not on the relay, which a spawned agent cannot follow.
+            (None, Some(spawned)) => {
+                crate::relay::hosted_mcp::codex_pending_preamble(spawned, &commands)
+            }
+            (identity, _) => self.codex_identity_text(
+                &session.target,
+                identity.map(|(name, address, link_address)| {
+                    (name.as_str(), address.as_str(), link_address.as_str())
+                }),
+                &commands,
+            ),
+        };
         // An agent spawned here keeps its socket commands: the MCP may
-        // refuse it as an unsynced chat.
+        // refuse it as an unsynced chat. Any other chat is told the route
+        // its MCP access leaves it (`Core::relay_mcp_access`).
         let text = crate::relay::hosted_mcp::with_codex_compaction_rule(
             text,
-            compacted && !self.core.is_spawned(&session.target),
+            compacted && joining != Some(true) && !self.core.is_spawned(&session.target),
             cfg!(windows),
+            self.core.relay_mcp_access(&session.target),
         );
         let mut answer = json!({"hookSpecificOutput": {
             "hookEventName": SESSION_START,
@@ -832,6 +847,49 @@ mod tests {
             assert_eq!(contexts[1], format!("{} {rule}", contexts[0]));
         } else {
             assert_eq!(contexts[1], contexts[0]);
+        }
+    }
+
+    /// PR #2475 review: a spawned agent whose registration is not saved
+    /// when the shorter wait ends is told its registration is pending, not
+    /// that it is off the relay and must call join_relay.
+    #[tokio::test(start_paused = true)]
+    async fn a_spawned_agent_whose_registration_is_pending_gets_no_join_advice() {
+        let (_temp, outbound, _) = fixture();
+        let send = outbound.core.plugins.relay_send.as_ref().unwrap();
+        send.serving.set(Some(send.socket.clone()));
+        let target = Target::new(SessionKind::Codex, THREAD);
+        crate::relay::spawn::intents::put(
+            &outbound.core.config.app_data_dir,
+            &crate::relay::spawn::tests::interrupted("w1", false, Some(target.clone())),
+        )
+        .unwrap();
+        assert!(outbound.core.spawning_targets().contains(&target));
+        for source in ["startup", "compact"] {
+            let start =
+                json!({"session_id": THREAD, "hook_event_name": "SessionStart", "source": source});
+            let answer = outbound
+                .codex_stop_hook(42, outbound.uid, start.as_object().unwrap())
+                .await
+                .unwrap();
+            let context = answer["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            assert!(
+                context.contains("registration is still completing"),
+                "{source}"
+            );
+            assert!(context.contains("Do not call join_relay"), "{source}");
+            assert!(!context.contains("not on Agent Relay yet"), "{source}");
+            assert!(
+                !context.contains("join_relay with no arguments"),
+                "{source}"
+            );
+            // Nor, compacted on Windows, the MCP reply rule.
+            assert!(
+                !context.contains(crate::relay::hosted_mcp::CODEX_WINDOWS_COMPACTION_RULE),
+                "{source}"
+            );
         }
     }
 

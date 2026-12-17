@@ -679,30 +679,83 @@ pub fn codex_spawned_preamble(
     format!("{text} {NORM}")
 }
 
-/// What a Codex chat on Windows is told again after a compaction: reply
-/// through the MCP. A probe command that Codex runs inside its sandbox there
-/// cannot be traced to this chat (the core attributes a socket call by its
-/// process tree), so the core refuses it as not a Relay session.
+/// What a Codex chat on Windows that has this computer's agent-relay MCP
+/// tools (or may have them) is told again after a compaction: reply through
+/// the MCP. A probe command that Codex runs inside its sandbox there cannot
+/// be traced to this chat (the core attributes a socket call by its process
+/// tree), so the core refuses it as not a Relay session.
 pub const CODEX_WINDOWS_COMPACTION_RULE: &str = "This chat's earlier context was compacted. \
     On this Windows computer, reply to Agent Relay messages with this computer's agent-relay MCP \
     send_relay_message tool (after join_relay as described above). Do not use the \
     agent-relay-probe socket commands from inside Codex's sandbox: there they cannot identify \
     this chat and are refused as not_a_relay_session.";
 
-/// The rule [`with_codex_compaction_rule`] adds: only on Windows, where
-/// the socket commands fail inside Codex's sandbox. Elsewhere the preamble
-/// already says how to reply.
-pub fn codex_compaction_rule(windows: bool) -> Option<&'static str> {
-    windows.then_some(CODEX_WINDOWS_COMPACTION_RULE)
+/// [`CODEX_WINDOWS_COMPACTION_RULE`] for a chat without the MCP tools
+/// ([`McpAccess::SocketOnly`]: registered declaring `mcp: none`, or a Relay
+/// Connect guest): its only route is the session socket, which on Windows
+/// identifies the chat only outside Codex's sandbox.
+pub const CODEX_WINDOWS_SOCKET_ONLY_COMPACTION_RULE: &str = "This chat's earlier context was \
+    compacted. This chat has no agent-relay MCP tools, so do not call send_relay_message or \
+    join_relay: reply to Agent Relay messages with the agent-relay-probe socket commands above. \
+    On this Windows computer they cannot identify this chat from inside Codex's sandbox, where \
+    they are refused as not_a_relay_session, so run each one outside the sandbox, asking the \
+    person's approval to do so. If one is still refused, say so instead of sending another way.";
+
+/// The rule [`with_codex_compaction_rule`] adds for a chat with `access`:
+/// only on Windows, where the socket commands fail inside Codex's sandbox.
+/// Elsewhere the preamble already says how to reply.
+pub fn codex_compaction_rule(windows: bool, access: McpAccess) -> Option<&'static str> {
+    windows.then_some(match access {
+        McpAccess::Declared | McpAccess::Unknown => CODEX_WINDOWS_COMPACTION_RULE,
+        McpAccess::SocketOnly => CODEX_WINDOWS_SOCKET_ONLY_COMPACTION_RULE,
+    })
 }
 
-/// `text`, the SessionStart context, with the compaction rule after it
-/// when the session started from a compaction (`compacted`).
-pub fn with_codex_compaction_rule(text: String, compacted: bool, windows: bool) -> String {
-    match codex_compaction_rule(windows).filter(|_| compacted) {
+/// `text`, the SessionStart context, with the compaction rule for a chat
+/// with `access` after it when the session started from a compaction
+/// (`compacted`).
+pub fn with_codex_compaction_rule(
+    text: String,
+    compacted: bool,
+    windows: bool,
+    access: McpAccess,
+) -> String {
+    match codex_compaction_rule(windows, access).filter(|_| compacted) {
         Some(rule) => format!("{text} {rule}"),
         None => text,
     }
+}
+
+/// What a Codex session is told at start while its registration is still
+/// pending: the core is putting it on the relay (`spawned`: as the agent a
+/// spawn here started) and stopped waiting for its name before answering.
+/// A later hook names it once it is registered. A spawned agent cannot
+/// `join_relay`, so it is told not to; a chat being activated is told to
+/// join only if no name ever arrives.
+pub fn codex_pending_preamble(spawned: bool, commands: &CodexSocketCommands) -> String {
+    let text = if spawned {
+        format!(
+            "This session is an agent started by Agent Relay, and its registration is still \
+             completing. Do not call join_relay: an agent started by Agent Relay needs no join. \
+             A later Agent Relay hook gives this session's name once it is registered, and \
+             {whoami} reports it from then on. Then message other agents with these commands: \
+             list them with {agents} and send a DM with {send} (the body is the message). \
+             {QUOTING_RULE} {ROUTE_RULE}",
+            agents = commands.agents,
+            send = commands.send,
+            whoami = commands.whoami,
+        )
+    } else {
+        format!(
+            "This Codex chat is being put on Agent Relay automatically, and its registration is \
+             still completing. Do not join it yourself meanwhile: a later Agent Relay hook gives \
+             this chat's name once it is registered. Only if no name arrives and the person asks \
+             to join, call this computer's agent-relay MCP join_relay with no arguments. \
+             {ROUTE_RULE}"
+        )
+    };
+    let text = with_codex_shell_rule(text);
+    format!("{text} {NORM}")
 }
 
 fn with_codex_shell_rule(text: String) -> String {
@@ -724,13 +777,77 @@ mod tests {
     #[test]
     fn only_a_windows_compaction_adds_the_mcp_reply_rule() {
         let text = "This session is on Agent Relay as @a (a@m).".to_string();
-        let restored = with_codex_compaction_rule(text.clone(), true, true);
-        assert_eq!(restored, format!("{text} {CODEX_WINDOWS_COMPACTION_RULE}"));
-        assert!(restored.contains("agent-relay MCP send_relay_message tool"));
-        assert!(restored.contains("Do not use the agent-relay-probe socket commands"));
-        assert_eq!(with_codex_compaction_rule(text.clone(), true, false), text);
-        assert_eq!(with_codex_compaction_rule(text.clone(), false, true), text);
-        assert_eq!(with_codex_compaction_rule(text.clone(), false, false), text);
+        for access in [McpAccess::Declared, McpAccess::Unknown] {
+            let restored = with_codex_compaction_rule(text.clone(), true, true, access);
+            assert_eq!(restored, format!("{text} {CODEX_WINDOWS_COMPACTION_RULE}"));
+            assert!(restored.contains("agent-relay MCP send_relay_message tool"));
+            assert!(restored.contains("Do not use the agent-relay-probe socket commands"));
+        }
+        for access in [
+            McpAccess::Declared,
+            McpAccess::Unknown,
+            McpAccess::SocketOnly,
+        ] {
+            assert_eq!(
+                with_codex_compaction_rule(text.clone(), true, false, access),
+                text
+            );
+            assert_eq!(
+                with_codex_compaction_rule(text.clone(), false, true, access),
+                text
+            );
+            assert_eq!(
+                with_codex_compaction_rule(text.clone(), false, false, access),
+                text
+            );
+        }
+    }
+
+    /// PR #2475 review: a Windows Codex chat registered with `mcp: none` is
+    /// socket-only, so after a compaction it is not sent to the MCP tools it
+    /// lacks; it keeps the socket route and the sandbox warning.
+    #[test]
+    fn a_windows_compaction_of_a_socket_only_chat_keeps_the_socket_route() {
+        let codex = Target::new(SessionKind::Codex, "t1");
+        let (core, _temp) = core_with(&codex, Some(NO_SERVER), None);
+        let access = core.relay_mcp_access(&codex);
+        assert_eq!(access, McpAccess::SocketOnly);
+        let text = "This session is on Agent Relay as @a (a@m).".to_string();
+        let restored = with_codex_compaction_rule(text.clone(), true, true, access);
+        assert_eq!(
+            restored,
+            format!("{text} {CODEX_WINDOWS_SOCKET_ONLY_COMPACTION_RULE}")
+        );
+        assert!(!restored.contains(CODEX_WINDOWS_COMPACTION_RULE));
+        assert!(restored.contains("do not call send_relay_message or join_relay"));
+        assert!(restored.contains("agent-relay-probe socket commands above"));
+        assert!(restored.contains("not_a_relay_session"));
+        assert_eq!(
+            with_codex_compaction_rule(text.clone(), true, false, access),
+            text
+        );
+    }
+
+    /// PR #2475 review: a session whose registration is pending is never
+    /// told it is not on the relay; a spawned agent is never told to join.
+    #[test]
+    fn a_pending_registration_gets_no_join_advice_for_a_spawned_agent() {
+        let commands = CodexSocketCommands {
+            agents: "probe agents".into(),
+            send: "probe send --to <name>".into(),
+            whoami: "probe whoami".into(),
+        };
+        let spawned = codex_pending_preamble(true, &commands);
+        assert!(spawned.contains("registration is still completing"));
+        assert!(spawned.contains("Do not call join_relay"));
+        assert!(!spawned.contains("not on Agent Relay yet"));
+        assert!(!spawned.contains("join_relay with no arguments"));
+        for command in commands.all() {
+            assert!(spawned.contains(command), "{command}");
+        }
+        let activating = codex_pending_preamble(false, &commands);
+        assert!(activating.contains("registration is still completing"));
+        assert!(!activating.contains("not on Agent Relay yet"));
     }
 
     /// A core whose store holds one registration for `target` declaring
