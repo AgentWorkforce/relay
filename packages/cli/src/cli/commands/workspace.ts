@@ -180,7 +180,7 @@ export function registerWorkspaceCommands(
         try {
           if (relay.workspaceKey && baseUrl) {
             // The server that minted this key is the only one it may be sent to.
-            guardCredentialOrigin(relay.workspaceKey, baseUrl, process.env, 'derived');
+            guardCredentialOrigin(relay.workspaceKey, baseUrl, process.env, 'minted');
           }
           previousActive = readWorkspaceStore().active;
           persisted = relay.workspaceKey

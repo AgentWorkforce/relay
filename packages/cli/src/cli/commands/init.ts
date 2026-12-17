@@ -912,7 +912,7 @@ async function setupServer(deps: InitCommandDependencies, choice: ServerChoice):
     let saved: ReturnType<typeof saveWorkspace>;
     let workspaceId: string | undefined;
     try {
-      guardCredentialOrigin(relay.workspaceKey, origin, process.env, 'derived');
+      guardCredentialOrigin(relay.workspaceKey, origin, process.env, 'minted');
       workspaceId = await workspaceIdOf(deps, origin, relay.workspaceKey);
       saved = saveWorkspace(name, relay.workspaceKey, activation);
     } catch (error) {
@@ -965,7 +965,7 @@ async function setupServer(deps: InitCommandDependencies, choice: ServerChoice):
       if (!relay.workspaceKey) throw new Error('The local server did not return a workspace key.');
       workspaceKey = relay.workspaceKey;
       createdWorkspaceKey = workspaceKey;
-      guardCredentialOrigin(workspaceKey, origin, process.env, 'derived');
+      guardCredentialOrigin(workspaceKey, origin, process.env, 'minted');
       workspaceId = await workspaceIdOf(deps, origin, workspaceKey);
     }
     const { lines, ...saved } = saveWorkspace(name, workspaceKey);

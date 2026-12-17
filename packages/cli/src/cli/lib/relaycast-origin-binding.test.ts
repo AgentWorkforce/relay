@@ -173,7 +173,7 @@ describe('Relaycast credential origin binding', () => {
     loadLocalEnv(project, env);
     for (const [key, address, source] of [
       ['explicit-key', 'https://chosen.example', 'explicit'],
-      ['minted-key', 'https://chosen.example/', 'derived'],
+      ['minted-key', 'https://chosen.example/', 'minted'],
     ] as const) {
       expect(guardCredentialOrigin(key, address, env, source)).toBe(address);
       expect(boundOrigin(key, env)).toBe('https://chosen.example');
@@ -191,7 +191,7 @@ describe('Relaycast credential origin binding', () => {
     createAgentRelay({
       token: SELF_HOSTED_TOKEN,
       baseUrl: 'https://workspace.example',
-      baseUrlSource: 'derived',
+      baseUrlSource: 'minted',
       env,
     });
     expect(boundOrigin(SELF_HOSTED_TOKEN, env)).toBe('https://workspace.example');
@@ -213,7 +213,7 @@ describe('Relaycast credential origin binding', () => {
     ['ar_ag_new', DEFAULT_HOSTED_ORIGIN, DEFAULT_HOSTED_ORIGIN],
   ])('accepts newly issued %s from %s', (credential, address, recorded) => {
     const env = envWith();
-    expect(guardCredentialOrigin(credential, address, env, 'derived')).toBe(address);
+    expect(guardCredentialOrigin(credential, address, env, 'minted')).toBe(address);
     const saved = fs.existsSync(originBindingsPath(env))
       ? JSON.parse(fs.readFileSync(originBindingsPath(env), 'utf8')).origins
       : {};
@@ -224,10 +224,32 @@ describe('Relaycast credential origin binding', () => {
   it('refuses to move an already recorded minted credential to a different server', () => {
     const env = envWith();
     bindOrigin('ar_ws_new', 'https://original.example', env);
-    expect(() => guardCredentialOrigin('ar_ws_new', 'https://other.example', env, 'derived')).toThrow(
+    expect(() => guardCredentialOrigin('ar_ws_new', 'https://other.example', env, 'minted')).toThrow(
       /belongs to/
     );
     expect(boundOrigin('ar_ws_new', env)).toBe('https://original.example');
+  });
+
+  it.each(['ar_ws_old', 'ar_ag_old'])(
+    'refuses an unrecorded %s credential on a persisted route elsewhere',
+    (credential) => {
+      const env = envWith();
+      expect(() => guardCredentialOrigin(credential, 'https://relay.corp.test', env, 'derived')).toThrow(
+        /belongs to/
+      );
+      expect(fs.existsSync(originBindingsPath(env))).toBe(false);
+    }
+  );
+
+  it('refuses a saved ar_ws key on a conflicting project route before transport selection', () => {
+    const env = envWith();
+    writeProjectWorkspaceKey(path.join(project, '.agentworkforce/relay'), 'ar_ws_old', {
+      workspaceId: 'rw_route',
+      relaycastRoute: 'canonical',
+      relaycastBaseUrl: UNBOUND_CREDENTIAL_ORIGIN,
+    });
+    expect(() => resolveWorkspaceTransport({ env })).toThrow(/belongs to/);
+    expect(fs.existsSync(originBindingsPath(env))).toBe(false);
   });
 
   it('does not send a saved key to a project address even when copied into .env', async () => {

@@ -1104,7 +1104,7 @@ function registerAgentRelayTools(
       }
       const workspaceName = extractWorkspaceName(workspace, requestedName);
       try {
-        guardCredentialOrigin(workspaceKey, baseUrl, process.env, 'derived');
+        guardCredentialOrigin(workspaceKey, baseUrl, process.env, 'minted');
       } catch (error) {
         return jsonContent({
           workspaceKey,

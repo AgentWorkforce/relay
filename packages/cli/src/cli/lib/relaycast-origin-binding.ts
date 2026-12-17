@@ -280,16 +280,20 @@ export function configuredBaseUrl(value: string | undefined, label: string): str
  * @param requestedBaseUrl - The URL the caller explicitly chose, if any.
  * @param env - Environment used to locate the bindings file.
  * @param source - Where the caller obtained the URL. A project address is only
- *   usable with its paired credential; explicit and derived addresses are not
- *   inferred from matching URL text.
+ *   usable with its paired credential. Minted credentials use the server that
+ *   issued them; saved credentials keep their recorded or prefix fallback.
  * @returns The base URL to use, or `undefined` for the SDK's default.
  */
 export function guardCredentialOrigin(
   credential: string,
   requestedBaseUrl: string | undefined,
   env: NodeJS.ProcessEnv = process.env,
-  source: 'explicit' | 'project' | 'derived'
+  source: 'explicit' | 'project' | 'derived' | 'minted'
 ): string | undefined {
+  if (source === 'minted') {
+    acceptMintedDestination(credential, requestedBaseUrl, env);
+    return requestedBaseUrl?.trim();
+  }
   if (source === 'derived') {
     acceptDerivedDestination(credential, requestedBaseUrl, env);
     return requestedBaseUrl?.trim();
@@ -331,9 +335,24 @@ export function acceptDerivedDestination(
   baseUrl: string | undefined,
   env: NodeJS.ProcessEnv = process.env
 ): void {
-  // A newly issued credential belongs to the server that issued it. The
-  // prefix is only a fallback for older, unrecorded credentials, not a record.
-  const bound = readBindings(env).origins[fingerprint(credential)];
+  checkDestination(credential, baseUrl, env, boundOrigin(credential, env));
+}
+
+/** A newly issued credential is tied to its issuing server, regardless of its prefix. */
+export function acceptMintedDestination(
+  credential: string,
+  baseUrl: string | undefined,
+  env: NodeJS.ProcessEnv = process.env
+): void {
+  checkDestination(credential, baseUrl, env, readBindings(env).origins[fingerprint(credential)]);
+}
+
+function checkDestination(
+  credential: string,
+  baseUrl: string | undefined,
+  env: NodeJS.ProcessEnv,
+  bound: string | undefined
+): void {
   const destination = baseUrl ? new URL(baseUrl).origin : UNBOUND_CREDENTIAL_ORIGIN;
   if (!bound) {
     if (baseUrl && isBindableOrigin(destination)) bindOrigin(credential, baseUrl, env);

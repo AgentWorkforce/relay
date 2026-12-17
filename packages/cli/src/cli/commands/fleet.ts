@@ -532,7 +532,7 @@ export function registerFleetCommands(
             ? {
                 token,
                 baseUrl: resolveWorkspaceTransport(clientOptions).baseUrl,
-                baseUrlSource: 'derived' as const,
+                baseUrlSource: 'minted' as const,
               }
             : { ...clientOptions, token }
         );
@@ -1226,7 +1226,7 @@ export function registerFleetCommands(
               ? {
                   token: agentToken,
                   baseUrl: resolveWorkspaceTransport(launcherOptions).baseUrl,
-                  baseUrlSource: 'derived' as const,
+                  baseUrlSource: 'minted' as const,
                 }
               : { ...relaycastClientOptions, token: agentToken }
           );

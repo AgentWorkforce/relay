@@ -33,7 +33,7 @@ export interface SdkClientOptions {
   fallbackBaseUrl?: string;
   baseUrl?: string;
   /** The server that minted a new credential is derived from a verified workspace connection. */
-  baseUrlSource?: 'derived';
+  baseUrlSource?: 'minted';
   env?: NodeJS.ProcessEnv;
   /** Explicit project root for nested invocations such as packages/web. */
   projectRoot?: string;
@@ -151,13 +151,17 @@ function guardedBaseUrl(
   credential: string | undefined,
   resolved: string | undefined,
   options: SdkClientOptions,
-  mode: 'requested' | 'derived' = 'requested'
+  mode: 'requested' | 'derived' | 'minted' = 'requested'
 ): string | undefined {
   const requested = resolved ?? requestedBaseUrl(options);
   const label = 'The Relaycast base URL (--base-url or RELAY_BASE_URL)';
   if (!credential) {
     configuredOrigin(requested, label);
     return resolved;
+  }
+  if (mode === 'minted') {
+    configuredOrigin(resolved, label);
+    return guardCredentialOrigin(credential, resolved, env(options), 'minted');
   }
   if (mode === 'derived') {
     configuredOrigin(resolved, label);
@@ -398,14 +402,14 @@ export function createAgentRelay(options: SdkClientOptions = {}): AgentRelayAgen
       // may choose the token's origin.
       baseUrl: guardedBaseUrl(
         token,
-        options.baseUrlSource === 'derived'
+        options.baseUrlSource === 'minted'
           ? options.baseUrl
           : resolveBaseUrlForSelection(
               selectionForTransport({ ...options, ignorePersistedRelaycastTarget: true }),
               options
             ),
         options,
-        options.baseUrlSource === 'derived' ? 'derived' : 'requested'
+        options.baseUrlSource === 'minted' ? 'minted' : 'requested'
       ),
     });
   }

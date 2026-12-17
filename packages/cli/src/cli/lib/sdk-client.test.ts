@@ -220,7 +220,7 @@ describe('sdk client option resolution', () => {
       loadLocalEnv(local, env);
       const relay = createAgentRelay({
         token: 'at_live_minted',
-        baseUrlSource: 'derived',
+        baseUrlSource: 'minted',
         env,
       }) as unknown as {
         messagingOptions: { baseUrl?: string };

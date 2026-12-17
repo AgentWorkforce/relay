@@ -1206,7 +1206,7 @@ describe('fleet command support', () => {
     expect(createAgentRelay).toHaveBeenCalledWith({
       token: 'at_live_launcher',
       baseUrl: 'https://agent37-cast.agentrelay.com',
-      baseUrlSource: 'derived',
+      baseUrlSource: 'minted',
     });
     expect(placement.spawn).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -2560,7 +2560,7 @@ describe('fleet command support', () => {
     expect(createAgentRelay).toHaveBeenCalledWith({
       token: 'at_live_pinned',
       baseUrl: target.baseUrl,
-      baseUrlSource: 'derived',
+      baseUrlSource: 'minted',
     });
   });
 
@@ -3153,7 +3153,7 @@ describe('fleet command support', () => {
     expect(createAgentRelay).toHaveBeenCalledWith({
       token: 'at_live_launcher',
       baseUrl: CANONICAL_RELAYCAST_TARGET.baseUrl,
-      baseUrlSource: 'derived',
+      baseUrlSource: 'minted',
     });
     expect(persistWorkspaceRelaycastTarget).toHaveBeenCalledWith(
       expect.objectContaining({ key: 'rk_live_test' }),
@@ -3249,7 +3249,7 @@ describe('fleet command support', () => {
     expect(createAgentRelay).toHaveBeenCalledWith({
       token: 'at_live_legacy_launcher',
       baseUrl: undefined,
-      baseUrlSource: 'derived',
+      baseUrlSource: 'minted',
     });
   });
 
@@ -5078,7 +5078,7 @@ describe('fleet command support', () => {
       expect.objectContaining({
         token: 'at_live_temporary_launcher',
         baseUrl: undefined,
-        baseUrlSource: 'derived',
+        baseUrlSource: 'minted',
       })
     );
     expect(placement.spawn).toHaveBeenCalledWith(
@@ -5726,7 +5726,7 @@ describe('fleet spawn-status', () => {
     expect(createAgentRelay).toHaveBeenCalledWith({
       token: 'at_reader',
       baseUrl: 'https://relay.isolated.test',
-      baseUrlSource: 'derived',
+      baseUrlSource: 'minted',
     });
     expect(release).toHaveBeenCalledWith(
       expect.objectContaining({ name: register.mock.calls[0]![0].name, deleteAgent: true })
