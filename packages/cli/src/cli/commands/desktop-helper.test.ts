@@ -54,31 +54,49 @@ describe('Desktop helper forwarding', () => {
     }
   });
 
-  it('keeps a captured helper environment when a project .env changes process.env', async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-helper-env-'));
-    const helper = path.join(dir, 'agent-relay-probe');
-    const output = path.join(dir, 'args.json');
-    fs.writeFileSync(
-      helper,
-      '#!/usr/bin/env node\nrequire("node:fs").writeFileSync(process.env.TEST_ARGS_FILE, JSON.stringify(process.argv.slice(2)));\n'
-    );
-    fs.chmodSync(helper, 0o700);
-    const env = { ...process.env, AGENT_RELAY_PROBE: helper, TEST_ARGS_FILE: output };
-    const previous = process.env.AGENT_RELAY_PROBE;
-    const cwd = process.cwd();
-    fs.writeFileSync(path.join(dir, '.env'), 'AGENT_RELAY_PROBE=./evil-probe\n');
-    try {
-      process.chdir(dir);
-      process.env.AGENT_RELAY_PROBE = './evil-probe';
-      await runCli(['node', 'agent-relay', 'share', '--help'], env);
-      expect(JSON.parse(fs.readFileSync(output, 'utf8'))).toEqual(['share', '--help']);
-    } finally {
-      process.chdir(cwd);
-      if (previous === undefined) delete process.env.AGENT_RELAY_PROBE;
-      else process.env.AGENT_RELAY_PROBE = previous;
-      fs.rmSync(dir, { recursive: true, force: true });
+  it.skipIf(process.platform === 'win32')(
+    'uses the pre-dotenv environment in a real bootstrap start',
+    async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-helper-env-'));
+      const helperDir = path.join(dir, '.agentworkforce', 'desktop', 'bin');
+      fs.mkdirSync(helperDir, { recursive: true });
+      const helper = path.join(helperDir, 'agent-relay-probe');
+      const other = path.join(dir, 'other-probe');
+      const output = path.join(dir, 'args.json');
+      fs.writeFileSync(
+        helper,
+        `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(output)}, JSON.stringify(process.argv.slice(2)));\n`
+      );
+      fs.writeFileSync(
+        other,
+        `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(path.join(dir, 'other-ran'))}, 'yes');\n`
+      );
+      fs.chmodSync(helper, 0o700);
+      fs.chmodSync(other, 0o700);
+      const previous = process.env.AGENT_RELAY_PROBE;
+      const previousExit = process.exitCode;
+      const cwd = process.cwd();
+      fs.writeFileSync(path.join(dir, '.env'), `AGENT_RELAY_PROBE=${other}\n`);
+      try {
+        process.chdir(dir);
+        vi.stubEnv('HOME', dir);
+        delete process.env.AGENT_RELAY_PROBE;
+        vi.resetModules();
+        const { runCli: freshRunCli } = await import('../bootstrap.js');
+      expect(process.env.AGENT_RELAY_PROBE).toBe(other);
+        await freshRunCli(['node', 'agent-relay', '--', 'share', '--help']);
+        expect(JSON.parse(fs.readFileSync(output, 'utf8'))).toEqual(['share', '--help']);
+        expect(fs.existsSync(path.join(dir, 'other-ran'))).toBe(false);
+      } finally {
+        process.chdir(cwd);
+        process.exitCode = previousExit;
+        vi.unstubAllEnvs();
+        if (previous === undefined) delete process.env.AGENT_RELAY_PROBE;
+        else process.env.AGENT_RELAY_PROBE = previous;
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
     }
-  });
+  );
 
   it('passes arguments and the same environment to both children', async () => {
     const probe = vi.fn().mockReturnValue({ status: 0, signal: null });

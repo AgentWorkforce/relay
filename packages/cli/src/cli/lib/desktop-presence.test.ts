@@ -157,6 +157,16 @@ describe('findDesktopProbe', () => {
       )
     ).toBeNull();
   });
+  it('finds a Windows Path key regardless of casing', () => {
+    expect(
+      findDesktopProbe(
+        'win32',
+        home,
+        { Path: 'C:\\Tools' },
+        (candidate) => candidate === 'C:\\Tools\\agent-relay-probe.exe'
+      )
+    ).toBe('C:\\Tools\\agent-relay-probe.exe');
+  });
   it('uses PATH after installed locations', () => {
     expect(
       findDesktopProbe(

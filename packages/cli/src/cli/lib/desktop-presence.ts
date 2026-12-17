@@ -30,7 +30,11 @@ function probeOnPath(
   platform: NodeJS.Platform,
   usable: (file: string) => boolean
 ): string | null {
-  const paths = (env.PATH ?? '').split(platform === 'win32' ? ';' : ':');
+  const pathValue =
+    platform === 'win32'
+      ? (env.PATH ?? Object.entries(env).find(([key]) => key.toLowerCase() === 'path')?.[1])
+      : env.PATH;
+  const paths = (pathValue ?? '').split(platform === 'win32' ? ';' : ':');
   for (const directory of paths) {
     // Empty and relative entries include the current working directory.
     if (!absoluteForPlatform(directory, platform)) continue;

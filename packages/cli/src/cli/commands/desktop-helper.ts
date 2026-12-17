@@ -18,7 +18,7 @@ type SignalSource = Pick<NodeJS.Process, 'on' | 'off'>;
 export async function runDesktopHelper(
   name: HelperVerb,
   args: string[],
-  env: NodeJS.ProcessEnv = process.env,
+  env: NodeJS.ProcessEnv,
   find: (env: NodeJS.ProcessEnv) => string | null = (snapshot) =>
     findDesktopProbe(undefined, undefined, snapshot),
   probeSpawn: ProbeSpawn = spawnSync,
@@ -95,7 +95,7 @@ export async function runDesktopHelper(
   }
 }
 
-export function registerDesktopHelperCommands(program: Command): void {
+export function registerDesktopHelperCommands(program: Command, env: NodeJS.ProcessEnv): void {
   for (const [name, description] of [
     ['share', 'Share one session transcript'],
     ['connect', 'Use an expiring Relay Connect room'],
@@ -109,7 +109,7 @@ export function registerDesktopHelperCommands(program: Command): void {
       .passThroughOptions()
       .argument('[args...]')
       .action(async (args: string[]) => {
-        process.exitCode = await runDesktopHelper(name, args);
+        process.exitCode = await runDesktopHelper(name, args, env);
       });
   }
 }

@@ -377,7 +377,7 @@ function installExitHooks(): void {
   });
 }
 
-export function createProgram(options: { name?: string } = {}): Command {
+export function createProgram(options: { name?: string; helperEnv?: NodeJS.ProcessEnv } = {}): Command {
   const program = new Command();
 
   // Commander echoes offending tokens verbatim (`error: unknown option
@@ -437,7 +437,7 @@ export function createProgram(options: { name?: string } = {}): Command {
   // command tree; nothing about those commands is reimplemented here. Loading
   // is lazy, so this costs an unrelated invocation nothing.
   registerProductSurfaceCommands(program);
-  registerDesktopHelperCommands(program);
+  registerDesktopHelperCommands(program, options.helperEnv ?? desktopHelperEnv);
 
   program
     .command('mcp')
@@ -517,7 +517,7 @@ export async function runCli(
       ? argv[3]
       : undefined;
   if (helperVerb) {
-    const program = createProgram({ name: resolveProgramName(argv) });
+    const program = createProgram({ name: resolveProgramName(argv), helperEnv });
     const helperArgs = argv[2] === 'help' ? ['--help'] : argv.slice(3);
     process.exitCode = await runDesktopHelper(helperVerb, helperArgs, helperEnv);
     return program;
@@ -536,7 +536,7 @@ export async function runCli(
     });
   }
 
-  const program = createProgram({ name: resolveProgramName(argv) });
+  const program = createProgram({ name: resolveProgramName(argv), helperEnv });
   installTelemetryHooks(program);
   installExitHooks();
 
