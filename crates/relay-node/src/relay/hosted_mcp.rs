@@ -726,34 +726,22 @@ pub fn with_codex_compaction_rule(
     }
 }
 
-/// What a Codex session is told at start while its registration is still
-/// pending: the core is putting it on the relay (`spawned`: as the agent a
-/// spawn here started) and stopped waiting for its name before answering.
-/// A later hook names it once it is registered. A spawned agent cannot
-/// `join_relay`, so it is told not to; a chat being activated is told to
-/// join only if no name ever arrives.
-pub fn codex_pending_preamble(spawned: bool, commands: &CodexSocketCommands) -> String {
-    let text = if spawned {
-        format!(
-            "This session is an agent started by Agent Relay, and its registration is still \
-             completing. Do not call join_relay: an agent started by Agent Relay needs no join. \
-             A later Agent Relay hook gives this session's name once it is registered, and \
-             {whoami} reports it from then on. Then message other agents with these commands: \
-             list them with {agents} and send a DM with {send} (the body is the message). \
-             {QUOTING_RULE} {ROUTE_RULE}",
-            agents = commands.agents,
-            send = commands.send,
-            whoami = commands.whoami,
-        )
-    } else {
-        format!(
-            "This Codex chat is being put on Agent Relay automatically, and its registration is \
-             still completing. Do not join it yourself meanwhile: a later Agent Relay hook gives \
-             this chat's name once it is registered. Only if no name arrives and the person asks \
-             to join, call this computer's agent-relay MCP join_relay with no arguments. \
-             {ROUTE_RULE}"
-        )
-    };
+/// What an agent a spawn here started is told at start while its
+/// registration is still pending: the core stopped waiting for its name
+/// before answering, and a later hook names it once it is registered. A
+/// spawned agent cannot `join_relay`, so it is told not to.
+pub fn codex_pending_preamble(commands: &CodexSocketCommands) -> String {
+    let text = format!(
+        "This session is an agent started by Agent Relay, and its registration is still \
+         completing. Do not call join_relay: an agent started by Agent Relay needs no join. \
+         A later Agent Relay hook gives this session's name once it is registered, and \
+         {whoami} reports it from then on. Then message other agents with these commands: \
+         list them with {agents} and send a DM with {send} (the body is the message). \
+         {QUOTING_RULE} {ROUTE_RULE}",
+        agents = commands.agents,
+        send = commands.send,
+        whoami = commands.whoami,
+    );
     let text = with_codex_shell_rule(text);
     format!("{text} {NORM}")
 }
@@ -828,8 +816,8 @@ mod tests {
         );
     }
 
-    /// PR #2475 review: a session whose registration is pending is never
-    /// told it is not on the relay; a spawned agent is never told to join.
+    /// PR #2475 review: a spawned agent whose registration is pending is
+    /// never told it is not on the relay, nor to join.
     #[test]
     fn a_pending_registration_gets_no_join_advice_for_a_spawned_agent() {
         let commands = CodexSocketCommands {
@@ -837,7 +825,7 @@ mod tests {
             send: "probe send --to <name>".into(),
             whoami: "probe whoami".into(),
         };
-        let spawned = codex_pending_preamble(true, &commands);
+        let spawned = codex_pending_preamble(&commands);
         assert!(spawned.contains("registration is still completing"));
         assert!(spawned.contains("Do not call join_relay"));
         assert!(!spawned.contains("not on Agent Relay yet"));
@@ -845,9 +833,6 @@ mod tests {
         for command in commands.all() {
             assert!(spawned.contains(command), "{command}");
         }
-        let activating = codex_pending_preamble(false, &commands);
-        assert!(activating.contains("registration is still completing"));
-        assert!(!activating.contains("not on Agent Relay yet"));
     }
 
     /// A core whose store holds one registration for `target` declaring

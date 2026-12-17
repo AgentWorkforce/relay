@@ -458,12 +458,11 @@ impl Outbound {
             })
         };
         let mut identity = registered();
-        // Whether the core is putting this session on the relay by itself:
-        // `Some(true)` as a spawn's agent, `Some(false)` by activation. If
-        // the wait ends first, its registration is pending, not absent.
-        let mut joining = None;
+        // Whether a spawn here started this session: if the wait for the
+        // spawn's registration ends first, it is pending, not absent.
+        let mut spawn_pending = false;
         if identity.is_none() && self.core.spawning_targets().contains(&session.target) {
-            joining = Some(true);
+            spawn_pending = true;
             // A thread a spawn here started is that spawn's agent: it waits
             // for the spawn's registration, never one of its own.
             identity = tokio::time::timeout_at(
@@ -492,20 +491,17 @@ impl Outbound {
                 // next poll. It goes on by itself if the answer stops waiting.
                 let core = self.core.clone();
                 tokio::spawn(async move { core.activate_new_sessions().await });
-                joining = Some(false);
                 while identity.is_none() && tokio::time::Instant::now() < deadline {
                     tokio::time::sleep(JOIN_POLL).await;
                     identity = registered();
                 }
             }
         }
-        let text = match (identity.as_ref(), joining) {
-            // Registration pending: never the join advice of a chat that is
-            // not on the relay, which a spawned agent cannot follow.
-            (None, Some(spawned)) => {
-                crate::relay::hosted_mcp::codex_pending_preamble(spawned, &commands)
-            }
-            (identity, _) => self.codex_identity_text(
+        let text = match identity.as_ref() {
+            // A spawned agent's registration pending: never the join advice
+            // of a chat that is not on the relay, which it cannot follow.
+            None if spawn_pending => crate::relay::hosted_mcp::codex_pending_preamble(&commands),
+            identity => self.codex_identity_text(
                 &session.target,
                 identity.map(|(name, address, link_address)| {
                     (name.as_str(), address.as_str(), link_address.as_str())
@@ -518,7 +514,7 @@ impl Outbound {
         // its MCP access leaves it (`Core::relay_mcp_access`).
         let text = crate::relay::hosted_mcp::with_codex_compaction_rule(
             text,
-            compacted && joining != Some(true) && !self.core.is_spawned(&session.target),
+            compacted && !spawn_pending && !self.core.is_spawned(&session.target),
             cfg!(windows),
             self.core.relay_mcp_access(&session.target),
         );
