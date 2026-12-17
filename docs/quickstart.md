@@ -99,10 +99,12 @@ same way `npx skills add` does:
 | Devin       | `devin mcp add`                                 | `.devin/mcp_config.json` | `~/.config/devin/mcp_config.json`  |
 | Cursor      | config file                                     | `.cursor/mcp.json`       | `~/.cursor/mcp.json`               |
 
-Project files name the server portably, since teammates share them:
-`agent-relay mcp` when `agent-relay` is on your PATH, otherwise
-`npx -y agent-relay@<version> mcp`. Global configs use the installed launcher's
-path. A temporary `npx` copy of the CLI is never written.
+When a lasting Relay launcher is on PATH, project files can use `agent-relay mcp`.
+Otherwise, init installs the exact CLI version under Relay's own folder and
+records absolute Node.js and CLI paths. Those paths belong to this machine:
+run `relay init` on every machine that uses a shared project file. Re-running
+init repairs the entry if Node.js has moved. Older saved `npx` entries that
+init owns are replaced; entries it did not add are left in place with a warning.
 
 Claude Code asks you to approve a project `.mcp.json` server the first time it
 opens the folder. Pi reads `.pi/mcp.json` only once you trust the project, which
@@ -183,6 +185,9 @@ first one:
 ```bash
 npx -y agent-relay@next init --url https://armadillo.agentrelay.com --key '<key>'
 ```
+
+Run this first command from a new empty folder or a project you trust. `npx`
+can use packages and npm settings from the current project before Relay starts.
 
 With Relay installed, `relay init --url https://armadillo.agentrelay.com --key
 '<key>'` does the same. In Windows Command Prompt, leave out the quotes around

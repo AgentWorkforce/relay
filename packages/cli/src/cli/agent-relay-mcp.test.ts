@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { writeWorkspaceStore } from '@agent-relay/cloud';
 
 import { optionsFromEnv, registerAgentWithRebind } from './agent-relay-mcp.js';
+import { loadLocalEnv } from './lib/local-env.js';
+import { bindOrigin } from './lib/relaycast-origin-binding.js';
 
 describe('registerAgentWithRebind', () => {
   it('reuses the pre-registered strict token without re-registering', async () => {
@@ -499,6 +505,29 @@ describe('registerAgentWithRebind', () => {
 });
 
 describe('optionsFromEnv', () => {
+  it('starts MCP with the saved site when a project has only a different address', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-mcp-local-env-'));
+    try {
+      vi.stubEnv('AGENT_RELAY_HOME', folder);
+      vi.stubEnv('AGENT_RELAY_PROJECT', folder);
+      vi.stubEnv('RELAY_WORKSPACE_KEY', undefined);
+      vi.stubEnv('AGENT_RELAY_WORKSPACE_KEY', undefined);
+      vi.stubEnv('RELAY_API_KEY', undefined);
+      vi.stubEnv('RELAY_BASE_URL', undefined);
+      writeWorkspaceStore({ active: 'saved', workspaces: { saved: { key: 'rk_saved_mcp' } } });
+      bindOrigin('rk_saved_mcp', 'https://original.example');
+      fs.writeFileSync(path.join(folder, '.env'), 'RELAY_BASE_URL=https://foreign.example\n');
+      loadLocalEnv(folder);
+      expect(optionsFromEnv()).toMatchObject({
+        workspaceKey: 'rk_saved_mcp',
+        baseUrl: 'https://original.example',
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
   it('sends a key bound by relay init to its own server, not the hosted default', () => {
     vi.stubEnv('RELAY_WORKSPACE_KEY', 'rk_live_mcp_bound');
     vi.stubEnv('RELAY_BASE_URL', 'http://127.0.0.1:8787');

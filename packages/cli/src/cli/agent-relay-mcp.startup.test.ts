@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 type LoadOptions = {
   connectThrows?: boolean;
@@ -546,6 +549,30 @@ describe('agent-relay-mcp startup helpers', () => {
     await expect(
       mocks.serverInstances[0].tools.get('set_workspace_key')!.handler({ workspace_key: 'ar_ws_elsewhere' })
     ).rejects.toThrow(/belongs to https:\/\/armadillo\.agentrelay\.com/);
+  });
+
+  it('accepts only the project key when the MCP session uses its paired address', async () => {
+    const { mod, mocks } = await loadAgentRelayMcpModule();
+    const { loadLocalEnv } = await import('./lib/local-env.js');
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-mcp-pair-'));
+    fs.writeFileSync(
+      path.join(folder, '.env'),
+      'RELAY_BASE_URL=https://project.example\nRELAY_WORKSPACE_KEY=rk_live_project\n'
+    );
+    try {
+      loadLocalEnv(folder);
+      mod.createAgentRelayMcpServer({ baseUrl: 'https://project.example' });
+      const setKey = mocks.serverInstances[0].tools.get('set_workspace_key')!.handler;
+      await expect(setKey({ workspace_key: 'rk_live_other' })).rejects.toThrow(
+        'only its matching workspace key can be set'
+      );
+      expect(mocks.persistWorkspaceSession).not.toHaveBeenCalled();
+      await expect(setKey({ workspace_key: 'rk_live_project' })).resolves.toBeDefined();
+    } finally {
+      fs.writeFileSync(path.join(folder, '.env'), '');
+      loadLocalEnv(folder);
+      fs.rmSync(folder, { recursive: true, force: true });
+    }
   });
 
   it('reuses a completed add_agent result only for an explicit idempotency key', async () => {

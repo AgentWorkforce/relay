@@ -18,7 +18,7 @@ import {
 import { withAgentRegistrationDeadline, withDeadline } from '../lib/agent-registration.js';
 import { isAgentAlreadyExists, takeOverAgent, type AgentTokenGrant } from '../lib/agent-takeover.js';
 import { saveAgentToken } from '../lib/agent-token-store.js';
-import { guardCredentialOrigin } from '../lib/relaycast-origin-binding.js';
+import { acceptDerivedDestination } from '../lib/relaycast-origin-binding.js';
 import { resolveWorkspaceTransport } from '../lib/sdk-client.js';
 import { attributableReleaseReason } from '../lib/release-reason.js';
 import { describeError } from '../lib/describe-error.js';
@@ -46,7 +46,7 @@ function rememberToken(
     const { workspaceKey, baseUrl } = resolveWorkspaceTransport(sdkOptionsFromOpts(opts));
     saveAgentToken(workspaceKey, baseUrl, name, token);
     // The token belongs to the same server as the key that minted it.
-    if (baseUrl) guardCredentialOrigin(token, baseUrl);
+    if (baseUrl) acceptDerivedDestination(token, baseUrl);
     deps.error(`Saved the token for "${name}". Act as this agent with --as ${name}.`);
   } catch (error) {
     // The token is still printed; only the convenience of --as is lost.

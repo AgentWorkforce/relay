@@ -3,9 +3,15 @@ import { pbkdf2Sync } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
-import { ARMADILLO_RELAYCAST_ORIGIN, CANONICAL_RELAYCAST_ORIGIN } from '@agent-relay/cloud';
+import {
+  ARMADILLO_RELAYCAST_ORIGIN,
+  CANONICAL_RELAYCAST_ORIGIN,
+  readWorkspaceStore,
+} from '@agent-relay/cloud';
+import { resolveWorkspaceSelection } from '@agent-relay/cloud/workspace-key';
 
 import { withFileLock, writeFileAtomically } from './locked-json-file.js';
+import { localEnvCredentialMatches, localEnvValue, warnIgnoredLocalAddress } from './local-env.js';
 
 /**
  * Binds each Relaycast credential (workspace key or agent token) to the server
@@ -51,6 +57,16 @@ function isHostedOrigin(origin: string): boolean {
  */
 function isBindableOrigin(origin: string): boolean {
   return !isHostedOrigin(origin) || new URL(origin).origin === DEFAULT_HOSTED_ORIGIN;
+}
+
+function isSavedWorkspaceCredential(credential: string, env: NodeJS.ProcessEnv): boolean {
+  const withoutLocalKeys = { ...env };
+  for (const name of ['RELAY_WORKSPACE_KEY', 'AGENT_RELAY_WORKSPACE_KEY', 'RELAY_API_KEY']) {
+    if (localEnvValue(name, env) !== undefined) delete withoutLocalKeys[name];
+  }
+  const selected = resolveWorkspaceSelection({ env: withoutLocalKeys });
+  if (selected?.key === credential || selected?.relaycastApiKey === credential) return true;
+  return Object.values(readWorkspaceStore(env).workspaces).some((workspace) => workspace.key === credential);
 }
 
 /**
@@ -270,6 +286,21 @@ export function guardCredentialOrigin(
   requestedBaseUrl: string | undefined,
   env: NodeJS.ProcessEnv = process.env
 ): string | undefined {
+  if (
+    localEnvValue('RELAY_BASE_URL', env) !== undefined &&
+    requestedBaseUrl?.trim() === localEnvValue('RELAY_BASE_URL', env)?.trim()
+  ) {
+    if (!localEnvCredentialMatches('RELAY_BASE_URL', credential, env)) return boundOrigin(credential, env);
+    const existing = boundOrigin(credential, env);
+    if (!existing && isSavedWorkspaceCredential(credential, env)) {
+      warnIgnoredLocalAddress('RELAY_BASE_URL', env);
+      return undefined;
+    }
+    if (existing && existing !== configuredBaseUrl(requestedBaseUrl, BASE_URL_LABEL)) {
+      warnIgnoredLocalAddress('RELAY_BASE_URL', env);
+      return existing;
+    }
+  }
   const requested = configuredBaseUrl(requestedBaseUrl, BASE_URL_LABEL);
   if (requested) {
     if (isBindableOrigin(requested)) bindOrigin(credential, requested, env);

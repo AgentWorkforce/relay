@@ -36,6 +36,7 @@ import {
 import { z } from 'zod';
 import { declaredWorkforceMetadata } from './lib/registration-metadata.js';
 import { isBundledBunEntrypointPath } from './lib/agent-relay-mcp-command.js';
+import { localEnvCredentialMatches, localEnvPair } from './lib/local-env.js';
 import {
   boundOrigin,
   guardCredentialOrigin,
@@ -492,9 +493,11 @@ type RegisterAgentWithRebindArgs = {
 
 /** Return env var value, or undefined if missing / an unresolved ${...} template. */
 function resolveEnv(key: string): string | undefined {
-  const value = process.env[key]?.trim();
-  if (!value || isUnresolvedEnvTemplate(value)) return undefined;
-  return value;
+  const pair = localEnvPair('RELAY_BASE_URL');
+  const value = (key === 'RELAY_BASE_URL' ? pair?.address : pair?.credentials[key]) ?? process.env[key];
+  const trimmed = value?.trim();
+  if (!trimmed || isUnresolvedEnvTemplate(trimmed)) return undefined;
+  return trimmed;
 }
 
 /** Return whether an environment value is an unresolved `${...}` placeholder. */
@@ -1154,6 +1157,11 @@ function registerAgentRelayTools(
       }
       if (!key.startsWith('rk_live_') && !key.startsWith('ar_ws_')) {
         throw new Error('Workspace key must start with "rk_live_" or "ar_ws_"');
+      }
+      if (!localEnvCredentialMatches('RELAY_BASE_URL', key)) {
+        throw new Error(
+          'This session uses a project .env connection; only its matching workspace key can be set.'
+        );
       }
       // This server's clients keep the URL it started with, so a key that
       // belongs elsewhere is refused rather than sent to the wrong server.

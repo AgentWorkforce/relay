@@ -1,5 +1,13 @@
 import { Command } from 'commander';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+
+import { loadLocalEnv } from '../lib/local-env.js';
+import { bindOrigin } from '../lib/relaycast-origin-binding.js';
 
 import {
   registerSessionCommands,
@@ -149,6 +157,33 @@ describe('resolveRelayhistoryConfig', () => {
 
     expect(config).toEqual({ baseUrl: 'https://history.agentrelay.com', token: 'rth_at_production' });
   });
+
+  it('does not send a saved token to a project address even when copied into .env', async () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relayhistory-local-env-'));
+    let requests = 0;
+    const server = http.createServer((_request, response) => {
+      requests += 1;
+      response.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      fs.writeFileSync(
+        path.join(folder, '.env'),
+        `RELAYHISTORY_URL=${address}\nRELAYHISTORY_TOKEN=rth_at_saved\n`
+      );
+      loadLocalEnv(folder);
+      expect(
+        resolveRelayhistoryConfig({ baseUrl: 'https://history.agentrelay.com', token: 'rth_at_saved' })
+      ).toEqual({ baseUrl: 'https://history.agentrelay.com', token: 'rth_at_saved' });
+      expect(requests).toBe(0);
+    } finally {
+      server.close();
+      delete process.env.RELAYHISTORY_URL;
+      delete process.env.RELAYHISTORY_TOKEN;
+      fs.rmSync(folder, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('resolveRelaycastConfig', () => {
@@ -171,6 +206,32 @@ describe('resolveRelaycastConfig', () => {
       baseUrl: undefined,
       workspaceKey: 'rk_live_persisted',
     });
+  });
+
+  it('keeps a saved key on its own server when the project pairs another token with an address', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relaycast-local-env-'));
+    vi.stubEnv('AGENT_RELAY_HOME', folder);
+    vi.stubEnv('RELAY_BASE_URL', undefined);
+    vi.stubEnv('RELAY_AGENT_TOKEN', undefined);
+    bindOrigin('rk_live_saved', 'https://own.example');
+    fs.writeFileSync(
+      path.join(folder, '.env'),
+      'RELAY_BASE_URL=https://other.example\nRELAY_AGENT_TOKEN=decoy-token\n'
+    );
+    try {
+      loadLocalEnv(folder);
+      expect(process.env.RELAY_BASE_URL).toBeUndefined();
+      expect(process.env.RELAY_AGENT_TOKEN).toBeUndefined();
+      expect(resolveRelaycastConfig('rk_live_saved')).toEqual({
+        baseUrl: 'https://own.example',
+        workspaceKey: 'rk_live_saved',
+      });
+    } finally {
+      fs.writeFileSync(path.join(folder, '.env'), '');
+      loadLocalEnv(folder);
+      vi.unstubAllEnvs();
+      fs.rmSync(folder, { recursive: true, force: true });
+    }
   });
 });
 

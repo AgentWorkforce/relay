@@ -14,7 +14,12 @@ import { readWorkspaceStore, writeWorkspaceStore } from '../lib/workspace-store.
 import { readProjectWorkspaceKey } from '../lib/project-workspace-key.js';
 import { registerAgentCommands } from './agent.js';
 import { DownloadHttpError, engineAssetName } from '../lib/relaycast-engine-install.js';
-import { LOCAL_ENGINE_VERSION, registerInitCommand, type InitCommandDependencies } from './init.js';
+import {
+  LOCAL_ENGINE_VERSION,
+  registerInitCommand,
+  withInitDefaults,
+  type InitCommandDependencies,
+} from './init.js';
 import type { CoreClient } from '../lib/relay-node.js';
 import {
   RELAY_SKILL_NAME,
@@ -617,6 +622,40 @@ function scriptedPrompter(answers: unknown[]) {
 const mcpJson = () => JSON.parse(fs.readFileSync(path.join(project, '.mcp.json'), 'utf8'));
 
 describe('relay init agent tools (non-interactive)', () => {
+  it.each([
+    'bunx agent-relay mcp',
+    'npm exec agent-relay -- mcp',
+    'npm x agent-relay -- mcp',
+    'pnpm dlx agent-relay mcp',
+    'yarn dlx agent-relay mcp',
+    'cmd /c bunx agent-relay mcp',
+    'cmd /c npm exec agent-relay -- mcp',
+  ])('refuses a saved temporary MCP launcher before setup: %s', (override) => {
+    const deps = withInitDefaults({ cliVersion: TEST_CLI_VERSION });
+    const ctx = { projectRoot: project, home: toolHome, env: { AGENT_RELAY_MCP_COMMAND: override } };
+    expect(() => deps.resolveLaunch(ctx, 'project')).toThrow('saved temporary package command');
+  });
+
+  it('resolves MCP before creating or joining a workspace', async () => {
+    const resolveLaunch = vi.fn(() => {
+      throw new Error('install unavailable');
+    });
+    const { run, deps, createWorkspace } = setup({ resolveLaunch });
+    await expect(run('--delivery', 'mcp', '--tools', 'claude')).rejects.toEqual(new ExitSignal(1));
+    expect(resolveLaunch).toHaveBeenCalledOnce();
+    expect(createWorkspace).not.toHaveBeenCalled();
+    expect(deps.startEngine).not.toHaveBeenCalled();
+  });
+  it('resolves the possible MCP fallback before default setup changes the workspace', async () => {
+    const resolveLaunch = vi.fn(() => {
+      throw new Error('install unavailable');
+    });
+    const { run, deps, createWorkspace } = setup({ resolveLaunch });
+    await expect(run('--tools', 'claude')).rejects.toEqual(new ExitSignal(1));
+    expect(resolveLaunch).toHaveBeenCalledOnce();
+    expect(createWorkspace).not.toHaveBeenCalled();
+    expect(deps.startEngine).not.toHaveBeenCalled();
+  });
   // The default asks nothing, even in a terminal: this machine, every
   // installed tool, global scope, then what it chose and how to change it.
   it('asks nothing by default, even in a terminal, and says what it chose', async () => {
@@ -843,6 +882,23 @@ describe('relay init --uninstall', () => {
 });
 
 describe('relay init guided flow', () => {
+  it('prepares the possible MCP fallback before injection succeeds', async () => {
+    const script = scriptedPrompter(['local', true]);
+    const resolveLaunch = vi.fn(() => ({
+      command: '/opt/relay/bin/agent-relay',
+      args: ['mcp'],
+      reason: 'test',
+    }));
+    const core = fakeCore({ running: true });
+    const { run } = setup({
+      ...core.deps,
+      isInteractive: () => true,
+      prompter: () => script.prompter,
+      resolveLaunch,
+    });
+    await run('--interactive', '--delivery', 'inject', '--tools', 'claude');
+    expect(resolveLaunch).toHaveBeenCalledOnce();
+  });
   it('asks where agents talk, which tools, and the scope, then installs and names the next step', async () => {
     fs.mkdirSync(path.join(toolHome, '.claude'));
     fs.mkdirSync(path.join(toolHome, '.pi', 'agent'), { recursive: true });

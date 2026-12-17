@@ -7,9 +7,11 @@ import { maskSecret } from '../lib/redact.js';
 import { desktopPresent } from '../lib/desktop-presence.js';
 import { printJson, runSdk, withSdkDefaults, type SdkCommandDeps } from '../lib/sdk-command.js';
 import { readWorkspaceStore, setWorkspaceKey } from '../lib/workspace-store.js';
+import { localEnvCredentialMatches, localEnvValue, warnIgnoredLocalAddress } from '../lib/local-env.js';
 import {
   assertOriginBindingsWritable,
   configuredBaseUrl,
+  bindOrigin,
   boundOrigin,
   DEFAULT_HOSTED_ORIGIN,
   guardCredentialOrigin,
@@ -48,8 +50,13 @@ function reportClearedEnrollment(
  * do not know where the key belongs and leave it unbound.
  */
 function bindKeyToConfiguredServer(key: string): void {
-  if (process.env.RELAY_BASE_URL !== undefined) {
-    guardCredentialOrigin(key, process.env.RELAY_BASE_URL);
+  const projectAddress = localEnvValue('RELAY_BASE_URL');
+  if (projectAddress && !localEnvCredentialMatches('RELAY_BASE_URL', key)) {
+    throw new Error('This project .env connection accepts only its matching workspace key.');
+  }
+  const configured = projectAddress ?? process.env.RELAY_BASE_URL;
+  if (configured !== undefined) {
+    guardCredentialOrigin(key, configured);
   }
 }
 
@@ -59,14 +66,16 @@ function bindKeyToConfiguredServer(key: string): void {
  * `--key` alone joins. A bound key is never pointed anywhere else.
  */
 function joinServerFlag(key: string): string {
-  const configured = process.env.RELAY_BASE_URL?.trim() || boundOrigin(key);
-  if (!configured) return '';
+  const configured = (localEnvValue('RELAY_BASE_URL') ?? process.env.RELAY_BASE_URL)?.trim();
+  const selected = configured ? guardCredentialOrigin(key, configured) : boundOrigin(key);
+  const baseUrl = selected?.trim();
+  if (!baseUrl) return '';
   try {
-    if (new URL(configured).origin === UNBOUND_CREDENTIAL_ORIGIN) return '';
+    if (new URL(baseUrl).origin === UNBOUND_CREDENTIAL_ORIGIN) return '';
   } catch {
     // Not a URL: shown as given, for the person to correct.
   }
-  return `--url ${shellWord(configured)} `;
+  return `--url ${shellWord(baseUrl)} `;
 }
 
 function parsePositiveInteger(value: string): number {
@@ -142,7 +151,11 @@ export function registerWorkspaceCommands(
     .action(async (name: string, o: Record<string, unknown>) => {
       await runSdk(deps, async () => {
         const workspaceName = validateWorkspaceSessionName(name);
-        const explicitBaseUrl = (o.baseUrl as string | undefined) ?? process.env.RELAY_BASE_URL?.trim();
+        const localAddress = localEnvValue('RELAY_BASE_URL');
+        if (localAddress && o.baseUrl === undefined) warnIgnoredLocalAddress('RELAY_BASE_URL');
+        const explicitBaseUrl =
+          (o.baseUrl as string | undefined) ??
+          (localAddress ? undefined : process.env.RELAY_BASE_URL?.trim());
         const desktop = !explicitBaseUrl && (await (overrides.desktopPresent ?? desktopPresent)());
         const requestedBaseUrl =
           explicitBaseUrl || (desktop ? UNBOUND_CREDENTIAL_ORIGIN : DEFAULT_HOSTED_ORIGIN);
@@ -161,7 +174,8 @@ export function registerWorkspaceCommands(
         const relay = await deps.createWorkspace(workspaceName, requestedBaseUrl?.trim());
         if (relay.workspaceKey && baseUrl) {
           // The server that minted this key is the only one it may be sent to.
-          guardCredentialOrigin(relay.workspaceKey, baseUrl);
+          if (o.baseUrl !== undefined) bindOrigin(relay.workspaceKey, baseUrl);
+          else guardCredentialOrigin(relay.workspaceKey, baseUrl);
         }
         const previousActive = readWorkspaceStore().active;
         const persisted = relay.workspaceKey

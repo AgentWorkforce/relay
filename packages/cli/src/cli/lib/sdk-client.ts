@@ -16,6 +16,7 @@ import {
 } from '@agent-relay/cloud/workspace-key';
 
 import { savedAgentToken } from './agent-token-store.js';
+import { localEnvPair } from './local-env.js';
 import {
   acceptDerivedDestination,
   configuredOrigin,
@@ -61,9 +62,10 @@ export type WorkspaceTransport = {
 export function resolveWorkspaceSelection(options: SdkClientOptions = {}): WorkspaceSelection | undefined {
   const explicitProject = trimOrUndefined(env(options).AGENT_RELAY_PROJECT);
   const projectRoot = explicitProject ? path.resolve(explicitProject) : options.projectRoot;
+  const pair = localEnvPair('RELAY_BASE_URL', env(options));
   return resolveCloudWorkspaceSelection({
     workspaceKey: options.workspaceKey,
-    env: env(options),
+    env: pair ? { ...env(options), ...pair.credentials } : env(options),
     ...(projectRoot ? { projectRoot } : {}),
   });
 }
@@ -107,7 +109,11 @@ export function resolveBaseUrl(options: SdkClientOptions = {}): string | undefin
 /** The URL the caller asked for, untrimmed, so a set-but-empty value is visible. */
 function requestedBaseUrl(options: SdkClientOptions): string | undefined {
   if (options.baseUrl !== undefined) return options.baseUrl;
-  return trimOrUndefined(options.fallbackBaseUrl) ?? env(options).RELAY_BASE_URL;
+  return (
+    trimOrUndefined(options.fallbackBaseUrl) ??
+    localEnvPair('RELAY_BASE_URL', env(options))?.address ??
+    env(options).RELAY_BASE_URL
+  );
 }
 
 function selectionCredential(selection: WorkspaceSelection): string {
@@ -119,7 +125,7 @@ function hasConfiguredBaseUrl(options: SdkClientOptions): boolean {
   return Boolean(
     trimOrUndefined(options.baseUrl) ??
     trimOrUndefined(options.fallbackBaseUrl) ??
-    trimOrUndefined(env(options).RELAY_BASE_URL)
+    trimOrUndefined(localEnvPair('RELAY_BASE_URL', env(options))?.address ?? env(options).RELAY_BASE_URL)
   );
 }
 
@@ -180,7 +186,9 @@ function resolveBaseUrlForSelection(
 ): string | undefined {
   const persisted = validatePersistedRelaycastBaseUrl(selection);
   const explicit = trimOrUndefined(options.baseUrl);
-  const fallback = trimOrUndefined(options.fallbackBaseUrl) ?? trimOrUndefined(env(options).RELAY_BASE_URL);
+  const fallback =
+    trimOrUndefined(options.fallbackBaseUrl) ??
+    trimOrUndefined(localEnvPair('RELAY_BASE_URL', env(options))?.address ?? env(options).RELAY_BASE_URL);
   const requested = explicit ?? fallback;
   // Precedence is explicit --base-url (validated against a persisted route),
   // then the persisted route, fallbackBaseUrl, and finally RELAY_BASE_URL.
@@ -330,7 +338,10 @@ export function resolveAgentToken(options: SdkClientOptions = {}): string | unde
     }
     return saved;
   }
-  return trimOrUndefined(env(options).RELAY_AGENT_TOKEN);
+  return trimOrUndefined(
+    env(options).RELAY_AGENT_TOKEN ??
+      localEnvPair('RELAY_BASE_URL', env(options))?.credentials.RELAY_AGENT_TOKEN
+  );
 }
 
 /** Workspace-scoped client (no agent token). */
