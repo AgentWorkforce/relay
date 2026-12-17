@@ -50,6 +50,12 @@ function trimOrUndefined(value: string | undefined): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
+/** Ignore unresolved launch templates without accepting them as URLs or keys. */
+function launchValue(value: string | undefined): string | undefined {
+  const trimmed = trimOrUndefined(value);
+  return trimmed && !/^\$\{[^}]+\}$/.test(trimmed) ? trimmed : undefined;
+}
+
 /** Where a resolved workspace key came from, in precedence order. */
 export type { WorkspaceKeySource };
 export type { WorkspaceSelection };
@@ -64,9 +70,13 @@ export type WorkspaceTransport = {
 export function resolveWorkspaceSelection(options: SdkClientOptions = {}): WorkspaceSelection | undefined {
   const explicitProject = trimOrUndefined(env(options).AGENT_RELAY_PROJECT);
   const projectRoot = explicitProject ? path.resolve(explicitProject) : options.projectRoot;
+  const launchEnv = { ...env(options) };
+  for (const name of ['RELAY_WORKSPACE_KEY', 'AGENT_RELAY_WORKSPACE_KEY', 'RELAY_API_KEY']) {
+    if (launchEnv[name] && !launchValue(launchEnv[name])) delete launchEnv[name];
+  }
   return resolveCloudWorkspaceSelection({
     workspaceKey: options.workspaceKey,
-    env: { ...localEnvCredentials('RELAY_BASE_URL', env(options)), ...env(options) },
+    env: { ...localEnvCredentials('RELAY_BASE_URL', env(options)), ...launchEnv },
     ...(projectRoot ? { projectRoot } : {}),
   });
 }
@@ -109,11 +119,11 @@ export function resolveBaseUrl(options: SdkClientOptions = {}): string | undefin
 
 /** The URL the caller asked for, untrimmed, so a set-but-empty value is visible. */
 function requestedBaseUrl(options: SdkClientOptions): string | undefined {
-  if (options.baseUrl !== undefined) return options.baseUrl;
   return (
+    trimOrUndefined(options.baseUrl) ??
     trimOrUndefined(options.fallbackBaseUrl) ??
     localEnvPair('RELAY_BASE_URL', env(options))?.address ??
-    env(options).RELAY_BASE_URL
+    launchValue(env(options).RELAY_BASE_URL)
   );
 }
 
@@ -126,7 +136,8 @@ function hasConfiguredBaseUrl(options: SdkClientOptions): boolean {
   return Boolean(
     trimOrUndefined(options.baseUrl) ??
     trimOrUndefined(options.fallbackBaseUrl) ??
-    trimOrUndefined(localEnvPair('RELAY_BASE_URL', env(options))?.address ?? env(options).RELAY_BASE_URL)
+    trimOrUndefined(localEnvPair('RELAY_BASE_URL', env(options))?.address) ??
+    launchValue(env(options).RELAY_BASE_URL)
   );
 }
 
@@ -172,9 +183,9 @@ function guardedBaseUrl(
     credential,
     requested,
     env(options),
-    options.baseUrl !== undefined || options.fallbackBaseUrl !== undefined
+    trimOrUndefined(options.baseUrl) || trimOrUndefined(options.fallbackBaseUrl)
       ? 'explicit'
-      : localEnvPair('RELAY_BASE_URL', env(options))
+      : trimOrUndefined(localEnvPair('RELAY_BASE_URL', env(options))?.address) === requested
         ? 'project'
         : 'explicit'
   );
@@ -202,7 +213,8 @@ function resolveBaseUrlForSelection(
   const explicit = trimOrUndefined(options.baseUrl);
   const fallback =
     trimOrUndefined(options.fallbackBaseUrl) ??
-    trimOrUndefined(localEnvPair('RELAY_BASE_URL', env(options))?.address ?? env(options).RELAY_BASE_URL);
+    trimOrUndefined(localEnvPair('RELAY_BASE_URL', env(options))?.address) ??
+    launchValue(env(options).RELAY_BASE_URL);
   const requested = explicit ?? fallback;
   // Precedence is explicit --base-url (validated against a persisted route),
   // then the persisted route, fallbackBaseUrl, and finally RELAY_BASE_URL.
@@ -353,7 +365,8 @@ export function resolveAgentToken(options: SdkClientOptions = {}): string | unde
     return saved;
   }
   return trimOrUndefined(
-    env(options).RELAY_AGENT_TOKEN ?? localEnvCredential('RELAY_AGENT_TOKEN', 'RELAY_BASE_URL', env(options))
+    launchValue(env(options).RELAY_AGENT_TOKEN) ??
+      localEnvCredential('RELAY_AGENT_TOKEN', 'RELAY_BASE_URL', env(options))
   );
 }
 

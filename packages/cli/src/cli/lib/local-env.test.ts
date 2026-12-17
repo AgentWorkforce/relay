@@ -151,6 +151,19 @@ describe('loadLocalEnv', () => {
     expect(localEnvCredentialMatches('RELAY_BASE_URL', 'stored-key', env)).toBe(false);
   });
 
+  it('normalizes a padded project credential before storing or comparing its pair', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-local-env-'));
+    folders.push(folder);
+    fs.writeFileSync(
+      path.join(folder, '.env'),
+      'RELAY_BASE_URL=https://relay.example\nRELAY_WORKSPACE_KEY="  padded-key  "\n'
+    );
+    const env: NodeJS.ProcessEnv = {};
+    loadLocalEnv(folder, env);
+    expect(localEnvPair('RELAY_BASE_URL', env)?.credentials.RELAY_WORKSPACE_KEY).toBe('padded-key');
+    expect(localEnvCredentialMatches('RELAY_BASE_URL', '  padded-key  ', env)).toBe(true);
+  });
+
   it('ignores non-local HTTP, template keys, and more than one possible credential', () => {
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-local-env-'));
     folders.push(folder);

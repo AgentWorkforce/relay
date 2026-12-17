@@ -201,6 +201,7 @@ describe('relay init', () => {
   );
 
   it('keeps a created local key in a private recovery file if a later store write fails', async () => {
+    vi.stubEnv('AGENT_RELAY_HOME', path.join(home, 'recovery folder'));
     const write = fs.writeFileSync.bind(fs);
     const failStore = vi.spyOn(fs, 'writeFileSync').mockImplementation((file, contents, options) => {
       if (String(file).endsWith('workspaces.json')) throw new Error('store is unavailable');
@@ -210,10 +211,10 @@ describe('relay init', () => {
       const { run, errors, createWorkspace } = setup();
       await expect(run('--tools', 'none')).rejects.toEqual(new ExitSignal(1));
       expect(createWorkspace).toHaveBeenCalledTimes(1);
-      const file = /saved to (\S+\.json)/.exec(errors.join('\n'))?.[1];
+      const file = /saved to (.+\.json) \(owner-only permissions\)/.exec(errors.join('\n'))?.[1];
       expect(file).toBeDefined();
       expect(JSON.parse(fs.readFileSync(file!, 'utf8')).workspaceKey).toMatch(/^rk_live_local_/);
-      expect(fs.statSync(file!).mode & 0o777).toBe(0o600);
+      if (process.platform !== 'win32') expect(fs.statSync(file!).mode & 0o777).toBe(0o600);
       fs.rmSync(file!);
     } finally {
       failStore.mockRestore();

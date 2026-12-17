@@ -1154,11 +1154,15 @@ describe('createAgentRelayMcpServer', () => {
     expect(result.structuredContent).toEqual({
       workspaceKey: 'rk_live_created',
       workspaceName: 'Test Workspace',
+      baseUrl: 'https://relay.example.com/',
       warning:
         'Workspace created, but its session could not be persisted locally: project directory is read-only. ' +
         'Keep the returned workspace key and retry persistence before starting another session.',
     });
     expect(mocks.RelayCast.createWorkspace).toHaveBeenCalledTimes(1);
+
+    const retry = await server.tools.get('set_workspace_key')?.handler({ workspace_key: 'rk_live_created' });
+    expect(retry.structuredContent.message).toContain('persisted');
 
     await server.tools.get('register_agent')?.handler({ name: 'WorkerAfterWarning' });
     expect(mocks.relayInstances.some((instance) => instance.config.apiKey === 'rk_live_created')).toBe(true);
@@ -1183,6 +1187,9 @@ describe('createAgentRelayMcpServer', () => {
       mod.createAgentRelayMcpServer(options);
       await mocks.serverInstances[0].tools.get('create_workspace')?.handler({ name: 'Created Workspace' });
       expect(boundOrigin('rk_live_created')).toBe('https://relay.example.com');
+      await expect(
+        mocks.serverInstances[0].tools.get('set_workspace_key')?.handler({ workspace_key: 'rk_live_created' })
+      ).resolves.toBeDefined();
       await expect(
         mocks.serverInstances[0].tools.get('set_workspace_key')?.handler({ workspace_key: 'rk_live_other' })
       ).rejects.toThrow('matching workspace key');

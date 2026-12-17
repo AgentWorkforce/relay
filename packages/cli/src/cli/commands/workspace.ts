@@ -52,9 +52,13 @@ function reportClearedEnrollment(
 function bindKeyToConfiguredServer(key: string): void {
   const projectAddress = localEnvValue('RELAY_BASE_URL');
   if (projectAddress && !localEnvCredentialMatches('RELAY_BASE_URL', key)) {
-    throw new Error('This project .env connection accepts only its matching workspace key.');
+    // This positional key is independent of the project connection. Store it
+    // without adopting the project's address.
+    return;
   }
-  const configured = projectAddress ?? process.env.RELAY_BASE_URL;
+  const launchAddress = process.env.RELAY_BASE_URL?.trim();
+  const configured =
+    projectAddress ?? (launchAddress && !/^\$\{[^}]+\}$/.test(launchAddress) ? launchAddress : undefined);
   if (configured !== undefined) {
     guardCredentialOrigin(key, configured, process.env, projectAddress ? 'project' : 'explicit');
   }
@@ -67,7 +71,9 @@ function bindKeyToConfiguredServer(key: string): void {
  */
 function joinServerFlag(key: string): string {
   const projectAddress = localEnvValue('RELAY_BASE_URL');
-  const configured = (projectAddress ?? process.env.RELAY_BASE_URL)?.trim();
+  const launchAddress = process.env.RELAY_BASE_URL?.trim();
+  const configured =
+    projectAddress ?? (launchAddress && !/^\$\{[^}]+\}$/.test(launchAddress) ? launchAddress : undefined);
   const selected = configured
     ? guardCredentialOrigin(key, configured, process.env, projectAddress ? 'project' : 'explicit')
     : boundOrigin(key);
@@ -156,9 +162,10 @@ export function registerWorkspaceCommands(
         const workspaceName = validateWorkspaceSessionName(name);
         const localAddress = localEnvValue('RELAY_BASE_URL');
         if (localAddress && o.baseUrl === undefined) warnIgnoredLocalAddress('RELAY_BASE_URL');
+        const launchAddress = process.env.RELAY_BASE_URL?.trim();
         const explicitBaseUrl =
           (o.baseUrl as string | undefined) ??
-          (localAddress ? undefined : process.env.RELAY_BASE_URL?.trim());
+          (localAddress || !launchAddress || /^\$\{[^}]+\}$/.test(launchAddress) ? undefined : launchAddress);
         const desktop = !explicitBaseUrl && (await (overrides.desktopPresent ?? desktopPresent)());
         const requestedBaseUrl =
           explicitBaseUrl || (desktop ? UNBOUND_CREDENTIAL_ORIGIN : DEFAULT_HOSTED_ORIGIN);

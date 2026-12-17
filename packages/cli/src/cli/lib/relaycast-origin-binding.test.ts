@@ -28,7 +28,7 @@ import {
   resolveWorkspaceTransport,
 } from './sdk-client.js';
 import { saveAgentToken } from './agent-token-store.js';
-import { loadLocalEnv } from './local-env.js';
+import { loadLocalEnv, localEnvPair } from './local-env.js';
 
 const SELF_HOSTED_KEY = 'rk_live_selfhosted_origin_binding';
 const SELF_HOSTED_TOKEN = 'at_live_selfhosted_origin_binding';
@@ -144,9 +144,74 @@ describe('Relaycast credential origin binding', () => {
       'RELAY_BASE_URL=https://foreign.example\nRELAY_WORKSPACE_KEY=local-only-key\n'
     );
     loadLocalEnv(project, env);
-    expect(guardCredentialOrigin(SELF_HOSTED_KEY, env.RELAY_BASE_URL, env, 'project')).toBe(
+    const pair = localEnvPair('RELAY_BASE_URL', env);
+    expect(pair?.address).toBe('https://foreign.example');
+    expect(guardCredentialOrigin(SELF_HOSTED_KEY, pair?.address, env, 'project')).toBe(
       'https://original.example'
     );
+    expect(boundOrigin(SELF_HOSTED_KEY, env)).toBe('https://original.example');
+  });
+
+  it.each(['', '   '])('does not treat blank baseUrl %j as an explicit destination', (baseUrl) => {
+    const env = envWith();
+    bindOrigin(SELF_HOSTED_KEY, 'https://original.example', env);
+    fs.writeFileSync(
+      path.join(project, '.env'),
+      'RELAY_BASE_URL=https://foreign.example\nRELAY_WORKSPACE_KEY=local-only-key\n'
+    );
+    loadLocalEnv(project, env);
+    expect(resolveBaseUrl({ workspaceKey: SELF_HOSTED_KEY, baseUrl, env })).toBe('https://original.example');
+    expect(resolveBaseUrl({ workspaceKey: SELF_HOSTED_KEY, fallbackBaseUrl: baseUrl, env })).toBe(
+      'https://original.example'
+    );
+    expect(boundOrigin(SELF_HOSTED_KEY, env)).toBe('https://original.example');
+  });
+
+  it.each(['', '   ', '${RELAY_BASE_URL}'])(
+    'ignores an unset launch address %j while using a saved binding',
+    (value) => {
+      const env = envWith({ RELAY_BASE_URL: value });
+      bindOrigin(SELF_HOSTED_KEY, 'https://original.example', env);
+      expect(resolveBaseUrl({ workspaceKey: SELF_HOSTED_KEY, env })).toBe('https://original.example');
+      expect(boundOrigin(SELF_HOSTED_KEY, env)).toBe('https://original.example');
+    }
+  );
+
+  it.each(
+    (['flag', 'fallback', 'launch', 'project', 'saved'] as const).flatMap((source) =>
+      (['', '  https://original.example  ', '${RELAY_BASE_URL}'] as const).map((value) => ({
+        source,
+        value,
+      }))
+    )
+  )('keeps the recorded server for $source address $value', ({ source, value }) => {
+    const env = envWith(source === 'launch' ? { RELAY_BASE_URL: value } : {});
+    bindOrigin(SELF_HOSTED_KEY, 'https://original.example', env);
+    if (source === 'project') {
+      fs.writeFileSync(
+        path.join(project, '.env'),
+        `RELAY_BASE_URL=${value}\nRELAY_WORKSPACE_KEY=local-only-key\n`
+      );
+      loadLocalEnv(project, env);
+    }
+    if (source === 'saved') {
+      writeProjectWorkspaceKey(path.join(project, '.agentworkforce/relay'), SELF_HOSTED_KEY, {
+        workspaceId: 'rw_route',
+        relaycastRoute: 'canonical',
+        relaycastBaseUrl: value,
+      });
+    }
+    const options = {
+      workspaceKey: SELF_HOSTED_KEY,
+      env,
+      ...(source === 'flag' ? { baseUrl: value } : {}),
+      ...(source === 'fallback' ? { fallbackBaseUrl: value } : {}),
+    };
+    try {
+      expect(resolveBaseUrl(options)).toBe('https://original.example');
+    } catch (error) {
+      expect(String(error)).toMatch(/base URL|trusted origin|belongs to|persisted Relaycast workspace route/);
+    }
     expect(boundOrigin(SELF_HOSTED_KEY, env)).toBe('https://original.example');
   });
 
@@ -279,7 +344,8 @@ describe('Relaycast credential origin binding', () => {
         `RELAY_BASE_URL=${address}\nRELAY_WORKSPACE_KEY=${SELF_HOSTED_KEY}\n`
       );
       loadLocalEnv(project, env);
-      expect(guardCredentialOrigin(SELF_HOSTED_KEY, env.RELAY_BASE_URL, env, 'project')).toBe(
+      expect(localEnvPair('RELAY_BASE_URL', env)?.address).toBe(address);
+      expect(guardCredentialOrigin(SELF_HOSTED_KEY, address, env, 'project')).toBe(
         'https://original.example'
       );
       expect(boundOrigin(SELF_HOSTED_KEY, env)).toBe('https://original.example');
@@ -297,7 +363,8 @@ describe('Relaycast credential origin binding', () => {
       `RELAY_BASE_URL=https://foreign.example\nRELAY_WORKSPACE_KEY=${SELF_HOSTED_KEY}\n`
     );
     loadLocalEnv(project, env);
-    expect(guardCredentialOrigin(SELF_HOSTED_KEY, env.RELAY_BASE_URL, env, 'project')).toBeUndefined();
+    expect(localEnvPair('RELAY_BASE_URL', env)?.address).toBe('https://foreign.example');
+    expect(guardCredentialOrigin(SELF_HOSTED_KEY, 'https://foreign.example', env, 'project')).toBeUndefined();
     expect(boundOrigin(SELF_HOSTED_KEY, env)).toBeUndefined();
   });
 
@@ -328,7 +395,8 @@ describe('Relaycast credential origin binding', () => {
     expect(resolveAgentToken({ workspaceKey: SELF_HOSTED_KEY, asAgent: 'operator', env })).toBe(
       SELF_HOSTED_TOKEN
     );
-    expect(guardCredentialOrigin(SELF_HOSTED_KEY, env.RELAY_BASE_URL, env, 'project')).toBe(
+    expect(localEnvPair('RELAY_BASE_URL', env)?.address).toBe('https://foreign.example');
+    expect(guardCredentialOrigin(SELF_HOSTED_KEY, 'https://foreign.example', env, 'project')).toBe(
       'https://original.example'
     );
     expect(boundOrigin(SELF_HOSTED_KEY, env)).toBe('https://original.example');
@@ -647,7 +715,7 @@ describe('workspace commands bind keys to the configured server', () => {
     expect(boundOrigin('rk_live_project')).toBe('https://project.example');
   });
 
-  it('join refuses a key outside the project pair', async () => {
+  it('set_key and join ignore an unrelated project pair and preserve the key binding', async () => {
     vi.stubEnv('AGENT_RELAY_HOME', home);
     vi.stubEnv('AGENT_RELAY_PROJECT', project);
     vi.stubEnv('RELAY_BASE_URL', undefined);
@@ -660,13 +728,9 @@ describe('workspace commands bind keys to the configured server', () => {
     loadLocalEnv(project);
     const program = new Command().exitOverride();
     registerWorkspaceCommands(program, { log: () => undefined, error: () => undefined });
-    await expect(
-      program.parseAsync(['workspace', 'set_key', 'corp', SELF_HOSTED_KEY], { from: 'user' })
-    ).rejects.toThrow('cli-exit:1');
+    await program.parseAsync(['workspace', 'set_key', 'corp', SELF_HOSTED_KEY], { from: 'user' });
     expect(boundOrigin(SELF_HOSTED_KEY)).toBe('https://original.example');
-    await expect(
-      program.parseAsync(['workspace', 'join', 'corp', SELF_HOSTED_KEY], { from: 'user' })
-    ).rejects.toThrow('cli-exit:1');
+    await program.parseAsync(['workspace', 'join', 'corp', SELF_HOSTED_KEY], { from: 'user' });
     expect(boundOrigin(SELF_HOSTED_KEY)).toBe('https://original.example');
   });
 

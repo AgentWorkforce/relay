@@ -1073,6 +1073,7 @@ function registerAgentRelayTools(
   forcedAgentType: AgentType | undefined,
   requestReplay: McpRequestReplay
 ): void {
+  const createdWorkspaceServers = new Map<string, string>();
   // A retained spawn key belongs to the workspace and the identity it acts as.
   const spawnReplayScope = (as?: string): string => {
     const session = getSession();
@@ -1111,11 +1112,14 @@ function registerAgentRelayTools(
         return jsonContent({
           workspaceKey,
           workspaceName,
+          baseUrl: baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN,
           warning:
             `Workspace created, but its server could not be recorded locally: ${describeError(error)}. ` +
             'Keep the returned workspace key and server address; this session was not changed.',
         });
       }
+
+      createdWorkspaceServers.set(workspaceKey, new URL(baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN).origin);
 
       setSession({
         workspaceKey,
@@ -1140,6 +1144,7 @@ function registerAgentRelayTools(
       return jsonContent({
         workspaceKey,
         workspaceName,
+        ...(persistenceWarning ? { baseUrl: baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN } : {}),
         ...(persistenceWarning ? { warning: persistenceWarning } : {}),
       });
     }
@@ -1172,7 +1177,9 @@ function registerAgentRelayTools(
       if (!key.startsWith('rk_live_') && !key.startsWith('ar_ws_')) {
         throw new Error('Workspace key must start with "rk_live_" or "ar_ws_"');
       }
-      if (baseUrlSource === 'project' && !localEnvCredentialMatches('RELAY_BASE_URL', key)) {
+      const sessionOrigin = new URL(baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN).origin;
+      const createdHere = createdWorkspaceServers.get(key) === sessionOrigin;
+      if (baseUrlSource === 'project' && !createdHere && !localEnvCredentialMatches('RELAY_BASE_URL', key)) {
         throw new Error(
           'This session uses a project .env connection; only its matching workspace key can be set.'
         );
@@ -1180,7 +1187,6 @@ function registerAgentRelayTools(
       // This server's clients keep the URL it started with, so a key that
       // belongs elsewhere is refused rather than sent to the wrong server.
       const keyOrigin = boundOrigin(key);
-      const sessionOrigin = new URL(baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN).origin;
       if (keyOrigin && new URL(keyOrigin).origin !== sessionOrigin) {
         throw new Error(
           `This workspace key belongs to ${new URL(keyOrigin).origin}, but this MCP server is connected to ` +
@@ -2262,14 +2268,20 @@ export function optionsFromEnv(): AgentRelayMcpServerOptions {
   const pair = localEnvPair('RELAY_BASE_URL');
   const projectAddressSelected =
     credential !== undefined && pair !== undefined && Object.values(pair.credentials).includes(credential);
-  const launchAddress = process.env.RELAY_BASE_URL?.trim() || undefined;
-  const baseUrlSource = projectAddressSelected ? 'project' : launchAddress ? 'explicit' : 'derived';
+  const rawLaunchAddress = process.env.RELAY_BASE_URL?.trim();
+  const launchAddress =
+    rawLaunchAddress && !isUnresolvedEnvTemplate(rawLaunchAddress) ? rawLaunchAddress : undefined;
+  const requestedSource = projectAddressSelected ? 'project' : launchAddress ? 'explicit' : 'derived';
   const requestedAddress = projectAddressSelected
     ? pair?.address
     : (launchAddress ?? (credential ? boundOrigin(credential) : undefined));
   const baseUrl = credential
-    ? guardCredentialOrigin(credential, requestedAddress, process.env, baseUrlSource)
+    ? guardCredentialOrigin(credential, requestedAddress, process.env, requestedSource)
     : requestedAddress;
+  const baseUrlSource =
+    requestedSource === 'project' && baseUrl?.trim() !== requestedAddress?.trim()
+      ? 'derived'
+      : requestedSource;
   return {
     workspaceKey,
     baseUrl,

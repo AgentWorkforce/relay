@@ -402,7 +402,7 @@ describe('registerWorkspaceCommands', () => {
   });
 
   it('keeps a newly created key in a private recovery file when persistence fails', async () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-create-home-'));
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay create home-'));
     vi.stubEnv('AGENT_RELAY_HOME', home);
     try {
       const { program, deps } = createHarness();
@@ -416,12 +416,12 @@ describe('registerWorkspaceCommands', () => {
       const message = vi.mocked(deps.error).mock.calls.flat().join('\n');
       expect(message).not.toContain('rk_live_recover_me');
       expect(message).toContain('store is unavailable');
-      const file = /saved to (\S+\.json)/.exec(message)?.[1];
+      const file = /saved to (.+\.json) \(owner-only permissions\)/.exec(message)?.[1];
       expect(file).toBeDefined();
       expect(JSON.parse(fs.readFileSync(file!, 'utf8'))).toMatchObject({
         workspaceKey: 'rk_live_recover_me',
       });
-      expect(fs.statSync(file!).mode & 0o777).toBe(0o600);
+      if (process.platform !== 'win32') expect(fs.statSync(file!).mode & 0o777).toBe(0o600);
       fs.rmSync(file!);
     } finally {
       vi.unstubAllEnvs();
