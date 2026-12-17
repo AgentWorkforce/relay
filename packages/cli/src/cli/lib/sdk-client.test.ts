@@ -53,6 +53,16 @@ function projectDataDir(): string {
 }
 
 describe('sdk client option resolution', () => {
+  it.each([
+    ['workspaceKey', '--workspace-key'],
+    ['token', '--token'],
+    ['asAgent', '--as'],
+  ] as const)('rejects a blank or unresolved %s instead of selecting another identity', (option, flag) => {
+    for (const value of ['', '   ', '${MISSING}']) {
+      expect(() => createAgentRelay({ [option]: value, env: { AGENT_RELAY_HOME: dir } })).toThrow(flag);
+    }
+  });
+
   it('honors an explicit workspace key over an ambient agent token', () => {
     const relay = createAgentRelay({
       workspaceKey: 'rk_live_explicit',
@@ -71,12 +81,11 @@ describe('sdk client option resolution', () => {
     ).toThrow('Pass either --workspace-key or --token');
   });
 
-  it('falls through blank workspace-key candidates and trims the chosen key', () => {
+  it('ignores blank launch keys and uses the saved key', () => {
     setWorkspaceKey('ops', ' rk_store ');
 
     expect(
       resolveWorkspaceKey({
-        workspaceKey: '   ',
         env: { RELAY_WORKSPACE_KEY: '', RELAY_API_KEY: '   ', AGENT_RELAY_HOME: dir },
       })
     ).toBe('rk_store');
@@ -151,10 +160,10 @@ describe('sdk client option resolution', () => {
     });
   });
 
-  it('trims optional base URL and agent token values', () => {
+  it('trims explicit URL and agent token values', () => {
     expect(resolveBaseUrl({ baseUrl: '  https://relay.example  ' })).toBe('https://relay.example');
     expect(resolveAgentToken({ token: '  at_123  ' })).toBe('at_123');
-    expect(resolveAgentToken({ token: '   ', env: { RELAY_AGENT_TOKEN: '  at_env  ' } })).toBe('at_env');
+    expect(resolveAgentToken({ env: { RELAY_AGENT_TOKEN: '  at_env  ' } })).toBe('at_env');
   });
 
   it('uses an accepted project address and agent token as one pair', () => {

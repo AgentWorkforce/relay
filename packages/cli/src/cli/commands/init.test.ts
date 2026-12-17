@@ -221,6 +221,18 @@ describe('relay init', () => {
     }
   });
 
+  it.each(['', '   ', '${RELAY_BASE_URL}'])(
+    'refuses an empty or unresolved --url %j before joining a workspace',
+    async (url) => {
+      const { run, createWorkspace, errors } = setup();
+      await expect(run('--url', url, '--key', 'rk_live_existing', '--tools', 'none')).rejects.toEqual(
+        new ExitSignal(1)
+      );
+      expect(errors.join('\n')).toContain('--url needs a server URL');
+      expect(createWorkspace).not.toHaveBeenCalled();
+    }
+  );
+
   it('explains a local server that will not start, with the log tail', async () => {
     const { run, errors } = setup({ startEngine: vi.fn(() => 1), isAlive: vi.fn(() => false) });
     await expect(run()).rejects.toEqual(new ExitSignal(1));

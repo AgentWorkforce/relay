@@ -1,10 +1,12 @@
 import type { Command } from 'commander';
 import { InvalidArgumentError } from 'commander';
 import { resolveActiveWorkspace } from '@agent-relay/cloud';
+import { readSetting } from '@agent-relay/session';
 
 import { shellWord } from '../lib/agent-registration.js';
 import { maskSecret } from '../lib/redact.js';
 import { desktopPresent } from '../lib/desktop-presence.js';
+import { explicitUrlOption } from '../lib/explicit-url-option.js';
 import { printJson, runSdk, withSdkDefaults, type SdkCommandDeps } from '../lib/sdk-command.js';
 import { readWorkspaceStore, setWorkspaceKey } from '../lib/workspace-store.js';
 import { createdWorkspaceFailure } from '../lib/workspace-key-recovery.js';
@@ -56,9 +58,8 @@ function bindKeyToConfiguredServer(key: string): void {
     // without adopting the project's address.
     return;
   }
-  const launchAddress = process.env.RELAY_BASE_URL?.trim();
-  const configured =
-    projectAddress ?? (launchAddress && !/^\$\{[^}]+\}$/.test(launchAddress) ? launchAddress : undefined);
+  const launchAddress = readSetting(process.env.RELAY_BASE_URL);
+  const configured = projectAddress ?? launchAddress;
   if (configured !== undefined) {
     guardCredentialOrigin(key, configured, process.env, projectAddress ? 'project' : 'explicit');
   }
@@ -71,9 +72,8 @@ function bindKeyToConfiguredServer(key: string): void {
  */
 function joinServerFlag(key: string): string {
   const projectAddress = localEnvValue('RELAY_BASE_URL');
-  const launchAddress = process.env.RELAY_BASE_URL?.trim();
-  const configured =
-    projectAddress ?? (launchAddress && !/^\$\{[^}]+\}$/.test(launchAddress) ? launchAddress : undefined);
+  const launchAddress = readSetting(process.env.RELAY_BASE_URL);
+  const configured = projectAddress ?? launchAddress;
   const selected = configured
     ? guardCredentialOrigin(key, configured, process.env, projectAddress ? 'project' : 'explicit')
     : boundOrigin(key);
@@ -162,10 +162,10 @@ export function registerWorkspaceCommands(
         const workspaceName = validateWorkspaceSessionName(name);
         const localAddress = localEnvValue('RELAY_BASE_URL');
         if (localAddress && o.baseUrl === undefined) warnIgnoredLocalAddress('RELAY_BASE_URL');
-        const launchAddress = process.env.RELAY_BASE_URL?.trim();
+        const launchAddress = readSetting(process.env.RELAY_BASE_URL);
         const explicitBaseUrl =
-          (o.baseUrl as string | undefined) ??
-          (localAddress || !launchAddress || /^\$\{[^}]+\}$/.test(launchAddress) ? undefined : launchAddress);
+          explicitUrlOption(o.baseUrl as string | undefined, '--base-url') ??
+          (localAddress ? undefined : launchAddress);
         const desktop = !explicitBaseUrl && (await (overrides.desktopPresent ?? desktopPresent)());
         const requestedBaseUrl =
           explicitBaseUrl || (desktop ? UNBOUND_CREDENTIAL_ORIGIN : DEFAULT_HOSTED_ORIGIN);

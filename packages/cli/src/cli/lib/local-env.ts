@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { config as dotenvConfig } from 'dotenv';
+import { readSetting } from '@agent-relay/session';
 
 const LOCAL_SETTINGS = new Set([
   'AGENT_RELAY_CF_ACCESS_CLIENT_ID',
@@ -130,9 +131,10 @@ export function loadLocalEnv(cwd: string = process.cwd(), env: NodeJS.ProcessEnv
   const blockedCredentials = new Set<string>();
   for (const [address, names] of Object.entries(ADDRESS_CREDENTIALS)) {
     if (local[address] === undefined) continue;
+    const selectedAddress = readSetting(local[address]);
     const present = names.filter((name) => {
-      const value = local[name]?.trim();
-      return Boolean(value) && !/\$\{[^}]*\}/.test(value!);
+      const selected = readSetting(local[name]);
+      return selected !== undefined && !/\$\{[^}]*\}/.test(selected);
     });
     const paired =
       address === 'AGENT_RELAY_CF_ACCESS_ORIGINS' ? present.length === names.length : present.length === 1;
@@ -140,11 +142,13 @@ export function loadLocalEnv(cwd: string = process.cwd(), env: NodeJS.ProcessEnv
     try {
       const values =
         address === 'AGENT_RELAY_CF_ACCESS_ORIGINS'
-          ? local[address]
+          ? (selectedAddress ?? '')
               .split(',')
               .map((value) => value.trim())
               .filter(Boolean)
-          : [local[address]];
+          : selectedAddress
+            ? [selectedAddress]
+            : [];
       validUrl =
         values.length > 0 &&
         values.every((value) => {
@@ -164,8 +168,8 @@ export function loadLocalEnv(cwd: string = process.cwd(), env: NodeJS.ProcessEnv
       validUrl
     ) {
       pairs.set(address, {
-        address: local[address],
-        credentials: Object.fromEntries(present.map((name) => [name, local[name].trim()])),
+        address: selectedAddress!,
+        credentials: Object.fromEntries(present.map((name) => [name, readSetting(local[name])!])),
       });
       present.forEach((name) => blockedCredentials.add(name));
     } else {
@@ -191,7 +195,8 @@ export function loadLocalEnv(cwd: string = process.cwd(), env: NodeJS.ProcessEnv
       const launchCredentialInGroup = Object.values(ADDRESS_CREDENTIALS).some(
         (names) => names.includes(key) && names.some((name) => hasEnvironmentName(original, name))
       );
-      if (!launchCredentialInGroup) standalone.set(key, value);
+      const selected = readSetting(value);
+      if (!launchCredentialInGroup && selected) standalone.set(key, selected);
       continue;
     }
     if (!hasEnvironmentName(env, key)) {

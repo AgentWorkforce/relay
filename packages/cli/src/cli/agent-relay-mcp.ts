@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+import { readSetting } from '@agent-relay/session';
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -497,14 +498,7 @@ function resolveEnv(key: string): string | undefined {
   const value =
     process.env[key] ??
     (key === 'RELAY_BASE_URL' ? pair?.address : localEnvCredential(key, 'RELAY_BASE_URL'));
-  const trimmed = value?.trim();
-  if (!trimmed || isUnresolvedEnvTemplate(trimmed)) return undefined;
-  return trimmed;
-}
-
-/** Return whether an environment value is an unresolved `${...}` placeholder. */
-function isUnresolvedEnvTemplate(value: string): boolean {
-  return /^\$\{.+\}$/.test(value.trim());
+  return readSetting(value);
 }
 
 /**
@@ -2237,13 +2231,7 @@ export function optionsFromEnv(): AgentRelayMcpServerOptions {
     resolveEnv('AGENT_RELAY_WORKSPACE_KEY') ??
     resolveEnv('RELAY_API_KEY');
   let resumedPersistedWorkspace = false;
-  const hasUnresolvedWorkspacePlaceholder = [
-    process.env.RELAY_WORKSPACE_KEY,
-    process.env.AGENT_RELAY_WORKSPACE_KEY,
-    process.env.RELAY_API_KEY,
-  ].some((value) => value !== undefined && isUnresolvedEnvTemplate(value));
-
-  if (!workspaceKey && !hasUnresolvedWorkspacePlaceholder) {
+  if (!workspaceKey) {
     try {
       workspaceKey = resolveWorkspaceSessionKey();
       resumedPersistedWorkspace = Boolean(workspaceKey);
@@ -2268,9 +2256,7 @@ export function optionsFromEnv(): AgentRelayMcpServerOptions {
   const pair = localEnvPair('RELAY_BASE_URL');
   const projectAddressSelected =
     credential !== undefined && pair !== undefined && Object.values(pair.credentials).includes(credential);
-  const rawLaunchAddress = process.env.RELAY_BASE_URL?.trim();
-  const launchAddress =
-    rawLaunchAddress && !isUnresolvedEnvTemplate(rawLaunchAddress) ? rawLaunchAddress : undefined;
+  const launchAddress = readSetting(process.env.RELAY_BASE_URL);
   const requestedSource = projectAddressSelected ? 'project' : launchAddress ? 'explicit' : 'derived';
   const requestedAddress = projectAddressSelected
     ? pair?.address

@@ -230,6 +230,15 @@ describe('resolveRelaycastConfig', () => {
     });
   });
 
+  it('ignores unresolved launch settings and keeps the saved workspace key', () => {
+    process.env.RELAY_BASE_URL = ' ${RELAY_BASE_URL} ';
+    process.env.RELAY_WORKSPACE_KEY = '${RELAY_WORKSPACE_KEY}';
+    expect(resolveRelaycastConfig('rk_live_persisted')).toEqual({
+      baseUrl: undefined,
+      workspaceKey: 'rk_live_persisted',
+    });
+  });
+
   it('uses the legacy project API key with its matching project address', () => {
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relaycast-project-alias-'));
     vi.stubEnv('AGENT_RELAY_HOME', folder);

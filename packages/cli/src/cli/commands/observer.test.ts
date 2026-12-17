@@ -197,6 +197,18 @@ describe('agent-relay observer', () => {
     expect(createObserverToken).not.toHaveBeenCalled();
   });
 
+  it.each(['', '   ', '${RELAY_OBSERVER_URL}'])(
+    'refuses an empty or unresolved --observer-url %j before minting',
+    async (observerUrl) => {
+      const { program, errors, createObserverToken } = setup();
+      await expect(
+        program.parseAsync(['observer', '--observer-url', observerUrl], { from: 'user' })
+      ).rejects.toBeInstanceOf(ExitSignal);
+      expect(errors.join('\n')).toContain('--observer-url needs a server URL');
+      expect(createObserverToken).not.toHaveBeenCalled();
+    }
+  );
+
   it('collapses duplicate channels before applying the cap', async () => {
     const { program, createObserverToken } = setup();
     const many = Array.from({ length: 60 }, () => 'general').join(',');

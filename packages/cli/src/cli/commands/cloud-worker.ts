@@ -19,6 +19,7 @@ import {
 } from '@agent-relay/cloud';
 
 import { defaultExit } from '../lib/exit.js';
+import { explicitUrlOption } from '../lib/explicit-url-option.js';
 import { prepareWorkerAuthoredRuntime } from '../lib/cloud-worker-authored-runtime.js';
 import {
   readWorkerEnrollmentToken,
@@ -411,11 +412,12 @@ export function registerCloudWorkerCommands(
     .option('--json', 'Print raw JSON response', false)
     .action(
       async (options: WorkerEnrollmentTokenOptions & { name: string; baseUrl?: string; json?: boolean }) => {
+        const baseUrl = explicitUrlOption(options.baseUrl, '--base-url');
         const enrollmentToken = await readWorkerEnrollmentToken(options, deps.stdin);
         const record = await registerCloudWorker({
           enrollmentToken,
           name: options.name,
-          baseUrl: options.baseUrl,
+          baseUrl,
           env: deps.env,
           fetchImpl: deps.fetchImpl,
           hostInfo: {
@@ -461,8 +463,9 @@ export function registerCloudWorkerCommands(
         localAgent?: boolean;
         foregroundChild?: boolean;
       }) => {
+        const baseUrl = explicitUrlOption(options.baseUrl, '--base-url');
         const worker = resolveCloudWorkerRecord({
-          baseUrl: options.baseUrl,
+          baseUrl,
           workerId: options.workerId,
           name: options.name,
           env: deps.env,
@@ -505,8 +508,9 @@ export function registerCloudWorkerCommands(
     .option('--name <name>', 'Stored worker name')
     .option('--json', 'Print raw JSON response', false)
     .action(async (options: { baseUrl?: string; workerId?: string; name?: string; json?: boolean }) => {
+      const baseUrl = explicitUrlOption(options.baseUrl, '--base-url');
       const record = resolveCloudWorkerRecord({
-        baseUrl: options.baseUrl,
+        baseUrl,
         workerId: options.workerId,
         name: options.name,
         env: deps.env,
@@ -544,8 +548,9 @@ export function registerCloudWorkerCommands(
     .option('--name <name>', 'Stored worker name')
     .option('--follow', 'Follow local daemon logs', false)
     .action(async (options: { baseUrl?: string; workerId?: string; name?: string; follow?: boolean }) => {
+      const baseUrl = explicitUrlOption(options.baseUrl, '--base-url');
       const record = resolveCloudWorkerRecord({
-        baseUrl: options.baseUrl,
+        baseUrl,
         workerId: options.workerId,
         name: options.name,
         env: deps.env,

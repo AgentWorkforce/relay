@@ -345,6 +345,18 @@ describe('registerWorkspaceCommands', () => {
     }
   });
 
+  it.each(['', '   ', '${RELAY_BASE_URL}'])(
+    'workspace create refuses an empty or unresolved --base-url %j before minting',
+    async (baseUrl) => {
+      const { program, deps } = createHarness();
+      await expect(
+        program.parseAsync(['node', 'agent-relay', 'workspace', 'create', 'fresh', '--base-url', baseUrl])
+      ).rejects.toThrow('exit:1');
+      expect(deps.createWorkspace).not.toHaveBeenCalled();
+      expect(vi.mocked(deps.error).mock.calls.flat().join('\n')).toContain('--base-url needs a server URL');
+    }
+  );
+
   it('workspace create binds a new key to an explicit server even when a different project key names it', async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-create-home-'));
     const project = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-create-project-'));

@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import type { RelayCliIo, RelayCliSurface } from '@agent-relay/cli-surface';
-import { SessionClient, type ReplaySessionResult } from '@agent-relay/session';
+import { SessionClient, readSetting, type ReplaySessionResult } from '@agent-relay/session';
 import { Command, InvalidArgumentError } from 'commander';
 
 import { defaultExit } from '../lib/exit.js';
@@ -80,7 +80,7 @@ export function trustedStoredBaseUrl(value: string): string | undefined {
 
 function nonBlankEnv(addressName: string, ...names: string[]): string | undefined {
   for (const name of names) {
-    const value = (process.env[name] ?? localEnvCredential(name, addressName))?.trim();
+    const value = readSetting(process.env[name] ?? localEnvCredential(name, addressName));
     if (value) return value;
   }
   return undefined;
