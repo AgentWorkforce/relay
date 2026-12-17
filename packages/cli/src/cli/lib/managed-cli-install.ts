@@ -212,7 +212,8 @@ export function ensureManagedCli(
     () => {
       const parent = path.dirname(prefix);
       for (const name of fs.readdirSync(parent)) {
-        if (!name.startsWith(`.${version}-`)) continue;
+        const stagingPrefix = `.${version}-`;
+        if (!name.startsWith(stagingPrefix) || name.length !== stagingPrefix.length + 6) continue;
         try {
           fs.rmSync(path.join(parent, name), { recursive: true, force: true });
         } catch {

@@ -127,6 +127,7 @@ it('continues when an old npm folder is busy and cleans it on a later no-install
   const prefix = path.join(home, 'relay', 'cli', '18.23.0');
   fs.mkdirSync(path.dirname(prefix), { recursive: true });
   const abandoned = fs.mkdtempSync(path.join(path.dirname(prefix), '.18.23.0-'));
+  const anotherVersion = fs.mkdtempSync(path.join(path.dirname(prefix), '.18.23.0-next.1-'));
   const ctx: ToolContext = {
     home,
     projectRoot: path.join(home, 'project'),
@@ -164,6 +165,7 @@ it('continues when an old npm folder is busy and cleans it on a later no-install
   }
   expect(install().args[0]).toContain(path.join(prefix, 'node_modules', 'agent-relay'));
   expect(fs.existsSync(abandoned)).toBe(false);
+  expect(fs.existsSync(anotherVersion)).toBe(true);
   expect(run).toHaveBeenCalledTimes(1);
 });
 
