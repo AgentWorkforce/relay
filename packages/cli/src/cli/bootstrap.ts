@@ -53,6 +53,8 @@ import { registerSkillsCommands } from './commands/skills.js';
 import { registerProductSurfaceCommands } from './commands/product-surfaces.js';
 import { isHelperVerb, registerDesktopHelperCommands, runDesktopHelper } from './commands/desktop-helper.js';
 
+// Desktop commands must not inherit overrides from a project's .env file.
+const desktopHelperEnv = { ...process.env };
 dotenvConfig({ quiet: true });
 
 const __filename = fileURLToPath(import.meta.url);
@@ -487,7 +489,10 @@ function collectTopLevelVerbs(program: Command): Set<string> {
   return verbs;
 }
 
-export async function runCli(argv: string[] = process.argv): Promise<Command> {
+export async function runCli(
+  argv: string[] = process.argv,
+  helperEnv: NodeJS.ProcessEnv = desktopHelperEnv
+): Promise<Command> {
   assertSupportedNodeVersion();
   ensureWebSocketGlobal();
   // Before anything connects: a half-set Cloudflare Access token stops the
@@ -506,9 +511,15 @@ export async function runCli(argv: string[] = process.argv): Promise<Command> {
   }
   // Bypass Commander for helper verbs. It otherwise consumes --help and can
   // reorder unknown options. Skip telemetry because links and room IDs are secrets.
-  if (isHelperVerb(argv[2])) {
+  const helperVerb = isHelperVerb(argv[2])
+    ? argv[2]
+    : argv[2] === 'help' && isHelperVerb(argv[3])
+      ? argv[3]
+      : undefined;
+  if (helperVerb) {
     const program = createProgram({ name: resolveProgramName(argv) });
-    process.exitCode = runDesktopHelper(argv[2], argv.slice(3));
+    const helperArgs = argv[2] === 'help' ? ['--help'] : argv.slice(3);
+    process.exitCode = await runDesktopHelper(helperVerb, helperArgs, helperEnv);
     return program;
   }
   maybeRunUpdateCheck(VERSION, argv);

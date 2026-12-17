@@ -2,7 +2,7 @@
 
 A thin operator console for an agent workforce: connect your agent tools with `relay init`, message and coordinate the agents in a workspace, and place workers on fleet nodes or Cloud sandboxes. Each command is a shallow wrapper over a backing package (`@agent-relay/sdk`, `@agent-relay/cloud`).
 
-`agent-relay share --help` and `agent-relay connect --help` show the locally installed Agent Relay Desktop helper commands; install or update Desktop to use them.
+`agent-relay share --help` and `agent-relay connect --help` show the locally installed Agent Relay Desktop helper commands; install or update Desktop to use them. For a private link, pass `-` and pipe the link through stdin so it does not appear in the command line: `printf '%s' "$LINK" | agent-relay share open -` (or `agent-relay connect join -`).
 
 ## Install
 
