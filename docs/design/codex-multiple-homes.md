@@ -30,13 +30,13 @@ wrapper, so its tests guard the extraction.
 
 Codex homes come from:
 
-| Origin | Source |
-|---|---|
-| default | `CODEX_HOME`, else `~/.codex` (`CodexConfig::from_env`) |
-| sibling | `.codex-<name>` beside the default |
-| environment | `AGENT_RELAY_CODEX_HOMES` |
-| added | Settings (`codex_homes`) |
-| running | `CODEX_HOME` of a same-user, trusted `codex` process, kept after it exits; fleet workers (`relay-agents/` SQLite homes) are skipped |
+| Origin      | Source                                                                                                                              |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| default     | `CODEX_HOME`, else `~/.codex` (`CodexConfig::from_env`)                                                                             |
+| sibling     | `.codex-<name>` beside the default                                                                                                  |
+| environment | `AGENT_RELAY_CODEX_HOMES`                                                                                                           |
+| added       | Settings (`codex_homes`)                                                                                                            |
+| running     | `CODEX_HOME` of a same-user, trusted `codex` process, kept after it exits; fleet workers (`relay-agents/` SQLite homes) are skipped |
 
 A sibling or running folder counts only when it holds `state_5.sqlite` or
 `auth.json`, so `~/.codex-backup` is not a home. A home whose process sets a
