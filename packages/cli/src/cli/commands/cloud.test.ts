@@ -1331,12 +1331,12 @@ describe('registerCloudCommands', () => {
   it('sync excludes volatile workflow bookkeeping files when applying patches', () => {
     const args = buildCloudSyncPatchExcludeArgs();
 
-    expect(args).toContain('--exclude=".agent-bin/**"');
-    expect(args).toContain('--exclude=".relayfile.acl"');
-    expect(args).toContain('--exclude=".relayfile-mount-state.json"');
-    expect(args).toContain('--exclude=".relayfile-mount-state.json.tmp-*"');
-    expect(args).toContain('--exclude=".trajectories/**"');
-    expect(args).toContain('--exclude=".workflow-context/**"');
+    expect(args).toContain('--exclude=.agent-bin/**');
+    expect(args).toContain('--exclude=.relayfile.acl');
+    expect(args).toContain('--exclude=.relayfile-mount-state.json');
+    expect(args).toContain('--exclude=.relayfile-mount-state.json.tmp-*');
+    expect(args).toContain('--exclude=.trajectories/**');
+    expect(args).toContain('--exclude=.workflow-context/**');
   });
 
   it('registers cloud cancel subcommand', () => {
@@ -1396,6 +1396,96 @@ describe('registerCloudCommands', () => {
     expect(deps.log).toHaveBeenCalledWith('  relay: push failed: base_branch_moved: Base branch moved');
   });
 
+  it.each([undefined, null, 42, '', ' \t\r\n'])(
+    'cloud sync rejects missing patch data (%s)',
+    async (patch) => {
+      const { program, deps } = createHarness();
+      cloudMocks.syncWorkflowPatch.mockResolvedValueOnce({ hasChanges: true, patch });
+
+      await expect(
+        program.parseAsync(['cloud', 'sync', 'run-42', '--dry-run'], { from: 'user' })
+      ).rejects.toThrow('Server reported changes but returned no patch data');
+      expect(deps.log).not.toHaveBeenCalledWith(expect.stringContaining('No changes to sync'));
+    }
+  );
+
+  it.each(['', ' \n', 42])('cloud sync validates every changed patch before printing (%s)', async (patch) => {
+    const { program, deps } = createHarness();
+    cloudMocks.syncWorkflowPatch.mockResolvedValueOnce({
+      patches: {
+        cloud: { patch: 'CLOUD_PATCH_BODY', hasChanges: true },
+        relay: { patch, hasChanges: true },
+      },
+    });
+
+    await expect(
+      program.parseAsync(['cloud', 'sync', 'run-42', '--dry-run'], { from: 'user' })
+    ).rejects.toThrow('Server reported changes but returned no patch data');
+    expect(deps.log).not.toHaveBeenCalledWith(expect.stringContaining('Patch for "cloud"'));
+  });
+
+  it.each([null, 1, {}, { hasChanges: 'false', patch: 'ignored' }])(
+    'cloud sync rejects malformed paths before printing patches (%j)',
+    async (entry) => {
+      const { program, deps } = createHarness();
+      cloudMocks.syncWorkflowPatch.mockResolvedValueOnce({
+        patches: { cloud: { hasChanges: true, patch: 'valid' }, relay: entry },
+      });
+
+      await expect(
+        program.parseAsync(['cloud', 'sync', 'run-42', '--dry-run'], { from: 'user' })
+      ).rejects.toThrow('Malformed per-path patch');
+      expect(deps.log).not.toHaveBeenCalledWith(expect.stringContaining('Patch for'));
+    }
+  );
+
+  it.each([
+    { hasChanges: true, patch: ' \n' },
+    { hasChanges: true, patches: {} },
+    { hasChanges: true, patches: [] },
+    { hasChanges: true, patches: null },
+    { patches: { relay: { hasChanges: true, patch: null } } },
+  ])('cloud sync rejects invalid data before attempting to apply (%j)', async (response) => {
+    const { program, deps } = createHarness();
+    cloudMocks.syncWorkflowPatch.mockResolvedValueOnce(response);
+
+    await expect(program.parseAsync(['cloud', 'sync', 'run-42'], { from: 'user' })).rejects.toThrow(
+      /no patch data|Malformed per-path patch/
+    );
+    expect(deps.log).not.toHaveBeenCalledWith(expect.stringContaining('No changes to sync'));
+  });
+
+  it('cloud sync applies a legacy patch with a literal temporary path', async () => {
+    const { program, deps } = createHarness();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync $HOME-'));
+    const tmpdir = vi.spyOn(os, 'tmpdir').mockReturnValue(dir);
+    try {
+      cloudMocks.syncWorkflowPatch.mockResolvedValueOnce({
+        hasChanges: true,
+        patch:
+          'diff --git a/x b/x\nnew file mode 100644\n--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+hello\n' +
+          'diff --git a/.relayfile.acl b/.relayfile.acl\nnew file mode 100644\n' +
+          '--- /dev/null\n+++ b/.relayfile.acl\n@@ -0,0 +1 @@\n+ignored\n',
+      });
+      await program.parseAsync(['cloud', 'sync', 'run-42', '--dir', dir], { from: 'user' });
+      expect(fs.readFileSync(path.join(dir, 'x'), 'utf8')).toBe('hello\n');
+      expect(fs.existsSync(path.join(dir, '.relayfile.acl'))).toBe(false);
+      expect(deps.log).toHaveBeenCalledWith('Patch applied successfully.');
+    } finally {
+      tmpdir.mockRestore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('cloud sync refuses to auto-apply even one named patch and sanitizes its label', async () => {
+    const { program, deps } = createHarness();
+    cloudMocks.syncWorkflowPatch.mockResolvedValueOnce({
+      patches: { 'relay\n\x1b[31mrepo': { hasChanges: true, patch: 'diff' } },
+    });
+    await expect(program.parseAsync(['cloud', 'sync', 'run-42'], { from: 'user' })).rejects.toThrow('exit:1');
+    expect(deps.error).toHaveBeenCalledWith(expect.stringContaining('1 per-path patch (relay repo)'));
+  });
+
   it('cloud sync refuses to apply multi-path responses (no silent data loss)', async () => {
     const { program, deps } = createHarness();
     cloudMocks.syncWorkflowPatch.mockResolvedValueOnce({
@@ -1413,16 +1503,23 @@ describe('registerCloudCommands', () => {
     expect(deps.log).not.toHaveBeenCalledWith('No changes to sync — the workflow did not modify any files.');
   });
 
-  it('cloud sync --dry-run prints each multi-path patch', async () => {
+  it('cloud sync --dry-run prints only changed patches with their original whitespace', async () => {
     const { program, deps } = createHarness();
+    const patch = '  CLOUD_PATCH_BODY \r\n';
     cloudMocks.syncWorkflowPatch.mockResolvedValueOnce({
       patches: {
-        cloud: { patch: 'CLOUD_PATCH_BODY', hasChanges: true },
+        cloud: { patch, hasChanges: true },
         relay: { patch: '', hasChanges: false },
       },
     });
 
-    await program.parseAsync(['node', 'agent-relay', 'cloud', 'sync', 'run-42', '--dry-run']);
+    const stdout = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    try {
+      await program.parseAsync(['node', 'agent-relay', 'cloud', 'sync', 'run-42', '--dry-run']);
+      expect(stdout).toHaveBeenCalledExactlyOnceWith(patch);
+    } finally {
+      stdout.mockRestore();
+    }
 
     expect(deps.log).toHaveBeenCalledWith(expect.stringContaining('Patch for "cloud" (dry run)'));
     expect(deps.log).not.toHaveBeenCalledWith(expect.stringContaining('Patch for "relay"'));

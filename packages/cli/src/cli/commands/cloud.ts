@@ -55,8 +55,36 @@ const CLOUD_SYNC_PATCH_EXCLUDES = [
   '.workflow-context/**',
 ] as const;
 
-export function buildCloudSyncPatchExcludeArgs(): string {
-  return CLOUD_SYNC_PATCH_EXCLUDES.map((pattern) => `--exclude=${JSON.stringify(pattern)}`).join(' ');
+/**
+ * Build Git arguments that exclude Relay-owned workflow files.
+ * @returns Arguments to pass directly to Git without shell quoting.
+ */
+export function buildCloudSyncPatchExcludeArgs(): string[] {
+  return CLOUD_SYNC_PATCH_EXCLUDES.map((pattern) => `--exclude=${pattern}`);
+}
+
+function assertSyncPatchData(patch: unknown): asserts patch is string {
+  if (typeof patch !== 'string' || !patch.trim()) {
+    throw new Error('Server reported changes but returned no patch data. The response may be malformed.');
+  }
+}
+
+// The client checks the response envelope only. Validate every entry before
+// letting a dry run print even the first patch.
+function collectChangedPatches(patches: unknown): { name: string; patch: string }[] {
+  if (!isObject(patches)) {
+    throw new Error('Malformed per-path patch response. Expected a map of paths.');
+  }
+  const changed: { name: string; patch: string }[] = [];
+  for (const [name, entry] of Object.entries(patches)) {
+    if (!isObject(entry) || typeof entry.hasChanges !== 'boolean') {
+      throw new Error('Malformed per-path patch entry. Expected a boolean hasChanges flag.');
+    }
+    if (!entry.hasChanges) continue;
+    assertSyncPatchData(entry.patch);
+    changed.push({ name: sanitizeForTerminalLine(name), patch: entry.patch });
+  }
+  return changed;
 }
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -1311,38 +1339,38 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
       // Multi-path responses target different repos and can't be applied to a
       // single --dir. Surface them in dry-run, otherwise direct the user to
       // apply manually. Single-patch runs continue to apply automatically.
-      if (result.patches) {
-        const entries = Object.entries(result.patches);
-        const withChanges = entries.filter(([, p]) => p.hasChanges);
+      if (result.patches !== undefined) {
+        const withChanges = collectChangedPatches(result.patches);
         if (withChanges.length === 0) {
+          if (result.hasChanges === true) {
+            throw new Error('Server reported changes but returned no patch data for any path.');
+          }
           deps.log('No changes to sync — the workflow did not modify any files.');
           return;
         }
         if (options.dryRun) {
-          for (const [name, p] of withChanges) {
+          for (const { name, patch } of withChanges) {
             deps.log(`\n--- Patch for "${name}" (dry run) ---`);
-            process.stdout.write(p.patch);
+            process.stdout.write(patch);
             deps.log(`\n--- End patch for "${name}" ---`);
           }
           return;
         }
         deps.error(
           `This run produced ${withChanges.length} per-path patch${withChanges.length === 1 ? '' : 'es'} ` +
-            `(${withChanges.map(([n]) => n).join(', ')}). "cloud sync" only applies single-patch runs. ` +
+            `(${withChanges.map(({ name }) => name).join(', ')}). "cloud sync" only applies single-patch runs. ` +
             `Use --dry-run to inspect each patch, then apply manually in the correct repo.`
         );
         deps.exit(1);
         return;
       }
 
-      if (!result.hasChanges || !result.patch) {
+      if (!result.hasChanges) {
         deps.log('No changes to sync — the workflow did not modify any files.');
         return;
       }
 
-      if (typeof result.patch !== 'string' || !result.patch) {
-        throw new Error('Server reported changes but returned no patch data. The response may be malformed.');
-      }
+      assertSyncPatchData(result.patch);
 
       if (options.dryRun) {
         deps.log('\n--- Patch (dry run) ---');
@@ -1351,28 +1379,21 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
         return;
       }
 
-      const { execSync } = await import('node:child_process');
+      const { execFileSync } = await import('node:child_process');
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-sync-'));
       const tmpPatch = path.join(tmpDir, 'changes.patch');
       fs.writeFileSync(tmpPatch, result.patch, { mode: 0o600 });
 
       try {
-        const excludeArgs = buildCloudSyncPatchExcludeArgs();
-        const stat = execSync(`git apply ${excludeArgs} --stat "${tmpPatch}"`, {
-          cwd: targetDir,
-          encoding: 'utf-8',
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
+        const args = ['apply', ...buildCloudSyncPatchExcludeArgs()];
+        const gitOptions = { cwd: targetDir, encoding: 'utf-8', stdio: 'pipe' } as const;
+        const stat = execFileSync('git', [...args, '--stat', '--', tmpPatch], gitOptions);
         if (stat.trim()) {
           deps.log('\nFiles changed by agent:');
           deps.log(stat);
         }
 
-        execSync(`git apply ${excludeArgs} "${tmpPatch}"`, {
-          cwd: targetDir,
-          encoding: 'utf-8',
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
+        execFileSync('git', [...args, '--', tmpPatch], gitOptions);
         deps.log('Patch applied successfully.');
       } catch (err: unknown) {
         const message = describeError(err);
