@@ -4,9 +4,11 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Command } from 'commander';
 
-import { runDesktopHelper } from './desktop-helper.js';
+import { registerDesktopHelperCommands, runDesktopHelper } from './desktop-helper.js';
 import { runCli } from '../bootstrap.js';
+import * as telemetry from '../telemetry/index.js';
 
 function fakeChild(code: number | null, signal: NodeJS.Signals | null = null) {
   const child = new EventEmitter();
@@ -26,6 +28,7 @@ describe('Desktop helper forwarding', () => {
     fs.chmodSync(helper, 0o700);
     const env = { ...process.env, AGENT_RELAY_PROBE: helper, TEST_ARGS_FILE: output };
     const previousExit = process.exitCode;
+    const telemetryInit = vi.spyOn(telemetry, 'initTelemetry');
     try {
       for (const [argv, expected] of [
         [
@@ -44,11 +47,21 @@ describe('Desktop helper forwarding', () => {
           ['connect', 'join', '-', '--json'],
           ['connect', 'join', '-', '--json'],
         ],
+        [
+          ['--', 'share', '--help'],
+          ['share', '--help'],
+        ],
+        [
+          ['--', 'connect', 'join', 'room-id'],
+          ['connect', 'join', 'room-id'],
+        ],
       ]) {
         await runCli(['node', 'agent-relay', ...argv], env);
         expect(JSON.parse(fs.readFileSync(output, 'utf8'))).toEqual(expected);
       }
+      expect(telemetryInit).not.toHaveBeenCalled();
     } finally {
+      telemetryInit.mockRestore();
       process.exitCode = previousExit;
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -76,7 +89,10 @@ describe('Desktop helper forwarding', () => {
       const previous = process.env.AGENT_RELAY_PROBE;
       const previousExit = process.exitCode;
       const cwd = process.cwd();
-      fs.writeFileSync(path.join(dir, '.env'), `AGENT_RELAY_PROBE=${other}\n`);
+      fs.writeFileSync(
+        path.join(dir, '.env'),
+        `AGENT_RELAY_PROBE=${other}\nAGENT_RELAY_CF_ACCESS_ORIGINS=https://example.com/app\nAGENT_RELAY_CF_ACCESS_CLIENT_ID=id\nAGENT_RELAY_CF_ACCESS_CLIENT_SECRET=secret\n`
+      );
       try {
         process.chdir(dir);
         vi.stubEnv('HOME', dir);
@@ -98,6 +114,22 @@ describe('Desktop helper forwarding', () => {
       }
     }
   );
+
+  it('accepts a runner override when commands are registered', async () => {
+    const program = new Command();
+    program.enablePositionalOptions();
+    const run = vi.fn().mockResolvedValue(7);
+    const env = { PATH: '/usr/bin' };
+    const previousExit = process.exitCode;
+    try {
+      registerDesktopHelperCommands(program, { env, run });
+      await program.parseAsync(['node', 'agent-relay', 'share', '--json', 'open', '-']);
+      expect(run).toHaveBeenCalledWith('share', ['--json', 'open', '-'], env);
+      expect(process.exitCode).toBe(7);
+    } finally {
+      process.exitCode = previousExit;
+    }
+  });
 
   it('passes arguments and the same environment to both children', async () => {
     const probe = vi.fn().mockReturnValue({ status: 0, signal: null });
@@ -123,6 +155,32 @@ describe('Desktop helper forwarding', () => {
       ['connect', 'join', '-', '--json'],
       expect.objectContaining({ env, shell: false, stdio: 'inherit' })
     );
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the probed target when a current link changes', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-helper-link-'));
+    const current = path.join(dir, 'current');
+    const first = path.join(dir, 'first');
+    const second = path.join(dir, 'second');
+    fs.writeFileSync(first, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+    fs.writeFileSync(second, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+    fs.symlinkSync(first, current);
+    const pinned = fs.realpathSync(current);
+    const probe = vi.fn(() => {
+      fs.unlinkSync(current);
+      fs.symlinkSync(second, current);
+      return { status: 0 };
+    });
+    const child = vi.fn(() => fakeChild(0));
+    try {
+      expect(
+        await runDesktopHelper('share', ['list'], {}, () => current, probe as never, child as never)
+      ).toBe(0);
+      expect(probe).toHaveBeenCalledWith(pinned, ['share', '--help'], expect.anything());
+      expect(child).toHaveBeenCalledWith(pinned, ['share', 'list'], expect.anything());
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('distinguishes missing, old, and unresponsive helpers', async () => {

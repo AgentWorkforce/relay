@@ -14,6 +14,7 @@ import { originBindingsPath } from './relaycast-origin-binding.js';
 import { isUsableBinary } from './install-paths.js';
 import { isEphemeralPath, projectPackagePath } from './agent-tools-mcp.js';
 
+/** A configured Desktop helper path cannot be run as given. */
 export class InvalidDesktopProbeError extends Error {
   constructor(message: string) {
     super(message);
@@ -21,73 +22,119 @@ export class InvalidDesktopProbeError extends Error {
   }
 }
 
+// This module loads before bootstrap reads a project file.
+const INITIAL_HOME = os.homedir();
+
+function desktopSetting(env: NodeJS.ProcessEnv, name: string, platform: NodeJS.Platform): string | undefined {
+  if (platform !== 'win32') return env[name];
+  return env[name] ?? Object.entries(env).find(([key]) => key.toLowerCase() === name.toLowerCase())?.[1];
+}
+
 function absoluteForPlatform(file: string, platform: NodeJS.Platform): boolean {
   return (platform === 'win32' ? path.win32 : path.posix).isAbsolute(file);
 }
 
-function probeOnPath(
-  name: string,
-  env: NodeJS.ProcessEnv,
-  platform: NodeJS.Platform,
-  usable: (file: string) => boolean
-): string | null {
-  const pathValue =
-    platform === 'win32'
-      ? (env.PATH ?? Object.entries(env).find(([key]) => key.toLowerCase() === 'path')?.[1])
-      : env.PATH;
-  const paths = (pathValue ?? '').split(platform === 'win32' ? ';' : ':');
-  for (const directory of paths) {
-    // Empty and relative entries include the current working directory.
-    if (!absoluteForPlatform(directory, platform)) continue;
-    const candidate = (platform === 'win32' ? path.win32 : path.posix).join(directory, name);
-    if (usable(candidate)) return candidate;
-  }
-  return null;
+function packageOrCachePath(file: string): boolean {
+  const normalized = file.replace(/\\/g, '/');
+  return /(?:^|\/)node_modules(?:\/|$)/i.test(normalized) || isEphemeralPath(file);
 }
 
-/** Find the installed Desktop helper before trying PATH. */
+function installedCandidate(
+  file: string,
+  platform: NodeJS.Platform,
+  usable: (file: string) => boolean
+): boolean {
+  if (packageOrCachePath(file) || !usable(file)) return false;
+  // Tests can supply a synthetic path. A real candidate must also have a safe target.
+  if (platform !== process.platform || !fs.existsSync(file)) return true;
+  try {
+    return !packageOrCachePath(fs.realpathSync(file));
+  } catch {
+    return false;
+  }
+}
+
+function installedProbePaths(
+  platform: NodeJS.Platform,
+  home: string,
+  prefix: string,
+  local: string | undefined,
+  name: string
+): string[] {
+  const own = path.join(home, '.agentworkforce', 'desktop', 'bin', name);
+  switch (platform) {
+    case 'darwin':
+      return [
+        own,
+        '/Applications/Agent Relay.app/Contents/Helpers/Agent Relay Helper',
+        path.join(home, 'Applications', 'Agent Relay.app', 'Contents', 'Helpers', 'Agent Relay Helper'),
+      ];
+    case 'linux':
+      return [
+        own,
+        path.join(prefix, 'current', name),
+        path.join(prefix, 'current', 'agent_relay', 'helpers', name),
+        ...subdirectories(path.join(prefix, 'versions'))
+          .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+          .map((version) => path.join(version, name)),
+        path.join('/usr', 'lib', 'agent-relay', name),
+        path.join('/usr', 'lib', 'agent-relay', 'agent_relay', 'helpers', name),
+        path.join(home, '.local', 'bin', name),
+      ];
+    case 'win32': {
+      if (!local) return [own];
+      const root = path.join(local, 'Programs', 'AgentRelay');
+      return [
+        own,
+        path.join(root, 'core', 'current', name),
+        ...subdirectories(root)
+          .filter((version) => path.basename(version) !== 'core')
+          .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+          .flatMap((version) =>
+            subdirectories(version)
+              .filter((tree) => path.basename(tree).startsWith('AgentRelay-Windows-'))
+              .map((tree) => path.join(tree, 'bin', name))
+          ),
+      ];
+    }
+    default:
+      return [own];
+  }
+}
+
+/**
+ * Find the installed Desktop helper in known installation locations.
+ * @param platform - Platform whose installation layout to inspect.
+ * @param home - Home directory, or the captured environment's home.
+ * @param env - Environment captured before project settings are read.
+ * @param usable - Executable check, replaceable in tests.
+ * @returns An installed helper path, or null.
+ */
 export function findDesktopProbe(
   platform: NodeJS.Platform = process.platform,
-  home: string = os.homedir(),
+  home: string | undefined = undefined,
   env: NodeJS.ProcessEnv = process.env,
-  usable: (file: string) => boolean = isUsableBinary,
-  onPath: (
-    name: string,
-    env: NodeJS.ProcessEnv,
-    platform: NodeJS.Platform,
-    usable: (file: string) => boolean
-  ) => string | null = probeOnPath
+  usable: (file: string) => boolean = isUsableBinary
 ): string | null {
   const name = platform === 'win32' ? 'agent-relay-probe.exe' : 'agent-relay-probe';
-  const explicit = env.AGENT_RELAY_PROBE?.trim();
+  const savedHome = desktopSetting(env, platform === 'win32' ? 'USERPROFILE' : 'HOME', platform)?.trim();
+  const resolvedHome =
+    home ?? (savedHome && absoluteForPlatform(savedHome, platform) ? savedHome : INITIAL_HOME);
+  const explicit = desktopSetting(env, 'AGENT_RELAY_PROBE', platform)?.trim();
   if (explicit) {
     if (!absoluteForPlatform(explicit, platform) || !usable(explicit)) {
       throw new InvalidDesktopProbeError('AGENT_RELAY_PROBE must name an absolute, runnable helper file.');
     }
     return explicit;
   }
-  const configuredPrefix = env.AGENT_RELAY_PREFIX?.trim();
+  const configuredPrefix = desktopSetting(env, 'AGENT_RELAY_PREFIX', platform)?.trim();
   if (configuredPrefix && !absoluteForPlatform(configuredPrefix, platform)) {
     throw new InvalidDesktopProbeError('AGENT_RELAY_PREFIX must name an absolute directory.');
   }
-  const prefix = configuredPrefix || path.join(home, '.local', 'lib', 'agent-relay');
-  const local = env.LOCALAPPDATA?.trim();
-  const candidates = [
-    path.join(home, '.agentworkforce', 'desktop', 'bin', name),
-    ...(platform === 'darwin'
-      ? [
-          '/Applications/Agent Relay.app/Contents/Helpers/Agent Relay Helper',
-          path.join(home, 'Applications', 'Agent Relay.app', 'Contents', 'Helpers', 'Agent Relay Helper'),
-        ]
-      : []),
-    ...(platform === 'linux'
-      ? [path.join(prefix, 'current', name), path.join('/usr', 'lib', 'agent-relay', name)]
-      : []),
-    ...(platform === 'win32' && local
-      ? [path.join(local, 'Programs', 'AgentRelay', 'core', 'current', name)]
-      : []),
-  ].filter((candidate): candidate is string => Boolean(candidate));
-  return candidates.find(usable) ?? onPath(name, env, platform, usable);
+  const prefix = configuredPrefix || path.join(resolvedHome, '.local', 'lib', 'agent-relay');
+  const local = desktopSetting(env, 'LOCALAPPDATA', platform)?.trim();
+  const candidates = installedProbePaths(platform, resolvedHome, prefix, local, name);
+  return candidates.find((candidate) => installedCandidate(candidate, platform, usable)) ?? null;
 }
 
 function subdirectories(dir: string): string[] {

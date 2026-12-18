@@ -11,6 +11,7 @@ import {
   foreignCoreRunning,
   startDesktopCore,
 } from './desktop-presence.js';
+import { isUsableBinary } from './install-paths.js';
 import type { CoreClient } from './relay-node.js';
 
 let home: string;
@@ -90,17 +91,70 @@ describe('desktopAppInstalled', () => {
 });
 
 describe('findDesktopProbe', () => {
-  it('prefers the installed macOS helper to PATH', () => {
-    const installed = path.join(home, '.agentworkforce', 'desktop', 'bin', 'agent-relay-probe');
+  it('uses the captured home when the live HOME changes later', () => {
+    const originalHome = os.homedir();
+    const snapshot = { ...process.env };
+    delete snapshot.HOME;
+    const expected = path.join(originalHome, '.agentworkforce', 'desktop', 'bin', 'agent-relay-probe');
+    vi.stubEnv('HOME', home);
+    expect(findDesktopProbe('darwin', undefined, snapshot, (candidate) => candidate === expected)).toBe(
+      expected
+    );
+  });
+
+  it('finds Linux package, linked, and versioned helpers without PATH', () => {
+    const prefix = path.join(home, '.local', 'lib', 'agent-relay');
+    const version = path.join(prefix, 'versions', '2026.12.1');
+    fs.mkdirSync(version, { recursive: true });
+    for (const expected of [
+      path.join(prefix, 'current', 'agent_relay', 'helpers', 'agent-relay-probe'),
+      path.join(version, 'agent-relay-probe'),
+      '/usr/lib/agent-relay/agent_relay/helpers/agent-relay-probe',
+      path.join(home, '.local', 'bin', 'agent-relay-probe'),
+    ]) {
+      expect(findDesktopProbe('linux', home, {}, (candidate) => candidate === expected)).toBe(expected);
+    }
+  });
+
+  it('finds a versioned Windows app helper and mixed-case settings', () => {
+    const root = path.join(home, 'Programs', 'AgentRelay');
+    const tree = path.join(root, '2026.12.1', 'AgentRelay-Windows-x64');
+    fs.mkdirSync(tree, { recursive: true });
+    const expected = path.join(tree, 'bin', 'agent-relay-probe.exe');
+    expect(
+      findDesktopProbe('win32', home, { LocalAppData: home }, (candidate) => candidate === expected)
+    ).toBe(expected);
+    expect(
+      findDesktopProbe(
+        'win32',
+        home,
+        { Agent_Relay_Probe: 'C:\\Tools\\agent-relay-probe.exe' },
+        (candidate) => candidate === 'C:\\Tools\\agent-relay-probe.exe'
+      )
+    ).toBe('C:\\Tools\\agent-relay-probe.exe');
+  });
+
+  it('ignores package PATH entries and links to package helpers', () => {
+    const packageDir = path.join(home, 'node_modules', '.bin');
+    const safeDir = path.join(home, 'tools');
+    fs.mkdirSync(packageDir, { recursive: true });
+    fs.mkdirSync(safeDir, { recursive: true });
+    const packageHelper = path.join(packageDir, 'agent-relay-probe');
+    const safeHelper = path.join(safeDir, 'agent-relay-probe');
+    fs.writeFileSync(packageHelper, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+    fs.symlinkSync(packageHelper, safeHelper);
     expect(
       findDesktopProbe(
         'darwin',
         home,
-        {},
-        (candidate) => candidate === installed,
-        () => '/path/probe'
+        { PATH: `${packageDir}:${safeDir}` },
+        (candidate) => [packageHelper, safeHelper].includes(candidate) && isUsableBinary(candidate)
       )
-    ).toBe(installed);
+    ).toBeNull();
+  });
+  it('finds the installed macOS helper', () => {
+    const installed = path.join(home, '.agentworkforce', 'desktop', 'bin', 'agent-relay-probe');
+    expect(findDesktopProbe('darwin', home, {}, (candidate) => candidate === installed)).toBe(installed);
   });
   it('uses the macOS app bundle helper in both Applications folders', () => {
     const system = '/Applications/Agent Relay.app/Contents/Helpers/Agent Relay Helper';
@@ -112,24 +166,8 @@ describe('findDesktopProbe', () => {
       'Helpers',
       'Agent Relay Helper'
     );
-    expect(
-      findDesktopProbe(
-        'darwin',
-        home,
-        {},
-        (candidate) => candidate === system,
-        () => null
-      )
-    ).toBe(system);
-    expect(
-      findDesktopProbe(
-        'darwin',
-        home,
-        {},
-        (candidate) => candidate === user,
-        () => null
-      )
-    ).toBe(user);
+    expect(findDesktopProbe('darwin', home, {}, (candidate) => candidate === system)).toBe(system);
+    expect(findDesktopProbe('darwin', home, {}, (candidate) => candidate === user)).toBe(user);
   });
   it('refuses an explicit helper that is relative or unusable', () => {
     expect(() => findDesktopProbe('darwin', home, { AGENT_RELAY_PROBE: './probe' })).toThrow(
@@ -139,7 +177,7 @@ describe('findDesktopProbe', () => {
       'AGENT_RELAY_PROBE'
     );
   });
-  it('ignores relative PATH entries and the Windows current directory', () => {
+  it('ignores PATH entries and the Windows current directory', () => {
     const good = path.join(home, 'bin', 'agent-relay-probe');
     expect(
       findDesktopProbe(
@@ -148,7 +186,7 @@ describe('findDesktopProbe', () => {
         { PATH: `.:${path.join(home, 'bin')}` },
         (candidate) => candidate === './agent-relay-probe' || candidate === good
       )
-    ).toBe(good);
+    ).toBeNull();
     expect(
       findDesktopProbe(
         'win32',
@@ -158,7 +196,7 @@ describe('findDesktopProbe', () => {
       )
     ).toBeNull();
   });
-  it('finds a Windows Path key regardless of casing', () => {
+  it('ignores a Windows Path key regardless of casing', () => {
     expect(
       findDesktopProbe(
         'win32',
@@ -166,18 +204,17 @@ describe('findDesktopProbe', () => {
         { Path: 'C:\\Tools' },
         (candidate) => candidate === 'C:\\Tools\\agent-relay-probe.exe'
       )
-    ).toBe('C:\\Tools\\agent-relay-probe.exe');
+    ).toBeNull();
   });
-  it('uses PATH after installed locations', () => {
+  it('requires an explicit override for an arbitrary PATH helper', () => {
     expect(
       findDesktopProbe(
         'linux',
         home,
-        {},
-        () => false,
-        () => '/path/probe'
+        { PATH: '/path' },
+        (candidate) => candidate === '/path/agent-relay-probe'
       )
-    ).toBe('/path/probe');
+    ).toBeNull();
   });
 });
 

@@ -51,10 +51,15 @@ import { registerCapabilitiesCommands } from './commands/capabilities.js';
 import { registerFleetCommands } from './commands/fleet.js';
 import { registerSkillsCommands } from './commands/skills.js';
 import { registerProductSurfaceCommands } from './commands/product-surfaces.js';
-import { isHelperVerb, registerDesktopHelperCommands, runDesktopHelper } from './commands/desktop-helper.js';
+import {
+  isHelperVerb,
+  registerDesktopHelperCommands,
+  runDesktopHelper,
+  type HelperVerb,
+} from './commands/desktop-helper.js';
 
 // Desktop commands must not inherit overrides from a project's .env file.
-const desktopHelperEnv = { ...process.env };
+const DESKTOP_HELPER_ENV = { ...process.env };
 loadLocalEnv();
 
 const __filename = fileURLToPath(import.meta.url);
@@ -437,7 +442,7 @@ export function createProgram(options: { name?: string; helperEnv?: NodeJS.Proce
   // command tree; nothing about those commands is reimplemented here. Loading
   // is lazy, so this costs an unrelated invocation nothing.
   registerProductSurfaceCommands(program);
-  registerDesktopHelperCommands(program, options.helperEnv ?? desktopHelperEnv);
+  registerDesktopHelperCommands(program, { env: options.helperEnv ?? DESKTOP_HELPER_ENV });
 
   program
     .command('mcp')
@@ -489,12 +494,29 @@ function collectTopLevelVerbs(program: Command): Set<string> {
   return verbs;
 }
 
+function desktopHelperCall(argv: string[]): { name: HelperVerb; args: string[] } | undefined {
+  const parts = argv[2] === '--' ? argv.slice(3) : argv.slice(2);
+  if (isHelperVerb(parts[0])) return { name: parts[0], args: parts.slice(1) };
+  if (parts[0] === 'help' && isHelperVerb(parts[1])) {
+    return { name: parts[1], args: ['--help'] };
+  }
+  return undefined;
+}
+
 export async function runCli(
   argv: string[] = process.argv,
-  helperEnv: NodeJS.ProcessEnv = desktopHelperEnv
+  helperEnv: NodeJS.ProcessEnv = DESKTOP_HELPER_ENV
 ): Promise<Command> {
   assertSupportedNodeVersion();
   ensureWebSocketGlobal();
+  // Desktop commands use only their installed helper and original environment.
+  // Decide before parent Cloud configuration and telemetry can run.
+  const helperCall = desktopHelperCall(argv);
+  if (helperCall) {
+    const program = createProgram({ name: resolveProgramName(argv), helperEnv });
+    process.exitCode = await runDesktopHelper(helperCall.name, helperCall.args, helperEnv);
+    return program;
+  }
   // Before anything connects: a half-set Cloudflare Access token stops the
   // CLI here, as it stops agent-relay-node, instead of failing later. Exit 1
   // with relay-node's wording, so both clients fail alike (relay-node avoids
@@ -508,19 +530,6 @@ export async function runCli(
       return exitAfterFlush(1);
     }
     throw err;
-  }
-  // Bypass Commander for helper verbs. It otherwise consumes --help and can
-  // reorder unknown options. Skip telemetry because links and room IDs are secrets.
-  const helperVerb = isHelperVerb(argv[2])
-    ? argv[2]
-    : argv[2] === 'help' && isHelperVerb(argv[3])
-      ? argv[3]
-      : undefined;
-  if (helperVerb) {
-    const program = createProgram({ name: resolveProgramName(argv), helperEnv });
-    const helperArgs = argv[2] === 'help' ? ['--help'] : argv.slice(3);
-    process.exitCode = await runDesktopHelper(helperVerb, helperArgs, helperEnv);
-    return program;
   }
   maybeRunUpdateCheck(VERSION, argv);
   const orchestratorHarness = propagateTelemetryContextToChildren();
