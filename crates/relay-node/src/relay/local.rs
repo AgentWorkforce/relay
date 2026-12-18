@@ -936,6 +936,10 @@ pub struct LocalInjector {
     /// Routers are retained by their kernel-proven process binding so a
     /// Waiting handoff keeps its duplicate fence across Connect polls.
     fleet_codex: Arc<Mutex<HashMap<String, FleetCodexRouter>>>,
+    input_route_pins: Arc<Mutex<HashSet<(String, String)>>>,
+    input_stores: Arc<
+        Mutex<std::collections::VecDeque<((String, String), crate::relay::inject::InputStore)>>,
+    >,
     serving: ServingPath,
     /// Runs `claude --cloud`, with the agents' environment.
     claude: claude::SystemRunner,
@@ -1226,6 +1230,8 @@ impl LocalInjector {
                 )
             }),
             fleet_codex: Arc::new(Mutex::default()),
+            input_stores: Arc::new(Mutex::default()),
+            input_route_pins: Arc::new(Mutex::default()),
             serving,
             claude: claude::SystemRunner::default(),
             managed: None,
@@ -1983,6 +1989,135 @@ impl Injector for LocalInjector {
         self.inject_native(registration, route, text, admit)
     }
 
+    fn consumed_input(&self, target: &Target, message_id: &str, text: &str) -> Option<String> {
+        self.consumed_input_in_store(target, message_id, text, None)
+    }
+
+    fn input_store(
+        &self,
+        target: &Target,
+        message_id: &str,
+    ) -> Option<crate::relay::inject::InputStore> {
+        if target.kind != SessionKind::Codex {
+            return None;
+        }
+        let key = (target.key(), message_id.into());
+        let original = self
+            .input_stores
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|(original, _)| *original == key)
+            .map(|(_, store)| store.clone());
+        if original.is_some() {
+            return original;
+        }
+        if self
+            .fleet_codex
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&target.key())
+        {
+            return Some(crate::relay::inject::InputStore::Unavailable);
+        }
+        // Direct desktop/native routes use this immutable default router.
+        Some(
+            self.codex
+                .input_store()
+                .unwrap_or(crate::relay::inject::InputStore::Unavailable),
+        )
+    }
+
+    fn prepare_input_store(
+        &self,
+        target: &Target,
+        message_id: &str,
+    ) -> Option<crate::relay::inject::InputStore> {
+        use crate::relay::inject::InputStore;
+        if target.kind != SessionKind::Codex {
+            return None;
+        }
+        let router = match self.fleet_codex_router(target) {
+            FleetCodexResolutionRouter::Bound(router) => router,
+            FleetCodexResolutionRouter::NotManaged => self.codex.clone(),
+            _ => return Some(InputStore::Unavailable),
+        };
+        Some(self.pin_codex_input_router(target, message_id, &router))
+    }
+
+    fn abandon_input_store_preparation(
+        &self,
+        target: &Target,
+        message_id: &str,
+        not_submitted: bool,
+    ) {
+        let key = (target.key(), message_id.into());
+        let pinned = self.input_route_pins.lock().unwrap().remove(&key);
+        if pinned && not_submitted {
+            self.input_stores
+                .lock()
+                .unwrap()
+                .retain(|(original, _)| *original != key);
+        }
+    }
+
+    fn input_store_persisted(&self, target: &Target, message_id: &str) {
+        let key = (target.key(), message_id.into());
+        self.input_route_pins.lock().unwrap().remove(&key);
+        self.input_stores
+            .lock()
+            .unwrap()
+            .retain(|(original, _)| *original != key);
+    }
+
+    fn progress_input_handoff(
+        &self,
+        target: &Target,
+        message_id: &str,
+        text: &str,
+        store: Option<&crate::relay::inject::InputStore>,
+        resume_untaken_offer: bool,
+    ) -> Option<InjectOutcome> {
+        if target.kind != SessionKind::Codex {
+            return None;
+        }
+        let router = self.original_input_router(store)?;
+        Some(router.continue_input_handoff(
+            &target.id,
+            message_id,
+            text,
+            &|| self.terminal_pointer(target, message_id, text, false),
+            resume_untaken_offer,
+        ))
+    }
+
+    fn consumed_input_in_store(
+        &self,
+        target: &Target,
+        message_id: &str,
+        text: &str,
+        store: Option<&crate::relay::inject::InputStore>,
+    ) -> Option<String> {
+        if target.kind != SessionKind::Codex {
+            return None;
+        }
+        let config = match store {
+            Some(crate::relay::inject::InputStore::Codex { home, sqlite_home })
+                if home.is_absolute() && sqlite_home.is_absolute() =>
+            {
+                CodexConfig {
+                    home: home.clone(),
+                    sqlite_home: sqlite_home.clone(),
+                    executable: None,
+                    ipc_socket: home.join("ipc/ipc.sock"),
+                }
+            }
+            Some(_) => return None,
+            None => self.config.codex.clone(),
+        };
+        rollout::consumed_input(&config, &target.id, message_id, text)
+    }
+
     fn inject(&self, target: &Target, message_id: &str, text: &str) -> InjectOutcome {
         self.deliver_via_messaging(
             target,
@@ -2551,6 +2686,268 @@ mod tests {
             .caller(pid)
             .ok()
             .map(|session| session.target)
+    }
+
+    #[test]
+    fn native_consumption_original_fleet_store_survives_worker_exit_and_replacement() {
+        use crate::relay::inject::InputStore;
+        let world = world();
+        let original = world._temp.path().join("original-worker");
+        let replacement = world._temp.path().join("replacement-worker");
+        let message = "fleet-message";
+        let text = format!(
+            "[via Agent Relay — from @fixture · ref {}]\nbody",
+            crate::relay::delivery::policy::MessageRef::of(message)
+        );
+        let write = |home: &Path, session: &str, turn: &str| {
+            let directory = home.join("sessions/2026/12/16");
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join(format!("rollout-2026-12-16T08-00-00-{THREAD}.jsonl")), format!("{}\n{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":session}}),
+                serde_json::json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":session,"turn_id":turn,
+                    "item":{"type":"UserMessage","content":[{"type":"text","text":text}]}}}))).unwrap();
+        };
+        write(&original, THREAD, "original-turn");
+        write(&replacement, THREAD, "replacement-turn");
+        let original_config = CodexConfig {
+            home: original.clone(),
+            sqlite_home: world._temp.path().join("original-sqlite"),
+            executable: None,
+            ipc_socket: original.join("unused.sock"),
+        };
+        let route = CodexRouter::new(Arc::new(SystemCodexRoutes::new(
+            original_config,
+            Arc::new(UnreadProcesses),
+            UID,
+        )));
+        let snapshot = route.input_store().unwrap();
+        let target = Target::new(SessionKind::Codex, THREAD);
+        let injector = LocalInjector::new(
+            world.sessions.config.clone(),
+            Arc::new(UnreadProcesses),
+            CodexRouter::new(Arc::new(UnusedCodexRoutes)),
+            ServingPath::default(),
+        );
+        injector.remember_input_store(&target, message, snapshot.clone());
+        // Crossing the tracking limit must not evict an unfinished original.
+        for n in 0..1_001 {
+            injector.remember_input_store(&target, &format!("later-{n}"), snapshot.clone());
+        }
+        assert_eq!(injector.input_stores.lock().unwrap().len(), 1_000);
+        assert_eq!(
+            injector.input_store(&target, "later-1000"),
+            Some(InputStore::Unavailable)
+        );
+        // A later route for the same message cannot replace the first store.
+        injector.remember_input_store(
+            &target,
+            message,
+            InputStore::Codex {
+                home: replacement.clone(),
+                sqlite_home: replacement.clone(),
+            },
+        );
+        assert_eq!(
+            injector.input_store(&target, message),
+            Some(snapshot.clone())
+        );
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        injector.input_store_persisted(&target, message);
+        injector.remember_input_store(&target, "admitted-after-persistence", snapshot.clone());
+        assert_eq!(
+            injector.input_store(&target, "admitted-after-persistence"),
+            Some(snapshot.clone())
+        );
+        assert_eq!(injector.input_stores.lock().unwrap().len(), 1_000);
+        drop(injector);
+        let restored: InputStore = serde_json::from_slice(&bytes).unwrap();
+        // No process or broker lookup is permitted after restart/worker exit.
+        let restarted = LocalInjector::new(
+            world.sessions.config.clone(),
+            Arc::new(UnreadProcesses),
+            CodexRouter::new(Arc::new(UnusedCodexRoutes)),
+            ServingPath::default(),
+        );
+        assert_eq!(
+            restarted.input_store(&target, message),
+            Some(InputStore::Unavailable)
+        );
+        assert_eq!(
+            restarted
+                .consumed_input_in_store(&target, message, &text, Some(&restored))
+                .as_deref(),
+            Some("original-turn")
+        );
+        write(
+            &original,
+            "11111111-2222-3333-4444-555555555556",
+            "foreign-turn",
+        );
+        assert!(
+            restarted
+                .consumed_input_in_store(&target, message, &text, Some(&restored))
+                .is_none(),
+            "an invalid original must never fall back to the replacement worker"
+        );
+    }
+
+    #[test]
+    fn native_consumption_route_store_is_pinned_before_dispatch_and_replacement_is_rejected() {
+        use crate::relay::inject::InputStore;
+        let world = world();
+        let config = |name: &str| {
+            let home = world._temp.path().join(name);
+            CodexConfig {
+                home: home.clone(),
+                sqlite_home: home.join("sqlite"),
+                executable: None,
+                ipc_socket: home.join("ipc.sock"),
+            }
+        };
+        let original = CodexRouter::new(Arc::new(SystemCodexRoutes::new(
+            config("original-worker"),
+            Arc::new(UnreadProcesses),
+            UID,
+        )));
+        let replacement = CodexRouter::new(Arc::new(SystemCodexRoutes::new(
+            config("replacement-worker"),
+            Arc::new(UnreadProcesses),
+            UID,
+        )));
+        let injector = LocalInjector::new(
+            world.sessions.config.clone(),
+            Arc::new(UnreadProcesses),
+            CodexRouter::new(Arc::new(UnusedCodexRoutes)),
+            ServingPath::default(),
+        );
+        let target = Target::new(SessionKind::Codex, THREAD);
+        let expected = original.input_store().unwrap();
+        assert_eq!(
+            injector.pin_codex_input_router(&target, "first", &original),
+            expected
+        );
+        assert_eq!(
+            injector.input_store(&target, "first"),
+            Some(expected.clone())
+        );
+        assert!(injector.codex_input_router_matches(&target, "first", &original));
+        assert!(!injector.codex_input_router_matches(&target, "first", &replacement));
+        assert_eq!(
+            injector.pin_codex_input_router(&target, "first", &replacement),
+            expected
+        );
+        // This is pre-dispatch state: no provider/process call was permitted.
+        let frozen: InputStore =
+            serde_json::from_slice(&serde_json::to_vec(&expected).unwrap()).unwrap();
+        assert!(matches!(frozen,InputStore::Codex {home,..} if home.ends_with("original-worker")));
+        // Ordinary fallback is free of receipt-only route pins.
+        injector.abandon_input_store_preparation(&target, "first", false);
+        assert!(injector.codex_input_router_matches(&target, "first", &replacement));
+    }
+
+    #[test]
+    fn native_consumption_changed_worker_before_handover_can_reprepare_and_deliver_once() {
+        use crate::relay::inject::InputStore;
+        struct Routes {
+            store: InputStore,
+            sends: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl crate::relay::codex::router::CodexRoutes for Routes {
+            fn input_store(&self) -> Option<InputStore> {
+                Some(self.store.clone())
+            }
+            fn recorded(&self, _: &str, _: &str) -> bool {
+                false
+            }
+            fn queue_waiting(&self, _: &str, _: &str) -> Option<bool> {
+                Some(false)
+            }
+            fn relay_waiting(&self, _: &str) -> Option<bool> {
+                Some(false)
+            }
+            fn idle(&self, _: &str) -> bool {
+                true
+            }
+            fn app_server(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<bool, crate::relay::codex::app_server::TurnError> {
+                self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(true)
+            }
+            fn window(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<bool, crate::relay::codex::app_server::TurnError> {
+                Ok(false)
+            }
+            fn terminal_live(&self, _: &str) -> bool {
+                false
+            }
+            fn queue_send(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<(), crate::relay::codex::router::QueueError> {
+                panic!("unexpected queue write")
+            }
+            fn cleanup(&self, _: &str, _: &str) {}
+        }
+        let world = world();
+        let source = |name: &str| InputStore::Codex {
+            home: world._temp.path().join(name),
+            sqlite_home: world._temp.path().join(name).join("sqlite"),
+        };
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let original = CodexRouter::new(Arc::new(Routes {
+            store: source("original"),
+            sends: sends.clone(),
+        }));
+        let replacement = CodexRouter::new(Arc::new(Routes {
+            store: source("replacement"),
+            sends: sends.clone(),
+        }));
+        let injector = LocalInjector::new(
+            world.sessions.config.clone(),
+            world.table.clone(),
+            replacement,
+            ServingPath::default(),
+        );
+        let target = Target::new(SessionKind::Codex, THREAD);
+        let message = "changed-before-first-handover";
+        assert_eq!(
+            injector.pin_codex_input_router(&target, message, &original),
+            source("original")
+        );
+        assert!(matches!(
+            injector.inject(&target, message, "body"),
+            InjectOutcome::Waiting(_)
+        ));
+        assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!injector
+            .input_route_pins
+            .lock()
+            .unwrap()
+            .contains(&(target.key(), message.into())));
+        assert!(!injector
+            .input_stores
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(key, _)| *key == (target.key(), message.into())));
+        assert_eq!(
+            injector.prepare_input_store(&target, message),
+            Some(source("replacement"))
+        );
+        assert_eq!(
+            injector.inject(&target, message, "body"),
+            InjectOutcome::Delivered
+        );
+        assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

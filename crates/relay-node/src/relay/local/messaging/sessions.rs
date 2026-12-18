@@ -5,7 +5,7 @@ use super::super::{FleetCodexResolutionRouter, LocalInjector};
 use crate::relay::harness::messaging::{
     DeliverySupport, FramingPolicy, MessagePayload, MessagingCapabilities, MessagingHarness,
 };
-use crate::relay::inject::InjectOutcome;
+use crate::relay::inject::{InjectOutcome, Injector};
 use crate::relay::store::{SessionKind, Target};
 use crate::relay::{cursor_cli, devin};
 use std::sync::Arc;
@@ -78,11 +78,36 @@ impl CodexHarness {
             }
             FleetCodexResolutionRouter::NotManaged => self.injector.codex.clone(),
         };
-        if hooks {
+        if !self
+            .injector
+            .codex_input_router_matches(target, &payload.id, &router)
+        {
+            // No provider call happened. Retire this preparation so a fresh
+            // attempt can bind the replacement instead of pinning it forever.
+            self.injector
+                .abandon_input_store_preparation(target, &payload.id, true);
+            return InjectOutcome::Waiting(
+                "Waiting for the Codex worker to be prepared again.".into(),
+            );
+        }
+        let input_store = router
+            .input_store()
+            .unwrap_or(crate::relay::inject::InputStore::Unavailable);
+        let outcome = if hooks {
             router.inject_with(&target.id, &payload.id, &payload.text, &pointer)
         } else {
             router.inject_queued(&target.id, &payload.id, &payload.text, &pointer, false)
+        };
+        if matches!(
+            outcome,
+            InjectOutcome::Delivered
+                | InjectOutcome::Accepted(_)
+                | InjectOutcome::WaitingForTurn(_)
+        ) {
+            self.injector
+                .remember_input_store(target, &payload.id, input_store);
         }
+        outcome
     }
 }
 

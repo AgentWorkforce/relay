@@ -38,6 +38,7 @@ import {
 import { linkEnrolledNodeToProjectPin, type EnrolledNodePinResult } from '../lib/enrollment-pin.js';
 import { describeError } from '../lib/describe-error.js';
 import { defaultExit } from '../lib/exit.js';
+import { explicitUrlOption } from '../lib/explicit-url-option.js';
 import { parseNonNegativeInteger, parsePositiveInteger } from '../lib/integer-options.js';
 import { sanitizeForTerminalLine } from '../lib/formatting.js';
 import { maskSecret } from '../lib/redact.js';
@@ -62,6 +63,14 @@ export function buildCloudSyncPatchExcludeArgs(): string {
 // ── Types ────────────────────────────────────────────────────────────────────
 
 type ExitFn = (code: number) => never;
+
+function parseCloudApiUrl(value: string): string {
+  try {
+    return explicitUrlOption(value, '--api-url')!;
+  } catch (error) {
+    throw new InvalidArgumentError((error as Error).message);
+  }
+}
 
 export interface CloudDependencies {
   log: (...args: unknown[]) => void;
@@ -641,7 +650,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
   cloudCommand
     .command('login')
     .description('Authenticate with Agent Relay Cloud (alias of `relay login`)')
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
     .option('--force', 'Force re-authentication even if already logged in')
     .option(
       '--device',
@@ -741,7 +750,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
   cloudCommand
     .command('session')
     .description('Show the canonical Agent Relay Cloud session')
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
     .option('--json', 'Output the session as JSON (access token masked unless --reveal-token)')
     .option('--reveal-token', 'Include the raw access token in --json output')
     .option(
@@ -795,7 +804,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
   cloudCommand
     .command('whoami')
     .description('Show current authentication status')
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
     .action(async (options: { apiUrl?: string }) => {
       const started = Date.now();
       let success = false;
@@ -854,7 +863,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
   cloudCommand
     .command('workspaces')
     .description('List the Cloud workspaces this login can use, with their IDs')
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
     .option('--json', 'Print raw JSON response', false)
     .action(async (options: { apiUrl?: string; json?: boolean }) => {
       const started = Date.now();
@@ -897,7 +906,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
     .command('connect')
     .description('Connect a provider via interactive SSH session')
     .argument('<provider>', `Provider to connect (${getProviderHelpText()})`)
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
     .option('--language <language>', 'Sandbox language/image', 'typescript')
     .option('--timeout <seconds>', 'Connection timeout in seconds', parsePositiveInteger, 300)
     .action(async (providerArg: string, options: { apiUrl?: string; language: string; timeout: number }) => {
@@ -1044,7 +1053,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
     .command('run')
     .description('Submit a workflow run')
     .argument('<workflow>', 'Workflow file path or inline workflow content')
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
     .option('--file-type <type>', 'Workflow type: yaml or ts', parseWorkflowFileType)
     .option('--relayflow-version <version>', 'Relayflow engine generation: v1 or v2', parseRelayflowVersion)
     .option('--sync-code', 'Upload the current working directory before running')
@@ -1110,7 +1119,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
     .command('schedule')
     .description('Schedule a repeatable workflow run')
     .argument('<workflow>', 'Workflow file path or inline workflow content')
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
     .option('--file-type <type>', 'Workflow type: yaml or ts', parseWorkflowFileType)
     .option(
       '--relayflow-version <version>',
@@ -1180,7 +1189,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
   cloudCommand
     .command('schedules')
     .description('List scheduled workflow runs')
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
     .option('--json', 'Print raw JSON response', false)
     .action(async (options: { apiUrl?: string; json?: boolean }) => {
       const schedules = await listWorkflowSchedules(options);
@@ -1197,7 +1206,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
     .command('status')
     .description('Fetch workflow run status')
     .argument('<runId>', 'Workflow run id')
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
     .option('--json', 'Print raw JSON response', false)
     .action(async (runId: string, options: { apiUrl?: string; json?: boolean }) => {
       const result = await getRunStatus(runId, options);
@@ -1223,7 +1232,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
     .command('logs')
     .description('Read workflow run logs')
     .argument('<runId>', 'Workflow run id')
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
     .option('--follow', 'Poll until the run is done', false)
     .option('--poll-interval <seconds>', 'Polling interval while following', parsePositiveInteger, 2)
     .option('--offset <bytes>', 'Start reading logs from a byte offset', parseNonNegativeInteger, 0)
@@ -1275,7 +1284,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
     .command('sync')
     .description('Download and apply code changes from a completed workflow run')
     .argument('<runId>', 'Workflow run id')
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
     .option('--dir <path>', 'Local directory to apply the patch to', '.')
     .option('--dry-run', 'Download and display the patch without applying', false)
     .action(async (runId: string, options: { apiUrl?: string; dir?: string; dryRun?: boolean }) => {
@@ -1364,7 +1373,7 @@ export function registerCloudCommands(program: Command, overrides: Partial<Cloud
     .command('cancel')
     .description('Cancel a running workflow')
     .argument('<runId>', 'Workflow run id')
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', parseCloudApiUrl)
     .option('--json', 'Print raw JSON response', false)
     .action(async (runId: string, options: { apiUrl?: string; json?: boolean }) => {
       const result = await cancelWorkflow(runId, options);

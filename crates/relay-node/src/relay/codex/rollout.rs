@@ -6,6 +6,9 @@
 //! reads it to stay out of a busy thread, to settle a handoff (a message is
 //! delivered once its turn is recorded) and to find the final answer.
 
+mod input_receipt;
+pub(crate) use input_receipt::consumed_input;
+
 use super::threads;
 use super::CodexConfig;
 use crate::relay::delivery::policy::MessageRef;

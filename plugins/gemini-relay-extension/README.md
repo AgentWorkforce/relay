@@ -92,6 +92,7 @@ Each agent registers with the relay and can message the others.
 
 - Gemini CLI
 - Node.js >= 18
+- A lasting Agent Relay CLI install (`npm install -g agent-relay`)
 - `curl` and `jq` (for shell hooks)
 
 ## Environment variables

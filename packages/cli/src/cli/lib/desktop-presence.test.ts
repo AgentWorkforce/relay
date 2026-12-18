@@ -4,7 +4,12 @@ import path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { desktopAppInstalled, foreignCoreRunning, startDesktopCore } from './desktop-presence.js';
+import {
+  desktopAppInstalled,
+  findSafeSystemctl,
+  foreignCoreRunning,
+  startDesktopCore,
+} from './desktop-presence.js';
 import type { CoreClient } from './relay-node.js';
 
 let home: string;
@@ -122,19 +127,51 @@ describe('startDesktopCore', () => {
           launched.push([command, ...args].join(' '));
         },
         executable: (file: string) => files.includes(file),
+        systemctl: () => 'systemctl',
       },
     };
   }
   const IS_ENABLED = 'systemctl --user is-enabled --quiet agent-relay.service';
 
+  it('runs only an installed systemctl outside package folders and symlink targets', () => {
+    const project = path.join(home, 'project');
+    const packageBin = path.join(project, 'node_modules', '.bin');
+    const aliasBin = path.join(home, 'alias-bin');
+    const safeBin = path.join(home, 'safe-bin');
+    for (const dir of [packageBin, aliasBin, safeBin]) fs.mkdirSync(dir, { recursive: true });
+    const planted = path.join(packageBin, 'systemctl');
+    const safe = path.join(safeBin, 'systemctl');
+    fs.writeFileSync(planted, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+    fs.writeFileSync(safe, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+    fs.symlinkSync(planted, path.join(aliasBin, 'systemctl'));
+    const env = { PATH: [packageBin, aliasBin].join(path.delimiter) };
+    expect(findSafeSystemctl(env, project)).toBeUndefined();
+    env.PATH += `${path.delimiter}${safeBin}`;
+    expect(findSafeSystemctl(env, project)).toBe(fs.realpathSync(safe));
+    expect(findSafeSystemctl({ PATH: safeBin }, '/')).toBeUndefined();
+    const fake = effects({
+      [`${fs.realpathSync(safe)} --user is-enabled --quiet agent-relay.service`]: 0,
+      [`${fs.realpathSync(safe)} --user start agent-relay.service`]: 0,
+    });
+    const guarded = {
+      ...fake.effects,
+      systemctl: (settings: NodeJS.ProcessEnv) => findSafeSystemctl(settings, project),
+    };
+    expect(startDesktopCore('linux', home, env, guarded)).toBe('systemctl --user start agent-relay.service');
+    expect(fake.ran).toEqual([
+      `${fs.realpathSync(safe)} --user is-enabled --quiet agent-relay.service`,
+      `${fs.realpathSync(safe)} --user start agent-relay.service`,
+    ]);
+  });
+
   it('opens the macOS app in the background, hidden', () => {
     const fake = effects();
     expect(startDesktopCore('darwin', home, {}, fake.effects)).toBe('open -g -j -b com.agentrelay.desktop');
-    expect(fake.ran).toEqual(['open -g -j -b com.agentrelay.desktop']);
+    expect(fake.ran).toEqual(['/usr/bin/open -g -j -b com.agentrelay.desktop']);
   });
 
   it('throws when macOS cannot open the app, as after an uninstall', () => {
-    const fake = effects({ 'open -g -j -b com.agentrelay.desktop': 1 });
+    const fake = effects({ '/usr/bin/open -g -j -b com.agentrelay.desktop': 1 });
     expect(() => startDesktopCore('darwin', home, {}, fake.effects)).toThrow('exited with 1');
   });
 

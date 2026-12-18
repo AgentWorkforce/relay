@@ -59,6 +59,8 @@ for target_spec in "${TARGETS[@]}"; do
 
     if bun build \
         --compile \
+        --no-compile-autoload-dotenv \
+        --no-compile-autoload-bunfig \
         --minify \
         --target="$target" \
         --define="process.env.AGENT_RELAY_VERSION=\"$VERSION\"" \
@@ -95,6 +97,8 @@ info "Building for current platform..."
 CURRENT_OUTPUT="$RELEASE_DIR/agent-relay"
 if bun build \
     --compile \
+    --no-compile-autoload-dotenv \
+    --no-compile-autoload-bunfig \
     --minify \
     --define="process.env.AGENT_RELAY_VERSION=\"$VERSION\"" \
     --external better-sqlite3 \

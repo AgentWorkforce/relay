@@ -67,6 +67,9 @@ pub struct T3Handoff {
 
 /// The routes into a thread and what the router reads about it.
 pub trait CodexRoutes: Send + Sync {
+    fn input_store(&self) -> Option<crate::relay::inject::InputStore> {
+        None
+    }
     /// An exact live desktop-window client, never merely a loaded thread.
     fn native_window_owner(&self, _thread: &str) -> Option<String> {
         None
@@ -304,6 +307,9 @@ pub struct CodexRouter {
 }
 
 impl CodexRouter {
+    pub(crate) fn input_store(&self) -> Option<crate::relay::inject::InputStore> {
+        self.routes.input_store()
+    }
     pub fn new(routes: Arc<dyn CodexRoutes>) -> CodexRouter {
         CodexRouter {
             routes,
@@ -454,6 +460,44 @@ impl CodexRouter {
         // can cross the bounded recording grace without ever resending.
         self.remember_once(message_id);
         InjectOutcome::Accepted(QUEUE_UNREADABLE.into())
+    }
+
+    /// Observe the original delivery independently of full model-input Read
+    /// evidence. Only an existing, untaken hook offer may finish routing; an
+    /// absent, taken or unreadable claim never authorizes another submission.
+    pub(crate) fn continue_input_handoff(
+        &self,
+        thread: &str,
+        message_id: &str,
+        text: &str,
+        pointer: &dyn Fn() -> Option<String>,
+        resume_untaken_offer: bool,
+    ) -> InjectOutcome {
+        let offered = self
+            .turns()
+            .is_some_and(|turns| turns.claimed(message_id) == super::turn_hook::Claimed::Offered)
+            || self
+                .stop_hook
+                .as_ref()
+                .is_some_and(|inbox| inbox.is_held(message_id));
+        if offered {
+            if resume_untaken_offer {
+                // inject_with atomically claims/withdraws the offer before
+                // another route can take it; a racing hook stays observable.
+                self.inject_with(thread, message_id, text, pointer)
+            } else {
+                let reference = MessageRef::of(message_id);
+                if self.routes.recorded(thread, &reference) {
+                    self.delivered(thread, message_id, &reference)
+                } else {
+                    // This is positively untaken, not an accepted handover
+                    // missing its recording. Do not start a recording grace.
+                    InjectOutcome::WaitingForTurn(super::turn_hook::WAITING.into())
+                }
+            }
+        } else {
+            self.observe(thread, message_id)
+        }
     }
 
     /// Puts `text` into `thread`, never through a running turn's hook:

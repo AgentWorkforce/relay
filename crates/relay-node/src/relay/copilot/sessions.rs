@@ -136,9 +136,8 @@ pub fn hook_answer(
         return None;
     }
     let hook = table.process(pid).filter(|p| p.uid == uid)?;
-    // On Windows the helper runs under the PowerShell Copilot starts hooks
-    // with; the runtime is that shell's parent. Resolved once: every check
-    // below, and the record, use this shell and runtime.
+    // The managed helper is a direct child of Copilot's signed runtime.
+    // Resolve both once so every later check uses the same incarnations.
     let launch = proof::hook_launch(table, &hook)?;
     let runtime = table
         .process(launch.runtime)
@@ -174,8 +173,7 @@ pub fn hook_answer(
     }
     #[cfg(debug_assertions)]
     let began = std::time::Instant::now();
-    // `caller_is_hook` read the shell's command line above; the shell still
-    // being the one resolved binds that read to this launch.
+    // The helper and its direct runtime parent must remain the same processes.
     let holds = proof::launch_holds(config, table, &launch, uid, sid);
     let hook_same = launch.current(table);
     let runtime_same = table.process(runtime.pid) == Some(runtime);
@@ -388,16 +386,15 @@ mod tests {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
-    use crate::relay::copilot::proof::tests::{fixture, HOOK_SHELL};
+    use crate::relay::copilot::proof::tests::fixture;
     use crate::relay::copilot::CopilotSettings;
 
     const SID: &str = "1069773c-0824-4fad-b7f9-d3dc3c4ed148";
     const HELPER: &str = r"C:\Users\me\AppData\Local\Programs\AgentRelay\bin\agent-relay-probe.exe";
 
-    /// The helper runs under the PowerShell Copilot starts hooks with; the
-    /// chat it records is the runtime's, not the shell's.
+    /// The helper runs directly under Copilot's signed runtime.
     #[test]
-    fn a_windows_hook_records_the_copilot_runtime_not_its_shell() {
+    fn a_windows_hook_records_the_direct_copilot_runtime() {
         let (_home, config, table, _) = fixture();
         CopilotSettings::new(&config, HELPER.into())
             .set_enabled(true)
@@ -409,16 +406,9 @@ mod windows_tests {
             .insert(HELPER.into());
         let hooks: Value =
             serde_json::from_slice(&std::fs::read(config.hooks_file()).unwrap()).unwrap();
-        let command = hooks["hooks"]["sessionStart"][0]["powershell"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        assert_eq!(hooks["hooks"]["sessionStart"][0]["exec"], HELPER);
         {
             let mut all = table.processes.lock().unwrap();
-            all.get_mut(&105).unwrap().arguments = [HOOK_SHELL, "-nop", "-nol", "-c", &command]
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
             let hook = all.get_mut(&103).unwrap();
             hook.executable = Some(HELPER.into());
             hook.arguments = [HELPER, "copilot-hook", "--event", "start"]
@@ -430,5 +420,15 @@ mod windows_tests {
         assert!(hook_answer(&config, &table, 501, 103, &payload).is_some());
         let record = read(&config, SID).unwrap().unwrap();
         assert_eq!((record.pid, record.start), (102, 102));
+        // The same signed helper and arguments launched by an ordinary tool
+        // PowerShell are not a Copilot hook.
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&103)
+            .unwrap()
+            .parent = 105;
+        assert!(hook_answer(&config, &table, 501, 103, &payload).is_none());
     }
 }
