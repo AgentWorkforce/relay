@@ -81,10 +81,11 @@ pub const PERSON_TURNS_ON: [&str; 32] = [
 
 /// Lists only the person adds to, in Settings, for the same reason: the
 /// senders trusted like the person, the repositories spawned agents work
-/// in, the Claude Code folders whose sessions are put on the relay. An
-/// agent may remove entries.
-pub const PERSON_ADDS: [&str; 3] = [
+/// in, the Claude Code folders and Codex homes whose sessions are put on
+/// the relay. An agent may remove entries.
+pub const PERSON_ADDS: [&str; 4] = [
     "claude_config_dirs",
+    crate::relay::codex_dirs::SETTING,
     "spawn_repositories",
     crate::relay::trusted::SETTING,
 ];
@@ -101,10 +102,11 @@ pub const PERSON_SETS: [&str; 1] = ["question_escalation_inbox"];
 /// agent may narrow it.
 pub const PERSON_WIDENS: [&str; 1] = [crate::relay::delegation::SETTING];
 
-/// Settings with a part only the person turns on: a watched folder's
-/// sharing, a spawned harness's full access.
-pub const PERSON_TURNS_ON_PART: [(&str, &str); 2] = [
+/// Settings with a part only the person turns on: a watched folder's or
+/// Codex home's sharing, a spawned harness's full access.
+pub const PERSON_TURNS_ON_PART: [(&str, &str); 3] = [
     ("claude_config_dir", "shared"),
+    (crate::relay::codex_dirs::CHOICE_SETTING, "shared"),
     ("spawn_harnesses", "full_access"),
 ];
 
@@ -257,6 +259,7 @@ fn unavailable(key: &str) -> String {
 fn stands_for(key: &str) -> &str {
     match key {
         "claude_config_dir" => "claude_config_dirs",
+        "codex_home" => "codex_homes",
         "direct_delivery_default" => "direct_delivery",
         _ => key,
     }

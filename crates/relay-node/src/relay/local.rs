@@ -1005,7 +1005,7 @@ fn fleet_worker_name(table: &dyn ProcessTable, pid: i32) -> Option<String> {
     fleet_worker_home(table, pid).map(|(name, _)| name)
 }
 
-fn fleet_worker_home(table: &dyn ProcessTable, pid: i32) -> Option<(String, PathBuf)> {
+pub(crate) fn fleet_worker_home(table: &dyn ProcessTable, pid: i32) -> Option<(String, PathBuf)> {
     let raw = table.environment_var(pid, "CODEX_SQLITE_HOME")?;
     let path = PathBuf::from(raw.trim());
     if !path.is_absolute() || path.parent()?.file_name()? != "relay-agents" {

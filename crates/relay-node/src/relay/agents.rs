@@ -77,7 +77,10 @@ fn checked_by_owner(key: &str) -> bool {
 /// days) its owner checks and saves as given, never an on/off choice a
 /// default pass could reverse.
 fn is_list_setting(key: &str) -> bool {
-    claude_dirs::is_folder_setting(key) || trusted::is_list_key(key) || key == retention::SETTING
+    claude_dirs::is_folder_setting(key)
+        || crate::relay::codex_dirs::is_home_setting(key)
+        || trusted::is_list_key(key)
+        || key == retention::SETTING
 }
 
 /// The `auto_join_repositories` list a change gives, as it is saved.
@@ -1731,8 +1734,8 @@ impl Core {
                 if write_only(key) || is_list_setting(key) {
                     // A one-time default, not a choice to record: once it has
                     // written, the tool's own settings name the value, which the
-                    // default pass already leaves alone. The Claude folders are
-                    // a list no default pass touches.
+                    // default pass already leaves alone. The Claude folders and
+                    // Codex homes are lists no default pass touches.
                     for extension in &self.plugins.settings {
                         if let Some(result) = extension.set(key, value) {
                             result.map_err(RpcError::setting_refused)?;

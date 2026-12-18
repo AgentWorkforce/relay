@@ -28,11 +28,17 @@
 //! opt-in are kept in
 //! `claude-config-dirs.json` in the relay home, which the core and the probe
 //! both read. Each folder is listed once, by its real path.
+//!
+//! The provider-neutral machinery (the recorded file and its lock, change
+//! detection, siblings, shared choices) is `config_dirs`; this module is
+//! Claude Code's [`SPEC`] and what only Claude has.
 
+use crate::relay::config_dirs::{self, ConfigDirs, Spec};
+pub(crate) use crate::relay::config_dirs::{expand_tilde, file_stamp, lock_path, real};
+pub use crate::relay::config_dirs::{parse_list, FolderChoice, Origin, WatchedDir};
 use crate::relay::process::ProcessTable;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
-use std::io::Write;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -60,48 +66,18 @@ pub const FILE: &str = "claude-config-dirs.json";
 /// How often running processes are looked at for a new folder.
 const SCAN_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Why a folder is watched.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Origin {
-    /// The desktop's own `CLAUDE_CONFIG_DIR`, else `~/.claude`.
-    Default,
-    /// A `.claude` or `.claude-<name>` folder beside the default.
-    Sibling,
-    /// Named in `AGENT_RELAY_CLAUDE_CONFIG_DIRS`.
-    Environment,
-    /// Added in Settings.
-    Added,
-    /// A running Claude Code session's `CLAUDE_CONFIG_DIR`.
-    Running,
-}
-
-/// One watched folder.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WatchedDir {
-    pub path: PathBuf,
-    pub origin: Origin,
-    /// Its sessions may be put on the relay and uploaded.
-    pub shared: bool,
-}
-
-/// The person's choices for one folder. Missing means the defaults; a later
-/// field (the workspace the folder's sessions go to) fits beside `shared`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FolderChoice {
-    #[serde(default = "yes")]
-    pub shared: bool,
-}
-
-impl Default for FolderChoice {
-    fn default() -> FolderChoice {
-        FolderChoice { shared: true }
-    }
-}
-
-fn yes() -> bool {
-    true
-}
+/// Claude Code's config folders: `.claude` and `.claude-<name>` siblings,
+/// `AGENT_RELAY_CLAUDE_CONFIG_DIRS`, running sessions' `CLAUDE_CONFIG_DIR`.
+pub static SPEC: Spec = Spec {
+    env_var: DIRS_ENV,
+    file: FILE,
+    sibling_prefix: ".claude",
+    process_env: "CLAUDE_CONFIG_DIR",
+    markers: &[],
+    noun: "Claude Code folder",
+    plural: "Claude folders",
+    choices: "Claude folder choices",
+};
 
 /// What `claude-config-dirs.json` keeps.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,17 +99,28 @@ pub struct Recorded {
 impl Recorded {
     /// The choices for `path`, matched by its real path too.
     pub fn choice(&self, path: &Path) -> FolderChoice {
-        self.folders
-            .get(path)
-            .or_else(|| {
-                let path = real(path);
-                self.folders
-                    .iter()
-                    .find(|(folder, _)| real(folder) == path)
-                    .map(|(_, choice)| choice)
-            })
-            .cloned()
-            .unwrap_or_default()
+        config_dirs::choice(&self.folders, path)
+    }
+}
+
+impl config_dirs::Record for Recorded {
+    fn added(&self) -> &Vec<PathBuf> {
+        &self.added
+    }
+    fn added_mut(&mut self) -> &mut Vec<PathBuf> {
+        &mut self.added
+    }
+    fn running(&self) -> &Vec<PathBuf> {
+        &self.running
+    }
+    fn running_mut(&mut self) -> &mut Vec<PathBuf> {
+        &mut self.running
+    }
+    fn folders(&self) -> &BTreeMap<PathBuf, FolderChoice> {
+        &self.folders
+    }
+    fn folders_mut(&mut self) -> &mut BTreeMap<PathBuf, FolderChoice> {
+        &mut self.folders
     }
 }
 
@@ -161,85 +148,50 @@ impl ClaudeDirs {
         home: &Path,
         relay_home: &Path,
     ) -> ClaudeDirs {
+        let dirs = ConfigDirs::from_env(&SPEC, env, home, relay_home);
         ClaudeDirs {
-            environment: env(DIRS_ENV)
-                .map(|value| parse_list(&value, home))
-                .unwrap_or_default(),
-            file: Some(relay_home.join(FILE)),
+            environment: dirs.environment,
+            file: dirs.file,
             private_root: None,
+        }
+    }
+
+    /// These folders as `config_dirs` reads and writes them. A Dev build's
+    /// private file that fails its checks is neither read nor written.
+    fn generic(&self) -> ConfigDirs {
+        ConfigDirs {
+            spec: &SPEC,
+            environment: self.environment.clone(),
+            file: self.file.clone(),
+            refusal: (!self.valid_private_state()).then(|| {
+                "Development Claude settings must use a private owned file without symbolic links."
+                    .to_string()
+            }),
         }
     }
 
     /// The added and seen folders; an absent or unreadable file is none.
     pub fn recorded(&self) -> Recorded {
-        if !self.valid_private_state() {
-            return Recorded::default();
-        }
-        self.file
-            .as_deref()
-            .and_then(|file| std::fs::read(file).ok())
-            .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default()
+        self.generic().recorded()
     }
 
     /// Whether `folder`, as a change to the added folders names it, is
     /// added already: saved in Settings, deleted since or also found
     /// another way included.
     pub fn is_added(&self, folder: &str, home: &Path) -> bool {
-        let path = expand_tilde(folder.trim(), home);
-        self.recorded().added.contains(&path)
+        self.generic().is_added::<Recorded>(folder, home)
     }
 
     /// Replaces the folders added in Settings. Each new one must be an
     /// existing folder, given by an absolute or `~` path.
     pub fn set_added(&self, folders: &[String], home: &Path) -> Result<(), String> {
-        let known = self.recorded().added;
-        let mut added = Vec::new();
-        for folder in folders {
-            let path = expand_tilde(folder.trim(), home);
-            if !path.is_absolute() {
-                return Err(format!("{} is not a full path.", folder.trim()));
-            }
-            // A folder added before and since deleted is kept as it was, so
-            // it never blocks removing another.
-            if !path.is_dir() && !known.contains(&path) {
-                return Err(format!("{} is not a folder.", path.display()));
-            }
-            if !added.contains(&path) {
-                added.push(path);
-            }
-        }
-        self.update(|recorded| {
-            recorded.added = added;
-            true
-        })
+        self.generic().set_added::<Recorded>(folders, home)
     }
 
     /// Shares a watched folder's sessions, or stops sharing them.
     pub fn set_shared(&self, folder: &str, shared: bool, default: &Path) -> Result<(), String> {
-        let path = PathBuf::from(folder.trim());
-        let Some(watched) = self
-            .watched(default)
-            .into_iter()
-            .find(|dir| dir.path == path || real(&dir.path) == real(&path))
-        else {
-            return Err(format!(
-                "{} is not a watched Claude Code folder.",
-                path.display()
-            ));
-        };
-        self.update(|recorded| {
-            let real_path = real(&watched.path);
-            recorded
-                .folders
-                .retain(|known, _| known != &watched.path && real(known) != real_path);
-            if !shared {
-                recorded
-                    .folders
-                    .insert(watched.path.clone(), FolderChoice { shared });
-            }
-            true
-        })
+        self.generic()
+            .set_shared::<Recorded>(folder, shared, default)
     }
 
     /// Whether the person turned Claude Code cloud sessions on.
@@ -279,24 +231,7 @@ impl ClaudeDirs {
         if self.private_root.is_some() {
             return false;
         }
-        let mut wrote = false;
-        let _ = self.update(|recorded| {
-            let mut running: Vec<PathBuf> = recorded
-                .running
-                .iter()
-                .filter(|path| path.is_dir())
-                .cloned()
-                .collect();
-            for path in seen {
-                if path.is_dir() && !running.contains(path) {
-                    running.push(path.clone());
-                }
-            }
-            wrote = running != recorded.running;
-            recorded.running = running;
-            wrote
-        });
-        wrote
+        self.generic().record_running::<Recorded>(seen)
     }
 
     /// Reads, changes and writes the file under an exclusive lock, so the
@@ -304,38 +239,7 @@ impl ClaudeDirs {
     /// folder must never come back shared). `change` says whether it
     /// changed anything; nothing is written when it did not.
     fn update(&self, change: impl FnOnce(&mut Recorded) -> bool) -> Result<(), String> {
-        if !self.valid_private_state() {
-            return Err(
-                "Development Claude settings must use a private owned file without symbolic links."
-                    .into(),
-            );
-        }
-        let Some(file) = self.file.as_deref() else {
-            return Ok(());
-        };
-        let failed = |error: std::io::Error| {
-            format!(
-                "Could not save the Claude folders to {}: {error}",
-                file.display()
-            )
-        };
-        let _lock = FileLock::exclusive(&lock_path(file)).map_err(failed)?;
-        // Discovery must not overwrite unreadable consent choices with the
-        // permissive read-only fallback while recording a newly seen login.
-        let mut recorded = match std::fs::read(file) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
-                format!(
-                    "Could not decode Claude folder choices at {}: {error}",
-                    file.display()
-                )
-            })?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Recorded::default(),
-            Err(error) => return Err(failed(error)),
-        };
-        if !change(&mut recorded) {
-            return Ok(());
-        }
-        write_private(file, &recorded).map_err(failed)
+        self.generic().update(change)
     }
 
     /// Every watched folder, the default first, each once by real path.
@@ -346,32 +250,7 @@ impl ClaudeDirs {
 
     /// Uses a caller-validated consent snapshot for mutation-sensitive work.
     pub fn watched_recorded(&self, default: &Path, recorded: &Recorded) -> Vec<WatchedDir> {
-        let dir = |path: PathBuf, origin| WatchedDir {
-            shared: recorded.choice(&path).shared,
-            path,
-            origin,
-        };
-        let mut found = vec![dir(default.to_path_buf(), Origin::Default)];
-        found.extend(
-            siblings(default)
-                .into_iter()
-                .map(|path| dir(path, Origin::Sibling)),
-        );
-        for (paths, origin) in [
-            (&self.environment, Origin::Environment),
-            (&recorded.added, Origin::Added),
-            (&recorded.running, Origin::Running),
-        ] {
-            found.extend(
-                paths
-                    .iter()
-                    .filter(|path| path.is_dir())
-                    .map(|path| dir(path.clone(), origin)),
-            );
-        }
-        let mut seen = HashSet::new();
-        found.retain(|dir| seen.insert(real(&dir.path)));
-        found
+        self.generic().watched_recorded(default, recorded)
     }
 
     /// Every shared watched folder but the default.
@@ -404,7 +283,7 @@ impl ClaudeDirs {
 /// is unchanged (its size, modification time and inode), so a folder turned
 /// off is refused by the next consent check.
 pub fn unshared_folders() -> Vec<PathBuf> {
-    type Stamp = Option<(u64, i64, i64, u64)>;
+    type Stamp = Option<config_dirs::Stamp>;
     static CACHE: Mutex<Option<(Stamp, Vec<PathBuf>)>> = Mutex::new(None);
     let env = |key: &str| std::env::var(key).ok();
     let Ok(home) = crate::relay::paths::home() else {
@@ -489,126 +368,7 @@ pub fn in_folders(transcript: &Path, folders: &[PathBuf]) -> bool {
 
 /// The `.claude` and `.claude-<name>` folders beside `default`, sorted.
 pub fn siblings(default: &Path) -> Vec<PathBuf> {
-    let Some(parent) = default.parent() else {
-        return Vec::new();
-    };
-    let mut found: Vec<PathBuf> = std::fs::read_dir(parent)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            name == ".claude" || name.starts_with(".claude-")
-        })
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
-    found.sort();
-    found
-}
-
-/// A colon-separated list of folders (semicolons on Windows, where a drive
-/// letter takes the colon); `~` is the home folder.
-pub fn parse_list(value: &str, home: &Path) -> Vec<PathBuf> {
-    let separator = if cfg!(windows) { ';' } else { ':' };
-    let mut found = Vec::new();
-    for part in value
-        .split(separator)
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-    {
-        let path = expand_tilde(part, home);
-        if path.is_absolute() && !found.contains(&path) {
-            found.push(path);
-        }
-    }
-    found
-}
-
-fn expand_tilde(path: &str, home: &Path) -> PathBuf {
-    match path.strip_prefix('~') {
-        Some("") => home.to_path_buf(),
-        Some(rest) if rest.starts_with('/') => home.join(&rest[1..]),
-        _ => PathBuf::from(path),
-    }
-}
-
-fn real(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// `claude-config-dirs.json.lock`, beside the file.
-fn lock_path(file: &Path) -> PathBuf {
-    let mut path = file.as_os_str().to_owned();
-    path.push(".lock");
-    PathBuf::from(path)
-}
-
-/// Length, modification time (seconds, nanoseconds) and inode of `file`,
-/// which change whenever it is rewritten.
-#[cfg(unix)]
-fn file_stamp(file: &Path) -> Option<(u64, i64, i64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(file).ok()?;
-    Some((m.len(), m.mtime(), m.mtime_nsec(), m.ino()))
-}
-
-/// Windows has no inode in std; the length and the modification time,
-/// which `write_private`'s rename carries over from the new file, tell a
-/// rewrite apart.
-#[cfg(windows)]
-fn file_stamp(file: &Path) -> Option<(u64, i64, i64, u64)> {
-    let m = std::fs::metadata(file).ok()?;
-    let modified = m
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
-    Some((
-        m.len(),
-        i64::try_from(modified.as_secs()).ok()?,
-        i64::from(modified.subsec_nanos()),
-        0,
-    ))
-}
-
-/// An exclusive `flock` held until dropped (closing the file releases it).
-struct FileLock {
-    // Never read: holding the file open is what keeps the lock.
-    _file: std::fs::File,
-}
-
-impl FileLock {
-    fn exclusive(path: &Path) -> std::io::Result<FileLock> {
-        let file = crate::platform::fs::lock_exclusive(path)?;
-        Ok(FileLock { _file: file })
-    }
-}
-
-fn write_private(file: &Path, recorded: &Recorded) -> std::io::Result<()> {
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut bytes = serde_json::to_vec_pretty(recorded)?;
-    bytes.push(b'\n');
-    let mut temporary = file.as_os_str().to_owned();
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    temporary.push(format!(".{}.{next}.tmp", std::process::id()));
-    let temporary = PathBuf::from(temporary);
-    let mut out = crate::platform::fs::private(
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true),
-    )
-    .open(&temporary)?;
-    out.write_all(&bytes)?;
-    out.sync_all()?;
-    // Closed before the rename, so no handle of this core outlives it.
-    drop(out);
-    std::fs::rename(&temporary, file)
+    config_dirs::siblings(&SPEC, default)
 }
 
 #[cfg(test)]

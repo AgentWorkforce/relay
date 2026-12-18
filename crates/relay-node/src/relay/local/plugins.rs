@@ -403,18 +403,32 @@ pub fn plugins_with_options(
                 .with_managed(managed),
         ),
         settings: {
+            // The Codex homes watched (`codex_dirs`), kept in this client's
+            // relay home; nothing reads them yet beyond Settings.
+            let codex_homes = Arc::new(crate::relay::codex_dirs::CodexHomeSettings::from_env(
+                &env,
+                client_home,
+            ));
             let mut extensions: Vec<Arc<dyn crate::relay::agents::SettingsExtension>> =
                 if development {
                     // Agent Relay Dev leaves shared user-level hook settings
-                    // (Devin, Cursor, Antigravity, etc.) to the production build.
+                    // (Devin, Cursor, Antigravity, etc.) to the production
+                    // build, and the Codex homes, kept in the shared relay
+                    // home, too.
                     vec![settings.clone()]
                 } else if !production {
                     // A profile build's own hooks, marked with its session
                     // socket (`hook_owner`); nothing every build shares.
-                    vec![settings.clone(), stop_hook_settings, session_hook_settings]
+                    vec![
+                        settings.clone(),
+                        codex_homes,
+                        stop_hook_settings,
+                        session_hook_settings,
+                    ]
                 } else {
                     vec![
                         settings.clone(),
+                        codex_homes,
                         pi_setup,
                         omp_setup,
                         grok_settings,

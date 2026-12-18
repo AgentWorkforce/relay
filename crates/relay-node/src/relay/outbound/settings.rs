@@ -199,15 +199,34 @@ fn store_key(key: &str) -> bool {
         || crate::relay::question::settings::KEYS.contains(&key)
 }
 
-/// Whether a Claude Code folder is added in Settings already, as saved:
-/// `claude_config_dirs` does not show every one (a deleted folder, one also
-/// found another way), and `settings.set` keeps those.
-fn saved_folder(core: &Core) -> impl Fn(&str) -> bool + '_ {
+/// Whether a Claude Code folder (`claude_config_dirs`) or a Codex home
+/// (`codex_homes`) is added in Settings already, as saved: the list read
+/// does not show every one (a deleted folder, one also found another way),
+/// and `settings.set` keeps those.
+fn saved_folder(core: &Core) -> impl Fn(&str, &str) -> bool + '_ {
     let env = |key: &str| core.config.env.get(key).cloned();
     let relay_home = crate::relay::workspace::relay_home(&env, &core.config.home);
     let dirs =
         crate::relay::claude_dirs::ClaudeDirs::from_env(&env, &core.config.home, &relay_home);
-    move |folder| dirs.is_added(folder, &core.config.home)
+    let homes =
+        crate::relay::codex_dirs::CodexHomes::from_env(&env, &core.config.home, &relay_home);
+    move |key, folder| match key {
+        CODEX_HOMES => homes.is_added(folder, &core.config.home),
+        _ => dirs.is_added(folder, &core.config.home),
+    }
+}
+
+/// The Codex homes, as `settings.get` lists them, and one home's change.
+const CODEX_HOMES: &str = crate::relay::codex_dirs::SETTING;
+const CODEX_HOME: &str = crate::relay::codex_dirs::CHOICE_SETTING;
+
+/// The list a one-folder change names its folder in.
+fn folder_list(key: &str) -> Option<&'static str> {
+    match key {
+        "claude_config_dir" => Some("claude_config_dirs"),
+        CODEX_HOME => Some(CODEX_HOMES),
+        _ => None,
+    }
 }
 
 /// The refusal of the first change in `changes` only the person makes,
@@ -216,7 +235,7 @@ fn saved_folder(core: &Core) -> impl Fn(&str) -> bool + '_ {
 /// nothing.
 fn widening(
     values: &Map<String, Value>,
-    saved_folder: &dyn Fn(&str) -> bool,
+    saved_folder: &dyn Fn(&str, &str) -> bool,
     changes: &Map<String, Value>,
 ) -> Option<OutboundError> {
     let (key, _) = changes
@@ -230,7 +249,7 @@ fn widening(
 /// on, or adds an entry only the person adds.
 fn widens(
     values: &Map<String, Value>,
-    saved_folder: &dyn Fn(&str) -> bool,
+    saved_folder: &dyn Fn(&str, &str) -> bool,
     key: &str,
     asked: &Value,
 ) -> bool {
@@ -262,9 +281,11 @@ fn widens(
             .is_some_and(|asked| crate::relay::delegation::Accept::widens(asked, now.as_ref()));
     }
     match key {
-        // One folder, shared when it was not (or is not watched yet).
-        "claude_config_dir" => {
-            on(asked.get("shared")) && !on(watched(values, asked).and_then(|f| f.get("shared")))
+        // One folder or Codex home, shared when it was not (or is not
+        // watched yet).
+        "claude_config_dir" | CODEX_HOME => {
+            on(asked.get("shared"))
+                && !on(watched(values, key, asked).and_then(|f| f.get("shared")))
         }
         // A harness given full access it did not have.
         "spawn_harnesses" => asked
@@ -282,13 +303,13 @@ fn widens(
     }
 }
 
-/// The watched folder a one-folder change names, as `set_shared` finds it:
-/// by its path trimmed, or the folder that path really is.
-fn watched<'a>(values: &'a Map<String, Value>, asked: &Value) -> Option<&'a Value> {
+/// The watched folder a one-folder change (`key`) names, as `set_shared`
+/// finds it: by its path trimmed, or the folder that path really is.
+fn watched<'a>(values: &'a Map<String, Value>, key: &str, asked: &Value) -> Option<&'a Value> {
     let path = std::path::Path::new(asked.get("path")?.as_str()?.trim());
     let real = |path: &std::path::Path| std::fs::canonicalize(path).ok();
     values
-        .get("claude_config_dirs")?
+        .get(folder_list(key)?)?
         .as_array()?
         .iter()
         .find(|folder| {
@@ -305,7 +326,7 @@ fn watched<'a>(values: &'a Map<String, Value>, asked: &Value) -> Option<&'a Valu
 /// repositories trimmed and without case, as the trusted senders are saved.
 fn added(
     values: &Map<String, Value>,
-    saved_folder: &dyn Fn(&str) -> bool,
+    saved_folder: &dyn Fn(&str, &str) -> bool,
     key: &str,
     asked: &Value,
 ) -> bool {
@@ -316,7 +337,7 @@ fn added(
         .flatten()
         .collect();
     let has = |entry: &str| match key {
-        "claude_config_dirs" => saved_folder(entry),
+        "claude_config_dirs" | CODEX_HOMES => saved_folder(key, entry),
         _ => now
             .iter()
             .filter_map(|known| known.as_str())
@@ -368,7 +389,7 @@ fn restoring(before: &Map<String, Value>, applied: &[AgentSettingsChange]) -> Ma
     for change in applied {
         let key = change.key.as_str();
         let entry = match key {
-            "claude_config_dirs" => before.get(key).map(|folders| {
+            "claude_config_dirs" | CODEX_HOMES => before.get(key).map(|folders| {
                 let added: Vec<Value> = folders
                     .as_array()
                     .into_iter()
@@ -378,7 +399,7 @@ fn restoring(before: &Map<String, Value>, applied: &[AgentSettingsChange]) -> Ma
                     .collect();
                 (key, Value::Array(added))
             }),
-            "claude_config_dir" => change
+            "claude_config_dir" | CODEX_HOME => change
                 .from
                 .as_deref()
                 .and_then(|from| serde_json::from_str::<Value>(from).ok())
@@ -430,9 +451,9 @@ fn refused(
 /// observable stands for it.
 fn observed(values: &Map<String, Value>, key: &str, asked: &Value) -> Option<Value> {
     match key {
-        // One folder of `claude_config_dirs`, by path.
-        "claude_config_dir" => values
-            .get("claude_config_dirs")?
+        // One folder of `claude_config_dirs` or `codex_homes`, by path.
+        "claude_config_dir" | CODEX_HOME => values
+            .get(folder_list(key)?)?
             .as_array()?
             .iter()
             .find(|folder| folder.get("path") == asked.get("path"))
@@ -519,7 +540,7 @@ mod tests {
         saved: &[&str],
         changes: Value,
     ) -> Option<(u16, String, String)> {
-        let saved_folder = |folder: &str| saved.contains(&folder);
+        let saved_folder = |_: &str, folder: &str| saved.contains(&folder);
         widening(&map(values), &saved_folder, &checked(map(changes)).unwrap())
             .map(|error| (error.status, error.code, error.message))
     }
@@ -703,6 +724,35 @@ mod tests {
                 "through a link"
             );
         }
+    }
+
+    /// A Codex home is the person's to add and share, as a Claude folder
+    /// is; removing and unsharing are an agent's too.
+    #[test]
+    fn an_agent_may_unshare_but_not_add_or_share_a_codex_home() {
+        let home = |path: &str, origin: &str, shared: bool| json!({"path": path, "origin": origin, "shared": shared});
+        let now = json!({"codex_homes": [
+            home("/h/.codex", "default", false),
+            home("/h/.codex-2", "sibling", true),
+            home("/opt/codex", "added", true),
+        ]});
+        let saved = ["/opt/codex"];
+        let homes =
+            |list: Value| folders_refusal(now.clone(), &saved, json!({"codex_homes": list}));
+        assert!(homes(json!(["/opt/codex", "/srv/codex"])).is_some());
+        assert_eq!(homes(json!(["/opt/codex"])), None);
+        assert_eq!(homes(json!([])), None);
+        let share =
+            |path: &str, shared: bool| json!({"codex_home": {"path": path, "shared": shared}});
+        let (status, _, message) = refusal(now.clone(), share("/h/.codex", true)).unwrap();
+        assert_eq!(status, 403);
+        assert_eq!(
+            message,
+            "Only the person can turn shared on in codex_home, in Agent Relay's Settings. An agent may turn it off."
+        );
+        assert!(refusal(now.clone(), share("/not/watched", true)).is_some());
+        assert_eq!(refusal(now.clone(), share("/h/.codex-2", true)), None);
+        assert_eq!(refusal(now, share("/h/.codex-2", false)), None);
     }
 
     #[test]
@@ -1419,6 +1469,32 @@ mod tests {
         assert_eq!(changed[0].key, "claude_config_dir");
         assert_eq!(changed[0].from, Some(folder(true).to_string()));
         assert_eq!(changed[0].to, folder(false).to_string());
+    }
+
+    #[test]
+    fn a_codex_home_change_records_and_puts_back_that_homes_values() {
+        let home =
+            |shared: bool| json!({"path": "/h/.codex", "origin": "default", "shared": shared});
+        let added = json!({"path": "/opt/codex", "origin": "added", "shared": true});
+        let before = map(json!({"codex_homes": [home(true), added.clone()]}));
+        let after = map(json!({"codex_homes": [home(false), added]}));
+        let changes = map(json!({"codex_home": {"path": "/h/.codex", "shared": false}}));
+        let changed = differences(&before, &after, &changes, "api", "t");
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].key, "codex_home");
+        assert_eq!(changed[0].from, Some(home(true).to_string()));
+        let list = AgentSettingsChange {
+            key: "codex_homes".into(),
+            from: None,
+            ..changed[0].clone()
+        };
+        assert_eq!(
+            Value::Object(restoring(&before, &[changed[0].clone(), list])),
+            json!({
+                "codex_home": {"path": "/h/.codex", "shared": true},
+                "codex_homes": ["/opt/codex"],
+            })
+        );
     }
 
     #[test]
