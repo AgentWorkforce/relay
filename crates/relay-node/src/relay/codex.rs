@@ -389,9 +389,7 @@ impl CodexConfig {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
-        let codex_home = set("CODEX_HOME")
-            .map(|value| expand(&value, home))
-            .unwrap_or_else(|| home.join(".codex"));
+        let codex_home = default_home(env, home);
         let sqlite_home = set("CODEX_SQLITE_HOME")
             .map(|value| expand(&value, home))
             .unwrap_or_else(|| codex_home.clone());
@@ -410,6 +408,15 @@ impl CodexConfig {
             executable,
         }
     }
+}
+
+/// The desktop's own Codex home: `CODEX_HOME`, else `~/.codex`.
+pub fn default_home(env: &dyn Fn(&str) -> Option<String>, home: &Path) -> PathBuf {
+    env("CODEX_HOME")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(|value| expand(&value, home))
+        .unwrap_or_else(|| home.join(".codex"))
 }
 
 /// How many threads discovery lists.

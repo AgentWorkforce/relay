@@ -81,10 +81,11 @@ pub const PERSON_TURNS_ON: [&str; 32] = [
 
 /// Lists only the person adds to, in Settings, for the same reason: the
 /// senders trusted like the person, the repositories spawned agents work
-/// in, the Claude Code folders whose sessions are put on the relay. An
-/// agent may remove entries.
-pub const PERSON_ADDS: [&str; 3] = [
+/// in, the Claude Code folders and Codex homes whose sessions are put on
+/// the relay. An agent may remove entries.
+pub const PERSON_ADDS: [&str; 4] = [
     "claude_config_dirs",
+    crate::relay::codex_dirs::SETTING,
     "spawn_repositories",
     crate::relay::trusted::SETTING,
 ];
@@ -101,12 +102,45 @@ pub const PERSON_SETS: [&str; 1] = ["question_escalation_inbox"];
 /// agent may narrow it.
 pub const PERSON_WIDENS: [&str; 1] = [crate::relay::delegation::SETTING];
 
-/// Settings with a part only the person turns on: a watched folder's
-/// sharing, a spawned harness's full access.
-pub const PERSON_TURNS_ON_PART: [(&str, &str); 2] = [
+/// Settings with a part only the person turns on: a watched folder's or
+/// Codex home's sharing, a spawned harness's full access.
+pub const PERSON_TURNS_ON_PART: [(&str, &str); 3] = [
     ("claude_config_dir", "shared"),
+    (crate::relay::codex_dirs::CHOICE_SETTING, "shared"),
     ("spawn_harnesses", "full_access"),
 ];
+
+thread_local! {
+    static BY_AGENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `change` as an agent's settings change (`PATCH /settings`), so an
+/// extension that saves under a lock of its own can refuse, against what
+/// it reads under that lock, a widening only the person may make
+/// ([`by_agent`]). The session socket checks first too; this closes the gap
+/// where another process sharing the file narrowed it since.
+pub fn as_agent<T>(change: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BY_AGENT.with(|flag| flag.set(self.0));
+        }
+    }
+    let _reset = Reset(BY_AGENT.with(|flag| flag.replace(true)));
+    change()
+}
+
+/// Whether the settings change running on this thread is an agent's
+/// ([`as_agent`]).
+pub fn by_agent() -> bool {
+    BY_AGENT.with(|flag| flag.get())
+}
+
+/// [`person_only`]'s refusal of `key` when an agent is changing it now
+/// ([`by_agent`]), else `None`.
+pub fn agent_refusal(key: &str) -> Option<String> {
+    by_agent().then(|| person_only(key)).flatten()
+}
 
 /// What only the person may do to `key`, as `GET /settings` says it and
 /// `PATCH /settings` refuses it; `None` when an agent may change it freely.
@@ -257,6 +291,7 @@ fn unavailable(key: &str) -> String {
 fn stands_for(key: &str) -> &str {
     match key {
         "claude_config_dir" => "claude_config_dirs",
+        "codex_home" => "codex_homes",
         "direct_delivery_default" => "direct_delivery",
         _ => key,
     }
