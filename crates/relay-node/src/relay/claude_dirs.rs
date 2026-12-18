@@ -194,6 +194,46 @@ impl ClaudeDirs {
             .set_shared::<Recorded>(folder, shared, default)
     }
 
+    /// [`Self::set_added`] for an agent, which may only narrow the list:
+    /// `narrow_only` refuses a folder the locked saved list lacks.
+    pub fn set_added_as(
+        &self,
+        folders: &[String],
+        home: &Path,
+        narrow_only: Option<&str>,
+    ) -> Result<(), String> {
+        self.generic()
+            .set_added_as::<Recorded>(folders, home, narrow_only)
+    }
+
+    /// [`Self::set_shared`] for an agent, which may only stop sharing:
+    /// `narrow_only` refuses sharing a folder the locked choices leave
+    /// unshared.
+    pub fn set_shared_as(
+        &self,
+        folder: &str,
+        shared: bool,
+        default: &Path,
+        narrow_only: Option<&str>,
+    ) -> Result<(), String> {
+        self.generic()
+            .set_shared_as::<Recorded>(folder, shared, default, narrow_only)
+    }
+
+    /// The added folders and choices as saved (`ConfigDirs::saved_folders`).
+    pub fn saved_folders(&self) -> (Vec<PathBuf>, BTreeMap<PathBuf, FolderChoice>) {
+        self.generic().saved_folders::<Recorded>()
+    }
+
+    /// Puts back what [`Self::saved_folders`] returned, under the lock.
+    pub fn restore_folders(
+        &self,
+        added: Vec<PathBuf>,
+        folders: BTreeMap<PathBuf, FolderChoice>,
+    ) -> Result<(), String> {
+        self.generic().restore_folders::<Recorded>(added, folders)
+    }
+
     /// Whether the person turned Claude Code cloud sessions on.
     pub fn cloud_sessions(&self) -> bool {
         self.recorded().cloud_sessions

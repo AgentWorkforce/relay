@@ -224,6 +224,18 @@ impl ConfigDirs {
     /// Replaces the folders added in Settings. Each new one must be an
     /// existing folder, given by an absolute or `~` path.
     pub fn set_added<R: Record>(&self, folders: &[String], home: &Path) -> Result<(), String> {
+        self.set_added_as::<R>(folders, home, None)
+    }
+
+    /// [`Self::set_added`] for a caller that may only narrow the list (an
+    /// agent): `narrow_only` is the refusal of a folder the saved list, as
+    /// read under the file's lock, does not already have.
+    pub fn set_added_as<R: Record>(
+        &self,
+        folders: &[String],
+        home: &Path,
+        narrow_only: Option<&str>,
+    ) -> Result<(), String> {
         let known = self.recorded::<R>().added().clone();
         let mut added = Vec::new();
         for folder in folders {
@@ -240,9 +252,14 @@ impl ConfigDirs {
                 added.push(path);
             }
         }
-        self.update(|recorded: &mut R| {
+        self.try_update(|recorded: &mut R| {
+            if let Some(refusal) = narrow_only {
+                if added.iter().any(|path| !recorded.added().contains(path)) {
+                    return Err(refusal.to_string());
+                }
+            }
             *recorded.added_mut() = added;
-            true
+            Ok(true)
         })
     }
 
@@ -252,6 +269,19 @@ impl ConfigDirs {
         folder: &str,
         shared: bool,
         default: &Path,
+    ) -> Result<(), String> {
+        self.set_shared_as::<R>(folder, shared, default, None)
+    }
+
+    /// [`Self::set_shared`] for a caller that may only stop sharing (an
+    /// agent): `narrow_only` is the refusal of sharing a folder the saved
+    /// choices, as read under the file's lock, leave unshared.
+    pub fn set_shared_as<R: Record>(
+        &self,
+        folder: &str,
+        shared: bool,
+        default: &Path,
+        narrow_only: Option<&str>,
     ) -> Result<(), String> {
         let path = PathBuf::from(folder.trim());
         let Some(watched) = self
@@ -265,14 +295,42 @@ impl ConfigDirs {
                 self.spec.noun
             ));
         };
-        self.update(|recorded: &mut R| {
+        self.try_update(|recorded: &mut R| {
+            if let Some(refusal) = narrow_only {
+                if shared && !choice(recorded.folders(), &watched.path).shared {
+                    return Err(refusal.to_string());
+                }
+            }
             let real_path = real(&watched.path);
             let folders = recorded.folders_mut();
             folders.retain(|known, _| known != &watched.path && real(known) != real_path);
             if !shared {
                 folders.insert(watched.path.clone(), FolderChoice { shared });
             }
-            true
+            Ok(true)
+        })
+    }
+
+    /// The added folders and the choices as saved, not as `watched` shows
+    /// them (which leaves out missing folders and names each by one
+    /// origin), so a refused settings batch can put them back exactly.
+    pub fn saved_folders<R: Record>(&self) -> (Vec<PathBuf>, BTreeMap<PathBuf, FolderChoice>) {
+        let recorded = self.recorded::<R>();
+        (recorded.added().clone(), recorded.folders().clone())
+    }
+
+    /// Puts back what [`Self::saved_folders`] returned, under the file's
+    /// lock; the running folders are left as they are.
+    pub fn restore_folders<R: Record>(
+        &self,
+        added: Vec<PathBuf>,
+        folders: BTreeMap<PathBuf, FolderChoice>,
+    ) -> Result<(), String> {
+        self.update(|recorded: &mut R| {
+            let changed = *recorded.added() != added || *recorded.folders() != folders;
+            *recorded.added_mut() = added;
+            *recorded.folders_mut() = folders;
+            changed
         })
     }
 
@@ -280,8 +338,8 @@ impl ConfigDirs {
     /// The file is rewritten only when that changes it; true when it was.
     pub fn record_running<R: Record>(&self, seen: &[PathBuf]) -> bool {
         let spec = self.spec;
-        let mut wrote = false;
-        let _ = self.update(|recorded: &mut R| {
+        let mut changed = false;
+        let saved = self.update(|recorded: &mut R| {
             let mut running: Vec<PathBuf> = recorded
                 .running()
                 .iter()
@@ -293,11 +351,12 @@ impl ConfigDirs {
                     running.push(path.clone());
                 }
             }
-            wrote = running != *recorded.running();
+            changed = running != *recorded.running();
             *recorded.running_mut() = running;
-            wrote
+            changed
         });
-        wrote
+        // True only once the change is on disk: a failed write saved nothing.
+        changed && saved.is_ok()
     }
 
     /// Reads, changes and writes the file under an exclusive lock, so the
@@ -305,6 +364,15 @@ impl ConfigDirs {
     /// folder must never come back shared). `change` says whether it
     /// changed anything; nothing is written when it did not.
     pub fn update<R: Record>(&self, change: impl FnOnce(&mut R) -> bool) -> Result<(), String> {
+        self.try_update(|recorded: &mut R| Ok(change(recorded)))
+    }
+
+    /// [`Self::update`] whose `change` may refuse, judged against the record
+    /// read under the lock; a refusal writes nothing.
+    pub fn try_update<R: Record>(
+        &self,
+        change: impl FnOnce(&mut R) -> Result<bool, String>,
+    ) -> Result<(), String> {
         if let Some(refusal) = &self.refusal {
             return Err(refusal.clone());
         }
@@ -332,7 +400,7 @@ impl ConfigDirs {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => R::default(),
             Err(error) => return Err(failed(error)),
         };
-        if !change(&mut recorded) {
+        if !change(&mut recorded)? {
             return Ok(());
         }
         write_private(file, &recorded).map_err(failed)
@@ -380,6 +448,38 @@ impl ConfigDirs {
         found.retain(|dir| seen.insert(real(&dir.path)));
         found
     }
+}
+
+/// The saved added folders and choices (`ConfigDirs::saved_folders`) as a
+/// settings extension's `saved` state: the added list under `list_key`, the
+/// choices under `choice_key`.
+pub fn saved_state(
+    list_key: &str,
+    choice_key: &str,
+    (added, folders): (Vec<PathBuf>, BTreeMap<PathBuf, FolderChoice>),
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut saved = serde_json::Map::new();
+    saved.insert(
+        list_key.into(),
+        serde_json::to_value(added).unwrap_or_default(),
+    );
+    saved.insert(
+        choice_key.into(),
+        serde_json::to_value(folders).unwrap_or_default(),
+    );
+    saved
+}
+
+/// The added folders and choices [`saved_state`] wrote, if it is theirs.
+pub fn from_saved_state(
+    saved: &serde_json::Map<String, serde_json::Value>,
+    list_key: &str,
+    choice_key: &str,
+) -> Option<(Vec<PathBuf>, BTreeMap<PathBuf, FolderChoice>)> {
+    Some((
+        serde_json::from_value(saved.get(list_key)?.clone()).ok()?,
+        serde_json::from_value(saved.get(choice_key)?.clone()).ok()?,
+    ))
 }
 
 /// The `<prefix>` and `<prefix>-<name>` folders beside `default` that count
@@ -628,5 +728,30 @@ mod tests {
             error.starts_with("Could not decode tool folder choices"),
             "{error}"
         );
+    }
+
+    /// True only once the running folders are on disk: a write that fails
+    /// reports nothing saved.
+    #[cfg(unix)]
+    #[test]
+    fn recording_running_folders_is_true_only_when_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        let home = temp.path().join(".tool-work");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join("auth.json"), "{}").unwrap();
+        // The file and its lock exist; then the folder cannot take a new file.
+        dirs.set_added::<Recorded>(&[], temp.path()).unwrap();
+        let relay = dirs.file.as_ref().unwrap().parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&relay, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let wrote = dirs.record_running::<Recorded>(std::slice::from_ref(&home));
+        std::fs::set_permissions(&relay, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Root writes anyway; then the write did happen.
+        let saved = dirs.recorded::<Recorded>().running.contains(&home);
+        assert_eq!(wrote, saved);
+        if crate::relay::peer::current_uid() != 0 {
+            assert!(!wrote);
+        }
     }
 }

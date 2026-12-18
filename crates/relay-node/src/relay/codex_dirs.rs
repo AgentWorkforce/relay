@@ -137,6 +137,51 @@ impl CodexHomes {
         self.dirs.set_shared::<Recorded>(folder, shared, default)
     }
 
+    /// [`Self::set_added`] for an agent, which may only narrow the list:
+    /// `narrow_only` refuses a home the locked saved list lacks.
+    pub fn set_added_as(
+        &self,
+        folders: &[String],
+        home: &Path,
+        narrow_only: Option<&str>,
+    ) -> Result<(), String> {
+        self.dirs
+            .set_added_as::<Recorded>(folders, home, narrow_only)
+    }
+
+    /// [`Self::set_shared`] for an agent, which may only stop sharing:
+    /// `narrow_only` refuses sharing a home the locked choices leave
+    /// unshared.
+    pub fn set_shared_as(
+        &self,
+        folder: &str,
+        shared: bool,
+        default: &Path,
+        narrow_only: Option<&str>,
+    ) -> Result<(), String> {
+        self.dirs
+            .set_shared_as::<Recorded>(folder, shared, default, narrow_only)
+    }
+
+    /// The added homes and choices as saved, not as `watched` shows them.
+    pub fn saved_folders(
+        &self,
+    ) -> (
+        Vec<PathBuf>,
+        std::collections::BTreeMap<PathBuf, FolderChoice>,
+    ) {
+        self.dirs.saved_folders::<Recorded>()
+    }
+
+    /// Puts back what [`Self::saved_folders`] returned, under the lock.
+    pub fn restore_folders(
+        &self,
+        added: Vec<PathBuf>,
+        folders: std::collections::BTreeMap<PathBuf, FolderChoice>,
+    ) -> Result<(), String> {
+        self.dirs.restore_folders::<Recorded>(added, folders)
+    }
+
     /// Records the `CODEX_HOME` of each trusted running Codex of this user
     /// ([`running_homes`]), at most once every `SCAN_INTERVAL` in this
     /// process.
@@ -305,11 +350,16 @@ impl crate::relay::agents::SettingsExtension for CodexHomeSettings {
     }
 
     fn refuse(&self, key: &str, value: &Value) -> Option<String> {
+        // `shared` may be left out, which changes nothing
+        // (`CodexHomeChange`); given, it is true or false.
         if key == CHOICE_SETTING
-            && (value["path"].as_str().is_none() || value["shared"].as_bool().is_none())
+            && (value["path"].as_str().is_none()
+                || value
+                    .get("shared")
+                    .is_some_and(|shared| !shared.is_boolean()))
         {
             return Some(format!(
-                "{CHOICE_SETTING} must name a home's path and whether it is shared."
+                "{CHOICE_SETTING} must name a home's path, and whether it is shared if that changes."
             ));
         }
         if key == SETTING && home_list(value).is_none() {
@@ -328,20 +378,38 @@ impl crate::relay::agents::SettingsExtension for CodexHomeSettings {
         if key == CHOICE_SETTING {
             let (Some(path), Some(shared)) = (value["path"].as_str(), value["shared"].as_bool())
             else {
-                return Some(Err(format!(
-                    "{CHOICE_SETTING} must name a home's path and whether it is shared."
-                )));
+                // Only the path: nothing to change.
+                return Some(Ok(()));
             };
-            return Some(self.homes.set_shared(path, shared, &self.default));
+            let refusal = crate::relay::settings_registry::agent_refusal(CHOICE_SETTING);
+            return Some(
+                self.homes
+                    .set_shared_as(path, shared, &self.default, refusal.as_deref()),
+            );
         }
         let Some(homes) = home_list(value) else {
             return Some(Err(format!("{SETTING} must be a list of folders.")));
         };
-        Some(self.homes.set_added(&homes, &self.home))
+        let refusal = crate::relay::settings_registry::agent_refusal(SETTING);
+        Some(
+            self.homes
+                .set_added_as(&homes, &self.home, refusal.as_deref()),
+        )
     }
 
     fn write_only(&self) -> &'static [&'static str] {
         &[CHOICE_SETTING]
+    }
+
+    fn saved(&self) -> Map<String, Value> {
+        config_dirs::saved_state(SETTING, CHOICE_SETTING, self.homes.saved_folders())
+    }
+
+    fn restore_saved(&self, saved: &Map<String, Value>) -> Result<(), String> {
+        match config_dirs::from_saved_state(saved, SETTING, CHOICE_SETTING) {
+            Some((added, folders)) => self.homes.restore_folders(added, folders),
+            None => Ok(()),
+        }
     }
 }
 
@@ -707,7 +775,6 @@ mod tests {
         for (key, value) in [
             (SETTING, Value::Bool(true)),
             (SETTING, serde_json::json!([1])),
-            (CHOICE_SETTING, serde_json::json!({"path": path})),
             (CHOICE_SETTING, serde_json::json!({"shared": true})),
             (
                 CHOICE_SETTING,
@@ -721,6 +788,10 @@ mod tests {
             );
         }
         assert_eq!(settings.refuse(SETTING, &serde_json::json!([path])), None);
+        // Only the path, as `CodexHomeChange` allows: nothing changes.
+        let path_only = serde_json::json!({"path": path});
+        assert_eq!(settings.refuse(CHOICE_SETTING, &path_only), None);
+        assert_eq!(settings.set(CHOICE_SETTING, &path_only), Some(Ok(())));
         // A missing folder, a relative path and an unwatched home are refused
         // when set; nothing is written.
         assert!(matches!(
@@ -739,5 +810,67 @@ mod tests {
             Some(Err(_))
         ));
         assert!(!settings.homes.file().unwrap().exists());
+    }
+
+    /// An agent's change is judged again against the record read under the
+    /// file's lock: a home the person removed, or unshared, in another
+    /// process since the agent's request was checked is not widened back.
+    #[test]
+    fn an_agent_may_not_widen_what_the_locked_record_narrowed() {
+        use crate::relay::settings_registry::as_agent;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let settings = settings(root);
+        let work = root.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let path = work.display().to_string();
+        let list = serde_json::json!([path]);
+        // Not saved: an agent may not add it, the person may.
+        assert!(matches!(
+            as_agent(|| settings.set(SETTING, &list)),
+            Some(Err(e)) if e.starts_with("Only the person can add to codex_homes")
+        ));
+        assert_eq!(settings.set(SETTING, &list), Some(Ok(())));
+        // Saved: an agent may keep it or remove it.
+        assert_eq!(as_agent(|| settings.set(SETTING, &list)), Some(Ok(())));
+        let share = |shared: bool| serde_json::json!({"path": path, "shared": shared});
+        assert_eq!(settings.set(CHOICE_SETTING, &share(false)), Some(Ok(())));
+        assert!(matches!(
+            as_agent(|| settings.set(CHOICE_SETTING, &share(true))),
+            Some(Err(e)) if e.starts_with("Only the person can turn shared on in codex_home")
+        ));
+        assert!(!settings.homes.recorded().choice(&work).shared);
+        assert_eq!(
+            as_agent(|| settings.set(CHOICE_SETTING, &share(false))),
+            Some(Ok(()))
+        );
+        assert_eq!(
+            as_agent(|| settings.set(SETTING, &serde_json::json!([]))),
+            Some(Ok(()))
+        );
+        assert!(settings.homes.recorded().added.is_empty());
+    }
+
+    /// The saved state is the record itself: a home whose folder is gone
+    /// (so `get` does not list it) and an earlier choice come back whole.
+    #[test]
+    fn the_saved_state_puts_back_hidden_homes_and_choices() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let settings = settings(root);
+        let kept = root.join("kept");
+        let gone = root.join("gone");
+        for dir in [&kept, &gone] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let paths = serde_json::json!([kept.display().to_string(), gone.display().to_string()]);
+        assert_eq!(settings.set(SETTING, &paths), Some(Ok(())));
+        std::fs::remove_dir(&gone).unwrap();
+        let before = settings.saved();
+        assert_eq!(settings.set(SETTING, &serde_json::json!([])), Some(Ok(())));
+        assert_ne!(settings.saved(), before);
+        settings.restore_saved(&before).unwrap();
+        assert_eq!(settings.homes.recorded().added, vec![kept.clone(), gone]);
+        assert_eq!(settings.saved(), before);
     }
 }

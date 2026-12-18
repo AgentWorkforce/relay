@@ -127,21 +127,50 @@ fn apply(
         .clone()
         .into_iter()
         .partition(|(key, _)| store_key(key));
+    // What the extensions this batch touches keep on disk (the saved folder
+    // lists and choices), which `settings.get` shows only in part.
+    let saved_before = saved_states(core, changes);
     let mut outcome = Ok(());
     for part in [&tools, &store] {
         if outcome.is_ok() && !part.is_empty() {
-            outcome = core.set_settings(part).map(drop);
+            // As an agent's: an extension refuses a widening against what it
+            // reads under its own lock, too.
+            outcome =
+                crate::relay::settings_registry::as_agent(|| core.set_settings(part)).map(drop);
         }
     }
     let mut unrestored = None;
     if outcome.is_err() {
-        let applied = differences(&before, &core.settings(), &tools, by, &at);
+        // Saved state is put back from the record as it was, not rebuilt
+        // from what `settings.get` showed.
+        let mut failures = Vec::new();
+        for (extension, saved) in &saved_before {
+            if extension.saved() != *saved {
+                if let Err(error) = extension.restore_saved(saved) {
+                    failures.push(error);
+                }
+            }
+        }
+        let covered = |key: &str| {
+            saved_before
+                .iter()
+                .any(|(_, saved)| saved.contains_key(key))
+        };
+        let applied: Vec<AgentSettingsChange> =
+            differences(&before, &core.settings(), &tools, by, &at)
+                .into_iter()
+                .filter(|change| !covered(&change.key))
+                .collect();
         let restore = restoring(&before, &applied);
         if !restore.is_empty() {
-            unrestored = core.set_settings(&restore).err().map(|e| e.message);
+            if let Err(error) = core.set_settings(&restore) {
+                failures.push(error.message);
+            }
         }
+        unrestored = (!failures.is_empty()).then(|| failures.join(" "));
     }
-    let changed = differences(&before, &core.settings(), changes, by, &at);
+    let mut changed = differences(&before, &core.settings(), changes, by, &at);
+    saved_differences(&saved_before, changes, by, &at, &mut changed);
     if outcome.is_err() {
         keep_choices(core, chosen, &changed);
     }
@@ -160,6 +189,57 @@ fn apply(
         );
     }
     Ok((changed, outcome, unrestored))
+}
+
+/// Each settings extension whose saved state stands for a key in
+/// `changes`, with that state now.
+fn saved_states(
+    core: &Core,
+    changes: &Map<String, Value>,
+) -> Vec<(
+    std::sync::Arc<dyn crate::relay::agents::SettingsExtension>,
+    Map<String, Value>,
+)> {
+    core.plugins
+        .settings
+        .iter()
+        .map(|extension| (extension.clone(), extension.saved()))
+        .filter(|(_, saved)| saved.keys().any(|key| changes.contains_key(key)))
+        .collect()
+}
+
+/// A change to saved state that `settings.get` does not show (a saved
+/// folder whose folder is missing, one listed under another origin, a
+/// choice for a folder no longer watched), recorded with the saved values
+/// before and after, so it is neither silent nor left out of a refusal.
+fn saved_differences(
+    saved_before: &[(
+        std::sync::Arc<dyn crate::relay::agents::SettingsExtension>,
+        Map<String, Value>,
+    )],
+    changes: &Map<String, Value>,
+    by: &str,
+    at: &str,
+    changed: &mut Vec<AgentSettingsChange>,
+) {
+    for (extension, before) in saved_before {
+        let after = extension.saved();
+        for (key, old) in before {
+            if !changes.contains_key(key) || changed.iter().any(|change| &change.key == key) {
+                continue;
+            }
+            let new = after.get(key).cloned().unwrap_or(Value::Null);
+            if *old != new {
+                changed.push(AgentSettingsChange {
+                    at: at.to_string(),
+                    by: by.to_string(),
+                    key: key.clone(),
+                    from: Some(old.to_string()),
+                    to: new.to_string(),
+                });
+            }
+        }
+    }
 }
 
 /// The person's recorded choices (`integration_defaults_applied`) after a
@@ -452,12 +532,8 @@ fn refused(
 fn observed(values: &Map<String, Value>, key: &str, asked: &Value) -> Option<Value> {
     match key {
         // One folder of `claude_config_dirs` or `codex_homes`, by path.
-        "claude_config_dir" | CODEX_HOME => values
-            .get(folder_list(key)?)?
-            .as_array()?
-            .iter()
-            .find(|folder| folder.get("path") == asked.get("path"))
-            .cloned(),
+        // Matched as `set_shared` finds it: trimmed, or by its real path.
+        "claude_config_dir" | CODEX_HOME => watched(values, key, asked).cloned(),
         // The first-run default changes direct delivery itself.
         "direct_delivery_default" => values.get("direct_delivery").cloned(),
         _ => values.get(key).cloned(),
@@ -1746,5 +1822,120 @@ mod tests {
         );
         let internal = refused(RpcError::new(ErrorKind::Internal, "disk full"), &[], None);
         assert_eq!(internal.status, 500);
+    }
+
+    /// A core whose only settings extension is the Codex homes, kept where
+    /// the session socket's own check reads them (`saved_folder`).
+    fn core_with_codex_homes(
+        temp: &std::path::Path,
+    ) -> (
+        std::sync::Arc<Core>,
+        std::sync::Arc<crate::relay::codex_dirs::CodexHomeSettings>,
+    ) {
+        let env = |_: &str| None;
+        let homes = std::sync::Arc::new(crate::relay::codex_dirs::CodexHomeSettings::from_env(
+            &env, temp,
+        ));
+        std::fs::create_dir_all(&homes.default).unwrap();
+        let config = crate::relay::daemon::Config {
+            paths: crate::relay::paths::CorePaths::for_socket(temp.join("core.sock")).unwrap(),
+            home: temp.into(),
+            app_data_dir: temp.join("app-data"),
+            env: std::collections::BTreeMap::new(),
+            version: "0.0.0-test".into(),
+            host_name: "Test Desk.local".into(),
+            rediscover_every: std::time::Duration::from_secs(3600),
+            push_timing: crate::relay::push::PushTiming::default(),
+            delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
+        };
+        let plugins = crate::relay::daemon::Plugins {
+            settings: vec![homes.clone()],
+            ..crate::relay::daemon::Plugins::default()
+        };
+        (Core::with_plugins(config, plugins).0, homes)
+    }
+
+    /// A refused batch puts the saved homes and choices back as saved: a
+    /// home whose folder is gone (not in `settings.get`) and a home the
+    /// batch unshared and removed come back with their earlier choice.
+    #[tokio::test]
+    async fn a_refused_batch_puts_back_the_saved_codex_homes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (core, homes) = core_with_codex_homes(&root);
+        let (kept, gone) = (root.join("kept"), root.join("gone"));
+        for dir in [&kept, &gone] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let path = |p: &std::path::Path| p.display().to_string();
+        core.set_settings(&map(json!({"codex_homes": [path(&kept), path(&gone)]})))
+            .unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+        let saved = homes.homes.recorded();
+        let batch = map(json!({
+            "codex_home": {"path": path(&kept), "shared": false},
+            "codex_homes": [],
+            "spawn_max_agents": 33,
+        }));
+        let (changed, outcome, unrestored) = apply(&core, &batch, "agent").unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(unrestored, None);
+        assert_eq!(homes.homes.recorded(), saved);
+        assert!(changed.is_empty(), "{changed:?}");
+    }
+
+    /// A change only the saved record shows (dropping a home whose folder
+    /// is gone) is recorded with the saved lists before and after.
+    #[tokio::test]
+    async fn a_change_to_hidden_saved_homes_is_recorded() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (core, homes) = core_with_codex_homes(&root);
+        let (kept, gone) = (root.join("kept"), root.join("gone"));
+        for dir in [&kept, &gone] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let path = |p: &std::path::Path| p.display().to_string();
+        core.set_settings(&map(json!({"codex_homes": [path(&kept), path(&gone)]})))
+            .unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+        let (changed, outcome, _) =
+            apply(&core, &map(json!({"codex_homes": [path(&kept)]})), "agent").unwrap();
+        outcome.unwrap();
+        assert_eq!(homes.homes.recorded().added, vec![kept.clone()]);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].key, "codex_homes");
+        assert_eq!(
+            changed[0].from.as_deref(),
+            Some(json!([path(&kept), path(&gone)]).to_string().as_str())
+        );
+        assert_eq!(changed[0].to, json!([path(&kept)]).to_string());
+    }
+
+    /// A home named with spaces around it, or through a link, is the home
+    /// `set_shared` changed: the change is recorded, not lost.
+    #[test]
+    fn a_home_change_named_by_an_alias_is_recorded() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let home = root.join(".codex-2");
+        std::fs::create_dir(&home).unwrap();
+        let entry = |shared: bool| json!({"path": home.display().to_string(), "origin": "sibling", "shared": shared});
+        let before = map(json!({"codex_homes": [entry(true)]}));
+        let after = map(json!({"codex_homes": [entry(false)]}));
+        let mut names = vec![format!(" {} ", home.display())];
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&home, &link).unwrap();
+            names.push(link.display().to_string());
+        }
+        for name in names {
+            let changes = map(json!({"codex_home": {"path": name, "shared": false}}));
+            let changed = differences(&before, &after, &changes, "api", "t");
+            assert_eq!(changed.len(), 1, "{name}");
+            assert_eq!(changed[0].from, Some(entry(true).to_string()));
+            assert_eq!(changed[0].to, entry(false).to_string());
+        }
     }
 }

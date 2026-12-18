@@ -110,6 +110,38 @@ pub const PERSON_TURNS_ON_PART: [(&str, &str); 3] = [
     ("spawn_harnesses", "full_access"),
 ];
 
+thread_local! {
+    static BY_AGENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `change` as an agent's settings change (`PATCH /settings`), so an
+/// extension that saves under a lock of its own can refuse, against what
+/// it reads under that lock, a widening only the person may make
+/// ([`by_agent`]). The session socket checks first too; this closes the gap
+/// where another process sharing the file narrowed it since.
+pub fn as_agent<T>(change: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BY_AGENT.with(|flag| flag.set(self.0));
+        }
+    }
+    let _reset = Reset(BY_AGENT.with(|flag| flag.replace(true)));
+    change()
+}
+
+/// Whether the settings change running on this thread is an agent's
+/// ([`as_agent`]).
+pub fn by_agent() -> bool {
+    BY_AGENT.with(|flag| flag.get())
+}
+
+/// [`person_only`]'s refusal of `key` when an agent is changing it now
+/// ([`by_agent`]), else `None`.
+pub fn agent_refusal(key: &str) -> Option<String> {
+    by_agent().then(|| person_only(key)).flatten()
+}
+
 /// What only the person may do to `key`, as `GET /settings` says it and
 /// `PATCH /settings` refuses it; `None` when an agent may change it freely.
 pub fn person_only(key: &str) -> Option<String> {
