@@ -1202,6 +1202,34 @@ describe('createAgentRelayMcpServer', () => {
     expect(mocks.persistWorkspaceSession).toHaveBeenLastCalledWith({ workspaceKey: 'rk_live_created' });
   });
 
+  it('binds a newly created key even when an embedded origin preflight does nothing', async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-mcp-origin-home-'));
+    vi.stubEnv('AGENT_RELAY_HOME', home);
+    try {
+      const { mod, mocks } = await loadAgentRelayMcpModule();
+      const { boundOrigin } = await import('./lib/relaycast-origin-binding.js');
+      const preflight = vi.fn();
+      mod.createAgentRelayMcpServer({
+        baseUrl: 'https://relay.example.com/',
+        recordWorkspaceOrigin: preflight,
+      });
+
+      const result = await mocks.serverInstances[0].tools
+        .get('create_workspace')
+        ?.handler({ name: 'Created Workspace' });
+
+      expect(result.structuredContent.warning).toBeUndefined();
+      expect(preflight).toHaveBeenCalledWith('rk_live_created', 'https://relay.example.com/');
+      expect(boundOrigin('rk_live_created')).toBe('https://relay.example.com');
+      expect(mocks.persistWorkspaceSession).toHaveBeenCalledWith({
+        name: 'Test Workspace',
+        workspaceKey: 'rk_live_created',
+      });
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it('records a created workspace on its server when a project pairs that address with another key', async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-mcp-created-home-'));
     const project = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-mcp-created-project-'));
@@ -1213,18 +1241,17 @@ describe('createAgentRelayMcpServer', () => {
     try {
       const { mod, mocks } = await loadAgentRelayMcpModule();
       const { loadLocalEnv, localEnvPair } = await import('./lib/local-env.js');
-      const { boundOrigin, guardCredentialOrigin } = await import('./lib/relaycast-origin-binding.js');
+      const { boundOrigin } = await import('./lib/relaycast-origin-binding.js');
       loadLocalEnv(project);
       expect(localEnvPair('RELAY_BASE_URL')).toBeDefined();
       const options = mod.optionsFromEnv();
       expect(options.baseUrlSource).toBe('project');
       let failed = false;
-      options.recordWorkspaceOrigin = (key: string, server: string | undefined) => {
+      options.recordWorkspaceOrigin = () => {
         if (!failed) {
           failed = true;
           throw new Error('origin store unavailable');
         }
-        guardCredentialOrigin(key, server, process.env, 'minted');
       };
       mod.createAgentRelayMcpServer(options);
       const created = await mocks.serverInstances[0].tools

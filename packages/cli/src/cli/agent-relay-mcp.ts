@@ -1107,6 +1107,9 @@ function registerAgentRelayTools(
       });
       try {
         recordWorkspaceOrigin(workspaceKey, baseUrl);
+        // An embedded host may inject a failure, but cannot replace the
+        // issuer-binding check before this key becomes active or durable.
+        guardCredentialOrigin(workspaceKey, baseUrl, process.env, 'minted');
       } catch (error) {
         return jsonContent({
           workspaceKey,
@@ -1186,6 +1189,7 @@ function registerAgentRelayTools(
         // The first recording attempt may have failed after the server made
         // this key. Retry that binding before changing the active session.
         recordWorkspaceOrigin(key, baseUrl);
+        guardCredentialOrigin(key, baseUrl, process.env, 'minted');
       }
       // This server's clients keep the URL it started with, so a key that
       // belongs elsewhere is refused rather than sent to the wrong server.
@@ -1899,10 +1903,7 @@ export function createAgentRelayMcpServer(options: AgentRelayMcpServerOptions): 
     options.agentName,
     options.agentType,
     requestReplay,
-    options.recordWorkspaceOrigin ??
-      ((key, server) => {
-        guardCredentialOrigin(key, server, process.env, 'minted');
-      })
+    options.recordWorkspaceOrigin ?? (() => {})
   );
   registerAgentRelayActionTools(
     mcpServer,
