@@ -308,6 +308,7 @@ describe('registerWorkspaceCommands', () => {
     vi.stubEnv('RELAY_WORKSPACE_KEY', undefined);
     vi.stubEnv('AGENT_RELAY_WORKSPACE_KEY', undefined);
     vi.stubEnv('RELAY_API_KEY', undefined);
+    vi.stubEnv('RELAY_AGENT_TOKEN', undefined);
     fs.writeFileSync(
       path.join(project, '.env'),
       'RELAY_BASE_URL=https://project.example\nRELAY_WORKSPACE_KEY=rk_live_old\n'

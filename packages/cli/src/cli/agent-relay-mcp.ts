@@ -1069,7 +1069,7 @@ function registerAgentRelayTools(
   requestReplay: McpRequestReplay,
   recordWorkspaceOrigin: (key: string, baseUrl: string | undefined) => void
 ): void {
-  const createdWorkspaces = new Map<string, { server: string; name: string }>();
+  const createdWorkspaces = new Map<string, { server: string; pendingName?: string }>();
   // A retained spawn key belongs to the workspace and the identity it acts as.
   const spawnReplayScope = (as?: string): string => {
     const session = getSession();
@@ -1104,7 +1104,7 @@ function registerAgentRelayTools(
       const workspaceName = extractWorkspaceName(workspace, requestedName);
       createdWorkspaces.set(workspaceKey, {
         server: new URL(baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN).origin,
-        name: workspaceName,
+        pendingName: workspaceName,
       });
       try {
         recordWorkspaceOrigin(workspaceKey, baseUrl);
@@ -1133,7 +1133,9 @@ function registerAgentRelayTools(
         persistenceWarning = describeClearedEnrollment(
           persistWorkspaceSession({ name: workspaceName, workspaceKey })
         );
-        createdWorkspaces.delete(workspaceKey);
+        // Keep the issuing-server proof for this MCP session. Only the name
+        // needed for a failed persistence retry is cleared.
+        createdWorkspaces.get(workspaceKey)!.pendingName = undefined;
       } catch (error) {
         const message = describeError(error);
         persistenceWarning =
@@ -1220,9 +1222,12 @@ function registerAgentRelayTools(
         // Joining a different workspace drops this project's enrolled fleet
         // node; surface that here instead of at the next `node up`.
         clearedEnrollmentWarning = describeClearedEnrollment(
-          persistWorkspaceSession({ ...(createdHere ? { name: created!.name } : {}), workspaceKey: key })
+          persistWorkspaceSession({
+            ...(createdHere && created?.pendingName ? { name: created.pendingName } : {}),
+            workspaceKey: key,
+          })
         );
-        if (createdHere) createdWorkspaces.delete(key);
+        if (createdHere) created!.pendingName = undefined;
       } catch (error) {
         const persistenceError = describeError(error);
         persistenceWarning =
@@ -2245,13 +2250,13 @@ export async function startAgentRelayMcpStdio(options: AgentRelayMcpServerOption
 
 export function optionsFromEnv(): AgentRelayMcpServerOptions {
   const launchAddress = readSetting(process.env.RELAY_BASE_URL);
-  const hasMissingLaunchWorkspaceKey = Boolean(launchKeyMissing(process.env));
+  const missingLaunchKey = launchAddress ? launchKeyMissing(process.env) : undefined;
   let workspaceKey =
     resolveEnv('RELAY_WORKSPACE_KEY') ??
     resolveEnv('AGENT_RELAY_WORKSPACE_KEY') ??
     resolveEnv('RELAY_API_KEY');
   let resumedPersistedWorkspace = false;
-  if (!workspaceKey && !(launchAddress && hasMissingLaunchWorkspaceKey)) {
+  if (!workspaceKey && !missingLaunchKey) {
     try {
       workspaceKey = resolveWorkspaceSessionKey();
       resumedPersistedWorkspace = Boolean(workspaceKey);
@@ -2269,6 +2274,9 @@ export function optionsFromEnv(): AgentRelayMcpServerOptions {
   // a persisted project/store fallback must register into that workspace
   // instead of silently pairing it with a possibly stale ambient token.
   const agentToken = resumedPersistedWorkspace ? undefined : resolveEnv('RELAY_AGENT_TOKEN');
+  if (missingLaunchKey && !workspaceKey && !agentToken) {
+    throw new Error(`${missingLaunchKey} is set but empty or an unresolved placeholder.`);
+  }
   // The same rule as the CLI: a credential bound to a self-hosted or local
   // server (by `relay init`, `workspace join`, …) only ever goes back to it,
   // so the MCP server never sends it to the hosted default.

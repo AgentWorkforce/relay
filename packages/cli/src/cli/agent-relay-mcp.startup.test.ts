@@ -739,6 +739,19 @@ describe('agent-relay-mcp startup helpers', () => {
     });
   });
 
+  it('names a blank launch agent token before resuming a saved workspace at a launch address', async () => {
+    const { mod, mocks } = await loadAgentRelayMcpModule({
+      persistedWorkspaceKey: 'rk_live_persisted',
+    });
+    vi.stubEnv('RELAY_BASE_URL', 'https://relay.example.com');
+    vi.stubEnv('RELAY_AGENT_TOKEN', '   ');
+
+    expect(() => mod.optionsFromEnv()).toThrow(
+      'RELAY_AGENT_TOKEN is set but empty or an unresolved placeholder.'
+    );
+    expect(mocks.resolveWorkspaceSessionKey).not.toHaveBeenCalled();
+  });
+
   it('keeps an agent token paired with an explicitly configured agent-relay workspace key', async () => {
     const { mod } = await loadAgentRelayMcpModule({
       persistedWorkspaceKey: 'rk_live_unrelated_persisted',
@@ -1210,6 +1223,19 @@ describe('createAgentRelayMcpServer', () => {
         name: 'Test Workspace',
         workspaceKey: 'rk_live_created',
       });
+      await expect(
+        mocks.serverInstances[0].tools.get('set_workspace_key')?.handler({ workspace_key: 'rk_live_created' })
+      ).resolves.toBeDefined();
+      expect(mocks.persistWorkspaceSession).toHaveBeenLastCalledWith({ workspaceKey: 'rk_live_created' });
+
+      const createdAndSaved = await mocks.serverInstances[0].tools
+        .get('create_workspace')
+        ?.handler({ name: 'Another Workspace' });
+      expect(createdAndSaved.structuredContent.warning).toBeUndefined();
+      await expect(
+        mocks.serverInstances[0].tools.get('set_workspace_key')?.handler({ workspace_key: 'rk_live_created' })
+      ).resolves.toBeDefined();
+      expect(mocks.persistWorkspaceSession).toHaveBeenLastCalledWith({ workspaceKey: 'rk_live_created' });
       await expect(
         mocks.serverInstances[0].tools.get('set_workspace_key')?.handler({ workspace_key: 'rk_live_other' })
       ).rejects.toThrow('matching workspace key');
