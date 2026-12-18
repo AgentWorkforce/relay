@@ -78,7 +78,7 @@ describe('Desktop helper forwarding', () => {
       const output = path.join(dir, 'args.json');
       fs.writeFileSync(
         helper,
-        `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(output)}, JSON.stringify(process.argv.slice(2)));\n`
+        `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(output)}, JSON.stringify({argv: process.argv.slice(2), agentName: process.env.RELAY_AGENT_NAME ?? null}));\n`
       );
       fs.writeFileSync(
         other,
@@ -87,22 +87,28 @@ describe('Desktop helper forwarding', () => {
       fs.chmodSync(helper, 0o700);
       fs.chmodSync(other, 0o700);
       const previous = process.env.AGENT_RELAY_PROBE;
+      const previousAgentName = process.env.RELAY_AGENT_NAME;
       const previousExit = process.exitCode;
       const cwd = process.cwd();
       fs.writeFileSync(
         path.join(dir, '.env'),
-        `AGENT_RELAY_PROBE=${other}\nAGENT_RELAY_CF_ACCESS_ORIGINS=https://example.com/app\nAGENT_RELAY_CF_ACCESS_CLIENT_ID=id\nAGENT_RELAY_CF_ACCESS_CLIENT_SECRET=secret\n`
+        `AGENT_RELAY_PROBE=${other}\nRELAY_AGENT_NAME=from-dotenv\nAGENT_RELAY_CF_ACCESS_ORIGINS=https://example.com/app\nAGENT_RELAY_CF_ACCESS_CLIENT_ID=id\nAGENT_RELAY_CF_ACCESS_CLIENT_SECRET=secret\n`
       );
       try {
         process.chdir(dir);
         vi.stubEnv('HOME', dir);
         delete process.env.AGENT_RELAY_PROBE;
+        delete process.env.RELAY_AGENT_NAME;
         vi.resetModules();
         const { runCli: freshRunCli } = await import('../bootstrap.js');
         // loadLocalEnv() does not load AGENT_RELAY_PROBE from a project .env.
         expect(process.env.AGENT_RELAY_PROBE).toBeUndefined();
+        expect(process.env.RELAY_AGENT_NAME).toBe('from-dotenv');
         await freshRunCli(['node', 'agent-relay', '--', 'share', '--help']);
-        expect(JSON.parse(fs.readFileSync(output, 'utf8'))).toEqual(['share', '--help']);
+        expect(JSON.parse(fs.readFileSync(output, 'utf8'))).toEqual({
+          argv: ['share', '--help'],
+          agentName: null,
+        });
         expect(fs.existsSync(path.join(dir, 'other-ran'))).toBe(false);
       } finally {
         process.chdir(cwd);
@@ -110,6 +116,8 @@ describe('Desktop helper forwarding', () => {
         vi.unstubAllEnvs();
         if (previous === undefined) delete process.env.AGENT_RELAY_PROBE;
         else process.env.AGENT_RELAY_PROBE = previous;
+        if (previousAgentName === undefined) delete process.env.RELAY_AGENT_NAME;
+        else process.env.RELAY_AGENT_NAME = previousAgentName;
         fs.rmSync(dir, { recursive: true, force: true });
       }
     }
