@@ -100,5 +100,12 @@ messages.
   probing every home costs one check each.
 - Each home adds a SQLite read and app-server probes per pass; stagger or
   bound them.
-- Shared by default puts a newly signed-in account's sessions on the relay
-  without asking, as Claude's siblings do today.
+
+## Decisions
+
+- Shared by default (owner, 2026-12-18): a new Codex home's sessions go on
+  the relay without a prompt, as Claude's siblings do; the per-home switch
+  turns one off.
+- Linux trust: a `codex` under the `packages/` or `bin/` of any watched home
+  is trusted (owner, 2026-12-18), except a home known only from a running
+  process's `CODEX_HOME`, which is that process's own claim.
