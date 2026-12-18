@@ -62,7 +62,7 @@ md-5 = "0.10"
 same-file = "1"
 shell-words = "1"
 rusqlite = { version = "0.41", features = ["bundled"] }
-relaycast = { git = "https://github.com/AgentWorkforce/relaycast.git", rev = "c1a7de0e0a7870b18ecb0ce02d0a8e04dc7bab03" }
+relaycast = { git = "https://github.com/AgentWorkforce/relaycast.git", rev = "8e39f4f43478a32cd72e3be7e6a6b61853101f08" }
 # Same HTTP/TLS stack as the SDK; its client is supplied our shared OS trust.
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde = { version = "1", features = ["derive", "rc"] }

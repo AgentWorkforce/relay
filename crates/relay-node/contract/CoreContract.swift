@@ -1641,7 +1641,10 @@ public enum ErrorKind: String, Codable, CaseIterable, Hashable, Sendable {
     case notSignedIn = "not_signed_in"
     /// A value the daemon refuses on principle (for example a non-https origin).
     case refused
-    /// Relaycast could not be reached, or failed on its side (5xx).
+    /// Relaycast could not be reached, failed on its side (5xx), or
+    /// Cloudflare Access in front of the site turned the request away (its
+    /// login redirect or block page). All are retryable; an Access block's
+    /// message names the service-token setting or policy to fix.
     case relaycastUnreachable = "relaycast_unreachable"
     /// Relaycast refused the request as made (a 4xx other than those below);
     /// repeating it unchanged cannot succeed.
@@ -4993,8 +4996,13 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
     public let spawnRepositories: [String]?
     /// The agent that spawned a session may answer its permission and
     /// approval requests by direct message, as the machine owner may; the
-    /// first answer counts. Needs `spawn_native_input`. On unless the machine
-    /// owner turns it off. Absent in older cores.
+    /// first answer counts. While it is on, a non-interactive spawn's
+    /// approvable requests are sent to the spawning agent only, not also to
+    /// the machine owner, unless the spawning agent is gone or Relaycast
+    /// records none, or lookups of it keep failing. Turned off, they go to
+    /// the machine owner instead. `interactive` spawns, and choices, forms,
+    /// input and local verification, always go to the machine owner. Needs `spawn_native_input`. On unless the machine owner
+    /// turns it off. Absent in older cores.
     public let spawnRequesterApprovals: Bool?
     /// Whether this computer's spawn node advertises how much of each
     /// harness's subscription its login has left (percent used per limit

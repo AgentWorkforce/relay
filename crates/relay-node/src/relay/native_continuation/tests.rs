@@ -122,6 +122,15 @@ struct Native {
     busy: AtomicBool,
     refused_message: Mutex<Option<String>>,
     allowed_peer: Mutex<Option<String>>,
+    peer_attempts: std::sync::atomic::AtomicUsize,
+    peer_save_fault: Mutex<Option<std::path::PathBuf>>,
+    peer_journal_fault: Mutex<Option<std::path::PathBuf>>,
+    peer_outcome: Mutex<Option<InjectOutcome>>,
+    handoff_delivered: AtomicBool,
+    handoff_probes: std::sync::atomic::AtomicUsize,
+    input_turn: Mutex<Option<String>>,
+    input_store_snapshot: Mutex<Option<crate::relay::inject::InputStore>>,
+    required_input_store: Mutex<Option<crate::relay::inject::InputStore>>,
     busy_save_fault: Mutex<Option<std::path::PathBuf>>,
     store_block: Mutex<Option<BlockFixtureStore>>,
     reserved: AtomicBool,
@@ -131,11 +140,63 @@ struct Native {
     fast_routes: Mutex<Vec<bool>>,
 }
 impl Injector for Native {
+    fn input_store(&self, _: &Target, _: &str) -> Option<crate::relay::inject::InputStore> {
+        self.input_store_snapshot.lock().unwrap().clone()
+    }
+    fn progress_input_handoff(
+        &self,
+        _: &Target,
+        message: &str,
+        _: &str,
+        _: Option<&crate::relay::inject::InputStore>,
+        _: bool,
+    ) -> Option<InjectOutcome> {
+        self.handoff_probes.fetch_add(1, Ordering::SeqCst);
+        (self.allowed_peer.lock().unwrap().as_deref() == Some(message)
+            && self.handoff_delivered.load(Ordering::SeqCst))
+        .then_some(InjectOutcome::Delivered)
+    }
     fn inject(&self, _: &Target, message_id: &str, _: &str) -> InjectOutcome {
         if self.allowed_peer.lock().unwrap().as_deref() == Some(message_id) {
-            return InjectOutcome::Delivered;
+            self.peer_attempts.fetch_add(1, Ordering::SeqCst);
+            if let Some(path) = self.peer_save_fault.lock().unwrap().take() {
+                *self.store_block.lock().unwrap() = Some(BlockFixtureStore::new(path));
+            }
+            if let Some(root) = self.peer_journal_fault.lock().unwrap().take() {
+                crate::platform::fs::set_mode(&root, 0o500).unwrap();
+            }
+            return self
+                .peer_outcome
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(InjectOutcome::Delivered);
         }
         panic!("unexpected peer input for fixture message {message_id}")
+    }
+    fn consumed_input(&self, _: &Target, message_id: &str, _: &str) -> Option<String> {
+        if self.allowed_peer.lock().unwrap().as_deref() != Some(message_id) {
+            return None;
+        }
+        self.input_turn.lock().unwrap().clone()
+    }
+    fn consumed_input_in_store(
+        &self,
+        target: &Target,
+        message: &str,
+        text: &str,
+        store: Option<&crate::relay::inject::InputStore>,
+    ) -> Option<String> {
+        if self
+            .required_input_store
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|expected| Some(expected) != store)
+        {
+            return None;
+        }
+        self.consumed_input(target, message, text)
     }
     fn final_answer(&self, _: &Target, _: &str) -> Option<String> {
         None

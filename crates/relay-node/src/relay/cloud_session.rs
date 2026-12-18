@@ -118,6 +118,9 @@ pub enum CloudError {
     },
     /// Cloud could not be reached, or answered with something unreadable.
     Unreachable,
+    /// Cloudflare Access in front of the site turned the request away; the
+    /// message says what to set ([`crate::relay::cf_access`]).
+    AccessBlocked(String),
     /// The workspace is gate-only (a 403 whose error is `gate_only`): the
     /// call is not made there, and agents and the person message through
     /// relaygate instead. `relaygate_url` is the gate the answer named
@@ -141,6 +144,7 @@ impl std::fmt::Display for CloudError {
                 )
             }
             CloudError::Unreachable => f.write_str("Agent Relay could not be reached."),
+            CloudError::AccessBlocked(message) => f.write_str(message),
             CloudError::GateOnly { .. } => {
                 f.write_str("This workspace is gate-only: messaging goes through relaygate.")
             }
@@ -149,6 +153,15 @@ impl std::fmt::Display for CloudError {
 }
 
 impl std::error::Error for CloudError {}
+
+impl From<cloud_http::Unreachable> for CloudError {
+    fn from(error: cloud_http::Unreachable) -> CloudError {
+        match error.access_blocked() {
+            Some(message) => CloudError::AccessBlocked(message.to_string()),
+            None => CloudError::Unreachable,
+        }
+    }
+}
 
 pub trait CloudAccess: Send + Sync + 'static {
     /// The signed-in account, or `None`.
@@ -347,8 +360,7 @@ pub async fn api(
         body,
         timeout_for(path),
     )
-    .await
-    .map_err(|_| CloudError::Unreachable)?;
+    .await?;
     if answer.ok() {
         Ok(answer.body)
     } else {
@@ -372,8 +384,7 @@ pub async fn refresh(session: &CloudSession) -> Result<CloudSession, CloudError>
         Some(json!({ "refreshToken": refresh.expose() })),
         REQUEST_TIMEOUT,
     )
-    .await
-    .map_err(|_| CloudError::Unreachable)?;
+    .await?;
     if !answer.ok() {
         // Only a refused refresh token ends the session; a rate limit, a
         // timeout or an outage leaves it for a later try.
@@ -430,6 +441,7 @@ pub async fn whoami_with_analytics(
 ) -> Result<Identity, CloudError> {
     let url = format!("{}/auth/whoami", api_base(site_url));
     let bearer = bearer.clone();
+    let blocked_url = url.clone();
     let answer = tokio::task::spawn_blocking(move || {
         let headers = if analytics_enabled {
             vec![("X-Agent-Relay-Analytics", "enabled")]
@@ -447,7 +459,7 @@ pub async fn whoami_with_analytics(
     })
     .await
     .map_err(|_| CloudError::Unreachable)?
-    .map_err(|_| CloudError::Unreachable)?;
+    .map_err(|error| CloudError::from(cloud_http::Unreachable::from_raw(&blocked_url, error)))?;
     if !answer.ok() {
         return Err(status_error(&answer));
     }

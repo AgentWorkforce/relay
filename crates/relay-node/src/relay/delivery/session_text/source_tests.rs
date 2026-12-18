@@ -150,6 +150,7 @@ impl Spawner for Routes {
                 | SessionKind::Grok
                 | SessionKind::Devin
                 | SessionKind::OpenCode
+                | SessionKind::Antigravity
         )
     }
     fn deliver_checked(
@@ -183,6 +184,11 @@ struct Fixture {
     owner: Delivery,
 }
 async fn fixture(kind: SessionKind, mobile: bool) -> Fixture {
+    fixture_of(kind, mobile, true).await
+}
+
+/// [`fixture`], its session spawned here or opened by a person.
+async fn fixture_of(kind: SessionKind, mobile: bool, spawned: bool) -> Fixture {
     let server = fake_relaycast::FakeRelaycast::start(Default::default()).await;
     let owner = server.seed_agent("owner", "human", json!({}));
     let requester = server.seed_agent("requester", "agent", json!({}));
@@ -219,6 +225,7 @@ async fn fixture(kind: SessionKind, mobile: bool) -> Fixture {
         SessionKind::Codex => "codex",
         SessionKind::Grok => "grok",
         SessionKind::Devin => "devin",
+        SessionKind::Antigravity => "agy",
         _ => "opencode",
     };
     let mut registration: Registration = serde_json::from_value(json!({
@@ -228,6 +235,9 @@ async fn fixture(kind: SessionKind, mobile: bool) -> Fixture {
             "harness":harness,"requester":{"name":requester.name,"agentID":requester.id}}
     })).unwrap();
     registration.target.kind = kind;
+    if !spawned {
+        registration.spawn = None;
+    }
     core.store
         .update(|store| {
             store.cloud = Some(CloudWorkspace {
@@ -304,6 +314,38 @@ async fn codex_app_host_uses_peer_inbox_before_native_selection() {
     assert!(f.routes.owner.lock().unwrap().is_empty());
 
     // An older choice stays native even if the app host is recognized later.
+    let pinned = again(&f.owner, "previous-native");
+    assert!(f.core.pin_native_input(&f.registration, &pinned));
+    let (_, _, source) = f
+        .core
+        .session_text(&f.registration, (&pinned, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Owner);
+}
+
+// A phone DM to an Antigravity chat the person opened was refused as
+// unsupported native owner input; it must take the hook inbox instead.
+#[tokio::test]
+async fn person_started_antigravity_takes_the_owner_dm_on_its_hook_inbox() {
+    let mut f = fixture(SessionKind::Antigravity, true).await;
+    f.registration.spawn = None;
+
+    let (text, _, source) = f
+        .core
+        .session_text(&f.registration, (&f.owner, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Peer);
+    assert!(!f.core.native_input_selected(&f.registration, &f.owner));
+    assert_eq!(
+        f.core
+            .deliver_session_text(&f.registration, &f.owner, text, source)
+            .await,
+        InjectOutcome::Delivered
+    );
+    assert_eq!(f.routes.peer.lock().unwrap().len(), 1);
+    assert!(f.routes.owner.lock().unwrap().is_empty());
+
+    // An older native choice never falls back to the inbox.
     let pinned = again(&f.owner, "previous-native");
     assert!(f.core.pin_native_input(&f.registration, &pinned));
     let (_, _, source) = f
@@ -441,8 +483,7 @@ async fn deliver(f: &Fixture, delivery: &Delivery) -> (InputSource, String) {
 #[tokio::test]
 async fn copilot_session_text_uses_compact_reply_routing_and_claude_cloud_keeps_its_hint() {
     for kind in [SessionKind::Copilot, SessionKind::ClaudeCloud] {
-        let mut f = fixture(kind, false).await;
-        f.registration.spawn = None;
+        let f = fixture_of(kind, false, false).await;
         let mut delivery = f.requester.clone();
         delivery.message_id = "42".into();
         delivery.sender_address = Some("requester@remote".into());
@@ -463,6 +504,17 @@ async fn copilot_session_text_uses_compact_reply_routing_and_claude_cloud_keeps_
             "{text}"
         );
         assert!(text.contains("send_relay_message to=\"requester@remote\" reply_to=\"42\""));
+        // In a channel thread others read, an exact address is refused: the
+        // reply command names the sender instead.
+        let mut shared = delivery.clone();
+        shared.reason = Some("thread-reply".into());
+        shared.channel_id = Some("ch_team".into());
+        let lines = f.core.dm_reply_lines(&f.registration, &shared).await;
+        let lines = lines.unwrap();
+        assert!(
+            lines.contains("send_relay_message to=\"requester\" reply_to=\"42\""),
+            "{lines}"
+        );
         assert!(text.contains(&format!("join_relay desktop_address=\"{link_address}\"")));
         if kind == SessionKind::Copilot {
             assert!(text.contains("Never switch connectors; report failure."));
@@ -554,6 +606,8 @@ async fn owner_messages_to_every_spawned_harness_are_native() {
         SessionKind::OpenCode,
         SessionKind::Codex,
         SessionKind::ClaudeTerminal,
+        // A spawned `agy` keeps its native owner route and never the inbox.
+        SessionKind::Antigravity,
     ] {
         let threaded = |f: &Fixture| Delivery {
             id: "delivery-owner-thread".into(),

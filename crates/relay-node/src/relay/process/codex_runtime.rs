@@ -25,6 +25,19 @@ impl CodexRuntimeProof {
         self.process.pid
     }
 
+    /// A terminal that owns this root chat drains its own queue. Only return
+    /// the executable bound to the proof, after rechecking the live writer.
+    pub(crate) fn terminal_executable(
+        &self,
+        table: &dyn ProcessTable,
+        uid: u32,
+        home: &Path,
+    ) -> Option<&Path> {
+        let pid = self.process.pid;
+        (table.has_terminal(pid) && is_codex_tui(table, pid) && self.current(table, uid, home))
+            .then_some(&self.executable)
+    }
+
     /// New desktop builds can leave `has_user_event` unset for a real
     /// composer or Android Remote Control turn. Trust native attribution
     /// from this held root rollout, never a prompt's text or role alone.

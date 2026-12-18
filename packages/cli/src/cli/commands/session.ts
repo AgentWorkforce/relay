@@ -9,6 +9,14 @@ import { Command, InvalidArgumentError } from 'commander';
 import { defaultExit } from '../lib/exit.js';
 import { resolveWorkspaceSessionKey } from '../lib/workspace-session.js';
 import { describeError } from '../lib/describe-error.js';
+import {
+  localEnvCredential,
+  localEnvCredentialMatches,
+  localEnvPair,
+  localEnvValue,
+  warnIgnoredLocalAddress,
+} from '../lib/local-env.js';
+import { guardCredentialOrigin } from '../lib/relaycast-origin-binding.js';
 
 /** The durable reference is Relay's ai-hist session UUID, never a local alias. */
 const SESSION_REF_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -72,7 +80,7 @@ export function trustedStoredBaseUrl(value: string): string | undefined {
 
 function nonBlankEnv(...names: string[]): string | undefined {
   for (const name of names) {
-    const value = process.env[name]?.trim();
+    const value = (process.env[name] ?? localEnvCredential(name))?.trim();
     if (value) return value;
   }
   return undefined;
@@ -91,10 +99,25 @@ export function resolveRelayhistoryConfig(storedAuth: StoredRelayhistoryAuth | n
   baseUrl: string | undefined;
   token: string | undefined;
 } {
-  return {
-    baseUrl: nonBlankEnv('RELAYHISTORY_URL') ?? storedAuth?.baseUrl,
-    token: nonBlankEnv(...RELAYHISTORY_TOKEN_ENV_VARS) ?? storedAuth?.token,
-  };
+  const pair = localEnvPair('RELAYHISTORY_URL');
+  let baseUrl = pair?.address ?? nonBlankEnv('RELAYHISTORY_URL') ?? storedAuth?.baseUrl;
+  const token =
+    RELAYHISTORY_TOKEN_ENV_VARS.map((name) => pair?.credentials[name] ?? nonBlankEnv(name)).find(Boolean) ??
+    storedAuth?.token;
+  if (!localEnvCredentialMatches('RELAYHISTORY_URL', token)) baseUrl = storedAuth?.baseUrl;
+  if (
+    localEnvValue('RELAYHISTORY_URL') !== undefined &&
+    storedAuth &&
+    token === storedAuth.token &&
+    storedAuth.baseUrl &&
+    baseUrl &&
+    new URL(baseUrl).toString().replace(/\/$/, '') !==
+      new URL(storedAuth.baseUrl).toString().replace(/\/$/, '')
+  ) {
+    warnIgnoredLocalAddress('RELAYHISTORY_URL');
+    baseUrl = storedAuth.baseUrl;
+  }
+  return { baseUrl, token };
 }
 
 /** Resolve the workspace-wide Relaycast replay credential independently of Relayhistory auth. */
@@ -102,12 +125,19 @@ export function resolveRelaycastConfig(persistedWorkspaceKey?: string): {
   baseUrl: string | undefined;
   workspaceKey: string | undefined;
 } {
-  return {
-    baseUrl: nonBlankEnv('RELAY_BASE_URL'),
-    workspaceKey:
-      nonBlankEnv('RELAY_WORKSPACE_KEY', 'AGENT_RELAY_WORKSPACE_KEY') ??
-      (persistedWorkspaceKey?.trim() || undefined),
-  };
+  const pair = localEnvPair('RELAY_BASE_URL');
+  let baseUrl = pair?.address ?? nonBlankEnv('RELAY_BASE_URL');
+  const workspaceKey =
+    pair?.credentials.RELAY_WORKSPACE_KEY ??
+    pair?.credentials.AGENT_RELAY_WORKSPACE_KEY ??
+    pair?.credentials.RELAY_API_KEY ??
+    nonBlankEnv('RELAY_WORKSPACE_KEY', 'AGENT_RELAY_WORKSPACE_KEY', 'RELAY_API_KEY') ??
+    (persistedWorkspaceKey?.trim() || undefined);
+  if (pair && !workspaceKey) baseUrl = undefined;
+  if (pair && baseUrl && workspaceKey) {
+    baseUrl = guardCredentialOrigin(workspaceKey, baseUrl, process.env, 'project');
+  }
+  return { baseUrl, workspaceKey };
 }
 
 function withDefaults(overrides: Partial<SessionCommandDependencies> = {}): SessionCommandDependencies {

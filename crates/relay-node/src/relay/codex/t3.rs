@@ -67,14 +67,19 @@ pub(super) fn threads(
         {
             continue;
         }
-        if let Some(backend) = t3_code::windows_backend(table, uid, process.parent) {
-            if table.process(pid) == Some(process) && !table.zombie(pid) {
-                backends
-                    .entry(backend.process.pid)
-                    .or_insert_with(|| (backend, BTreeSet::new()))
-                    .1
-                    .insert(pid);
+        match t3_code::windows_backend_for_agent(table, uid, pid, &|_| false) {
+            Ok(backend) => {
+                if table.process(pid) == Some(process) && !table.zombie(pid) {
+                    backends
+                        .entry(backend.process.pid)
+                        .or_insert_with(|| (backend, BTreeSet::new()))
+                        .1
+                        .insert(pid);
+                } else {
+                    t3_code::rejected("codex", pid, "agent incarnation changed or exited");
+                }
             }
+            Err(reason) => t3_code::rejected("codex", pid, reason),
         }
     }
 
@@ -90,15 +95,26 @@ pub(super) fn threads(
                 .iter()
                 .all(|pid| profile_matches(config, table, *pid))
         {
+            t3_code::rejected(
+                "codex",
+                backend.process.pid,
+                "ambiguous app-server or profile mismatch",
+            );
             continue;
         }
         let Some(database) = database(table, &backend) else {
+            t3_code::rejected("codex", backend.process.pid, "no unique live catalog file");
             continue;
         };
         let Some(base) = database.parent().and_then(Path::parent) else {
             continue;
         };
         let Some(bindings) = bindings(&database, ids) else {
+            t3_code::rejected(
+                "codex",
+                backend.process.pid,
+                "catalog unavailable or unsupported schema",
+            );
             continue;
         };
         let host = Host {
@@ -106,6 +122,11 @@ pub(super) fn threads(
             base: base.to_owned(),
         };
         if !host.current_runtime(table) {
+            t3_code::rejected(
+                "codex",
+                host.backend.process.pid,
+                "backend runtime or listener proof mismatch",
+            );
             continue;
         }
         for (native, id, active) in bindings {
@@ -121,6 +142,11 @@ pub(super) fn threads(
             if first.is_some_and(|holder| !servers.contains(&holder.pid))
                 || writers.any(|holder| !servers.contains(&holder.pid))
             {
+                t3_code::rejected(
+                    "codex",
+                    host.backend.process.pid,
+                    "thread writer belongs to another process",
+                );
                 continue;
             }
             if (active || first.is_some())
@@ -133,6 +159,11 @@ pub(super) fn threads(
                             && proof.current(table, uid, &config.home)
                     })
             {
+                t3_code::rejected(
+                    "codex",
+                    host.backend.process.pid,
+                    "active thread lacks current app-server proof",
+                );
                 continue;
             }
             found.insert(
@@ -253,11 +284,25 @@ fn bindings(path: &Path, ids: &BTreeSet<String>) -> Option<Vec<(String, String, 
 }
 
 fn valid_app_id(id: &str) -> bool {
-    id.len() <= 256
-        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_:.".contains(&byte))
+    if id.len() > 256 || !id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric) {
+        return false;
+    }
+    // T3 includes URI-escaped client IDs in its opaque message IDs, such
+    // as `message:mcp:client%3A...:thread-send:...`. Keep them encoded:
+    // observation compares the exact ID with bound SQLite parameters.
+    let mut bytes = id.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            if !bytes.next().is_some_and(|byte| byte.is_ascii_hexdigit())
+                || !bytes.next().is_some_and(|byte| byte.is_ascii_hexdigit())
+            {
+                return false;
+            }
+        } else if !byte.is_ascii_alphanumeric() && !b"-_:.".contains(&byte) {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(serde::Deserialize)]
@@ -402,8 +447,9 @@ mod tests {
 
     const NATIVE: &str = "01a0e91e-da81-7632-8367-789d27af58bd";
     const SIBLING: &str = "01a0e91e-da81-7632-8367-789d27af58be";
-    const HOST: &str = r"C:\Users\me\AppData\Local\Programs\T3 Code (Beta)\T3 Code (Beta).exe";
-    const ENTRY: &str = r"C:\Users\me\AppData\Local\Programs\T3 Code (Beta)\resources\server.asar\apps\server\dist\bin.mjs";
+    const HOST: &str = r"C:\Users\me\AppData\Local\Programs\t3code\T3 Code (Beta).exe";
+    const ENTRY: &str =
+        r"C:\Users\me\AppData\Local\Programs\t3code\resources\server.asar\apps\server\dist\bin.mjs";
 
     struct Fixture {
         _temp: tempfile::TempDir,
@@ -476,7 +522,7 @@ mod tests {
                     arguments: [
                         HOST,
                         "--require",
-                        r"C:\Users\me\AppData\Local\Programs\T3 Code (Beta)\resources\app.asar\dist-electron\compileCache.cjs",
+                        r"C:\Users\me\AppData\Local\Programs\t3code\resources\app.asar\apps\desktop\dist-electron\compileCache.cjs",
                         ENTRY,
                         "--bootstrap-fd",
                         "3",
@@ -531,6 +577,60 @@ mod tests {
             let ids = BTreeSet::from([NATIVE.into(), SIBLING.into()]);
             let held = processes::process_sessions(&self.table, 42, &ids);
             threads(&self.config, &self.table, 42, &ids, &held)
+        }
+    }
+
+    #[test]
+    fn windows_t3_wrapper_ancestry_preserves_thread_proofs() {
+        for (wrappers, accepted) in [
+            (vec![], true),
+            (vec!["cmd.exe"], true),
+            (vec!["node.exe", "cmd.exe"], true),
+            (vec!["cmd.exe"; 4], true),
+            (vec!["cmd.exe"; 5], false),
+            (vec!["foreign.exe"], false),
+        ] {
+            let mut fixture = Fixture::new();
+            let mut parent = 11;
+            for (index, wrapper) in wrappers.iter().rev().enumerate() {
+                let pid = 20 + index as i32;
+                fixture.table.insert(
+                    pid,
+                    FakeProcess {
+                        parent,
+                        uid: 42,
+                        start: 11,
+                        executable: Some(format!(r"C:\Program Files\nodejs\{wrapper}").into()),
+                        arguments: vec![
+                            (*wrapper).into(),
+                            r"C:\npm\node_modules\.bin\..\@openai\codex\bin\codex.js".into(),
+                            "app-server".into(),
+                        ],
+                        ..Default::default()
+                    },
+                );
+                parent = pid;
+            }
+            fixture.server.parent = parent;
+            fixture.table.insert(12, fixture.server.clone());
+            assert_eq!(!fixture.targets().is_empty(), accepted, "{wrappers:?}");
+            if !wrappers.is_empty() && accepted {
+                fixture.table.insert(99, fixture.server.clone());
+                assert!(
+                    fixture.targets().is_empty(),
+                    "two app-servers behind wrappers"
+                );
+                fixture.table.processes.lock().unwrap().remove(&99);
+                fixture
+                    .table
+                    .processes
+                    .lock()
+                    .unwrap()
+                    .get_mut(&parent)
+                    .unwrap()
+                    .uid = 99;
+                assert!(fixture.targets().is_empty(), "different wrapper uid");
+            }
         }
     }
 
@@ -717,6 +817,26 @@ mod tests {
             routes[NATIVE].sent(receipt("thread:mcp:one")),
             Ok(Some(_))
         ));
+        let message = "message:mcp:client%3Aabc-def:thread-send:123";
+        let run = "run:thread:abc-def:ordinal:5";
+        assert_eq!(
+            routes[NATIVE]
+                .sent(RunOutcome::Exited {
+                    code: 0,
+                    stdout: serde_json::json!({
+                        "threadId": "thread:mcp:one", "messageId": message,
+                        "runId": run, "delivery": "queued"
+                    })
+                    .to_string(),
+                    stderr: String::new(),
+                })
+                .unwrap(),
+            Some(T3Handoff {
+                thread: "thread:mcp:one".into(),
+                message: message.into(),
+                run: run.into(),
+            })
+        );
         assert!(matches!(
             routes[NATIVE].sent(receipt("thread:two")),
             Err(TurnError::InDoubt(_))
@@ -725,5 +845,23 @@ mod tests {
             routes[NATIVE].sent(RunOutcome::TimedOut),
             Err(TurnError::InDoubt(_))
         ));
+    }
+
+    #[test]
+    fn app_ids_accept_complete_percent_escapes_without_decoding_them() {
+        assert!(valid_app_id("message:mcp:client%3Aabc:thread-send:123"));
+        assert!(valid_app_id("message:client%3aabc"));
+        for id in [
+            "",
+            "%3Aabc",
+            "message:%",
+            "message:%3",
+            "message:%GG",
+            "message:bad id",
+            "message:/bad",
+        ] {
+            assert!(!valid_app_id(id), "{id}");
+        }
+        assert!(!valid_app_id(&"a".repeat(257)));
     }
 }

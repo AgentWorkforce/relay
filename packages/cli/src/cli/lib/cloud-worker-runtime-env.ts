@@ -31,6 +31,8 @@ export function buildWorkerRuntimeEnv(
   cliCredentialEnv: Record<string, string> = {}
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
+    // Kept whole, Cloudflare Access token included: the assignment runs this
+    // CLI again, and it and the core it starts need the token.
     ...deps.env,
     ...payload.envSecrets,
     // Materialised subscription logins (CODEX_HOME/GROK_HOME pointing into the

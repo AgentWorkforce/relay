@@ -5,18 +5,30 @@ All notable changes to Agent Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased - Minor]
+## [Unreleased]
+
+## [18.23.0] - 2026-12-15
 
 ### Added
 
 - Self-hosted Flows can continue after an authorized person answers the approval question in Slack, without a CLI command. Compatible workers execute repository-bound runs with limited provider credentials.
 
 - `agent-relay-node`: the relay can spawn `agy` on a computer where it is installed (`spawn:agy`, settings key `spawn_harnesses.agy`, shown as Antigravity CLI). A spawned `agy` is one headless chat that stays open between turns, `agy --input-format stream-json --output-format stream-json -p=` in the workspace. It is the same agent as the chat discovery finds, not a second one. Full access, on by default, runs it with `--dangerously-skip-permissions`; off uses its accept-edits mode. While the chat is idle, each later relay message is its next turn on its input. While a turn runs, messages go through its Agent Relay hooks, as for any `agy` chat, and the hooks never hand over a message already written to its input.
+- feat(relay-node): implement MessagingHarness for all runtimes and simplify LocalInjector (#2315, willwashburn, 2026-12-15)
+- feat(cli): Cloudflare Access service-token headers for the Node.js CLI (#2423, khaliqgant, 2026-12-12)
+- feat(relay-node): Cloudflare Access service-token headers for headless clients (#2415, khaliqgant, 2026-12-12)
 
 ### Changed
 
-- `agent-relay-node`: connections to Agent Relay offer the post-quantum `X25519MLKEM768` key exchange first. The core moves to the relaycast SDK's aws-lc-rs TLS stack, `reqwest` 0.13 and `tokio-tungstenite` 0.30. Building it now needs a C toolchain, and cmake on some targets.
 - `agent-relay-node`: Claude Code and Copilot agents with Agent Relay MCP ask for decisions in the owner's inbox. They keep the request ID and poll for the result, avoiding duplicate DMs. Agents mark requests as blocking when work depends on the decision and report a blocker if the tools are unavailable.
+- Fix VS Code Copilot runtime detection for @microsoft on macOS (#2404, khaliqgant, 2026-12-15)
+- ci: migrate to GitHub-hosted runners (#2420, khaliqgant, 2026-12-15)
+- Generate the Relay changelog from append-only records (#2403, AgentRelayBot, 2026-12-15)
+- Show when a delivered owner approval could not be verified (#2436, AgentRelayBot, 2026-12-14)
+- Windows T3 Code: installed layout, listener table, receipt escapes, tool-origin notice (#2409, agent-relay-code&#91;bot&#93;, 2026-12-12)
+- Fix macOS VS Code Copilot identity with @microsoft SDK (#2417, khaliqgant, 2026-12-11)
+- Wake idle Antigravity App chats through a managed sidecar (#2408, khaliqgant, 2026-12-11)
+- Bound Antigravity Stop hook wait to five seconds (#2405, khaliqgant, 2026-12-10)
 
 ### Fixed
 
@@ -41,6 +53,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `agent-relay-node`: an Antigravity chat's hook record that cannot be read now stops discovery rather than letting that idle chat drop off the relay. Only a record that is not a hook record, or that was removed meanwhile, is skipped.
 - `agent-relay-node connect`: an Antigravity chat that joins a Relay Connect room now receives the room's messages at its next turn or while it waits after one, instead of having each one refused.
 - `agent-relay-node connect`: while Agent Relay Desktop is running, `connect join` from an Antigravity chat joins through Desktop's core.
+- fix(relay-node): Claude hooks run without Git Bash on Windows (customer-success #8/#4) (#2440, khaliqgant, 2026-12-15)
+- fix(relay-node): allow an agent stop with exact redeemed approval (#2454, khaliqgant, 2026-12-15)
+- fix(relay-node): Preserve delegated approvals in compact native input (#2456, khaliqgant, 2026-12-15)
+- fix(relay-node): no per-command prompts to the machine owner from agent spawns (#2390, khaliqgant, 2026-12-15)
+- fix(relay-node, sdk): pass Cloud&#39;s approver claim through redeem (#2422, khaliqgant, 2026-12-15)
+- fix(relay-node): keep Orca Codex terminals reachable for idle messages (#2441, willwashburn, 2026-12-14)
+- fix(relay-node): recognize npm&#39;s native Claude Code binary (#2437, agent-relay-code&#91;bot&#93;, 2026-12-14)
+- fix(relay-node): socket-request survives Git Bash path rewriting on Windows (customer-success #12) (#2438, khaliqgant, 2026-12-14)
+- fix(core): recheck and defer unwritten Devin admissions (#2419, khaliqgant, 2026-12-12)
+- fix(core): deliver owner DMs to person-opened Antigravity chats through their hooks (#2418, khaliqgant, 2026-12-11)
+- fix(core): route managed Devin ACP requests to Desktop (#2414, khaliqgant, 2026-12-11)
+- fix(core): claim Devin inbox deliveries exclusively (#2400, khaliqgant, 2026-12-10)
 
 ## [18.21.0] - 2026-12-07
 

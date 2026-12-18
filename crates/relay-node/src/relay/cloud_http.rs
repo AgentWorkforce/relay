@@ -48,9 +48,38 @@ impl Answer {
 }
 
 /// Cloud could not be reached, or the address is not one a credential may
-/// be sent to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Unreachable;
+/// be sent to. When Cloudflare Access turned the request away, it carries
+/// the message saying what to set ([`super::cf_access::blocked_message`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unreachable {
+    access_blocked: Option<String>,
+}
+
+impl Unreachable {
+    /// Why Cloudflare Access refused the request, when that is why.
+    pub fn access_blocked(&self) -> Option<&str> {
+        self.access_blocked.as_deref()
+    }
+
+    /// The error for a request to `url` that failed with `error`.
+    pub fn from_raw(url: &str, error: RawError) -> Unreachable {
+        Unreachable {
+            access_blocked: (error == RawError::AccessBlocked)
+                .then(|| super::cf_access::blocked_message(url)),
+        }
+    }
+}
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            self.access_blocked()
+                .unwrap_or("Agent Relay Cloud could not be reached."),
+        )
+    }
+}
+
+impl Error for Unreachable {}
 
 /// Whether `url` may carry a credential: https, or http on loopback.
 pub fn sendable(url: &str) -> bool {
@@ -76,6 +105,9 @@ pub enum RawError {
     TimedOut,
     /// The body is larger than 4 MiB.
     Oversized,
+    /// Cloudflare Access refused the client: its login redirect or block
+    /// page ([`super::cf_access::blocked_message`] says what to set).
+    AccessBlocked,
 }
 
 fn is_timeout(error: &(dyn Error + 'static)) -> bool {
@@ -99,6 +131,7 @@ impl RawError {
             RawError::Unreachable(cause) => cause,
             RawError::TimedOut => "timeout",
             RawError::Oversized => "oversized",
+            RawError::AccessBlocked => "cloudflare_access",
         }
     }
 }
@@ -117,6 +150,32 @@ fn transport_cause(error: &ureq::Transport) -> &'static str {
     }
 }
 
+/// The headers that tell Cloudflare Access's answers apart, kept before the
+/// body is read.
+struct AccessAnswer {
+    location: Option<String>,
+    server: Option<String>,
+}
+
+impl AccessAnswer {
+    fn of(response: &ureq::Response) -> AccessAnswer {
+        AccessAnswer {
+            location: response.header("location").map(str::to_string),
+            server: response.header("server").map(str::to_string),
+        }
+    }
+
+    fn blocks(&self, url: &str, status: u16, body: &[u8]) -> bool {
+        super::cf_access::is_access_block(
+            url,
+            status,
+            self.location.as_deref(),
+            self.server.as_deref(),
+            body,
+        )
+    }
+}
+
 fn http_agent(timeout: Duration, tls: std::sync::Arc<rustls::ClientConfig>) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .tls_config(tls)
@@ -127,6 +186,27 @@ fn http_agent(timeout: Duration, tls: std::sync::Arc<rustls::ClientConfig>) -> u
 
 /// Sends one request with `headers` and a raw body. Blocking.
 pub fn send_raw_blocking(
+    method: &str,
+    url: &str,
+    bearer: Option<&str>,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Raw, RawError> {
+    send_raw_with_access(
+        super::cf_access::config(),
+        method,
+        url,
+        bearer,
+        headers,
+        body,
+        timeout,
+    )
+}
+
+/// [`send_raw_blocking`] with the Cloudflare Access configuration given.
+fn send_raw_with_access(
+    access: Option<&super::cf_access::Config>,
     method: &str,
     url: &str,
     bearer: Option<&str>,
@@ -161,6 +241,8 @@ pub fn send_raw_blocking(
         for (name, value) in headers {
             request = request.set(name, value);
         }
+        // The agent follows no redirect, so these stay with the site's origin.
+        request = super::cf_access::hops::with_headers(request, access, url);
         let response = match body {
             Some(body) => request.send_bytes(body),
             None => request.call(),
@@ -177,6 +259,7 @@ pub fn send_raw_blocking(
         };
         let status = response.status();
         received_status = Some(status);
+        let access_answer = AccessAnswer::of(&response);
         let mut bytes = Vec::new();
         response
             .into_reader()
@@ -191,6 +274,10 @@ pub fn send_raw_blocking(
             })?;
         if bytes.len() as u64 > MAX_BODY {
             return Err(RawError::Oversized);
+        }
+        if access_answer.blocks(url, status, &bytes) {
+            super::cf_access::report_block(url);
+            return Err(RawError::AccessBlocked);
         }
         Ok(Raw {
             status,
@@ -213,7 +300,8 @@ pub fn send_blocking(
     body: Option<&Value>,
     timeout: Duration,
 ) -> Result<Answer, Unreachable> {
-    send_blocking_with_headers(method, url, bearer, &[], body, timeout).map_err(|_| Unreachable)
+    send_blocking_with_headers(method, url, bearer, &[], body, timeout)
+        .map_err(|error| Unreachable::from_raw(url, error))
 }
 
 /// Sends one JSON request with additional headers. Blocking.
@@ -254,7 +342,7 @@ pub async fn send(
         send_blocking(method, &url, bearer.as_deref(), body.as_ref(), timeout)
     })
     .await
-    .unwrap_or(Err(Unreachable))
+    .unwrap_or_else(|_| Err(Unreachable::default()))
 }
 
 #[cfg(test)]
@@ -703,5 +791,160 @@ mod tests {
         .unwrap();
         assert_eq!(error, RawError::Unreachable("unsendable_url"));
         assert_eq!(RawError::TimedOut.cause(), "timeout");
+    }
+
+    fn access_for(origin: &str) -> super::super::cf_access::Config {
+        super::super::cf_access::Config::load(
+            |name| match name {
+                "AGENT_RELAY_CF_ACCESS_CLIENT_ID" => Some("synthetic-id.access".into()),
+                "AGENT_RELAY_CF_ACCESS_CLIENT_SECRET" => Some("synthetic-secret".into()),
+                _ => None,
+            },
+            |_| unreachable!(),
+            Some(origin),
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    /// Answers one GET with `reply`; returns the request's headers.
+    fn answer_get(listener: TcpListener, reply: &'static [u8]) -> thread::JoinHandle<String> {
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(&mut stream);
+            let mut request = String::new();
+            loop {
+                let mut line = String::new();
+                assert!(std::io::BufRead::read_line(&mut reader, &mut line).unwrap() > 0);
+                let done = line == "\r\n";
+                request.push_str(&line);
+                if done {
+                    break;
+                }
+            }
+            drop(reader);
+            stream.write_all(reply).unwrap();
+            request.to_ascii_lowercase()
+        })
+    }
+
+    #[test]
+    fn the_access_token_goes_only_to_the_site() {
+        let site = TcpListener::bind("127.0.0.1:0").unwrap();
+        let site_origin = format!("http://{}", site.local_addr().unwrap());
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        let other_origin = format!("http://{}", other.local_addr().unwrap());
+        let access = access_for(&site_origin);
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        let server = answer_get(site, ok);
+        let raw = send_raw_with_access(
+            Some(&access),
+            "GET",
+            &format!("{site_origin}/x"),
+            None,
+            &[],
+            None,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        assert_eq!(raw.status, 200);
+        let request = server.join().unwrap();
+        assert!(request.contains("cf-access-client-id: synthetic-id.access"));
+        assert!(request.contains("cf-access-client-secret: synthetic-secret"));
+        let server = answer_get(other, ok);
+        send_raw_with_access(
+            Some(&access),
+            "GET",
+            &format!("{other_origin}/x"),
+            None,
+            &[],
+            None,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        assert!(!server.join().unwrap().contains("cf-access-client"));
+    }
+
+    #[test]
+    fn a_cross_origin_redirect_is_not_followed_with_the_token() {
+        let site = TcpListener::bind("127.0.0.1:0").unwrap();
+        let site_origin = format!("http://{}", site.local_addr().unwrap());
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let reply: &'static [u8] = Box::leak(
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{}/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                target.local_addr().unwrap()
+            )
+            .into_bytes()
+            .into_boxed_slice(),
+        );
+        let server = answer_get(site, reply);
+        let raw = send_raw_with_access(
+            Some(&access_for(&site_origin)),
+            "GET",
+            &format!("{site_origin}/x"),
+            None,
+            &[],
+            None,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        assert_eq!(raw.status, 302);
+        server.join().unwrap();
+        assert_eq!(
+            target.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn access_login_and_block_page_are_reported_as_access() {
+        for reply in [
+            &b"HTTP/1.1 302 Found\r\nLocation: https://team.cloudflareaccess.com/cdn-cgi/access/login/site\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
+            &b"HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\nContent-Type: text/html\r\nContent-Length: 63\r\nConnection: close\r\n\r\n<html><head><title>Forbidden | Cloudflare Access</title></head>"[..],
+        ] {
+            let site = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/x", site.local_addr().unwrap());
+            let server = answer_get(site, reply);
+            let error = send_raw_with_access(None, "GET", &url, None, &[], None, Duration::from_secs(3)).err();
+            server.join().unwrap();
+            assert_eq!(error, Some(RawError::AccessBlocked));
+        }
+        assert_eq!(RawError::AccessBlocked.cause(), "cloudflare_access");
+    }
+
+    /// Callers of `send_blocking` (sign-in, refresh, whoami) see what to
+    /// set, not a bare "unreachable".
+    #[test]
+    fn a_blocked_json_request_carries_the_access_message() {
+        let page = include_str!("../../tests/fixtures/cloudflare-access/403-head.html");
+        let reply: &'static [u8] = Box::leak(
+            format!("HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len())
+                .into_bytes()
+                .into_boxed_slice(),
+        );
+        let site = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://{}/cloud/api/v1/auth/whoami",
+            site.local_addr().unwrap()
+        );
+        let server = answer_get(site, reply);
+        let error = send_blocking("GET", &url, None, None, Duration::from_secs(3)).unwrap_err();
+        server.join().unwrap();
+        let message = error.access_blocked().unwrap();
+        assert!(
+            message.starts_with("blocked by Cloudflare Access"),
+            "{message}"
+        );
+        assert_eq!(error.to_string(), message);
+        let cloud = crate::relay::cloud_session::CloudError::from(error);
+        assert!(cloud
+            .to_string()
+            .starts_with("blocked by Cloudflare Access"));
+        assert_eq!(
+            Unreachable::from_raw(&url, RawError::TimedOut).access_blocked(),
+            None
+        );
     }
 }

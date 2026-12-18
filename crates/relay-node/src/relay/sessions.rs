@@ -185,6 +185,17 @@ pub trait SessionDirectory: Send + Sync + 'static {
         None
     }
 
+    /// An Antigravity-owned sidecar may nudge an idle desktop chat whose
+    /// current workspace still has an offered hook message.
+    fn antigravity_wake_candidate(
+        &self,
+        _pid: i32,
+        _allowed: &(dyn Fn(&str, &str) -> bool + Sync),
+        _still_current: &(dyn Fn() -> bool + Sync),
+    ) -> Option<String> {
+        None
+    }
+
     /// Unique live Claude session config roots, refreshed during discovery.
     /// Ambiguous IDs must be absent. Capability checks use the core's cache.
     fn mobile_claude_config_roots(&self) -> std::collections::BTreeMap<Target, std::path::PathBuf> {

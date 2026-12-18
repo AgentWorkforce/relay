@@ -14,6 +14,7 @@
 //! agent may send is confined ([`confine`]); what arrives is kept privately,
 //! within quotas, for a week ([`store`]).
 
+use crate::relay::cf_access::hops::HopError;
 use crate::relay::delivery::policy::{Attachment, Delivery};
 use crate::relay::sdk_gaps;
 use crate::relay::workspace::Secret;
@@ -161,19 +162,41 @@ fn too_large() -> String {
 }
 
 /// `GET url`, without credentials (a signed address carries its own), up to
-/// `max_bytes`.
+/// `max_bytes`. An address on the site carries the Cloudflare Access
+/// service token ([`super::cf_access`]); no redirect target does unless it
+/// is on the site too.
 pub fn fetch(url: &str, max_bytes: u64, timeout: Duration) -> Result<Vec<u8>, String> {
+    fetch_with_access(super::cf_access::config(), url, max_bytes, timeout)
+}
+
+fn fetch_with_access(
+    access: Option<&super::cf_access::Config>,
+    url: &str,
+    max_bytes: u64,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err("unsupported download address".into());
     }
-    let agent = ureq::AgentBuilder::new().timeout(timeout).build();
-    let response = match agent.get(url).call() {
-        Ok(response) => response,
-        Err(ureq::Error::Status(status, _)) => {
-            return Err(format!("download refused (HTTP {status})"))
-        }
-        Err(ureq::Error::Transport(_)) => return Err("could not reach the file host".into()),
-    };
+    let url = url::Url::parse(url).map_err(|_| "unsupported download address")?;
+    // One deadline for every hop and the body read, so a redirect never
+    // restarts the budget.
+    let deadline = std::time::Instant::now() + timeout;
+    // Redirects are followed one hop at a time, with or without a service
+    // token: the headers are chosen again for every hop's origin, and an
+    // Access login redirect is reported instead of saving its page.
+    let agent = ureq::AgentBuilder::new()
+        .timeout(timeout)
+        .redirects(0)
+        .build();
+    let response =
+        super::cf_access::hops::get(&agent, access, url, deadline).map_err(
+            |error| match error {
+                HopError::Refused(status) => format!("download refused (HTTP {status})"),
+                HopError::Blocked(message) => message,
+                HopError::Unreachable => "could not reach the file host".into(),
+            },
+        )?;
     let mut bytes = Vec::new();
     response
         .into_reader()
@@ -550,15 +573,43 @@ pub async fn upload(
 }
 
 fn put(url: &str, content_type: &str, bytes: &[u8]) -> Result<(), String> {
-    let agent = ureq::AgentBuilder::new().timeout(UPLOAD_TIMEOUT).build();
-    match agent
-        .put(url)
-        .set("Content-Type", content_type)
-        .send_bytes(bytes)
-    {
+    put_with_access(super::cf_access::config(), url, content_type, bytes)
+}
+
+/// [`put`] with the Cloudflare Access configuration given.
+fn put_with_access(
+    configured: Option<&super::cf_access::Config>,
+    url: &str,
+    content_type: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let access = configured.filter(|access| access.admits(url));
+    // An upload to the site carries the service token and so follows no
+    // redirect; one to a storage provider keeps ureq's default.
+    let mut builder = ureq::AgentBuilder::new().timeout(UPLOAD_TIMEOUT);
+    if access.is_some() {
+        builder = builder.redirects(0);
+    }
+    let request = builder.build().put(url).set("Content-Type", content_type);
+    match super::cf_access::hops::with_headers(request, access, url).send_bytes(bytes) {
+        Ok(response) if access.is_some() && (300..400).contains(&response.status()) => {
+            // Access's login redirect says which setting to check; any
+            // other redirect is refused without being followed.
+            let status = response.status();
+            let location = response.header("location");
+            if super::cf_access::is_access_block(url, status, location, None, b"") {
+                super::cf_access::report_block(url);
+                Err(super::cf_access::blocked_message_with(configured, url))
+            } else {
+                Err(format!("upload refused (HTTP {status})"))
+            }
+        }
         Ok(_) => Ok(()),
-        Err(ureq::Error::Status(status, _)) => Err(format!("upload refused (HTTP {status})")),
-        Err(ureq::Error::Transport(_)) => Err("could not reach the file host".into()),
+        Err(error) => Err(match super::cf_access::hops::failure(url, error) {
+            HopError::Refused(status) => format!("upload refused (HTTP {status})"),
+            HopError::Blocked(message) => message,
+            HopError::Unreachable => "could not reach the file host".into(),
+        }),
     }
 }
 
@@ -902,5 +953,240 @@ mod tests {
             read_local_file(big.to_str().unwrap()),
             Err(LocalFileError::TooLarge(message)) if message.contains("larger than 25 MB")
         ));
+    }
+
+    /// Answers one request on `listener` with `reply`; returns its headers.
+    fn answer_once(
+        listener: std::net::TcpListener,
+        reply: String,
+    ) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            use std::io::{BufRead, Write};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(&mut stream);
+            let mut request = String::new();
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                let done = line == "\r\n";
+                request.push_str(&line);
+                if done {
+                    break;
+                }
+            }
+            // Reads an upload's body too, so closing never resets it.
+            let length = request
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = vec![0; length];
+            std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+            drop(reader);
+            stream.write_all(reply.as_bytes()).unwrap();
+            request.to_ascii_lowercase()
+        })
+    }
+
+    #[test]
+    fn a_site_download_redirected_elsewhere_drops_the_access_token() {
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site_origin = format!("http://{}", site.local_addr().unwrap());
+        let storage = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let storage_origin = format!("http://{}", storage.local_addr().unwrap());
+        let access = access_for(&site_origin);
+        let first = answer_once(
+            site,
+            format!("HTTP/1.1 302 Found\r\nLocation: {storage_origin}/object?sig=x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        );
+        let second = answer_once(
+            storage,
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".into(),
+        );
+        let bytes = fetch_with_access(
+            Some(&access),
+            &format!("{site_origin}/files/one"),
+            1024,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        assert_eq!(bytes, b"hello");
+        let first = first.join().unwrap();
+        assert!(first.contains("cf-access-client-id: synthetic-id.access"));
+        assert!(first.contains("cf-access-client-secret: synthetic-secret"));
+        let second = second.join().unwrap();
+        assert!(!second.contains("cf-access-client"), "{second}");
+    }
+
+    fn access_for(origin: &str) -> crate::relay::cf_access::Config {
+        crate::relay::cf_access::Config::load(
+            |name| match name {
+                "AGENT_RELAY_CF_ACCESS_CLIENT_ID" => Some("synthetic-id.access".into()),
+                "AGENT_RELAY_CF_ACCESS_CLIENT_SECRET" => Some("synthetic-secret".into()),
+                _ => None,
+            },
+            |_| unreachable!(),
+            Some(origin),
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_download_blocked_by_access_says_so() {
+        // With a token, Access's login redirect is recognized, not followed.
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", site.local_addr().unwrap());
+        let server = answer_once(
+            site,
+            "HTTP/1.1 302 Found\r\nLocation: https://team.cloudflareaccess.com/cdn-cgi/access/login/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        );
+        let access = access_for(&origin);
+        let error = fetch_with_access(
+            Some(&access),
+            &format!("{origin}/files/one"),
+            1024,
+            Duration::from_secs(3),
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(error.starts_with("blocked by Cloudflare Access"), "{error}");
+        // Without one, Access's block page is still named.
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/files/one", site.local_addr().unwrap());
+        let page = include_str!("../../tests/fixtures/cloudflare-access/403-head.html");
+        let server = answer_once(
+            site,
+            format!("HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len()),
+        );
+        let error = fetch_with_access(None, &url, 1024, Duration::from_secs(3)).unwrap_err();
+        server.join().unwrap();
+        assert!(error.starts_with("blocked by Cloudflare Access"), "{error}");
+    }
+
+    /// With no token configured, a download follows redirects as before,
+    /// including to plain http.
+    #[test]
+    fn without_a_token_downloads_follow_redirects_as_before() {
+        let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let first_url = format!("http://{}/files/one", first.local_addr().unwrap());
+        let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let second_origin = format!("http://{}", second.local_addr().unwrap());
+        let first = answer_once(
+            first,
+            format!("HTTP/1.1 302 Found\r\nLocation: {second_origin}/object\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        );
+        let second = answer_once(
+            second,
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into(),
+        );
+        let bytes = fetch_with_access(None, &first_url, 1024, Duration::from_secs(3)).unwrap();
+        assert_eq!(bytes, b"ok");
+        first.join().unwrap();
+        assert!(!second.join().unwrap().contains("cf-access-client"));
+    }
+
+    /// Without a token too, an Access login redirect is reported, not
+    /// followed to a login page that would be saved as the attachment.
+    #[test]
+    fn without_a_token_an_access_login_redirect_is_not_saved() {
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/files/one", site.local_addr().unwrap());
+        let server = answer_once(
+            site,
+            "HTTP/1.1 302 Found\r\nLocation: /cdn-cgi/access/login/site\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        );
+        let error = fetch_with_access(None, &url, 1024, Duration::from_secs(3)).unwrap_err();
+        server.join().unwrap();
+        assert!(error.starts_with("blocked by Cloudflare Access"), "{error}");
+    }
+
+    /// A redirect does not restart the download's time budget.
+    #[test]
+    fn a_redirect_shares_the_download_deadline() {
+        let slow = |listener: std::net::TcpListener, reply: String| {
+            std::thread::spawn(move || {
+                use std::io::{BufRead, Write};
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = std::io::BufReader::new(&mut stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                    line.clear();
+                }
+                drop(reader);
+                std::thread::sleep(Duration::from_millis(200));
+                let _ = stream.write_all(reply.as_bytes());
+            })
+        };
+        let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let first_url = format!("http://{}/files/one", first.local_addr().unwrap());
+        let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let second_origin = format!("http://{}", second.local_addr().unwrap());
+        let first = slow(
+            first,
+            format!("HTTP/1.1 302 Found\r\nLocation: {second_origin}/object\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        );
+        let second = slow(
+            second,
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into(),
+        );
+        // Each hop alone fits in 300 ms; both together do not.
+        let result = fetch_with_access(None, &first_url, 1024, Duration::from_millis(300));
+        assert!(result.is_err(), "{result:?}");
+        first.join().unwrap();
+        // Not joined: a slow machine may give up before the second hop.
+        drop(second);
+    }
+
+    #[test]
+    fn an_upload_redirected_to_access_login_says_so() {
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", site.local_addr().unwrap());
+        let server = answer_once(
+            site,
+            "HTTP/1.1 302 Found\r\nLocation: https://team.cloudflareaccess.com/cdn-cgi/access/login/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        );
+        let access = access_for(&origin);
+        let error = put_with_access(
+            Some(&access),
+            &format!("{origin}/files/upload"),
+            "text/plain",
+            b"hello",
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(error.starts_with("blocked by Cloudflare Access"), "{error}");
+    }
+
+    /// A 3xx that ureq never followed (here 300) is the answer, not a hop.
+    #[test]
+    fn only_the_redirects_ureq_follows_are_followed() {
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/files/one", site.local_addr().unwrap());
+        let server = answer_once(
+            site,
+            "HTTP/1.1 300 Multiple Choices\r\nLocation: /files/two\r\nContent-Length: 2\r\nConnection: close\r\n\r\nmc".into(),
+        );
+        let bytes = fetch_with_access(None, &url, 1024, Duration::from_secs(3)).unwrap();
+        server.join().unwrap();
+        assert_eq!(bytes, b"mc");
+    }
+
+    /// Without a token, a redirect with no `Location` is the answer, as
+    /// ureq returned it.
+    #[test]
+    fn without_a_token_a_redirect_without_a_location_is_the_answer() {
+        let site = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/files/one", site.local_addr().unwrap());
+        let server = answer_once(
+            site,
+            "HTTP/1.1 302 Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi".into(),
+        );
+        let bytes = fetch_with_access(None, &url, 1024, Duration::from_secs(3)).unwrap();
+        server.join().unwrap();
+        assert_eq!(bytes, b"hi");
     }
 }

@@ -10,6 +10,17 @@ Requires Node.js 22 or newer.
 npm install -g agent-relay
 ```
 
+For a first run without a global install, run `npx -y agent-relay init` from
+a new empty folder or a project you trust. Init installs an exact CLI version in
+Relay's own folder when an agent tool needs MCP. It saves an absolute Node.js
+and CLI path, never an `npx` command; run init again if Node.js moves. If your
+company registry is configured only through `npm_config_*` in your shell, put
+that setting in `~/.npmrc` for this private install. Project
+MCP files with those paths need init on each machine that uses them. Existing
+saved temporary package entries are replaced when init owns them; hand-made
+`npx`, `bunx`, `npm exec`, `pnpm dlx`, and `yarn dlx` entries are left in place
+with a warning.
+
 ## Common commands
 
 ```bash
@@ -65,6 +76,22 @@ that resolves wins:
 The repository pin always beats the machine-global active workspace, so
 `agent-relay workspace switch <name>` never silently re-homes a checkout that
 already pinned one.
+
+The CLI reads supported connection settings from a `.env` file in the current
+folder. Put an address and its credential in that file together, for example
+`RELAY_BASE_URL` with `RELAY_WORKSPACE_KEY` or `RELAYHISTORY_URL` with
+`RELAYHISTORY_TOKEN`. An address with no credential or two possible credentials
+is ignored. An HTTP address on a local network is also ignored; project HTTP
+addresses must use localhost or a loopback IP. If another credential is
+selected, the CLI ignores the project address and writes one line to stderr
+with the reason. A saved credential keeps its saved address. To choose an
+address explicitly, set it in the launching environment. Runtime options,
+executable paths and install locations must also be set in the launching
+environment. Unrelated `.env` entries, such as `POSTHOG_*` or `NODE_OPTIONS`,
+are ignored without a warning. The file command does not use `RELAYFILE_URL` or
+`RELAYFILE_TOKEN` from a project `.env`; set them in the launching environment
+instead. Workflow child processes do not inherit project `.env` connections.
+Set a workflow's connection in its launch environment or its own configuration.
 
 `workspace create`, `join`, and `switch` select a named workspace globally and
 pin it to the current project. A changed selection records the old name, so an

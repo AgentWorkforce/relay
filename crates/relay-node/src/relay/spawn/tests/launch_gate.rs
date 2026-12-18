@@ -240,7 +240,10 @@ async fn a_launch_registers_at_the_gate_once_and_its_agent_acts_with_the_token()
     let answer = launch(&core, "lg1", Some(CREDENTIAL)).await;
     assert_eq!(
         answer,
-        wire::action_output("inv_lg1", wire::spawned("lg1", Some(&core.config.home)))
+        wire::action_output(
+            "inv_lg1",
+            by_default(wire::spawned("lg1", Some(&core.config.home)))
+        )
     );
     // One register, with the credential as the bearer and the name alone.
     let registers = gate.seen("POST", "/v1/register");

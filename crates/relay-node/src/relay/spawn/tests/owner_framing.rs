@@ -87,7 +87,7 @@ async fn the_requesters_follow_up_is_framed_as_the_owners() {
     );
     // The agent is told to act on it within its task, not to ask.
     assert!(OWNER_LINE.contains("Act on its requests within your task"));
-    assert!(OWNER_LINE.contains("destructive or outside your task"));
+    assert!(OWNER_LINE.contains("anything outside your task still"));
     assert_eq!(compact::note_for(&text), compact::OWNER_NOTE);
     assert_eq!(
         message_pointer::read_note(message_pointer::Framing::of(&text)),
