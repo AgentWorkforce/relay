@@ -1176,13 +1176,30 @@ describe('createAgentRelayMcpServer', () => {
 
     const retry = await server.tools.get('set_workspace_key')?.handler({ workspace_key: 'rk_live_created' });
     expect(retry.structuredContent.message).toContain('persisted');
-    expect(mocks.persistWorkspaceSession).toHaveBeenLastCalledWith({
-      name: 'Test Workspace',
-      workspaceKey: 'rk_live_created',
-    });
+    expect(mocks.persistWorkspaceSession).toHaveBeenLastCalledWith({ workspaceKey: 'rk_live_created' });
 
     await server.tools.get('register_agent')?.handler({ name: 'WorkerAfterWarning' });
     expect(mocks.relayInstances.some((instance) => instance.config.apiKey === 'rk_live_created')).toBe(true);
+  });
+
+  it('does not replace another process’s named workspace on a persistence retry', async () => {
+    const { mod, mocks } = await loadAgentRelayMcpModule();
+    const named = new Map<string, string>();
+    mocks.persistWorkspaceSession.mockImplementation((options: { name?: string; workspaceKey: string }) => {
+      if (options.name && named.size === 0) throw new Error('first save failed');
+      if (options.name) named.set(options.name, options.workspaceKey);
+      return {};
+    });
+
+    mod.createAgentRelayMcpServer({ baseUrl: 'https://relay.example.com/' });
+    const server = mocks.serverInstances[0];
+    await server.tools.get('create_workspace')?.handler({ name: 'Test Workspace' });
+    named.set('Test Workspace', 'rk_live_other_process');
+
+    const retry = await server.tools.get('set_workspace_key')?.handler({ workspace_key: 'rk_live_created' });
+    expect(retry.structuredContent.message).toContain('persisted');
+    expect(named.get('Test Workspace')).toBe('rk_live_other_process');
+    expect(mocks.persistWorkspaceSession).toHaveBeenLastCalledWith({ workspaceKey: 'rk_live_created' });
   });
 
   it('records a created workspace on its server when a project pairs that address with another key', async () => {
@@ -1219,10 +1236,7 @@ describe('createAgentRelayMcpServer', () => {
         mocks.serverInstances[0].tools.get('set_workspace_key')?.handler({ workspace_key: 'rk_live_created' })
       ).resolves.toBeDefined();
       expect(boundOrigin('rk_live_created')).toBe('https://relay.example.com');
-      expect(mocks.persistWorkspaceSession).toHaveBeenLastCalledWith({
-        name: 'Test Workspace',
-        workspaceKey: 'rk_live_created',
-      });
+      expect(mocks.persistWorkspaceSession).toHaveBeenLastCalledWith({ workspaceKey: 'rk_live_created' });
       await expect(
         mocks.serverInstances[0].tools.get('set_workspace_key')?.handler({ workspace_key: 'rk_live_created' })
       ).resolves.toBeDefined();

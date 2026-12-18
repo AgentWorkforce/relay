@@ -1069,7 +1069,7 @@ function registerAgentRelayTools(
   requestReplay: McpRequestReplay,
   recordWorkspaceOrigin: (key: string, baseUrl: string | undefined) => void
 ): void {
-  const createdWorkspaces = new Map<string, { server: string; pendingName?: string }>();
+  const createdWorkspaces = new Map<string, { server: string }>();
   // A retained spawn key belongs to the workspace and the identity it acts as.
   const spawnReplayScope = (as?: string): string => {
     const session = getSession();
@@ -1104,7 +1104,6 @@ function registerAgentRelayTools(
       const workspaceName = extractWorkspaceName(workspace, requestedName);
       createdWorkspaces.set(workspaceKey, {
         server: new URL(baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN).origin,
-        pendingName: workspaceName,
       });
       try {
         recordWorkspaceOrigin(workspaceKey, baseUrl);
@@ -1133,9 +1132,6 @@ function registerAgentRelayTools(
         persistenceWarning = describeClearedEnrollment(
           persistWorkspaceSession({ name: workspaceName, workspaceKey })
         );
-        // Keep the issuing-server proof for this MCP session. Only the name
-        // needed for a failed persistence retry is cleared.
-        createdWorkspaces.get(workspaceKey)!.pendingName = undefined;
       } catch (error) {
         const message = describeError(error);
         persistenceWarning =
@@ -1221,13 +1217,10 @@ function registerAgentRelayTools(
       try {
         // Joining a different workspace drops this project's enrolled fleet
         // node; surface that here instead of at the next `node up`.
-        clearedEnrollmentWarning = describeClearedEnrollment(
-          persistWorkspaceSession({
-            ...(createdHere && created?.pendingName ? { name: created.pendingName } : {}),
-            workspaceKey: key,
-          })
-        );
-        if (createdHere) created!.pendingName = undefined;
+        // A retry may follow another process saving a different key under
+        // the created workspace's name. Re-pin this project without rewriting
+        // that machine-wide name or active workspace.
+        clearedEnrollmentWarning = describeClearedEnrollment(persistWorkspaceSession({ workspaceKey: key }));
       } catch (error) {
         const persistenceError = describeError(error);
         persistenceWarning =
