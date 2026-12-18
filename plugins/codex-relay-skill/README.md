@@ -27,7 +27,10 @@ mkdir -p .agents/skills
 cp -R plugins/codex-relay-skill .agents/skills/agent-relay
 ```
 
-That's it. Everything else is automatic.
+Install a lasting Agent Relay CLI (`npm install -g agent-relay`) before opening
+Codex. The skill then configures the MCP entry automatically with its absolute
+path. If no lasting CLI is available, setup leaves the MCP entry unset and
+disables an older saved `npx` entry; run setup again after installing the CLI.
 
 On first use, the skill self-installs by running `scripts/setup.sh`, which:
 
@@ -55,14 +58,14 @@ If unset, a new workspace is auto-created on the first session.
 
 If you prefer to configure everything manually instead of using the auto-installer:
 
-1. Add to `.codex/config.toml`:
+1. Install a lasting CLI globally, then add its absolute path to `.codex/config.toml`:
 
 ```toml
 features.codex_hooks = true
 
 [mcp_servers.agent-relay]
-command = "npx"
-args = ["-y", "agent-relay", "mcp"]
+command = "/absolute/path/to/agent-relay"
+args = ["mcp"]
 env = { RELAY_API_KEY = "", RELAY_BASE_URL = "https://cast.agentrelay.com", RELAY_AGENT_TYPE = "agent" }
 ```
 

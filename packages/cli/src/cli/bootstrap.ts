@@ -6,7 +6,6 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 import { Command } from 'commander';
-import { config as dotenvConfig } from 'dotenv';
 
 import { checkForUpdatesInBackground } from '@agent-relay/utils';
 import { redactCredentialValues } from '@agent-relay/cloud';
@@ -28,6 +27,7 @@ import {
 } from './telemetry/index.js';
 
 import { ensureWebSocketGlobal } from './lib/ensure-websocket.js';
+import { loadLocalEnv } from './lib/local-env.js';
 import { CfAccessConfigError, installCfAccess, redactCfAccess } from './lib/cf-access.js';
 import { assertSupportedNodeVersion } from './lib/node-version.js';
 import { CliExit } from './lib/exit.js';
@@ -55,7 +55,7 @@ import { isHelperVerb, registerDesktopHelperCommands, runDesktopHelper } from '.
 
 // Desktop commands must not inherit overrides from a project's .env file.
 const desktopHelperEnv = { ...process.env };
-dotenvConfig({ quiet: true });
+loadLocalEnv();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [18.24.0] - 2026-12-18
+
+### Added
+
+- feat(spawn-placement): rank and admit targets by harness subscription usage (#2478, agent-relay-code&#91;bot&#93;, 2026-12-17)
+- feat(core): produce read receipts from exact Codex input events (#2460, kjgbot, 2026-12-16)
+- feat(delegation): accept the push action class (#2462, khaliqgant, 2026-12-16)
+
+### Changed
+
+- ci(fast-path): run on the owner&#39;s recorded instruction, not an environment (#2477, agent-relay-code&#91;bot&#93;, 2026-12-17)
+- ci(relay-node): upload the Windows x64 release binary from PR CI (#2476, agent-relay-code&#91;bot&#93;, 2026-12-17)
+- docs(agents): escalate questions and approvals through the owner-inbox MCP tools, not #owner-decisions (#2447, khaliqgant, 2026-12-16)
+- Spawner authority: spawned sessions follow their verified spawner (non-irreversible actions) + fix reply&#95;target&#95;unverified (#2461, khaliqgant, 2026-12-16)
+
+### Fixed
+
+- fix(cli): keep selected connections and workspace setup consistent (#2482, khaliqgant, 2026-12-18)
+- fix(cli): explain delegate scope refusals for list and claim (#2445, khaliqgant, 2026-12-17)
+- fix(cli): start Relay independently of the current project&#39;s files (#2481, khaliqgant, 2026-12-17)
+- fix(relay-node): route Copilot profile hooks to their own socket (#2469, khaliqgant, 2026-12-16)
+- fix(relay-node): launch Windows Copilot hooks directly (#2471, khaliqgant, 2026-12-16)
+- fix(relay-node): route verified Windows Codex app chats through queue (#2466, khaliqgant, 2026-12-16)
+- fix(relay-node): recognize Windows T3 chats through npm wrappers (#2459, kjgbot, 2026-12-16)
+- fix(relay-node): relink Desktop chats after a workspace move (#2457, khaliqgant, 2026-12-16)
+
 ## [18.23.0] - 2026-12-15
 
 ### Added

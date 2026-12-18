@@ -12,6 +12,7 @@ import {
 } from './relay-node.js';
 import { originBindingsPath } from './relaycast-origin-binding.js';
 import { isUsableBinary } from './install-paths.js';
+import { isEphemeralPath, projectPackagePath } from './agent-tools-mcp.js';
 
 export class InvalidDesktopProbeError extends Error {
   constructor(message: string) {
@@ -172,6 +173,67 @@ export interface DesktopStartEffects {
   launch: (command: string, args: string[]) => void;
   /** Whether a file is there and can be run. */
   executable: (file: string) => boolean;
+  /** Locate an installed systemctl without executing a project's PATH entry. */
+  systemctl: (env: NodeJS.ProcessEnv) => string | undefined;
+}
+
+function insideFolder(file: string, folder: string): boolean {
+  // The filesystem root is not a project boundary. Treating it as one would
+  // reject every installed system executable when cwd is "/".
+  if (folder === path.parse(folder).root) return false;
+  const relative = path.relative(folder, file);
+  return (
+    relative === '' ||
+    (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+  );
+}
+
+function packagePath(file: string): boolean {
+  return /(?:^|\/)node_modules(?:\/|$)/i.test(file.replace(/\\/g, '/'));
+}
+
+function trustedRootSystemctl(file: string): boolean {
+  return ['/usr/bin/systemctl', '/bin/systemctl'].includes(file);
+}
+
+/** Resolve an installed systemctl, excluding project package paths and links to them. */
+export function findSafeSystemctl(
+  env: NodeJS.ProcessEnv,
+  projectRoot: string = process.cwd(),
+  executable: (file: string) => boolean = isUsableBinary
+): string | undefined {
+  const project = fs.realpathSync(projectRoot);
+  const rootProject = project === path.parse(project).root;
+  for (const directory of (env.PATH ?? '').split(path.delimiter)) {
+    if (!path.isAbsolute(directory)) continue;
+    const candidate = path.join(directory, 'systemctl');
+    if (
+      (rootProject && !trustedRootSystemctl(candidate)) ||
+      isEphemeralPath(candidate) ||
+      packagePath(candidate) ||
+      projectPackagePath(candidate, project) ||
+      insideFolder(candidate, project) ||
+      !executable(candidate)
+    ) {
+      continue;
+    }
+    try {
+      const target = fs.realpathSync(candidate);
+      if (
+        (rootProject && !trustedRootSystemctl(target)) ||
+        isEphemeralPath(target) ||
+        packagePath(target) ||
+        projectPackagePath(target, project) ||
+        insideFolder(target, project)
+      ) {
+        continue;
+      }
+      return target;
+    } catch {
+      // A changed or unreadable executable is not a safe launcher.
+    }
+  }
+  return undefined;
 }
 
 const defaultDesktopStartEffects: DesktopStartEffects = {
@@ -182,6 +244,7 @@ const defaultDesktopStartEffects: DesktopStartEffects = {
     child.unref();
   },
   executable: isUsableBinary,
+  systemctl: (env) => findSafeSystemctl(env),
 };
 
 /** The Linux app launchers on this machine: the package's, then per-user trees, newest first. */
@@ -204,9 +267,10 @@ function shown(command: string, args: string[]): string {
  * desktop would cost them the tray app at login.
  */
 function startLinuxDesktopCore(home: string, env: NodeJS.ProcessEnv, effects: DesktopStartEffects): string {
-  if (effects.run('systemctl', ['--user', 'is-enabled', '--quiet', DESKTOP_LINUX_UNIT]) === 0) {
+  const systemctl = effects.systemctl(env);
+  if (systemctl && effects.run(systemctl, ['--user', 'is-enabled', '--quiet', DESKTOP_LINUX_UNIT]) === 0) {
     const args = ['--user', 'start', DESKTOP_LINUX_UNIT];
-    const status = effects.run('systemctl', args);
+    const status = effects.run(systemctl, args);
     if (status !== 0) throw new Error(`${shown('systemctl', args)} exited with ${status ?? 'no status'}`);
     return shown('systemctl', args);
   }
@@ -249,7 +313,7 @@ export function startDesktopCore(
   switch (platform) {
     case 'darwin': {
       const args = ['-g', '-j', '-b', DESKTOP_BUNDLE_ID];
-      const status = effects.run('open', args);
+      const status = effects.run('/usr/bin/open', args);
       if (status !== 0) throw new Error(`${shown('open', args)} exited with ${status ?? 'no status'}`);
       return shown('open', args);
     }
