@@ -521,6 +521,7 @@ describe('optionsFromEnv', () => {
         bindOrigin('rk_saved_mcp', 'https://original.example');
         for (const value of ['', '${MISSING}', 'prefix-${MISSING}']) {
           vi.stubEnv(name, value);
+          vi.stubEnv('RELAY_AGENT_TOKEN', 'at_live_launch');
           expect(optionsFromEnv().workspaceKey).toBeUndefined();
         }
         expect(boundOrigin('rk_saved_mcp')).toBe('https://original.example');

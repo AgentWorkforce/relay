@@ -121,11 +121,15 @@ export function withFileLock<T>(file: string, fn: () => T, timeoutMs = LOCK_TIME
 export function writeFileAtomically(file: string, contents: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temporary = `${file}.${randomUUID()}.tmp`;
-  fs.writeFileSync(temporary, contents, { mode: 0o600, flag: 'wx' });
+  const descriptor = fs.openSync(temporary, 'wx', 0o600);
   try {
+    try {
+      fs.writeFileSync(descriptor, contents);
+    } finally {
+      fs.closeSync(descriptor);
+    }
     fs.renameSync(temporary, file);
-  } catch (error) {
+  } finally {
     fs.rmSync(temporary, { force: true });
-    throw error;
   }
 }

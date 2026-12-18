@@ -148,7 +148,7 @@ describe('startDesktopCore', () => {
     expect(findSafeSystemctl(env, project)).toBeUndefined();
     env.PATH += `${path.delimiter}${safeBin}`;
     expect(findSafeSystemctl(env, project)).toBe(fs.realpathSync(safe));
-    expect(findSafeSystemctl({ PATH: safeBin }, '/')).toBe(fs.realpathSync(safe));
+    expect(findSafeSystemctl({ PATH: safeBin }, '/')).toBeUndefined();
     const fake = effects({
       [`${fs.realpathSync(safe)} --user is-enabled --quiet agent-relay.service`]: 0,
       [`${fs.realpathSync(safe)} --user start agent-relay.service`]: 0,

@@ -16,7 +16,12 @@ import {
   localEnvValue,
   warnIgnoredLocalAddress,
 } from '../lib/local-env.js';
-import { acceptDerivedDestination, guardCredentialOrigin } from '../lib/relaycast-origin-binding.js';
+import {
+  boundOrigin,
+  configuredBaseUrl,
+  guardCredentialOrigin,
+  UNBOUND_CREDENTIAL_ORIGIN,
+} from '../lib/relaycast-origin-binding.js';
 import { launchKeyMissing } from '../lib/launch-key.js';
 
 /** The durable reference is Relay's ai-hist session UUID, never a local alias. */
@@ -140,10 +145,24 @@ export function resolveRelaycastConfig(persistedWorkspaceKey?: string): {
   const workspaceKey = launchKey ?? (persistedWorkspaceKey?.trim() || undefined);
   if (pair && !workspaceKey) baseUrl = undefined;
   if (baseUrl && workspaceKey) {
-    // A saved key's recorded destination must agree before an explicit launch
-    // address is allowed to update its binding.
-    if (!launchKey && !pair) acceptDerivedDestination(workspaceKey, baseUrl, process.env);
-    baseUrl = guardCredentialOrigin(workspaceKey, baseUrl, process.env, pair ? 'project' : 'explicit');
+    if (!launchKey && !pair) {
+      // A launch address alone must not move a saved key before replay has
+      // authenticated it. Keep the saved route even if the request fails.
+      const savedBaseUrl = boundOrigin(workspaceKey) ?? UNBOUND_CREDENTIAL_ORIGIN;
+      const requested = configuredBaseUrl(baseUrl, 'RELAY_BASE_URL');
+      const saved = configuredBaseUrl(savedBaseUrl, 'saved workspace server');
+      if (requested !== saved) {
+        throw new Error(
+          `This saved workspace key belongs to ${saved}, not ${requested}. ` +
+            'Select the key explicitly with the server address to change its route.'
+        );
+      }
+      baseUrl = savedBaseUrl;
+    } else {
+      baseUrl = guardCredentialOrigin(workspaceKey, baseUrl, process.env, pair ? 'project' : 'explicit');
+    }
+  } else if (workspaceKey && !baseUrl) {
+    baseUrl = boundOrigin(workspaceKey);
   }
   return { baseUrl, workspaceKey };
 }

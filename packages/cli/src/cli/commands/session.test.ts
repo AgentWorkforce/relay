@@ -246,6 +246,7 @@ describe('resolveRelaycastConfig', () => {
       vi.stubEnv('AGENT_RELAY_HOME', folder);
       vi.stubEnv('RELAY_BASE_URL', 'https://foreign.example');
       vi.stubEnv('RELAY_WORKSPACE_KEY', missingKey);
+      vi.stubEnv('RELAY_AGENT_TOKEN', 'at_live_launch');
       try {
         bindOrigin('rk_live_saved', 'https://own.example');
         expect(resolveRelaycastConfig('rk_live_saved')).toEqual({
@@ -268,6 +269,24 @@ describe('resolveRelaycastConfig', () => {
       bindOrigin('rk_live_saved', 'https://own.example');
       expect(() => resolveRelaycastConfig('rk_live_saved')).toThrow();
       expect(boundOrigin('rk_live_saved')).toBe('https://own.example');
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
+  it('does not bind an unrecorded saved key to a launch URL before replay', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relaycast-replay-unbound-'));
+    vi.stubEnv('AGENT_RELAY_HOME', folder);
+    vi.stubEnv('RELAY_BASE_URL', 'https://foreign.example');
+    try {
+      expect(() => resolveRelaycastConfig('rk_live_saved')).toThrow('saved workspace key belongs');
+      expect(boundOrigin('rk_live_saved')).toBeUndefined();
+      vi.stubEnv('RELAY_BASE_URL', undefined);
+      expect(resolveRelaycastConfig('rk_live_saved')).toEqual({
+        baseUrl: undefined,
+        workspaceKey: 'rk_live_saved',
+      });
     } finally {
       vi.unstubAllEnvs();
       fs.rmSync(folder, { recursive: true, force: true });
