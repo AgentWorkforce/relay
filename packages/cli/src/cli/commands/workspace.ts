@@ -10,7 +10,12 @@ import { explicitUrlOption } from '../lib/explicit-url-option.js';
 import { printJson, runSdk, withSdkDefaults, type SdkCommandDeps } from '../lib/sdk-command.js';
 import { readWorkspaceStore, setWorkspaceKey } from '../lib/workspace-store.js';
 import { createdWorkspaceFailure } from '../lib/workspace-key-recovery.js';
-import { localEnvCredentialMatches, localEnvValue, warnIgnoredLocalAddress } from '../lib/local-env.js';
+import {
+  localEnvCredentialMatches,
+  localEnvCredentials,
+  localEnvValue,
+  warnIgnoredLocalAddress,
+} from '../lib/local-env.js';
 import {
   assertOriginBindingsWritable,
   configuredBaseUrl,
@@ -65,6 +70,15 @@ function bindKeyToConfiguredServer(key: string): void {
   }
 }
 
+function joinedKeyOverride(key: string): string | undefined {
+  const project = localEnvCredentials('RELAY_BASE_URL');
+  for (const name of ['RELAY_WORKSPACE_KEY', 'AGENT_RELAY_WORKSPACE_KEY', 'RELAY_API_KEY']) {
+    const selected = readSetting(process.env[name]) ?? readSetting(project[name]);
+    if (selected) return selected === key.trim() ? undefined : name;
+  }
+  return undefined;
+}
+
 /**
  * The `--url` a joined key needs in `relay init`: the configured server,
  * else the server the key is already bound to; none for an unbound key, which
@@ -105,7 +119,7 @@ export function registerWorkspaceCommands(
   group
     .command('active')
     .description('Show the active canonical cloud workspace')
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', (value) => explicitUrlOption(value, '--api-url')!)
     .option('--json', 'Output the active workspace as JSON (keys masked unless --reveal-secrets)')
     .option('--reveal-secrets', 'Include raw workspace keys in --json output')
     .option(
@@ -277,6 +291,13 @@ export function registerWorkspaceCommands(
     .argument('<key>', 'Workspace key')
     .action(async (name: string, key: string) => {
       await runSdk(deps, async () => {
+        const override = joinedKeyOverride(key);
+        if (override) {
+          throw new Error(
+            `${override} still selects another workspace. Remove or update it in the launch environment ` +
+              'or project .env before joining this workspace.'
+          );
+        }
         bindKeyToConfiguredServer(key);
         // Read before anything changes, so a bindings file that cannot be
         // read stops the join instead of interrupting it.

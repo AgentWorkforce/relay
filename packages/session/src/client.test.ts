@@ -826,12 +826,15 @@ describe('SessionClient', () => {
       await expect(client.createSession({ cli: 'claude', node: 'node-a', owner: OWNER })).rejects.toThrow();
       expect(fetch).not.toHaveBeenCalled();
       const explicit = new SessionClient({
-        token: 'rth_explicit',
+        baseUrl: 'https://explicit.example',
         fetch: fetch as unknown as typeof globalThis.fetch,
         randomUUID: () => '11111111-1111-4111-8111-111111111111',
       });
-      await explicit.createSession({ cli: 'claude', node: 'node-a', owner: OWNER }).catch(() => undefined);
-      expect(String((fetch.mock.calls as unknown[][])[0]?.[0])).not.toContain('${');
+      await explicit.createSession({ cli: 'claude', node: 'node-a', owner: OWNER });
+      expect(fetch).toHaveBeenCalledTimes(1);
+      const [url, init] = (fetch.mock.calls as unknown as [string, RequestInit][])[0]!;
+      expect(url).toMatch(/^https:\/\/explicit\.example\//);
+      expect((init.headers as Record<string, string>).Authorization).toBeUndefined();
     } finally {
       if (previousUrl === undefined) delete process.env.RELAYHISTORY_URL;
       else process.env.RELAYHISTORY_URL = previousUrl;

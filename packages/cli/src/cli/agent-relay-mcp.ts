@@ -1066,9 +1066,10 @@ function registerAgentRelayTools(
   strictAgentName: boolean | undefined,
   preferredAgentName: string | undefined,
   forcedAgentType: AgentType | undefined,
-  requestReplay: McpRequestReplay
+  requestReplay: McpRequestReplay,
+  recordWorkspaceOrigin: (key: string, baseUrl: string | undefined) => void
 ): void {
-  const createdWorkspaceServers = new Map<string, string>();
+  const createdWorkspaces = new Map<string, { server: string; name: string }>();
   // A retained spawn key belongs to the workspace and the identity it acts as.
   const spawnReplayScope = (as?: string): string => {
     const session = getSession();
@@ -1101,9 +1102,12 @@ function registerAgentRelayTools(
         throw new Error('Workspace created, but the response did not include a workspace key.');
       }
       const workspaceName = extractWorkspaceName(workspace, requestedName);
-      createdWorkspaceServers.set(workspaceKey, new URL(baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN).origin);
+      createdWorkspaces.set(workspaceKey, {
+        server: new URL(baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN).origin,
+        name: workspaceName,
+      });
       try {
-        guardCredentialOrigin(workspaceKey, baseUrl, process.env, 'minted');
+        recordWorkspaceOrigin(workspaceKey, baseUrl);
       } catch (error) {
         return jsonContent({
           workspaceKey,
@@ -1129,6 +1133,7 @@ function registerAgentRelayTools(
         persistenceWarning = describeClearedEnrollment(
           persistWorkspaceSession({ name: workspaceName, workspaceKey })
         );
+        createdWorkspaces.delete(workspaceKey);
       } catch (error) {
         const message = describeError(error);
         persistenceWarning =
@@ -1172,7 +1177,8 @@ function registerAgentRelayTools(
         throw new Error('Workspace key must start with "rk_live_" or "ar_ws_"');
       }
       const sessionOrigin = new URL(baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN).origin;
-      const createdHere = createdWorkspaceServers.get(key) === sessionOrigin;
+      const created = createdWorkspaces.get(key);
+      const createdHere = created?.server === sessionOrigin;
       if (baseUrlSource === 'project' && !createdHere && !localEnvCredentialMatches('RELAY_BASE_URL', key)) {
         throw new Error(
           'This session uses a project .env connection; only its matching workspace key can be set.'
@@ -1181,7 +1187,7 @@ function registerAgentRelayTools(
       if (createdHere) {
         // The first recording attempt may have failed after the server made
         // this key. Retry that binding before changing the active session.
-        guardCredentialOrigin(key, baseUrl, process.env, 'minted');
+        recordWorkspaceOrigin(key, baseUrl);
       }
       // This server's clients keep the URL it started with, so a key that
       // belongs elsewhere is refused rather than sent to the wrong server.
@@ -1213,7 +1219,10 @@ function registerAgentRelayTools(
       try {
         // Joining a different workspace drops this project's enrolled fleet
         // node; surface that here instead of at the next `node up`.
-        clearedEnrollmentWarning = describeClearedEnrollment(persistWorkspaceSession({ workspaceKey: key }));
+        clearedEnrollmentWarning = describeClearedEnrollment(
+          persistWorkspaceSession({ ...(createdHere ? { name: created!.name } : {}), workspaceKey: key })
+        );
+        if (createdHere) createdWorkspaces.delete(key);
       } catch (error) {
         const persistenceError = describeError(error);
         persistenceWarning =
@@ -1891,7 +1900,11 @@ export function createAgentRelayMcpServer(options: AgentRelayMcpServerOptions): 
     options.strictAgentName,
     options.agentName,
     options.agentType,
-    requestReplay
+    requestReplay,
+    options.recordWorkspaceOrigin ??
+      ((key, server) => {
+        guardCredentialOrigin(key, server, process.env, 'minted');
+      })
   );
   registerAgentRelayActionTools(
     mcpServer,

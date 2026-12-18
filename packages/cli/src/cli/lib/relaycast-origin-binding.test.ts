@@ -770,7 +770,7 @@ describe('workspace commands bind keys to the configured server', () => {
     expect(boundOrigin('rk_live_project')).toBe('https://project.example');
   });
 
-  it('set_key and join ignore an unrelated project pair and preserve the key binding', async () => {
+  it('set_key saves a key, but join refuses an unrelated project key override', async () => {
     vi.stubEnv('AGENT_RELAY_HOME', home);
     vi.stubEnv('AGENT_RELAY_PROJECT', project);
     vi.stubEnv('RELAY_BASE_URL', undefined);
@@ -785,7 +785,9 @@ describe('workspace commands bind keys to the configured server', () => {
     registerWorkspaceCommands(program, { log: () => undefined, error: () => undefined });
     await program.parseAsync(['workspace', 'set_key', 'corp', SELF_HOSTED_KEY], { from: 'user' });
     expect(boundOrigin(SELF_HOSTED_KEY)).toBe('https://original.example');
-    await program.parseAsync(['workspace', 'join', 'corp', SELF_HOSTED_KEY], { from: 'user' });
+    await expect(
+      program.parseAsync(['workspace', 'join', 'corp', SELF_HOSTED_KEY], { from: 'user' })
+    ).rejects.toThrow('cli-exit:1');
     expect(boundOrigin(SELF_HOSTED_KEY)).toBe('https://original.example');
   });
 

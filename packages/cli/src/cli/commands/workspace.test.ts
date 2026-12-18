@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { bindOrigin, boundOrigin } from '../lib/relaycast-origin-binding.js';
-import { loadLocalEnv } from '../lib/local-env.js';
+import { loadLocalEnv, localEnvCredentials } from '../lib/local-env.js';
 
 vi.mock('@agent-relay/cloud', () => ({
   ARMADILLO_RELAYCAST_ORIGIN: 'https://armadillo.agentrelay.com',
@@ -72,6 +72,14 @@ function createHarness() {
 }
 
 describe('registerWorkspaceCommands', () => {
+  it('rejects an unusable --api-url before looking up the active workspace', async () => {
+    const { program } = createHarness();
+    await expect(
+      program.parseAsync(['node', 'agent-relay', 'workspace', 'active', '--api-url', ''])
+    ).rejects.toThrow();
+    expect(resolveActiveWorkspace).not.toHaveBeenCalled();
+  });
+
   it('prints the active canonical workspace as JSON', async () => {
     const { program, deps } = createHarness();
     vi.mocked(resolveActiveWorkspace).mockResolvedValueOnce({
@@ -292,6 +300,33 @@ describe('registerWorkspaceCommands', () => {
     });
     expect(setWorkspaceKey).not.toHaveBeenCalled();
     expect(switchWorkspace).not.toHaveBeenCalled();
+  });
+
+  it('refuses a join before changing the pin when a project key still selects another workspace', async () => {
+    const project = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-join-project-'));
+    vi.stubEnv('RELAY_BASE_URL', undefined);
+    vi.stubEnv('RELAY_WORKSPACE_KEY', undefined);
+    vi.stubEnv('AGENT_RELAY_WORKSPACE_KEY', undefined);
+    vi.stubEnv('RELAY_API_KEY', undefined);
+    fs.writeFileSync(
+      path.join(project, '.env'),
+      'RELAY_BASE_URL=https://project.example\nRELAY_WORKSPACE_KEY=rk_live_old\n'
+    );
+    try {
+      loadLocalEnv(project);
+      expect(localEnvCredentials('RELAY_BASE_URL').RELAY_WORKSPACE_KEY).toBe('rk_live_old');
+      const { program, deps } = createHarness();
+      await expect(
+        program.parseAsync(['node', 'agent-relay', 'workspace', 'join', 'new', 'rk_live_new'])
+      ).rejects.toThrow('exit:1');
+      expect(deps.error).toHaveBeenCalledWith(expect.stringContaining('RELAY_WORKSPACE_KEY'));
+      expect(persistWorkspaceSession).not.toHaveBeenCalled();
+    } finally {
+      fs.writeFileSync(path.join(project, '.env'), '');
+      loadLocalEnv(project);
+      vi.unstubAllEnvs();
+      fs.rmSync(project, { recursive: true, force: true });
+    }
   });
 
   it('workspace join points at relay init for injection without echoing the key', async () => {

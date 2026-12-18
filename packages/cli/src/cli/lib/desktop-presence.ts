@@ -116,6 +116,10 @@ function packagePath(file: string): boolean {
   return /(?:^|\/)node_modules(?:\/|$)/i.test(file.replace(/\\/g, '/'));
 }
 
+function trustedRootSystemctl(file: string): boolean {
+  return ['/usr/bin/systemctl', '/bin/systemctl'].includes(file);
+}
+
 /** Resolve an installed systemctl, excluding project package paths and links to them. */
 export function findSafeSystemctl(
   env: NodeJS.ProcessEnv,
@@ -123,10 +127,12 @@ export function findSafeSystemctl(
   executable: (file: string) => boolean = isUsableBinary
 ): string | undefined {
   const project = fs.realpathSync(projectRoot);
+  const rootProject = project === path.parse(project).root;
   for (const directory of (env.PATH ?? '').split(path.delimiter)) {
     if (!path.isAbsolute(directory)) continue;
     const candidate = path.join(directory, 'systemctl');
     if (
+      (rootProject && !trustedRootSystemctl(candidate)) ||
       isEphemeralPath(candidate) ||
       packagePath(candidate) ||
       projectPackagePath(candidate, project) ||
@@ -138,6 +144,7 @@ export function findSafeSystemctl(
     try {
       const target = fs.realpathSync(candidate);
       if (
+        (rootProject && !trustedRootSystemctl(target)) ||
         isEphemeralPath(target) ||
         packagePath(target) ||
         projectPackagePath(target, project) ||

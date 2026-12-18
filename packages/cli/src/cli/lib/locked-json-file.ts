@@ -17,6 +17,11 @@ const LOCK_RETRY_MS = 10;
 const LOCK_WAIT = new Int32Array(new SharedArrayBuffer(4));
 const OWNER_FILE = 'owner';
 
+interface RecoveryOwner {
+  pid: number;
+  token: string;
+}
+
 function isContention(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
   if (code === 'EEXIST') return true;
@@ -50,24 +55,71 @@ function lockIsStale(lock: string): boolean {
   }
 }
 
+function readRecoveryOwner(recovery: string): RecoveryOwner | undefined {
+  try {
+    const value: unknown = JSON.parse(fs.readFileSync(recovery, 'utf8'));
+    if (!value || typeof value !== 'object') return undefined;
+    const owner = value as Partial<RecoveryOwner>;
+    if (!Number.isInteger(owner.pid) || typeof owner.token !== 'string' || !owner.token) return undefined;
+    return owner as RecoveryOwner;
+  } catch {
+    return undefined;
+  }
+}
+
+function sameRecoveryOwner(recovery: string, owner: RecoveryOwner): boolean {
+  return readRecoveryOwner(recovery)?.token === owner.token;
+}
+
+/** Reclaim only an abandoned recovery marker, never one held by a live process. */
+function reclaimRecoveryMarker(recovery: string): boolean {
+  const observed = readRecoveryOwner(recovery);
+  if (observed ? ownerIsAlive(observed.pid) : !lockIsStale(recovery)) return false;
+  const moved = `${recovery}.${randomUUID()}.abandoned`;
+  try {
+    fs.renameSync(recovery, moved);
+  } catch (error) {
+    if (isContention(error) || (error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+  if (observed && !sameRecoveryOwner(moved, observed)) {
+    // Another contender replaced the marker after our read. Restore its live
+    // marker, and let its owner finish rather than removing it.
+    try {
+      if (!fs.existsSync(recovery)) fs.renameSync(moved, recovery);
+    } catch {
+      // Its owner or another contender may already have completed.
+    }
+    return false;
+  }
+  fs.rmSync(moved, { force: true });
+  return true;
+}
+
 /** Let only one contender recheck and remove an abandoned lock. */
 function recoverStaleLock(lock: string): boolean {
   const recovery = `${lock}.recovering`;
-  let recoveryFd: number;
+  const owner: RecoveryOwner = { pid: process.pid, token: randomUUID() };
+  const temporary = `${recovery}.${owner.token}.tmp`;
+  // Write before publishing. A crash cannot leave a marker without an owner.
+  fs.writeFileSync(temporary, JSON.stringify(owner), { mode: 0o600, flag: 'wx' });
   try {
-    recoveryFd = fs.openSync(recovery, 'wx', 0o600);
-  } catch (error) {
-    if (isContention(error)) return false;
-    throw error;
+    try {
+      fs.linkSync(temporary, recovery);
+    } catch (error) {
+      if (!isContention(error)) throw error;
+      reclaimRecoveryMarker(recovery);
+      return false;
+    }
+  } finally {
+    fs.rmSync(temporary, { force: true });
   }
   try {
-    if (lockIsStale(lock)) fs.rmSync(lock, { recursive: true, force: true });
-  } finally {
-    try {
-      fs.closeSync(recoveryFd);
-    } finally {
-      fs.rmSync(recovery, { force: true });
+    if (sameRecoveryOwner(recovery, owner) && lockIsStale(lock)) {
+      fs.rmSync(lock, { recursive: true, force: true });
     }
+  } finally {
+    if (sameRecoveryOwner(recovery, owner)) fs.rmSync(recovery, { force: true });
   }
   return true;
 }

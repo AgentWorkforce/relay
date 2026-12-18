@@ -16,6 +16,8 @@ export interface AgentRelayMcpServerOptions {
   baseUrl?: string;
   /** Provenance captured when the MCP process starts; session changes cannot alter it. */
   baseUrlSource?: 'explicit' | 'project' | 'derived';
+  /** Override origin recording for an embedded server or a failure test. */
+  recordWorkspaceOrigin?: (key: string, baseUrl: string | undefined) => void;
   agentToken?: string;
   agentName?: string;
   agentType?: AgentType;

@@ -26,3 +26,38 @@ it('recovers one abandoned lock without removing a successor lock', () => {
     fs.rmSync(folder, { recursive: true, force: true });
   }
 });
+
+it('recovers an abandoned recovery marker and its original lock', () => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-lock-abandoned-marker-'));
+  const file = path.join(folder, 'state.json');
+  const lock = `${file}.lock`;
+  const recovery = `${lock}.recovering`;
+  try {
+    fs.mkdirSync(lock);
+    fs.writeFileSync(path.join(lock, 'owner'), '999999999');
+    fs.writeFileSync(recovery, JSON.stringify({ pid: 999999999, token: 'former-owner' }));
+    expect(withFileLock(file, () => 42, 100)).toBe(42);
+    expect(fs.existsSync(lock)).toBe(false);
+    expect(fs.existsSync(recovery)).toBe(false);
+  } finally {
+    fs.rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+it('does not reclaim another live recovery owner', () => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-lock-live-marker-'));
+  const file = path.join(folder, 'state.json');
+  const lock = `${file}.lock`;
+  const recovery = `${lock}.recovering`;
+  try {
+    fs.mkdirSync(lock);
+    fs.writeFileSync(path.join(lock, 'owner'), '999999999');
+    const marker = JSON.stringify({ pid: process.pid, token: 'live-owner' });
+    fs.writeFileSync(recovery, marker);
+    expect(() => withFileLock(file, () => undefined, 20)).toThrow(/Timed out waiting/);
+    expect(fs.readFileSync(recovery, 'utf8')).toBe(marker);
+    expect(fs.existsSync(lock)).toBe(true);
+  } finally {
+    fs.rmSync(folder, { recursive: true, force: true });
+  }
+});

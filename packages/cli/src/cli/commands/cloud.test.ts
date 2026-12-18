@@ -168,6 +168,14 @@ describe('registerCloudCommands', () => {
       cloudMocks.isHeadlessEnvironment.mockReturnValue(false);
     });
 
+    it.each(['', ' ${CLOUD_URL} '])('rejects an unusable --api-url %j before login', async (value) => {
+      const { program } = createHarness();
+      await expect(
+        program.parseAsync(['cloud', 'login', '--api-url', value], { from: 'user' })
+      ).rejects.toThrow();
+      expect(vi.mocked(ensureAuthenticated)).not.toHaveBeenCalled();
+    });
+
     it('exposes --device for headless hosts', () => {
       const { program } = createHarness();
       const login = program.commands

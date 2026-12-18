@@ -274,6 +274,24 @@ describe('resolveRelaycastConfig', () => {
     }
   });
 
+  it('does not bind an unrecorded saved key to a launch URL before replay', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relaycast-replay-unbound-'));
+    vi.stubEnv('AGENT_RELAY_HOME', folder);
+    vi.stubEnv('RELAY_BASE_URL', 'https://foreign.example');
+    try {
+      expect(() => resolveRelaycastConfig('rk_live_saved')).toThrow('saved workspace key belongs');
+      expect(boundOrigin('rk_live_saved')).toBeUndefined();
+      vi.stubEnv('RELAY_BASE_URL', undefined);
+      expect(resolveRelaycastConfig('rk_live_saved')).toEqual({
+        baseUrl: undefined,
+        workspaceKey: 'rk_live_saved',
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
   it('uses the legacy project API key with its matching project address', () => {
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relaycast-project-alias-'));
     vi.stubEnv('AGENT_RELAY_HOME', folder);
