@@ -68,7 +68,11 @@ pub fn capability(
             if config.codex.executable.is_none() {
                 return unsupported("Install Codex to edit this session title.");
             }
-            if crate::relay::codex::threads::contains_unarchived(&config.codex, id) != Some(true) {
+            // In the one shared Codex home that holds the thread.
+            let Some(codex) = crate::relay::local::proven_codex_config(config, id) else {
+                return unsupported("This Codex thread is unavailable or archived.");
+            };
+            if crate::relay::codex::threads::contains_unarchived(&codex, id) != Some(true) {
                 return unsupported("This Codex thread is unavailable or archived.");
             }
             supported()
@@ -103,8 +107,10 @@ pub fn set(
                 .executable
                 .as_ref()
                 .ok_or("Codex is not installed.")?;
+            let codex = crate::relay::local::proven_codex_config(config, id)
+                .ok_or("This Codex thread is unavailable or archived.")?;
             let mut stream = SystemRunner
-                .proxy_in_home(executable, &config.codex.home, &config.codex.sqlite_home)
+                .proxy_in_home(executable, &codex.home, &codex.sqlite_home)
                 .map_err(|_| "Could not connect to Codex. Open Codex and try again.".to_string())?;
             app_server::set_thread_name(stream.as_mut(), id, &title, app_server::SEND_TIMEOUT)?;
             Ok(title)

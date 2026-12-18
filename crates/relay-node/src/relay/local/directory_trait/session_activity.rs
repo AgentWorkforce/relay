@@ -39,6 +39,7 @@ impl LocalSessions {
             HashMap::new()
         };
         let mut found = HashMap::new();
+        let homes = super::super::codex_homes::HomeSet::read(&self.config);
         for (target, directory) in sessions {
             let mut seen = SessionActivity::default();
             let live_claude = claude_live.get(&target.id);
@@ -81,8 +82,10 @@ impl LocalSessions {
                         .flatten();
                 }
                 SessionKind::Codex => {
+                    // Read in the Codex home the thread is in.
                     let path = remembered(target, || {
-                        rollout::rollout_path(&self.config.codex, &target.id)
+                        let config = homes.hinted(&self.codex_home_index, &target.id)?;
+                        rollout::rollout_path(&config, &target.id)
                     });
                     if let Some(path) = path {
                         seen.turn = RolloutSummary::read(&path).map(|summary| {

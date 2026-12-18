@@ -385,6 +385,9 @@ pub fn plugins_with_options(
             client_home,
         ))
     });
+    // Which shared Codex home each thread was last proven in, one record for
+    // delivery and the session directory (`codex_homes`).
+    let codex_home_index = super::CodexHomeIndex::default();
     Plugins {
         injector: Arc::new(
             LocalInjector::new(
@@ -393,18 +396,20 @@ pub fn plugins_with_options(
                 CodexRouter::new(routes).with_stop_hook(stop_hook_inbox.clone()),
                 serving.clone(),
             )
+            .with_codex_home_index(codex_home_index.clone())
             .with_managed(managed.clone())
             .with_agent_environment(agent_environment),
         ),
         sessions: Arc::new(
             LocalSessions::new(local.clone(), table.clone())
+                .with_codex_home_index(codex_home_index)
                 .with_scans(scans.clone())
                 .with_codex_hook(stop_hook_inbox.clone())
                 .with_managed(managed),
         ),
         settings: {
             // The Codex homes watched (`codex_dirs`), kept in this client's
-            // relay home; nothing reads them yet beyond Settings.
+            // relay home; delivery reads them through `LocalConfig`.
             let codex_homes = Arc::new(crate::relay::codex_dirs::CodexHomeSettings::from_env(
                 &env,
                 client_home,

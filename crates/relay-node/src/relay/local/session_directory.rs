@@ -94,6 +94,7 @@ impl LocalSessions {
             forced_repositories: Default::default(),
             codex_threads: Default::default(),
             codex_loaded: Default::default(),
+            codex_home_index: Default::default(),
             codex_hook: None,
             managed: None,
             openclaw: Default::default(),

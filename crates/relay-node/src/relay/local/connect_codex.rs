@@ -13,15 +13,15 @@ impl LocalInjector {
         text: &str,
     ) -> InjectOutcome {
         match target.kind {
-            SessionKind::Codex => match self.fleet_codex_router(target) {
-                FleetCodexResolutionRouter::NotManaged => {
-                    self.codex.inject(&target.id, message_id, text)
+            SessionKind::Codex => match self.codex_route(target) {
+                CodexRoute::Default => self.codex.inject(&target.id, message_id, text),
+                CodexRoute::Fleet(router) => router.inject(&target.id, message_id, text),
+                // Another Codex home takes the queue route alone.
+                CodexRoute::Home(router, _) => {
+                    router.inject_queued(&target.id, message_id, text, &|| None, false)
                 }
-                FleetCodexResolutionRouter::Bound(router) => {
-                    router.inject(&target.id, message_id, text)
-                }
-                FleetCodexResolutionRouter::Unavailable(reason) => InjectOutcome::Retry(reason),
-                FleetCodexResolutionRouter::Refused(reason) => InjectOutcome::Refused(reason),
+                CodexRoute::Unavailable(reason) => InjectOutcome::Retry(reason),
+                CodexRoute::Refused(reason) => InjectOutcome::Refused(reason),
             },
             SessionKind::Antigravity => self.antigravity_connect(target, message_id, text),
             _ => self.inject(target, message_id, text),
@@ -48,63 +48,71 @@ impl LocalInjector {
         text: &str,
     ) -> InjectOutcome {
         match target.kind {
-            SessionKind::Codex => match self.fleet_codex_router(target) {
-                FleetCodexResolutionRouter::Bound(router) => router.observe(&target.id, message_id),
-                FleetCodexResolutionRouter::NotManaged => {
+            SessionKind::Codex => match self.codex_route(target) {
+                CodexRoute::Fleet(router) | CodexRoute::Home(router, _) => {
+                    router.observe(&target.id, message_id)
+                }
+                CodexRoute::Default => {
                     // This may be an ordinary Codex handoff, or a fleet
                     // handoff after restart with no live process from which
                     // to recover the isolated SQLite home. Either way only
                     // observe the shared rollout/default queue; never resend.
                     self.codex.observe(&target.id, message_id)
                 }
-                FleetCodexResolutionRouter::Unavailable(reason) => {
-                    // The router is cloned so the lock is not held through
-                    // its queue and rollout reads.
-                    let cached = self
-                        .fleet_codex
-                        .lock()
-                        .unwrap()
-                        .get(&target.key())
-                        .map(|cached| cached.router.clone());
-                    if let Some(router) = cached {
+                CodexRoute::Unavailable(reason) => {
+                    if let Some(router) = self.cached_codex_router(target) {
                         router.observe(&target.id, message_id)
                     } else {
                         InjectOutcome::Accepted(reason)
                     }
                 }
-                FleetCodexResolutionRouter::Refused(reason) => {
-                    let cached = self
-                        .fleet_codex
-                        .lock()
-                        .unwrap()
-                        .get(&target.key())
-                        .map(|cached| cached.router.clone());
-                    if cached.as_ref().is_some_and(|router| {
+                CodexRoute::Refused(reason) => {
+                    if self.cached_codex_router(target).is_some_and(|router| {
                         router.observe(&target.id, message_id) == InjectOutcome::Delivered
                     }) {
-                        InjectOutcome::Delivered
-                    } else {
-                        InjectOutcome::InDoubt(format!(
-                            "Codex accepted this handoff before its fleet binding was lost — {reason}"
-                        ))
+                        return InjectOutcome::Delivered;
                     }
+                    let fleet = self
+                        .fleet_codex
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .contains_key(&target.key());
+                    let lost = if fleet {
+                        "its fleet binding"
+                    } else {
+                        "its Codex home"
+                    };
+                    InjectOutcome::InDoubt(format!(
+                        "Codex accepted this handoff before {lost} was lost — {reason}"
+                    ))
                 }
             },
             _ => self.inject_connect(target, message_id, text),
         }
     }
 
+    /// The router a lost route last used: the fleet worker's, else the
+    /// other Codex home's the thread was last proven in. Cloned, so no lock
+    /// is held through its queue and rollout reads.
+    fn cached_codex_router(&self, target: &Target) -> Option<Arc<CodexRouter>> {
+        self.fleet_codex
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&target.key())
+            .map(|cached| cached.router.clone())
+            .or_else(|| self.hinted_home_router(target))
+    }
+
     pub(super) fn connect_cancel(&self, target: &Target, message_id: &str) {
         if target.kind == SessionKind::Codex {
-            match self.fleet_codex_router(target) {
-                FleetCodexResolutionRouter::Bound(router) => router.cancel(&target.id, message_id),
-                FleetCodexResolutionRouter::NotManaged => {
-                    self.codex.cancel(&target.id, message_id);
+            match self.codex_route(target) {
+                CodexRoute::Fleet(router) | CodexRoute::Home(router, _) => {
+                    router.cancel(&target.id, message_id)
                 }
-                FleetCodexResolutionRouter::Unavailable(_)
-                | FleetCodexResolutionRouter::Refused(_) => {
-                    if let Some(cached) = self.fleet_codex.lock().unwrap().get(&target.key()) {
-                        cached.router.cancel(&target.id, message_id);
+                CodexRoute::Default => self.codex.cancel(&target.id, message_id),
+                CodexRoute::Unavailable(_) | CodexRoute::Refused(_) => {
+                    if let Some(router) = self.cached_codex_router(target) {
+                        router.cancel(&target.id, message_id);
                     }
                 }
             }

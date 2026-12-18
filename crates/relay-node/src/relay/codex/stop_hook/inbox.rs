@@ -222,6 +222,15 @@ impl StopHookInbox {
         self.ready.load(Ordering::SeqCst)
     }
 
+    /// Whether the hook is ready in one Codex home: `None` is the desktop's
+    /// default home, whose readiness is [`Self::is_ready`]. The hook is
+    /// installed only in the default home so far
+    /// (`docs/design/codex-multiple-homes.md`, phase 4), so another home's
+    /// threads are never held for a hook and take the queue route.
+    pub fn ready_for(&self, home: Option<&std::path::Path>) -> bool {
+        home.is_none() && self.is_ready()
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state
             .lock()

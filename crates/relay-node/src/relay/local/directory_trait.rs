@@ -163,15 +163,16 @@ impl SessionDirectory for LocalSessions {
             return None;
         }
         codex::processes::codex_app_executable(&*self.table, self.config.uid, &target.id)?;
+        // Asked in the Codex home the thread is proven in.
+        let config = self.codex_config_for(&target.id)?;
         // Older Codex app builds can still expose a native window owner. Its
         // exact route takes precedence over the app server's queue route.
-        let thread = codex::recent_threads(&self.config.codex, 500)
+        let thread = codex::recent_threads(&config, 500)
             .into_iter()
             .find(|thread| thread.id.eq_ignore_ascii_case(&target.id))
             .map(|thread| thread.id)
             .unwrap_or_else(|| target.id.clone());
-        let owners =
-            codex::ipc::open_threads(&self.config.codex.ipc_socket, std::slice::from_ref(&thread));
+        let owners = codex::ipc::open_threads(&config.ipc_socket, std::slice::from_ref(&thread));
         Some(!owners.contains_key(&thread))
     }
 
@@ -336,17 +337,24 @@ impl SessionDirectory for LocalSessions {
                 .filter(|t| t.kind == SessionKind::Codex && !owned.contains(&fleet_key(t)))
                 .collect()
         };
-        let live = codex::live_threads(
-            &self.config.codex,
-            &*self.table,
-            self.config.uid,
-            codex.iter().map(|t| t.id.as_str()),
-        );
-        codex
-            .into_iter()
-            .filter(|t| live.contains(&t.id.to_lowercase()))
-            .cloned()
-            .collect()
+        // Each thread is asked in the Codex home it is in.
+        let homes = super::codex_homes::HomeSet::read(&self.config);
+        let mut present = HashSet::new();
+        for (config, targets) in homes.group(&self.codex_home_index, codex) {
+            let live = codex::live_threads(
+                &config,
+                &*self.table,
+                self.config.uid,
+                targets.iter().map(|t| t.id.as_str()),
+            );
+            present.extend(
+                targets
+                    .into_iter()
+                    .filter(|t| live.contains(&t.id.to_lowercase()))
+                    .cloned(),
+            );
+        }
+        present
     }
 
     /// A trusted host ancestry grants only a global discovery nudge.
@@ -387,8 +395,16 @@ impl SessionDirectory for LocalSessions {
                 .map(|target| target.id.as_str())
                 .collect::<Vec<_>>()
         };
-        let codex = of_kind(&[SessionKind::Codex]);
-        let codex = codex::threads::archived_ids(&self.config.codex, codex);
+        // Each thread's archive is read in the Codex home it is in.
+        let homes = super::codex_homes::HomeSet::read(&self.config);
+        let mut codex = HashSet::new();
+        let codex_targets = targets.iter().filter(|t| t.kind == SessionKind::Codex);
+        for (config, members) in homes.group(&self.codex_home_index, codex_targets) {
+            codex.extend(codex::threads::archived_ids(
+                &config,
+                members.iter().map(|t| t.id.as_str()),
+            ));
+        }
         let opencode = of_kind(&[SessionKind::OpenCode, SessionKind::OpenCodeOpen]);
         let opencode = crate::relay::opencode::archived_ids(&self.config.opencode, opencode);
         // A Claude app session's archive is learned from the send it
@@ -460,7 +476,10 @@ impl SessionDirectory for LocalSessions {
     }
 
     fn codex_hook_turn_matches(&self, pid: i32, thread: &str, turn: &str) -> bool {
-        let Some(path) = codex::rollout::rollout_path(&self.config.codex, thread) else {
+        let Some(path) = self
+            .codex_config_for(thread)
+            .and_then(|config| codex::rollout::rollout_path(&config, thread))
+        else {
             return false;
         };
         crate::relay::process::with_codex_hook_rollout(
@@ -564,7 +583,9 @@ impl LocalSessions {
             )
             .into_iter()
             .find(|row| row.target == target),
-            SessionKind::Codex => codex::thread(&self.config.codex, &target.id),
+            SessionKind::Codex => self
+                .codex_config_for(&target.id)
+                .and_then(|config| codex::thread(&config, &target.id)),
             SessionKind::ClaudeTerminal => {
                 claude::terminal_session(&self.config.claude, &*self.table, &target.id).map(
                     |session| DiscoveredSession {

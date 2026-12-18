@@ -76,7 +76,8 @@ impl CodexRouter {
         text: &str,
     ) -> Option<InjectOutcome> {
         let turns = self.turns().filter(|turns| turns.keeps_claims())?;
-        let ready = self.stop_hook.as_ref()?.is_ready();
+        self.stop_hook.as_ref()?;
+        let ready = self.hook_ready();
         let claimed = turns.claimed(message_id);
         if !ready || !matches!(claimed, Claimed::Free | Claimed::Offered) {
             return None;
