@@ -68,6 +68,9 @@ function installedProbePaths(
         own,
         '/Applications/Agent Relay.app/Contents/Helpers/Agent Relay Helper',
         path.join(home, 'Applications', 'Agent Relay.app', 'Contents', 'Helpers', 'Agent Relay Helper'),
+        '/Applications/Agent Relay.app/Contents/Helpers/agent-relay-probe',
+        path.join(prefix, 'current', 'agent_relay', 'helpers', name),
+        path.join(home, '.local', 'bin', name),
       ];
     case 'linux':
       return [
@@ -82,10 +85,11 @@ function installedProbePaths(
         path.join(home, '.local', 'bin', name),
       ];
     case 'win32': {
-      if (!local) return [own];
+      const known = [own, path.join(home, '.local', 'bin', name)];
+      if (!local) return known;
       const root = path.join(local, 'Programs', 'AgentRelay');
       return [
-        own,
+        ...known,
         path.join(root, 'core', 'current', name),
         ...subdirectories(root)
           .filter((version) => path.basename(version) !== 'core')
@@ -133,6 +137,9 @@ export function findDesktopProbe(
   }
   const prefix = configuredPrefix || path.join(resolvedHome, '.local', 'lib', 'agent-relay');
   const local = desktopSetting(env, 'LOCALAPPDATA', platform)?.trim();
+  if (platform === 'win32' && local && !absoluteForPlatform(local, platform)) {
+    throw new InvalidDesktopProbeError('LOCALAPPDATA must name an absolute directory.');
+  }
   const candidates = installedProbePaths(platform, resolvedHome, prefix, local, name);
   return candidates.find((candidate) => installedCandidate(candidate, platform, usable)) ?? null;
 }
