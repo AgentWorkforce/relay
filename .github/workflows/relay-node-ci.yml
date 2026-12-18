@@ -301,7 +301,7 @@ jobs:
           relay::antigravity::tests::windows_
           relay::antigravity::tests::install_layouts_
       - name: Test Windows Antigravity wake sidecar
-        run: cargo test --locked --lib relay::cli::antigravity_sidecar::tests::
+        run: 'cargo test --locked --lib relay::cli::antigravity_sidecar::tests::'
 
   # The release binary for testing on Windows, built as fast-path.yml's
   # build-node job builds it (unsigned), with a sha256sum-format sidecar. Its
