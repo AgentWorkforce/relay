@@ -345,6 +345,18 @@ describe('registerWorkspaceCommands', () => {
     }
   });
 
+  it.each(['', '   ', '${RELAY_BASE_URL}'])(
+    'workspace create refuses an empty or unresolved --base-url %j before minting',
+    async (baseUrl) => {
+      const { program, deps } = createHarness();
+      await expect(
+        program.parseAsync(['node', 'agent-relay', 'workspace', 'create', 'fresh', '--base-url', baseUrl])
+      ).rejects.toThrow('exit:1');
+      expect(deps.createWorkspace).not.toHaveBeenCalled();
+      expect(vi.mocked(deps.error).mock.calls.flat().join('\n')).toContain('--base-url needs a server URL');
+    }
+  );
+
   it('workspace create binds a new key to an explicit server even when a different project key names it', async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-create-home-'));
     const project = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-create-project-'));
@@ -402,7 +414,7 @@ describe('registerWorkspaceCommands', () => {
   });
 
   it('keeps a newly created key in a private recovery file when persistence fails', async () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-create-home-'));
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay create home-'));
     vi.stubEnv('AGENT_RELAY_HOME', home);
     try {
       const { program, deps } = createHarness();
@@ -416,12 +428,12 @@ describe('registerWorkspaceCommands', () => {
       const message = vi.mocked(deps.error).mock.calls.flat().join('\n');
       expect(message).not.toContain('rk_live_recover_me');
       expect(message).toContain('store is unavailable');
-      const file = /saved to (\S+\.json)/.exec(message)?.[1];
+      const file = /saved to (.+\.json) \(owner-only permissions\)/.exec(message)?.[1];
       expect(file).toBeDefined();
       expect(JSON.parse(fs.readFileSync(file!, 'utf8'))).toMatchObject({
         workspaceKey: 'rk_live_recover_me',
       });
-      expect(fs.statSync(file!).mode & 0o777).toBe(0o600);
+      if (process.platform !== 'win32') expect(fs.statSync(file!).mode & 0o777).toBe(0o600);
       fs.rmSync(file!);
     } finally {
       vi.unstubAllEnvs();

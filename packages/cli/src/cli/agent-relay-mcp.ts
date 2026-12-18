@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+import { readSetting } from '@agent-relay/session';
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -37,6 +38,7 @@ import { z } from 'zod';
 import { declaredWorkforceMetadata } from './lib/registration-metadata.js';
 import { isBundledBunEntrypointPath } from './lib/agent-relay-mcp-command.js';
 import { localEnvCredential, localEnvCredentialMatches, localEnvPair } from './lib/local-env.js';
+import { launchKeyMissing } from './lib/launch-key.js';
 import {
   boundOrigin,
   guardCredentialOrigin,
@@ -494,15 +496,10 @@ type RegisterAgentWithRebindArgs = {
 /** Return env var value, or undefined if missing / an unresolved ${...} template. */
 function resolveEnv(key: string): string | undefined {
   const pair = localEnvPair('RELAY_BASE_URL');
-  const value = (key === 'RELAY_BASE_URL' ? pair?.address : localEnvCredential(key)) ?? process.env[key];
-  const trimmed = value?.trim();
-  if (!trimmed || isUnresolvedEnvTemplate(trimmed)) return undefined;
-  return trimmed;
-}
-
-/** Return whether an environment value is an unresolved `${...}` placeholder. */
-function isUnresolvedEnvTemplate(value: string): boolean {
-  return /^\$\{.+\}$/.test(value.trim());
+  const value =
+    process.env[key] ??
+    (key === 'RELAY_BASE_URL' ? pair?.address : localEnvCredential(key, 'RELAY_BASE_URL'));
+  return readSetting(value);
 }
 
 /**
@@ -1071,6 +1068,7 @@ function registerAgentRelayTools(
   forcedAgentType: AgentType | undefined,
   requestReplay: McpRequestReplay
 ): void {
+  const createdWorkspaceServers = new Map<string, string>();
   // A retained spawn key belongs to the workspace and the identity it acts as.
   const spawnReplayScope = (as?: string): string => {
     const session = getSession();
@@ -1103,12 +1101,14 @@ function registerAgentRelayTools(
         throw new Error('Workspace created, but the response did not include a workspace key.');
       }
       const workspaceName = extractWorkspaceName(workspace, requestedName);
+      createdWorkspaceServers.set(workspaceKey, new URL(baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN).origin);
       try {
         guardCredentialOrigin(workspaceKey, baseUrl, process.env, 'minted');
       } catch (error) {
         return jsonContent({
           workspaceKey,
           workspaceName,
+          baseUrl: baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN,
           warning:
             `Workspace created, but its server could not be recorded locally: ${describeError(error)}. ` +
             'Keep the returned workspace key and server address; this session was not changed.',
@@ -1138,6 +1138,7 @@ function registerAgentRelayTools(
       return jsonContent({
         workspaceKey,
         workspaceName,
+        ...(persistenceWarning ? { baseUrl: baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN } : {}),
         ...(persistenceWarning ? { warning: persistenceWarning } : {}),
       });
     }
@@ -1170,15 +1171,21 @@ function registerAgentRelayTools(
       if (!key.startsWith('rk_live_') && !key.startsWith('ar_ws_')) {
         throw new Error('Workspace key must start with "rk_live_" or "ar_ws_"');
       }
-      if (baseUrlSource === 'project' && !localEnvCredentialMatches('RELAY_BASE_URL', key)) {
+      const sessionOrigin = new URL(baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN).origin;
+      const createdHere = createdWorkspaceServers.get(key) === sessionOrigin;
+      if (baseUrlSource === 'project' && !createdHere && !localEnvCredentialMatches('RELAY_BASE_URL', key)) {
         throw new Error(
           'This session uses a project .env connection; only its matching workspace key can be set.'
         );
       }
+      if (createdHere) {
+        // The first recording attempt may have failed after the server made
+        // this key. Retry that binding before changing the active session.
+        guardCredentialOrigin(key, baseUrl, process.env, 'minted');
+      }
       // This server's clients keep the URL it started with, so a key that
       // belongs elsewhere is refused rather than sent to the wrong server.
       const keyOrigin = boundOrigin(key);
-      const sessionOrigin = new URL(baseUrl ?? UNBOUND_CREDENTIAL_ORIGIN).origin;
       if (keyOrigin && new URL(keyOrigin).origin !== sessionOrigin) {
         throw new Error(
           `This workspace key belongs to ${new URL(keyOrigin).origin}, but this MCP server is connected to ` +
@@ -2224,18 +2231,14 @@ export async function startAgentRelayMcpStdio(options: AgentRelayMcpServerOption
 }
 
 export function optionsFromEnv(): AgentRelayMcpServerOptions {
+  const launchAddress = readSetting(process.env.RELAY_BASE_URL);
+  const hasMissingLaunchWorkspaceKey = Boolean(launchKeyMissing(process.env));
   let workspaceKey =
     resolveEnv('RELAY_WORKSPACE_KEY') ??
     resolveEnv('AGENT_RELAY_WORKSPACE_KEY') ??
     resolveEnv('RELAY_API_KEY');
   let resumedPersistedWorkspace = false;
-  const hasUnresolvedWorkspacePlaceholder = [
-    process.env.RELAY_WORKSPACE_KEY,
-    process.env.AGENT_RELAY_WORKSPACE_KEY,
-    process.env.RELAY_API_KEY,
-  ].some((value) => value !== undefined && isUnresolvedEnvTemplate(value));
-
-  if (!workspaceKey && !hasUnresolvedWorkspacePlaceholder) {
+  if (!workspaceKey && !(launchAddress && hasMissingLaunchWorkspaceKey)) {
     try {
       workspaceKey = resolveWorkspaceSessionKey();
       resumedPersistedWorkspace = Boolean(workspaceKey);
@@ -2260,14 +2263,17 @@ export function optionsFromEnv(): AgentRelayMcpServerOptions {
   const pair = localEnvPair('RELAY_BASE_URL');
   const projectAddressSelected =
     credential !== undefined && pair !== undefined && Object.values(pair.credentials).includes(credential);
-  const launchAddress = process.env.RELAY_BASE_URL?.trim() || undefined;
-  const baseUrlSource = projectAddressSelected ? 'project' : launchAddress ? 'explicit' : 'derived';
+  const requestedSource = projectAddressSelected ? 'project' : launchAddress ? 'explicit' : 'derived';
   const requestedAddress = projectAddressSelected
     ? pair?.address
     : (launchAddress ?? (credential ? boundOrigin(credential) : undefined));
   const baseUrl = credential
-    ? guardCredentialOrigin(credential, requestedAddress, process.env, baseUrlSource)
+    ? guardCredentialOrigin(credential, requestedAddress, process.env, requestedSource)
     : requestedAddress;
+  const baseUrlSource =
+    requestedSource === 'project' && baseUrl?.trim() !== requestedAddress?.trim()
+      ? 'derived'
+      : requestedSource;
   return {
     workspaceKey,
     baseUrl,

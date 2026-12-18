@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { config as dotenvConfig } from 'dotenv';
+import { readSetting } from '@agent-relay/session';
 
 const LOCAL_SETTINGS = new Set([
   'AGENT_RELAY_CF_ACCESS_CLIENT_ID',
@@ -67,18 +68,28 @@ export function localEnvPair(
   return loadedPairs.get(env)?.get(addressName);
 }
 
-/** Project credentials without a project URL remain available only to this process. */
-export function localEnvCredential(name: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
-  for (const pair of loadedPairs.get(env)?.values() ?? []) {
-    if (pair.credentials[name] !== undefined) return pair.credentials[name];
-  }
-  return standaloneCredentials.get(env)?.get(name);
+/** Read only credentials for this service's accepted connection or lone settings. */
+export function localEnvCredential(
+  name: string,
+  addressName: string,
+  env: NodeJS.ProcessEnv = process.env
+): string | undefined {
+  if (!ADDRESS_CREDENTIALS[addressName]?.includes(name)) return undefined;
+  return (
+    loadedPairs.get(env)?.get(addressName)?.credentials[name] ?? standaloneCredentials.get(env)?.get(name)
+  );
 }
 
-/** Credentials from a project file for resolvers that accept an env object. */
-export function localEnvCredentials(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
-  const values = Object.fromEntries(standaloneCredentials.get(env) ?? []);
-  for (const pair of loadedPairs.get(env)?.values() ?? []) Object.assign(values, pair.credentials);
+/** Credentials from this service's project connection for env-backed resolvers. */
+export function localEnvCredentials(
+  addressName: string,
+  env: NodeJS.ProcessEnv = process.env
+): Record<string, string> {
+  const names = ADDRESS_CREDENTIALS[addressName] ?? [];
+  const values = Object.fromEntries(
+    [...(standaloneCredentials.get(env) ?? [])].filter(([name]) => names.includes(name))
+  );
+  Object.assign(values, loadedPairs.get(env)?.get(addressName)?.credentials);
   return values;
 }
 
@@ -90,7 +101,7 @@ export function localEnvCredentialMatches(
 ): boolean {
   const pair = localEnvPair(addressName, env);
   if (!pair) return true;
-  if (credential && Object.values(pair.credentials).includes(credential)) return true;
+  if (credential && Object.values(pair.credentials).includes(credential.trim())) return true;
   warnIgnoredLocalAddress(addressName, env, 'a different credential is selected');
   return false;
 }
@@ -120,9 +131,10 @@ export function loadLocalEnv(cwd: string = process.cwd(), env: NodeJS.ProcessEnv
   const blockedCredentials = new Set<string>();
   for (const [address, names] of Object.entries(ADDRESS_CREDENTIALS)) {
     if (local[address] === undefined) continue;
+    const selectedAddress = readSetting(local[address]);
     const present = names.filter((name) => {
-      const value = local[name]?.trim();
-      return Boolean(value) && !/\$\{[^}]*\}/.test(value!);
+      const selected = readSetting(local[name]);
+      return selected !== undefined && !/\$\{[^}]*\}/.test(selected);
     });
     const paired =
       address === 'AGENT_RELAY_CF_ACCESS_ORIGINS' ? present.length === names.length : present.length === 1;
@@ -130,11 +142,13 @@ export function loadLocalEnv(cwd: string = process.cwd(), env: NodeJS.ProcessEnv
     try {
       const values =
         address === 'AGENT_RELAY_CF_ACCESS_ORIGINS'
-          ? local[address]
+          ? (selectedAddress ?? '')
               .split(',')
               .map((value) => value.trim())
               .filter(Boolean)
-          : [local[address]];
+          : selectedAddress
+            ? [selectedAddress]
+            : [];
       validUrl =
         values.length > 0 &&
         values.every((value) => {
@@ -154,8 +168,8 @@ export function loadLocalEnv(cwd: string = process.cwd(), env: NodeJS.ProcessEnv
       validUrl
     ) {
       pairs.set(address, {
-        address: local[address],
-        credentials: Object.fromEntries(present.map((name) => [name, local[name]])),
+        address: selectedAddress!,
+        credentials: Object.fromEntries(present.map((name) => [name, readSetting(local[name])!])),
       });
       present.forEach((name) => blockedCredentials.add(name));
     } else {
@@ -181,7 +195,8 @@ export function loadLocalEnv(cwd: string = process.cwd(), env: NodeJS.ProcessEnv
       const launchCredentialInGroup = Object.values(ADDRESS_CREDENTIALS).some(
         (names) => names.includes(key) && names.some((name) => hasEnvironmentName(original, name))
       );
-      if (!launchCredentialInGroup) standalone.set(key, value);
+      const selected = readSetting(value);
+      if (!launchCredentialInGroup && selected) standalone.set(key, selected);
       continue;
     }
     if (!hasEnvironmentName(env, key)) {

@@ -18,6 +18,9 @@ function makeProgram() {
       webhooks: {
         create: vi.fn(async (input: unknown) => ({ webhookId: 'wh_1', ...(input as object) })),
       },
+      subscriptions: {
+        create: vi.fn(async (input: unknown) => ({ subscriptionId: 'sub_1', ...(input as object) })),
+      },
     },
   };
   const log = vi.fn();
@@ -74,4 +77,18 @@ describe('integration webhook create', () => {
     expect(payload).not.toHaveProperty('url');
     expect(payload).not.toHaveProperty('event');
   });
+});
+
+describe('integration subscription create', () => {
+  it.each(['', '   ', '${DELIVERY_URL}'])(
+    'refuses an empty or unresolved --url %j before creating a subscription',
+    async (url) => {
+      const { program, relay, error } = makeProgram();
+      await program.parseAsync(['integration', 'subscription', 'create', 'message', '--url', url], {
+        from: 'user',
+      });
+      expect(relay.integrations.subscriptions.create).not.toHaveBeenCalled();
+      expect(error.mock.calls.flat().join('\n')).toContain('--url needs a server URL');
+    }
+  );
 });

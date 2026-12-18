@@ -43,6 +43,7 @@ import {
   type ToolTarget,
 } from '../lib/agent-tools-mcp.js';
 import { desktopAppInstalled, startDesktopCore } from '../lib/desktop-presence.js';
+import { explicitIdentityOption, explicitUrlOption } from '../lib/explicit-url-option.js';
 import { CANCELLED, clackPrompter, type InitPrompter } from '../lib/init-prompts.js';
 import { sessionBaseName } from '../lib/mcp-session-name.js';
 import { ensureManagedCli, safeNpmInstall } from '../lib/managed-cli-install.js';
@@ -2178,10 +2179,12 @@ interface InitOptions {
 }
 
 function serverChoiceFromFlags(o: InitOptions): ServerChoice | undefined {
-  if (o.url && !o.key) throw new Error('Pass --key with --url for your own server.');
-  if (o.url && o.hosted) throw new Error('Choose either --hosted or --url/--key.');
+  const url = explicitUrlOption(o.url, '--url');
+  const key = explicitIdentityOption(o.key, '--key');
+  if (url && !key) throw new Error('Pass --key with --url for your own server.');
+  if (url && o.hosted) throw new Error('Choose either --hosted or --url/--key.');
   // A key joins its workspace: on --url's server, else on the hosted service.
-  if (o.key) return { mode: 'own', url: o.url, key: o.key, name: o.name, port: o.port };
+  if (key) return { mode: 'own', url, key, name: o.name, port: o.port };
   if (o.hosted) return { mode: 'hosted', name: o.name, port: o.port };
   return undefined;
 }
@@ -2662,6 +2665,7 @@ export function registerInitCommand(
     .option('--stop', 'Stop the local server and the Agent Relay core started by relay init')
     .action(async (o: InitOptions) => {
       await runSdk(deps, async () => {
+        explicitUrlOption(o.url, '--url');
         if (o.stop) return stopLocalServer(deps);
         if (o.uninstall) return uninstall(deps, o);
         // Before anything starts or is written: the workspace pin, and the

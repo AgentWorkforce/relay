@@ -808,6 +808,42 @@ describe('SessionClient', () => {
     }
   });
 
+  it('ignores unresolved launch URLs and tokens', async () => {
+    const fetch = vi.fn(async () => json({ sessionId: 'x', turns: [] }));
+    const previousUrl = process.env.RELAYHISTORY_URL;
+    const previousToken = process.env.RELAYHISTORY_TOKEN;
+    const previousAccessToken = process.env.RELAYHISTORY_ACCESS_TOKEN;
+    const previousAgentToken = process.env.RELAY_AGENT_TOKEN;
+    process.env.RELAYHISTORY_URL = '${RELAYHISTORY_URL}';
+    process.env.RELAYHISTORY_TOKEN = '${RELAYHISTORY_TOKEN}';
+    delete process.env.RELAYHISTORY_ACCESS_TOKEN;
+    delete process.env.RELAY_AGENT_TOKEN;
+    try {
+      const client = new SessionClient({
+        fetch: fetch as unknown as typeof globalThis.fetch,
+        randomUUID: () => '11111111-1111-4111-8111-111111111111',
+      });
+      await expect(client.createSession({ cli: 'claude', node: 'node-a', owner: OWNER })).rejects.toThrow();
+      expect(fetch).not.toHaveBeenCalled();
+      const explicit = new SessionClient({
+        token: 'rth_explicit',
+        fetch: fetch as unknown as typeof globalThis.fetch,
+        randomUUID: () => '11111111-1111-4111-8111-111111111111',
+      });
+      await explicit.createSession({ cli: 'claude', node: 'node-a', owner: OWNER }).catch(() => undefined);
+      expect(String((fetch.mock.calls as unknown[][])[0]?.[0])).not.toContain('${');
+    } finally {
+      if (previousUrl === undefined) delete process.env.RELAYHISTORY_URL;
+      else process.env.RELAYHISTORY_URL = previousUrl;
+      if (previousToken === undefined) delete process.env.RELAYHISTORY_TOKEN;
+      else process.env.RELAYHISTORY_TOKEN = previousToken;
+      if (previousAccessToken === undefined) delete process.env.RELAYHISTORY_ACCESS_TOKEN;
+      else process.env.RELAYHISTORY_ACCESS_TOKEN = previousAccessToken;
+      if (previousAgentToken === undefined) delete process.env.RELAY_AGENT_TOKEN;
+      else process.env.RELAY_AGENT_TOKEN = previousAgentToken;
+    }
+  });
+
   it('clamps an invalid timeoutMs to the default instead of throwing inside every request', async () => {
     for (const timeoutMs of [-1, 0, NaN, Infinity]) {
       const backend = relayhistoryBackend();

@@ -102,6 +102,9 @@ export interface DesktopStartEffects {
 }
 
 function insideFolder(file: string, folder: string): boolean {
+  // The filesystem root is not a project boundary. Treating it as one would
+  // reject every installed system executable when cwd is "/".
+  if (folder === path.parse(folder).root) return false;
   const relative = path.relative(folder, file);
   return (
     relative === '' ||
