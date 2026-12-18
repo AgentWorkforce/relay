@@ -173,6 +173,19 @@ impl CodexHomes {
             .collect()
     }
 
+    /// The watched homes, shared or not, whose own `packages/` and
+    /// `bin/codex` may hold a trusted `codex` (`process::linux`): every
+    /// origin but [`Origin::Running`]. A home known only from a running
+    /// process's `CODEX_HOME` is a hint that process gave, so it never
+    /// makes the program that named it trusted.
+    pub fn install_homes(&self, default: &Path) -> Vec<PathBuf> {
+        self.watched(default)
+            .into_iter()
+            .filter(|dir| dir.origin != Origin::Running)
+            .map(|dir| dir.path)
+            .collect()
+    }
+
     /// A `CodexConfig` for each shared home, with the home it is for: the
     /// default home's is `default` itself; another's keeps its SQLite state
     /// in the home, runs the same `codex` and names the home's own
@@ -196,6 +209,29 @@ impl CodexHomes {
             })
             .collect()
     }
+}
+
+/// [`CodexHomes::install_homes`] for this process's environment, read again
+/// at most every few seconds: Linux asks it for each process it vets.
+pub fn install_homes_here() -> Vec<PathBuf> {
+    const FRESH: Duration = Duration::from_secs(5);
+    static CACHE: Mutex<Option<(Instant, Vec<PathBuf>)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, homes)) = cache.as_ref() {
+        if at.elapsed() < FRESH {
+            return homes.clone();
+        }
+    }
+    let env = |key: &str| std::env::var(key).ok();
+    let homes = crate::relay::paths::home()
+        .map(|home| {
+            let relay_home = crate::relay::workspace::relay_home(&env, &home);
+            CodexHomes::from_env(&env, &home, &relay_home)
+                .install_homes(&crate::relay::codex::default_home(&env, &home))
+        })
+        .unwrap_or_default();
+    *cache = Some((Instant::now(), homes.clone()));
+    homes
 }
 
 /// `CODEX_HOME` of each running Codex of this user whose executable is a
@@ -486,6 +522,34 @@ mod tests {
                 &default_home
             )
             .is_err_and(|e| e.ends_with("is not a watched Codex home.")));
+    }
+
+    #[test]
+    fn install_homes_leave_out_homes_known_only_from_a_running_process() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let default = root.join(".codex");
+        std::fs::create_dir(&default).unwrap();
+        let sibling = home(&root.join(".codex-2"), "auth.json");
+        let named = home(&root.join("named"), "auth.json");
+        let added = home(&root.join("added"), "auth.json");
+        let running = home(&root.join("running"), "auth.json");
+        let homes = CodexHomes::at(Some(root.join("relay").join(FILE)), vec![named.clone()]);
+        homes
+            .set_added(&[added.display().to_string()], root)
+            .unwrap();
+        // Seen running too: a sibling stays trusted as a sibling.
+        homes.record_running(&[running.clone(), sibling.clone()]);
+        assert_eq!(
+            homes.install_homes(&default),
+            vec![default.clone(), sibling.clone(), named, added]
+        );
+        // Unshared homes still count: trust is about the program.
+        homes
+            .set_shared(&sibling.display().to_string(), false, &default)
+            .unwrap();
+        assert!(homes.install_homes(&default).contains(&sibling));
+        assert!(!homes.install_homes(&default).contains(&running));
     }
 
     // Unix process fixtures: `/Users/…` folders are not absolute on Windows.
