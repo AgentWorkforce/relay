@@ -1318,6 +1318,18 @@ describe('registerCloudCommands', () => {
     expect(optionNames).toContain('--poll-interval');
   });
 
+  it.each([
+    ['--offset', '1e6'],
+    ['--offset', '9007199254740993'],
+    ['--poll-interval', '1m'],
+  ])('rejects invalid log arguments %s %s', async (flag, value) => {
+    const { program } = createHarness();
+
+    await expect(
+      program.parseAsync(['cloud', 'logs', 'run-1', flag, value], { from: 'user' })
+    ).rejects.toMatchObject({ code: 'commander.invalidArgument' });
+  });
+
   it('sync has --dry-run option', () => {
     const { program } = createHarness();
     const cloud = program.commands.find((command) => command.name() === 'cloud');

@@ -39,6 +39,7 @@ import { linkEnrolledNodeToProjectPin, type EnrolledNodePinResult } from '../lib
 import { describeError } from '../lib/describe-error.js';
 import { defaultExit } from '../lib/exit.js';
 import { explicitUrlOption } from '../lib/explicit-url-option.js';
+import { parseNonNegativeInteger, parsePositiveInteger } from '../lib/integer-options.js';
 import { sanitizeForTerminalLine } from '../lib/formatting.js';
 import { maskSecret } from '../lib/redact.js';
 import { errorClassName } from '../lib/telemetry-helpers.js';
@@ -144,22 +145,6 @@ function withDefaults(overrides: Partial<CloudDependencies> = {}): CloudDependen
     linkEnrolledNodeToProjectPin,
     ...overrides,
   };
-}
-
-function parsePositiveInteger(value: string): number {
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isInteger(parsed) || parsed <= 0) {
-    throw new InvalidArgumentError('Expected a positive integer.');
-  }
-  return parsed;
-}
-
-function parseNonNegativeInteger(value: string): number {
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isInteger(parsed) || parsed < 0) {
-    throw new InvalidArgumentError('Expected a non-negative integer.');
-  }
-  return parsed;
 }
 
 function parseWorkflowFileType(value: string): WorkflowFileType {
