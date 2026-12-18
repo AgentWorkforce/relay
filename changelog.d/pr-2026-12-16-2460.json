@@ -1,0 +1,10 @@
+{
+  "number": 2460,
+  "title": "feat(core): produce read receipts from exact Codex input events",
+  "author": "kjgbot",
+  "mergedAt": "2026-12-16T19:08:46Z",
+  "mergeCommit": "12e1c398a52a4a50a350ec4b943d23216640a2f7",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}
