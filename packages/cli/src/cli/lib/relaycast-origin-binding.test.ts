@@ -405,7 +405,7 @@ describe('Relaycast credential origin binding', () => {
     });
   });
 
-  it.each(['RELAY_WORKSPACE_KEY', 'RELAY_API_KEY'] as const)(
+  it.each(['RELAY_WORKSPACE_KEY', 'RELAY_API_KEY', 'RELAY_AGENT_TOKEN'] as const)(
     'refuses an unresolved %s beside a launch address before selecting a saved key',
     (name) => {
       for (const value of ['', '${MISSING}', 'prefix-${MISSING}']) {
