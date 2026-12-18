@@ -131,6 +131,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn child_wake_path() {
+        if std::env::var_os("AGENT_RELAY_SIDECAR_TEST_CHILD").is_some() {
+            nudge("test-session").unwrap();
+        }
+    }
+
+    #[test]
+    fn production_wake_finds_batch_outside_path() {
+        let folder = tempfile::tempdir().unwrap();
+        let bin = folder
+            .path()
+            .join(".gemini")
+            .join("antigravity")
+            .join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let batch = bin.join("agentapi.bat");
+        std::fs::write(
+            &batch,
+            format!("@echo off\r\nif not \"%~1\"==\"send-message\" exit /b 1\r\nif not \"%~2\"==\"test-session\" exit /b 2\r\nif not \"%~3\"==\"{NUDGE}\" exit /b 3\r\n> \"%RELAY_TEST_OUT%\" echo called\r\n"),
+        )
+        .unwrap();
+        let log = folder.path().join("wake.log");
+        let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let path = std::path::Path::new(&system_root).join("System32");
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "relay::cli::antigravity_sidecar::tests::child_wake_path",
+            ])
+            .env("AGENT_RELAY_SIDECAR_TEST_CHILD", "1")
+            .env("USERPROFILE", folder.path())
+            .env("PATH", &path)
+            .env("RELAY_TEST_OUT", &log)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        assert_eq!(std::fs::read_to_string(log).unwrap().trim(), "called");
+    }
+
+    #[test]
     fn finds_batch_wrapper_without_pathext_or_path_entry() {
         let folder = tempfile::tempdir().unwrap();
         let bin = folder
