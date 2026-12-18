@@ -165,7 +165,7 @@ describe('Desktop helper forwarding', () => {
       const ready = path.join(dir, 'ready');
       fs.writeFileSync(
         helper,
-        `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(process.env.TEST_READY, 'ready');\nprocess.on('SIGTERM', () => process.exit(7));\nsetInterval(() => {}, 1000);\n`
+        `#!/usr/bin/env node\nprocess.on('SIGTERM', () => process.exit(7));\nrequire('node:fs').writeFileSync(process.env.TEST_READY, 'ready');\nsetInterval(() => {}, 1000);\n`
       );
       fs.chmodSync(helper, 0o700);
       const signals = new EventEmitter();
