@@ -148,7 +148,7 @@ mod tests {
     fn batch_wrapper_receives_the_wake_arguments() {
         let folder = tempfile::tempdir().unwrap();
         let batch = folder.path().join("agentapi.bat");
-        std::fs::write(&batch, format!("@echo off\r\nif not \"%1\"==\"send-message\" exit /b 1\r\nif not \"%2\"==\"test-session\" exit /b 2\r\nif not \"%3\"==\"{NUDGE}\" exit /b 3\r\nexit /b 0\r\n")).unwrap();
+        std::fs::write(&batch, format!("@echo off\r\nif not \"%~1\"==\"send-message\" exit /b 1\r\nif not \"%~2\"==\"test-session\" exit /b 2\r\nif not \"%~3\"==\"{NUDGE}\" exit /b 3\r\nexit /b 0\r\n")).unwrap();
         let status = Command::new(batch)
             .args(["send-message", "test-session", NUDGE])
             .status()
