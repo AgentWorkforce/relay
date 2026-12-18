@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `agent-relay-node`: connections to Agent Relay offer the post-quantum `X25519MLKEM768` key exchange first. The core moves to the relaycast SDK's aws-lc-rs TLS stack, `reqwest` 0.13 and `tokio-tungstenite` 0.30. Building it now needs a C toolchain, and cmake on some targets.
+
 ## [18.23.0] - 2026-12-15
 
 ### Added
