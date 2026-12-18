@@ -312,15 +312,123 @@ export function createDefaultAssignmentRunner(
   };
 }
 
+// Catch immediate startup failures without waiting for a long-running worker to finish.
+// This checks the local process only. Cloud liveness still depends on its heartbeat.
+const DAEMON_STARTUP_MS = 500;
+
+function daemonLogPath(workerId: string, env: NodeJS.ProcessEnv): string {
+  // Registration supplies this ID. Keep it to one filename on both POSIX and Windows.
+  if (!/^[A-Za-z0-9._-]+$/.test(workerId) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(workerId)) {
+    throw new Error('Invalid worker ID for a daemon log.');
+  }
+  return path.join(cloudWorkerStateDir(env), `${workerId}.log`);
+}
+
+function checkDaemonStartup(
+  child: ChildProcess,
+  once: boolean,
+  logPath: string
+): Promise<number | undefined> {
+  return new Promise((resolve, reject) => {
+    let cancelled = false;
+    let signalError: string | undefined;
+
+    function exited() {
+      return child.exitCode != null || child.signalCode != null;
+    }
+
+    function checkShutdown() {
+      if (exited()) return onExit(child.exitCode, child.signalCode);
+      cleanup();
+      child.unref();
+      const reason = signalError ? ` (${signalError})` : '';
+      reject(
+        new Error(
+          `Cloud worker daemon startup cancelled, but could not confirm exit of PID ${child.pid}${reason}. Logs: ${logPath}`
+        )
+      );
+    }
+
+    // A signal can fail or succeed without an exit event. Arm the next deadline
+    // first so even a synchronous exit from kill() clears the pending timer.
+    function stopChild(signal: 'SIGTERM' | 'SIGKILL') {
+      if (exited()) return onExit(child.exitCode, child.signalCode);
+      timer =
+        signal === 'SIGTERM' ? setTimeout(() => stopChild('SIGKILL'), 3500) : setTimeout(checkShutdown, 1000);
+      try {
+        if (!child.kill(signal)) signalError ??= `${signal} was not delivered`;
+      } catch (error) {
+        signalError = error instanceof Error ? error.message : String(error);
+      }
+    }
+
+    // The detached worker does not receive signals sent to the parent's terminal.
+    function cancel() {
+      if (cancelled) return;
+      cancelled = true;
+      // A failed spawn has no PID. Keep listening for its error until the startup deadline.
+      if (!child.pid) return;
+      clearTimeout(timer);
+      stopChild('SIGTERM');
+    }
+
+    function cleanup() {
+      clearTimeout(timer);
+      process.off('SIGINT', cancel);
+      process.off('SIGTERM', cancel);
+      child.off('error', onError);
+      child.off('exit', onExit);
+    }
+
+    function onError(error: Error) {
+      // kill() can emit an error without terminating the worker.
+      if (cancelled && child.pid) {
+        signalError = error.message;
+        return;
+      }
+      cleanup();
+      reject(new Error(`Cloud worker daemon failed to start: ${error.message}. Logs: ${logPath}`));
+    }
+
+    function onExit(code: number | null, signal: NodeJS.Signals | null) {
+      cleanup();
+      if (cancelled) {
+        reject(new Error(`Cloud worker daemon startup cancelled. Logs: ${logPath}`));
+        return;
+      }
+      if (once && code === 0) {
+        resolve(undefined);
+        return;
+      }
+      const reason = signal ?? `code ${code}`;
+      reject(new Error(`Cloud worker daemon exited during startup (${reason}). Logs: ${logPath}`));
+    }
+
+    let timer = setTimeout(() => {
+      if (cancelled || exited()) {
+        onExit(child.exitCode, child.signalCode);
+      } else if (!isProcessRunning(child.pid)) {
+        onError(new Error('no running process'));
+      } else {
+        cleanup();
+        resolve(child.pid);
+      }
+    }, DAEMON_STARTUP_MS);
+    process.on('SIGINT', cancel);
+    process.on('SIGTERM', cancel);
+    child.on('error', onError);
+    child.once('exit', onExit);
+    if (exited()) onExit(child.exitCode, child.signalCode);
+  });
+}
+
 async function startDaemon(input: {
   worker: CloudWorkerRecord;
   options: { baseUrl?: string; workerId?: string; name?: string; once?: boolean; localAgent?: boolean };
   deps: CloudWorkerDependencies;
 }): Promise<CloudWorkerRecord> {
-  const stateDir = cloudWorkerStateDir(input.deps.env);
-  await fsp.mkdir(stateDir, { recursive: true, mode: 0o700 });
-  const logPath = path.join(stateDir, `${input.worker.workerId}.log`);
-  const logFd = fs.openSync(logPath, 'a');
+  const logPath = daemonLogPath(input.worker.workerId, input.deps.env);
+  await fsp.mkdir(path.dirname(logPath), { recursive: true, mode: 0o700 });
   let child: ChildProcess;
   const launch = resolveAgentRelayCliChildCommand({
     execPath: process.execPath,
@@ -340,6 +448,7 @@ async function startDaemon(input: {
     cwd: input.deps.cwd(),
   });
 
+  const logFd = fs.openSync(logPath, 'a', 0o600);
   try {
     child = input.deps.spawnProcess(launch.command, launch.args, {
       detached: true,
@@ -350,14 +459,18 @@ async function startDaemon(input: {
     fs.closeSync(logFd);
   }
 
+  const pid = await checkDaemonStartup(child, !!input.options.once, logPath);
   child.unref();
   const next: CloudWorkerRecord = {
     ...input.worker,
-    pid: child.pid,
+    pid,
     logPath,
     updatedAt: input.deps.now().toISOString(),
   };
-  upsertCloudWorkerRecord(next, input.deps.env);
+  // An assignment may outlast the startup check. Keep tracking the persistent daemon.
+  if (!input.options.once || !isProcessRunning(input.worker.pid)) {
+    upsertCloudWorkerRecord(next, input.deps.env);
+  }
   return next;
 }
 
@@ -473,7 +586,11 @@ export function registerCloudWorkerCommands(
 
         if (options.daemon && !options.foregroundChild) {
           const daemonRecord = await startDaemon({ worker, options, deps });
-          deps.log(`Cloud worker daemon started: ${daemonRecord.pid}`);
+          if (daemonRecord.pid === undefined) {
+            deps.log('Cloud worker completed (--once).');
+          } else {
+            deps.log(`Cloud worker daemon started: ${daemonRecord.pid}`);
+          }
           deps.log(`Logs: ${daemonRecord.logPath}`);
           return;
         }
@@ -555,9 +672,11 @@ export function registerCloudWorkerCommands(
         name: options.name,
         env: deps.env,
       });
-      if (!record.logPath) {
+      // A first launch can fail before the worker record is updated.
+      const logPath = record.logPath ?? daemonLogPath(record.workerId, deps.env);
+      if (!record.logPath && !fs.existsSync(logPath)) {
         throw new Error('No local daemon log path is stored for this worker.');
       }
-      await tailLog(record.logPath, { follow: options.follow, deps });
+      await tailLog(logPath, { follow: options.follow, deps });
     });
 }
