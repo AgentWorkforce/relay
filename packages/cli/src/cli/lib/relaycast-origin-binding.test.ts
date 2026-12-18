@@ -590,6 +590,9 @@ describe('Relaycast credential origin binding', () => {
       });
       writeWorkspaceStore({ active: 'saved', workspaces: { saved: { key: SELF_HOSTED_KEY } } }, env);
       bindOrigin(SELF_HOSTED_KEY, 'https://original.example', env);
+      expect(() => resolveWorkspaceTransport({ env })).toThrow(
+        'RELAY_WORKSPACE_KEY is set but empty or an unresolved placeholder.'
+      );
       expect(() => createAgentRelay({ env })).not.toThrow();
       expect(boundOrigin(SELF_HOSTED_TOKEN, env)).toBe('https://agent.example');
       expect(boundOrigin(SELF_HOSTED_KEY, env)).toBe('https://original.example');

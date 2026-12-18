@@ -246,6 +246,7 @@ describe('resolveRelaycastConfig', () => {
       vi.stubEnv('AGENT_RELAY_HOME', folder);
       vi.stubEnv('RELAY_BASE_URL', 'https://foreign.example');
       vi.stubEnv('RELAY_WORKSPACE_KEY', missingKey);
+      vi.stubEnv('RELAY_AGENT_TOKEN', 'at_live_launch');
       try {
         bindOrigin('rk_live_saved', 'https://own.example');
         expect(resolveRelaycastConfig('rk_live_saved')).toEqual({

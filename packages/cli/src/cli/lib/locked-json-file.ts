@@ -83,12 +83,14 @@ function reclaimRecoveryMarker(recovery: string): boolean {
     throw error;
   }
   if (observed && !sameRecoveryOwner(moved, observed)) {
-    // Another contender replaced the marker after our read. Restore its live
-    // marker, and let its owner finish rather than removing it.
+    // Another contender replaced the marker after our read. Restore only if
+    // nobody has published a successor: link is exclusive, unlike rename.
     try {
-      if (!fs.existsSync(recovery)) fs.renameSync(moved, recovery);
+      fs.linkSync(moved, recovery);
     } catch {
-      // Its owner or another contender may already have completed.
+      // Its owner or another contender may already have published a marker.
+    } finally {
+      fs.rmSync(moved, { force: true });
     }
     return false;
   }
