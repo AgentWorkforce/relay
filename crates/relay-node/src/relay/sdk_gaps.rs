@@ -836,7 +836,7 @@ pub async fn send_frame(
     socket: &mut NodeSocket,
     frame: &Value,
 ) -> Result<(), tokio_tungstenite::tungstenite::Error> {
-    socket.send(Message::Text(frame.to_string())).await
+    socket.send(Message::Text(frame.to_string().into())).await
 }
 
 /// The next JSON text frame, `None` when the socket ended. Pings are
@@ -925,7 +925,7 @@ pub async fn next_read(socket: &mut NodeSocket) -> NodeRead {
             Some(Ok(Message::Close(frame))) => {
                 return NodeRead::Closed(frame.map(|frame| NodeClose {
                     code: u16::from(frame.code),
-                    reason: frame.reason.into_owned(),
+                    reason: frame.reason.to_string(),
                 }))
             }
             Some(Ok(_)) => {}

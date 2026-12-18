@@ -301,7 +301,8 @@ async fn socket(stream: TcpStream, mut pushes: broadcast::Receiver<()>) {
             json!({
                 "v": 1, "type": "reply", "id": register["id"], "ok": true,
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
@@ -310,7 +311,7 @@ async fn socket(stream: TcpStream, mut pushes: broadcast::Receiver<()>) {
             pushed = pushes.recv() => {
                 if pushed.is_err() || socket.send(Message::Text(json!({
                     "v": 1, "type": "deliver"
-                }).to_string())).await.is_err() {
+                }).to_string().into())).await.is_err() {
                     break;
                 }
             }
