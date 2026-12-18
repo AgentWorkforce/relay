@@ -83,7 +83,8 @@ describe('Desktop helper forwarding', () => {
         delete process.env.AGENT_RELAY_PROBE;
         vi.resetModules();
         const { runCli: freshRunCli } = await import('../bootstrap.js');
-        expect(process.env.AGENT_RELAY_PROBE).toBe(other);
+        // loadLocalEnv() does not load AGENT_RELAY_PROBE from a project .env.
+        expect(process.env.AGENT_RELAY_PROBE).toBeUndefined();
         await freshRunCli(['node', 'agent-relay', '--', 'share', '--help']);
         expect(JSON.parse(fs.readFileSync(output, 'utf8'))).toEqual(['share', '--help']);
         expect(fs.existsSync(path.join(dir, 'other-ran'))).toBe(false);
