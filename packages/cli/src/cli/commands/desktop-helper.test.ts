@@ -115,6 +115,41 @@ describe('Desktop helper forwarding', () => {
     }
   );
 
+  it.skipIf(process.platform === 'win32')(
+    'keeps the launch home and child environment after the live environment changes',
+    async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-helper-snapshot-'));
+      const launchHome = path.join(dir, 'launch');
+      const changedHome = path.join(dir, 'changed');
+      const helperDir = path.join(launchHome, '.agentworkforce', 'desktop', 'bin');
+      fs.mkdirSync(helperDir, { recursive: true });
+      const helper = path.join(helperDir, 'agent-relay-probe');
+      const output = path.join(dir, 'used.json');
+      fs.writeFileSync(
+        helper,
+        `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(output)}, JSON.stringify({home: process.env.HOME, argv: process.argv.slice(2)}));\n`,
+        { mode: 0o700 }
+      );
+      const previousExit = process.exitCode;
+      try {
+        vi.stubEnv('HOME', launchHome);
+        vi.resetModules();
+        const { runCli: freshRunCli } = await import('../bootstrap.js');
+        vi.stubEnv('HOME', changedHome);
+        await freshRunCli(['node', 'agent-relay', 'share', '--help']);
+        expect(JSON.parse(fs.readFileSync(output, 'utf8'))).toEqual({
+          home: launchHome,
+          argv: ['share', '--help'],
+        });
+        expect(process.env.HOME).toBe(changedHome);
+      } finally {
+        process.exitCode = previousExit;
+        vi.unstubAllEnvs();
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  );
+
   it('accepts a runner override when commands are registered', async () => {
     const program = new Command();
     program.enablePositionalOptions();
