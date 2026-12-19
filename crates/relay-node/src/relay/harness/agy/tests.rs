@@ -455,6 +455,7 @@ done
             message_id: "first".into(),
             session_id: LAUNCH.into(),
             fork: None,
+            account: None,
         };
         let started = Mutex::new(Vec::new());
         let launched = agy
@@ -695,6 +696,7 @@ done
             message_id: "first".into(),
             session_id: LAUNCH.into(),
             fork: None,
+            account: None,
         };
         let process = Mutex::new(None);
         let error = agy

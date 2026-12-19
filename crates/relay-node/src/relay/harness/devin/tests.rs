@@ -340,6 +340,7 @@ fn startup_timeout_stops_owned_acp_child_even_when_it_ignores_stdin_eof() {
             message_id: "timeout-initial".into(),
             session_id: launch_id.clone(),
             fork: None,
+            account: None,
         },
         &|_, process| *started.lock().unwrap() = process,
     );
@@ -386,6 +387,7 @@ fn host_arguments_pass_build_flag_explicitly_for_dev_and_profile() {
         message_id: "m1".into(),
         session_id: "launch-1".into(),
         fork: None,
+        account: None,
     };
     let dev_cx = HarnessContext::local(
         &BTreeMap::new(),

@@ -22,6 +22,13 @@ pub struct SpawnInvokeParams {
     pub task: String,
     pub directory: String,
     pub idempotency_key: String,
+    /// The login the agent runs under: one of the target's `accounts` for
+    /// this harness, by its absolute `path`. Omitted, the harness's default
+    /// login, as before. The node refuses a folder its owner has not shared
+    /// (`spawn_account_refused`); the target must list it, so an older node
+    /// that would ignore it is never asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -78,6 +85,26 @@ pub struct SpawnControlTarget {
     pub active_agents: u64,
     pub reserved_agents: u64,
     pub max_agents: u64,
+    /// The logins a spawn on this target may choose (`SpawnInvokeParams::account`):
+    /// the config folders its owner shares, per harness, the default
+    /// first. Empty for a node that offers no choice, an older node
+    /// included.
+    #[serde(default)]
+    pub accounts: Vec<SpawnControlAccount>,
+}
+
+/// One login a spawn may run under: a Claude config folder
+/// (`CLAUDE_CONFIG_DIR`) or a Codex home (`CODEX_HOME`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct SpawnControlAccount {
+    /// The harness it is a login of (`claude`, `codex`).
+    pub harness: String,
+    /// The folder, absolute: the value of `SpawnInvokeParams::account`.
+    pub path: String,
+    /// What a picker shows: the folder's own name (`.claude-work`).
+    pub label: String,
+    /// The harness's default login, which a spawn without `account` uses.
+    pub default: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]

@@ -19,6 +19,7 @@ use crate::relay::workspace::Secret;
 use chrono::Utc;
 use launching::LaunchFailure;
 use serde_json::Value;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -267,6 +268,19 @@ impl Core {
                 });
             return Err(self.harness_unavailable(link, request.harness, reason));
         }
+        // Before a place is taken: a login its owner does not share is
+        // refused with nothing started.
+        let account = match &request.account {
+            None => None,
+            Some(requested) => Some(
+                super::account::resolve(
+                    request.harness.label(),
+                    self.plugins.spawner.accounts(request.harness),
+                    requested,
+                )?
+                .path,
+            ),
+        };
         if self
             .store
             .read(|store| store.registrations.iter().any(|r| r.name == request.name))
@@ -283,7 +297,14 @@ impl Core {
         let result = match self.claim_name(&request.name) {
             Ok(()) => {
                 let result = self
-                    .spawn_claimed(link, request, launch_credential, &settings, &mut left)
+                    .spawn_claimed(
+                        link,
+                        request,
+                        launch_credential,
+                        &settings,
+                        account,
+                        &mut left,
+                    )
                     .await;
                 self.release_name(&request.name);
                 result
@@ -310,6 +331,7 @@ impl Core {
         request: &SpawnRequest,
         launch_credential: &mut Option<Secret>,
         settings: &SpawnSettings,
+        account: Option<PathBuf>,
         left: &mut Option<(Intent, Unanswered)>,
     ) -> Result<Value, SpawnError> {
         // An omitted profile resolves here, once, and is saved with the
@@ -493,6 +515,7 @@ impl Core {
             message_id: in_flight.intent.message_id.clone(),
             session_id: in_flight.intent.session_id.clone(),
             fork: fork.map(|fork| fork.session_id),
+            account,
         };
         // On a gate-only install the launch's one-time credential registers
         // the agent at relaygate, here and before the harness starts; the
@@ -642,7 +665,10 @@ impl Core {
             ),
         );
         self.request_drain(&request.name);
-        Ok(completions::spawned_output(&registration, self.spawner_answers()))
+        Ok(completions::spawned_output(
+            &registration,
+            self.spawner_answers(),
+        ))
     }
 }
 

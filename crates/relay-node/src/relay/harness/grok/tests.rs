@@ -191,6 +191,7 @@ fn launch(directory: &Path, full_access: bool) -> Launch {
         message_id: "m1".into(),
         session_id: SPAWN_SESSION.into(),
         fork: None,
+        account: None,
     }
 }
 

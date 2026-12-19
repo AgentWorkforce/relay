@@ -12,7 +12,7 @@
 //!   → inventory.sync {agents:[…]}                     on connect, every 60 s, and when places change
 //!   → node.heartbeat {handlers_live:true, active_agents, load, capabilities, …}
 //!                                                     every 12 s, and when places change
-//!   ← action.invoke {action:"spawn:codex", input:{name, cli, task, worker_cwd?}}
+//!   ← action.invoke {action:"spawn:codex", input:{name, cli, task, worker_cwd?, account?}}
 //!   → agent.register {name, invocation_id}  ← reply {agent_id, token}
 //!   → action.result {output:{spawned:true, ready:true, name}} | {error}
 //!   ← deliver {agent, …}                              read and acked over HTTP
@@ -21,7 +21,9 @@
 //! Each `spawn:<harness>` capability carries `metadata.configured` (what the
 //! person or an agent set: billing, full access, maximum agents,
 //! repositories, whether teammates may spawn here; privacy-gated recent
-//! folders; and what the node is: `node_kind` `desktop` on `machine`) and
+//! folders; the shared logins a spawn may choose, `accounts`
+//! (`[{path, label, default}]`); and what the node is: `node_kind`
+//! `desktop` on `machine`) and
 //! `metadata.live` (measured for this frame: places and resources, stamped
 //! `observed_at`, and the harness's subscription usage when the host
 //! measured it, `usage`). `release` carries the agents it can release with their
@@ -59,6 +61,14 @@ pub const APPROVAL_PROFILE_CAPABILITY: &str = "relay:spawn-approval-profile:v1";
 /// describe an omitted profile only for nodes that advertise this; older
 /// nodes keep their earlier default. It grants no approval authority.
 pub const APPROVAL_DEFAULT_CAPABILITY: &str = "relay:spawn-approval-default:v1";
+/// This node reads a spawn's `account`: the config folder (Claude's
+/// `CLAUDE_CONFIG_DIR`, Codex's `CODEX_HOME`) whose login the agent runs
+/// under, one of the folders its `spawn:<harness>` capability lists in
+/// `metadata.configured.accounts`. An older node ignores `account` and
+/// spawns under its default login, so a caller must find this marker before
+/// naming one. It grants nothing: the node refuses any folder its owner has
+/// not shared (`spawn_account_refused`).
+pub const ACCOUNT_CAPABILITY: &str = "relay:spawn-account:v1";
 /// What kind of node this is, in each `spawn:<harness>` capability's
 /// `metadata.configured.node_kind`: a person's desktop.
 pub const NODE_KIND: &str = "desktop";
@@ -241,6 +251,10 @@ pub struct HarnessConfigured {
     pub harness: HarnessId,
     pub billing: Billing,
     pub full_access: bool,
+    /// The logins a spawn may choose (`account`): the config folders the
+    /// owner shares, the default first. Empty for a harness with no
+    /// choice, which then lists none.
+    pub accounts: Vec<super::account::SpawnAccount>,
 }
 
 /// What this node offers in every spawn capability. Most fields are stable
@@ -325,6 +339,13 @@ impl Advertisement {
         if let Some(folders) = &self.configured.recent_folders {
             configured["recent_folders"] = json!(folders);
         }
+        if !harness.accounts.is_empty() {
+            configured["accounts"] = harness
+                .accounts
+                .iter()
+                .map(super::account::SpawnAccount::to_json)
+                .collect();
+        }
         configured
     }
 
@@ -397,6 +418,7 @@ impl Advertisement {
                 json!({"name": ERROR_DETAILS_CAPABILITY, "kind": ERROR_DETAILS_KIND}),
                 json!({"name": APPROVAL_PROFILE_CAPABILITY, "kind": "capacity"}),
                 json!({"name": APPROVAL_DEFAULT_CAPABILITY, "kind": "capacity"}),
+                json!({"name": ACCOUNT_CAPABILITY, "kind": "capacity"}),
             ])
             .chain(self.fork_capability())
             .collect()
@@ -700,6 +722,12 @@ pub struct SpawnRequest {
     /// `Debug` shows only the prefix). `None` when Control sent none: a
     /// spawn exactly as before.
     pub launch_credential: Option<Secret>,
+    /// The config folder whose login the agent runs under (`account`):
+    /// absolute, as `metadata.configured.accounts` lists it. `None` is the
+    /// harness's default login, a spawn as before. Read here only as a
+    /// path; the node checks it against the folders its owner shares
+    /// (`spawn::account::resolve`) before anything starts.
+    pub account: Option<PathBuf>,
 }
 
 /// What a launch credential starts with.
@@ -808,6 +836,21 @@ pub fn invoke(frame: &Value) -> Option<Result<Invoke, (String, String)>> {
         }
         _ => return fail("spawn_invalid_input: launch_credential is not a launch credential"),
     };
+    // Absent, `null` or empty is the default login. A relative path is
+    // refused, never read against some working folder.
+    let account = match &input["account"] {
+        Value::Null => None,
+        Value::String(path) if path.is_empty() => None,
+        Value::String(path) if Path::new(path).is_absolute() && !path.contains('\0') => {
+            Some(PathBuf::from(path))
+        }
+        _ => return fail("spawn_invalid_input: account must be an absolute folder path"),
+    };
+    // A fork resumes its source's transcript, which is in the source's own
+    // login; another login could not find it.
+    if account.is_some() && fork_from.is_some() {
+        return fail("spawn_invalid_input: account cannot be combined with fork_from");
+    }
     Some(Ok(Invoke::Spawn(SpawnRequest {
         invocation_id,
         harness,
@@ -817,6 +860,7 @@ pub fn invoke(frame: &Value) -> Option<Result<Invoke, (String, String)>> {
         fork_from,
         approval_profile,
         launch_credential,
+        account,
     })))
 }
 
@@ -868,6 +912,7 @@ mod tests {
                         harness: *harness,
                         billing: Billing::Subscription,
                         full_access: *harness == codex::ID,
+                        accounts: Vec::new(),
                     })
                     .collect(),
             },
@@ -968,6 +1013,7 @@ mod tests {
                 "relay:spawn-error-details-v1",
                 "relay:spawn-approval-profile:v1",
                 "relay:spawn-approval-default:v1",
+                "relay:spawn-account:v1",
                 "relay:spawn-fork:v1"
             ]
         );
@@ -997,10 +1043,18 @@ mod tests {
         assert_eq!(routed["full_access_available"], false);
         let off = answer(codex::ID, None, ApprovalProfile::Requester, false);
         assert_eq!(off["prompts_to"], "machine_owner");
-        assert!(off["full_access_note"].as_str().unwrap().contains("go to the machine owner"));
+        assert!(off["full_access_note"]
+            .as_str()
+            .unwrap()
+            .contains("go to the machine owner"));
         let refused = answer(opencode::ID, None, ApprovalProfile::Requester, true);
         assert_eq!(refused["prompts_to"], "refused");
-        let asked = answer(codex::ID, Some(ApprovalProfile::Interactive), ApprovalProfile::Interactive, true);
+        let asked = answer(
+            codex::ID,
+            Some(ApprovalProfile::Interactive),
+            ApprovalProfile::Interactive,
+            true,
+        );
         assert_eq!(asked["prompts_to"], "machine_owner");
         assert_eq!(asked["approval_profile_source"], "requested");
         assert!(asked.get("full_access_note").is_none());
@@ -1262,6 +1316,88 @@ mod tests {
         assert_eq!(request.approval_profile, Some(ApprovalProfile::Requester));
         // No launch credential sent: none read, a spawn as before.
         assert_eq!(request.launch_credential, None);
+    }
+
+    fn spawn_with(input: Value) -> Option<Result<Invoke, (String, String)>> {
+        invoke(&json!({"type": "action.invoke", "invocation_id": "inv_1",
+            "action": "spawn:claude", "input": input}))
+    }
+
+    #[test]
+    fn an_account_is_read_as_an_absolute_folder_and_absent_is_the_default_login() {
+        let folder = if cfg!(windows) {
+            r"C:\Users\me\.claude-work"
+        } else {
+            "/Users/me/.claude-work"
+        };
+        for (account, expected) in [
+            (None, None),
+            (Some(Value::Null), None),
+            (Some(json!("")), None),
+            (Some(json!(folder)), Some(PathBuf::from(folder))),
+        ] {
+            let mut input = json!({"name": "w1", "task": "go"});
+            if let Some(account) = account {
+                input["account"] = account;
+            }
+            let Some(Ok(Invoke::Spawn(request))) = spawn_with(input) else {
+                panic!("not a spawn")
+            };
+            assert_eq!(request.account, expected);
+        }
+    }
+
+    #[test]
+    fn a_relative_or_malformed_account_or_one_with_a_fork_is_refused() {
+        for account in [
+            json!(".claude-work"),
+            json!("~/.claude-work"),
+            json!("../.claude-work"),
+            json!(42),
+            json!({"path": "/Users/me/.claude-work"}),
+        ] {
+            assert!(
+                matches!(
+                    spawn_with(json!({"name": "w1", "task": "go", "account": account})),
+                    Some(Err((_, error))) if error == "spawn_invalid_input: account must be an absolute folder path"
+                ),
+                "{account}"
+            );
+        }
+        let folder = if cfg!(windows) {
+            r"C:\me\.claude-2"
+        } else {
+            "/me/.claude-2"
+        };
+        assert!(matches!(
+            spawn_with(json!({"name": "w2", "task": "go", "fork_from": "w1", "account": folder})),
+            Some(Err((_, error))) if error.contains("account cannot be combined with fork_from")
+        ));
+    }
+
+    #[test]
+    fn each_harness_lists_its_shared_logins_and_the_node_says_it_reads_account() {
+        let mut advertisement = advertisement(&[codex::ID, claude::ID], 0);
+        advertisement.configured.harnesses[1].accounts = vec![
+            super::super::account::SpawnAccount::new("/Users/me/.claude".into(), true, true),
+            super::super::account::SpawnAccount::new("/Users/me/.claude-work".into(), false, true),
+        ];
+        let frame = identity().heartbeat(&advertisement);
+        let capabilities = frame["capabilities"].as_array().unwrap();
+        // Codex offers no choice here: it lists none.
+        assert!(capabilities[0]["metadata"]["configured"]
+            .get("accounts")
+            .is_none());
+        assert_eq!(
+            capabilities[1]["metadata"]["configured"]["accounts"],
+            json!([
+                {"path": "/Users/me/.claude", "label": ".claude", "default": true},
+                {"path": "/Users/me/.claude-work", "label": ".claude-work", "default": false},
+            ])
+        );
+        assert!(capabilities
+            .iter()
+            .any(|capability| capability["name"] == ACCOUNT_CAPABILITY));
     }
 
     #[test]

@@ -40,6 +40,24 @@ export interface SpawnControlTarget {
   active_agents: number;
   reserved_agents: number;
   max_agents: number;
+  /**
+   * The logins a spawn on this target may choose (`SpawnInvokeParams.account`):
+   * the config folders its owner shares, per harness, the default first.
+   * Empty for a node that offers no choice; an older core omits it.
+   */
+  accounts?: SpawnControlAccount[];
+}
+
+/** One login a spawn may run under (`SpawnControlAccount`). */
+export interface SpawnControlAccount {
+  /** The harness it is a login of (`claude`, `codex`). */
+  harness: string;
+  /** The folder, absolute: the value of `SpawnInvokeParams.account`. */
+  path: string;
+  /** What a picker shows: the folder's own name (`.claude-work`). */
+  label: string;
+  /** The harness's default login, which a spawn without `account` uses. */
+  default: boolean;
 }
 
 /** The result of `spawn.targets`. */
@@ -61,6 +79,13 @@ export interface SpawnInvokeParams {
   task: string;
   directory: string;
   idempotency_key: string;
+  /**
+   * The login the agent runs under: one of the target's `accounts` for this
+   * harness, by its absolute `path`. Omit it for the harness's default
+   * login. The core refuses a folder its owner has not shared
+   * (`spawn_account_refused`).
+   */
+  account?: string;
 }
 
 /** Which invocation family `spawn.status` reads. */
@@ -107,6 +132,7 @@ export const SPAWN_ERROR_CODES = [
   'spawn_target_offline',
   'spawn_agent_name_in_use',
   'spawn_disabled',
+  'spawn_account_refused',
   'release_identity_mismatch',
   'release_failed',
   'handler_unavailable',
@@ -163,6 +189,7 @@ export const SPAWN_INVOKE_KEYS = [
   'task',
   'directory',
   'idempotency_key',
+  'account',
 ] as const satisfies readonly (keyof SpawnInvokeParams)[];
 export const SPAWN_STATUS_KEYS = [
   'caller_name',
@@ -311,6 +338,12 @@ export async function spawnInvoke(
     params.directory.includes('\0')
   ) {
     throw invalid('directory', 'must be an absolute path');
+  }
+  if (
+    params.account !== undefined &&
+    (typeof params.account !== 'string' || !path.isAbsolute(params.account) || params.account.includes('\0'))
+  ) {
+    throw invalid('account', 'must be an absolute path');
   }
   return invocationOf(
     await client.call<SpawnControlInvocation>(

@@ -46,6 +46,9 @@ use std::time::Duration;
 mod codex_homes;
 pub(crate) use codex_homes::proven_config as proven_codex_config;
 pub use codex_homes::CodexHomeIndex;
+pub(crate) use codex_homes::{
+    same_home as same_codex_home, HomeKey as CodexHomeKey, INDEX_FILE as CODEX_INDEX_FILE,
+};
 use codex_homes::{CodexRoute, HomeCodexRouter, HomeRoutes};
 mod codex_router;
 mod directory_trait;

@@ -145,6 +145,7 @@ fn launch(directory: &Path, full_access: bool) -> Launch {
         message_id: "spawn-inv_o1".into(),
         session_id: SPAWN.into(),
         fork: None,
+        account: None,
     }
 }
 

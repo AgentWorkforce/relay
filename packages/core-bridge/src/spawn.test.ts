@@ -218,6 +218,16 @@ describe('spawn helpers', () => {
     expect(calls).toEqual([]);
   });
 
+  it('send a chosen account last, and refuse a relative one locally', async () => {
+    const { client, calls } = fakeClient();
+    await invalidParams(spawnInvoke(client, { ...invoke, account: '.claude-work' }));
+    await invalidParams(spawnInvoke(client, { ...invoke, account: '/home/\0me/.claude-2' }));
+    expect(calls).toEqual([]);
+    await spawnInvoke(client, { ...invoke, account: '/home/me/.claude-work' });
+    expect(calls[0].params).toMatchObject({ account: '/home/me/.claude-work' });
+    expect(Object.keys(calls[0].params as object).at(-1)).toBe('account');
+  });
+
   it('refuse empty or oversized tasks without echoing them', async () => {
     const { client, calls } = fakeClient();
     await invalidParams(spawnInvoke(client, { ...invoke, task: '   \n' }));

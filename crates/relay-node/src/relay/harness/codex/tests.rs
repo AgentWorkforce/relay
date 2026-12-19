@@ -13,6 +13,8 @@ fn adapter(codex: CodexConfig, runner: Arc<dyn CodexRunner>) -> CodexAdapter {
         uid: 501,
         runner,
         systemd_run: None,
+        homes: crate::relay::codex_dirs::CodexHomes::default(),
+        index: crate::relay::local::CodexHomeIndex::default(),
     }
 }
 
@@ -74,6 +76,7 @@ fn launch(home: &Path) -> Launch {
         message_id: "m1".into(),
         session_id: "s1".into(),
         fork: None,
+        account: None,
     }
 }
 
@@ -197,6 +200,8 @@ fn spawn_starts_the_managed_package_not_the_older_cli() {
         uid: 501,
         runner: runner.clone(),
         systemd_run: None,
+        homes: crate::relay::codex_dirs::CodexHomes::default(),
+        index: crate::relay::local::CodexHomeIndex::default(),
     }
     .launch(&launch(home), &|_, _| {});
     assert!(launched.is_err(), "no app-server was scripted");
@@ -245,6 +250,8 @@ fn spawn_starts_the_managed_package_not_the_older_cli() {
         uid: 501,
         runner: runner.clone(),
         systemd_run: Some(systemd.clone()),
+        homes: crate::relay::codex_dirs::CodexHomes::default(),
+        index: crate::relay::local::CodexHomeIndex::default(),
     }
     .launch(&launch(home), &|_, _| {});
     let runs = runner.runs.lock().unwrap();
@@ -613,6 +620,8 @@ fn a_follow_up_proxies_with_the_managed_package_not_a_terminal_codex() {
         uid: 501,
         runner: runner.clone(),
         systemd_run: None,
+        homes: crate::relay::codex_dirs::CodexHomes::default(),
+        index: crate::relay::local::CodexHomeIndex::default(),
     };
     let message = crate::relay::spawn::launch::Message {
         delivery_id: "d1",
@@ -623,4 +632,142 @@ fn a_follow_up_proxies_with_the_managed_package_not_a_terminal_codex() {
     };
     let _ = adapter.deliver(&Target::new(SessionKind::Codex, thread), &message);
     assert_eq!(runner.proxies.lock().unwrap().as_slice(), &[package]);
+}
+
+/// A default Codex home with its managed package and a `.codex-work`
+/// sibling signed in (its `auth.json`), both watched and shared; the
+/// choices are kept in `codex-homes.json` beside them.
+fn homes_with_work(home: &Path) -> (CodexConfig, PathBuf, CodexHomes) {
+    let mut codex = config(home);
+    codex.home = home.join(".codex");
+    codex.sqlite_home = codex.home.clone();
+    codex.executable = Some(home.join("bin/codex"));
+    install_codex(&codex.home, "packages/standalone/current/codex");
+    let work = home.join(".codex-work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("auth.json"), "{}").unwrap();
+    let homes = CodexHomes::at(Some(home.join("codex-homes.json")), Vec::new());
+    (codex, work, homes)
+}
+
+#[test]
+fn every_watched_codex_home_is_listed_with_its_sharing() {
+    let home = tempfile::tempdir().unwrap();
+    let (codex, work, homes) = homes_with_work(home.path());
+    let mut adapter = adapter(codex.clone(), Arc::new(FakeRunner::default()));
+    adapter.homes = homes.clone();
+    let listed = adapter.accounts().unwrap();
+    assert_eq!(
+        listed,
+        [
+            SpawnAccount::new(codex.home.clone(), true, true),
+            SpawnAccount::new(work.clone(), false, true),
+        ]
+    );
+    assert_eq!(listed[1].label, ".codex-work");
+    homes
+        .set_shared(&work.to_string_lossy(), false, &codex.home)
+        .unwrap();
+    assert!(!adapter.accounts().unwrap()[1].shared);
+}
+
+#[test]
+fn a_spawn_into_a_chosen_codex_home_runs_its_daemon_there_without_login_overrides() {
+    let home = tempfile::tempdir().unwrap();
+    let (codex, work, homes) = homes_with_work(home.path());
+    let runner = Arc::new(FakeRunner::default());
+    let mut chosen = adapter(codex.clone(), runner.clone());
+    chosen.homes = homes;
+    let mut into_work = launch(home.path());
+    into_work.account = Some(work.clone());
+    let launched = chosen.launch(&into_work, &|_, _| {});
+    assert!(launched.is_err(), "no app-server was scripted");
+    // `CODEX_HOME` and `CODEX_SQLITE_HOME` are the chosen home, for the
+    // daemon and the proxy alike, and both went the account's way.
+    assert_eq!(runner.run_homes.lock().unwrap().as_slice(), [work.clone()]);
+    assert_eq!(
+        runner.run_sqlite_homes.lock().unwrap().as_slice(),
+        [work.clone()]
+    );
+    assert_eq!(
+        runner.proxy_homes.lock().unwrap().as_slice(),
+        [work.clone()]
+    );
+    assert_eq!(
+        runner.account_homes.lock().unwrap().as_slice(),
+        [work.clone(), work.clone()]
+    );
+    // The default home's own package starts it: the other home has none.
+    assert_eq!(
+        runner.runs.lock().unwrap()[0].0,
+        codex.home.join("packages/standalone/current/codex")
+    );
+
+    // Without an account, the default home as before, no account route.
+    let runner = Arc::new(FakeRunner::default());
+    let plain = adapter(codex.clone(), runner.clone());
+    let _ = plain.launch(&launch(home.path()), &|_, _| {});
+    assert_eq!(
+        runner.run_homes.lock().unwrap().as_slice(),
+        [codex.home.clone()]
+    );
+    assert_eq!(
+        runner.proxy_homes.lock().unwrap().as_slice(),
+        [codex.home.clone()]
+    );
+    assert!(runner.account_homes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_spawn_into_a_codex_home_no_longer_shared_starts_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let (codex, work, homes) = homes_with_work(home.path());
+    homes
+        .set_shared(&work.to_string_lossy(), false, &codex.home)
+        .unwrap();
+    let runner = Arc::new(FakeRunner::default());
+    let mut chosen = adapter(codex, runner.clone());
+    chosen.homes = homes;
+    let mut into_work = launch(home.path());
+    into_work.account = Some(work);
+    let refused = chosen.launch(&into_work, &|_, _| {});
+    assert!(
+        matches!(&refused, Err(LaunchError::Failed(reason)) if reason.contains("no longer a shared Codex home")),
+        "{refused:?}"
+    );
+    assert!(runner.runs.lock().unwrap().is_empty());
+    assert!(runner.proxies.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_thread_spawned_in_another_home_is_reached_there_until_that_home_is_turned_off() {
+    let home = tempfile::tempdir().unwrap();
+    let (codex, work, homes) = homes_with_work(home.path());
+    let mut adapter = adapter(codex.clone(), Arc::new(FakeRunner::default()));
+    adapter.homes = homes.clone();
+    assert_eq!(adapter.config_for(THREAD), Some(codex.clone()));
+    assert!(adapter.index.bind_found(THREAD, &work));
+    assert_eq!(
+        adapter.config_for(THREAD).map(|config| config.home),
+        Some(work.clone())
+    );
+    homes
+        .set_shared(&work.to_string_lossy(), false, &codex.home)
+        .unwrap();
+    assert_eq!(adapter.config_for(THREAD), None);
+    let target = Target::new(SessionKind::Codex, THREAD);
+    let message = Message {
+        delivery_id: "d1",
+        message_id: "m1",
+        text: "hi",
+        native: false,
+        codex_full_access_cwd: None,
+    };
+    assert_eq!(
+        adapter.deliver(&target, &message),
+        Some(InjectOutcome::Refused(HOME_NOT_SHARED.into()))
+    );
+    // Never read in the default home, so never taken for ended there.
+    assert!(adapter.alive(&target, None));
+    assert!(adapter.release(&target, None).is_err());
 }

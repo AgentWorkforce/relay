@@ -338,8 +338,8 @@ behind skips the backlog: if subscribed to `status`, it receives one fresh
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------- |
 | `roster.list`                                | `{"where"?, "include_idle"?, "q"?}`                                                                                                  | `{"agents":[{"name","address","kind","where":"this_computer"\|"cloud"\|"other_desktop","status":"active"\|"idle","liveness":"live"\|"idle"\|"offline","last_seen_ms","description","host","owner_hash","session_id","is_self","provider","activity"?:{"turn"?:"working"\|"idle","repo"?,"branch"?,"doing"?,"updated_ms"?}}],"unread_statuses":[…],"fetched_at_ms"}`; without `include_idle`, the running agents (`live`, `idle`), one Relaycast read per running status; with it, every agent; a status whose read fails leaves out only its agents and is listed in `unread_statuses` (every read failing fails the list); see People and their agents (relay-desktop `agents-people.md`) | 2a       |
 | `roster.get`                                 | `{"to"\|"address","message_id"?}`                                                                                                    | `{"known","agent":{…roster.list's agent}\|null,"message":"queued"\|"delivered"\|"picked_up"\|"no_such_agent"\|null}`: one recipient (`GET /v1/agents/{name}`) and, with `message_id`, its row in Relaycast's `pending_deliveries`; `known: false` (and nothing else) when the key's workspace is not the one your messages go to                                                                                                                                                                                                                                                                                                                                                           | 2a       |
-| `spawn.targets`                              | —                                                                                                                                    | Typed online node identities, known spawn capabilities and capacity; no credentials or delivery configuration                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | 2b       |
-| `spawn.invoke`                               | `{"caller_name"?,"node_id","node_name","name","harness","task","directory","idempotency_key"}`                                        | Typed native invocation receipt; exact advertised target, which must be this computer's own spawn node (status and release can only bind a worker spawned here), and absolute folder required                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | 2b       |
+| `spawn.targets`                              | —                                                                                                                                    | Typed online node identities, known spawn capabilities and capacity, and `accounts` (`[{"harness","path","label","default"}]`, the shared logins a spawn may choose; this computer's own node lists the core's current folders); no credentials or delivery configuration                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | 2b       |
+| `spawn.invoke`                               | `{"caller_name"?,"node_id","node_name","name","harness","task","directory","idempotency_key","account"?}`                             | Typed native invocation receipt; exact advertised target, which must be this computer's own spawn node (status and release can only bind a worker spawned here), and absolute folder required; `account`, one of the target's `accounts` for the harness, picks the login (see Spawn accounts)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | 2b       |
 | `spawn.status`                               | `{"caller_name"?,"action":"spawn"\|"release","invocation_id"}`                                                                        | Typed native invocation status; agent_id/name/node are enriched only from an exact same-workspace local spawn invocation, whether or not the worker still runs; raw input/output and provider error text are omitted                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | 2b       |
 | `spawn.release`                              | `{"caller_name"?,"node_id","node_name","name","expected_agent_id","idempotency_key"}`                                                 | Typed exact-release receipt; first release proves a local spawn by its exact saved identity (a crashed or ended worker included), private credential-free claims permit identical replay after removal; `released` is true only when the provider reported the exact agent released, never inferred from `status`                                                                                                                                                                                                                                                                                                                                                                            | 2b       |
 | `spawn.claim.retry`                          | —                                                                                                                                    | Asks Agent Relay Cloud at once to record this computer's spawn node as the signed-in person's, whatever the backoff after a failed claim (`status.spawn.claim`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | 2b       |
@@ -1281,6 +1281,58 @@ credentials. The control bridge adds no user-facing layout or platform-specific 
 agent-relay-node call spawn.targets --json
 agent-relay-node call spawn.status --params '{"caller_name":"my-local-agent","action":"spawn","invocation_id":"invocation_id_from_receipt"}' --json
 ```
+
+### Spawn accounts
+
+One login lives in one config folder: Claude Code's `CLAUDE_CONFIG_DIR`
+(`~/.claude`, `~/.claude-<name>`, …) and Codex's `CODEX_HOME` (`~/.codex`,
+`~/.codex-<name>`, …). The core already watches these (`claude_dirs`,
+`codex_dirs`), and the person who owns the computer decides which are shared.
+A spawn may run under one of the shared folders' logins.
+
+Wire: the spawn's `input.account` (Relaycast's `action.invoke`, and the bridge's
+`spawn.invoke` param) is the folder's absolute path, as the listing shows it.
+Absent, `null` or empty is the harness's default login, a spawn as before. A
+relative path, a non-string, or `account` with `fork_from` is
+`spawn_invalid_input`; a fork resumes its source's transcript, which is in its
+source's own login.
+
+Listing: each `spawn:<harness>` capability that offers a choice carries
+`metadata.configured.accounts`, `[{"path","label","default"}]`: the folders the
+owner shares, the default first, labelled by folder name (never an email
+address). The node advertises `relay:spawn-account:v1`; an older node ignores
+`account` and would spawn under its default login, so a caller must find that
+marker (or the folder in the listing) before naming one. `spawn.targets`
+flattens the lists into `accounts`, `[{"harness","path","label","default"}]`.
+
+Checks, before a place is taken or anything starts (`spawn::account::resolve`),
+refused `spawn_account_refused` with a message that says which:
+
+- The folder must exist and match, by its real path, a folder the harness
+  watches; a link or `..` cannot reach a folder that is not listed.
+- A watched folder the owner has not shared is refused.
+- A harness with no logins to choose (every one but Claude and Codex) refuses
+  any folder.
+
+So a spawn caller never names an arbitrary folder: only the computer's owner
+adds and shares folders, in Settings or `AGENT_RELAY_*` variables.
+
+Launch:
+
+- Claude: `CLAUDE_CONFIG_DIR` is the folder, set after the desktop's
+  `AgentEnvironment` hook so it wins. Variables that would sign Claude Code in
+  some other way are removed (`harness::claude::LOGIN_OVERRIDES`: API keys,
+  OAuth and session tokens and their descriptors, identity tokens, and the
+  Bedrock/Vertex/Foundry/gateway switches). For Claude Code's own default
+  folder, `~/.claude`, the variable is removed instead: Claude Code keys its
+  stored login on whether it is set.
+- Codex: the app-server daemon and proxy run with `CODEX_HOME` and
+  `CODEX_SQLITE_HOME` set to the home, without `OPENAI_API_KEY`,
+  `CODEX_API_KEY` or `CODEX_ACCESS_TOKEN`. A home without a managed package of
+  its own starts the default home's. The thread is bound to its home in
+  `codex-thread-homes.json` as soon as Codex creates it, so delivery, archive,
+  liveness and restart recovery read it there; once its home is no longer
+  shared, delivery is refused and the thread is neither read nor archived.
 
 ### Subscription usage on spawn advertisements
 
