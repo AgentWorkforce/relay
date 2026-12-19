@@ -1066,3 +1066,234 @@ fn the_default_homes_listing_is_unchanged() {
     );
     assert_eq!(sessions.codex_home_index.get(THREAD), None);
 }
+
+// Review follow-ups on discovery and the persisted index.
+
+#[test]
+fn two_cores_sharing_a_relay_home_keep_each_others_bindings() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join(INDEX_FILE);
+    let default = temp.path().join(".codex");
+    let (release, dev) = (CodexHomeIndex::default(), CodexHomeIndex::default());
+    // Both attached before either binds anything.
+    release.attach(file.clone(), &default);
+    dev.attach(file.clone(), &default);
+    let second = temp.path().join(".codex-2");
+    let third = temp.path().join(".codex-3");
+    assert!(release.bind_found(THREAD, &second));
+    assert!(dev.bind_found(OTHER_THREAD, &third));
+    let restarted = CodexHomeIndex::default();
+    restarted.attach(file, &default);
+    assert_eq!(restarted.get(THREAD), Some(HomeKey::Home(second)));
+    assert_eq!(restarted.get(OTHER_THREAD), Some(HomeKey::Home(third)));
+}
+
+#[test]
+fn a_malformed_saved_binding_loses_only_itself() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join(INDEX_FILE);
+    let second = temp.path().join(".codex-2");
+    std::fs::write(
+        &file,
+        serde_json::json!({"threads": {
+            THREAD: second,
+            OTHER_THREAD: 7,
+            "not-a-thread": second,
+            "019a0000-0000-7000-8000-000000000003": "relative/home",
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let index = CodexHomeIndex::default();
+    index.attach(file, &temp.path().join(".codex"));
+    assert_eq!(index.get(THREAD), Some(HomeKey::Home(second)));
+    assert_eq!(index.get(OTHER_THREAD), None);
+    assert_eq!(index.get("019a0000-0000-7000-8000-000000000003"), None);
+}
+
+#[test]
+fn a_binding_that_could_not_be_saved_is_saved_once_it_can_be() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let relay = temp.path().join("relay");
+    std::fs::create_dir_all(&relay).unwrap();
+    let file = relay.join(INDEX_FILE);
+    let index = CodexHomeIndex::default();
+    index.attach(file.clone(), &temp.path().join(".codex"));
+    std::fs::set_permissions(&relay, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if std::fs::write(relay.join("probe"), "").is_ok() {
+        // Running with privileges that bypass the folder's mode.
+        std::fs::set_permissions(&relay, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    let second = temp.path().join(".codex-2");
+    assert!(index.bind_found(THREAD, &second));
+    std::fs::set_permissions(&relay, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!file.exists());
+    // The same binding found again is written now.
+    assert!(index.bind_found(THREAD, &second));
+    let restarted = CodexHomeIndex::default();
+    restarted.attach(file, &temp.path().join(".codex"));
+    assert_eq!(restarted.get(THREAD), Some(HomeKey::Home(second)));
+}
+
+#[test]
+fn a_home_that_became_the_default_is_no_other_home_after_a_restart() {
+    let world = world();
+    let (_, second, _) = homes(&world);
+    seed_catalog(&second, &[THREAD]);
+    let config = with_choices(&world);
+    let sessions = LocalSessions::new(config.clone(), world.table.clone());
+    assert!(listed(&sessions).contains_key(THREAD));
+    // The core restarts with `CODEX_HOME=~/.codex-2`.
+    let mut promoted = config;
+    promoted.codex = CodexConfig {
+        home: second.clone(),
+        sqlite_home: second.clone(),
+        ..promoted.codex
+    };
+    let restarted = LocalSessions::new(promoted.clone(), world.table.clone());
+    assert_eq!(restarted.codex_home_index.get(THREAD), None);
+    assert!(listed(&restarted).contains_key(THREAD));
+    let sent = sent();
+    let injector = injector_with(
+        &world,
+        promoted,
+        &sent,
+        Arc::new(codex::stop_hook::StopHookInbox::default()),
+    );
+    assert!(matches!(
+        injector.codex_route(&Target::new(SessionKind::Codex, THREAD)),
+        CodexRoute::Default
+    ));
+}
+
+#[test]
+fn a_binding_saved_through_a_link_names_the_same_home() {
+    let world = world();
+    let (_, second, _) = homes(&world);
+    seed_catalog(&second, &[THREAD]);
+    let link = world._temp.path().join("work-link");
+    std::os::unix::fs::symlink(&second, &link).unwrap();
+    let relay = world._temp.path().join("relay");
+    std::fs::create_dir_all(&relay).unwrap();
+    std::fs::write(
+        relay.join(INDEX_FILE),
+        serde_json::json!({"threads": {THREAD: link}}).to_string(),
+    )
+    .unwrap();
+    let config = with_choices(&world);
+    let sessions = LocalSessions::new(config.clone(), world.table.clone());
+    // Watched as `.codex-2`, bound through the link: the same home.
+    assert!(listed(&sessions).contains_key(THREAD));
+    let sent = sent();
+    let injector = injector_with(
+        &world,
+        config,
+        &sent,
+        Arc::new(codex::stop_hook::StopHookInbox::default()),
+    );
+    let target = Target::new(SessionKind::Codex, THREAD);
+    assert!(handed(&injector.inject(&target, "through-a-link", "hello")));
+    assert_eq!(*sent.lock().unwrap(), [(second, THREAD.to_string())]);
+}
+
+#[test]
+fn the_published_listing_drops_a_home_turned_off_while_reads_fail() {
+    let world = world();
+    let (default, second, _) = homes(&world);
+    seed_catalog(&default, &[OTHER_THREAD]);
+    seed_catalog(&second, &[THREAD]);
+    let config = with_choices(&world);
+    let sessions = LocalSessions::new(config.clone(), world.table.clone());
+    let published = sessions
+        .discover_partition(SessionPartition::Codex)
+        .unwrap();
+    assert_eq!(published.len(), 2);
+    // The default catalog breaks, so its partition keeps the last rows,
+    // and the second home is turned off meanwhile.
+    std::fs::write(default.join("state_5.sqlite"), b"not a database").unwrap();
+    assert!(sessions
+        .discover_partition(SessionPartition::Codex)
+        .is_none());
+    config
+        .codex_homes
+        .set_shared(second.to_str().unwrap(), false, &default)
+        .unwrap();
+    let ids = |rows: Vec<DiscoveredSession>| {
+        rows.into_iter()
+            .map(|row| row.target.id)
+            .collect::<HashSet<_>>()
+    };
+    assert_eq!(
+        ids(sessions.filter_presentation(published.clone())),
+        HashSet::from([OTHER_THREAD.to_string()])
+    );
+    // The default turned off too: nothing, and a pass says so even while
+    // its catalog cannot be read.
+    config
+        .codex_homes
+        .set_shared(default.to_str().unwrap(), false, &default)
+        .unwrap();
+    assert!(ids(sessions.filter_presentation(published)).is_empty());
+    assert_eq!(
+        sessions.discover_partition(SessionPartition::Codex),
+        Some(Vec::new())
+    );
+}
+
+#[test]
+fn a_confirmed_rename_in_another_home_survives_a_failed_read() {
+    let world = world();
+    let (_, second, third) = homes(&world);
+    seed_catalog(&second, &[THREAD]);
+    let sessions = LocalSessions::new(with_choices(&world), world.table.clone());
+    assert!(listed(&sessions).contains_key(THREAD));
+    sessions
+        .set_codex_title(THREAD, || Ok("Renamed".to_string()))
+        .unwrap();
+    // Another home's catalog cannot be read: the kept row has the new title.
+    unreadable_catalog(&third);
+    let row = sessions
+        .discover_partition(SessionPartition::Codex)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.target.id == THREAD)
+        .unwrap();
+    assert_eq!(row.title, "Renamed");
+    assert!(!row.live);
+}
+
+#[test]
+fn a_kept_row_is_dropped_once_a_readable_home_also_holds_it() {
+    let world = world();
+    let (_, second, third) = homes(&world);
+    seed_catalog(&second, &[THREAD]);
+    let sessions = LocalSessions::new(with_choices(&world), world.table.clone());
+    assert!(listed(&sessions).contains_key(THREAD));
+    // A copy appears in `.codex-3` while a fourth home cannot be read.
+    seed_catalog(&third, &[THREAD]);
+    unreadable_catalog(&world._temp.path().join(".codex-4"));
+    assert!(!listed(&sessions).contains_key(THREAD));
+}
+
+#[test]
+fn a_codex_candidate_is_not_admitted_once_its_home_is_turned_off() {
+    let world = world();
+    let (default, second, _) = homes(&world);
+    seed_catalog(&second, &[THREAD]);
+    terminal_in(&world, 600, &second, THREAD);
+    let config = with_choices(&world);
+    let sessions = LocalSessions::new(config.clone(), world.table.clone());
+    let candidate = sessions
+        .automatic_candidates()
+        .into_iter()
+        .find(|candidate| candidate.session.target.id == THREAD)
+        .unwrap();
+    assert!(sessions.automatic_candidate_current(&candidate));
+    config
+        .codex_homes
+        .set_shared(second.to_str().unwrap(), false, &default)
+        .unwrap();
+    assert!(!sessions.automatic_candidate_current(&candidate));
+}

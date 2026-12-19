@@ -61,6 +61,8 @@ pub(crate) enum HomeKey {
 /// has since left every catalog is still observed, withdrawn from and
 /// refused in that home, never in the default's. The file only ever narrows
 /// what is allowed, as every hint does: delivery proves membership again.
+/// Cores sharing a relay home (a release and a Dev build) merge into the
+/// file under its lock, so neither erases the other's bindings.
 #[derive(Clone, Debug, Default)]
 pub struct CodexHomeIndex(Arc<Mutex<IndexState>>);
 
@@ -69,16 +71,21 @@ struct IndexState {
     homes: HashMap<String, HomeKey>,
     /// Where the bindings to other homes are kept; `None` keeps nothing.
     file: Option<PathBuf>,
+    /// This core's default home: a saved binding to it is no binding to
+    /// another home (the core now runs with that home as its default).
+    default_home: Option<PathBuf>,
+    /// A binding is not yet on disk: the last write failed.
+    dirty: bool,
 }
 
 /// The file in the relay home that keeps each thread's other home.
 pub const INDEX_FILE: &str = "codex-thread-homes.json";
 
-/// What [`INDEX_FILE`] holds: thread id → the other home's watched path.
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
-struct SavedIndex {
-    #[serde(default)]
-    threads: std::collections::BTreeMap<String, PathBuf>,
+/// Whether `left` and `right` name the same home: the same path, or the
+/// same folder by real path (a link and its target). A link retargeted to
+/// another folder is another home.
+pub(crate) fn same_home(left: &Path, right: &Path) -> bool {
+    left == right || crate::relay::config_dirs::real(left) == crate::relay::config_dirs::real(right)
 }
 
 impl CodexHomeIndex {
@@ -94,28 +101,21 @@ impl CodexHomeIndex {
     /// kept in; nothing when they are kept nowhere (tests).
     pub(crate) fn attach_to(&self, config: &LocalConfig) {
         if let Some(dir) = config.codex_homes.file().and_then(Path::parent) {
-            self.attach(dir.join(INDEX_FILE));
+            self.attach(dir.join(INDEX_FILE), &config.codex.home);
         }
     }
 
     /// Keeps the bindings to other homes in `file` from now on, first
     /// reading those it already keeps. Bindings learned in this process
-    /// win over saved ones. Attaching again changes nothing.
-    pub(crate) fn attach(&self, file: PathBuf) {
+    /// win over saved ones, and a saved binding to `default` (this core's
+    /// default home) is left out. Attaching again changes nothing.
+    pub(crate) fn attach(&self, file: PathBuf, default: &Path) {
         let mut state = self.lock();
         if state.file.is_some() {
             return;
         }
-        let saved: SavedIndex = std::fs::read(&file)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        for (thread, home) in saved.threads {
-            let thread = thread.to_ascii_lowercase();
-            if is_uuid(&thread) && home.is_absolute() {
-                state.homes.entry(thread).or_insert(HomeKey::Home(home));
-            }
-        }
+        state.default_home = Some(default.to_path_buf());
+        state.merge(read_saved(&file));
         state.file = Some(file);
     }
 
@@ -128,9 +128,57 @@ impl CodexHomeIndex {
     }
 
     pub(crate) fn record(&self, thread: &str, home: HomeKey) {
+        self.lock().insert(thread.to_ascii_lowercase(), home);
+    }
+
+    /// Records that discovery found `thread` in `home` alone, unless it
+    /// was proven in another home before, which only delivery's proof may
+    /// settle (it refuses: [`HOME_CHANGED`]). Checked and recorded in one
+    /// step, so a proof delivery records meanwhile is never overwritten.
+    /// True when `thread` is bound to `home`.
+    pub(crate) fn bind_found(&self, thread: &str, home: &Path) -> bool {
         let key = thread.to_ascii_lowercase();
         let mut state = self.lock();
-        let index = &mut state.homes;
+        match state.homes.get(&key) {
+            Some(HomeKey::Home(known)) if !same_home(known, home) => false,
+            Some(HomeKey::Home(_)) => {
+                state.retry_save();
+                true
+            }
+            _ => {
+                state.insert(key, HomeKey::Home(home.to_path_buf()));
+                true
+            }
+        }
+    }
+}
+
+/// The bindings `file` keeps, each entry read on its own: a malformed one
+/// is left out without losing the others.
+fn read_saved(file: &Path) -> Vec<(String, PathBuf)> {
+    let Some(saved) = std::fs::read(file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    else {
+        return Vec::new();
+    };
+    saved["threads"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(thread, home)| {
+            let thread = thread.to_ascii_lowercase();
+            let home = PathBuf::from(home.as_str()?);
+            (is_uuid(&thread) && home.is_absolute()).then_some((thread, home))
+        })
+        .collect()
+}
+
+impl IndexState {
+    /// Inserts a binding, writing the file when a binding to another home
+    /// changed (or an earlier write failed).
+    fn insert(&mut self, key: String, home: HomeKey) {
+        let index = &mut self.homes;
         if index.len() >= DEFAULT_ENTRIES && !index.contains_key(&key) {
             index.retain(|_, home| *home != HomeKey::Default);
             if home == HomeKey::Default && index.len() >= DEFAULT_ENTRIES {
@@ -139,45 +187,61 @@ impl CodexHomeIndex {
         }
         let other = matches!(home, HomeKey::Home(_));
         let before = index.insert(key, home.clone());
-        // Only a binding to another home is kept, and only when it changed.
         if (other || matches!(before, Some(HomeKey::Home(_)))) && before.as_ref() != Some(&home) {
-            state.save();
+            self.save();
+        } else {
+            self.retry_save();
         }
     }
 
-    /// Records that discovery found `thread` in `home` alone, unless it
-    /// was proven in another home before, which only delivery's proof may
-    /// settle (it refuses: [`HOME_CHANGED`]). True when recorded.
-    pub(crate) fn bind_found(&self, thread: &str, home: &Path) -> bool {
-        match self.get(thread) {
-            Some(HomeKey::Home(known)) if known != home => false,
-            Some(HomeKey::Home(_)) => true,
-            _ => {
-                self.record(thread, HomeKey::Home(home.to_path_buf()));
-                true
+    /// Saved bindings not known in this process, except any to the
+    /// default home.
+    fn merge(&mut self, saved: Vec<(String, PathBuf)>) {
+        for (thread, home) in saved {
+            if self
+                .default_home
+                .as_deref()
+                .is_some_and(|default| same_home(default, &home))
+            {
+                continue;
             }
+            self.homes.entry(thread).or_insert(HomeKey::Home(home));
         }
     }
-}
 
-impl IndexState {
-    /// Writes the bindings to other homes, privately; a failed write keeps
-    /// them in memory only.
-    fn save(&self) {
-        let Some(file) = &self.file else {
+    fn retry_save(&mut self) {
+        if self.dirty {
+            self.save();
+        }
+    }
+
+    /// Writes the bindings to other homes, privately, merged under the
+    /// file's lock with those another core saved meanwhile. A failed write
+    /// keeps them in memory and is tried again on the next binding.
+    fn save(&mut self) {
+        let Some(file) = self.file.clone() else {
             return;
         };
-        let saved = SavedIndex {
-            threads: self
+        let written = (|| -> std::io::Result<()> {
+            let _lock = crate::relay::config_dirs::FileLock::exclusive(
+                &crate::relay::config_dirs::lock_path(&file),
+            )?;
+            self.merge(read_saved(&file));
+            let threads: std::collections::BTreeMap<&String, &PathBuf> = self
                 .homes
                 .iter()
                 .filter_map(|(thread, home)| match home {
-                    HomeKey::Home(path) => Some((thread.clone(), path.clone())),
+                    HomeKey::Home(path) => Some((thread, path)),
                     HomeKey::Default => None,
                 })
-                .collect(),
-        };
-        if let Err(error) = crate::relay::config_dirs::write_private(file, &saved) {
+                .collect();
+            crate::relay::config_dirs::write_private(
+                &file,
+                &serde_json::json!({ "threads": threads }),
+            )
+        })();
+        self.dirty = written.is_err();
+        if let Err(error) = written {
             crate::relay::diagnostics::write(format_args!(
                 "codex homes: could not save which home each thread is in: {}",
                 error.kind()
@@ -280,7 +344,7 @@ impl<'a> HomeSet<'a> {
     pub(super) fn other(&self, home: &Path) -> Option<&CodexConfig> {
         self.others
             .iter()
-            .find(|(path, _)| path == home)
+            .find(|(path, _)| same_home(path, home))
             .map(|(_, config)| config)
     }
 
@@ -319,7 +383,7 @@ impl<'a> HomeSet<'a> {
             [_, _, ..] => HomeProof::Refused(IN_SEVERAL_HOMES.into()),
             [_] if !unreadable.is_empty() => HomeProof::Unavailable(HOMES_UNREADABLE.into()),
             [(HomeKey::Home(path), config)] => {
-                if matches!(&hint, Some(HomeKey::Home(home)) if home != path) {
+                if matches!(&hint, Some(HomeKey::Home(home)) if !same_home(home, path)) {
                     return HomeProof::Refused(HOME_CHANGED.into());
                 }
                 index.record(thread, HomeKey::Home(path.clone()));
@@ -333,7 +397,11 @@ impl<'a> HomeSet<'a> {
                 HomeProof::Default
             }
             [] => match hint {
-                Some(HomeKey::Home(home)) if unreadable.contains(&HomeKey::Home(home.clone())) => {
+                Some(HomeKey::Home(home))
+                    if unreadable
+                        .iter()
+                        .any(|key| matches!(key, HomeKey::Home(k) if same_home(k, &home))) =>
+                {
                     HomeProof::Unavailable(HOME_UNREADABLE.into())
                 }
                 Some(HomeKey::Home(_)) => HomeProof::Refused(LEFT_HOME.into()),
@@ -453,7 +521,24 @@ impl<'a> HomeSet<'a> {
 /// The other shared homes' threads as last listed, each with its home,
 /// kept while one of their catalogs cannot be read (`codex_sessions`).
 #[derive(Default)]
-pub(super) struct OtherHomeThreads(Vec<(PathBuf, DiscoveredSession)>);
+pub(super) struct OtherHomeThreads {
+    /// Bumped by every confirmed rename, so a read that began before one
+    /// cannot bring the old title back.
+    revision: u64,
+    rows: Vec<(PathBuf, DiscoveredSession)>,
+}
+
+impl OtherHomeThreads {
+    /// A confirmed native rename (`LocalSessions::set_codex_title`).
+    pub(super) fn renamed(&mut self, id: &str, title: &str) {
+        self.revision = self.revision.wrapping_add(1);
+        for (_, row) in &mut self.rows {
+            if row.target.id.eq_ignore_ascii_case(id) {
+                row.title = title.to_owned();
+            }
+        }
+    }
+}
 
 impl LocalSessions {
     /// One discovery pass over every shared Codex home
@@ -485,9 +570,13 @@ impl LocalSessions {
             self.codex_other_threads
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .0
+                .rows
                 .clear();
-            return default.map(|rows| self.listed_default(&homes, rows, &HashSet::new()));
+            // A default home turned off lists nothing, even while its
+            // catalog cannot be read.
+            return default
+                .or_else(|| (!homes.default_shared).then(Vec::new))
+                .map(|rows| self.listed_default(&homes, rows, &HashSet::new()));
         }
         // A default home that is not shared, or has no catalog at all (a
         // person who uses only `.codex-2`), lists nothing, rather than
@@ -495,11 +584,22 @@ impl LocalSessions {
         let default = default.or_else(|| {
             (!homes.default_shared || catalog_missing(homes.default) == Some(true)).then(Vec::new)
         });
+        let (revision, kept_ids): (u64, Vec<String>) = {
+            let kept = self
+                .codex_other_threads
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let ids = kept.rows.iter().map(|(_, row)| row.target.id.clone());
+            (kept.revision, ids.collect())
+        };
         let found = self.discover_other_homes(&homes);
+        // The kept rows are asked about too: a readable catalog's copy
+        // still drops one when this pass cannot list the other homes.
         let mut ids: Vec<&str> = default
             .iter()
             .flatten()
             .map(|row| row.target.id.as_str())
+            .chain(kept_ids.iter().map(String::as_str))
             .collect();
         if let Some(found) = &found {
             ids.extend(found.iter().map(|(_, row)| row.target.id.as_str()));
@@ -532,7 +632,7 @@ impl LocalSessions {
         let all_read = held.iter().all(|(_, held)| held.is_some());
         let others: Vec<(PathBuf, DiscoveredSession)> = match found {
             Some(found) if all_read => {
-                let listed: Vec<(PathBuf, DiscoveredSession)> = found
+                let mut listed: Vec<(PathBuf, DiscoveredSession)> = found
                     .into_iter()
                     .filter(|(home, row)| {
                         let id = &row.target.id;
@@ -549,10 +649,34 @@ impl LocalSessions {
                     .codex_other_threads
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
-                kept.0 = listed.clone();
+                if kept.revision != revision {
+                    // Renamed while this pass read: the confirmed title
+                    // stands until a later read sees it.
+                    for (_, row) in &mut listed {
+                        if let Some((_, known)) = kept
+                            .rows
+                            .iter()
+                            .find(|(_, known)| known.target == row.target)
+                        {
+                            row.title = known.title.clone();
+                        }
+                    }
+                }
+                kept.rows = listed.clone();
                 listed
             }
-            _ => self.retained_other_homes(&homes),
+            _ => {
+                // Positive evidence still counts: a thread a readable
+                // catalog shows in another counted home is not kept.
+                let mut kept = self.retained_other_homes(&homes);
+                kept.retain(|(home, row)| {
+                    !held.iter().any(|(key, held)| {
+                        !matches!(key, HomeKey::Home(k) if same_home(k, home))
+                            && held.as_ref().is_some_and(|h| h.contains(&row.target.id))
+                    })
+                });
+                kept
+            }
         };
         let default = default.map(|rows| self.listed_default(&homes, rows, &held_elsewhere))?;
         Some(
@@ -609,12 +733,14 @@ impl LocalSessions {
         self.codex_other_threads
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .0
+            .rows
             .iter()
             .filter(|(home, row)| {
                 homes.other(home).is_some()
-                    && self.codex_home_index.get(&row.target.id)
-                        == Some(HomeKey::Home(home.clone()))
+                    && matches!(
+                        self.codex_home_index.get(&row.target.id),
+                        Some(HomeKey::Home(bound)) if same_home(&bound, home)
+                    )
             })
             .map(|(home, row)| {
                 (
@@ -641,10 +767,12 @@ impl LocalSessions {
             let mut rows = codex::try_discover_other_home(config, &*self.scans, self.config.uid)?;
             for (mut session, proof) in self.codex_runtime_sessions_in(config) {
                 // Another home has no hook yet: its runtime-only chats are
-                // live only in a terminal that drains their queue.
-                session.live = proof
-                    .terminal_executable(&*self.table, self.config.uid, &config.home)
-                    .is_some();
+                // live only while their runtime drains the queue.
+                session.live = codex::processes::drains_queue(
+                    &*self.table,
+                    self.config.uid,
+                    proof.process_id(),
+                ) && proof.current(&*self.table, self.config.uid, &config.home);
                 if let Some(row) = rows.iter_mut().find(|row| row.target == session.target) {
                     row.live |= session.live;
                 } else {
@@ -676,10 +804,56 @@ impl LocalSessions {
         let homes = HomeSet::read(&self.config);
         let config = match homes.prove(&self.codex_home_index, proof.thread()) {
             HomeProof::Default if homes.default_shared => self.config.codex.clone(),
-            HomeProof::Home(_, config) => config,
+            // Another home is reached only through its queue: a runtime
+            // that does not drain it (a T3 app-server, say) cannot be sent
+            // to, so it is no candidate.
+            HomeProof::Home(_, config)
+                if codex::processes::drains_queue(
+                    &*self.table,
+                    self.config.uid,
+                    proof.process_id(),
+                ) =>
+            {
+                config
+            }
             _ => return None,
         };
         proof.in_home(&config.home).then_some(config)
+    }
+
+    /// Whether `thread` may be listed and admitted now: proven in the
+    /// default home while it is shared, or in one other shared home.
+    pub(super) fn codex_listable(&self, thread: &str) -> bool {
+        let homes = HomeSet::read(&self.config);
+        match homes.prove(&self.codex_home_index, thread) {
+            HomeProof::Default => homes.default_shared,
+            HomeProof::Home(..) => true,
+            HomeProof::Unavailable(_) | HomeProof::Refused(_) => false,
+        }
+    }
+
+    /// `sessions` without the Codex rows of a home not shared now, for the
+    /// published listing (`SessionDirectory::filter_presentation`), which
+    /// keeps a partition's last rows while its read fails.
+    pub(super) fn without_unshared_codex(
+        &self,
+        mut sessions: Vec<DiscoveredSession>,
+    ) -> Vec<DiscoveredSession> {
+        if !sessions
+            .iter()
+            .any(|row| row.target.kind == SessionKind::Codex)
+        {
+            return sessions;
+        }
+        let homes = HomeSet::read(&self.config);
+        sessions.retain(|row| {
+            row.target.kind != SessionKind::Codex
+                || match self.codex_home_index.get(&row.target.id) {
+                    Some(HomeKey::Home(home)) => homes.other(&home).is_some(),
+                    _ => homes.default_shared,
+                }
+        });
+        sessions
     }
 }
 

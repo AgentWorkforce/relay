@@ -239,7 +239,7 @@ impl SessionDirectory for LocalSessions {
     }
 
     fn filter_presentation(&self, sessions: Vec<DiscoveredSession>) -> Vec<DiscoveredSession> {
-        self.without_fleet_owned(sessions)
+        self.without_unshared_codex(self.without_fleet_owned(sessions))
     }
 
     fn find_session(&self, target: &Target) -> Option<DiscoveredSession> {
@@ -289,7 +289,11 @@ impl SessionDirectory for LocalSessions {
         candidate: &crate::relay::sessions::AutomaticCandidate,
     ) -> bool {
         let Some(proof) = candidate.runtime.as_ref() else {
-            return candidate.session.live;
+            // A Codex row's home may have been turned off since it was
+            // read: recheck its sharing before admitting it.
+            return candidate.session.live
+                && (candidate.session.target.kind != SessionKind::Codex
+                    || self.codex_listable(&candidate.session.target.id));
         };
         // Rechecked in the shared Codex home the chat is proven in now.
         let Some(home) = self.runtime_home(proof) else {

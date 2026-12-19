@@ -168,6 +168,10 @@ impl LocalSessions {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .renamed(session_id, &title);
+        self.codex_other_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .renamed(session_id, &title);
         Ok(title)
     }
 
@@ -357,7 +361,9 @@ impl LocalSessions {
     /// remembers a home known only from one's `CODEX_HOME`: it is listed in
     /// Settings, unshared until the person turns it on.
     fn codex_sessions(&self) -> Option<Vec<DiscoveredSession>> {
-        self.config.codex_homes.remember_running(&*self.scans);
+        self.config
+            .codex_homes
+            .remember_running(&*self.scans, &self.config.codex.home);
         let default = self.default_codex_sessions();
         self.codex_homes_sessions(default)
     }

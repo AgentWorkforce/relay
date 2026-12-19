@@ -156,6 +156,13 @@ pub fn shared_as_chosen(
         .map_or_else(|| origin_shared(spec, origin), |choice| choice.shared)
 }
 
+/// Whether the person's choices name `path`, by its own path or its real
+/// one.
+pub fn has_choice(folders: &BTreeMap<PathBuf, FolderChoice>, path: &Path) -> bool {
+    let real_path = real(path);
+    folders.contains_key(path) || folders.keys().any(|folder| real(folder) == real_path)
+}
+
 /// A recorded file with nothing beyond the folders.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recorded {
@@ -337,8 +344,10 @@ impl ConfigDirs {
             let real_path = real(&watched.path);
             let folders = recorded.folders_mut();
             folders.retain(|known, _| known != &watched.path && real(known) != real_path);
-            // Only a choice that differs from the origin's default is kept.
-            if shared != origin_shared(spec, watched.origin) {
+            // Off is always written down, so an older core that reads every
+            // missing choice as shared still sees it; on only where the
+            // origin's default is off.
+            if !shared || shared != origin_shared(spec, watched.origin) {
                 folders.insert(watched.path.clone(), FolderChoice { shared });
             }
             Ok(true)
@@ -639,13 +648,13 @@ pub(crate) fn file_stamp(file: &Path) -> Option<Stamp> {
 }
 
 /// An exclusive `flock` held until dropped (closing the file releases it).
-struct FileLock {
+pub(crate) struct FileLock {
     // Never read: holding the file open is what keeps the lock.
     _file: std::fs::File,
 }
 
 impl FileLock {
-    fn exclusive(path: &Path) -> std::io::Result<FileLock> {
+    pub(crate) fn exclusive(path: &Path) -> std::io::Result<FileLock> {
         let file = crate::platform::fs::lock_exclusive(path)?;
         Ok(FileLock { _file: file })
     }
