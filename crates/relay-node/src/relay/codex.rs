@@ -723,6 +723,33 @@ fn session(thread: CodexThread, live: bool, host: Option<String>) -> DiscoveredS
     }
 }
 
+/// Another shared Codex home's threads as sessions, as [`try_discover`]
+/// lists the desktop's own (`docs/design/codex-multiple-homes.md`,
+/// section 2): the 40 most recently updated, newest first, `None` when the
+/// home's database cannot be read. Its threads are reached only through the
+/// queue, so a thread is live only while a trusted Codex of this user that
+/// runs queued messages holds its writer lock under this home's
+/// `thread-writer-locks/` (`processes::queue_drained_in_home`). The app's
+/// window router, the shared app-server and the command watcher stay the
+/// default home's.
+pub fn try_discover_other_home(
+    config: &CodexConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+) -> Option<Vec<DiscoveredSession>> {
+    let threads = threads::read_recent(config, DISCOVERY_LIMIT)?;
+    let live = processes::queue_drained_in_home(table, uid, &config.home);
+    Some(
+        threads
+            .into_iter()
+            .map(|thread| {
+                let is_live = live.contains(&thread.id.to_lowercase());
+                session(thread, is_live, None)
+            })
+            .collect(),
+    )
+}
+
 /// One thread by id, outside the bounded discovery list, for a session
 /// that identified itself on the relay-send socket: archived, sub-agent and
 /// unknown threads are not found. `live` is true: the caller is running in

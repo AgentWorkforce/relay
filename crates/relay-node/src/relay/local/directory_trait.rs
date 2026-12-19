@@ -238,8 +238,12 @@ impl SessionDirectory for LocalSessions {
         self.refresh_fleet_ownership();
     }
 
+    fn presentation_hides(&self, target: &Target) -> bool {
+        self.codex_unshared(target)
+    }
+
     fn filter_presentation(&self, sessions: Vec<DiscoveredSession>) -> Vec<DiscoveredSession> {
-        self.without_fleet_owned(sessions)
+        self.without_unshared_codex(self.without_fleet_owned(sessions))
     }
 
     fn find_session(&self, target: &Target) -> Option<DiscoveredSession> {
@@ -289,12 +293,20 @@ impl SessionDirectory for LocalSessions {
         candidate: &crate::relay::sessions::AutomaticCandidate,
     ) -> bool {
         let Some(proof) = candidate.runtime.as_ref() else {
-            return candidate.session.live;
+            // A Codex row's home may have been turned off since it was
+            // read: recheck its sharing before admitting it.
+            return candidate.session.live
+                && (candidate.session.target.kind != SessionKind::Codex
+                    || self.codex_candidate_current(&candidate.session.target.id));
+        };
+        // Rechecked in the shared Codex home the chat is proven in now.
+        let Some(home) = self.runtime_home(proof) else {
+            return false;
         };
         candidate.session.target.kind == SessionKind::Codex
             && candidate.session.target.id == proof.thread()
-            && proof.current(&*self.table, self.config.uid, &self.config.codex.home)
-            && codex::threads::read_runtime_user(&self.config.codex, proof.thread(), || {
+            && proof.current(&*self.table, self.config.uid, &home.home)
+            && codex::threads::read_runtime_user(&home, proof.thread(), || {
                 proof.has_native_user_turn(&*self.table)
             })
             .is_some_and(|thread| {
@@ -682,33 +694,42 @@ impl LocalSessions {
                 live: true,
             })
     }
-    /// Current root user chats held by a runtime, independent of routing.
+    /// Current root user chats held by a runtime in every shared Codex
+    /// home, each kept only when the chat is proven in that home alone
+    /// (`runtime_home`). Independent of routing.
     pub(super) fn codex_runtime_sessions(
         &self,
     ) -> Vec<(DiscoveredSession, crate::relay::process::CodexRuntimeProof)> {
-        crate::relay::process::codex_runtime_proofs(
-            &*self.scans,
-            self.config.uid,
-            &self.config.codex.home,
-        )
-        .into_iter()
-        .filter_map(|proof| {
-            let thread =
-                codex::threads::read_runtime_user(&self.config.codex, proof.thread(), || {
+        self.listed_codex_configs()
+            .iter()
+            .flat_map(|config| self.codex_runtime_sessions_in(config))
+            .filter(|(_, proof)| self.runtime_home(proof).is_some())
+            .collect()
+    }
+
+    /// Current root user chats a runtime holds in the Codex home `config`.
+    pub(super) fn codex_runtime_sessions_in(
+        &self,
+        config: &CodexConfig,
+    ) -> Vec<(DiscoveredSession, crate::relay::process::CodexRuntimeProof)> {
+        crate::relay::process::codex_runtime_proofs(&*self.scans, self.config.uid, &config.home)
+            .into_iter()
+            .filter_map(|proof| {
+                let thread = codex::threads::read_runtime_user(config, proof.thread(), || {
                     proof.has_native_user_turn(&*self.scans)
                 })?;
-            let session = DiscoveredSession {
-                target: Target::new(SessionKind::Codex, proof.thread().to_string()),
-                title: thread.title,
-                directory: thread.directory,
-                updated_at_ms: thread.updated_at_ms,
-                host: None,
-                live: false,
-                holder: None,
-            };
-            Some((session, proof))
-        })
-        .collect()
+                let session = DiscoveredSession {
+                    target: Target::new(SessionKind::Codex, proof.thread().to_string()),
+                    title: thread.title,
+                    directory: thread.directory,
+                    updated_at_ms: thread.updated_at_ms,
+                    host: None,
+                    live: false,
+                    holder: None,
+                };
+                Some((session, proof))
+            })
+            .collect()
     }
 
     /// Apply directory and fleet policy before automatic registration.
