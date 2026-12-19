@@ -385,14 +385,18 @@ impl ConfigDirs {
     }
 
     /// Undoes this thread's own writes to the file since its [`Journal`]
-    /// began (a refused settings batch's), under the file's lock, against
-    /// the record as it is now, so another writer's change in the meantime
-    /// (the probe's, the other app's) is kept. Only what such a write
-    /// changed and no writer has changed since is undone, and never so
-    /// that a folder is shared again: an Off stays, whoever wrote it, since
-    /// a later Off from another writer cannot be told apart from it. The
-    /// running folders are left as they are. Nothing is undone without a
-    /// journal.
+    /// began (a refused settings batch's), newest first, under the file's
+    /// lock, against the record as it is now, so another writer's change in
+    /// the meantime (the probe's, the other app's) is kept. While no other
+    /// writer has written the file since a write (its revision is still
+    /// the one that write stamped), the added folders go back exactly as
+    /// that write read them, order included. Once another writer has, its
+    /// later removal of a folder cannot be told apart from this thread's,
+    /// so only what can share no more is undone: a folder this thread
+    /// added comes out, and none comes back. A choice goes back only while
+    /// it is still the one written, and never so that a folder is shared
+    /// again: an Off stays, whoever wrote it. The running folders are left
+    /// as they are. Nothing is undone without a journal.
     pub fn restore_folders<R: Record>(&self) -> Result<(), String> {
         let Some(file) = self.file.as_deref() else {
             return Ok(());
@@ -412,10 +416,17 @@ impl ConfigDirs {
             return Ok(());
         }
         self.locked_update(
-            |recorded: &mut R| {
+            |recorded: &mut R, revision| {
                 let mut changed = false;
+                // The revision each write found is the one the write before
+                // it stamped, and the file's now is the last one's, while
+                // no other writer came in between.
+                let mut next = revision;
+                let mut exact = true;
                 for write in written.iter().rev() {
-                    changed |= undo(recorded, write);
+                    exact &= next.as_deref() == Some(write.revision.as_str());
+                    changed |= undo(recorded, write, exact);
+                    next = write.found.clone();
                 }
                 Ok(changed)
             },
@@ -492,14 +503,16 @@ impl ConfigDirs {
         &self,
         change: impl FnOnce(&mut R) -> Result<bool, String>,
     ) -> Result<(), String> {
-        self.locked_update(change, true)
+        self.locked_update(|recorded: &mut R, _| change(recorded), true)
     }
 
-    /// [`Self::try_update`]; `noted` puts the write in this thread's
-    /// [`Journal`], when one is kept.
+    /// [`Self::try_update`], whose `change` is also given the revision the
+    /// file has (the one a journaled write stamped, if no other write came
+    /// since); `noted` puts the write in this thread's [`Journal`], when one
+    /// is kept, stamped with a new revision. Any other write leaves none.
     fn locked_update<R: Record>(
         &self,
-        change: impl FnOnce(&mut R) -> Result<bool, String>,
+        change: impl FnOnce(&mut R, Option<String>) -> Result<bool, String>,
         noted: bool,
     ) -> Result<(), String> {
         if let Some(refusal) = &self.refusal {
@@ -518,26 +531,41 @@ impl ConfigDirs {
         let _lock = FileLock::exclusive(&lock_path(file)).map_err(failed)?;
         // Discovery must not overwrite unreadable consent choices with the
         // permissive read-only fallback while recording a newly seen login.
-        let mut recorded: R = match std::fs::read(file) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
-                format!(
-                    "Could not decode {} at {}: {error}",
-                    self.spec.choices,
-                    file.display()
-                )
-            })?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => R::default(),
+        let (mut recorded, found): (R, _) = match std::fs::read(file) {
+            Ok(bytes) => (
+                serde_json::from_slice(&bytes).map_err(|error| {
+                    format!(
+                        "Could not decode {} at {}: {error}",
+                        self.spec.choices,
+                        file.display()
+                    )
+                })?,
+                serde_json::from_slice::<Revision>(&bytes)
+                    .ok()
+                    .and_then(|stamp| stamp.revision),
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (R::default(), None),
             Err(error) => return Err(failed(error)),
         };
         let journaled = noted && JOURNAL.with(|journal| journal.borrow().is_some());
         let before = journaled.then(|| folders_of(&recorded));
-        if !change(&mut recorded)? {
+        if !change(&mut recorded, found.clone())? {
             return Ok(());
         }
-        write_private(file, &recorded).map_err(failed)?;
-        if let Some(before) = before {
+        let Some(before) = before else {
+            return write_private(file, &recorded).map_err(failed);
+        };
+        let revision = new_revision();
+        let stamped = Revised {
+            recorded: &recorded,
+            revision: &revision,
+        };
+        write_private(file, &stamped).map_err(failed)?;
+        {
             let write = Written {
                 file: file.to_path_buf(),
+                found,
+                revision,
                 before,
                 after: folders_of(&recorded),
             };
@@ -622,11 +650,39 @@ fn folders_of<R: Record>(recorded: &R) -> Folders {
 }
 
 /// One write this thread made to a recorded file: the folders as read under
-/// the lock and as written.
+/// the lock and as written, and the file's revision then and as stamped.
 struct Written {
     file: PathBuf,
+    found: Option<String>,
+    revision: String,
     before: Folders,
     after: Folders,
+}
+
+/// The revision a journaled write stamps beside the record. Every other
+/// write, an older core's included, leaves none, so a put-back can tell
+/// whether another writer wrote the file since.
+#[derive(Deserialize)]
+struct Revision {
+    #[serde(default)]
+    revision: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Revised<'a, R: Serialize> {
+    #[serde(flatten)]
+    recorded: &'a R,
+    revision: &'a str,
+}
+
+/// A revision no other write has: this process, a count and the time.
+fn new_revision() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    format!("{}-{next}-{nanos}", std::process::id())
 }
 
 thread_local! {
@@ -654,22 +710,22 @@ impl Drop for Journal {
 }
 
 /// Undoes `write` in `recorded`, as it is now; true when that changed it.
-/// A folder the write added comes out and one it removed goes back where
-/// it was, unless another writer has already done so. A choice the write
-/// changed goes back only while it is still the one written, and never
-/// to one that may share more: an Off it wrote stays.
-fn undo<R: Record>(recorded: &mut R, write: &Written) -> bool {
+/// `exact` (no other writer wrote since) puts the added folders back as the
+/// write read them; otherwise only a folder the write added comes out. A
+/// choice the write changed goes back only while it is still the one
+/// written, and never to one that may share more: an Off it wrote stays.
+fn undo<R: Record>(recorded: &mut R, write: &Written, exact: bool) -> bool {
     let ((added_before, choices_before), (added_after, choices_after)) =
         (&write.before, &write.after);
     let added = recorded.added_mut();
-    let count = added.len();
-    added.retain(|path| added_before.contains(path) || !added_after.contains(path));
-    let mut changed = added.len() != count;
-    for (index, path) in added_before.iter().enumerate() {
-        if !added_after.contains(path) && !added.contains(path) {
-            added.insert(index.min(added.len()), path.clone());
-            changed = true;
-        }
+    let mut changed = false;
+    if exact {
+        changed = added != added_before;
+        added.clone_from(added_before);
+    } else {
+        let count = added.len();
+        added.retain(|path| added_before.contains(path) || !added_after.contains(path));
+        changed |= added.len() != count;
     }
     let folders = recorded.folders_mut();
     let paths: std::collections::BTreeSet<&PathBuf> =
