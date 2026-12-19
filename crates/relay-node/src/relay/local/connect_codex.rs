@@ -16,9 +16,11 @@ impl LocalInjector {
             SessionKind::Codex => match self.codex_route(target) {
                 CodexRoute::Default => self.codex.inject(&target.id, message_id, text),
                 CodexRoute::Fleet(router) => router.inject(&target.id, message_id, text),
-                // Another Codex home takes the queue route alone.
+                // Another Codex home takes the queue alone: Connect then only
+                // observes the queue and rollout, which cannot see a message
+                // held for a Conductor chat's Stop hook.
                 CodexRoute::Home(router, _) => {
-                    router.inject_queued(&target.id, message_id, text, &|| None, false)
+                    router.inject_queue_only(&target.id, message_id, text)
                 }
                 CodexRoute::Unavailable(reason) => InjectOutcome::Retry(reason),
                 CodexRoute::Refused(reason) => InjectOutcome::Refused(reason),

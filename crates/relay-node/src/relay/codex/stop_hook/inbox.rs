@@ -71,6 +71,11 @@ pub struct StopHookInbox {
     ready: AtomicBool,
     state: Mutex<State>,
     turns: TurnInbox,
+    /// The Codex home whose hook drains this inbox: `None` for the
+    /// desktop's default home. Every other shared home has an inbox of its
+    /// own (`super::homes::HomeHooks`), so a claim one home's hook takes
+    /// never settles a message for a thread in another.
+    home: Option<std::path::PathBuf>,
 }
 
 impl StopHookInbox {
@@ -209,6 +214,21 @@ impl StopHookInbox {
         }
     }
 
+    /// The inbox of another shared Codex home, `home`, whose running-turn
+    /// claims are kept by `turns`.
+    pub fn for_home(home: std::path::PathBuf, turns: TurnInbox) -> StopHookInbox {
+        StopHookInbox {
+            turns,
+            home: Some(home),
+            ..StopHookInbox::default()
+        }
+    }
+
+    /// The Codex home this inbox is for: `None` for the default home.
+    pub fn home(&self) -> Option<&std::path::Path> {
+        self.home.as_deref()
+    }
+
     /// Messages waiting for a running turn's hook (`turn_hook`).
     pub fn turns(&self) -> &TurnInbox {
         &self.turns
@@ -223,12 +243,11 @@ impl StopHookInbox {
     }
 
     /// Whether the hook is ready in one Codex home: `None` is the desktop's
-    /// default home, whose readiness is [`Self::is_ready`]. The hook is
-    /// installed only in the default home so far
-    /// (`docs/design/codex-multiple-homes.md`, phase 4), so another home's
-    /// threads are never held for a hook and take the queue route.
+    /// default home. Each inbox answers for its own home alone, so a router
+    /// handed another home's inbox never holds a message for a hook that
+    /// does not drain it.
     pub fn ready_for(&self, home: Option<&std::path::Path>) -> bool {
-        home.is_none() && self.is_ready()
+        self.home.as_deref() == home && self.is_ready()
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {

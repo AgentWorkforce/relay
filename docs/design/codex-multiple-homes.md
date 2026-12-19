@@ -1,6 +1,6 @@
 # Codex: several Codex homes on one computer
 
-**Status:** proposed. PR 1 (groundwork) in progress.
+**Status:** phases 1 (#2485) and 2 (#2486) landed; phase 3 (discovery) in progress.
 
 ## Goal
 
@@ -46,11 +46,31 @@ separate `CODEX_SQLITE_HOME` is skipped in v1. Each home's choice is kept in
 
 ## 2. Discovery
 
-`codex_sessions()` runs `codex::try_discover` once per shared home, each with
-its own discovery cache and loaded-thread set (an unreadable home keeps its
-last list). Runtime proofs stay per home (`lock_in_home`). A thread id found
-in two homes is listed in neither. Which home a thread is in lives in a shared
+`codex_sessions()` lists every shared home's threads; an unshared home,
+the default included, is never listed. The default home keeps
+`codex::try_discover` unchanged. Every other home reads its recent threads
+with `codex::try_discover_other_home`: its threads are reached only through
+the queue, so one is live only while a trusted Codex of this user that runs
+queued messages holds its writer lock under `<home>/thread-writer-locks/`.
+The app's window router, the shared app-server probe and the command watcher
+stay the default home's. Runtime proofs stay per home (`lock_in_home`), and
+automatic admission rechecks a runtime chat in the home it is proven in.
+
+Another home's thread is listed only when every counted catalog was read and
+only that home holds it unarchived; a thread id found in two homes is listed
+in neither, and the default home's copy is dropped when another readable
+home holds it. While another home's catalog cannot be read, the other homes'
+last rows are kept, none live. Which home a thread is in lives in a shared
 `CodexHomeIndex` (thread id → home), not in `Target` or `DiscoveredSession`.
+Discovery fills it on every pass (never overriding an earlier proof of a
+different home, which delivery refuses), and bindings to homes other than
+the default are kept in `codex-thread-homes.json` in the relay home, so a
+restart keeps observing, withdrawing from and refusing a thread in its own
+home. The file is a hint like the index: delivery proves membership again.
+
+Each discovery pass also records running homes (`remember_running`, at most
+every 30 s). A home known only from a running process is listed in Settings
+but stays unshared until the person turns it on.
 
 ## 3. Delivery
 
@@ -105,7 +125,9 @@ messages.
 
 - Shared by default (owner, 2026-12-18): a new Codex home's sessions go on
   the relay without a prompt, as Claude's siblings do; the per-home switch
-  turns one off.
+  turns one off. A home known only from a running process's `CODEX_HOME` is
+  the exception: that variable only nominates a home, so it stays unshared
+  until the person turns it on (phase 3).
 - Linux trust: a `codex` under the `packages/` or `bin/` of any watched home
   is trusted (owner, 2026-12-18), except a home known only from a running
   process's `CODEX_HOME`, which is that process's own claim.

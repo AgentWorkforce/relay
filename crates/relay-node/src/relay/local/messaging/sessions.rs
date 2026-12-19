@@ -68,11 +68,11 @@ impl CodexHarness {
             self.injector
                 .terminal_pointer(target, &payload.id, &payload.text, false)
         };
-        // Another Codex home has no hook yet (`StopHookInbox::ready_for`):
-        // its threads take the queue route alone.
+        // Another Codex home takes the hook route once Agent Relay's hook is
+        // ready there (`StopHookInbox::ready_for`), else the queue; its
+        // router never steers or interrupts a turn (`CodexRouter::for_home`).
         let (router, hooks) = match self.injector.codex_route(target) {
-            CodexRoute::Fleet(router) => (router, hooks),
-            CodexRoute::Home(router, _) => (router, false),
+            CodexRoute::Fleet(router) | CodexRoute::Home(router, _) => (router, hooks),
             CodexRoute::Unavailable(reason) => {
                 return InjectOutcome::Waiting(reason);
             }

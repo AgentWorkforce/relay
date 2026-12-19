@@ -193,6 +193,9 @@ pub struct LocalSessions {
     forced_repositories: std::sync::Mutex<Option<crate::relay::sessions::ForcedRepositories>>,
     /// Codex's threads as last read, kept while Codex holds its database.
     codex_threads: std::sync::Mutex<session_directory::CodexDiscoveryCache>,
+    /// The other shared Codex homes' threads as last read, kept while one
+    /// of their databases cannot be read (`codex_homes::discover_others`).
+    codex_other_threads: std::sync::Mutex<codex_homes::OtherHomeThreads>,
     /// The app-server's loaded threads as last read.
     codex_loaded: codex::LoadedThreads,
     /// Which shared Codex home each thread was last proven in, shared with
@@ -965,6 +968,9 @@ pub struct LocalInjector {
     /// A router for each other shared Codex home, built on first use.
     home_codex: Arc<Mutex<HashMap<PathBuf, HomeCodexRouter>>>,
     home_routes: HomeRoutes,
+    /// Each other shared home's hook inbox, which its router holds
+    /// (`codex::stop_hook::HomeHooks`); none without Agent Relay's hook.
+    home_hooks: Option<Arc<codex::stop_hook::HomeHooks>>,
     input_route_pins: Arc<Mutex<HashSet<(String, String)>>>,
     input_stores: Arc<
         Mutex<std::collections::VecDeque<((String, String), crate::relay::inject::InputStore)>>,
@@ -1247,7 +1253,9 @@ impl LocalInjector {
         codex: CodexRouter,
         serving: ServingPath,
     ) -> LocalInjector {
+        let home_index = CodexHomeIndex::for_config(&config);
         LocalInjector {
+            home_index,
             config: Arc::new(config),
             table,
             codex: Arc::new(codex),
@@ -1259,9 +1267,9 @@ impl LocalInjector {
                 )
             }),
             fleet_codex: Arc::new(Mutex::default()),
-            home_index: CodexHomeIndex::default(),
             home_codex: Arc::new(Mutex::default()),
             home_routes: codex_homes::system_home_routes(),
+            home_hooks: None,
             input_stores: Arc::new(Mutex::default()),
             input_route_pins: Arc::new(Mutex::default()),
             serving,
