@@ -180,13 +180,10 @@ impl CodexHomes {
         self.dirs.saved_folders::<Recorded>()
     }
 
-    /// Puts back what [`Self::saved_folders`] returned, under the lock.
-    pub fn restore_folders(
-        &self,
-        added: Vec<PathBuf>,
-        folders: std::collections::BTreeMap<PathBuf, FolderChoice>,
-    ) -> Result<(), String> {
-        self.dirs.restore_folders::<Recorded>(added, folders)
+    /// Undoes this thread's journaled writes, under the lock
+    /// ([`ConfigDirs::restore_folders`]).
+    pub fn restore_folders(&self) -> Result<(), String> {
+        self.dirs.restore_folders::<Recorded>()
     }
 
     /// Records the `CODEX_HOME` of each trusted running Codex of this user
@@ -489,11 +486,8 @@ impl crate::relay::agents::SettingsExtension for CodexHomeSettings {
         config_dirs::saved_state(SETTING, CHOICE_SETTING, self.homes.saved_folders())
     }
 
-    fn restore_saved(&self, saved: &Map<String, Value>) -> Result<(), String> {
-        match config_dirs::from_saved_state(saved, SETTING, CHOICE_SETTING) {
-            Some((added, folders)) => self.homes.restore_folders(added, folders),
-            None => Ok(()),
-        }
+    fn restore_saved(&self, _saved: &Map<String, Value>) -> Result<(), String> {
+        self.homes.restore_folders()
     }
 }
 
@@ -1059,8 +1053,8 @@ mod tests {
         assert!(settings.homes.recorded().added.is_empty());
     }
 
-    /// The saved state is the record itself: a home whose folder is gone
-    /// (so `get` does not list it) and an earlier choice come back whole.
+    /// A refused batch's own removal is undone from the record itself: a
+    /// home whose folder is gone (so `get` does not list it) comes back.
     #[test]
     fn the_saved_state_puts_back_hidden_homes_and_choices() {
         let temp = tempfile::tempdir().unwrap();
@@ -1075,6 +1069,7 @@ mod tests {
         assert_eq!(settings.set(SETTING, &paths), Some(Ok(())));
         std::fs::remove_dir(&gone).unwrap();
         let before = settings.saved();
+        let _journal = config_dirs::Journal::start();
         assert_eq!(settings.set(SETTING, &serde_json::json!([])), Some(Ok(())));
         assert_ne!(settings.saved(), before);
         settings.restore_saved(&before).unwrap();

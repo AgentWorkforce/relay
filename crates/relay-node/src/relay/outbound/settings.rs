@@ -130,6 +130,9 @@ fn apply(
     // What the extensions this batch touches keep on disk (the saved folder
     // lists and choices), which `settings.get` shows only in part.
     let saved_before = saved_states(core, changes);
+    // This batch's own writes to the folder files, which a refusal undoes
+    // (and only those: another process may write them meanwhile).
+    let _journal = crate::relay::config_dirs::Journal::start();
     let mut outcome = Ok(());
     for part in [&tools, &store] {
         if outcome.is_ok() && !part.is_empty() {
@@ -141,8 +144,9 @@ fn apply(
     }
     let mut unrestored = None;
     if outcome.is_err() {
-        // Saved state is put back from the record as it was, not rebuilt
-        // from what `settings.get` showed.
+        // Saved state is put back from the record as it is now, undoing
+        // only this batch's own writes and never sharing a folder again,
+        // not rebuilt from what `settings.get` showed.
         let mut failures = Vec::new();
         for (extension, saved) in &saved_before {
             if extension.saved() != *saved {
@@ -1832,11 +1836,54 @@ mod tests {
         std::sync::Arc<Core>,
         std::sync::Arc<crate::relay::codex_dirs::CodexHomeSettings>,
     ) {
+        let (homes, _) = codex_homes(temp);
+        (core_with(temp, vec![homes.clone()]), homes)
+    }
+
+    /// The Codex homes kept where the session socket's own check reads
+    /// them, and a second handle on the same file, as another process has.
+    fn codex_homes(
+        temp: &std::path::Path,
+    ) -> (
+        std::sync::Arc<crate::relay::codex_dirs::CodexHomeSettings>,
+        crate::relay::codex_dirs::CodexHomes,
+    ) {
         let env = |_: &str| None;
         let homes = std::sync::Arc::new(crate::relay::codex_dirs::CodexHomeSettings::from_env(
             &env, temp,
         ));
         std::fs::create_dir_all(&homes.default).unwrap();
+        let relay_home = crate::relay::workspace::relay_home(&env, temp);
+        let other = crate::relay::codex_dirs::CodexHomes::from_env(&env, temp, &relay_home);
+        (homes, other)
+    }
+
+    /// The Claude folders kept where the session socket's own check reads
+    /// them, and a second handle on the same file, as another process has.
+    fn claude_folders(
+        temp: &std::path::Path,
+    ) -> (
+        std::sync::Arc<crate::relay::claude_settings::ClaudeSettings>,
+        crate::relay::claude_dirs::ClaudeDirs,
+    ) {
+        let env = |_: &str| None;
+        let relay_home = crate::relay::workspace::relay_home(&env, temp);
+        let dirs = || crate::relay::claude_dirs::ClaudeDirs::from_env(&env, temp, &relay_home);
+        let claude = temp.join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        let settings = std::sync::Arc::new(crate::relay::claude_settings::ClaudeSettings {
+            user_settings: claude.join("settings.json"),
+            managed_settings: temp.join("managed-settings.json"),
+            dirs: dirs(),
+        });
+        (settings, dirs())
+    }
+
+    /// A core with these settings extensions.
+    fn core_with(
+        temp: &std::path::Path,
+        settings: Vec<std::sync::Arc<dyn crate::relay::agents::SettingsExtension>>,
+    ) -> std::sync::Arc<Core> {
         let config = crate::relay::daemon::Config {
             paths: crate::relay::paths::CorePaths::for_socket(temp.join("core.sock")).unwrap(),
             home: temp.into(),
@@ -1849,15 +1896,195 @@ mod tests {
             delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
         };
         let plugins = crate::relay::daemon::Plugins {
-            settings: vec![homes.clone()],
+            settings,
             ..crate::relay::daemon::Plugins::default()
         };
-        (Core::with_plugins(config, plugins).0, homes)
+        Core::with_plugins(config, plugins).0
     }
 
-    /// A refused batch puts the saved homes and choices back as saved: a
-    /// home whose folder is gone (not in `settings.get`) and a home the
-    /// batch unshared and removed come back with their earlier choice.
+    /// The setting that, set in a batch, has another process write the
+    /// folder file (`write`, on its own thread, so not as this batch) and
+    /// then refuses: the batch fails after its own writes and another
+    /// writer's.
+    const OTHER_WRITER: &str = "zz_other_writer";
+
+    struct OtherWriter(std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+    impl OtherWriter {
+        /// The writer as a settings extension.
+        fn extension(
+            write: impl FnOnce() + Send + 'static,
+        ) -> std::sync::Arc<dyn crate::relay::agents::SettingsExtension> {
+            std::sync::Arc::new(OtherWriter(std::sync::Mutex::new(Some(Box::new(write)))))
+        }
+    }
+
+    impl crate::relay::agents::SettingsExtension for OtherWriter {
+        fn get(&self) -> Map<String, Value> {
+            map(json!({OTHER_WRITER: false}))
+        }
+
+        fn set(&self, key: &str, _value: &Value) -> Option<Result<(), String>> {
+            (key == OTHER_WRITER).then(|| {
+                let write = self.0.lock().unwrap().take();
+                if let Some(write) = write {
+                    std::thread::spawn(write).join().unwrap();
+                }
+                Err("This batch fails.".to_string())
+            })
+        }
+    }
+
+    fn display(path: &std::path::Path) -> String {
+        path.display().to_string()
+    }
+
+    /// Another process unshares a home after the batch read the saved
+    /// state: the put-back of the refused batch leaves it unshared, and
+    /// still puts back the home the batch removed.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_a_codex_home_another_process_unshared() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (homes, other) = codex_homes(&root);
+        let (work, kept) = (root.join("work"), root.join("kept"));
+        for dir in [&work, &kept] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        homes
+            .homes
+            .set_added(&[display(&work), display(&kept)], &root)
+            .unwrap();
+        let default = homes.default.clone();
+        let unshare = work.clone();
+        let core = core_with(
+            &root,
+            vec![
+                homes.clone(),
+                OtherWriter::extension(move || {
+                    other
+                        .set_shared(&display(&unshare), false, &default)
+                        .unwrap();
+                }),
+            ],
+        );
+        let batch = map(json!({"codex_homes": [display(&work)], OTHER_WRITER: true}));
+        let (_, outcome, unrestored) = apply(&core, &batch, "agent").unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(unrestored, None);
+        let recorded = homes.homes.recorded();
+        assert!(!recorded.choice(&work).shared, "{recorded:?}");
+        assert_eq!(recorded.added, vec![work, kept]);
+    }
+
+    /// The same for a Claude folder.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_a_claude_folder_another_process_unshared() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (claude, other) = claude_folders(&root);
+        let (work, kept) = (root.join("work"), root.join("kept"));
+        for dir in [&work, &kept] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        claude
+            .dirs
+            .set_added(&[display(&work), display(&kept)], &root)
+            .unwrap();
+        let default = root.join(".claude");
+        let unshare = work.clone();
+        let core = core_with(
+            &root,
+            vec![
+                claude.clone(),
+                OtherWriter::extension(move || {
+                    other
+                        .set_shared(&display(&unshare), false, &default)
+                        .unwrap();
+                }),
+            ],
+        );
+        let batch = map(json!({"claude_config_dirs": [display(&work)], OTHER_WRITER: true}));
+        let (_, outcome, unrestored) = apply(&core, &batch, "agent").unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(unrestored, None);
+        let recorded = claude.dirs.recorded();
+        assert!(!recorded.choice(&work).shared, "{recorded:?}");
+        assert_eq!(recorded.added, vec![work, kept]);
+    }
+
+    /// Another process adds a home after the batch read the saved state:
+    /// the put-back of the refused batch keeps it, and the home the batch
+    /// itself unshared stays unshared.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_a_codex_home_another_process_added() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (homes, other) = codex_homes(&root);
+        let (work, new) = (root.join("work"), root.join("new"));
+        for dir in [&work, &new] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        homes.homes.set_added(&[display(&work)], &root).unwrap();
+        let home = root.clone();
+        let both = [display(&work), display(&new)];
+        let core = core_with(
+            &root,
+            vec![
+                homes.clone(),
+                OtherWriter::extension(move || other.set_added(&both, &home).unwrap()),
+            ],
+        );
+        let batch = map(json!({
+            "codex_home": {"path": display(&work), "shared": false},
+            OTHER_WRITER: true,
+        }));
+        let (changed, outcome, _) = apply(&core, &batch, "agent").unwrap();
+        assert!(outcome.is_err());
+        let recorded = homes.homes.recorded();
+        assert_eq!(recorded.added, vec![work.clone(), new]);
+        assert!(!recorded.choice(&work).shared, "{recorded:?}");
+        assert!(
+            changed.iter().any(|change| change.key == "codex_home"),
+            "{changed:?}"
+        );
+    }
+
+    /// The same for a Claude folder.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_a_claude_folder_another_process_added() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (claude, other) = claude_folders(&root);
+        let (work, new) = (root.join("work"), root.join("new"));
+        for dir in [&work, &new] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        claude.dirs.set_added(&[display(&work)], &root).unwrap();
+        let home = root.clone();
+        let both = [display(&work), display(&new)];
+        let core = core_with(
+            &root,
+            vec![
+                claude.clone(),
+                OtherWriter::extension(move || other.set_added(&both, &home).unwrap()),
+            ],
+        );
+        let batch = map(json!({
+            "claude_config_dir": {"path": display(&work), "shared": false},
+            OTHER_WRITER: true,
+        }));
+        let (_, outcome, _) = apply(&core, &batch, "agent").unwrap();
+        assert!(outcome.is_err());
+        let recorded = claude.dirs.recorded();
+        assert_eq!(recorded.added, vec![work.clone(), new]);
+        assert!(!recorded.choice(&work).shared, "{recorded:?}");
+    }
+
+    /// A refused batch puts back the homes it removed: a home whose folder
+    /// is gone (not in `settings.get`) and a home the batch unshared and
+    /// removed come back, the second still unshared, since a put-back never
+    /// shares a folder again; that choice is named as staying changed.
     #[tokio::test]
     async fn a_refused_batch_puts_back_the_saved_codex_homes() {
         let temp = tempfile::tempdir().unwrap();
@@ -1880,8 +2107,21 @@ mod tests {
         let (changed, outcome, unrestored) = apply(&core, &batch, "agent").unwrap();
         assert!(outcome.is_err());
         assert_eq!(unrestored, None);
-        assert_eq!(homes.homes.recorded(), saved);
-        assert!(changed.is_empty(), "{changed:?}");
+        let recorded = homes.homes.recorded();
+        assert_eq!(recorded.added, saved.added);
+        assert_eq!(
+            recorded.folders,
+            std::collections::BTreeMap::from([(
+                kept.clone(),
+                crate::relay::config_dirs::FolderChoice { shared: false }
+            )])
+        );
+        let keys: Vec<&str> = changed.iter().map(|change| change.key.as_str()).collect();
+        // Both name the home's choice; neither names a home put back.
+        assert_eq!(keys, ["codex_home", "codex_homes"], "{changed:?}");
+        assert!(changed
+            .iter()
+            .all(|change| change.to.contains(&path(&kept))));
     }
 
     /// A change only the saved record shows (dropping a home whose folder
