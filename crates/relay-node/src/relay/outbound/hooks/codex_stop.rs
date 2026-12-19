@@ -547,9 +547,10 @@ impl Outbound {
     }
 
     /// Whether `thread` is proven in the home whose inbox a hook call chose.
-    /// At SessionStart (`starting`), a thread no catalog holds yet (a new
-    /// session) is allowed in any home it names; one proven in another
-    /// home, or one that cannot be proven, is not.
+    /// At SessionStart (`starting`), a thread no catalog holds yet and no
+    /// home ever proved (`codex_hook_thread_is_new`: a new session) is
+    /// allowed in any home it names; a thread in the default home's catalog,
+    /// one proven in another home, or one that cannot be proven, is not.
     async fn codex_hook_home_allows(
         &self,
         inbox: &crate::relay::codex::stop_hook::StopHookInbox,
@@ -558,16 +559,23 @@ impl Outbound {
     ) -> bool {
         let directory = self.core.plugins.sessions.clone();
         let thread = thread.to_string();
-        let proven = tokio::task::spawn_blocking(move || directory.codex_hook_home(&thread))
-            .await
-            .ok()
-            .flatten();
-        match (proven, inbox.home()) {
-            (Some(proven), home) if proven.as_deref() == home => true,
+        let named = inbox.home().is_some();
+        let proven = tokio::task::spawn_blocking(move || {
+            let proven = directory.codex_hook_home(&thread);
             // The default home is also where a thread no catalog holds yet
             // is proven: only a new session may name another home then.
-            (Some(None), Some(_)) => starting,
-            _ => false,
+            let new = starting
+                && named
+                && proven == Some(None)
+                && directory.codex_hook_thread_is_new(&thread);
+            (proven, new)
+        })
+        .await
+        .ok();
+        match (proven, inbox.home()) {
+            (Some((Some(proven), _)), home) if proven.as_deref() == home => true,
+            (Some((_, new)), _) => new,
+            (None, _) => false,
         }
     }
 

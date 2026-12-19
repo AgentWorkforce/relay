@@ -27,6 +27,8 @@ use std::{
 const DEFAULT_THREAD: &str = "550e8400-e29b-41d4-a716-446655440000";
 /// A thread in `~/.codex-2`.
 const HOME_THREAD: &str = "550e8400-e29b-41d4-a716-446655440002";
+/// A session so new no catalog holds it yet.
+const NEW_THREAD: &str = "550e8400-e29b-41d4-a716-446655440009";
 const PID: i32 = 42;
 const TURN: &str = "fixture-turn";
 
@@ -43,10 +45,13 @@ impl SessionDirectory for Sessions {
     }
     fn codex_hook_home(&self, thread: &str) -> Option<Option<PathBuf>> {
         match thread {
-            DEFAULT_THREAD => Some(None),
+            DEFAULT_THREAD | NEW_THREAD => Some(None),
             HOME_THREAD => Some(Some(self.second.clone())),
             _ => None,
         }
+    }
+    fn codex_hook_thread_is_new(&self, thread: &str) -> bool {
+        thread == NEW_THREAD
     }
 }
 
@@ -288,4 +293,26 @@ async fn early_hook_events_are_refused_from_another_homes_thread() {
         .codex_stop_hook(PID, uid, &event(HOME_THREAD, Some(&f.second), "PreToolUse"))
         .await
         .is_ok());
+}
+
+#[tokio::test]
+async fn only_a_new_session_may_name_another_home_at_session_start() {
+    let f = fixture();
+    let allows = |thread: &'static str, inbox: Arc<StopHookInbox>, starting: bool| {
+        let outbound = &f.outbound;
+        async move {
+            outbound
+                .codex_hook_home_allows(&inbox, thread, starting)
+                .await
+        }
+    };
+    // A thread in the default home's catalog never names another home.
+    assert!(!allows(DEFAULT_THREAD, f.other.clone(), true).await);
+    assert!(allows(DEFAULT_THREAD, f.default.clone(), true).await);
+    // A session no catalog holds yet may, at SessionStart alone.
+    assert!(allows(NEW_THREAD, f.other.clone(), true).await);
+    assert!(!allows(NEW_THREAD, f.other.clone(), false).await);
+    // A thread proven in `~/.codex-2` only there.
+    assert!(allows(HOME_THREAD, f.other.clone(), true).await);
+    assert!(!allows(HOME_THREAD, f.default.clone(), true).await);
 }

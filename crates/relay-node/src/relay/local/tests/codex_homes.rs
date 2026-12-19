@@ -845,6 +845,12 @@ fn the_hook_home_is_the_one_the_thread_is_proven_in() {
     let sessions = LocalSessions::new(config.clone(), world.table.clone());
     assert_eq!(sessions.codex_hook_home(OTHER_THREAD), Some(None));
     assert_eq!(sessions.codex_hook_home(THREAD), Some(Some(second.clone())));
+    // Only a session no catalog holds is new; the default's own is not.
+    let new = "550e8400-e29b-41d4-a716-4466554400ff";
+    assert_eq!(sessions.codex_hook_home(new), Some(None));
+    assert!(sessions.codex_hook_thread_is_new(new));
+    assert!(!sessions.codex_hook_thread_is_new(OTHER_THREAD));
+    assert!(!sessions.codex_hook_thread_is_new(THREAD));
     // Unshared: no home's, the default's neither.
     config
         .codex_homes

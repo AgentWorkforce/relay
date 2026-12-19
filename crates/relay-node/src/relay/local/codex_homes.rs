@@ -411,6 +411,19 @@ impl LocalSessions {
         }
     }
 
+    /// Whether no home, the default included, has ever proved `thread` or
+    /// holds it in a readable catalog now (`SessionDirectory::
+    /// codex_hook_thread_is_new`).
+    pub(super) fn codex_thread_is_new(&self, thread: &str) -> bool {
+        if self.codex_home_index.get(thread).is_some() {
+            return false;
+        }
+        let set = HomeSet::read(&self.config);
+        std::iter::once(set.default)
+            .chain(set.others.iter().map(|(_, config)| config))
+            .all(|config| holds(config, thread) == Some(false))
+    }
+
     /// Whether `thread` is proven in the default home (or there is no other).
     pub(super) fn codex_in_default_home(&self, thread: &str) -> bool {
         HomeSet::read(&self.config).prove(&self.codex_home_index, thread) == HomeProof::Default

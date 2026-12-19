@@ -424,6 +424,14 @@ pub trait SessionDirectory: Send + Sync + 'static {
         Some(None)
     }
 
+    /// Whether no Codex home's catalog holds `thread` yet, and none ever
+    /// proved it (a session so new its rollout is not indexed): only then
+    /// may its SessionStart name a home before the home is proven. Every
+    /// catalog must be readable. May block.
+    fn codex_hook_thread_is_new(&self, _thread: &str) -> bool {
+        false
+    }
+
     /// Registry files of running sessions that cannot be parsed, so those
     /// sessions are invisible until the file is readable again. May block.
     fn unreadable_session_files(&self) -> Vec<UnreadableSessionFile> {
