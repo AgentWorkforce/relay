@@ -559,6 +559,7 @@ fn dead_receiver_waits_before_write_and_malformed_postwrite_receipt_is_in_doubt(
         outcome(w.outcome(&input, Some(&|| true))),
         InjectOutcome::InDoubt(_)
     ));
+    w.wait_for_frame();
     fs::write_atomic(
         &w.descriptor.receipts.join(format!("{}.json", input.uuid)),
         b"{bad",
