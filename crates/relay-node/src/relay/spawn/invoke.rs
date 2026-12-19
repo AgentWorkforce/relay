@@ -269,9 +269,9 @@ impl Core {
             return Err(self.harness_unavailable(link, request.harness, reason));
         }
         // Before a place is taken: a login its owner does not share is
-        // refused with nothing started. Off the async workers and bounded,
-        // as the working folder's check is: a folder on a volume that
-        // stalls must not hold the node.
+        // refused with nothing started. Off the async workers and bounded
+        // (`account::Lookups`), as the working folder's check is: a folder
+        // on a volume that stalls must not hold the node or pile up threads.
         let account = match &request.account {
             None => None,
             Some(requested) => {
@@ -280,20 +280,21 @@ impl Core {
                     request.harness,
                     requested.clone(),
                 );
-                let checking = "spawn_failed: could not check the chosen account";
-                let resolved = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    tokio::task::spawn_blocking(move || {
+                let key = format!("{}\0{}", harness.label(), requested.to_string_lossy());
+                let resolved = super::account::Lookups::shared()
+                    .run(key, super::account::LOOKUP_TIMEOUT, move || {
                         super::account::resolve(
                             harness.label(),
                             spawner.accounts(harness),
                             &requested,
+                            crate::relay::paths::home().ok().as_deref(),
                         )
-                    }),
-                )
-                .await
-                .map_err(|_| "spawn_failed: checking the chosen account timed out. Check that its folder is available, then retry.")?
-                .map_err(|_| checking)??;
+                    })
+                    .await
+                    .map_err(|error| match error {
+                        None => "spawn_failed: checking the chosen account timed out. Check that its folder is available, then retry.",
+                        Some(_) => "spawn_failed: could not check the chosen account",
+                    })??;
                 Some(resolved.path)
             }
         };

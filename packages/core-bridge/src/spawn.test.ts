@@ -218,19 +218,31 @@ describe('spawn helpers', () => {
     expect(calls).toEqual([]);
   });
 
-  it('send a chosen account last, and refuse a relative one locally', async () => {
+  it('send a chosen account last, by name or absolute path, and refuse anything else locally', async () => {
     const { client, calls } = fakeClient();
-    await invalidParams(spawnInvoke(client, { ...invoke, account: '.claude-work' }));
+    for (const account of [
+      'work/.claude-work',
+      '../.claude-work',
+      '..',
+      '.',
+      'a\\b',
+      'C:.claude',
+      '.claude\0',
+    ]) {
+      await invalidParams(spawnInvoke(client, { ...invoke, account }));
+    }
     await invalidParams(spawnInvoke(client, { ...invoke, account: '/home/\0me/.claude-2' }));
     expect(calls).toEqual([]);
-    await spawnInvoke(client, { ...invoke, account: '/home/me/.claude-work' });
-    expect(calls[0].params).toMatchObject({ account: '/home/me/.claude-work' });
+    await spawnInvoke(client, { ...invoke, account: '.claude-work' });
+    expect(calls[0].params).toMatchObject({ account: '.claude-work' });
     expect(Object.keys(calls[0].params as object).at(-1)).toBe('account');
+    await spawnInvoke(client, { ...invoke, account: '/home/me/.claude-work' });
+    expect(calls[1].params).toMatchObject({ account: '/home/me/.claude-work' });
     // Empty is the default login: sent as no account at all.
     await spawnInvoke(client, { ...invoke, account: '' });
-    expect(calls[1].params).not.toHaveProperty('account');
-    await spawnInvoke(client, { ...invoke, account: null as unknown as string });
     expect(calls[2].params).not.toHaveProperty('account');
+    await spawnInvoke(client, { ...invoke, account: null as unknown as string });
+    expect(calls[3].params).not.toHaveProperty('account');
   });
 
   it('refuse empty or oversized tasks without echoing them', async () => {

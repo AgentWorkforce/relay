@@ -232,22 +232,24 @@ impl CodexAdapter {
         };
     }
 
-    /// What `app-server proxy` runs: the live app-server's binary when one
-    /// is up, else the managed package, else a running Codex, else `cli`.
-    /// For another home, the package its daemon was started with comes
-    /// first (its own, else the default home's): a running app-server may
-    /// be another home's, of another version.
+    /// The home a Codex process without `CODEX_HOME` runs in: `~/.codex`.
+    fn implicit_home(&self) -> PathBuf {
+        crate::relay::paths::home()
+            .map(|home| home.join(".codex"))
+            .unwrap_or_else(|_| self.codex.home.clone())
+    }
+
+    /// What `app-server proxy` runs for `config`'s home: the binary of the
+    /// daemon running in that home, else the package its daemon is started
+    /// with (its own, else the default home's), else a running Codex, else
+    /// `cli`. Any home, the default included: an app-server running in
+    /// another home may be another version.
     fn proxy_executable(&self, cli: &Path, config: &CodexConfig) -> PathBuf {
-        if !same_codex_home(&config.home, &self.codex.home) {
-            if let Some(package) = managed_daemon_executable(&config.home)
-                .or_else(|| managed_daemon_executable(&self.codex.home))
-            {
-                return package;
-            }
-        }
-        processes::running_app_server_executable(self.table.as_ref(), self.uid)
+        let table = self.table.as_ref();
+        processes::running_app_server_in(table, self.uid, &config.home, &self.implicit_home())
+            .or_else(|| managed_daemon_executable(&config.home))
             .or_else(|| managed_daemon_executable(&self.codex.home))
-            .or_else(|| processes::running_executable(self.table.as_ref(), self.uid))
+            .or_else(|| processes::running_executable(table, self.uid))
             .unwrap_or_else(|| cli.to_path_buf())
     }
 
@@ -471,6 +473,18 @@ impl SpawnFacet for CodexAdapter {
                 return Err(LaunchError::Unavailable(CODEX_NO_DAEMON.into()));
             }
             let account = launch.account.is_some();
+            // A daemon already up there keeps the environment it started
+            // with: one signed in by an API key would run the thread on it.
+            if account {
+                if let Some(problem) = processes::app_server_login_problem(
+                    self.table.as_ref(),
+                    self.uid,
+                    &config.home,
+                    &self.implicit_home(),
+                ) {
+                    return Err(LaunchError::Failed(problem));
+                }
+            }
             self.start_daemon_in(&cli, &config, account);
             let (home, sqlite_home) = (&config.home, &config.sqlite_home);
             let executable = self.proxy_executable(&cli, &config);

@@ -5616,9 +5616,11 @@ public struct SpawnControlAccount: Codable, Equatable, Hashable, Sendable {
     public let `default`: Bool
     /// The harness it is a login of (`claude`, `codex`).
     public let harness: String
-    /// What a picker shows: the folder's own name (`.claude-work`).
+    /// What a picker shows: the same bare name.
     public let label: String
-    /// The folder, absolute: the value of `SpawnInvokeParams::account`.
+    /// The folder's bare name under the node's home (`.claude-work`,
+    /// `.claude` for the default), never a path with the home in it: the
+    /// value of `SpawnInvokeParams::account`.
     public let path: String
 
     public init(`default`: Bool, harness: String, label: String, path: String) {
@@ -5874,7 +5876,9 @@ public struct SpawnInvocationParams: Codable, Equatable, Hashable, Sendable {
 
 public struct SpawnInvokeParams: Codable, Equatable, Hashable, Sendable {
     /// The login the agent runs under: one of the target's `accounts` for
-    /// this harness, by its absolute `path`. Omitted, the harness's default
+    /// this harness, by its `path` (a bare folder name under the node's
+    /// home, such as `.claude-work`), or an absolute folder path from a
+    /// local caller. Anything else is refused. Omitted, the harness's default
     /// login, as before. The node refuses a folder its owner has not shared
     /// (`spawn_account_refused`); the target must list it, so an older node
     /// that would ignore it is never asked.

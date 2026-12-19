@@ -405,8 +405,9 @@ fn target(value: &Value) -> Result<SpawnControlTarget, RpcError> {
 const MAX_ACCOUNT_TEXT: usize = 4096;
 
 /// The logins each `spawn:<harness>` capability lists in
-/// `metadata.configured.accounts`. Read leniently: an entry that is not an
-/// absolute folder with a label is left out, never the whole target.
+/// `metadata.configured.accounts`. Read leniently: an entry that is not a
+/// bare folder name (`.claude-work`, never a path) with a label is left
+/// out, never the whole target.
 fn advertised_accounts(value: &Value) -> Vec<SpawnControlAccount> {
     let Some(capabilities) = value["capabilities"].as_array() else {
         return Vec::new();
@@ -425,14 +426,12 @@ fn advertised_accounts(value: &Value) -> Vec<SpawnControlAccount> {
                 let valid = |text: &str| {
                     !text.is_empty() && text.len() <= MAX_ACCOUNT_TEXT && !text.contains('\0')
                 };
-                (valid(path) && valid(label) && std::path::Path::new(path).is_absolute()).then(
-                    || SpawnControlAccount {
-                        harness: harness.name().to_string(),
-                        path: path.to_string(),
-                        label: label.to_string(),
-                        default: account["default"] == true,
-                    },
-                )
+                (valid(label) && super::account::bare_name(path)).then(|| SpawnControlAccount {
+                    harness: harness.name().to_string(),
+                    path: path.to_string(),
+                    label: label.to_string(),
+                    default: account["default"] == true,
+                })
             }))
         })
         .flatten()
@@ -463,14 +462,17 @@ fn own_accounts(core: &Core, capabilities: &[String]) -> Vec<SpawnControlAccount
                 .and_then(crate::relay::harness::HarnessId::from_name)
         })
         .flat_map(|harness| {
-            super::account::usable(core.plugins.spawner.accounts(harness).unwrap_or_default())
-                .into_iter()
-                .map(move |account| SpawnControlAccount {
-                    harness: harness.name().to_string(),
-                    path: account.path.to_string_lossy().into_owned(),
-                    label: account.label,
-                    default: account.default,
-                })
+            super::account::usable(
+                core.plugins.spawner.accounts(harness).unwrap_or_default(),
+                crate::relay::paths::home().ok().as_deref(),
+            )
+            .into_iter()
+            .map(move |account| SpawnControlAccount {
+                harness: harness.name().to_string(),
+                path: account.path.to_string_lossy().into_owned(),
+                label: account.label,
+                default: account.default,
+            })
         })
         .collect()
 }
@@ -618,7 +620,7 @@ async fn invoke(
         params.account = None;
     }
     if let Some(account) = &params.account {
-        if account.contains('\0') || !std::path::Path::new(account).is_absolute() {
+        if !super::account::valid_request(account) {
             return Err(invalid());
         }
     }

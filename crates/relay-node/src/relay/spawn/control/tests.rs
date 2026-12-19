@@ -93,48 +93,42 @@ fn target_projection_drops_delivery_credentials_and_fails_closed_on_bad_counts()
         .contains("do-not-return"));
 }
 
-/// `path` made absolute on this platform (a drive on Windows).
-fn abs(path: &str) -> String {
-    if cfg!(windows) {
-        format!("C:{path}")
-    } else {
-        path.into()
-    }
-}
-
 #[test]
-fn a_target_lists_the_logins_each_spawn_capability_advertises() {
+fn a_target_lists_the_logins_each_spawn_capability_advertises_by_name() {
     let data = json!({"id":"node_1","name":"test-desktop","live":true,"handlers_live":true,
     "active_agents":0,"reserved_agents":0,"max_agents":4,
     "capabilities":[
         {"name":"spawn:claude","metadata":{"configured":{"accounts":[
-            {"path": abs("/Users/me/.claude"),"label":".claude","default":true},
-            {"path": abs("/Users/me/.claude-work"),"label":".claude-work","default":false},
+            {"path":".claude","label":".claude","default":true},
+            {"path":".claude-work","label":".claude-work","default":false},
             {"path":"relative/.claude-x","label":"relative"},
-            {"path": abs("/Users/me/.claude-nolabel")},
+            {"path":"/Users/me/.claude-abs","label":".claude-abs"},
+            {"path":"..","label":"up"},
+            {"path":".claude-nolabel"},
             "not-an-object"
         ]}}},
         {"name":"spawn:codex","metadata":{"configured":{"accounts":[
-            {"path": abs("/Users/me/.codex-2"),"label":".codex-2"}
+            {"path":".codex-2","label":".codex-2"}
         ]}}},
         {"name":"release","metadata":{"configured":{"accounts":[
-            {"path": abs("/Users/me/.never"),"label":"never"}
+            {"path":".never","label":"never"}
         ]}}},
         "spawn:grok"
     ]});
     let listed = target(&data).unwrap();
-    let account = |harness: &str, path: &str, label: &str, default: bool| SpawnControlAccount {
+    let account = |harness: &str, path: &str, default: bool| SpawnControlAccount {
         harness: harness.into(),
-        path: abs(path),
-        label: label.into(),
+        path: path.into(),
+        label: path.into(),
         default,
     };
+    // Only bare names: a path, which would carry a home folder, is not read.
     assert_eq!(
         listed.accounts,
         [
-            account("claude", "/Users/me/.claude", ".claude", true),
-            account("claude", "/Users/me/.claude-work", ".claude-work", false),
-            account("codex", "/Users/me/.codex-2", ".codex-2", false),
+            account("claude", ".claude", true),
+            account("claude", ".claude-work", false),
+            account("codex", ".codex-2", false),
         ]
     );
     // An older node lists none, and its target still reads.
@@ -146,7 +140,7 @@ fn a_target_lists_the_logins_each_spawn_capability_advertises() {
 #[test]
 fn an_account_refusal_crosses_the_bridge_as_its_code() {
     let data = json!({"id":"i1","status":"failed",
-        "error":"spawn_account_refused: /Users/me/.claude-x is not a Claude login folder Agent Relay watches on this computer"});
+        "error":"spawn_account_refused: .claude-x is not a Claude login folder Agent Relay watches on this computer"});
     assert_eq!(
         receipt(&data).unwrap().error_code.as_deref(),
         Some("spawn_account_refused")
@@ -163,10 +157,12 @@ fn spawn_invoke_params_take_an_optional_account() {
         .unwrap()
         .get("account")
         .is_none());
-    let mut chosen = base;
-    chosen["account"] = json!("/Users/me/.claude-work");
-    let chosen: SpawnInvokeParams = serde_json::from_value(chosen).unwrap();
-    assert_eq!(chosen.account.as_deref(), Some("/Users/me/.claude-work"));
+    for name in [".claude-work", "/Users/me/.claude-work"] {
+        let mut chosen = base.clone();
+        chosen["account"] = json!(name);
+        let chosen: SpawnInvokeParams = serde_json::from_value(chosen).unwrap();
+        assert_eq!(chosen.account.as_deref(), Some(name));
+    }
 }
 
 #[test]

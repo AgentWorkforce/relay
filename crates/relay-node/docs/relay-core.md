@@ -1291,19 +1291,25 @@ One login lives in one config folder: Claude Code's `CLAUDE_CONFIG_DIR`
 A spawn may run under one of the shared folders' logins.
 
 Wire: the spawn's `input.account` (Relaycast's `action.invoke`, and the bridge's
-`spawn.invoke` param) is the folder's absolute path, as the listing shows it.
-Absent, `null` or empty is the harness's default login, a spawn as before. A
-relative path, a non-string, or `account` with `fork_from` is
-`spawn_invalid_input`; a fork resumes its source's transcript, which is in its
-source's own login.
+`spawn.invoke` param) is the folder's bare name under the home folder, as the
+listing shows it (`.claude-work`, `.codex-2`, `.claude` for the default); the
+node reads it against its own home. A local caller may give an absolute path
+instead. Absent, `null` or empty is the harness's default login, a spawn as
+before. Anything else (a path with a separator, `.` or `..`, a drive, a NUL,
+a non-string) or `account` with `fork_from` is `spawn_invalid_input`; a fork
+resumes its source's transcript, which is in its source's own login.
 
 Listing: each `spawn:<harness>` capability that offers a choice carries
 `metadata.configured.accounts`, `[{"path","label","default"}]`: the folders the
-owner shares, the default first, labelled by folder name (never an email
-address). The node advertises `relay:spawn-account:v1`; an older node ignores
-`account` and would spawn under its default login, so a caller must find that
-marker (or the folder in the listing) before naming one. `spawn.targets`
-flattens the lists into `accounts`, `[{"harness","path","label","default"}]`.
+owner shares, the default first. Both `path` and `label` are the folder's bare
+name under the home folder, never a path with the user's home in it (nor an
+email address); a shared folder elsewhere is not listed, though a local caller
+may still name it by its absolute path. Entries in another node's listing that
+are not bare names are not read. The node advertises `relay:spawn-account:v1`;
+an older node ignores `account` and would spawn under its default login, so a
+caller must find that marker (or the folder in the listing) before naming
+one. `spawn.targets` flattens the lists into `accounts`,
+`[{"harness","path","label","default"}]`.
 
 Checks, before a place is taken or anything starts (`spawn::account::resolve`),
 refused `spawn_account_refused` with a message that says which:
@@ -1313,6 +1319,11 @@ refused `spawn_account_refused` with a message that says which:
 - A watched folder the owner has not shared is refused.
 - A harness with no logins to choose (every one but Claude and Codex) refuses
   any folder.
+
+The check runs off the async workers and waits at most 10 s
+(`spawn::account::Lookups`): at most four run at once, and a check of a folder
+already being checked waits for that one rather than start another, so a
+folder on a volume that stalls never piles up blocked threads.
 
 So a spawn caller never names an arbitrary folder: only the computer's owner
 adds and shares folders, in Settings or `AGENT_RELAY_*` variables.
@@ -1329,7 +1340,13 @@ Launch:
 - Codex: the app-server daemon and proxy run with `CODEX_HOME` and
   `CODEX_SQLITE_HOME` set to the home, without `OPENAI_API_KEY`,
   `CODEX_API_KEY` or `CODEX_ACCESS_TOKEN`. A home without a managed package of
-  its own starts the default home's. The thread is bound to its home in
+  its own starts the default home's. A daemon already running in that home
+  keeps the environment it started with, so the spawn is refused
+  (`spawn_failed`, saying to stop the daemon) when one carries any of those
+  variables, or when an app-server's environment cannot be read. The proxy,
+  for every home the default included, runs the binary of the daemon running
+  in that home (by its `CODEX_HOME`), else the managed package, never another
+  home's app-server. The thread is bound to its home in
   `codex-thread-homes.json` as soon as Codex creates it, so delivery, archive,
   liveness and restart recovery read it there; once its home is no longer
   shared, delivery is refused and the thread is neither read nor archived.

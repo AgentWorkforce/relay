@@ -722,8 +722,9 @@ pub struct SpawnRequest {
     /// `Debug` shows only the prefix). `None` when Control sent none: a
     /// spawn exactly as before.
     pub launch_credential: Option<Secret>,
-    /// The config folder whose login the agent runs under (`account`):
-    /// absolute, as `metadata.configured.accounts` lists it. `None` is the
+    /// The config folder whose login the agent runs under (`account`): its
+    /// bare name under the home folder, as `metadata.configured.accounts`
+    /// lists it, or an absolute path from a local caller. `None` is the
     /// harness's default login, a spawn as before. Read here only as a
     /// path; the node checks it against the folders its owner shares
     /// (`spawn::account::resolve`) before anything starts.
@@ -836,15 +837,15 @@ pub fn invoke(frame: &Value) -> Option<Result<Invoke, (String, String)>> {
         }
         _ => return fail("spawn_invalid_input: launch_credential is not a launch credential"),
     };
-    // Absent, `null` or empty is the default login. A relative path is
-    // refused, never read against some working folder.
+    // Absent, `null` or empty is the default login. A bare folder name
+    // (`.claude-work`) is read against this computer's home, an absolute
+    // path as itself; any other relative path is refused, never read
+    // against some working folder.
     let account = match &input["account"] {
         Value::Null => None,
         Value::String(path) if path.is_empty() => None,
-        Value::String(path) if Path::new(path).is_absolute() && !path.contains('\0') => {
-            Some(PathBuf::from(path))
-        }
-        _ => return fail("spawn_invalid_input: account must be an absolute folder path"),
+        Value::String(path) if super::account::valid_request(path) => Some(PathBuf::from(path)),
+        _ => return fail(super::account::INVALID),
     };
     // A fork resumes its source's transcript, which is in the source's own
     // login; another login could not find it.
@@ -1324,7 +1325,7 @@ mod tests {
     }
 
     #[test]
-    fn an_account_is_read_as_an_absolute_folder_and_absent_is_the_default_login() {
+    fn an_account_is_read_as_a_bare_name_or_an_absolute_folder_and_absent_is_the_default_login() {
         let folder = if cfg!(windows) {
             r"C:\Users\me\.claude-work"
         } else {
@@ -1335,6 +1336,10 @@ mod tests {
             (Some(Value::Null), None),
             (Some(json!("")), None),
             (Some(json!(folder)), Some(PathBuf::from(folder))),
+            (
+                Some(json!(".claude-work")),
+                Some(PathBuf::from(".claude-work")),
+            ),
         ] {
             let mut input = json!({"name": "w1", "task": "go"});
             if let Some(account) = account {
@@ -1350,16 +1355,20 @@ mod tests {
     #[test]
     fn a_relative_or_malformed_account_or_one_with_a_fork_is_refused() {
         for account in [
-            json!(".claude-work"),
+            json!("work/.claude-work"),
             json!("~/.claude-work"),
             json!("../.claude-work"),
+            json!(".."),
+            json!("."),
+            json!("a\\b"),
+            json!("x\0y"),
             json!(42),
             json!({"path": "/Users/me/.claude-work"}),
         ] {
             assert!(
                 matches!(
                     spawn_with(json!({"name": "w1", "task": "go", "account": account})),
-                    Some(Err((_, error))) if error == "spawn_invalid_input: account must be an absolute folder path"
+                    Some(Err((_, error))) if error == super::super::account::INVALID
                 ),
                 "{account}"
             );
@@ -1379,8 +1388,8 @@ mod tests {
     fn each_harness_lists_its_shared_logins_and_the_node_says_it_reads_account() {
         let mut advertisement = advertisement(&[codex::ID, claude::ID], 0);
         advertisement.configured.harnesses[1].accounts = vec![
-            super::super::account::SpawnAccount::new("/Users/me/.claude".into(), true, true),
-            super::super::account::SpawnAccount::new("/Users/me/.claude-work".into(), false, true),
+            super::super::account::SpawnAccount::new(".claude".into(), true, true),
+            super::super::account::SpawnAccount::new(".claude-work".into(), false, true),
         ];
         let frame = identity().heartbeat(&advertisement);
         let capabilities = frame["capabilities"].as_array().unwrap();
@@ -1391,8 +1400,8 @@ mod tests {
         assert_eq!(
             capabilities[1]["metadata"]["configured"]["accounts"],
             json!([
-                {"path": "/Users/me/.claude", "label": ".claude", "default": true},
-                {"path": "/Users/me/.claude-work", "label": ".claude-work", "default": false},
+                {"path": ".claude", "label": ".claude", "default": true},
+                {"path": ".claude-work", "label": ".claude-work", "default": false},
             ])
         );
         assert!(capabilities

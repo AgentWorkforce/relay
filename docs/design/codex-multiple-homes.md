@@ -116,8 +116,10 @@ messages.
 
 ## 6. Spawning into a chosen home
 
-A spawn names the login it runs under with `account`, the home's absolute path
-(Claude's config folders take the same field). The node accepts only a home it
+A spawn names the login it runs under with `account`: the home's bare name
+under the user's home (`.codex-2`), as listed, read against the node's own
+home, or an absolute path from a local caller (Claude's config folders take
+the same field). The node accepts only a home it
 watches and the person shares, matched by real path, and refuses anything else
 `spawn_account_refused` before a place is taken. The person, not the spawn
 caller, decides which homes are usable; a home known only from a running
@@ -126,11 +128,17 @@ process stays unshared until they turn it on, so it cannot be chosen either.
 - **Listing:** each `spawn:codex` capability lists the shared homes in
   `metadata.configured.accounts` (`{path, label, default}`), beside the
   `relay:spawn-account:v1` marker; `spawn.targets` carries them as `accounts`.
+  `path` and `label` are both the bare name (`.codex`, `.codex-2`): no path
+  with the user's home in it is published, and a home outside it is not
+  listed.
 - **Launch:** the daemon is started, and the proxy run, with that home's
   `CODEX_HOME` and `CODEX_SQLITE_HOME`, without `OPENAI_API_KEY`,
   `CODEX_API_KEY` or `CODEX_ACCESS_TOKEN`. A home without a managed package
   runs the default home's package; its own control socket keeps its daemon
-  apart from the default home's.
+  apart from the default home's. A daemon already up in that home keeps its
+  own environment, so a spawn is refused when one carries any of those
+  variables (or cannot be read). The proxy runs the binary of the daemon in
+  that home, for the default home too, never another home's app-server.
 - **After:** the new thread is bound to its home in the shared index (and
   `codex-thread-homes.json`) as soon as Codex creates it. The spawn adapter
   reads, delivers to, archives and recovers it in that home; restart recovery

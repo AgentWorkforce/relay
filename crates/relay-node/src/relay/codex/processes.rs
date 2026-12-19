@@ -561,6 +561,105 @@ pub fn running_app_server_executable(table: &dyn ProcessTable, uid: u32) -> Opti
     None
 }
 
+/// The home a Codex process runs in: its `CODEX_HOME`, else `implicit`
+/// (`~/.codex`). `None` when its environment cannot be read.
+fn process_home(table: &dyn ProcessTable, pid: i32, implicit: &Path) -> Option<PathBuf> {
+    if !table.environment_readable(pid) {
+        return None;
+    }
+    Some(
+        table
+            .environment_var(pid, "CODEX_HOME")
+            .map(|home| home.trim().to_string())
+            .filter(|home| !home.is_empty())
+            .map_or_else(|| implicit.to_path_buf(), PathBuf::from),
+    )
+}
+
+/// The trusted app-server daemons of this user `app-server proxy` reaches,
+/// with the home each runs in (`None`: environment unreadable).
+fn proxied_app_servers(
+    table: &dyn ProcessTable,
+    uid: u32,
+    implicit: &Path,
+) -> Vec<(i32, PathBuf, Option<PathBuf>)> {
+    let mut trust = Trust::default();
+    let mut found = Vec::new();
+    for pid in table.all_pids() {
+        if table.process(pid).filter(|p| p.uid == uid).is_none() {
+            continue;
+        }
+        let Some(executable) = table.executable(pid) else {
+            continue;
+        };
+        if trust.trusted(table, &executable) && is_proxied_app_server(table, pid) {
+            found.push((pid, executable, process_home(table, pid, implicit)));
+        }
+    }
+    found
+}
+
+/// The executable of the app-server daemon running in `home`, read from
+/// its environment (`CODEX_HOME`, else `implicit`): the one whose control
+/// socket `app-server proxy` reaches for that home. Another home's daemon
+/// may be another version, so it is not used.
+pub fn running_app_server_in(
+    table: &dyn ProcessTable,
+    uid: u32,
+    home: &Path,
+    implicit: &Path,
+) -> Option<PathBuf> {
+    proxied_app_servers(table, uid, implicit)
+        .into_iter()
+        .find(|(_, _, served)| {
+            served
+                .as_deref()
+                .is_some_and(|served| crate::relay::local::same_codex_home(served, home))
+        })
+        .map(|(_, executable, _)| executable)
+}
+
+/// Why a spawn that chose the login in `home` must not run on an app-server
+/// daemon already up there: one whose environment carries a login override
+/// (`OPENAI_API_KEY`, `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`) would run the
+/// thread on that key instead, and one whose environment cannot be read may
+/// be such a daemon. `None` when no daemon runs there, or every one is clean.
+pub fn app_server_login_problem(
+    table: &dyn ProcessTable,
+    uid: u32,
+    home: &Path,
+    implicit: &Path,
+) -> Option<String> {
+    for (pid, _, served) in proxied_app_servers(table, uid, implicit) {
+        let Some(served) = served else {
+            return Some(format!(
+                "a Codex app-server is running whose environment Agent Relay cannot read, so it cannot tell whether it uses the login in {}. Stop Codex's app-server daemon (codex app-server daemon stop), then retry.",
+                home.display()
+            ));
+        };
+        if !crate::relay::local::same_codex_home(&served, home) {
+            continue;
+        }
+        let overrides: Vec<&str> = crate::relay::codex::runner::LOGIN_OVERRIDES
+            .iter()
+            .copied()
+            .filter(|key| {
+                table
+                    .environment_var(pid, key)
+                    .is_some_and(|value| !value.trim().is_empty())
+            })
+            .collect();
+        if !overrides.is_empty() {
+            return Some(format!(
+                "the Codex app-server already running in {} was started with {} set, so the thread would not use that login. Stop Codex's app-server daemon (codex app-server daemon stop), then retry.",
+                home.display(),
+                overrides.join(", ")
+            ));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

@@ -52,9 +52,13 @@ export interface SpawnControlTarget {
 export interface SpawnControlAccount {
   /** The harness it is a login of (`claude`, `codex`). */
   harness: string;
-  /** The folder, absolute: the value of `SpawnInvokeParams.account`. */
+  /**
+   * The folder's bare name under the node's home (`.claude-work`, `.claude`
+   * for the default), never a path with the home in it: the value of
+   * `SpawnInvokeParams.account`.
+   */
   path: string;
-  /** What a picker shows: the folder's own name (`.claude-work`). */
+  /** What a picker shows: the same bare name. */
   label: string;
   /** The harness's default login, which a spawn without `account` uses. */
   default: boolean;
@@ -81,9 +85,10 @@ export interface SpawnInvokeParams {
   idempotency_key: string;
   /**
    * The login the agent runs under: one of the target's `accounts` for this
-   * harness, by its absolute `path`. Omit it for the harness's default
-   * login. The core refuses a folder its owner has not shared
-   * (`spawn_account_refused`).
+   * harness, by its `path` (a bare folder name under the node's home, such
+   * as `.claude-work`), or an absolute folder path from a local caller.
+   * Anything else is refused. Omit it for the harness's default login. The
+   * core refuses a folder its owner has not shared (`spawn_account_refused`).
    */
   account?: string;
 }
@@ -304,6 +309,22 @@ export async function spawnTargets(client: CoreClient, options?: CallOptions): P
 }
 
 /**
+ * A bare folder name under the home folder (`.claude-work`): one component,
+ * not `.` or `..`, with no separator, drive or NUL.
+ */
+function bareName(name: string): boolean {
+  return name.length > 0 && name.length <= 255 && name !== '.' && name !== '..' && !/[/\\:\0]/.test(name);
+}
+
+/** What `account` may be: a bare folder name, or an absolute path. */
+function accountRequest(account: unknown): boolean {
+  return (
+    typeof account === 'string' &&
+    (bareName(account) || (path.isAbsolute(account) && !account.includes('\0')))
+  );
+}
+
+/**
  * Starts an agent on this computer's own spawn node (`spawn.invoke`). This
  * makes Relaycast calls; poll on a second connection while it runs.
  * @param client - A greeted connection to the Agent Relay core.
@@ -343,11 +364,8 @@ export async function spawnInvoke(
   // not sent.
   const unset = params.account === '' || (params.account as unknown) === null;
   const sent = unset ? { ...params, account: undefined } : params;
-  if (
-    sent.account !== undefined &&
-    (typeof sent.account !== 'string' || !path.isAbsolute(sent.account) || sent.account.includes('\0'))
-  ) {
-    throw invalid('account', 'must be an absolute path');
+  if (sent.account !== undefined && !accountRequest(sent.account)) {
+    throw invalid('account', "must be a login folder's name under the home folder or an absolute path");
   }
   return invocationOf(
     await client.call<SpawnControlInvocation>(

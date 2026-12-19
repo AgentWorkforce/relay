@@ -235,6 +235,12 @@ fn spawn_starts_the_managed_package_not_the_older_cli() {
                 "--listen".into(),
                 "unix://".into(),
             ],
+            // Its daemon runs in this home: its binary speaks the proxy.
+            environment: [(
+                "CODEX_HOME".to_string(),
+                codex.home.to_string_lossy().into_owned(),
+            )]
+            .into(),
             ..FakeProcess::default()
         },
     );
@@ -779,9 +785,13 @@ fn a_thread_spawned_in_another_home_is_reached_there_until_that_home_is_turned_o
     assert!(adapter.release(&target, None).is_err());
 }
 
-/// An app-server of some Codex home is running; which home, the process
-/// does not say.
+/// An app-server is running with `environment`: without `CODEX_HOME`, in
+/// `~/.codex`, not a test's home.
 fn running_app_server(table: &FakeProcesses) -> PathBuf {
+    running_app_server_with(table, &[])
+}
+
+fn running_app_server_with(table: &FakeProcesses, environment: &[(&str, &Path)]) -> PathBuf {
     let live = PathBuf::from(if cfg!(windows) {
         r"C:\live\codex.exe"
     } else {
@@ -799,6 +809,10 @@ fn running_app_server(table: &FakeProcesses) -> PathBuf {
                 "--listen".into(),
                 "unix://".into(),
             ],
+            environment: environment
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string_lossy().into_owned()))
+                .collect(),
             ..FakeProcess::default()
         },
     );
@@ -844,4 +858,96 @@ fn another_homes_proxy_runs_the_package_its_daemon_runs_not_any_live_app_server(
     let package = codex.home.join(STANDALONE);
     assert_eq!(runner.proxies.lock().unwrap().as_slice(), [package]);
     assert_ne!(runner.proxies.lock().unwrap()[0], live);
+}
+
+#[test]
+fn the_default_homes_proxy_runs_its_own_daemons_binary_not_another_homes() {
+    let home = tempfile::tempdir().unwrap();
+    let (codex, work, _homes) = homes_with_work(home.path());
+    let package = codex.home.join(STANDALONE);
+
+    // The only app-server runs in `.codex-work`: the default home's
+    // package, not that binary.
+    let table = Arc::new(FakeProcesses::default());
+    let elsewhere = running_app_server_with(&table, &[("CODEX_HOME", &work)]);
+    let runner = Arc::new(FakeRunner::default());
+    let mut plain = adapter(codex.clone(), runner.clone());
+    plain.table = table;
+    let _ = plain.launch(&launch(home.path()), &|_, _| {});
+    assert_eq!(runner.proxies.lock().unwrap().as_slice(), [package]);
+    assert_ne!(runner.proxies.lock().unwrap()[0], elsewhere);
+
+    // Its own daemon runs: that binary speaks its protocol.
+    let table = Arc::new(FakeProcesses::default());
+    let own = running_app_server_with(&table, &[("CODEX_HOME", &codex.home)]);
+    let runner = Arc::new(FakeRunner::default());
+    let mut plain = adapter(codex.clone(), runner.clone());
+    plain.table = table;
+    let _ = plain.launch(&launch(home.path()), &|_, _| {});
+    assert_eq!(runner.proxies.lock().unwrap().as_slice(), [own]);
+}
+
+#[test]
+fn a_spawn_into_a_chosen_home_never_reuses_a_daemon_signed_in_by_a_key() {
+    let home = tempfile::tempdir().unwrap();
+    let (codex, work, homes) = homes_with_work(home.path());
+    let key = Path::new("sk-test");
+    for (case, override_key) in crate::relay::codex::runner::LOGIN_OVERRIDES
+        .iter()
+        .enumerate()
+    {
+        let table = Arc::new(FakeProcesses::default());
+        running_app_server_with(&table, &[("CODEX_HOME", &work), (override_key, key)]);
+        let runner = Arc::new(FakeRunner::default());
+        let mut chosen = adapter(codex.clone(), runner.clone());
+        chosen.homes = homes.clone();
+        chosen.table = table;
+        let mut into_work = launch(home.path());
+        into_work.account = Some(work.clone());
+        let refused = chosen.launch(&into_work, &|_, _| {});
+        assert!(
+            matches!(&refused, Err(LaunchError::Failed(reason)) if reason.contains(override_key) && reason.contains("would not use that login")),
+            "case {case}: {refused:?}"
+        );
+        assert!(runner.runs.lock().unwrap().is_empty(), "case {case}");
+        assert!(runner.proxies.lock().unwrap().is_empty(), "case {case}");
+    }
+
+    // A daemon whose environment cannot be read may be one: refused.
+    let table = Arc::new(FakeProcesses::default());
+    running_app_server_with(&table, &[("CODEX_HOME", &work)]);
+    table.unreadable_environment.lock().unwrap().insert(8);
+    let runner = Arc::new(FakeRunner::default());
+    let mut chosen = adapter(codex.clone(), runner.clone());
+    chosen.homes = homes.clone();
+    chosen.table = table;
+    let mut into_work = launch(home.path());
+    into_work.account = Some(work.clone());
+    let refused = chosen.launch(&into_work, &|_, _| {});
+    assert!(
+        matches!(&refused, Err(LaunchError::Failed(reason)) if reason.contains("cannot read")),
+        "{refused:?}"
+    );
+    assert!(runner.runs.lock().unwrap().is_empty());
+
+    // A clean daemon there, or a keyed one in another home, is used.
+    for other in [&work, &codex.home] {
+        let table = Arc::new(FakeProcesses::default());
+        let keyed = if other == &work {
+            None
+        } else {
+            Some(("OPENAI_API_KEY", key))
+        };
+        let mut environment = vec![("CODEX_HOME", other.as_path())];
+        environment.extend(keyed);
+        running_app_server_with(&table, &environment);
+        let runner = Arc::new(FakeRunner::default());
+        let mut chosen = adapter(codex.clone(), runner.clone());
+        chosen.homes = homes.clone();
+        chosen.table = table;
+        let mut into_work = launch(home.path());
+        into_work.account = Some(work.clone());
+        let _ = chosen.launch(&into_work, &|_, _| {});
+        assert_eq!(runner.account_homes.lock().unwrap().len(), 2, "{other:?}");
+    }
 }
