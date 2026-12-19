@@ -968,6 +968,9 @@ pub struct LocalInjector {
     /// A router for each other shared Codex home, built on first use.
     home_codex: Arc<Mutex<HashMap<PathBuf, HomeCodexRouter>>>,
     home_routes: HomeRoutes,
+    /// Each other shared home's hook inbox, which its router holds
+    /// (`codex::stop_hook::HomeHooks`); none without Agent Relay's hook.
+    home_hooks: Option<Arc<codex::stop_hook::HomeHooks>>,
     input_route_pins: Arc<Mutex<HashSet<(String, String)>>>,
     input_stores: Arc<
         Mutex<std::collections::VecDeque<((String, String), crate::relay::inject::InputStore)>>,
@@ -1266,6 +1269,7 @@ impl LocalInjector {
             fleet_codex: Arc::new(Mutex::default()),
             home_codex: Arc::new(Mutex::default()),
             home_routes: codex_homes::system_home_routes(),
+            home_hooks: None,
             input_stores: Arc::new(Mutex::default()),
             input_route_pins: Arc::new(Mutex::default()),
             serving,

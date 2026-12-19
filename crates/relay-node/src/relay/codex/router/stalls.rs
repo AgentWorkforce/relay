@@ -81,6 +81,8 @@ impl CodexRouter {
         allow_recovery: bool,
         admit: Option<&(dyn crate::relay::inject::NativeAdmission + Send + Sync)>,
     ) -> InjectOutcome {
+        // Another Codex home's turns are never steered or interrupted.
+        let allow_recovery = allow_recovery && self.recovery;
         let waiting = || InjectOutcome::Waiting(BUSY.into());
         let progress = self.routes.progress(thread);
         let now = (self.now)();

@@ -365,6 +365,12 @@ pub fn codex_stop_hook(socket: Option<&Path>, build: &Build) -> Result<()> {
             "stop_hook_active": hook["stop_hook_active"],
             "cwd": hook["cwd"],
         });
+        // The Codex home this hook runs in, whose inbox answers it
+        // (`codex::stop_hook::HomeHooks`).
+        let codex_home = codex_hook_home();
+        if let Some(home) = &codex_home {
+            body["codex_home"] = json!(home);
+        }
         // The question hook: the tool and the question, which the core
         // hands to question escalation.
         if question {
@@ -393,8 +399,12 @@ pub fn codex_stop_hook(socket: Option<&Path>, build: &Build) -> Result<()> {
             .and_then(|object| object.remove("relayIdentityReceipt"))
             .and_then(|value| value.as_str().map(str::to_string))
             .map(|receipt| {
-                let body = serde_json::to_vec(&json!({"session_id":hook["session_id"],
-                    "hook_event_name":"RelayIdentityReceipt", "receipt":receipt}))?;
+                let mut body = json!({"session_id":hook["session_id"],
+                    "hook_event_name":"RelayIdentityReceipt", "receipt":receipt});
+                if let Some(home) = &codex_home {
+                    body["codex_home"] = json!(home);
+                }
+                let body = serde_json::to_vec(&body)?;
                 Ok::<_, anyhow::Error>((socket, body))
             })
             .transpose()?;
@@ -417,6 +427,16 @@ pub fn codex_stop_hook(socket: Option<&Path>, build: &Build) -> Result<()> {
             );
         }
     })
+}
+
+/// The Codex home Codex runs this hook in, as Codex picks it: its
+/// `CODEX_HOME`, else `~/.codex`. Named even when it is `~/.codex`, as the
+/// core's own default may be another home (its own `CODEX_HOME`).
+fn codex_hook_home() -> Option<String> {
+    let env = |key: &str| std::env::var(key).ok();
+    let home = crate::relay::codex::default_home(&env, &paths::home().ok()?);
+    let home = std::fs::canonicalize(&home).unwrap_or(home);
+    Some(home.to_string_lossy().into_owned())
 }
 
 /// Flush context to the host before acknowledging the startup response.
