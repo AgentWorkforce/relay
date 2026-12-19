@@ -167,13 +167,42 @@ pub fn thread_is_live(table: &dyn ProcessTable, uid: u32, thread: &str) -> bool 
 }
 
 /// Whether `pid` is a trusted Codex that runs queued messages for the
-/// threads it holds: the TUI, a Conductor or Paseo session's app-server, or
-/// the Codex desktop app's own app-server.
+/// threads it holds: the TUI, a Conductor or Paseo session's app-server, an
+/// Orca native Chat's app-server (macOS), or the Codex desktop app's own
+/// app-server.
 pub fn drains_queue(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
     is_terminal_codex(table, pid)
         || is_conductor_codex(table, uid, pid)
         || is_paseo_codex(table, uid, pid)
+        || (cfg!(target_os = "macos") && is_orca_codex(table, uid, pid))
         || is_codex_app_codex(table, uid, pid)
+}
+
+/// The helper Orca's native Chat starts its Codex under on macOS.
+const ORCA_PROVIDER_EXEC: &str = "/Applications/Orca.app/Contents/MacOS/orca-provider-exec";
+
+/// Whether `pid` is the trusted Codex app-server an Orca native Chat runs:
+/// a stdio `app-server` of this user's, started directly by this user's
+/// `orca-provider-exec` helper in `/Applications/Orca.app`. Like Conductor's,
+/// it runs a chat's queued messages once the chat is idle (Orca 1.4.310).
+/// Orca's terminal tabs run the TUI instead (`is_terminal_codex`). This is
+/// liveness for queue delivery only: it never authorizes a caller. Only
+/// `drains_queue` on macOS consults it.
+fn is_orca_codex(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
+    let Some(child) = table.process(pid).filter(|p| p.uid == uid && p.parent > 1) else {
+        return false;
+    };
+    let Some(parent) = table.process(child.parent).filter(|p| p.uid == uid) else {
+        return false;
+    };
+    table.executable(child.parent).as_deref() == Some(Path::new(ORCA_PROVIDER_EXEC))
+        && is_stdio_app_server(&table.arguments(pid))
+        && table
+            .executable(pid)
+            .is_some_and(|exe| table.is_trusted_codex(&exe))
+        // Neither process was replaced while the slow checks ran.
+        && table.process(child.parent) == Some(parent)
+        && table.process(pid) == Some(child)
 }
 
 /// Whether `pid` is the Codex desktop app's own app-server (the ChatGPT
@@ -934,6 +963,83 @@ pub(crate) mod tests {
             },
         );
         assert!(!terminal_thread_is_live(&table, UID, SESSION));
+    }
+
+    #[test]
+    fn an_orca_native_chats_own_stdio_server_drains_the_queue_on_macos() {
+        let table = trusted_table();
+        let parent = |path: &str, uid| {
+            table.insert(
+                500,
+                FakeProcess {
+                    uid,
+                    executable: Some(PathBuf::from(path)),
+                    ..process(1, 5)
+                },
+            );
+        };
+        let server = |args: &[&str]| {
+            table.insert(
+                600,
+                FakeProcess {
+                    open_files: vec![lock(SESSION)],
+                    parent: 500,
+                    ..codex_process(10, args)
+                },
+            );
+        };
+        parent(ORCA_PROVIDER_EXEC, UID);
+        server(&["codex", "-c", "x=y", "app-server"]);
+        assert!(is_orca_codex(&table, UID, 600));
+        // Only macOS runs Orca's native Chat; elsewhere the path is unused.
+        let macos = cfg!(target_os = "macos");
+        assert_eq!(terminal_thread_is_live(&table, UID, SESSION), macos);
+        assert!(!terminal_thread_is_live(&table, UID, OTHER));
+        server(&["codex", "app-server", "--listen", "stdio://"]);
+        assert!(is_orca_codex(&table, UID, 600));
+        // Another user's helper, or a helper outside /Applications/Orca.app.
+        parent(ORCA_PROVIDER_EXEC, UID + 1);
+        assert!(!is_orca_codex(&table, UID, 600));
+        assert!(!terminal_thread_is_live(&table, UID, SESSION));
+        parent("/tmp/Orca.app/Contents/MacOS/orca-provider-exec", UID);
+        assert!(!is_orca_codex(&table, UID, 600));
+        parent(
+            "/Applications/Orca Beta.app/Contents/MacOS/orca-provider-exec",
+            UID,
+        );
+        assert!(!is_orca_codex(&table, UID, 600));
+        // A shared listener, the proxy or the daemon is not the chat's own.
+        parent(ORCA_PROVIDER_EXEC, UID);
+        server(&["codex", "app-server", "--listen", "unix://"]);
+        assert!(!is_orca_codex(&table, UID, 600));
+        server(&["codex", "app-server", "proxy"]);
+        assert!(!is_orca_codex(&table, UID, 600));
+        server(&["codex", "app-server", "daemon"]);
+        assert!(!is_orca_codex(&table, UID, 600));
+        server(&["codex", "exec", "resume", SESSION]);
+        assert!(!is_orca_codex(&table, UID, 600));
+        // An untrusted executable, or another user's server.
+        table.insert(
+            600,
+            FakeProcess {
+                executable: Some(PathBuf::from("/tmp/codex")),
+                open_files: vec![lock(SESSION)],
+                parent: 500,
+                ..codex_process(10, &["codex", "app-server"])
+            },
+        );
+        assert!(!is_orca_codex(&table, UID, 600));
+        assert!(!terminal_thread_is_live(&table, UID, SESSION));
+        table.insert(
+            600,
+            FakeProcess {
+                uid: UID + 1,
+                open_files: vec![lock(SESSION)],
+                parent: 500,
+                ..codex_process(10, &["codex", "app-server"])
+            },
+        );
+        assert!(!is_orca_codex(&table, UID, 600));
     }
 
     #[test]
