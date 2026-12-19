@@ -62,7 +62,9 @@ pub(crate) enum HomeKey {
 /// refused in that home, never in the default's. The file only ever narrows
 /// what is allowed, as every hint does: delivery proves membership again.
 /// Cores sharing a relay home (a release and a Dev build) merge into the
-/// file under its lock, so neither erases the other's bindings.
+/// file under its lock, so neither erases the other's bindings. A binding
+/// keeps the home's real path, so a link retargeted later cannot carry a
+/// thread to another home.
 #[derive(Clone, Debug, Default)]
 pub struct CodexHomeIndex(Arc<Mutex<IndexState>>);
 
@@ -178,6 +180,10 @@ impl IndexState {
     /// Inserts a binding, writing the file when a binding to another home
     /// changed (or an earlier write failed).
     fn insert(&mut self, key: String, home: HomeKey) {
+        let home = match home {
+            HomeKey::Home(path) => HomeKey::Home(crate::relay::config_dirs::real(&path)),
+            HomeKey::Default => HomeKey::Default,
+        };
         let index = &mut self.homes;
         if index.len() >= DEFAULT_ENTRIES && !index.contains_key(&key) {
             index.retain(|_, home| *home != HomeKey::Default);
@@ -226,15 +232,17 @@ impl IndexState {
             let _lock = crate::relay::config_dirs::FileLock::exclusive(
                 &crate::relay::config_dirs::lock_path(&file),
             )?;
-            self.merge(read_saved(&file));
-            let threads: std::collections::BTreeMap<&String, &PathBuf> = self
-                .homes
-                .iter()
-                .filter_map(|(thread, home)| match home {
-                    HomeKey::Home(path) => Some((thread, path)),
-                    HomeKey::Default => None,
-                })
-                .collect();
+            let saved = read_saved(&file);
+            self.merge(saved.clone());
+            // Saved bindings this core leaves out (to its own default home)
+            // are another core's: they are written back unchanged.
+            let mut threads: std::collections::BTreeMap<String, PathBuf> =
+                saved.into_iter().collect();
+            for (thread, home) in &self.homes {
+                if let HomeKey::Home(path) = home {
+                    threads.insert(thread.clone(), path.clone());
+                }
+            }
             crate::relay::config_dirs::write_private(
                 &file,
                 &serde_json::json!({ "threads": threads }),
@@ -641,7 +649,7 @@ impl LocalSessions {
                             .filter(|(_, held)| held.as_ref().is_some_and(|h| h.contains(id)))
                             .map(|(key, _)| key)
                             .collect();
-                        matches!(holders.as_slice(), [HomeKey::Home(only)] if only == home)
+                        matches!(holders.as_slice(), [HomeKey::Home(only)] if same_home(only, home))
                             && self.codex_home_index.bind_found(id, home)
                     })
                     .collect();
@@ -998,7 +1006,8 @@ impl LocalInjector {
             return None;
         };
         let config = HomeSet::read(&self.config).other(&home)?.clone();
-        Some(self.home_router(&home, &config))
+        // Keyed by the watched path, as delivery's router is.
+        Some(self.home_router(&config.home.clone(), &config))
     }
 
     /// [`Self::hinted_home_router`] even for a home no longer shared, for
@@ -1017,15 +1026,16 @@ impl LocalInjector {
             .codex_homes
             .watched_config(&home, &self.config.codex)
             .filter(|config| config.home.is_absolute() && config.sqlite_home.is_absolute())?;
-        Some(self.home_router(&home, &config))
+        Some(self.home_router(&config.home.clone(), &config))
     }
 
     fn cached_home_router(&self, home: &Path) -> Option<Arc<CodexRouter>> {
         self.home_codex
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .get(home)
-            .map(|cached| cached.router.clone())
+            .iter()
+            .find(|(path, _)| same_home(path, home))
+            .map(|(_, cached)| cached.router.clone())
     }
 
     /// The router that keeps a thread's pending notes and observes its
