@@ -213,6 +213,7 @@ export {
 export {
   loadSSH2,
   createAskpassScript,
+  cleanupAskpassScript,
   buildSystemSshArgs,
   DEFAULT_SSH_RUNTIME,
   type AuthSshRuntime,
