@@ -210,6 +210,14 @@ impl CodexHomes {
         self.dirs.watched::<Recorded>(default)
     }
 
+    /// [`Self::watched`] from choices that were read: `None` while the
+    /// saved choices cannot be read, so no home is taken as shared by
+    /// default then (`ConfigDirs::recorded_checked`).
+    pub fn watched_checked(&self, default: &Path) -> Option<Vec<WatchedDir>> {
+        let recorded = self.dirs.recorded_checked::<Recorded>()?;
+        Some(self.dirs.watched_recorded(default, &recorded))
+    }
+
     /// Every shared watched home, the default first when shared.
     pub fn shared(&self, default: &Path) -> Vec<PathBuf> {
         self.watched(default)

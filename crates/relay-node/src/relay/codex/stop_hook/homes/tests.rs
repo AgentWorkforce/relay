@@ -336,3 +336,58 @@ fn a_home_the_hook_was_put_in_that_is_now_the_default_keeps_it() {
         .iter()
         .all(|(_, home)| *home != world.second));
 }
+
+#[test]
+fn unreadable_sharing_choices_write_no_home() {
+    let world = world();
+    unshare(&world, &world.second);
+    let before = tree(&world.second);
+    // The saved choices (`.codex-2` unshared) cannot be decoded: that is
+    // not every home shared by default.
+    let choices = world
+        .default
+        .parent()
+        .unwrap()
+        .join("relay/codex-homes.json");
+    std::fs::write(&choices, "{ not json").unwrap();
+    let settings = settings(&world);
+    assert_eq!(settings.set(SETTING, &json!(true)), Some(Ok(())));
+    settings.reclaim();
+    assert_eq!(tree(&world.second), before);
+    assert!(!has_hook(&world.third));
+    assert!(installed_homes(&world.app_data).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_home_sharing_another_homes_hook_file_is_cleaned_once_that_file_is_free() {
+    let world = world();
+    // `.codex-3`'s `hooks.json` is `.codex-2`'s, by a link.
+    std::fs::write(world.second.join("hooks.json"), "{}").unwrap();
+    std::os::unix::fs::symlink(
+        world.second.join("hooks.json"),
+        world.third.join("hooks.json"),
+    )
+    .unwrap();
+    let settings = settings(&world);
+    assert_eq!(settings.set(SETTING, &json!(true)), Some(Ok(())));
+    assert!(has_hook(&world.second) && has_hook(&world.third));
+    // Unshared, `.codex-3` keeps its record and `.codex-2` its hook.
+    unshare(&world, &world.third);
+    settings.reclaim();
+    assert!(has_hook(&world.second));
+    assert!(installed_homes(&world.app_data)
+        .iter()
+        .any(|(_, home)| *home == world.third));
+    // Off: both are taken out, `.codex-3`'s own rules included. (Its trust
+    // is cleared only while the shared file still holds the hook, as
+    // `remove` does in any home; with the entries gone it runs nothing.)
+    assert_eq!(settings.set(SETTING, &json!(false)), Some(Ok(())));
+    for home in [&world.second, &world.third] {
+        assert!(!home.join("rules/agent-relay.rules").exists(), "{home:?}");
+    }
+    assert!(!std::fs::read_to_string(world.second.join("config.toml"))
+        .unwrap_or_default()
+        .contains(TRUST_TABLE));
+    assert!(installed_homes(&world.app_data).is_empty());
+}

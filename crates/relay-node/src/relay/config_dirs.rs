@@ -213,6 +213,24 @@ impl ConfigDirs {
             .unwrap_or_default()
     }
 
+    /// [`Self::recorded`] for work that writes on its strength: `None`
+    /// while the file exists but cannot be read or decoded, or folders are
+    /// refused, rather than the empty record that would make every folder
+    /// shared by default. An absent file is the empty record.
+    pub fn recorded_checked<R: Record>(&self) -> Option<R> {
+        if self.refusal.is_some() {
+            return None;
+        }
+        let Some(file) = self.file.as_deref() else {
+            return Some(R::default());
+        };
+        match std::fs::read(file) {
+            Ok(data) => serde_json::from_slice(&data).ok(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(R::default()),
+            Err(_) => None,
+        }
+    }
+
     /// Whether `folder`, as a change to the added folders names it, is
     /// added already: saved in Settings, deleted since or also found
     /// another way included.

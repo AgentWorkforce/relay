@@ -205,7 +205,14 @@ impl CodexStopHookSettings {
         };
         let _pass = lock(&others.pass);
         let wanted = self.wanted();
-        let shared = self.other_shared(others);
+        // Saved choices that cannot be read are not consent: nothing is
+        // written until they can be.
+        let Some(shared) = self.other_shared(others) else {
+            crate::relay::diagnostics::write(format_args!(
+                "codex: Codex home choices unreadable; hooks left as they are"
+            ));
+            return;
+        };
         others.hooks.set_shared(&shared);
         let mut tried = lock(&others.tried);
         tried.retain(|home| shared.contains(home));
@@ -256,16 +263,21 @@ impl CodexStopHookSettings {
             }
             inbox.set_ready(outcome.is_ok());
         }
-        // Homes the hook was put in that are no longer shared. One that is
-        // the default home now, or another shared home by another path, or
-        // whose `hooks.json` is one of theirs by a link, is still in use:
-        // only its record goes.
+        // Homes the hook was put in that are no longer shared. While the
+        // hook is on, one that is the default home now, or another shared
+        // home by another path, is still in use: only its record goes. A
+        // distinct home whose `hooks.json` is one of theirs by a link keeps
+        // its record, and is taken out once that file is no longer in use.
         let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
-        let active: Vec<&Path> = shared
-            .iter()
-            .map(PathBuf::as_path)
-            .chain(std::iter::once(self.codex_home.as_path()))
-            .collect();
+        let active: Vec<&Path> = if wanted {
+            shared
+                .iter()
+                .map(PathBuf::as_path)
+                .chain(std::iter::once(self.codex_home.as_path()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let in_use: Vec<PathBuf> = active.iter().map(|home| real(home)).collect();
         let hooks_in_use: Vec<PathBuf> = active
             .iter()
@@ -275,10 +287,11 @@ impl CodexStopHookSettings {
             if shared.contains(&home) {
                 continue;
             }
-            if in_use.contains(&real(&home))
-                || hooks_in_use.contains(&real(&home.join("hooks.json")))
-            {
+            if in_use.contains(&real(&home)) {
                 forget_installed(&folder);
+                continue;
+            }
+            if hooks_in_use.contains(&real(&home.join("hooks.json"))) {
                 continue;
             }
             let settings = self.in_home(&home, others.hooks.inbox(&home), folder.clone());
@@ -286,20 +299,22 @@ impl CodexStopHookSettings {
         }
     }
 
-    /// Every other watched Codex home that is shared now.
-    fn other_shared(&self, others: &OtherHomes) -> Vec<PathBuf> {
-        others
-            .homes
-            .watched(&self.codex_home)
-            .into_iter()
-            .filter(|dir| {
-                dir.shared
-                    && dir.origin != Origin::Default
-                    && dir.path != self.codex_home
-                    && dir.path.is_absolute()
-            })
-            .map(|dir| dir.path)
-            .collect()
+    /// Every other watched Codex home that is shared now; `None` while the
+    /// saved choices cannot be read.
+    fn other_shared(&self, others: &OtherHomes) -> Option<Vec<PathBuf>> {
+        let watched = others.homes.watched_checked(&self.codex_home)?;
+        Some(
+            watched
+                .into_iter()
+                .filter(|dir| {
+                    dir.shared
+                        && dir.origin != Origin::Default
+                        && dir.path != self.codex_home
+                        && dir.path.is_absolute()
+                })
+                .map(|dir| dir.path)
+                .collect(),
+        )
     }
 
     /// Whether another shared Codex home could take the hook: then the
@@ -308,13 +323,15 @@ impl CodexStopHookSettings {
     pub(super) fn other_homes_apply(&self) -> bool {
         self.others
             .as_ref()
-            .is_some_and(|others| self.other_shared(others).iter().any(|home| home.is_dir()))
+            .and_then(|others| self.other_shared(others))
+            .is_some_and(|shared| shared.iter().any(|home| home.is_dir()))
     }
 
     /// Whether the hook is ready in another shared Codex home.
     pub(super) fn other_homes_ready(&self) -> bool {
         self.others.as_ref().is_some_and(|others| {
             self.other_shared(others)
+                .unwrap_or_default()
                 .iter()
                 .any(|home| others.hooks.inbox(home).is_ready())
         })

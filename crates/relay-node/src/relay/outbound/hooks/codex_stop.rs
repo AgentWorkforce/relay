@@ -150,10 +150,14 @@ impl Outbound {
             return self.codex_session_start(pid, thread, cwd, &inbox).await;
         }
         if event_name == Some(crate::relay::codex::stop_hook::QUESTION_EVENT) {
+            // The question's budget runs from here, the home proof included.
+            let arrived = std::time::Instant::now();
             if !self.codex_hook_home_allows(&inbox, &thread, false).await {
                 return Err(OutboundError::not_a_session());
             }
-            return self.codex_question_hook(pid, thread, fields).await;
+            return self
+                .codex_question_hook_within(pid, thread, fields, QUESTION_BUDGET, arrived)
+                .await;
         }
         let Some(event) = HookEvent::named(event_name) else {
             return Ok(json!({}));
@@ -310,27 +314,16 @@ impl Outbound {
     /// writer that called, is answered. Anything else (another tool, a
     /// session not on the relay, escalation off, input that does not parse,
     /// a question not sent within `question::ROUTE_LIMIT`) answers `{}`, and
-    /// Codex shows the question as usual.
-    async fn codex_question_hook(
-        &self,
-        pid: i32,
-        thread: String,
-        fields: &Map<String, Value>,
-    ) -> Result<Value, OutboundError> {
-        self.codex_question_hook_within(pid, thread, fields, QUESTION_BUDGET)
-            .await
-    }
-
-    /// `codex_question_hook`, where the question may take `budget` in all
-    /// from the request's arrival.
+    /// Codex shows the question as usual. The question may take `budget`
+    /// in all from the request's arrival (`arrived`).
     async fn codex_question_hook_within(
         &self,
         pid: i32,
         thread: String,
         fields: &Map<String, Value>,
         budget: std::time::Duration,
+        arrived: std::time::Instant,
     ) -> Result<Value, OutboundError> {
-        let arrived = std::time::Instant::now();
         use crate::relay::codex::stop_hook::QUESTION_TOOL;
         if fields.get("tool_name").and_then(Value::as_str) != Some(QUESTION_TOOL) {
             return Ok(json!({}));
@@ -1243,7 +1236,7 @@ mod tests {
         };
         let slow = question("request_user_input", asked(), Some("question-turn-slow"));
         let answer = outbound
-            .codex_question_hook_within(42, THREAD.into(), &slow, budget)
+            .codex_question_hook_within(42, THREAD.into(), &slow, budget, std::time::Instant::now())
             .await
             .unwrap();
         assert_eq!(answer, json!({}));
@@ -1254,7 +1247,13 @@ mod tests {
         own["questions"][0]["question"] = json!("Which cache should the service use?");
         let quick = question("request_user_input", own, Some("question-turn"));
         let answer = outbound
-            .codex_question_hook_within(42, THREAD.into(), &quick, budget)
+            .codex_question_hook_within(
+                42,
+                THREAD.into(),
+                &quick,
+                budget,
+                std::time::Instant::now(),
+            )
             .await
             .unwrap();
         assert_eq!(answer["hookSpecificOutput"]["permissionDecision"], "deny");
