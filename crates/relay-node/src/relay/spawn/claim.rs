@@ -221,6 +221,7 @@ fn answered(result: Result<Value, CloudError>) -> Answer {
         Err(CloudError::Status {
             status: 409,
             message: Some(message),
+            ..
         }) if message.starts_with(OTHER_OWNER) => (answered_other(), Some(Owner::Other)),
         Err(error) => (failed(&error.to_string()), None),
     };

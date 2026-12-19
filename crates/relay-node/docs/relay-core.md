@@ -1693,8 +1693,12 @@ any field is missing, not a string, empty, over 256 characters, or holds a
 control, line-separator or Unicode format (`Cf`) character, or when the
 standing is not `code_owner` or `none`; an absent standing stays absent) or `{"ok":false,"reason":<Cloud's reason code>}`; with `condition_unmet` it adds `unmet`, the conditions that
 do not hold yet (the approval is not consumed: redeem again later). The
-reason is `unavailable` when Cloud cannot be asked (gate-only, signed out,
-unreachable) and `refused` for a 4xx or a reason that is not a plain code. A
+reason is `unavailable` when Cloud cannot be asked (gate-only or unreachable).
+A rejected sign-in is `unauthorized`. For a Cloud HTTP 4xx, the core returns
+Cloud's safe code when present; otherwise it returns `invalid_request` (400),
+`forbidden` (403), `not_found` (404), `conflict` (409), `rate_limited` (429),
+or `refused` for another 4xx. A response reason that is not a plain code is
+also `refused`. A
 malformed request, or a `prompt_approval`, is `400 invalid_redeem`.
 A delegate withdraws an approval it sent (narrowing only, for a later "no"
 from the owner) with `POST /delegation/withdraw?approval=<apv_…>`: the core
