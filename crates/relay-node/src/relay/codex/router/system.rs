@@ -343,7 +343,7 @@ impl SystemCodexRoutes {
             .into_iter()
             .find(|proof| proof.thread().eq_ignore_ascii_case(thread))?;
         let pid = proof.process_id();
-        if live::process_home(table, pid, None).ok()? != home
+        if !live::terminal_home_matches(table, pid, &home, std::env::home_dir().as_deref())
             || live::sqlite_home(table, pid, &home).ok()?
                 != self.config.sqlite_home.canonicalize().ok()?
         {

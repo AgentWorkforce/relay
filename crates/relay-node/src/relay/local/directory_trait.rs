@@ -294,7 +294,7 @@ impl SessionDirectory for LocalSessions {
             && candidate.session.target.id == proof.thread()
             && proof.current(&*self.table, self.config.uid, &self.config.codex.home)
             && codex::threads::read_runtime_user(&self.config.codex, proof.thread(), || {
-                proof.has_native_user_turn()
+                proof.has_native_user_turn(&*self.table)
             })
             .is_some_and(|thread| {
                 thread.directory == candidate.session.directory
@@ -677,7 +677,7 @@ impl LocalSessions {
         .filter_map(|proof| {
             let thread =
                 codex::threads::read_runtime_user(&self.config.codex, proof.thread(), || {
-                    proof.has_native_user_turn()
+                    proof.has_native_user_turn(&*self.scans)
                 })?;
             let session = DiscoveredSession {
                 target: Target::new(SessionKind::Codex, proof.thread().to_string()),
