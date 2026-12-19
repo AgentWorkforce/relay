@@ -241,15 +241,15 @@ impl CodexAdapter {
 
     /// What `app-server proxy` runs for `config`'s home: the binary of the
     /// daemon running in that home, else the package its daemon is started
-    /// with (its own, else the default home's), else a running Codex, else
-    /// `cli`. Any home, the default included: an app-server running in
-    /// another home may be another version.
+    /// with (its own, else the default home's), else `cli`, which started
+    /// it. Any home, the default included: an app-server running in
+    /// another home may be another version, so no running process is taken
+    /// without knowing its home.
     fn proxy_executable(&self, cli: &Path, config: &CodexConfig) -> PathBuf {
         let table = self.table.as_ref();
         processes::running_app_server_in(table, self.uid, &config.home, &self.implicit_home())
             .or_else(|| managed_daemon_executable(&config.home))
             .or_else(|| managed_daemon_executable(&self.codex.home))
-            .or_else(|| processes::running_executable(table, self.uid))
             .unwrap_or_else(|| cli.to_path_buf())
     }
 
@@ -670,6 +670,17 @@ impl CodexAdapter {
             return Some(InjectOutcome::Refused(HOME_NOT_SHARED.into()));
         };
         let other = !same_codex_home(&codex.home, &self.codex.home);
+        // A daemon there restarted with an API key would run the turn on it.
+        if other {
+            if let Some(problem) = processes::app_server_login_problem(
+                self.table.as_ref(),
+                self.uid,
+                &codex.home,
+                &self.implicit_home(),
+            ) {
+                return Some(InjectOutcome::Waiting(problem));
+            }
+        }
         let claim = app_server::drive::claim(&target.id)
             .filter(|_| crate::relay::codex::rollout::idle(&codex, &target.id));
         let Some(claim) = claim else {

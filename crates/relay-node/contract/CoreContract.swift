@@ -5740,6 +5740,8 @@ public struct SpawnControlTarget: Codable, Equatable, Hashable, Sendable {
     /// included.
     public let accounts: [SpawnControlAccount]
     public let activeAgents: Int
+    /// The target's `spawn:<harness>` capabilities, and
+    /// `relay:spawn-account:v1` when it reads a spawn's `account`.
     public let capabilities: [String]
     public let handlersLive: Bool
     public let id: String
@@ -5877,8 +5879,10 @@ public struct SpawnInvocationParams: Codable, Equatable, Hashable, Sendable {
 public struct SpawnInvokeParams: Codable, Equatable, Hashable, Sendable {
     /// The login the agent runs under: one of the target's `accounts` for
     /// this harness, by its `path` (a bare folder name under the node's
-    /// home, such as `.claude-work`), or an absolute folder path from a
-    /// local caller. Anything else is refused. Omitted, the harness's default
+    /// home, such as `.claude-work`), or an absolute folder path. The node
+    /// cannot tell where a spawn came from, so it takes an absolute path from
+    /// any caller, but only for a folder it watches and its owner shares,
+    /// like a name. Anything else is refused. Omitted, the harness's default
     /// login, as before. The node refuses a folder its owner has not shared
     /// (`spawn_account_refused`); the target must list it, so an older node
     /// that would ignore it is never asked.

@@ -86,8 +86,9 @@ export interface SpawnInvokeParams {
   /**
    * The login the agent runs under: one of the target's `accounts` for this
    * harness, by its `path` (a bare folder name under the node's home, such
-   * as `.claude-work`), or an absolute folder path from a local caller.
-   * Anything else is refused. Omit it for the harness's default login. The
+   * as `.claude-work`), or an absolute folder path. The node takes an
+   * absolute path from any caller, but only for a folder it watches and its
+   * owner shares. Anything else is refused. Omit it for the harness's default login. The
    * core refuses a folder its owner has not shared (`spawn_account_refused`).
    */
   account?: string;

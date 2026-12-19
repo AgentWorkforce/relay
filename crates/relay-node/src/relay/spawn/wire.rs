@@ -724,7 +724,7 @@ pub struct SpawnRequest {
     pub launch_credential: Option<Secret>,
     /// The config folder whose login the agent runs under (`account`): its
     /// bare name under the home folder, as `metadata.configured.accounts`
-    /// lists it, or an absolute path from a local caller. `None` is the
+    /// lists it, or an absolute path from any caller. `None` is the
     /// harness's default login, a spawn as before. Read here only as a
     /// path; the node checks it against the folders its owner shares
     /// (`spawn::account::resolve`) before anything starts.

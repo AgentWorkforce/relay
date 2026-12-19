@@ -1293,8 +1293,10 @@ A spawn may run under one of the shared folders' logins.
 Wire: the spawn's `input.account` (Relaycast's `action.invoke`, and the bridge's
 `spawn.invoke` param) is the folder's bare name under the home folder, as the
 listing shows it (`.claude-work`, `.codex-2`, `.claude` for the default); the
-node reads it against its own home. A local caller may give an absolute path
-instead. Absent, `null` or empty is the harness's default login, a spawn as
+node reads it against its own home. A caller may give an absolute path instead,
+usually a local one that knows the folder. The node cannot tell where a spawn
+came from, so it applies the same watched-and-shared check to an absolute path
+from any caller. Absent, `null` or empty is the harness's default login, a spawn as
 before. Anything else (a path with a separator, `.` or `..`, a drive, a NUL,
 a non-string) or `account` with `fork_from` is `spawn_invalid_input`; a fork
 resumes its source's transcript, which is in its source's own login.
@@ -1303,8 +1305,8 @@ Listing: each `spawn:<harness>` capability that offers a choice carries
 `metadata.configured.accounts`, `[{"path","label","default"}]`: the folders the
 owner shares, the default first. Both `path` and `label` are the folder's bare
 name under the home folder, never a path with the user's home in it (nor an
-email address); a shared folder elsewhere is not listed, though a local caller
-may still name it by its absolute path. Entries in another node's listing that
+email address); a shared folder elsewhere is not listed, though a caller may
+still name it by its absolute path. Entries in another node's listing that
 are not bare names are not read. The node advertises `relay:spawn-account:v1`;
 an older node ignores `account` and would spawn under its default login, so a
 caller must find that marker (or the folder in the listing) before naming

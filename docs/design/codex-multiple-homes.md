@@ -118,7 +118,7 @@ messages.
 
 A spawn names the login it runs under with `account`: the home's bare name
 under the user's home (`.codex-2`), as listed, read against the node's own
-home, or an absolute path from a local caller (Claude's config folders take
+home, or an absolute path, from any caller (Claude's config folders take
 the same field). The node accepts only a home it
 watches and the person shares, matched by real path, and refuses anything else
 `spawn_account_refused` before a place is taken. The person, not the spawn

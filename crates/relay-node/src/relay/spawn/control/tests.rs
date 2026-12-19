@@ -110,6 +110,7 @@ fn a_target_lists_the_logins_each_spawn_capability_advertises_by_name() {
         {"name":"spawn:codex","metadata":{"configured":{"accounts":[
             {"path":".codex-2","label":".codex-2"}
         ]}}},
+        {"name":"relay:spawn-account:v1","kind":"capacity"},
         {"name":"release","metadata":{"configured":{"accounts":[
             {"path":".never","label":"never"}
         ]}}},
@@ -122,6 +123,16 @@ fn a_target_lists_the_logins_each_spawn_capability_advertises_by_name() {
         label: path.into(),
         default,
     };
+    // The account marker is kept, so a caller can check for it.
+    assert_eq!(
+        listed.capabilities,
+        [
+            "spawn:claude",
+            "spawn:codex",
+            "relay:spawn-account:v1",
+            "spawn:grok"
+        ]
+    );
     // Only bare names: a path, which would carry a home folder, is not read.
     assert_eq!(
         listed.accounts,

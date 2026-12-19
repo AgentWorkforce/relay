@@ -9,7 +9,10 @@
 //!
 //! - A spawn names a folder by its bare name directly under the user's
 //!   home (`.claude-work`), as the listings publish it, resolved against
-//!   this computer's own home; a local caller may give an absolute path.
+//!   this computer's own home; a caller that knows a folder's absolute
+//!   path (a local one, usually) may give that instead. The node cannot
+//!   tell where a spawn came from, so an absolute path from any caller is
+//!   still held to the same watched and shared check.
 //!   Anything else (a separator, `..`, a relative path) is refused
 //!   (`wire::invoke`).
 //! - It is matched by its real path against the folders the harness
@@ -88,7 +91,7 @@ pub fn bare_name(name: &str) -> bool {
 }
 
 /// What a spawn may name in `account`: a bare folder name, or an absolute
-/// path from a local caller. Nothing else.
+/// path. Nothing else.
 pub fn valid_request(account: &str) -> bool {
     bare_name(account) || (!account.contains('\0') && Path::new(account).is_absolute())
 }
@@ -98,8 +101,8 @@ pub fn valid_request(account: &str) -> bool {
 /// bare name (`.claude-work`) as `path` and `label`, so no listing carries
 /// the user's home folder. A default folder is watched before it exists,
 /// but holds no login until it does, and [`resolve`] would refuse it. A
-/// watched folder elsewhere is not listed (a local caller may still name
-/// it by its absolute path).
+/// watched folder elsewhere is not listed (a caller may still name it by
+/// its absolute path).
 pub fn usable(accounts: Vec<SpawnAccount>, home: Option<&Path>) -> Vec<SpawnAccount> {
     let Some(home) = home else {
         return Vec::new();
@@ -177,7 +180,10 @@ pub fn resolve(
     }
     // A folder that does not exist has no login and no real path: refused,
     // never compared by its spelling alone.
-    let real = std::fs::canonicalize(requested).map_err(|_| unwatched())?;
+    let real = std::fs::canonicalize(requested)
+        .ok()
+        .filter(|real| real.is_dir())
+        .ok_or_else(unwatched)?;
     let found = accounts
         .into_iter()
         .find(|account| std::fs::canonicalize(&account.path).is_ok_and(|watched| watched == real));
@@ -314,6 +320,22 @@ mod tests {
             "{unshared}"
         );
         assert!(unshared.contains("has not shared"), "{unshared}");
+        // A file where a watched folder should be holds no login.
+        std::fs::write(home.path().join(".claude-file"), "").unwrap();
+        let mut with_file = accounts.clone();
+        with_file.push(SpawnAccount::new(
+            home.path().join(".claude-file"),
+            false,
+            true,
+        ));
+        assert!(resolve(
+            "Claude",
+            Some(with_file),
+            &home.path().join(".claude-file"),
+            None
+        )
+        .unwrap_err()
+        .contains("not a Claude login folder"));
         let missing = refused(&home.path().join(".claude-gone"));
         assert!(missing.contains("not a Claude login folder"), "{missing}");
         for relative in ["work/.claude-work", "..", ".", "../.claude-work", ""] {

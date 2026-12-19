@@ -24,8 +24,10 @@ pub struct SpawnInvokeParams {
     pub idempotency_key: String,
     /// The login the agent runs under: one of the target's `accounts` for
     /// this harness, by its `path` (a bare folder name under the node's
-    /// home, such as `.claude-work`), or an absolute folder path from a
-    /// local caller. Anything else is refused. Omitted, the harness's default
+    /// home, such as `.claude-work`), or an absolute folder path. The node
+    /// cannot tell where a spawn came from, so it takes an absolute path from
+    /// any caller, but only for a folder it watches and its owner shares,
+    /// like a name. Anything else is refused. Omitted, the harness's default
     /// login, as before. The node refuses a folder its owner has not shared
     /// (`spawn_account_refused`); the target must list it, so an older node
     /// that would ignore it is never asked.
@@ -83,6 +85,8 @@ pub struct SpawnControlTarget {
     pub live: bool,
     pub handlers_live: bool,
     pub stale: bool,
+    /// The target's `spawn:<harness>` capabilities, and
+    /// `relay:spawn-account:v1` when it reads a spawn's `account`.
     pub capabilities: Vec<String>,
     pub active_agents: u64,
     pub reserved_agents: u64,

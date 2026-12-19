@@ -951,3 +951,35 @@ fn a_spawn_into_a_chosen_home_never_reuses_a_daemon_signed_in_by_a_key() {
         assert_eq!(runner.account_homes.lock().unwrap().len(), 2, "{other:?}");
     }
 }
+
+#[test]
+fn delivery_into_a_chosen_home_waits_while_its_daemon_carries_a_key() {
+    let home = tempfile::tempdir().unwrap();
+    let (codex, work, homes) = homes_with_work(home.path());
+    let table = Arc::new(FakeProcesses::default());
+    running_app_server_with(
+        &table,
+        &[
+            ("CODEX_HOME", &work),
+            ("OPENAI_API_KEY", Path::new("sk-test")),
+        ],
+    );
+    let runner = Arc::new(FakeRunner::default());
+    let mut adapter = adapter(codex, runner.clone());
+    adapter.homes = homes;
+    adapter.table = table;
+    assert!(adapter.index.bind_found(THREAD, &work));
+    let message = Message {
+        delivery_id: "d1",
+        message_id: "m1",
+        text: "hi",
+        native: false,
+        codex_full_access_cwd: None,
+    };
+    let outcome = adapter.deliver(&Target::new(SessionKind::Codex, THREAD), &message);
+    assert!(
+        matches!(&outcome, Some(InjectOutcome::Waiting(reason)) if reason.contains("OPENAI_API_KEY")),
+        "{outcome:?}"
+    );
+    assert!(runner.proxies.lock().unwrap().is_empty());
+}

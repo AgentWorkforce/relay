@@ -26,7 +26,7 @@ pub(crate) async fn call(
             answer::<method::SpawnTargets, _>(raw, |_| async {
                 let workspace = workspace(core)?;
                 let mut listed = targets(workspace.kind(), &workspace_http(&workspace)?).await?;
-                with_own_accounts(core, &workspace, &mut listed);
+                with_own_accounts(core, &workspace, &mut listed).await;
                 Ok(listed)
             })
             .await,
@@ -376,9 +376,11 @@ fn target(value: &Value) -> Result<SpawnControlTarget, RpcError> {
         .iter()
         .filter_map(|v| v.as_str().or_else(|| v["name"].as_str()))
         .filter(|v| {
-            v.strip_prefix("spawn:")
-                .and_then(crate::relay::harness::HarnessId::from_name)
-                .is_some()
+            // The account marker too: a caller checks it before naming one.
+            *v == super::wire::ACCOUNT_CAPABILITY
+                || v.strip_prefix("spawn:")
+                    .and_then(crate::relay::harness::HarnessId::from_name)
+                    .is_some()
         })
         .map(str::to_string)
         .collect();
@@ -441,14 +443,26 @@ fn advertised_accounts(value: &Value) -> Vec<SpawnControlAccount> {
 /// This computer's own node lists the logins this core offers now, from
 /// its own folders, whatever the listing carried: the only node a native
 /// spawn may target (`invoke`), and the one whose folders are known here.
-fn with_own_accounts(core: &Core, workspace: &Workspace, listed: &mut SpawnTargets) {
+/// Read off the async workers and bounded (`account::Lookups`): a watched
+/// folder on a volume that stalls keeps the listing's own entries instead.
+async fn with_own_accounts(core: &Arc<Core>, workspace: &Workspace, listed: &mut SpawnTargets) {
     let own = super::node::enrolled_name(
         &core.config.app_data_dir,
         &workspace.base_url,
         &core.own_spawn_node_name(),
     );
     for target in listed.targets.iter_mut().filter(|t| t.name == own) {
-        target.accounts = own_accounts(core, &target.capabilities);
+        let (core, capabilities) = (core.clone(), target.capabilities.clone());
+        let read = super::account::Lookups::shared()
+            .run(
+                "spawn.targets".into(),
+                super::account::LOOKUP_TIMEOUT,
+                move || own_accounts(&core, &capabilities),
+            )
+            .await;
+        if let Ok(accounts) = read {
+            target.accounts = accounts;
+        }
     }
 }
 

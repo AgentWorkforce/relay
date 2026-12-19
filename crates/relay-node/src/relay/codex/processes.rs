@@ -570,7 +570,7 @@ fn process_home(table: &dyn ProcessTable, pid: i32, implicit: &Path) -> Option<P
     Some(
         table
             .environment_var(pid, "CODEX_HOME")
-            .map(|home| home.trim().to_string())
+            // As Codex reads it: untrimmed, empty meaning unset.
             .filter(|home| !home.is_empty())
             .map_or_else(|| implicit.to_path_buf(), PathBuf::from),
     )
