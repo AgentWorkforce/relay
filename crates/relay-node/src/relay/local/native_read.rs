@@ -65,6 +65,11 @@ impl LocalSessions {
             start_ms: claude::clear::start_epoch_ms(table.start_clock(), &spawned)?,
             argv: table.arguments(spawned.pid),
         };
+        // The one command watcher follows the default home's app-server, so
+        // a read in a chat proven in another Codex home has no proof here.
+        if !self.codex_in_default_home(&thread) {
+            return None;
+        }
         codex::app_server::watch::ensure(
             &executable,
             &self.config.codex.home,

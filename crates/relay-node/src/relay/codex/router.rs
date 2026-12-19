@@ -304,6 +304,10 @@ pub struct CodexRouter {
     hidden: HiddenOrder,
     stalls: Mutex<HashMap<String, super::stall::Watch>>,
     stall_timing: super::stall::Timing,
+    /// The Codex home this router delivers into when it is not the
+    /// desktop's default one (`None`): the hook's readiness is asked for
+    /// this home (`StopHookInbox::ready_for`).
+    hook_home: Option<PathBuf>,
 }
 
 impl CodexRouter {
@@ -320,12 +324,38 @@ impl CodexRouter {
             hidden: HiddenOrder::default(),
             stalls: Mutex::default(),
             stall_timing: super::stall::Timing::from_env(&|key| std::env::var(key).ok()),
+            hook_home: None,
         }
     }
 
     pub fn with_stop_hook(mut self, inbox: Arc<StopHookInbox>) -> CodexRouter {
         self.stop_hook = Some(inbox);
         self
+    }
+
+    /// A router for another shared Codex home (`home`) over `routes`. It
+    /// shares no hook inbox with this router: the hook is not installed in
+    /// that home yet (phase 4), and the inbox's claims are keyed by message
+    /// alone, so a claim the default home's hook took must not settle the
+    /// same message for a thread in another home. With no inbox its hook is
+    /// never ready, and its threads take the queue route.
+    pub(crate) fn for_home(&self, routes: Arc<dyn CodexRoutes>, home: PathBuf) -> CodexRouter {
+        CodexRouter {
+            hook_home: Some(home),
+            ..CodexRouter::new(routes)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_stop_hook(&self) -> bool {
+        self.stop_hook.is_some()
+    }
+
+    /// Whether Agent Relay's Codex hook is ready in this router's home.
+    pub(crate) fn hook_ready(&self) -> bool {
+        self.stop_hook
+            .as_ref()
+            .is_some_and(|inbox| inbox.ready_for(self.hook_home.as_deref()))
     }
 
     /// The Stop-hook route into a Conductor chat, or `None` to go on to the
@@ -347,7 +377,7 @@ impl CodexRouter {
         }
         // Never ahead of a relay message already in the thread's queue:
         // Codex runs those first, after this turn.
-        let holds = inbox.is_ready()
+        let holds = self.hook_ready()
             && self.routes.conductor_owned(thread)
             && !self.routes.idle(thread)
             && self.routes.relay_waiting(thread) == Some(false);
@@ -641,10 +671,7 @@ impl CodexRouter {
                 return outcome;
             }
         }
-        if hooks
-            && self.stop_hook.as_ref().is_some_and(|hook| hook.is_ready())
-            && routes.thread_live(thread)
-        {
+        if hooks && self.hook_ready() && routes.thread_live(thread) {
             return InjectOutcome::Waiting(WAITING_FOR_CODEX_TURN.into());
         }
         InjectOutcome::Waiting(NOT_RUNNING.into())
@@ -713,7 +740,7 @@ impl CodexRouter {
                 // the chat's next turn that it shows recaps it, once Codex
                 // records the agent's answer.
                 if let Some(inbox) = &self.stop_hook {
-                    if inbox.is_ready() && routes.conductor_owned(thread) {
+                    if self.hook_ready() && routes.conductor_owned(thread) {
                         inbox.note_unseen(thread, message_id, text);
                     }
                 }

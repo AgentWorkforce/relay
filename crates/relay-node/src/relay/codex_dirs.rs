@@ -20,8 +20,9 @@
 //! seen homes and each home's choice are kept in `codex-homes.json` in the
 //! relay home.
 //!
-//! Groundwork only: nothing outside this module and its settings reads the
-//! homes yet; discovery, delivery and the hook still use the default home.
+//! Delivery and reading use the shared homes (`local::codex_homes`): a
+//! self-registered thread proven in another shared home is delivered to and
+//! read there. Discovery and the hook still use the default home.
 
 use crate::relay::codex::CodexConfig;
 use crate::relay::config_dirs::{self, ConfigDirs, Recorded, Spec};

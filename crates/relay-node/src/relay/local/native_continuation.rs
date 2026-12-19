@@ -171,15 +171,30 @@ impl LocalInjector {
         )
     }
 
+    /// The router of the Codex home a registration's thread is proven in:
+    /// the default router as before, or another shared home's. A thread
+    /// whose home cannot be proven gets the outcome to report instead.
+    fn codex_native_router(
+        &self,
+        registration: &crate::relay::store::Registration,
+    ) -> Result<Arc<CodexRouter>, InjectOutcome> {
+        match self.codex_home_route(&registration.target) {
+            CodexRoute::Default | CodexRoute::Fleet(_) => Ok(self.codex.clone()),
+            CodexRoute::Home(router, _) => Ok(router),
+            CodexRoute::Unavailable(reason) => Err(InjectOutcome::Waiting(reason)),
+            CodexRoute::Refused(reason) => Err(InjectOutcome::Refused(reason)),
+        }
+    }
+
     pub(super) fn has_native_continuation_choice(
         &self,
         registration: &crate::relay::store::Registration,
         route: &crate::relay::inject::DeliveryRoute<'_>,
     ) -> bool {
         match registration.target.kind {
-            SessionKind::Codex => self
-                .codex
-                .native_choice(&registration.target.id, route.message_id),
+            SessionKind::Codex => self.codex_native_router(registration).is_ok_and(|router| {
+                router.native_choice(&registration.target.id, route.message_id)
+            }),
             SessionKind::Pi => crate::relay::pi::has_native_choice(
                 &self.config.pi,
                 self.config.uid,
@@ -211,7 +226,9 @@ impl LocalInjector {
             return false;
         }
         match registration.target.kind {
-            SessionKind::Codex => self.codex.native_continuation(&registration.target.id),
+            SessionKind::Codex => self
+                .codex_native_router(registration)
+                .is_ok_and(|router| router.native_continuation(&registration.target.id)),
             SessionKind::Pi => crate::relay::pi::native_continuation(
                 &self.config.pi,
                 &*self.table,
@@ -253,21 +270,27 @@ impl LocalInjector {
             );
         }
         match registration.target.kind {
-            SessionKind::Codex if route.voice_fast_until.is_some() => {
-                self.codex.inject_native_existing_fast_guarded_until(
-                    &registration.target.id,
-                    route.message_id,
-                    text,
-                    admit,
-                    route.voice_fast_until.unwrap(),
-                )
+            SessionKind::Codex => {
+                let router = match self.codex_native_router(registration) {
+                    Ok(router) => router,
+                    Err(outcome) => return outcome,
+                };
+                match route.voice_fast_until {
+                    Some(deadline) => router.inject_native_existing_fast_guarded_until(
+                        &registration.target.id,
+                        route.message_id,
+                        text,
+                        admit,
+                        deadline,
+                    ),
+                    None => router.inject_native_existing_guarded(
+                        &registration.target.id,
+                        route.message_id,
+                        text,
+                        admit,
+                    ),
+                }
             }
-            SessionKind::Codex => self.codex.inject_native_existing_guarded(
-                &registration.target.id,
-                route.message_id,
-                text,
-                admit,
-            ),
             SessionKind::Pi => crate::relay::pi::send_native_guarded(
                 &self.config.pi,
                 &*self.table,

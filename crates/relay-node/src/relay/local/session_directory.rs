@@ -94,6 +94,7 @@ impl LocalSessions {
             forced_repositories: Default::default(),
             codex_threads: Default::default(),
             codex_loaded: Default::default(),
+            codex_home_index: Default::default(),
             codex_hook: None,
             managed: None,
             openclaw: Default::default(),
@@ -193,7 +194,13 @@ impl LocalSessions {
                 };
             }
         }
-        crate::relay::session_titles::capability(&self.config, &*self.table, source, session_id)
+        crate::relay::session_titles::capability(
+            &self.config,
+            &self.codex_home_index,
+            &*self.table,
+            source,
+            session_id,
+        )
     }
 
     pub(super) fn set_native_title(
@@ -206,6 +213,7 @@ impl LocalSessions {
             return self.set_codex_title(session_id, || {
                 crate::relay::session_titles::set(
                     &self.config,
+                    &self.codex_home_index,
                     &*self.table,
                     source,
                     session_id,
@@ -229,7 +237,14 @@ impl LocalSessions {
                 );
             }
         }
-        crate::relay::session_titles::set(&self.config, &*self.table, source, session_id, title)
+        crate::relay::session_titles::set(
+            &self.config,
+            &self.codex_home_index,
+            &*self.table,
+            source,
+            session_id,
+            title,
+        )
     }
 
     pub(super) fn discovered_sessions(&self) -> Vec<DiscoveredSession> {
