@@ -151,31 +151,34 @@ describe('findDesktopProbe', () => {
     );
   });
 
-  it.skipIf(process.platform === 'win32')('rejects known helper links into package and npx cache folders', () => {
-    const packageDir = path.join(home, 'project', 'node_modules', '.bin');
-    const cacheDir = path.join(home, '.npm', '_npx', 'example');
-    const linkedDir = path.join(home, '.local', 'bin');
-    fs.mkdirSync(packageDir, { recursive: true });
-    fs.mkdirSync(cacheDir, { recursive: true });
-    fs.mkdirSync(linkedDir, { recursive: true });
-    const packageHelper = path.join(packageDir, 'agent-relay-probe');
-    const cacheHelper = path.join(cacheDir, 'agent-relay-probe');
-    const linkedHelper = path.join(linkedDir, 'agent-relay-probe');
-    fs.writeFileSync(packageHelper, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
-    fs.writeFileSync(cacheHelper, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
-    for (const target of [packageHelper, cacheHelper]) {
-      fs.symlinkSync(target, linkedHelper);
-      expect(
-        findDesktopProbe(
-          process.platform,
-          home,
-          {},
-          (candidate) => candidate === linkedHelper && isUsableBinary(candidate)
-        )
-      ).toBeNull();
-      fs.unlinkSync(linkedHelper);
+  it.skipIf(process.platform === 'win32')(
+    'rejects known helper links into package and npx cache folders',
+    () => {
+      const packageDir = path.join(home, 'project', 'node_modules', '.bin');
+      const cacheDir = path.join(home, '.npm', '_npx', 'example');
+      const linkedDir = path.join(home, '.local', 'bin');
+      fs.mkdirSync(packageDir, { recursive: true });
+      fs.mkdirSync(cacheDir, { recursive: true });
+      fs.mkdirSync(linkedDir, { recursive: true });
+      const packageHelper = path.join(packageDir, 'agent-relay-probe');
+      const cacheHelper = path.join(cacheDir, 'agent-relay-probe');
+      const linkedHelper = path.join(linkedDir, 'agent-relay-probe');
+      fs.writeFileSync(packageHelper, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+      fs.writeFileSync(cacheHelper, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+      for (const target of [packageHelper, cacheHelper]) {
+        fs.symlinkSync(target, linkedHelper);
+        expect(
+          findDesktopProbe(
+            process.platform,
+            home,
+            {},
+            (candidate) => candidate === linkedHelper && isUsableBinary(candidate)
+          )
+        ).toBeNull();
+        fs.unlinkSync(linkedHelper);
+      }
     }
-  });
+  );
   it('finds the installed macOS helper', () => {
     const installed = path.join(home, '.agentworkforce', 'desktop', 'bin', 'agent-relay-probe');
     expect(findDesktopProbe('darwin', home, {}, (candidate) => candidate === installed)).toBe(installed);
