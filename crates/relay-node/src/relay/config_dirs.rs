@@ -238,6 +238,22 @@ impl ConfigDirs {
         }
     }
 
+    /// The added and seen folders as saved: an absent file is none, an
+    /// unreadable or undecodable one is `None`.
+    pub fn recorded_checked<R: Record>(&self) -> Option<R> {
+        if self.refusal.is_some() {
+            return None;
+        }
+        let Some(file) = self.file.as_deref() else {
+            return Some(R::default());
+        };
+        match std::fs::read(file) {
+            Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(R::default()),
+            Err(_) => None,
+        }
+    }
+
     /// The added and seen folders; an absent or unreadable file is none.
     pub fn recorded<R: Record>(&self) -> R {
         if self.refusal.is_some() {
@@ -321,19 +337,25 @@ impl ConfigDirs {
         narrow_only: Option<&str>,
     ) -> Result<(), String> {
         let path = PathBuf::from(folder.trim());
-        let Some(watched) = self
-            .watched::<R>(default)
-            .into_iter()
-            .find(|dir| dir.path == path || real(&dir.path) == real(&path))
-        else {
-            return Err(format!(
-                "{} is not a watched {}.",
-                path.display(),
-                self.spec.noun
-            ));
-        };
         let spec = self.spec;
+        let not_watched = || format!("{} is not a watched {}.", path.display(), spec.noun);
+        if !self
+            .watched::<R>(default)
+            .iter()
+            .any(|dir| dir.path == path || real(&dir.path) == real(&path))
+        {
+            return Err(not_watched());
+        }
         self.try_update(|recorded: &mut R| {
+            // The origin as the locked record names it: another writer may
+            // have changed the added folders since.
+            let Some(watched) = self
+                .watched_recorded(default, recorded)
+                .into_iter()
+                .find(|dir| dir.path == path || real(&dir.path) == real(&path))
+            else {
+                return Err(not_watched());
+            };
             if let Some(refusal) = narrow_only {
                 if shared
                     && !shared_as_chosen(spec, recorded.folders(), &watched.path, watched.origin)
@@ -380,6 +402,21 @@ impl ConfigDirs {
     /// Adds `seen` to the running folders, dropping those gone from disk.
     /// The file is rewritten only when that changes it; true when it was.
     pub fn record_running<R: Record>(&self, seen: &[PathBuf]) -> bool {
+        self.record_running_pinned::<R>(seen, None)
+    }
+
+    /// [`Self::record_running`], and, given the default folder and where a
+    /// running folder is unshared by default ([`Spec::running_shared`]),
+    /// writes down "not shared" for each folder known only as running that
+    /// has no choice yet, in the same locked write: an older core reads a
+    /// missing choice as shared, so the nomination never reaches the file
+    /// without its Off. Origins are judged against the locked record, and
+    /// a choice already made is kept.
+    pub fn record_running_pinned<R: Record>(
+        &self,
+        seen: &[PathBuf],
+        default: Option<&Path>,
+    ) -> bool {
         let spec = self.spec;
         let mut changed = false;
         let saved = self.update(|recorded: &mut R| {
@@ -396,6 +433,21 @@ impl ConfigDirs {
             }
             changed = running != *recorded.running();
             *recorded.running_mut() = running;
+            if let Some(default) = default.filter(|_| !spec.running_shared) {
+                let unchosen: Vec<PathBuf> = self
+                    .watched_recorded(default, &*recorded)
+                    .into_iter()
+                    .filter(|dir| dir.origin == Origin::Running)
+                    .filter(|dir| !has_choice(recorded.folders(), &dir.path))
+                    .map(|dir| dir.path)
+                    .collect();
+                for path in unchosen {
+                    recorded
+                        .folders_mut()
+                        .insert(path, FolderChoice { shared: false });
+                    changed = true;
+                }
+            }
             changed
         });
         // True only once the change is on disk: a failed write saved nothing.

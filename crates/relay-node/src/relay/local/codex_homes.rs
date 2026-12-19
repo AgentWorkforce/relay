@@ -117,7 +117,9 @@ impl CodexHomeIndex {
             return;
         }
         state.default_home = Some(default.to_path_buf());
-        state.merge(read_saved(&file));
+        // Unreadable now: nothing is loaded, and the first save, which
+        // must read it, fails and stays pending rather than replacing it.
+        state.merge(read_saved(&file).unwrap_or_default());
         state.file = Some(file);
     }
 
@@ -148,23 +150,28 @@ impl CodexHomeIndex {
                 true
             }
             _ => {
-                state.insert(key, HomeKey::Home(home.to_path_buf()));
-                true
+                state.insert(key.clone(), HomeKey::Home(home.to_path_buf()));
+                // Another core may have bound it first: its binding, merged
+                // in by the save, stands.
+                matches!(state.homes.get(&key), Some(HomeKey::Home(bound)) if same_home(bound, home))
             }
         }
     }
 }
 
 /// The bindings `file` keeps, each entry read on its own: a malformed one
-/// is left out without losing the others.
-fn read_saved(file: &Path) -> Vec<(String, PathBuf)> {
-    let Some(saved) = std::fs::read(file)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-    else {
-        return Vec::new();
+/// (or a file that is not JSON at all) is left out without losing the
+/// others. No file is none; a file that cannot be read is an error.
+fn read_saved(file: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
-    saved["threads"]
+    let Ok(saved) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Ok(Vec::new());
+    };
+    Ok(saved["threads"]
         .as_object()
         .into_iter()
         .flatten()
@@ -173,7 +180,7 @@ fn read_saved(file: &Path) -> Vec<(String, PathBuf)> {
             let home = PathBuf::from(home.as_str()?);
             (is_uuid(&thread) && home.is_absolute()).then_some((thread, home))
         })
-        .collect()
+        .collect())
 }
 
 impl IndexState {
@@ -200,8 +207,10 @@ impl IndexState {
         }
     }
 
-    /// Saved bindings not known in this process, except any to the
-    /// default home.
+    /// Saved bindings, except any to the default home. A thread's first
+    /// binding to another home stands, as it does within one process
+    /// ([`HOME_CHANGED`]): a saved one replaces a default hint or a
+    /// different home this process bound it to without knowing it.
     fn merge(&mut self, saved: Vec<(String, PathBuf)>) {
         for (thread, home) in saved {
             if self
@@ -211,7 +220,12 @@ impl IndexState {
             {
                 continue;
             }
-            self.homes.entry(thread).or_insert(HomeKey::Home(home));
+            match self.homes.get(&thread) {
+                Some(HomeKey::Home(known)) if same_home(known, &home) => {}
+                _ => {
+                    self.homes.insert(thread, HomeKey::Home(home));
+                }
+            }
         }
     }
 
@@ -232,7 +246,8 @@ impl IndexState {
             let _lock = crate::relay::config_dirs::FileLock::exclusive(
                 &crate::relay::config_dirs::lock_path(&file),
             )?;
-            let saved = read_saved(&file);
+            // An unreadable file is never replaced: the save stays pending.
+            let saved = read_saved(&file)?;
             self.merge(saved.clone());
             // Saved bindings this core leaves out (to its own default home)
             // are another core's: they are written back unchanged.
@@ -534,12 +549,50 @@ pub(super) struct OtherHomeThreads {
     /// cannot bring the old title back.
     revision: u64,
     rows: Vec<(PathBuf, DiscoveredSession)>,
+    /// Confirmed renames by thread, with the revision each was made at:
+    /// a pass that began before one keeps its title, even for a thread
+    /// no earlier pass listed.
+    renames: HashMap<String, (u64, String)>,
+    /// Which homes were shared at the last discovery pass, for the cached
+    /// presentation filter ([`LocalSessions::without_unshared_codex`]).
+    sharing: Option<Sharing>,
+}
+
+/// The sharing of the default home and the other shared homes, by real
+/// path, as the last discovery pass read them.
+#[derive(Clone, Debug)]
+struct Sharing {
+    default_shared: bool,
+    others: Vec<PathBuf>,
+}
+
+impl Sharing {
+    fn of(homes: &HomeSet) -> Sharing {
+        Sharing {
+            default_shared: homes.default_shared,
+            others: homes
+                .others
+                .iter()
+                .map(|(path, _)| crate::relay::config_dirs::real(path))
+                .collect(),
+        }
+    }
+
+    /// Whether a thread with `hint` is in a home shared now.
+    fn allows(&self, hint: Option<HomeKey>) -> bool {
+        match hint {
+            Some(HomeKey::Home(home)) => self.others.iter().any(|other| same_home(other, &home)),
+            _ => self.default_shared,
+        }
+    }
 }
 
 impl OtherHomeThreads {
     /// A confirmed native rename (`LocalSessions::set_codex_title`).
     pub(super) fn renamed(&mut self, id: &str, title: &str) {
         self.revision = self.revision.wrapping_add(1);
+        self.renames
+            .insert(id.to_ascii_lowercase(), (self.revision, title.to_owned()));
         for (_, row) in &mut self.rows {
             if row.target.id.eq_ignore_ascii_case(id) {
                 row.title = title.to_owned();
@@ -574,6 +627,10 @@ impl LocalSessions {
         default: Option<Vec<DiscoveredSession>>,
     ) -> Option<Vec<DiscoveredSession>> {
         let homes = HomeSet::read(&self.config);
+        self.codex_other_threads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sharing = Some(Sharing::of(&homes));
         if homes.others.is_empty() {
             self.codex_other_threads
                 .lock()
@@ -657,19 +714,19 @@ impl LocalSessions {
                     .codex_other_threads
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
-                if kept.revision != revision {
-                    // Renamed while this pass read: the confirmed title
-                    // stands until a later read sees it.
-                    for (_, row) in &mut listed {
-                        if let Some((_, known)) = kept
-                            .rows
-                            .iter()
-                            .find(|(_, known)| known.target == row.target)
-                        {
-                            row.title = known.title.clone();
-                        }
+                // Renamed while this pass read: the confirmed title stands
+                // until a later read sees it. Renames this pass began after
+                // are seen in what it read, and are forgotten.
+                for (_, row) in &mut listed {
+                    if let Some((_, title)) = kept
+                        .renames
+                        .get(&row.target.id.to_ascii_lowercase())
+                        .filter(|(at, _)| *at > revision)
+                    {
+                        row.title = title.clone();
                     }
                 }
+                kept.renames.retain(|_, (at, _)| *at > revision);
                 kept.rows = listed.clone();
                 listed
             }
@@ -829,38 +886,48 @@ impl LocalSessions {
         proof.in_home(&config.home).then_some(config)
     }
 
-    /// Whether `thread` may be listed and admitted now: proven in the
-    /// default home while it is shared, or in one other shared home.
-    pub(super) fn codex_listable(&self, thread: &str) -> bool {
+    /// Whether a Codex candidate without a runtime proof may be admitted
+    /// now: proven in the default home while it is shared (whose liveness
+    /// is checked as before), or in one other shared home while a trusted
+    /// Codex of this user that drains the queue still holds its writer
+    /// lock there (`codex::processes::queue_drained_in_home`).
+    pub(super) fn codex_candidate_current(&self, thread: &str) -> bool {
         let homes = HomeSet::read(&self.config);
         match homes.prove(&self.codex_home_index, thread) {
             HomeProof::Default => homes.default_shared,
-            HomeProof::Home(..) => true,
+            HomeProof::Home(_, config) => {
+                codex::processes::queue_drained_in_home(&*self.table, self.config.uid, &config.home)
+                    .iter()
+                    .any(|held| held.eq_ignore_ascii_case(thread))
+            }
             HomeProof::Unavailable(_) | HomeProof::Refused(_) => false,
         }
     }
 
-    /// `sessions` without the Codex rows of a home not shared now, for the
-    /// published listing (`SessionDirectory::filter_presentation`), which
-    /// keeps a partition's last rows while its read fails.
+    /// Whether `target` is a Codex thread of a home not shared at the last
+    /// discovery pass. Cached only: no file is read.
+    pub(super) fn codex_unshared(&self, target: &Target) -> bool {
+        if target.kind != SessionKind::Codex {
+            return false;
+        }
+        let sharing = self
+            .codex_other_threads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sharing
+            .clone();
+        sharing.is_some_and(|sharing| !sharing.allows(self.codex_home_index.get(&target.id)))
+    }
+
+    /// `sessions` without the Codex rows of a home not shared at the last
+    /// discovery pass, for the published listing
+    /// (`SessionDirectory::filter_presentation`), which keeps a partition's
+    /// last rows while its read fails. Cached only: no file is read.
     pub(super) fn without_unshared_codex(
         &self,
         mut sessions: Vec<DiscoveredSession>,
     ) -> Vec<DiscoveredSession> {
-        if !sessions
-            .iter()
-            .any(|row| row.target.kind == SessionKind::Codex)
-        {
-            return sessions;
-        }
-        let homes = HomeSet::read(&self.config);
-        sessions.retain(|row| {
-            row.target.kind != SessionKind::Codex
-                || match self.codex_home_index.get(&row.target.id) {
-                    Some(HomeKey::Home(home)) => homes.other(&home).is_some(),
-                    _ => homes.default_shared,
-                }
-        });
+        sessions.retain(|row| !self.codex_unshared(&row.target));
         sessions
     }
 }
@@ -979,7 +1046,9 @@ impl LocalInjector {
     /// Another home's router, built on first use.
     fn home_router(&self, home: &Path, config: &CodexConfig) -> Arc<CodexRouter> {
         let mut routers = self.home_codex.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(cached) = routers.get(home) {
+        // Keyed by real path: one store, one router, however it is named.
+        let key = crate::relay::config_dirs::real(home);
+        if let Some(cached) = routers.get(&key) {
             if cached.config == *config {
                 return cached.router.clone();
             }
@@ -987,7 +1056,7 @@ impl LocalInjector {
         let routes = (self.home_routes)(config.clone(), self.table.clone(), self.config.uid);
         let router = Arc::new(self.codex.for_home(routes, home.to_path_buf()));
         routers.insert(
-            home.to_path_buf(),
+            key,
             HomeCodexRouter {
                 config: config.clone(),
                 router: router.clone(),
@@ -1033,9 +1102,8 @@ impl LocalInjector {
         self.home_codex
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .find(|(path, _)| same_home(path, home))
-            .map(|(_, cached)| cached.router.clone())
+            .get(&crate::relay::config_dirs::real(home))
+            .map(|cached| cached.router.clone())
     }
 
     /// The router that keeps a thread's pending notes and observes its

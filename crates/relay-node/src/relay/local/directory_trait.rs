@@ -238,6 +238,10 @@ impl SessionDirectory for LocalSessions {
         self.refresh_fleet_ownership();
     }
 
+    fn presentation_hides(&self, target: &Target) -> bool {
+        self.codex_unshared(target)
+    }
+
     fn filter_presentation(&self, sessions: Vec<DiscoveredSession>) -> Vec<DiscoveredSession> {
         self.without_unshared_codex(self.without_fleet_owned(sessions))
     }
@@ -293,7 +297,7 @@ impl SessionDirectory for LocalSessions {
             // read: recheck its sharing before admitting it.
             return candidate.session.live
                 && (candidate.session.target.kind != SessionKind::Codex
-                    || self.codex_listable(&candidate.session.target.id));
+                    || self.codex_candidate_current(&candidate.session.target.id));
         };
         // Rechecked in the shared Codex home the chat is proven in now.
         let Some(home) = self.runtime_home(proof) else {

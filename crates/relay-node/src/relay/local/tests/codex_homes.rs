@@ -1226,6 +1226,10 @@ fn the_published_listing_drops_a_home_turned_off_while_reads_fail() {
         .codex_homes
         .set_shared(second.to_str().unwrap(), false, &default)
         .unwrap();
+    // The filter reads no file: the next pass, failed again, refreshes it.
+    assert!(sessions
+        .discover_partition(SessionPartition::Codex)
+        .is_none());
     let ids = |rows: Vec<DiscoveredSession>| {
         rows.into_iter()
             .map(|row| row.target.id)
@@ -1241,11 +1245,16 @@ fn the_published_listing_drops_a_home_turned_off_while_reads_fail() {
         .codex_homes
         .set_shared(default.to_str().unwrap(), false, &default)
         .unwrap();
-    assert!(ids(sessions.filter_presentation(published)).is_empty());
     assert_eq!(
         sessions.discover_partition(SessionPartition::Codex),
         Some(Vec::new())
     );
+    assert!(ids(sessions.filter_presentation(published)).is_empty());
+    // A registration of a thread in a home turned off is not listed as an
+    // offline row either.
+    assert!(sessions.presentation_hides(&Target::new(SessionKind::Codex, THREAD)));
+    assert!(sessions.presentation_hides(&Target::new(SessionKind::Codex, OTHER_THREAD)));
+    assert!(!sessions.presentation_hides(&Target::new(SessionKind::Droid, THREAD)));
 }
 
 #[test]
@@ -1280,7 +1289,12 @@ fn a_kept_row_is_dropped_once_a_readable_home_also_holds_it() {
     // A copy appears in `.codex-3` while a fourth home cannot be read.
     seed_catalog(&third, &[THREAD]);
     unreadable_catalog(&world._temp.path().join(".codex-4"));
-    assert!(!listed(&sessions).contains_key(THREAD));
+    // The pass completes (the publisher would keep the old rows on `None`)
+    // and leaves the thread out.
+    let rows = sessions
+        .discover_partition(SessionPartition::Codex)
+        .expect("the pass completes");
+    assert!(!rows.iter().any(|row| row.target.id == THREAD));
 }
 
 #[test]
@@ -1302,4 +1316,75 @@ fn a_codex_candidate_is_not_admitted_once_its_home_is_turned_off() {
         .set_shared(second.to_str().unwrap(), false, &default)
         .unwrap();
     assert!(!sessions.automatic_candidate_current(&candidate));
+}
+
+#[test]
+fn a_second_home_candidate_is_not_admitted_once_its_terminal_exits() {
+    let world = world();
+    let (_, second, _) = homes(&world);
+    seed_catalog(&second, &[THREAD]);
+    terminal_in(&world, 600, &second, THREAD);
+    let sessions = LocalSessions::new(with_choices(&world), world.table.clone());
+    let candidate = sessions
+        .automatic_candidates()
+        .into_iter()
+        .find(|candidate| candidate.session.target.id == THREAD)
+        .unwrap();
+    assert!(candidate.runtime.is_none());
+    assert!(sessions.automatic_candidate_current(&candidate));
+    // The row is still in the catalog and shared, but nothing drains the
+    // queue now.
+    world.table.remove(600);
+    assert!(!sessions.automatic_candidate_current(&candidate));
+}
+
+#[test]
+fn a_thread_bound_by_another_core_first_keeps_that_home() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join(INDEX_FILE);
+    let default = temp.path().join(".codex");
+    let (second, third) = (temp.path().join(".codex-2"), temp.path().join(".codex-3"));
+    let (release, dev) = (CodexHomeIndex::default(), CodexHomeIndex::default());
+    release.attach(file.clone(), &default);
+    dev.attach(file.clone(), &default);
+    assert!(release.bind_found(THREAD, &second));
+    // The other core, never told, finds it in `.codex-3`: the saved first
+    // binding stands, in its memory and on disk.
+    assert!(!dev.bind_found(THREAD, &third));
+    assert_eq!(dev.get(THREAD), Some(bound(&second)));
+    let restarted = CodexHomeIndex::default();
+    restarted.attach(file, &default);
+    assert_eq!(restarted.get(THREAD), Some(bound(&second)));
+}
+
+#[test]
+fn an_index_file_that_cannot_be_read_is_never_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join(INDEX_FILE);
+    let default = temp.path().join(".codex");
+    let second = temp.path().join(".codex-2");
+    std::fs::write(
+        &file,
+        serde_json::json!({"threads": {OTHER_THREAD: second}}).to_string(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o200)).unwrap();
+    if std::fs::read(&file).is_ok() {
+        // Running with privileges that bypass the file's mode.
+        return;
+    }
+    let index = CodexHomeIndex::default();
+    index.attach(file.clone(), &default);
+    assert!(index.bind_found(THREAD, &temp.path().join(".codex-3")));
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // The other core's binding is still there, and this one is saved once
+    // the file can be read.
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains(OTHER_THREAD) && !saved.contains(THREAD));
+    assert!(index.bind_found(THREAD, &temp.path().join(".codex-3")));
+    let restarted = CodexHomeIndex::default();
+    restarted.attach(file, &default);
+    assert_eq!(restarted.get(OTHER_THREAD), Some(bound(&second)));
+    assert!(restarted.get(THREAD).is_some());
 }

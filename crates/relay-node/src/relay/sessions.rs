@@ -266,6 +266,13 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// Shared fleet ownership refresh, once per cadence rather than per domain.
     fn refresh_presentation_authority(&self) {}
 
+    /// Whether a registered session missing from the listing is still left
+    /// out of it, as [`Self::filter_presentation`] leaves its row out.
+    /// Must use cached data only.
+    fn presentation_hides(&self, _target: &Target) -> bool {
+        false
+    }
+
     /// Apply the latest shared authority to both fresh and retained rows.
     /// Must use cached data only; called on the presentation task.
     fn filter_presentation(&self, sessions: Vec<DiscoveredSession>) -> Vec<DiscoveredSession> {

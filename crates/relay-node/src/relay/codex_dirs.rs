@@ -192,8 +192,8 @@ impl CodexHomes {
     /// Records the `CODEX_HOME` of each trusted running Codex of this user
     /// ([`running_homes`]), at most once every `SCAN_INTERVAL` in this
     /// process for each recorded file; nothing is kept without a file. A
-    /// home known only this way is written down as unshared
-    /// ([`Self::pin_running_unshared`]). Open Settings are told when the
+    /// home known only this way is written down as unshared in the same
+    /// write ([`ConfigDirs::record_running_pinned`]). Open Settings are told when the
     /// list changed ([`CodexHomeSettings`]'s `attach`). True when it did.
     pub fn remember_running(&self, table: &dyn ProcessTable, default: &Path) -> bool {
         static LAST: Mutex<Vec<(PathBuf, Instant)>> = Mutex::new(Vec::new());
@@ -208,41 +208,12 @@ impl CodexHomes {
             }
             last.push((file.to_path_buf(), Instant::now()));
         }
-        let recorded = self.record_running(&running_homes(table));
-        let pinned = self.pin_running_unshared(default);
-        if recorded || pinned {
+        let changed = self
+            .dirs
+            .record_running_pinned::<Recorded>(&running_homes(table), Some(default));
+        if changed {
             settings_changed(file);
         }
-        recorded || pinned
-    }
-
-    /// Writes down "not shared" for each home known only from a running
-    /// process that has no choice yet. That is already what this core reads
-    /// for it, but an older core reads a missing choice as shared, and a
-    /// process's `CODEX_HOME` must not share a home on a rollback either.
-    /// True when the file changed.
-    pub fn pin_running_unshared(&self, default: &Path) -> bool {
-        let running: Vec<PathBuf> = self
-            .watched(default)
-            .into_iter()
-            .filter(|dir| dir.origin == Origin::Running && !dir.shared)
-            .map(|dir| dir.path)
-            .collect();
-        if running.is_empty() {
-            return false;
-        }
-        let mut changed = false;
-        let _ = self.dirs.update(|recorded: &mut Recorded| {
-            for path in &running {
-                if !config_dirs::has_choice(&recorded.folders, path) {
-                    recorded
-                        .folders
-                        .insert(path.clone(), FolderChoice { shared: false });
-                    changed = true;
-                }
-            }
-            changed
-        });
         changed
     }
 
@@ -253,9 +224,20 @@ impl CodexHomes {
         self.dirs.record_running::<Recorded>(seen)
     }
 
-    /// Every watched home, the default first, each once by real path.
+    /// Every watched home, the default first, each once by real path. While
+    /// the choices file cannot be read or decoded, no home but the default
+    /// is shared: a lost Off must not read as the origin's On.
     pub fn watched(&self, default: &Path) -> Vec<WatchedDir> {
-        self.dirs.watched::<Recorded>(default)
+        match self.dirs.recorded_checked::<Recorded>() {
+            Some(recorded) => self.dirs.watched_recorded(default, &recorded),
+            None => {
+                let mut watched = self.dirs.watched_recorded(default, &Recorded::default());
+                for dir in &mut watched {
+                    dir.shared &= dir.origin == Origin::Default;
+                }
+                watched
+            }
+        }
     }
 
     /// Every shared watched home, the default first when shared.
@@ -723,8 +705,33 @@ mod tests {
         homes
             .set_shared(&running.display().to_string(), true, &default)
             .unwrap();
-        assert!(!homes.pin_running_unshared(&default));
+        assert!(!homes.dirs.record_running_pinned::<Recorded>(
+            &[running.clone(), sibling.clone()],
+            Some(&default)
+        ));
         assert!(homes.shared(&default).contains(&running));
+    }
+
+    #[test]
+    fn an_unreadable_choices_file_shares_no_home_but_the_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let default = root.join(".codex");
+        std::fs::create_dir(&default).unwrap();
+        let sibling = home(&root.join(".codex-2"), "auth.json");
+        let homes = homes(root);
+        assert_eq!(
+            homes.shared(&default),
+            vec![default.clone(), sibling.clone()]
+        );
+        homes
+            .set_shared(&sibling.display().to_string(), false, &default)
+            .unwrap();
+        // The Off cannot be read back: the sibling is not shared again.
+        std::fs::write(homes.file().unwrap(), b"{ not json").unwrap();
+        assert_eq!(homes.shared(&default), vec![default.clone()]);
+        let watched = homes.watched(&default);
+        assert!(watched.iter().any(|dir| dir.path == sibling && !dir.shared));
     }
 
     #[test]
