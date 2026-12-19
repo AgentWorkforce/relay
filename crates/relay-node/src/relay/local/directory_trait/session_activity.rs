@@ -9,6 +9,30 @@ use crate::relay::activity::{self, AgentTurn, SessionActivity};
 static TRANSCRIPTS: std::sync::LazyLock<std::sync::Mutex<HashMap<Target, PathBuf>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Codex rollouts found before, by the Codex home they were found in and
+/// the thread: a home turned off, or a thread proven in another home, never
+/// reaches a path found in the old one.
+static ROLLOUTS: std::sync::LazyLock<std::sync::Mutex<HashMap<(PathBuf, Target), PathBuf>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn remembered_rollout(
+    home: &Path,
+    target: &Target,
+    find: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let key = (home.to_path_buf(), target.clone());
+    let mut known = ROLLOUTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(path) = known.get(&key).filter(|path| path.is_file()) {
+        return Some(path.clone());
+    }
+    let path = find()?;
+    if known.len() >= 512 {
+        known.clear();
+    }
+    known.insert(key, path.clone());
+    Some(path)
+}
+
 fn remembered(target: &Target, find: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
     let mut known = TRANSCRIPTS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(path) = known.get(target).filter(|path| path.is_file()) {
@@ -82,11 +106,17 @@ impl LocalSessions {
                         .flatten();
                 }
                 SessionKind::Codex => {
-                    // Read in the Codex home the thread is in.
-                    let path = remembered(target, || {
-                        let config = homes.hinted(&self.codex_home_index, &target.id)?;
-                        rollout::rollout_path(&config, &target.id)
-                    });
+                    // Read in the Codex home the thread is in, decided before
+                    // any remembered path is used: a home no longer shared
+                    // is not read at all.
+                    let path =
+                        homes
+                            .hinted(&self.codex_home_index, &target.id)
+                            .and_then(|config| {
+                                remembered_rollout(&config.home, target, || {
+                                    rollout::rollout_path(&config, &target.id)
+                                })
+                            });
                     if let Some(path) = path {
                         seen.turn = RolloutSummary::read(&path).map(|summary| {
                             if summary.is_idle() {

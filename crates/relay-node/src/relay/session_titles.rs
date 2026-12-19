@@ -54,8 +54,11 @@ pub fn validate_title(title: &str) -> Result<String, RpcError> {
     Ok(title.to_owned())
 }
 
+/// `codex_homes` is the session directory's record of which Codex home each
+/// thread was proven in (`local::CodexHomeIndex`).
 pub fn capability(
     config: &LocalConfig,
+    codex_homes: &crate::relay::local::CodexHomeIndex,
     table: &dyn ProcessTable,
     source: &str,
     id: &str,
@@ -69,7 +72,8 @@ pub fn capability(
                 return unsupported("Install Codex to edit this session title.");
             }
             // In the one shared Codex home that holds the thread.
-            let Some(codex) = crate::relay::local::proven_codex_config(config, id) else {
+            let Some(codex) = crate::relay::local::proven_codex_config(config, codex_homes, id)
+            else {
                 return unsupported("This Codex thread is unavailable or archived.");
             };
             if crate::relay::codex::threads::contains_unarchived(&codex, id) != Some(true) {
@@ -85,6 +89,7 @@ pub fn capability(
 
 pub fn set(
     config: &LocalConfig,
+    codex_homes: &crate::relay::local::CodexHomeIndex,
     table: &dyn ProcessTable,
     source: &str,
     id: &str,
@@ -98,7 +103,7 @@ pub fn set(
                 app_server,
                 runner::{CodexRunner, SystemRunner},
             };
-            let status = capability(config, table, source, id);
+            let status = capability(config, codex_homes, table, source, id);
             if !status.supported {
                 return Err(status.reason.unwrap_or_default());
             }
@@ -107,7 +112,7 @@ pub fn set(
                 .executable
                 .as_ref()
                 .ok_or("Codex is not installed.")?;
-            let codex = crate::relay::local::proven_codex_config(config, id)
+            let codex = crate::relay::local::proven_codex_config(config, codex_homes, id)
                 .ok_or("This Codex thread is unavailable or archived.")?;
             let mut stream = SystemRunner
                 .proxy_in_home(executable, &codex.home, &codex.sqlite_home)

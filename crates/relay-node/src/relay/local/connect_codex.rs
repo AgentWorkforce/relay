@@ -92,8 +92,9 @@ impl LocalInjector {
     }
 
     /// The router a lost route last used: the fleet worker's, else the
-    /// other Codex home's the thread was last proven in. Cloned, so no lock
-    /// is held through its queue and rollout reads.
+    /// other Codex home's the thread was last proven in while that home is
+    /// still shared. Cloned, so no lock is held through its queue and
+    /// rollout reads.
     fn cached_codex_router(&self, target: &Target) -> Option<Arc<CodexRouter>> {
         self.fleet_codex
             .lock()
@@ -111,7 +112,14 @@ impl LocalInjector {
                 }
                 CodexRoute::Default => self.codex.cancel(&target.id, message_id),
                 CodexRoute::Unavailable(_) | CodexRoute::Refused(_) => {
-                    if let Some(router) = self.cached_codex_router(target) {
+                    let cleanup = self
+                        .fleet_codex
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&target.key())
+                        .map(|cached| cached.router.clone())
+                        .or_else(|| self.cleanup_home_router(target));
+                    if let Some(router) = cleanup {
                         router.cancel(&target.id, message_id);
                     }
                 }

@@ -396,15 +396,12 @@ impl SessionDirectory for LocalSessions {
                 .collect::<Vec<_>>()
         };
         // Each thread's archive is read in the Codex home it is in.
-        let homes = super::codex_homes::HomeSet::read(&self.config);
-        let mut codex = HashSet::new();
-        let codex_targets = targets.iter().filter(|t| t.kind == SessionKind::Codex);
-        for (config, members) in homes.group(&self.codex_home_index, codex_targets) {
-            codex.extend(codex::threads::archived_ids(
-                &config,
-                members.iter().map(|t| t.id.as_str()),
-            ));
-        }
+        // A thread with no recorded home is looked for among archived rows
+        // too (`HomeSet::archived`).
+        let codex = super::codex_homes::HomeSet::read(&self.config).archived(
+            &self.codex_home_index,
+            targets.iter().filter(|t| t.kind == SessionKind::Codex),
+        );
         let opencode = of_kind(&[SessionKind::OpenCode, SessionKind::OpenCodeOpen]);
         let opencode = crate::relay::opencode::archived_ids(&self.config.opencode, opencode);
         // A Claude app session's archive is learned from the send it

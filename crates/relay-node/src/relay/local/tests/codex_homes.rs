@@ -4,7 +4,9 @@
 use super::*;
 use crate::relay::codex_dirs::CodexHomes;
 use crate::relay::inject::InputStore;
-use crate::relay::local::codex_homes::{HomeKey, HOME_NOT_SHARED, IN_SEVERAL_HOMES};
+use crate::relay::local::codex_homes::{
+    HomeKey, HOMES_UNREADABLE, HOME_NOT_SHARED, IN_SEVERAL_HOMES,
+};
 
 /// What one home's routes were asked to queue: (home, thread).
 type Sent = Arc<Mutex<Vec<(PathBuf, String)>>>;
@@ -22,8 +24,9 @@ impl CodexRoutes for HomeQueue {
             sqlite_home: self.home.clone(),
         })
     }
+    /// Codex recorded every handoff once the test marks the home so.
     fn recorded(&self, _: &str, _: &str) -> bool {
-        false
+        self.home.join("RECORDED").exists()
     }
     fn queue_waiting(&self, _: &str, _: &str) -> Option<bool> {
         Some(false)
@@ -415,4 +418,237 @@ fn the_default_homes_threads_are_delivered_as_before() {
         })
     );
     assert!(beside.home_codex.lock().unwrap().is_empty());
+}
+
+/// A catalog Codex cannot have written: no `archived` column, so it can
+/// never be read as holding or not holding a thread.
+fn unreadable_catalog(home: &Path) {
+    std::fs::create_dir_all(home).unwrap();
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+    db.execute_batch("create table threads (id text)").unwrap();
+}
+
+/// A config whose Codex home choices are kept in a file, so a test can turn
+/// one off.
+fn with_choices(world: &World) -> LocalConfig {
+    let file = world._temp.path().join("relay").join("codex-homes.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let mut config = world.sessions.config.clone();
+    config.codex_homes = CodexHomes::at(Some(file), Vec::new());
+    config
+}
+
+fn archive(home: &Path, thread: &str) {
+    rusqlite::Connection::open(home.join("state_5.sqlite"))
+        .unwrap()
+        .execute("update threads set archived = 1 where id = ?1", [thread])
+        .unwrap();
+}
+
+#[test]
+fn an_unreadable_catalog_leaves_a_thread_unproven() {
+    let world = world();
+    let (default, second, third) = homes(&world);
+    seed_codex_thread(&default, OTHER_THREAD);
+    seed_codex_thread(&second, THREAD);
+    // A third home whose catalog cannot be read may hold a second copy.
+    unreadable_catalog(&third);
+    let sent = sent();
+    let injector = injector(&world, &sent);
+    let target = Target::new(SessionKind::Codex, THREAD);
+    assert!(matches!(
+        injector.inject(&target, "unproven", "hello"),
+        InjectOutcome::Waiting(reason) if reason == HOMES_UNREADABLE
+    ));
+    assert!(matches!(
+        injector.inject_connect(&target, "unproven-connect", "hello"),
+        InjectOutcome::Retry(reason) if reason == HOMES_UNREADABLE
+    ));
+    assert_eq!(injector.codex_config_for(&target), None);
+    assert!(sent.lock().unwrap().is_empty());
+
+    // An unreadable default catalog counts too.
+    std::fs::remove_dir_all(&third).unwrap();
+    std::fs::remove_dir_all(&default).unwrap();
+    unreadable_catalog(&default);
+    assert!(matches!(
+        injector.inject(&target, "default-unreadable", "hello"),
+        InjectOutcome::Waiting(reason) if reason == HOMES_UNREADABLE
+    ));
+    assert!(sent.lock().unwrap().is_empty());
+
+    // A home with no catalog at all (signed in, never run) holds nothing.
+    std::fs::remove_dir_all(&default).unwrap();
+    std::fs::create_dir_all(&default).unwrap();
+    std::fs::create_dir_all(&third).unwrap();
+    std::fs::write(third.join("auth.json"), "{}").unwrap();
+    assert!(handed(&injector.inject(&target, "readable", "hello")));
+    assert_eq!(*sent.lock().unwrap(), [(second, THREAD.to_string())]);
+}
+
+#[test]
+fn an_unshared_default_home_is_not_counted() {
+    let world = world();
+    let (default, second, _) = homes(&world);
+    seed_codex_thread(&default, THREAD);
+    seed_codex_thread(&second, THREAD);
+    let config = with_choices(&world);
+    config
+        .codex_homes
+        .set_shared(default.to_str().unwrap(), false, &default)
+        .unwrap();
+    let sent = sent();
+    let injector = injector_with(
+        &world,
+        config,
+        &sent,
+        Arc::new(codex::stop_hook::StopHookInbox::default()),
+    );
+    let target = Target::new(SessionKind::Codex, THREAD);
+    assert!(handed(&injector.inject(&target, "only-shared", "hello")));
+    assert_eq!(*sent.lock().unwrap(), [(second, THREAD.to_string())]);
+}
+
+#[test]
+fn activity_stops_once_a_home_is_unshared() {
+    let world = world();
+    let (default, second, _) = homes(&world);
+    seed_codex_thread(&second, THREAD);
+    let fixture = include_str!("../../../../tests/fixtures/codex/rollout.jsonl");
+    let directory = second.join("sessions/2026/12/19");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(
+        directory.join(format!("rollout-2026-12-19T08-00-00-{THREAD}.jsonl")),
+        fixture,
+    )
+    .unwrap();
+    let config = with_choices(&world);
+    let sessions = LocalSessions::new(config.clone(), world.table.clone());
+    let target = Target::new(SessionKind::Codex, THREAD);
+    let turn = |sessions: &LocalSessions| {
+        sessions
+            .activity(&[(target.clone(), None)])
+            .get(&target)
+            .and_then(|seen| seen.turn.clone())
+    };
+    assert!(matches!(
+        turn(&sessions),
+        Some(crate::relay::activity::AgentTurn::Idle)
+    ));
+    // The rollout found before is not read once its home is turned off.
+    config
+        .codex_homes
+        .set_shared(second.to_str().unwrap(), false, &default)
+        .unwrap();
+    assert_eq!(turn(&sessions), None);
+}
+
+#[test]
+fn a_thread_archived_in_another_home_is_found_after_a_restart() {
+    let world = world();
+    let (default, second, _) = homes(&world);
+    seed_codex_thread(&default, OTHER_THREAD);
+    seed_codex_thread(&second, THREAD);
+    archive(&second, THREAD);
+    // A fresh index, as after a restart.
+    let sessions = LocalSessions::new(world.sessions.config.clone(), world.table.clone());
+    let target = Target::new(SessionKind::Codex, THREAD);
+    let other = Target::new(SessionKind::Codex, OTHER_THREAD);
+    assert_eq!(
+        sessions.archived(&[target.clone(), other.clone()]),
+        HashSet::from([target.clone()])
+    );
+    // Its home is now known: delivery refuses rather than using the default.
+    assert_eq!(
+        sessions.codex_home_index.get(THREAD),
+        Some(HomeKey::Home(second.clone()))
+    );
+
+    // Archived in two homes, or archived in one and live in another, it is
+    // never archived: that would release a live agent.
+    let fresh = LocalSessions::new(world.sessions.config.clone(), world.table.clone());
+    seed_codex_thread(&homes(&world).2, THREAD);
+    assert!(fresh.archived(&[target.clone()]).is_empty());
+    archive(&homes(&world).2, THREAD);
+    let fresh = LocalSessions::new(world.sessions.config.clone(), world.table.clone());
+    assert!(fresh.archived(&[target]).is_empty());
+}
+
+#[test]
+fn a_home_turned_off_is_not_observed_through_its_cached_router() {
+    let world = world();
+    let (default, second, _) = homes(&world);
+    seed_codex_thread(&second, THREAD);
+    let config = with_choices(&world);
+    let sent = sent();
+    let injector = injector_with(
+        &world,
+        config.clone(),
+        &sent,
+        Arc::new(codex::stop_hook::StopHookInbox::default()),
+    );
+    let target = Target::new(SessionKind::Codex, THREAD);
+    assert!(handed(
+        &injector.inject_connect(&target, "handoff", "hello")
+    ));
+    std::fs::write(second.join("RECORDED"), "").unwrap();
+    assert_eq!(
+        injector.observe_connect(&target, "handoff", "hello"),
+        InjectOutcome::Delivered
+    );
+
+    config
+        .codex_homes
+        .set_shared(second.to_str().unwrap(), false, &default)
+        .unwrap();
+    // Its rollout is no longer read: the handoff stays in doubt.
+    assert!(matches!(
+        injector.observe_connect(&target, "handoff", "hello"),
+        InjectOutcome::InDoubt(reason) if reason.contains(HOME_NOT_SHARED)
+    ));
+    assert!(injector.hinted_home_router(&target).is_none());
+    assert!(injector.bookkeeping_router(&target).is_none());
+    // Withdrawing the relay's own handoff still reaches it.
+    assert!(injector.cleanup_router(&target).is_some());
+}
+
+#[test]
+fn another_homes_router_shares_no_hook_inbox() {
+    let world = world();
+    let (_, second, _) = homes(&world);
+    seed_codex_thread(&second, THREAD);
+    let sent = sent();
+    let inbox = Arc::new(codex::stop_hook::StopHookInbox::default());
+    inbox.set_ready(true);
+    let injector = injector_with(&world, world.sessions.config.clone(), &sent, inbox);
+    let CodexRoute::Home(router, _) =
+        injector.codex_route(&Target::new(SessionKind::Codex, THREAD))
+    else {
+        panic!("the thread's own home");
+    };
+    assert!(!router.hook_ready());
+    assert!(!router.has_stop_hook());
+}
+
+#[test]
+fn a_title_is_never_changed_in_the_default_home_for_a_thread_proven_elsewhere() {
+    let world = world();
+    let (default, second, _) = homes(&world);
+    seed_codex_thread(&second, THREAD);
+    let config = with_choices(&world);
+    let index = CodexHomeIndex::default();
+    assert_eq!(
+        crate::relay::local::proven_codex_config(&config, &index, THREAD).map(|c| c.home),
+        Some(second.clone())
+    );
+    // A copy appears in the default home and the other home is turned off.
+    seed_codex_thread(&default, THREAD);
+    config
+        .codex_homes
+        .set_shared(second.to_str().unwrap(), false, &default)
+        .unwrap();
+    assert_eq!(
+        crate::relay::local::proven_codex_config(&config, &index, THREAD),
+        None
+    );
 }

@@ -35,6 +35,10 @@ pub(super) const HOME_CHANGED: &str = "This Codex thread moved to another Codex 
 pub(super) const LEFT_HOME: &str = "This Codex thread is no longer in its Codex home.";
 /// The catalog of the home a thread was proven in cannot be read.
 pub(super) const HOME_UNREADABLE: &str = "Waiting — this Codex thread's Codex home cannot be read";
+/// Another shared home's catalog cannot be read, so the thread cannot be
+/// proven to be in one home only.
+pub(super) const HOMES_UNREADABLE: &str =
+    "Waiting — a shared Codex home cannot be read, so Agent Relay cannot tell which home holds this thread";
 
 /// The most threads remembered in the default home; those in another home
 /// are always kept, as they must never fall back to the default.
@@ -102,16 +106,30 @@ impl HomeProof {
 /// The shared Codex homes as read now: the default and the others.
 pub(super) struct HomeSet<'a> {
     default: &'a CodexConfig,
+    /// Whether the person shares the default home. Delivery to it does not
+    /// change either way (as before other homes), but an unshared default
+    /// home's catalog is not read to prove another home.
+    default_shared: bool,
     /// Every other shared home, by absolute path.
     others: Vec<(PathBuf, CodexConfig)>,
+}
+
+/// Whether `config`'s catalog holds `thread` unarchived: `None` while the
+/// catalog cannot be read. A home with no catalog at all (only `auth.json`)
+/// holds nothing.
+fn holds(config: &CodexConfig, thread: &str) -> Option<bool> {
+    if !config.sqlite_home.join("state_5.sqlite").exists() {
+        return Some(false);
+    }
+    codex::threads::contains_unarchived(config, thread)
 }
 
 impl<'a> HomeSet<'a> {
     /// Read again on every call, so a home turned off is not used again.
     pub(super) fn read(config: &'a LocalConfig) -> HomeSet<'a> {
-        let others = config
-            .codex_homes
-            .shared_configs(&config.codex)
+        let shared = config.codex_homes.shared_configs(&config.codex);
+        let default_shared = shared.iter().any(|(path, _)| path == &config.codex.home);
+        let others = shared
             .into_iter()
             .filter(|(path, home)| {
                 path != &config.codex.home
@@ -122,8 +140,24 @@ impl<'a> HomeSet<'a> {
             .collect();
         HomeSet {
             default: &config.codex,
+            default_shared,
             others,
         }
+    }
+
+    /// The homes whose catalogs count toward a proof: the default while it
+    /// is shared, and every other shared home.
+    fn counted(&self) -> Vec<(HomeKey, &CodexConfig)> {
+        let mut counted = Vec::new();
+        if self.default_shared {
+            counted.push((HomeKey::Default, self.default));
+        }
+        counted.extend(
+            self.others
+                .iter()
+                .map(|(path, config)| (HomeKey::Home(path.clone()), config)),
+        );
+        counted
     }
 
     /// Another shared home's configuration, by its watched path.
@@ -155,40 +189,98 @@ impl<'a> HomeSet<'a> {
             // Only the default home: unchanged from before other homes.
             return HomeProof::Default;
         }
-        let in_default = codex::threads::contains_unarchived(self.default, thread) == Some(true);
+        // An unreadable catalog is not absence: it may hold a second copy.
         let mut found = Vec::new();
         let mut unreadable = Vec::new();
-        for (path, config) in &self.others {
-            match codex::threads::contains_unarchived(config, thread) {
-                Some(true) => found.push((path, config)),
+        for (key, config) in self.counted() {
+            match holds(config, thread) {
+                Some(true) => found.push((key, config)),
                 Some(false) => {}
-                None => unreadable.push(path),
+                None => unreadable.push(key),
             }
         }
-        match (in_default, found.as_slice()) {
-            (true, [_, ..]) | (false, [_, _, ..]) => HomeProof::Refused(IN_SEVERAL_HOMES.into()),
-            (false, [(path, config)]) => {
-                if matches!(&hint, Some(HomeKey::Home(home)) if home != *path) {
+        match found.as_slice() {
+            [_, _, ..] => HomeProof::Refused(IN_SEVERAL_HOMES.into()),
+            [_] if !unreadable.is_empty() => HomeProof::Unavailable(HOMES_UNREADABLE.into()),
+            [(HomeKey::Home(path), config)] => {
+                if matches!(&hint, Some(HomeKey::Home(home)) if home != path) {
                     return HomeProof::Refused(HOME_CHANGED.into());
                 }
-                index.record(thread, HomeKey::Home((*path).clone()));
-                HomeProof::Home((*path).clone(), (*config).clone())
+                index.record(thread, HomeKey::Home(path.clone()));
+                HomeProof::Home(path.clone(), (*config).clone())
             }
-            (true, []) => {
+            [(HomeKey::Default, _)] => {
                 if matches!(hint, Some(HomeKey::Home(_))) {
                     return HomeProof::Refused(HOME_CHANGED.into());
                 }
                 index.record(thread, HomeKey::Default);
                 HomeProof::Default
             }
-            (false, []) => match hint {
-                Some(HomeKey::Home(home)) if unreadable.contains(&&home) => {
+            [] => match hint {
+                Some(HomeKey::Home(home)) if unreadable.contains(&HomeKey::Home(home.clone())) => {
                     HomeProof::Unavailable(HOME_UNREADABLE.into())
                 }
                 Some(HomeKey::Home(_)) => HomeProof::Refused(LEFT_HOME.into()),
+                _ if !unreadable.is_empty() => HomeProof::Unavailable(HOMES_UNREADABLE.into()),
+                // In no shared catalog: the default, as before other homes.
                 _ => HomeProof::Default,
             },
         }
+    }
+
+    /// Those of `targets` whose catalog row is archived, each read in its
+    /// own home. A thread with no recorded home (after a restart, say) is
+    /// archived only when exactly one counted home has its row archived
+    /// and none holds it unarchived or cannot be read: archiving releases
+    /// the agent, so an uncertain thread is never archived.
+    pub(super) fn archived<'t>(
+        &self,
+        index: &CodexHomeIndex,
+        targets: impl IntoIterator<Item = &'t Target>,
+    ) -> HashSet<String> {
+        let targets: Vec<&Target> = targets.into_iter().collect();
+        if self.others.is_empty() {
+            return codex::threads::archived_ids(
+                self.default,
+                targets.iter().map(|t| t.id.as_str()),
+            );
+        }
+        let (hinted, unhinted): (Vec<&Target>, Vec<&Target>) = targets
+            .into_iter()
+            .partition(|target| index.get(&target.id).is_some());
+        let mut archived = HashSet::new();
+        for (config, members) in self.group(index, hinted) {
+            archived.extend(codex::threads::archived_ids(
+                &config,
+                members.iter().map(|t| t.id.as_str()),
+            ));
+        }
+        if unhinted.is_empty() {
+            return archived;
+        }
+        let counted = self.counted();
+        let mut homes_of: HashMap<String, Vec<HomeKey>> = HashMap::new();
+        for (key, config) in &counted {
+            for id in codex::threads::archived_ids(config, unhinted.iter().map(|t| t.id.as_str())) {
+                homes_of.entry(id).or_default().push(key.clone());
+            }
+        }
+        for (id, homes) in homes_of {
+            let [home] = homes.as_slice() else {
+                continue;
+            };
+            if counted
+                .iter()
+                .any(|(_, config)| holds(config, &id) != Some(false))
+            {
+                continue;
+            }
+            if let HomeKey::Home(_) = home {
+                index.record(&id, home.clone());
+            }
+            archived.insert(id);
+        }
+        archived
     }
 
     /// The configuration to read `thread` with in bulk reads (presence,
@@ -225,10 +317,15 @@ impl<'a> HomeSet<'a> {
 }
 
 /// The configuration of the one shared home that holds `thread`, proven
-/// now with no earlier hint (`session_titles`).
-pub(crate) fn proven_config(config: &LocalConfig, thread: &str) -> Option<CodexConfig> {
+/// now with the session directory's `index` (`session_titles`): a thread
+/// proven in another home is never renamed in the default home.
+pub(crate) fn proven_config(
+    config: &LocalConfig,
+    index: &CodexHomeIndex,
+    thread: &str,
+) -> Option<CodexConfig> {
     HomeSet::read(config)
-        .prove(&CodexHomeIndex::default(), thread)
+        .prove(index, thread)
         .config(&config.codex)
 }
 
@@ -347,26 +444,53 @@ impl LocalInjector {
     }
 
     /// The router of the other home `target` was last proven in, if one
-    /// was built: never the default router.
+    /// was built and that home is still shared: never the default router.
+    /// Reads (observing a handoff, a notice, a stall) go through this.
     pub(super) fn hinted_home_router(&self, target: &Target) -> Option<Arc<CodexRouter>> {
         let Some(HomeKey::Home(home)) = self.home_index.get(&target.id) else {
             return None;
         };
+        HomeSet::read(&self.config).other(&home)?;
+        self.cached_home_router(&home)
+    }
+
+    /// [`Self::hinted_home_router`] even for a home no longer shared, for
+    /// cleanup alone: withdrawing the relay's own handoff from that home's
+    /// queue reads and delivers nothing.
+    pub(super) fn cleanup_home_router(&self, target: &Target) -> Option<Arc<CodexRouter>> {
+        let Some(HomeKey::Home(home)) = self.home_index.get(&target.id) else {
+            return None;
+        };
+        self.cached_home_router(&home)
+    }
+
+    fn cached_home_router(&self, home: &Path) -> Option<Arc<CodexRouter>> {
         self.home_codex
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .get(&home)
+            .get(home)
             .map(|cached| cached.router.clone())
     }
 
-    /// The router that keeps a thread's waits, pending notes and handoffs,
-    /// for bookkeeping that never delivers: the proven home's, else the
-    /// home it was last proven in. `None` when neither is known.
+    /// The router that keeps a thread's pending notes and observes its
+    /// notices, for bookkeeping that never delivers: the proven home's,
+    /// else the still-shared home it was last proven in. `None` when
+    /// neither is known.
     pub(super) fn bookkeeping_router(&self, target: &Target) -> Option<Arc<CodexRouter>> {
         match self.codex_home_route(target) {
             CodexRoute::Default | CodexRoute::Fleet(_) => Some(self.codex.clone()),
             CodexRoute::Home(router, _) => Some(router),
             CodexRoute::Unavailable(_) | CodexRoute::Refused(_) => self.hinted_home_router(target),
+        }
+    }
+
+    /// [`Self::bookkeeping_router`] for cancelling and forgetting a wait:
+    /// it may reach a home no longer shared (`cleanup_home_router`).
+    pub(super) fn cleanup_router(&self, target: &Target) -> Option<Arc<CodexRouter>> {
+        match self.codex_home_route(target) {
+            CodexRoute::Default | CodexRoute::Fleet(_) => Some(self.codex.clone()),
+            CodexRoute::Home(router, _) => Some(router),
+            CodexRoute::Unavailable(_) | CodexRoute::Refused(_) => self.cleanup_home_router(target),
         }
     }
 

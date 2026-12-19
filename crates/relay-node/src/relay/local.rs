@@ -2254,7 +2254,7 @@ impl Injector for LocalInjector {
 
     fn forget_codex_wait(&self, target: &Target, message_id: &str) {
         if target.kind == SessionKind::Codex {
-            if let Some(router) = self.bookkeeping_router(target) {
+            if let Some(router) = self.cleanup_router(target) {
                 router.forget_waiting(&target.id, message_id);
             }
         }
@@ -2308,7 +2308,7 @@ impl Injector for LocalInjector {
 
     fn cancel(&self, target: &Target, message_id: &str) {
         if target.kind == SessionKind::Codex {
-            if let Some(router) = self.bookkeeping_router(target) {
+            if let Some(router) = self.cleanup_router(target) {
                 router.cancel(&target.id, message_id);
             }
         } else if matches!(

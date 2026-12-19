@@ -333,14 +333,22 @@ impl CodexRouter {
         self
     }
 
-    /// A router for another shared Codex home (`home`) over `routes`, with
-    /// this router's hook inbox, whose readiness it asks for that home.
+    /// A router for another shared Codex home (`home`) over `routes`. It
+    /// shares no hook inbox with this router: the hook is not installed in
+    /// that home yet (phase 4), and the inbox's claims are keyed by message
+    /// alone, so a claim the default home's hook took must not settle the
+    /// same message for a thread in another home. With no inbox its hook is
+    /// never ready, and its threads take the queue route.
     pub(crate) fn for_home(&self, routes: Arc<dyn CodexRoutes>, home: PathBuf) -> CodexRouter {
         CodexRouter {
-            stop_hook: self.stop_hook.clone(),
             hook_home: Some(home),
             ..CodexRouter::new(routes)
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_stop_hook(&self) -> bool {
+        self.stop_hook.is_some()
     }
 
     /// Whether Agent Relay's Codex hook is ready in this router's home.
