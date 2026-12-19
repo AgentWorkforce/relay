@@ -365,8 +365,8 @@ pub fn codex_stop_hook(socket: Option<&Path>, build: &Build) -> Result<()> {
             "stop_hook_active": hook["stop_hook_active"],
             "cwd": hook["cwd"],
         });
-        // The Codex home this hook runs in, whose inbox answers it; none
-        // for the default home (`codex::stop_hook::HomeHooks`).
+        // The Codex home this hook runs in, whose inbox answers it
+        // (`codex::stop_hook::HomeHooks`).
         let codex_home = codex_hook_home();
         if let Some(home) = &codex_home {
             body["codex_home"] = json!(home);
@@ -429,11 +429,12 @@ pub fn codex_stop_hook(socket: Option<&Path>, build: &Build) -> Result<()> {
     })
 }
 
-/// The `CODEX_HOME` Codex runs this hook with, as an absolute path; `None`
-/// when it is not set, which is the default home.
+/// The Codex home Codex runs this hook in, as Codex picks it: its
+/// `CODEX_HOME`, else `~/.codex`. Named even when it is `~/.codex`, as the
+/// core's own default may be another home (its own `CODEX_HOME`).
 fn codex_hook_home() -> Option<String> {
-    let home = std::env::var_os("CODEX_HOME").filter(|home| !home.is_empty())?;
-    let home = std::path::PathBuf::from(home);
+    let env = |key: &str| std::env::var(key).ok();
+    let home = crate::relay::codex::default_home(&env, &paths::home().ok()?);
     let home = std::fs::canonicalize(&home).unwrap_or(home);
     Some(home.to_string_lossy().into_owned())
 }

@@ -58,6 +58,10 @@ impl CodexRoutes for HomeQueue {
         Ok(())
     }
     fn cleanup(&self, _: &str, _: &str) {}
+    /// A Conductor chat once the test marks the home so.
+    fn conductor_owned(&self, _: &str) -> bool {
+        self.home.join("CONDUCTOR").exists()
+    }
 }
 
 /// The default home, and the `.codex-2` and `.codex-3` siblings beside it.
@@ -789,9 +793,46 @@ fn a_home_thread_uses_the_hook_route_once_its_hook_is_ready() {
     assert!(handed(&outcome), "{outcome:?}");
     assert_eq!(sent.lock().unwrap().len(), 1);
 
+    // Its turns are never steered or interrupted, whichever route.
+    assert!(!router.recovers());
+
     // Unshared, its hook is no longer ready.
     hooks.set_shared(&[]);
     assert!(!router.hook_ready());
+}
+
+#[test]
+fn a_connect_handoff_to_another_home_is_never_held_for_a_stop_hook() {
+    let world = world();
+    let (_, second, _) = homes(&world);
+    seed_codex_thread(&second, THREAD);
+    let hooks = home_hooks(&world);
+    let sent = sent();
+    let injector = injector_with(
+        &world,
+        world.sessions.config.clone(),
+        &sent,
+        hooks.default_inbox().clone(),
+    )
+    .with_codex_home_hooks(hooks.clone());
+    let target = Target::new(SessionKind::Codex, THREAD);
+    // A working Conductor chat in a home whose hook is ready.
+    for marker in ["BUSY", "CONDUCTOR"] {
+        std::fs::write(second.join(marker), "").unwrap();
+    }
+    let inbox = hooks.inbox(&second);
+    inbox.set_ready(true);
+    // A relayed message waits for its Stop hook...
+    assert_eq!(
+        injector.inject(&target, "relayed", "hello"),
+        InjectOutcome::Accepted(codex::stop_hook::HELD.into())
+    );
+    assert!(inbox.is_held("relayed"));
+    assert!(sent.lock().unwrap().is_empty());
+    // ...but Connect, which only observes the queue and rollout, queues.
+    let outcome = injector.inject_connect(&target, "connect", "hello");
+    assert!(!inbox.is_held("connect"), "{outcome:?}");
+    assert_eq!(*sent.lock().unwrap(), [(second, THREAD.to_string())]);
 }
 
 #[test]

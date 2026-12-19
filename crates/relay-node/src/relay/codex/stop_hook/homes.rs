@@ -205,18 +205,7 @@ impl CodexStopHookSettings {
         };
         let _pass = lock(&others.pass);
         let wanted = self.wanted();
-        let shared: Vec<PathBuf> = others
-            .homes
-            .watched(&self.codex_home)
-            .into_iter()
-            .filter(|dir| {
-                dir.shared
-                    && dir.origin != Origin::Default
-                    && dir.path != self.codex_home
-                    && dir.path.is_absolute()
-            })
-            .map(|dir| dir.path)
-            .collect();
+        let shared = self.other_shared(others);
         others.hooks.set_shared(&shared);
         let mut tried = lock(&others.tried);
         tried.retain(|home| shared.contains(home));
@@ -226,6 +215,12 @@ impl CodexStopHookSettings {
         for home in &shared {
             let folder = home_dir(state_dir, home);
             let inbox = others.hooks.inbox(home);
+            // Its record must name it exactly, or it could not be taken out
+            // again: a path that is not Unicode gets no hook.
+            if home.to_str().is_none() {
+                inbox.set_ready(false);
+                continue;
+            }
             let settings = self.in_home(home, inbox.clone(), folder.clone());
             if !wanted {
                 inbox.set_ready(false);
@@ -261,9 +256,29 @@ impl CodexStopHookSettings {
             }
             inbox.set_ready(outcome.is_ok());
         }
-        // Homes the hook was put in that are no longer shared.
+        // Homes the hook was put in that are no longer shared. One that is
+        // the default home now, or another shared home by another path, or
+        // whose `hooks.json` is one of theirs by a link, is still in use:
+        // only its record goes.
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+        let active: Vec<&Path> = shared
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(std::iter::once(self.codex_home.as_path()))
+            .collect();
+        let in_use: Vec<PathBuf> = active.iter().map(|home| real(home)).collect();
+        let hooks_in_use: Vec<PathBuf> = active
+            .iter()
+            .map(|home| real(&home.join("hooks.json")))
+            .collect();
         for (folder, home) in installed_homes(state_dir) {
             if shared.contains(&home) {
+                continue;
+            }
+            if in_use.contains(&real(&home))
+                || hooks_in_use.contains(&real(&home.join("hooks.json")))
+            {
+                forget_installed(&folder);
                 continue;
             }
             let settings = self.in_home(&home, others.hooks.inbox(&home), folder.clone());
@@ -271,13 +286,63 @@ impl CodexStopHookSettings {
         }
     }
 
+    /// Every other watched Codex home that is shared now.
+    fn other_shared(&self, others: &OtherHomes) -> Vec<PathBuf> {
+        others
+            .homes
+            .watched(&self.codex_home)
+            .into_iter()
+            .filter(|dir| {
+                dir.shared
+                    && dir.origin != Origin::Default
+                    && dir.path != self.codex_home
+                    && dir.path.is_absolute()
+            })
+            .map(|dir| dir.path)
+            .collect()
+    }
+
+    /// Whether another shared Codex home could take the hook: then the
+    /// setting is shown and offered even when the default home does not
+    /// exist (Codex used only with `CODEX_HOME=~/.codex-work`, say).
+    pub(super) fn other_homes_apply(&self) -> bool {
+        self.others
+            .as_ref()
+            .is_some_and(|others| self.other_shared(others).iter().any(|home| home.is_dir()))
+    }
+
+    /// Whether the hook is ready in another shared Codex home.
+    pub(super) fn other_homes_ready(&self) -> bool {
+        self.others.as_ref().is_some_and(|others| {
+            self.other_shared(others)
+                .iter()
+                .any(|home| others.hooks.inbox(home).is_ready())
+        })
+    }
+
     /// Takes the hook out of this home, and forgets that it was put in once
     /// that worked or the home is gone; a failure is tried again next pass.
     fn take_out_of_home(&self, folder: &Path) {
         self.inbox.set_ready(false);
-        if !self.codex_home.is_dir() {
-            forget_installed(folder);
-            return;
+        // Only a home that is gone is forgotten: one that cannot be looked
+        // at now keeps its record for a later pass.
+        match std::fs::metadata(&self.codex_home) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                forget_installed(folder);
+                return;
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                forget_installed(folder);
+                return;
+            }
+            Err(error) => {
+                crate::relay::diagnostics::write(format_args!(
+                    "codex: hook not taken out of {}: {error}",
+                    self.codex_home.display()
+                ));
+                return;
+            }
+            Ok(_) => {}
         }
         match self.remove() {
             Ok(()) => forget_installed(folder),

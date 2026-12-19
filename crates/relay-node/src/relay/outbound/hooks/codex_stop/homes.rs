@@ -257,3 +257,35 @@ async fn a_hook_call_naming_an_unshared_or_unknown_home_is_refused() {
     start.insert("hook_event_name".into(), json!("SessionStart"));
     assert!(f.outbound.codex_stop_hook(PID, uid, &start).await.is_err());
 }
+
+#[tokio::test]
+async fn early_hook_events_are_refused_from_another_homes_thread() {
+    let f = fixture();
+    let uid = f.outbound.uid;
+    let event = |thread: &str, home: Option<&Path>, name: &str| {
+        let mut fields = stop(thread, home);
+        fields.insert("hook_event_name".into(), json!(name));
+        fields
+    };
+    // A thread proven in `~/.codex-2` starting with no home named, and one
+    // proven in the default home asking a question while naming another.
+    assert!(f
+        .outbound
+        .codex_stop_hook(PID, uid, &event(HOME_THREAD, None, "SessionStart"))
+        .await
+        .is_err());
+    assert!(f
+        .outbound
+        .codex_stop_hook(
+            PID,
+            uid,
+            &event(DEFAULT_THREAD, Some(&f.second), "PreToolUse")
+        )
+        .await
+        .is_err());
+    assert!(f
+        .outbound
+        .codex_stop_hook(PID, uid, &event(HOME_THREAD, Some(&f.second), "PreToolUse"))
+        .await
+        .is_ok());
+}

@@ -19,8 +19,10 @@
 //! home's `CodexConfig` (`CodexHomes::shared_configs`) and that home's own
 //! hook inbox (`stop_hook::HomeHooks`). Once Agent Relay's Codex hook is
 //! installed and trusted in the home, its threads take the hook route as the
-//! default home's do (`CodexRouter::inject_hooked`); until then they take
-//! the queue route. A turn in another home is never steered or interrupted.
+//! default home's do; until then they take the queue route. A turn in
+//! another home is never steered or interrupted (`CodexRouter::for_home`),
+//! and a Relay Connect handoff there takes the queue alone
+//! (`CodexRouter::inject_queue_only`).
 
 use super::*;
 use crate::relay::codex::router::CodexRoutes;

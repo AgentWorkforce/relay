@@ -276,3 +276,63 @@ fn the_default_home_alone_is_unchanged() {
         .unwrap()
         .contains(SUBCOMMAND));
 }
+
+#[test]
+fn with_no_default_home_a_shared_home_still_gets_the_hook() {
+    let world = world();
+    std::fs::remove_dir_all(&world.default).unwrap();
+    unshare(&world, &world.third);
+    let settings = settings(&world);
+    assert_eq!(settings.default_on(), vec![SETTING]);
+    assert_eq!(settings.set(SETTING, &json!(true)), Some(Ok(())));
+    assert!(has_hook(&world.second));
+    assert!(world.hooks.inbox(&world.second).is_ready());
+    assert!(!world.default.exists(), "no default home is made");
+    assert!(!world.hooks.default_inbox().is_ready());
+    assert_eq!(settings.get()[SETTING], json!(true));
+    assert!(settings.default_on().is_empty());
+    assert_eq!(settings.set(SETTING, &json!(false)), Some(Ok(())));
+    assert!(!has_hook(&world.second));
+    assert_eq!(settings.get()[SETTING], json!(false));
+}
+
+#[test]
+fn a_home_the_hook_was_put_in_that_is_now_the_default_keeps_it() {
+    let world = world();
+    unshare(&world, &world.third);
+    assert_eq!(settings(&world).set(SETTING, &json!(true)), Some(Ok(())));
+    assert!(has_hook(&world.second));
+    // The core now runs with `CODEX_HOME=~/.codex-2`, the same app data.
+    let trusted = world.trusted.clone();
+    let settings = CodexStopHookSettings::new(
+        world.second.clone(),
+        ours(),
+        None,
+        Arc::new(StopHookInbox::default()),
+    )
+    .with_sandbox_rules(SandboxRules {
+        probe: PathBuf::from("/Apps/Agent Relay.app/probe"),
+        socket: PathBuf::from("/Users/me/Library/Application Support/x/run/relay.sock"),
+    })
+    .with_state_dir(world.app_data.clone())
+    .with_trust(move |home, _| {
+        trusted.lock().unwrap().push(home.to_path_buf());
+        Ok(())
+    })
+    .with_untrust(|_, _, _| panic!("the default home's hook is never taken out"))
+    .with_other_homes(
+        world.homes.clone(),
+        Arc::new(HomeHooks::new(
+            world.second.clone(),
+            Arc::new(StopHookInbox::default()),
+            Some(world.app_data.clone()),
+        )),
+    );
+    unshare(&world, &world.default);
+    settings.refresh();
+    settings.reclaim();
+    assert!(has_hook(&world.second));
+    assert!(installed_homes(&world.app_data)
+        .iter()
+        .all(|(_, home)| *home != world.second));
+}

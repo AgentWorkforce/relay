@@ -144,9 +144,15 @@ impl Outbound {
                 .and_then(Value::as_str)
                 .filter(|cwd| std::path::Path::new(cwd).is_absolute())
                 .map(str::to_string);
+            if !self.codex_hook_home_allows(&inbox, &thread, true).await {
+                return Err(OutboundError::not_a_session());
+            }
             return self.codex_session_start(pid, thread, cwd, &inbox).await;
         }
         if event_name == Some(crate::relay::codex::stop_hook::QUESTION_EVENT) {
+            if !self.codex_hook_home_allows(&inbox, &thread, false).await {
+                return Err(OutboundError::not_a_session());
+            }
             return self.codex_question_hook(pid, thread, fields).await;
         }
         let Some(event) = HookEvent::named(event_name) else {
@@ -534,6 +540,31 @@ impl Outbound {
                 .for_claim(Some(&claim))
                 .ok_or_else(OutboundError::not_a_session),
             (None, Some(_)) => Err(OutboundError::not_a_session()),
+        }
+    }
+
+    /// Whether `thread` is proven in the home whose inbox a hook call chose.
+    /// At SessionStart (`starting`), a thread no catalog holds yet (a new
+    /// session) is allowed in any home it names; one proven in another
+    /// home, or one that cannot be proven, is not.
+    async fn codex_hook_home_allows(
+        &self,
+        inbox: &crate::relay::codex::stop_hook::StopHookInbox,
+        thread: &str,
+        starting: bool,
+    ) -> bool {
+        let directory = self.core.plugins.sessions.clone();
+        let thread = thread.to_string();
+        let proven = tokio::task::spawn_blocking(move || directory.codex_hook_home(&thread))
+            .await
+            .ok()
+            .flatten();
+        match (proven, inbox.home()) {
+            (Some(proven), home) if proven.as_deref() == home => true,
+            // The default home is also where a thread no catalog holds yet
+            // is proven: only a new session may name another home then.
+            (Some(None), Some(_)) => starting,
+            _ => false,
         }
     }
 

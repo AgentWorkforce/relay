@@ -749,6 +749,11 @@ impl crate::relay::agents::SettingsExtension for CodexStopHookSettings {
             // runs, so it reads as off and turning it on tries again.
             let working = self.inbox.is_ready() || !self.checked.load(Ordering::SeqCst);
             values.insert(SETTING.into(), Value::Bool(self.hook_enabled() && working));
+        } else if self.other_homes_apply() {
+            // No default home, but another shared one: the choice, while
+            // the hook works in one of them.
+            let working = self.other_homes_ready() || !self.checked.load(Ordering::SeqCst);
+            values.insert(SETTING.into(), Value::Bool(self.wanted() && working));
         }
         values
     }
@@ -760,7 +765,11 @@ impl crate::relay::agents::SettingsExtension for CodexStopHookSettings {
         let Some(enabled) = value.as_bool() else {
             return Some(Err(format!("{SETTING} must be true or false.")));
         };
-        let outcome = if enabled {
+        // With no default home, only the other shared homes take the hook.
+        let here = self.applies() || !self.other_homes_apply();
+        let outcome = if !here {
+            Ok(())
+        } else if enabled {
             self.install()
         } else {
             self.remove()
@@ -770,7 +779,7 @@ impl crate::relay::agents::SettingsExtension for CodexStopHookSettings {
         if !enabled || outcome.is_ok() {
             self.desired().save(enabled);
         }
-        self.inbox.set_ready(enabled && outcome.is_ok());
+        self.inbox.set_ready(here && enabled && outcome.is_ok());
         self.checked.store(true, Ordering::SeqCst);
         // Every other shared home follows the choice now in force.
         self.reconcile_other_homes(true);
@@ -791,8 +800,14 @@ impl crate::relay::agents::SettingsExtension for CodexStopHookSettings {
     }
 
     fn default_on(&self) -> Vec<&'static str> {
-        // A choice already made is not a default to apply.
-        if self.applies() && self.desired().load().is_none() && !self.hook_enabled() {
+        // A choice already made is not a default to apply. With no default
+        // home, a shared other home is where it would go.
+        let offered = if self.applies() {
+            !self.hook_enabled()
+        } else {
+            self.other_homes_apply()
+        };
+        if offered && self.desired().load().is_none() {
             vec![SETTING]
         } else {
             Vec::new()
