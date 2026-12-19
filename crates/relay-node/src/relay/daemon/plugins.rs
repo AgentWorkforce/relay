@@ -365,6 +365,10 @@ pub struct Plugins {
     /// Messages for Conductor's Codex chats that Agent Relay's Codex Stop
     /// hook collects (`POST /codex/stop-hook`); none without the hook.
     pub codex_stop_hook: Option<Arc<crate::relay::codex::stop_hook::StopHookInbox>>,
+    /// The hook inbox of each Codex home, the default's included, which a
+    /// hook call names by its `CODEX_HOME` (`codex::stop_hook::HomeHooks`);
+    /// none without the hook, when only the default inbox answers.
+    pub codex_home_hooks: Option<Arc<crate::relay::codex::stop_hook::HomeHooks>>,
     /// Starts the agents Agent Relay spawns here (`relay::spawn`).
     pub spawner: Arc<dyn crate::relay::spawn::launch::Spawner>,
     /// The trusted senders for OpenClaw and Hermes, whose workspace people
@@ -398,6 +402,7 @@ impl Default for Plugins {
             turn_end_advisories: None,
             spawn_callers: None,
             codex_stop_hook: None,
+            codex_home_hooks: None,
             spawner: Arc::new(crate::relay::spawn::launch::NoSpawner),
             trusted: None,
             processes: crate::relay::process::ProcessSnapshot::system(),

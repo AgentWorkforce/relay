@@ -289,6 +289,13 @@ pub fn plugins_with_options(
     } else {
         crate::relay::hook_program::stable(&probe, &config.app_data_dir)
     };
+    // Each other shared Codex home's own hook inbox, its running-turn claims
+    // kept apart from the default home's (`stop_hook::HomeHooks`).
+    let home_hooks = Arc::new(codex::stop_hook::HomeHooks::new(
+        local.codex.home.clone(),
+        stop_hook_inbox.clone(),
+        Some(config.app_data_dir.clone()),
+    ));
     let stop_hook_settings = Arc::new(
         codex::stop_hook::CodexStopHookSettings::new(
             local.codex.home.clone(),
@@ -305,7 +312,9 @@ pub fn plugins_with_options(
             socket: relay_send_socket.clone(),
         })
         .with_state_dir(config.app_data_dir.clone())
-        .with_probe_alias(probe_alias.clone()),
+        .with_probe_alias(probe_alias.clone())
+        // And in every other shared Codex home, removed from one unshared.
+        .with_other_homes(local.codex_homes.clone(), home_hooks.clone()),
     );
     if !development {
         let stop_hook_settings = stop_hook_settings.clone();
@@ -397,6 +406,7 @@ pub fn plugins_with_options(
                 serving.clone(),
             )
             .with_codex_home_index(codex_home_index.clone())
+            .with_codex_home_hooks(home_hooks.clone())
             .with_managed(managed.clone())
             .with_agent_environment(agent_environment),
         ),
@@ -459,6 +469,7 @@ pub fn plugins_with_options(
         },
         trusted: Some(trusted),
         codex_stop_hook: Some(stop_hook_inbox),
+        codex_home_hooks: Some(home_hooks),
         relay_send: Some(RelaySend {
             socket: relay_send_socket,
             pointer: outbound::pointer_path(&config.home, &config.app_data_dir),

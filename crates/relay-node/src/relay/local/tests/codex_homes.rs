@@ -34,8 +34,12 @@ impl CodexRoutes for HomeQueue {
     fn relay_waiting(&self, _: &str) -> Option<bool> {
         Some(false)
     }
+    /// A turn is running once the test marks the home so.
     fn idle(&self, _: &str) -> bool {
-        true
+        !self.home.join("BUSY").exists()
+    }
+    fn thread_live(&self, _: &str) -> bool {
+        self.home.join("BUSY").exists()
     }
     fn app_server(&self, _: &str, _: &str, _: &str) -> Result<bool, TurnError> {
         Ok(false)
@@ -54,6 +58,10 @@ impl CodexRoutes for HomeQueue {
         Ok(())
     }
     fn cleanup(&self, _: &str, _: &str) {}
+    /// A Conductor chat once the test marks the home so.
+    fn conductor_owned(&self, _: &str) -> bool {
+        self.home.join("CONDUCTOR").exists()
+    }
 }
 
 /// The default home, and the `.codex-2` and `.codex-3` siblings beside it.
@@ -1406,4 +1414,140 @@ fn an_index_file_that_cannot_be_read_is_never_replaced() {
     restarted.attach(file, &default);
     assert_eq!(restarted.get(OTHER_THREAD), Some(bound(&second)));
     assert!(restarted.get(THREAD).is_some());
+}
+
+/// The default home's hook inbox and each other home's, kept in `world`.
+fn home_hooks(world: &World) -> Arc<codex::stop_hook::HomeHooks> {
+    let (default, _, _) = homes(world);
+    let data = world._temp.path().join("app-data");
+    Arc::new(codex::stop_hook::HomeHooks::new(
+        default,
+        Arc::new(codex::stop_hook::StopHookInbox::with_turns(
+            codex::turn_hook::TurnInbox::open(data.join(codex::turn_hook::RECORD)),
+        )),
+        Some(data),
+    ))
+}
+
+#[test]
+fn a_home_thread_uses_the_hook_route_once_its_hook_is_ready() {
+    let world = world();
+    let (_, second, _) = homes(&world);
+    seed_codex_thread(&second, THREAD);
+    let hooks = home_hooks(&world);
+    hooks.default_inbox().set_ready(true);
+    let sent = sent();
+    let injector = injector_with(
+        &world,
+        world.sessions.config.clone(),
+        &sent,
+        hooks.default_inbox().clone(),
+    )
+    .with_codex_home_hooks(hooks.clone());
+    let target = Target::new(SessionKind::Codex, THREAD);
+    let CodexRoute::Home(router, _) = injector.codex_route(&target) else {
+        panic!("the thread's own home");
+    };
+    // Its own inbox, not the default home's, and not ready while the hook
+    // is not in that home, though the default home's is.
+    let inbox = hooks.inbox(&second);
+    assert!(router.has_stop_hook());
+    assert!(!router.hook_ready());
+    let outcome = injector.inject(&target, "before", "queued");
+    assert!(handed(&outcome), "{outcome:?}");
+    assert_eq!(
+        *sent.lock().unwrap(),
+        [(second.clone(), THREAD.to_string())]
+    );
+
+    // Installed and trusted there: the running turn's hook takes the next
+    // message, from that home's inbox alone.
+    std::fs::write(second.join("BUSY"), "").unwrap();
+    inbox.set_ready(true);
+    assert!(router.hook_ready());
+    let outcome = injector.inject(&target, "after", "through the hook");
+    assert!(
+        matches!(outcome, InjectOutcome::WaitingForTurn(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(sent.lock().unwrap().len(), 1, "not queued");
+    assert!(inbox.turns().has_offered(THREAD));
+    assert!(!hooks.default_inbox().turns().has_offered(THREAD));
+    assert_eq!(
+        hooks.default_inbox().turns().claimed("after"),
+        codex::turn_hook::Claimed::Free
+    );
+    // The hook in that home takes it; nothing is sent again.
+    let answer = inbox
+        .turns()
+        .answer(THREAD, codex::turn_hook::HookEvent::PostToolUse);
+    assert!(answer.to_string().contains("through the hook"), "{answer}");
+    let outcome = injector.inject(&target, "after", "through the hook");
+    assert!(handed(&outcome), "{outcome:?}");
+    assert_eq!(sent.lock().unwrap().len(), 1);
+
+    // Its turns are never steered or interrupted, whichever route.
+    assert!(!router.recovers());
+
+    // Unshared, its hook is no longer ready.
+    hooks.set_shared(&[]);
+    assert!(!router.hook_ready());
+}
+
+#[test]
+fn a_connect_handoff_to_another_home_is_never_held_for_a_stop_hook() {
+    let world = world();
+    let (_, second, _) = homes(&world);
+    seed_codex_thread(&second, THREAD);
+    let hooks = home_hooks(&world);
+    let sent = sent();
+    let injector = injector_with(
+        &world,
+        world.sessions.config.clone(),
+        &sent,
+        hooks.default_inbox().clone(),
+    )
+    .with_codex_home_hooks(hooks.clone());
+    let target = Target::new(SessionKind::Codex, THREAD);
+    // A working Conductor chat in a home whose hook is ready.
+    for marker in ["BUSY", "CONDUCTOR"] {
+        std::fs::write(second.join(marker), "").unwrap();
+    }
+    let inbox = hooks.inbox(&second);
+    inbox.set_ready(true);
+    // A relayed message waits for its Stop hook...
+    assert_eq!(
+        injector.inject(&target, "relayed", "hello"),
+        InjectOutcome::Accepted(codex::stop_hook::HELD.into())
+    );
+    assert!(inbox.is_held("relayed"));
+    assert!(sent.lock().unwrap().is_empty());
+    // ...but Connect, which only observes the queue and rollout, queues.
+    let outcome = injector.inject_connect(&target, "connect", "hello");
+    assert!(!inbox.is_held("connect"), "{outcome:?}");
+    assert_eq!(*sent.lock().unwrap(), [(second, THREAD.to_string())]);
+}
+
+#[test]
+fn the_hook_home_is_the_one_the_thread_is_proven_in() {
+    let world = world();
+    let (default, second, _) = homes(&world);
+    seed_codex_thread(&default, OTHER_THREAD);
+    seed_codex_thread(&second, THREAD);
+    let config = with_choices(&world);
+    let sessions = LocalSessions::new(config.clone(), world.table.clone());
+    assert_eq!(sessions.codex_hook_home(OTHER_THREAD), Some(None));
+    assert_eq!(sessions.codex_hook_home(THREAD), Some(Some(second.clone())));
+    // Only a session no catalog holds is new; the default's own is not.
+    let new = "550e8400-e29b-41d4-a716-4466554400ff";
+    assert_eq!(sessions.codex_hook_home(new), Some(None));
+    assert!(sessions.codex_hook_thread_is_new(new));
+    assert!(!sessions.codex_hook_thread_is_new(OTHER_THREAD));
+    assert!(!sessions.codex_hook_thread_is_new(THREAD));
+    // Unshared: no home's, the default's neither.
+    config
+        .codex_homes
+        .set_shared(second.to_str().unwrap(), false, &default)
+        .unwrap();
+    assert_eq!(sessions.codex_hook_home(THREAD), None);
 }
