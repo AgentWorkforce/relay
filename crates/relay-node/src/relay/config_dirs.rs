@@ -389,11 +389,11 @@ impl ConfigDirs {
     /// lock, against the record as it is now, so another writer's change in
     /// the meantime (the probe's, the other app's) is kept. While no other
     /// writer has written the file since a write (its revision is still
-    /// the one that write stamped), the added folders go back exactly as
-    /// that write read them, order included. Once another writer has, its
-    /// later removal of a folder cannot be told apart from this thread's,
-    /// so only what can share no more is undone: a folder this thread
-    /// added comes out, and none comes back. A choice goes back only while
+    /// the one that write stamped), the folders still listed go back in
+    /// the order that write read them. A folder this thread added comes
+    /// out, and no folder ever comes back: a removal stays, this thread's
+    /// own too, since a folder back on the list may be shared again.
+    /// A choice goes back only while
     /// it is still the one written, and never so that a folder is shared
     /// again: an Off stays, whoever wrote it. The running folders are left
     /// as they are. Nothing is undone without a journal.
@@ -710,23 +710,30 @@ impl Drop for Journal {
 }
 
 /// Undoes `write` in `recorded`, as it is now; true when that changed it.
-/// `exact` (no other writer wrote since) puts the added folders back as the
-/// write read them; otherwise only a folder the write added comes out. A
-/// choice the write changed goes back only while it is still the one
-/// written, and never to one that may share more: an Off it wrote stays.
+/// A folder the write added comes out; no folder ever comes back, since a
+/// folder back on the list is watched and may be shared again: the write's
+/// own removals stay, like its own Offs. `exact` (no other writer wrote
+/// since) also puts the folders still listed back in the order the write
+/// read them. A choice the write changed goes back only while it is still
+/// the one written, and never to one that may share more: an Off it wrote
+/// stays.
 fn undo<R: Record>(recorded: &mut R, write: &Written, exact: bool) -> bool {
     let ((added_before, choices_before), (added_after, choices_after)) =
         (&write.before, &write.after);
     let added = recorded.added_mut();
-    let mut changed = false;
+    let was = added.clone();
+    added.retain(|path| added_before.contains(path) || !added_after.contains(path));
     if exact {
-        changed = added != added_before;
-        added.clone_from(added_before);
-    } else {
-        let count = added.len();
-        added.retain(|path| added_before.contains(path) || !added_after.contains(path));
-        changed |= added.len() != count;
+        // Stable: a folder the write did not find keeps its place after
+        // those it did.
+        added.sort_by_key(|path| {
+            added_before
+                .iter()
+                .position(|known| known == path)
+                .unwrap_or(usize::MAX)
+        });
     }
+    let mut changed = *added != was;
     let folders = recorded.folders_mut();
     let paths: std::collections::BTreeSet<&PathBuf> =
         choices_before.keys().chain(choices_after.keys()).collect();

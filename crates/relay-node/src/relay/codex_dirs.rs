@@ -1053,10 +1053,11 @@ mod tests {
         assert!(settings.homes.recorded().added.is_empty());
     }
 
-    /// A refused batch's own removal is undone from the record itself: a
-    /// home whose folder is gone (so `get` does not list it) comes back.
+    /// A refused batch's own removal is never undone (a home back on the
+    /// list may be shared again): a home whose folder is gone (so `get`
+    /// does not list it) stays removed with the rest.
     #[test]
-    fn the_saved_state_puts_back_hidden_homes_and_choices() {
+    fn a_put_back_keeps_hidden_homes_the_batch_removed() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let settings = settings(root);
@@ -1073,7 +1074,7 @@ mod tests {
         assert_eq!(settings.set(SETTING, &serde_json::json!([])), Some(Ok(())));
         assert_ne!(settings.saved(), before);
         settings.restore_saved(&before).unwrap();
-        assert_eq!(settings.homes.recorded().added, vec![kept.clone(), gone]);
-        assert_eq!(settings.saved(), before);
+        assert!(settings.homes.recorded().added.is_empty());
+        assert_ne!(settings.saved(), before);
     }
 }
