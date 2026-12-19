@@ -226,13 +226,10 @@ impl ClaudeDirs {
         self.generic().saved_folders::<Recorded>()
     }
 
-    /// Puts back what [`Self::saved_folders`] returned, under the lock.
-    pub fn restore_folders(
-        &self,
-        added: Vec<PathBuf>,
-        folders: BTreeMap<PathBuf, FolderChoice>,
-    ) -> Result<(), String> {
-        self.generic().restore_folders::<Recorded>(added, folders)
+    /// Undoes a refused batch's own writes, under the lock
+    /// ([`ConfigDirs::undo`]).
+    pub fn undo(&self, writes: &[crate::relay::config_dirs::FolderWrite]) -> Result<(), String> {
+        self.generic().undo::<Recorded>(writes)
     }
 
     /// Whether the person turned Claude Code cloud sessions on.

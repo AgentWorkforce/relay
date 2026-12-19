@@ -588,15 +588,8 @@ impl SettingsExtension for ClaudeSettings {
         )
     }
 
-    fn restore_saved(&self, saved: &Map<String, Value>) -> Result<(), String> {
-        match crate::relay::config_dirs::from_saved_state(
-            saved,
-            claude_dirs::SETTING,
-            claude_dirs::CHOICE_SETTING,
-        ) {
-            Some((added, folders)) => self.dirs.restore_folders(added, folders),
-            None => Ok(()),
-        }
+    fn undo(&self, writes: &[crate::relay::config_dirs::FolderWrite]) -> Result<(), String> {
+        self.dirs.undo(writes)
     }
 }
 

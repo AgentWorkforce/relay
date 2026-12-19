@@ -36,15 +36,16 @@ pub trait SettingsExtension: Send + Sync + 'static {
 
     /// The saved state behind this extension's list settings, by the
     /// setting keys it stands for, as kept on disk rather than as `get`
-    /// shows it, so a refused batch can put it back exactly
-    /// ([`SettingsExtension::restore_saved`]). Empty when it keeps none.
+    /// shows it, so a batch's change to it is recorded even where `get`
+    /// does not show it. Empty when it keeps none.
     fn saved(&self) -> Map<String, Value> {
         Map::new()
     }
 
-    /// Puts back state [`SettingsExtension::saved`] returned, under the
-    /// extension's own lock.
-    fn restore_saved(&self, _saved: &Map<String, Value>) -> Result<(), String> {
+    /// Undoes a refused batch's own writes to the saved state
+    /// ([`crate::relay::config_dirs::journaled`]), under the extension's own
+    /// lock, leaving every change another writer made since as it is.
+    fn undo(&self, _writes: &[crate::relay::config_dirs::FolderWrite]) -> Result<(), String> {
         Ok(())
     }
 

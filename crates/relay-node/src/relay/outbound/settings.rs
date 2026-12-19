@@ -23,8 +23,12 @@
 //!
 //! A request is all or nothing: tools' settings are changed first and the
 //! store's only once every tool accepted; when a tool refuses, the tools'
-//! settings changed first are put back. One that cannot be put back is
-//! recorded like any other change, and the refusal names it and why.
+//! settings changed first are put back. A saved folder file (Claude Code
+//! folders, Codex homes) gets back only this request's own writes, where it
+//! still holds what the request wrote: another core sharing the file may
+//! have changed it since, and its change stands. One that cannot be put
+//! back is recorded like any other change, and the refusal names it and
+//! why.
 
 use super::{payload, Outbound, OutboundError, Purpose, Request};
 use crate::relay::contract::agents::{AgentSettingsChange, SettingsChange};
@@ -130,25 +134,35 @@ fn apply(
     // What the extensions this batch touches keep on disk (the saved folder
     // lists and choices), which `settings.get` shows only in part.
     let saved_before = saved_states(core, changes);
-    let mut outcome = Ok(());
-    for part in [&tools, &store] {
-        if outcome.is_ok() && !part.is_empty() {
-            // As an agent's: an extension refuses a widening against what it
-            // reads under its own lock, too.
-            outcome =
-                crate::relay::settings_registry::as_agent(|| core.set_settings(part)).map(drop);
+    // Each write this batch makes to a saved folder file, as made under the
+    // file's lock, so a refusal undoes exactly these.
+    let (outcome, writes) = crate::relay::config_dirs::journaled(|| {
+        let mut outcome = Ok(());
+        for part in [&tools, &store] {
+            if outcome.is_ok() && !part.is_empty() {
+                // As an agent's: an extension refuses a widening against what
+                // it reads under its own lock, too.
+                outcome =
+                    crate::relay::settings_registry::as_agent(|| core.set_settings(part)).map(drop);
+            }
         }
-    }
+        outcome
+    });
     let mut unrestored = None;
+    // The saved state's keys whose batch writes were undone: what stands
+    // there now is another writer's, not this batch's change.
+    let mut undone: Vec<String> = Vec::new();
     if outcome.is_err() {
-        // Saved state is put back from the record as it was, not rebuilt
-        // from what `settings.get` showed.
+        // Only this batch's own writes are undone, under each file's lock,
+        // where the file still holds what the batch wrote. Putting back the
+        // whole record read before the batch would undo another core's
+        // change made since, and could share again a folder the person
+        // stopped sharing there.
         let mut failures = Vec::new();
         for (extension, saved) in &saved_before {
-            if extension.saved() != *saved {
-                if let Err(error) = extension.restore_saved(saved) {
-                    failures.push(error);
-                }
+            match extension.undo(&writes) {
+                Ok(()) => undone.extend(saved.keys().cloned()),
+                Err(error) => failures.push(error),
             }
         }
         let covered = |key: &str| {
@@ -172,6 +186,7 @@ fn apply(
     let mut changed = differences(&before, &core.settings(), changes, by, &at);
     saved_differences(&saved_before, changes, by, &at, &mut changed);
     if outcome.is_err() {
+        changed.retain(|change| !undone.contains(&change.key));
         keep_choices(core, chosen, &changed);
     }
     // Recorded before the lock is let go, so the record's order is the
@@ -1837,6 +1852,32 @@ mod tests {
             &env, temp,
         ));
         std::fs::create_dir_all(&homes.default).unwrap();
+        let core = core_with_extensions(temp, vec![homes.clone()]);
+        (core, homes)
+    }
+
+    /// Another core sharing the folder files: when the batch reaches
+    /// `grok_leader` (after every folder key), it runs `meanwhile` on its
+    /// own thread, as another process would, then refuses the batch.
+    struct OtherCore(Box<dyn Fn() + Send + Sync>);
+
+    impl crate::relay::agents::SettingsExtension for OtherCore {
+        fn get(&self) -> Map<String, Value> {
+            map(json!({"grok_leader": false}))
+        }
+        fn set(&self, key: &str, _value: &Value) -> Option<Result<(), String>> {
+            if key != "grok_leader" {
+                return None;
+            }
+            std::thread::scope(|scope| scope.spawn(|| (self.0)()).join().unwrap());
+            Some(Err("Grok is not installed.".into()))
+        }
+    }
+
+    fn core_with_extensions(
+        temp: &std::path::Path,
+        settings: Vec<std::sync::Arc<dyn crate::relay::agents::SettingsExtension>>,
+    ) -> std::sync::Arc<Core> {
         let config = crate::relay::daemon::Config {
             paths: crate::relay::paths::CorePaths::for_socket(temp.join("core.sock")).unwrap(),
             home: temp.into(),
@@ -1849,10 +1890,141 @@ mod tests {
             delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
         };
         let plugins = crate::relay::daemon::Plugins {
-            settings: vec![homes.clone()],
+            settings,
             ..crate::relay::daemon::Plugins::default()
         };
-        (Core::with_plugins(config, plugins).0, homes)
+        Core::with_plugins(config, plugins).0
+    }
+
+    /// The Codex homes as another core sharing `codex-homes.json` sees them.
+    fn other_codex_core(root: &std::path::Path) -> crate::relay::codex_dirs::CodexHomeSettings {
+        crate::relay::codex_dirs::CodexHomeSettings::from_env(&|_: &str| None, root)
+    }
+
+    /// A refused batch undoes only its own writes: a home another core
+    /// stopped sharing meanwhile stays unshared, and a home it added stays;
+    /// the batch's own unsharing and its removal from the list are put
+    /// back.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_another_cores_codex_home_choices() {
+        use crate::relay::agents::SettingsExtension;
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| root.join(name));
+        for dir in [&a, &b, &c, &d] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let path = |p: &std::path::Path| p.display().to_string();
+        let homes = std::sync::Arc::new(other_codex_core(&root));
+        std::fs::create_dir_all(&homes.default).unwrap();
+        let other = {
+            let (root, c, d) = (root.clone(), c.clone(), d.clone());
+            OtherCore(Box::new(move || {
+                let other = other_codex_core(&root);
+                let path = |p: &std::path::Path| p.display().to_string();
+                other
+                    .homes
+                    .set_shared(&path(&c), false, &other.default)
+                    .unwrap();
+                let mut added = other.homes.recorded().added;
+                added.push(d.clone());
+                let added: Vec<String> = added.iter().map(|p| path(p)).collect();
+                assert_eq!(other.set(CODEX_HOMES, &json!(added)), Some(Ok(())));
+            }))
+        };
+        let core = core_with_extensions(&root, vec![homes.clone(), std::sync::Arc::new(other)]);
+        core.set_settings(&map(json!({"codex_homes": [path(&a), path(&b), path(&c)]})))
+            .unwrap();
+        let batch = map(json!({
+            "codex_home": {"path": path(&a), "shared": false},
+            "codex_homes": [path(&a), path(&c)],
+            "grok_leader": false,
+        }));
+        let (changed, outcome, unrestored) = apply(&core, &batch, "agent").unwrap();
+        assert_eq!(outcome.unwrap_err().message, "Grok is not installed.");
+        assert_eq!(unrestored, None);
+        assert!(
+            changed.is_empty(),
+            "the batch left nothing of its own: {changed:?}"
+        );
+        let recorded = homes.homes.recorded();
+        assert_eq!(
+            recorded.added,
+            vec![a.clone(), b.clone(), c.clone(), d.clone()]
+        );
+        let shared = |home: &std::path::Path| {
+            homes
+                .homes
+                .watched(&homes.default)
+                .into_iter()
+                .find(|dir| dir.path == home)
+                .map(|dir| dir.shared)
+        };
+        assert_eq!(
+            shared(&a),
+            Some(true),
+            "the batch's own unsharing is put back"
+        );
+        assert_eq!(shared(&b), Some(true), "listed again, as it was");
+        assert_eq!(shared(&c), Some(false), "another core's unsharing stands");
+        assert_eq!(shared(&d), Some(true), "another core's addition stands");
+    }
+
+    /// The same for Claude Code folders (`claude-config-dirs.json`).
+    #[tokio::test]
+    async fn a_refused_batch_keeps_another_cores_claude_folder_choices() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let [a, b] = ["a", "b"].map(|name| root.join(name));
+        for dir in [&a, &b] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let path = |p: &std::path::Path| p.display().to_string();
+        let claude_home = root.join(".claude");
+        std::fs::create_dir(&claude_home).unwrap();
+        let dirs = |root: &std::path::Path| {
+            let env = |_: &str| None;
+            let relay_home = crate::relay::workspace::relay_home(&env, root);
+            crate::relay::claude_dirs::ClaudeDirs::from_env(&env, root, &relay_home)
+        };
+        let claude = std::sync::Arc::new(crate::relay::claude_settings::ClaudeSettings {
+            user_settings: claude_home.join("settings.json"),
+            managed_settings: root.join("managed-settings.json"),
+            dirs: dirs(&root),
+        });
+        let other = {
+            let (root, b, claude_home) = (root.clone(), b.clone(), claude_home.clone());
+            OtherCore(Box::new(move || {
+                dirs(&root)
+                    .set_shared(&b.display().to_string(), false, &claude_home)
+                    .unwrap();
+            }))
+        };
+        let core = core_with_extensions(&root, vec![claude.clone(), std::sync::Arc::new(other)]);
+        core.set_settings(&map(json!({"claude_config_dirs": [path(&a), path(&b)]})))
+            .unwrap();
+        let batch = map(json!({
+            "claude_config_dir": {"path": path(&a), "shared": false},
+            "grok_leader": false,
+        }));
+        let (changed, outcome, unrestored) = apply(&core, &batch, "agent").unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(unrestored, None);
+        assert!(changed.is_empty(), "{changed:?}");
+        let shared = |folder: &std::path::Path| {
+            claude
+                .dirs
+                .watched(&claude_home)
+                .into_iter()
+                .find(|dir| dir.path == folder)
+                .map(|dir| dir.shared)
+        };
+        assert_eq!(
+            shared(&a),
+            Some(true),
+            "the batch's own unsharing is put back"
+        );
+        assert_eq!(shared(&b), Some(false), "another core's unsharing stands");
     }
 
     /// A refused batch puts the saved homes and choices back as saved: a

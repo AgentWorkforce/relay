@@ -384,17 +384,26 @@ impl ConfigDirs {
         (recorded.added().clone(), recorded.folders().clone())
     }
 
-    /// Puts back what [`Self::saved_folders`] returned, under the file's
-    /// lock; the running folders are left as they are.
-    pub fn restore_folders<R: Record>(
-        &self,
-        added: Vec<PathBuf>,
-        folders: BTreeMap<PathBuf, FolderChoice>,
-    ) -> Result<(), String> {
+    /// Undoes `writes` (a refused settings batch's own, [`journaled`]) to
+    /// this file, newest first, in one write under the file's lock. Each
+    /// added folder and each choice goes back only while the file still
+    /// holds what that write left: a change another writer made since (a
+    /// folder another core stopped sharing) is kept, never undone. The
+    /// running folders are left as they are.
+    pub fn undo<R: Record>(&self, writes: &[FolderWrite]) -> Result<(), String> {
+        let Some(file) = self.file.as_deref() else {
+            return Ok(());
+        };
+        let mine: Vec<&FolderWrite> = writes.iter().filter(|write| write.file == file).collect();
+        if mine.is_empty() {
+            return Ok(());
+        }
         self.update(|recorded: &mut R| {
-            let changed = *recorded.added() != added || *recorded.folders() != folders;
-            *recorded.added_mut() = added;
-            *recorded.folders_mut() = folders;
+            let mut changed = false;
+            for write in mine.into_iter().rev() {
+                changed |= write.undo_added(recorded.added_mut());
+                changed |= write.undo_choices(recorded.folders_mut());
+            }
             changed
         })
     }
@@ -495,10 +504,19 @@ impl ConfigDirs {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => R::default(),
             Err(error) => return Err(failed(error)),
         };
+        let journal = journaling().then(|| (recorded.added().clone(), recorded.folders().clone()));
         if !change(&mut recorded)? {
             return Ok(());
         }
-        write_private(file, &recorded).map_err(failed)
+        write_private(file, &recorded).map_err(failed)?;
+        if let Some((added, folders)) = journal {
+            journal_write(FolderWrite {
+                file: file.to_path_buf(),
+                added: (added, recorded.added().clone()),
+                folders: (folders, recorded.folders().clone()),
+            });
+        }
+        Ok(())
     }
 
     /// Every watched folder, the default first, each once by real path.
@@ -565,16 +583,108 @@ pub fn saved_state(
     saved
 }
 
-/// The added folders and choices [`saved_state`] wrote, if it is theirs.
-pub fn from_saved_state(
-    saved: &serde_json::Map<String, serde_json::Value>,
-    list_key: &str,
-    choice_key: &str,
-) -> Option<(Vec<PathBuf>, BTreeMap<PathBuf, FolderChoice>)> {
-    Some((
-        serde_json::from_value(saved.get(list_key)?.clone()).ok()?,
-        serde_json::from_value(saved.get(choice_key)?.clone()).ok()?,
-    ))
+/// One write to a recorded file, as read and written under its lock: the
+/// added folders and the choices before and after it. A refused settings
+/// batch undoes only its own writes ([`ConfigDirs::undo`]), never the whole
+/// file as it read it first: another core sharing the file may have changed
+/// it since, and its change must stand.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderWrite {
+    pub file: PathBuf,
+    pub added: (Vec<PathBuf>, Vec<PathBuf>),
+    pub folders: (
+        BTreeMap<PathBuf, FolderChoice>,
+        BTreeMap<PathBuf, FolderChoice>,
+    ),
+}
+
+impl FolderWrite {
+    /// Undoes this write's change to the added folders in `now`: the whole
+    /// list (its order included) when it is still what this write left;
+    /// otherwise each folder this write added that is still there is
+    /// removed, and each it removed that is still gone comes back where it
+    /// was. True when `now` changed.
+    fn undo_added(&self, now: &mut Vec<PathBuf>) -> bool {
+        let (before, after) = &self.added;
+        if before == after {
+            return false;
+        }
+        if now == after {
+            *now = before.clone();
+            return true;
+        }
+        let mut changed = false;
+        for path in after.iter().filter(|path| !before.contains(path)) {
+            if let Some(at) = now.iter().position(|known| known == path) {
+                now.remove(at);
+                changed = true;
+            }
+        }
+        for (at, path) in before.iter().enumerate() {
+            if !after.contains(path) && !now.contains(path) {
+                now.insert(at.min(now.len()), path.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Undoes this write's change to each folder's choice in `now`, for
+    /// each choice still as this write left it. True when `now` changed.
+    fn undo_choices(&self, now: &mut BTreeMap<PathBuf, FolderChoice>) -> bool {
+        let (before, after) = &self.folders;
+        let paths: std::collections::BTreeSet<&PathBuf> =
+            before.keys().chain(after.keys()).collect();
+        let mut changed = false;
+        for path in paths {
+            let (was, wrote) = (before.get(path), after.get(path));
+            if was == wrote || now.get(path) != wrote {
+                continue;
+            }
+            match was {
+                Some(choice) => now.insert(path.clone(), choice.clone()),
+                None => now.remove(path),
+            };
+            changed = true;
+        }
+        changed
+    }
+}
+
+thread_local! {
+    /// The writes [`journaled`] collects on this thread; `None` outside it.
+    static JOURNAL: std::cell::RefCell<Option<Vec<FolderWrite>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `change` and returns, beside its result, every write it made to a
+/// recorded file on this thread, in order, so a refused settings batch can
+/// undo exactly its own ([`ConfigDirs::undo`]).
+pub fn journaled<T>(change: impl FnOnce() -> T) -> (T, Vec<FolderWrite>) {
+    struct Reset(Option<Vec<FolderWrite>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let outer = self.0.take();
+            JOURNAL.with(|journal| *journal.borrow_mut() = outer);
+        }
+    }
+    let reset = Reset(JOURNAL.with(|journal| journal.borrow_mut().replace(Vec::new())));
+    let result = change();
+    let writes = JOURNAL.with(|journal| journal.borrow_mut().take().unwrap_or_default());
+    drop(reset);
+    (result, writes)
+}
+
+fn journaling() -> bool {
+    JOURNAL.with(|journal| journal.borrow().is_some())
+}
+
+fn journal_write(write: FolderWrite) {
+    JOURNAL.with(|journal| {
+        if let Some(writes) = journal.borrow_mut().as_mut() {
+            writes.push(write);
+        }
+    });
 }
 
 /// The `<prefix>` and `<prefix>-<name>` folders beside `default` that count
@@ -849,5 +959,147 @@ mod tests {
         if crate::relay::peer::current_uid() != 0 {
             assert!(!wrote);
         }
+    }
+
+    /// Three added folders, each shared, and the default.
+    fn three_added(root: &Path) -> (ConfigDirs, PathBuf, [PathBuf; 3]) {
+        let dirs = dirs(root);
+        let default = root.join(".tool");
+        let folders = [root.join("a"), root.join("b"), root.join("c")];
+        for dir in std::iter::once(&default).chain(&folders) {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let names: Vec<String> = folders.iter().map(|f| f.display().to_string()).collect();
+        dirs.set_added::<Recorded>(&names, root).unwrap();
+        (dirs, default, folders)
+    }
+
+    /// Another writer (another core sharing the file) stops sharing a
+    /// folder after the batch wrote and before it is undone: undoing the
+    /// batch's own writes never shares that folder again.
+    #[test]
+    fn undoing_a_batch_keeps_another_writers_unsharing() {
+        let temp = tempfile::tempdir().unwrap();
+        let (dirs, default, [a, b, _]) = three_added(temp.path());
+        let (wrote, writes) = journaled(|| {
+            dirs.set_shared::<Recorded>(&a.display().to_string(), false, &default)?;
+            // Another writer, while the batch runs, on another thread as
+            // another process would be: not this batch's write.
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        dirs.set_shared::<Recorded>(&b.display().to_string(), false, &default)
+                    })
+                    .join()
+                    .unwrap()
+            })
+        });
+        wrote.unwrap();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        dirs.undo::<Recorded>(&writes).unwrap();
+        let recorded = dirs.recorded::<Recorded>();
+        assert_eq!(
+            recorded.choice(&a),
+            FolderChoice { shared: true },
+            "own write undone"
+        );
+        assert_eq!(
+            recorded.choice(&b),
+            FolderChoice { shared: false },
+            "kept unshared"
+        );
+    }
+
+    /// A batch's own change is undone whole, the list's order included.
+    #[test]
+    fn undoing_a_batch_puts_back_its_own_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let (dirs, default, [a, b, c]) = three_added(temp.path());
+        let before = dirs.recorded::<Recorded>();
+        let ((), writes) = journaled(|| {
+            let order = [c.display().to_string(), a.display().to_string()];
+            dirs.set_added::<Recorded>(&order, temp.path()).unwrap();
+            dirs.set_shared::<Recorded>(&a.display().to_string(), false, &default)
+                .unwrap();
+        });
+        assert_eq!(writes.len(), 2);
+        assert_ne!(dirs.recorded::<Recorded>(), before);
+        dirs.undo::<Recorded>(&writes).unwrap();
+        assert_eq!(dirs.recorded::<Recorded>(), before);
+        assert_eq!(dirs.recorded::<Recorded>().added, vec![a, b, c]);
+        // Undoing again changes nothing.
+        let unchanged = dirs.recorded::<Recorded>();
+        dirs.undo::<Recorded>(&writes).unwrap();
+        assert_eq!(dirs.recorded::<Recorded>(), unchanged);
+    }
+
+    /// The batch and another writer each changed some folders, in the
+    /// list and in the choices: only the batch's keys still as it left
+    /// them go back.
+    #[test]
+    fn undoing_a_batch_touches_only_its_own_keys() {
+        let temp = tempfile::tempdir().unwrap();
+        let (dirs, default, [a, b, c]) = three_added(temp.path());
+        let d = temp.path().join("d");
+        std::fs::create_dir(&d).unwrap();
+        let name = |path: &Path| path.display().to_string();
+        // The batch: removes b, stops sharing a and c.
+        let ((), writes) = journaled(|| {
+            dirs.set_added::<Recorded>(&[name(&a), name(&c)], temp.path())
+                .unwrap();
+            dirs.set_shared::<Recorded>(&name(&a), false, &default)
+                .unwrap();
+            dirs.set_shared::<Recorded>(&name(&c), false, &default)
+                .unwrap();
+        });
+        // Another writer since: stops sharing b (no longer added; the
+        // default still watched), adds d, shares c again and unshares the
+        // default.
+        dirs.update(|recorded: &mut Recorded| {
+            recorded
+                .folders
+                .insert(b.clone(), FolderChoice { shared: false });
+            recorded.added.push(d.clone());
+            true
+        })
+        .unwrap();
+        dirs.set_shared::<Recorded>(&name(&c), true, &default)
+            .unwrap();
+        dirs.set_shared::<Recorded>(&name(&default), false, &default)
+            .unwrap();
+        dirs.undo::<Recorded>(&writes).unwrap();
+        let recorded = dirs.recorded::<Recorded>();
+        assert_eq!(
+            recorded.added,
+            vec![a.clone(), b.clone(), c.clone(), d],
+            "b back, d kept"
+        );
+        assert_eq!(
+            recorded.choice(&a),
+            FolderChoice { shared: true },
+            "own unsharing undone"
+        );
+        assert_eq!(
+            recorded.choice(&b),
+            FolderChoice { shared: false },
+            "b back, still unshared"
+        );
+        assert_eq!(
+            recorded.choice(&c),
+            FolderChoice { shared: true },
+            "the other writer's"
+        );
+        assert_eq!(
+            recorded.choice(&default),
+            FolderChoice { shared: false },
+            "never the batch's"
+        );
+        let shared = |path: &Path| {
+            dirs.watched::<Recorded>(&default)
+                .into_iter()
+                .find(|dir| dir.path == path)
+                .map(|dir| dir.shared)
+        };
+        assert_eq!(shared(&b), Some(false), "b is watched again, unshared");
     }
 }
