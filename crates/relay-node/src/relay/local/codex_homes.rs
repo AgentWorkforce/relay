@@ -240,9 +240,14 @@ impl<'a> HomeSet<'a> {
     ) -> HashSet<String> {
         let targets: Vec<&Target> = targets.into_iter().collect();
         if self.others.is_empty() {
+            // A thread proven in another home, now unshared, is never read
+            // here: a default copy says nothing about it.
             return codex::threads::archived_ids(
                 self.default,
-                targets.iter().map(|t| t.id.as_str()),
+                targets
+                    .iter()
+                    .filter(|t| !matches!(index.get(&t.id), Some(HomeKey::Home(_))))
+                    .map(|t| t.id.as_str()),
             );
         }
         let (hinted, unhinted): (Vec<&Target>, Vec<&Target>) = targets

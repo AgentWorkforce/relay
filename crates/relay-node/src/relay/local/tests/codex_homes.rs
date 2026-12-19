@@ -575,6 +575,32 @@ fn a_thread_archived_in_another_home_is_found_after_a_restart() {
 }
 
 #[test]
+fn unsharing_the_last_other_home_never_archives_from_a_default_copy() {
+    let world = world();
+    let (default, second, _) = homes(&world);
+    seed_codex_thread(&second, THREAD);
+    // An archived copy of the same thread in the default home.
+    seed_codex_thread(&default, THREAD);
+    archive(&default, THREAD);
+    let config = with_choices(&world);
+    let sessions = LocalSessions::new(config.clone(), world.table.clone());
+    let target = Target::new(SessionKind::Codex, THREAD);
+    assert!(sessions.codex_config_for(THREAD).is_some());
+    assert_eq!(
+        sessions.codex_home_index.get(THREAD),
+        Some(HomeKey::Home(second.clone()))
+    );
+
+    // Its home, the only other one, is turned off: the default copy says
+    // nothing about the thread, so its agent is not released.
+    config
+        .codex_homes
+        .set_shared(second.to_str().unwrap(), false, &default)
+        .unwrap();
+    assert!(sessions.archived(std::slice::from_ref(&target)).is_empty());
+}
+
+#[test]
 fn a_home_turned_off_is_not_observed_through_its_cached_router() {
     let world = world();
     let (default, second, _) = homes(&world);
