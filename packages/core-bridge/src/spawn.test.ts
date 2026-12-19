@@ -226,6 +226,11 @@ describe('spawn helpers', () => {
     await spawnInvoke(client, { ...invoke, account: '/home/me/.claude-work' });
     expect(calls[0].params).toMatchObject({ account: '/home/me/.claude-work' });
     expect(Object.keys(calls[0].params as object).at(-1)).toBe('account');
+    // Empty is the default login: sent as no account at all.
+    await spawnInvoke(client, { ...invoke, account: '' });
+    expect(calls[1].params).not.toHaveProperty('account');
+    await spawnInvoke(client, { ...invoke, account: null as unknown as string });
+    expect(calls[2].params).not.toHaveProperty('account');
   });
 
   it('refuse empty or oversized tasks without echoing them', async () => {

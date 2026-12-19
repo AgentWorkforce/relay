@@ -93,30 +93,39 @@ fn target_projection_drops_delivery_credentials_and_fails_closed_on_bad_counts()
         .contains("do-not-return"));
 }
 
+/// `path` made absolute on this platform (a drive on Windows).
+fn abs(path: &str) -> String {
+    if cfg!(windows) {
+        format!("C:{path}")
+    } else {
+        path.into()
+    }
+}
+
 #[test]
 fn a_target_lists_the_logins_each_spawn_capability_advertises() {
     let data = json!({"id":"node_1","name":"test-desktop","live":true,"handlers_live":true,
     "active_agents":0,"reserved_agents":0,"max_agents":4,
     "capabilities":[
         {"name":"spawn:claude","metadata":{"configured":{"accounts":[
-            {"path":"/Users/me/.claude","label":".claude","default":true},
-            {"path":"/Users/me/.claude-work","label":".claude-work","default":false},
+            {"path": abs("/Users/me/.claude"),"label":".claude","default":true},
+            {"path": abs("/Users/me/.claude-work"),"label":".claude-work","default":false},
             {"path":"relative/.claude-x","label":"relative"},
-            {"path":"/Users/me/.claude-nolabel"},
+            {"path": abs("/Users/me/.claude-nolabel")},
             "not-an-object"
         ]}}},
         {"name":"spawn:codex","metadata":{"configured":{"accounts":[
-            {"path":"/Users/me/.codex-2","label":".codex-2"}
+            {"path": abs("/Users/me/.codex-2"),"label":".codex-2"}
         ]}}},
         {"name":"release","metadata":{"configured":{"accounts":[
-            {"path":"/Users/me/.never","label":"never"}
+            {"path": abs("/Users/me/.never"),"label":"never"}
         ]}}},
         "spawn:grok"
     ]});
     let listed = target(&data).unwrap();
     let account = |harness: &str, path: &str, label: &str, default: bool| SpawnControlAccount {
         harness: harness.into(),
-        path: path.into(),
+        path: abs(path),
         label: label.into(),
         default,
     };

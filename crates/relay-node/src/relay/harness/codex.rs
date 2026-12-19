@@ -234,9 +234,18 @@ impl CodexAdapter {
 
     /// What `app-server proxy` runs: the live app-server's binary when one
     /// is up, else the managed package, else a running Codex, else `cli`.
+    /// For another home, the package its daemon was started with comes
+    /// first (its own, else the default home's): a running app-server may
+    /// be another home's, of another version.
     fn proxy_executable(&self, cli: &Path, config: &CodexConfig) -> PathBuf {
+        if !same_codex_home(&config.home, &self.codex.home) {
+            if let Some(package) = managed_daemon_executable(&config.home)
+                .or_else(|| managed_daemon_executable(&self.codex.home))
+            {
+                return package;
+            }
+        }
         processes::running_app_server_executable(self.table.as_ref(), self.uid)
-            .or_else(|| managed_daemon_executable(&config.home))
             .or_else(|| managed_daemon_executable(&self.codex.home))
             .or_else(|| processes::running_executable(self.table.as_ref(), self.uid))
             .unwrap_or_else(|| cli.to_path_buf())
@@ -255,12 +264,10 @@ impl CodexAdapter {
         let cli = self.codex.executable.clone();
         // A terminal Codex is not the daemon. Start the package when no
         // app-server is up, then proxy with that package rather than the CLI.
-        // Another home's daemon is its own: one running for the default
-        // home says nothing of it, and starting it again answers at once.
+        // Started whenever it can be, as a launch does: a running
+        // app-server may be another home's (the process says not which), and
+        // starting one already running answers at once.
         if start
-            && (other
-                || processes::running_app_server_executable(self.table.as_ref(), self.uid)
-                    .is_none())
             && (codex_daemon_possible(home) || (other && codex_daemon_possible(&self.codex.home)))
         {
             if let Some(cli) = &cli {

@@ -62,12 +62,28 @@ impl SpawnAccount {
     }
 }
 
-/// The folders a spawn may name, of all a harness watches: the shared ones.
+/// The folders a spawn may name, of all a harness watches: the shared ones
+/// that exist. A default folder is watched before it exists, but holds no
+/// login until it does, and [`resolve`] would refuse it.
 pub fn usable(accounts: Vec<SpawnAccount>) -> Vec<SpawnAccount> {
     accounts
         .into_iter()
-        .filter(|account| account.shared)
+        .filter(|account| account.shared && account.path.is_dir())
         .collect()
+}
+
+/// A network path (`\\server\share`, `\\?\UNC\…`) or device path: never
+/// touched for a spawn caller, since looking one up can reach out to
+/// another computer. No watched login folder is one.
+fn remote(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(
+            prefix.kind(),
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
+        )
+    )
 }
 
 /// The watched folder `requested` names, when the spawn may use it.
@@ -96,6 +112,9 @@ pub fn resolve(
             requested.display()
         )
     };
+    if remote(requested) {
+        return Err(unwatched());
+    }
     // A folder that does not exist has no login and no real path: refused,
     // never compared by its spelling alone.
     let real = std::fs::canonicalize(requested).map_err(|_| unwatched())?;
@@ -196,9 +215,26 @@ mod tests {
     }
 
     #[test]
-    fn only_shared_folders_are_usable() {
-        let (_home, accounts) = folders();
+    fn only_shared_folders_that_exist_are_usable() {
+        let (home, mut accounts) = folders();
+        // A shared folder not made yet (a default before its first sign-in).
+        accounts.push(SpawnAccount::new(
+            home.path().join(".claude-new"),
+            false,
+            true,
+        ));
         let labels: Vec<String> = usable(accounts).into_iter().map(|a| a.label).collect();
         assert_eq!(labels, [".claude", ".claude-work"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_network_path_is_refused_without_being_looked_up() {
+        let (_home, accounts) = folders();
+        for path in [r"\\server\share\.claude", r"\\?\UNC\server\share\.claude"] {
+            assert!(resolve("Claude", Some(accounts.clone()), Path::new(path))
+                .unwrap_err()
+                .starts_with("spawn_account_refused: "));
+        }
     }
 }

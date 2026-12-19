@@ -339,16 +339,20 @@ export async function spawnInvoke(
   ) {
     throw invalid('directory', 'must be an absolute path');
   }
+  // An empty or null account is the default login, as the core reads it:
+  // not sent.
+  const unset = params.account === '' || (params.account as unknown) === null;
+  const sent = unset ? { ...params, account: undefined } : params;
   if (
-    params.account !== undefined &&
-    (typeof params.account !== 'string' || !path.isAbsolute(params.account) || params.account.includes('\0'))
+    sent.account !== undefined &&
+    (typeof sent.account !== 'string' || !path.isAbsolute(sent.account) || sent.account.includes('\0'))
   ) {
     throw invalid('account', 'must be an absolute path');
   }
   return invocationOf(
     await client.call<SpawnControlInvocation>(
       'spawn.invoke',
-      pick(params, SPAWN_INVOKE_KEYS),
+      pick(sent, SPAWN_INVOKE_KEYS),
       spawnActionOptions(options)
     )
   );

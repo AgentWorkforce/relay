@@ -269,17 +269,33 @@ impl Core {
             return Err(self.harness_unavailable(link, request.harness, reason));
         }
         // Before a place is taken: a login its owner does not share is
-        // refused with nothing started.
+        // refused with nothing started. Off the async workers and bounded,
+        // as the working folder's check is: a folder on a volume that
+        // stalls must not hold the node.
         let account = match &request.account {
             None => None,
-            Some(requested) => Some(
-                super::account::resolve(
-                    request.harness.label(),
-                    self.plugins.spawner.accounts(request.harness),
-                    requested,
-                )?
-                .path,
-            ),
+            Some(requested) => {
+                let (spawner, harness, requested) = (
+                    self.plugins.spawner.clone(),
+                    request.harness,
+                    requested.clone(),
+                );
+                let checking = "spawn_failed: could not check the chosen account";
+                let resolved = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    tokio::task::spawn_blocking(move || {
+                        super::account::resolve(
+                            harness.label(),
+                            spawner.accounts(harness),
+                            &requested,
+                        )
+                    }),
+                )
+                .await
+                .map_err(|_| "spawn_failed: checking the chosen account timed out. Check that its folder is available, then retry.")?
+                .map_err(|_| checking)??;
+                Some(resolved.path)
+            }
         };
         if self
             .store

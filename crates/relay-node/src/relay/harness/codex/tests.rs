@@ -634,6 +634,13 @@ fn a_follow_up_proxies_with_the_managed_package_not_a_terminal_codex() {
     assert_eq!(runner.proxies.lock().unwrap().as_slice(), &[package]);
 }
 
+/// The standalone package's binary, as `managed_binaries` names it here.
+const STANDALONE: &str = if cfg!(windows) {
+    "packages/standalone/current/codex.exe"
+} else {
+    "packages/standalone/current/codex"
+};
+
 /// A default Codex home with its managed package and a `.codex-work`
 /// sibling signed in (its `auth.json`), both watched and shared; the
 /// choices are kept in `codex-homes.json` beside them.
@@ -642,7 +649,7 @@ fn homes_with_work(home: &Path) -> (CodexConfig, PathBuf, CodexHomes) {
     codex.home = home.join(".codex");
     codex.sqlite_home = codex.home.clone();
     codex.executable = Some(home.join("bin/codex"));
-    install_codex(&codex.home, "packages/standalone/current/codex");
+    install_codex(&codex.home, STANDALONE);
     let work = home.join(".codex-work");
     std::fs::create_dir_all(&work).unwrap();
     std::fs::write(work.join("auth.json"), "{}").unwrap();
@@ -700,7 +707,7 @@ fn a_spawn_into_a_chosen_codex_home_runs_its_daemon_there_without_login_override
     // The default home's own package starts it: the other home has none.
     assert_eq!(
         runner.runs.lock().unwrap()[0].0,
-        codex.home.join("packages/standalone/current/codex")
+        codex.home.join(STANDALONE)
     );
 
     // Without an account, the default home as before, no account route.
@@ -770,4 +777,71 @@ fn a_thread_spawned_in_another_home_is_reached_there_until_that_home_is_turned_o
     // Never read in the default home, so never taken for ended there.
     assert!(adapter.alive(&target, None));
     assert!(adapter.release(&target, None).is_err());
+}
+
+/// An app-server of some Codex home is running; which home, the process
+/// does not say.
+fn running_app_server(table: &FakeProcesses) -> PathBuf {
+    let live = PathBuf::from(if cfg!(windows) {
+        r"C:\live\codex.exe"
+    } else {
+        "/live/codex"
+    });
+    table.trust(live.clone());
+    table.insert(
+        8,
+        FakeProcess {
+            uid: 501,
+            executable: Some(live.clone()),
+            arguments: vec![
+                "codex".into(),
+                "app-server".into(),
+                "--listen".into(),
+                "unix://".into(),
+            ],
+            ..FakeProcess::default()
+        },
+    );
+    live
+}
+
+#[test]
+fn a_release_starts_its_own_homes_daemon_while_another_app_server_runs() {
+    let home = tempfile::tempdir().unwrap();
+    let (codex, _work, _homes) = homes_with_work(home.path());
+    let table = Arc::new(FakeProcesses::default());
+    running_app_server(&table);
+    let runner = Arc::new(FakeRunner::default());
+    let mut adapter = adapter(codex.clone(), runner.clone());
+    adapter.table = table;
+    let _ = adapter.release(&Target::new(SessionKind::Codex, THREAD), None);
+    let runs = runner.runs.lock().unwrap();
+    assert_eq!(
+        runs.first().map(|run| run.1.clone()),
+        Some(vec![
+            "app-server".to_string(),
+            "daemon".into(),
+            "start".into()
+        ]),
+        "the default home's daemon is started for the release"
+    );
+    assert_eq!(runner.run_homes.lock().unwrap().as_slice(), [codex.home]);
+}
+
+#[test]
+fn another_homes_proxy_runs_the_package_its_daemon_runs_not_any_live_app_server() {
+    let home = tempfile::tempdir().unwrap();
+    let (codex, work, homes) = homes_with_work(home.path());
+    let table = Arc::new(FakeProcesses::default());
+    let live = running_app_server(&table);
+    let runner = Arc::new(FakeRunner::default());
+    let mut chosen = adapter(codex.clone(), runner.clone());
+    chosen.homes = homes;
+    chosen.table = table;
+    let mut into_work = launch(home.path());
+    into_work.account = Some(work);
+    let _ = chosen.launch(&into_work, &|_, _| {});
+    let package = codex.home.join(STANDALONE);
+    assert_eq!(runner.proxies.lock().unwrap().as_slice(), [package]);
+    assert_ne!(runner.proxies.lock().unwrap()[0], live);
 }

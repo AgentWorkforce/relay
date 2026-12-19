@@ -437,14 +437,6 @@ impl SpawnFacet for ClaudeAdapter {
     }
 }
 
-/// `claude -p` reading and writing stream-json, its input echoed into its
-/// output so its transcript shows what it was asked. It names its session,
-/// so the core knows it before Claude Code publishes it. Its permission
-/// prompts, MCP elicitations and dialogs come to the core on its output
-/// (`--permission-prompt-tool stdio`) rather than being refused. Like the
-/// broker's workers it loads the person's own MCP servers and connectors.
-/// A fork resumes `fork`'s transcript into its own new session
-/// (`--fork-session`), leaving the original untouched.
 /// What signs Claude Code in without its config folder's login: API keys,
 /// OAuth and session tokens (or descriptors carrying them), identity
 /// tokens, and the switches to another provider's credentials. A spawn
@@ -496,6 +488,14 @@ pub fn account_environment(
     );
 }
 
+/// `claude -p` reading and writing stream-json, its input echoed into its
+/// output so its transcript shows what it was asked. It names its session,
+/// so the core knows it before Claude Code publishes it. Its permission
+/// prompts, MCP elicitations and dialogs come to the core on its output
+/// (`--permission-prompt-tool stdio`) rather than being refused. Like the
+/// broker's workers it loads the person's own MCP servers and connectors.
+/// A fork resumes `fork`'s transcript into its own new session
+/// (`--fork-session`), leaving the original untouched.
 pub fn arguments(session_id: &str, fork: Option<&str>, full_access: bool) -> Vec<String> {
     let mut arguments: Vec<String> = [
         "-p",

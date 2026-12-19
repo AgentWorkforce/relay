@@ -612,19 +612,19 @@ async fn invoke(
     {
         return Err(invalid());
     }
-    // Checked here too, so a login this computer does not offer is refused
-    // before Relaycast is asked; the node checks it again when it spawns.
+    // Empty is the default login, as the node reads it: sent as absent.
+    let mut params = params;
+    if params.account.as_deref() == Some("") {
+        params.account = None;
+    }
     if let Some(account) = &params.account {
         if account.contains('\0') || !std::path::Path::new(account).is_absolute() {
             return Err(invalid());
         }
-        super::account::resolve(
-            harness.label(),
-            core.plugins.spawner.accounts(harness),
-            std::path::Path::new(account),
-        )
-        .map_err(|refusal| RpcError::new(ErrorKind::Refused, refusal))?;
     }
+    // Whether the login is offered is the node's to say, when it spawns
+    // (`spawn_account_refused`): checking it here would also refuse the
+    // replay of a spawn already made under a login since turned off.
     let caller = caller_in(core, &workspace, resolved, params.caller_name.as_deref())?;
     let call = SpawnCall {
         peer_pid: context.peer_pid,
