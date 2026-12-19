@@ -26,7 +26,9 @@ mod macos_args_bench;
 mod macos_signing;
 mod snapshot;
 pub(crate) use codex_hook::{has_unambiguous_codex_hook_writer, with_codex_hook_rollout};
-pub(crate) use codex_runtime::{codex_runtime_proofs, trusted_codex_host, CodexRuntimeProof};
+pub(crate) use codex_runtime::{
+    codex_runtime_proofs, lock_in_home, trusted_codex_host, CodexRuntimeProof,
+};
 pub use command_line::CommandLine;
 pub use fake::{FakeProcess, FakeProcesses};
 pub use snapshot::ProcessSnapshot;

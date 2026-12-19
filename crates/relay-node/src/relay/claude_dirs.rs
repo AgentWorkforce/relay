@@ -77,6 +77,7 @@ pub static SPEC: Spec = Spec {
     noun: "Claude Code folder",
     plural: "Claude folders",
     choices: "Claude folder choices",
+    running_shared: true,
 };
 
 /// What `claude-config-dirs.json` keeps.

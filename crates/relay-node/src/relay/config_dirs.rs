@@ -6,7 +6,9 @@
 //! tool's default; it is a sibling (`<prefix>` or `<prefix>-<name>` beside the
 //! default); it is named in an environment list; it was added in Settings; or
 //! a running process of the tool named it, kept after the process exits.
-//! Each folder is shared unless the person turns it off.
+//! Each folder is shared unless the person turns it off, except that a
+//! spec may keep a folder known only from a running process unshared until
+//! the person turns it on ([`Spec::running_shared`]).
 //!
 //! The added and seen folders and each folder's choice are kept in one JSON
 //! file in the relay home, read and written under an exclusive lock so two
@@ -42,6 +44,9 @@ pub struct Spec {
     pub plural: &'static str,
     /// The choices, as a failed read names them ("Claude folder choices").
     pub choices: &'static str,
+    /// Whether a folder known only from a running process is shared before
+    /// the person chooses. Every other origin is.
+    pub running_shared: bool,
 }
 
 impl Spec {
@@ -126,6 +131,38 @@ pub fn choice(folders: &BTreeMap<PathBuf, FolderChoice>, path: &Path) -> FolderC
         .unwrap_or_default()
 }
 
+/// Whether a folder of `origin` is shared before the person chooses.
+pub fn origin_shared(spec: &Spec, origin: Origin) -> bool {
+    origin != Origin::Running || spec.running_shared
+}
+
+/// Whether `path`, watched for `origin`, is shared: the person's choice,
+/// else the origin's default ([`origin_shared`]).
+pub fn shared_as_chosen(
+    spec: &Spec,
+    folders: &BTreeMap<PathBuf, FolderChoice>,
+    path: &Path,
+    origin: Origin,
+) -> bool {
+    let real_path = real(path);
+    folders
+        .get(path)
+        .or_else(|| {
+            folders
+                .iter()
+                .find(|(folder, _)| real(folder) == real_path)
+                .map(|(_, choice)| choice)
+        })
+        .map_or_else(|| origin_shared(spec, origin), |choice| choice.shared)
+}
+
+/// Whether the person's choices name `path`, by its own path or its real
+/// one.
+pub fn has_choice(folders: &BTreeMap<PathBuf, FolderChoice>, path: &Path) -> bool {
+    let real_path = real(path);
+    folders.contains_key(path) || folders.keys().any(|folder| real(folder) == real_path)
+}
+
 /// A recorded file with nothing beyond the folders.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recorded {
@@ -198,6 +235,22 @@ impl ConfigDirs {
                 .unwrap_or_default(),
             file: Some(relay_home.join(spec.file)),
             refusal: None,
+        }
+    }
+
+    /// The added and seen folders as saved: an absent file is none, an
+    /// unreadable or undecodable one is `None`.
+    pub fn recorded_checked<R: Record>(&self) -> Option<R> {
+        if self.refusal.is_some() {
+            return None;
+        }
+        let Some(file) = self.file.as_deref() else {
+            return Some(R::default());
+        };
+        match std::fs::read(file) {
+            Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(R::default()),
+            Err(_) => None,
         }
     }
 
@@ -284,27 +337,39 @@ impl ConfigDirs {
         narrow_only: Option<&str>,
     ) -> Result<(), String> {
         let path = PathBuf::from(folder.trim());
-        let Some(watched) = self
+        let spec = self.spec;
+        let not_watched = || format!("{} is not a watched {}.", path.display(), spec.noun);
+        if !self
             .watched::<R>(default)
-            .into_iter()
-            .find(|dir| dir.path == path || real(&dir.path) == real(&path))
-        else {
-            return Err(format!(
-                "{} is not a watched {}.",
-                path.display(),
-                self.spec.noun
-            ));
-        };
+            .iter()
+            .any(|dir| dir.path == path || real(&dir.path) == real(&path))
+        {
+            return Err(not_watched());
+        }
         self.try_update(|recorded: &mut R| {
+            // The origin as the locked record names it: another writer may
+            // have changed the added folders since.
+            let Some(watched) = self
+                .watched_recorded(default, recorded)
+                .into_iter()
+                .find(|dir| dir.path == path || real(&dir.path) == real(&path))
+            else {
+                return Err(not_watched());
+            };
             if let Some(refusal) = narrow_only {
-                if shared && !choice(recorded.folders(), &watched.path).shared {
+                if shared
+                    && !shared_as_chosen(spec, recorded.folders(), &watched.path, watched.origin)
+                {
                     return Err(refusal.to_string());
                 }
             }
             let real_path = real(&watched.path);
             let folders = recorded.folders_mut();
             folders.retain(|known, _| known != &watched.path && real(known) != real_path);
-            if !shared {
+            // Off is always written down, so an older core that reads every
+            // missing choice as shared still sees it; on only where the
+            // origin's default is off.
+            if !shared || shared != origin_shared(spec, watched.origin) {
                 folders.insert(watched.path.clone(), FolderChoice { shared });
             }
             Ok(true)
@@ -337,6 +402,21 @@ impl ConfigDirs {
     /// Adds `seen` to the running folders, dropping those gone from disk.
     /// The file is rewritten only when that changes it; true when it was.
     pub fn record_running<R: Record>(&self, seen: &[PathBuf]) -> bool {
+        self.record_running_pinned::<R>(seen, None)
+    }
+
+    /// [`Self::record_running`], and, given the default folder and where a
+    /// running folder is unshared by default ([`Spec::running_shared`]),
+    /// writes down "not shared" for each folder known only as running that
+    /// has no choice yet, in the same locked write: an older core reads a
+    /// missing choice as shared, so the nomination never reaches the file
+    /// without its Off. Origins are judged against the locked record, and
+    /// a choice already made is kept.
+    pub fn record_running_pinned<R: Record>(
+        &self,
+        seen: &[PathBuf],
+        default: Option<&Path>,
+    ) -> bool {
         let spec = self.spec;
         let mut changed = false;
         let saved = self.update(|recorded: &mut R| {
@@ -353,6 +433,21 @@ impl ConfigDirs {
             }
             changed = running != *recorded.running();
             *recorded.running_mut() = running;
+            if let Some(default) = default.filter(|_| !spec.running_shared) {
+                let unchosen: Vec<PathBuf> = self
+                    .watched_recorded(default, &*recorded)
+                    .into_iter()
+                    .filter(|dir| dir.origin == Origin::Running)
+                    .filter(|dir| !has_choice(recorded.folders(), &dir.path))
+                    .map(|dir| dir.path)
+                    .collect();
+                for path in unchosen {
+                    recorded
+                        .folders_mut()
+                        .insert(path, FolderChoice { shared: false });
+                    changed = true;
+                }
+            }
             changed
         });
         // True only once the change is on disk: a failed write saved nothing.
@@ -416,7 +511,7 @@ impl ConfigDirs {
     pub fn watched_recorded<R: Record>(&self, default: &Path, recorded: &R) -> Vec<WatchedDir> {
         let spec = self.spec;
         let dir = |path: PathBuf, origin| WatchedDir {
-            shared: choice(recorded.folders(), &path).shared,
+            shared: shared_as_chosen(spec, recorded.folders(), &path, origin),
             path,
             origin,
         };
@@ -617,7 +712,7 @@ impl FileLock {
     }
 }
 
-fn write_private(file: &Path, recorded: &impl Serialize) -> std::io::Result<()> {
+pub(crate) fn write_private(file: &Path, recorded: &impl Serialize) -> std::io::Result<()> {
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -655,6 +750,7 @@ mod tests {
         noun: "tool folder",
         plural: "tool folders",
         choices: "tool folder choices",
+        running_shared: true,
     };
 
     fn dirs(root: &Path) -> ConfigDirs {

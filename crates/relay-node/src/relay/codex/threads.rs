@@ -454,6 +454,40 @@ pub fn contains_unarchived(config: &CodexConfig, id: &str) -> Option<bool> {
     })
 }
 
+/// Those of `ids` with an unarchived catalog row, read over one connection
+/// ([`contains_unarchived`] for many): `None` when the catalog, or any one
+/// id's row, cannot be read, so a caller proving that a thread is in one
+/// Codex home only is never handed a partial answer.
+pub fn unarchived_ids_checked<'a>(
+    config: &CodexConfig,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Option<HashSet<String>> {
+    let ids: Vec<&str> = ids
+        .into_iter()
+        .filter(|id| crate::relay::store::is_uuid(id))
+        .collect();
+    if ids.is_empty() {
+        return Some(HashSet::new());
+    }
+    with_connection(config, Duration::from_secs(2), |connection| {
+        let columns = columns(connection)?;
+        if !["id", "archived"]
+            .iter()
+            .all(|column| columns.contains(*column))
+        {
+            return None;
+        }
+        let mut statement = connection.prepare_cached(&exists_sql(false)).ok()?;
+        let mut held = HashSet::new();
+        for id in ids {
+            if statement.query_row([id], |row| row.get(0)).ok()? {
+                held.insert(id.to_string());
+            }
+        }
+        Some(held)
+    })
+}
+
 /// Those of `ids` whose catalog row says the thread is archived, read over
 /// one connection. A missing row is not archived, and an unreadable
 /// catalog archives nothing, so neither ever retires an agent.
