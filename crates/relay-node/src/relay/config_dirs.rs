@@ -700,13 +700,13 @@ pub(crate) fn file_stamp(file: &Path) -> Option<Stamp> {
 }
 
 /// An exclusive `flock` held until dropped (closing the file releases it).
-pub(crate) struct FileLock {
+struct FileLock {
     // Never read: holding the file open is what keeps the lock.
     _file: std::fs::File,
 }
 
 impl FileLock {
-    pub(crate) fn exclusive(path: &Path) -> std::io::Result<FileLock> {
+    fn exclusive(path: &Path) -> std::io::Result<FileLock> {
         let file = crate::platform::fs::lock_exclusive(path)?;
         Ok(FileLock { _file: file })
     }

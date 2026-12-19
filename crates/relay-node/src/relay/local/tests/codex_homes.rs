@@ -1358,6 +1358,25 @@ fn a_thread_bound_by_another_core_first_keeps_that_home() {
 }
 
 #[test]
+fn a_proof_of_another_home_yields_to_a_binding_another_core_saved_first() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join(INDEX_FILE);
+    let default = temp.path().join(".codex");
+    let (second, third) = (temp.path().join(".codex-2"), temp.path().join(".codex-3"));
+    let (release, dev) = (CodexHomeIndex::default(), CodexHomeIndex::default());
+    release.attach(file.clone(), &default);
+    dev.attach(file, &default);
+    assert!(release.record(THREAD, HomeKey::Home(second.clone())));
+    // Delivery in the other core proves `.codex-3`: recording it merges the
+    // saved `.codex-2`, so the proof must not stand (`HOME_CHANGED`).
+    assert!(!dev.record(THREAD, HomeKey::Home(third)));
+    assert!(!dev.record(THREAD, HomeKey::Default));
+    assert_eq!(dev.get(THREAD), Some(bound(&second)));
+    // Its own binding again is fine.
+    assert!(dev.record(THREAD, HomeKey::Home(second)));
+}
+
+#[test]
 fn an_index_file_that_cannot_be_read_is_never_replaced() {
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();

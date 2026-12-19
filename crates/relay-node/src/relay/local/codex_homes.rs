@@ -80,8 +80,22 @@ struct IndexState {
     dirty: bool,
 }
 
+/// Whether `left` and `right` configure the same home: the same `codex`,
+/// with the same homes and socket by path or real path.
+fn same_config(left: &CodexConfig, right: &CodexConfig) -> bool {
+    left == right
+        || (left.executable == right.executable
+            && same_home(&left.home, &right.home)
+            && same_home(&left.sqlite_home, &right.sqlite_home)
+            && same_home(&left.ipc_socket, &right.ipc_socket))
+}
+
 /// The file in the relay home that keeps each thread's other home.
 pub const INDEX_FILE: &str = "codex-thread-homes.json";
+
+/// How long a save waits for another core to release [`INDEX_FILE`]'s
+/// lock before it gives up and stays pending.
+const SAVE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Whether `left` and `right` name the same home: the same path, or the
 /// same folder by real path (a link and its target). A link retargeted to
@@ -131,8 +145,24 @@ impl CodexHomeIndex {
         self.lock().homes.get(&thread.to_ascii_lowercase()).cloned()
     }
 
-    pub(crate) fn record(&self, thread: &str, home: HomeKey) {
-        self.lock().insert(thread.to_ascii_lowercase(), home);
+    /// Records that `thread` was proven in `home`. True unless the binding
+    /// another core saved first now stands instead (the save merges it in),
+    /// which the caller must treat as [`HOME_CHANGED`].
+    pub(crate) fn record(&self, thread: &str, home: HomeKey) -> bool {
+        let key = thread.to_ascii_lowercase();
+        if self.lock().insert(key.clone(), home.clone()) {
+            self.save();
+        }
+        self.agrees(&key, &home)
+    }
+
+    /// Whether `key`'s binding, if any, is `home`.
+    fn agrees(&self, key: &str, home: &HomeKey) -> bool {
+        match (self.lock().homes.get(key), home) {
+            (None, _) | (Some(HomeKey::Default), HomeKey::Default) => true,
+            (Some(HomeKey::Home(bound)), HomeKey::Home(home)) => same_home(bound, home),
+            _ => false,
+        }
     }
 
     /// Records that discovery found `thread` in `home` alone, unless it
@@ -142,19 +172,65 @@ impl CodexHomeIndex {
     /// True when `thread` is bound to `home`.
     pub(crate) fn bind_found(&self, thread: &str, home: &Path) -> bool {
         let key = thread.to_ascii_lowercase();
-        let mut state = self.lock();
-        match state.homes.get(&key) {
-            Some(HomeKey::Home(known)) if !same_home(known, home) => false,
-            Some(HomeKey::Home(_)) => {
-                state.retry_save();
-                true
+        let path = home;
+        let home = HomeKey::Home(path.to_path_buf());
+        let save = {
+            let mut state = self.lock();
+            match state.homes.get(&key) {
+                Some(HomeKey::Home(known)) if !same_home(known, path) => return false,
+                Some(HomeKey::Home(_)) => state.dirty,
+                _ => state.insert(key.clone(), home.clone()),
             }
-            _ => {
-                state.insert(key.clone(), HomeKey::Home(home.to_path_buf()));
-                // Another core may have bound it first: its binding, merged
-                // in by the save, stands.
-                matches!(state.homes.get(&key), Some(HomeKey::Home(bound)) if same_home(bound, home))
-            }
+        };
+        if save {
+            self.save();
+        }
+        // Another core may have bound it first: its binding, merged in by
+        // the save, stands.
+        self.agrees(&key, &home)
+    }
+
+    /// Writes the bindings to other homes, privately, merged under the
+    /// file's lock with those another core saved meanwhile. The index's own
+    /// lock is held only to merge and copy, never while waiting on the
+    /// file, and the file's lock is waited on for [`SAVE_LOCK_WAIT`] at
+    /// most. A failed save keeps the bindings in memory and is tried again
+    /// on the next binding; an unreadable file is never replaced.
+    fn save(&self) {
+        let Some(file) = self.lock().file.clone() else {
+            return;
+        };
+        let written = (|| -> std::io::Result<()> {
+            let _lock = crate::platform::fs::lock_exclusive_bounded(
+                &crate::relay::config_dirs::lock_path(&file),
+                SAVE_LOCK_WAIT,
+            )?;
+            let saved = read_saved(&file)?;
+            let threads = {
+                let mut state = self.lock();
+                state.merge(saved.clone());
+                // Saved bindings this core leaves out (to its own default
+                // home) are another core's: they are written back unchanged.
+                let mut threads: std::collections::BTreeMap<String, PathBuf> =
+                    saved.into_iter().collect();
+                for (thread, home) in &state.homes {
+                    if let HomeKey::Home(path) = home {
+                        threads.insert(thread.clone(), path.clone());
+                    }
+                }
+                threads
+            };
+            crate::relay::config_dirs::write_private(
+                &file,
+                &serde_json::json!({ "threads": threads }),
+            )
+        })();
+        self.lock().dirty = written.is_err();
+        if let Err(error) = written {
+            crate::relay::diagnostics::write(format_args!(
+                "codex homes: could not save which home each thread is in: {}",
+                error.kind()
+            ));
         }
     }
 }
@@ -185,8 +261,9 @@ fn read_saved(file: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
 
 impl IndexState {
     /// Inserts a binding, writing the file when a binding to another home
-    /// changed (or an earlier write failed).
-    fn insert(&mut self, key: String, home: HomeKey) {
+    /// changed (or an earlier write failed): true when it must be saved
+    /// ([`CodexHomeIndex::save`], outside this lock).
+    fn insert(&mut self, key: String, home: HomeKey) -> bool {
         let home = match home {
             HomeKey::Home(path) => HomeKey::Home(crate::relay::config_dirs::real(&path)),
             HomeKey::Default => HomeKey::Default,
@@ -195,16 +272,13 @@ impl IndexState {
         if index.len() >= DEFAULT_ENTRIES && !index.contains_key(&key) {
             index.retain(|_, home| *home != HomeKey::Default);
             if home == HomeKey::Default && index.len() >= DEFAULT_ENTRIES {
-                return;
+                return self.dirty;
             }
         }
         let other = matches!(home, HomeKey::Home(_));
         let before = index.insert(key, home.clone());
-        if (other || matches!(before, Some(HomeKey::Home(_)))) && before.as_ref() != Some(&home) {
-            self.save();
-        } else {
-            self.retry_save();
-        }
+        ((other || matches!(before, Some(HomeKey::Home(_)))) && before.as_ref() != Some(&home))
+            || self.dirty
     }
 
     /// Saved bindings, except any to the default home. A thread's first
@@ -226,49 +300,6 @@ impl IndexState {
                     self.homes.insert(thread, HomeKey::Home(home));
                 }
             }
-        }
-    }
-
-    fn retry_save(&mut self) {
-        if self.dirty {
-            self.save();
-        }
-    }
-
-    /// Writes the bindings to other homes, privately, merged under the
-    /// file's lock with those another core saved meanwhile. A failed write
-    /// keeps them in memory and is tried again on the next binding.
-    fn save(&mut self) {
-        let Some(file) = self.file.clone() else {
-            return;
-        };
-        let written = (|| -> std::io::Result<()> {
-            let _lock = crate::relay::config_dirs::FileLock::exclusive(
-                &crate::relay::config_dirs::lock_path(&file),
-            )?;
-            // An unreadable file is never replaced: the save stays pending.
-            let saved = read_saved(&file)?;
-            self.merge(saved.clone());
-            // Saved bindings this core leaves out (to its own default home)
-            // are another core's: they are written back unchanged.
-            let mut threads: std::collections::BTreeMap<String, PathBuf> =
-                saved.into_iter().collect();
-            for (thread, home) in &self.homes {
-                if let HomeKey::Home(path) = home {
-                    threads.insert(thread.clone(), path.clone());
-                }
-            }
-            crate::relay::config_dirs::write_private(
-                &file,
-                &serde_json::json!({ "threads": threads }),
-            )
-        })();
-        self.dirty = written.is_err();
-        if let Err(error) = written {
-            crate::relay::diagnostics::write(format_args!(
-                "codex homes: could not save which home each thread is in: {}",
-                error.kind()
-            ));
         }
     }
 }
@@ -409,14 +440,20 @@ impl<'a> HomeSet<'a> {
                 if matches!(&hint, Some(HomeKey::Home(home)) if !same_home(home, path)) {
                     return HomeProof::Refused(HOME_CHANGED.into());
                 }
-                index.record(thread, HomeKey::Home(path.clone()));
+                // Another core's saved first binding, merged in by the
+                // save, wins: refused, as within one process.
+                if !index.record(thread, HomeKey::Home(path.clone())) {
+                    return HomeProof::Refused(HOME_CHANGED.into());
+                }
                 HomeProof::Home(path.clone(), (*config).clone())
             }
             [(HomeKey::Default, _)] => {
                 if matches!(hint, Some(HomeKey::Home(_))) {
                     return HomeProof::Refused(HOME_CHANGED.into());
                 }
-                index.record(thread, HomeKey::Default);
+                if !index.record(thread, HomeKey::Default) {
+                    return HomeProof::Refused(HOME_CHANGED.into());
+                }
                 HomeProof::Default
             }
             [] => match hint {
@@ -549,6 +586,9 @@ pub(super) struct OtherHomeThreads {
     /// cannot bring the old title back.
     revision: u64,
     rows: Vec<(PathBuf, DiscoveredSession)>,
+    /// The revision the last committed pass started at: an older pass
+    /// still in flight never replaces its rows.
+    committed: u64,
     /// Confirmed renames by thread, with the revision each was made at:
     /// a pass that began before one keeps its title, even for a thread
     /// no earlier pass listed.
@@ -578,10 +618,11 @@ impl Sharing {
         }
     }
 
-    /// Whether a thread with `hint` is in a home shared now.
+    /// Whether a thread with `hint` is in a home shared now. No file is
+    /// touched: bindings and `others` both keep real paths.
     fn allows(&self, hint: Option<HomeKey>) -> bool {
         match hint {
-            Some(HomeKey::Home(home)) => self.others.iter().any(|other| same_home(other, &home)),
+            Some(HomeKey::Home(home)) => self.others.contains(&home),
             _ => self.default_shared,
         }
     }
@@ -726,8 +767,11 @@ impl LocalSessions {
                         row.title = title.clone();
                     }
                 }
-                kept.renames.retain(|_, (at, _)| *at > revision);
-                kept.rows = listed.clone();
+                if revision >= kept.committed {
+                    kept.renames.retain(|_, (at, _)| *at > revision);
+                    kept.committed = revision;
+                    kept.rows = listed.clone();
+                }
                 listed
             }
             _ => {
@@ -1049,7 +1093,9 @@ impl LocalInjector {
         // Keyed by real path: one store, one router, however it is named.
         let key = crate::relay::config_dirs::real(home);
         if let Some(cached) = routers.get(&key) {
-            if cached.config == *config {
+            // The same home under another spelling keeps its router, and
+            // with it the handoffs it holds.
+            if same_config(&cached.config, config) {
                 return cached.router.clone();
             }
         }
