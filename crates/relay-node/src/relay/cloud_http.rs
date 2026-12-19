@@ -360,11 +360,7 @@ mod tests {
                 include_bytes!("../../tests/fixtures/platform-tls/ca.der").to_vec(),
             ))
             .unwrap();
-        std::sync::Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        )
+        std::sync::Arc::new(crate::relay::websocket_tls::client_config_with_roots(roots))
     }
 
     fn certificate_rejection(error: &ureq::Error) -> Option<rustls::CertificateError> {
@@ -408,10 +404,7 @@ mod tests {
             include_bytes!("../../tests/fixtures/platform-tls/localhost-key.der").to_vec(),
         );
         let config = std::sync::Arc::new(
-            rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert], key.into())
-                .unwrap(),
+            crate::relay::websocket_tls::server_config_with_single_cert(cert, key.into()),
         );
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();

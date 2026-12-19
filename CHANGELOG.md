@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - docs(agents): escalate questions and approvals through the owner-inbox MCP tools, not #owner-decisions (#2447, khaliqgant, 2026-12-16)
 - Spawner authority: spawned sessions follow their verified spawner (non-irreversible actions) + fix reply&#95;target&#95;unverified (#2461, khaliqgant, 2026-12-16)
 
+### Changed
+
+- `agent-relay-node`: HTTPS and WebSocket connections that use the shared TLS client offer the hybrid key exchange X25519MLKEM768 first. X25519, P-256, P-384, and TLS 1.2 stay available.
+
 ### Fixed
 
 - fix(cli): keep selected connections and workspace setup consistent (#2482, khaliqgant, 2026-12-18)
