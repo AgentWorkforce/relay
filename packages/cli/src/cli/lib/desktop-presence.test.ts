@@ -6,10 +6,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   desktopAppInstalled,
+  findDesktopProbe,
   findSafeSystemctl,
   foreignCoreRunning,
   startDesktopCore,
 } from './desktop-presence.js';
+import { isUsableBinary } from './install-paths.js';
 import type { CoreClient } from './relay-node.js';
 
 let home: string;
@@ -85,6 +87,161 @@ describe('desktopAppInstalled', () => {
     });
     expect(desktopAppInstalled('win32', home, {}, inHome)).toBe(false);
     expect(desktopAppInstalled('freebsd', home, {}, inHome)).toBe(false);
+  });
+});
+
+describe('findDesktopProbe', () => {
+  it('uses the captured home when the live HOME changes later', () => {
+    const originalHome = os.homedir();
+    const snapshot = { ...process.env };
+    delete snapshot.HOME;
+    const expected = path.join(originalHome, '.agentworkforce', 'desktop', 'bin', 'agent-relay-probe');
+    vi.stubEnv('HOME', home);
+    expect(findDesktopProbe('darwin', undefined, snapshot, (candidate) => candidate === expected)).toBe(
+      expected
+    );
+  });
+
+  it('finds Linux package, linked, and versioned helpers without PATH', () => {
+    const prefix = path.join(home, '.local', 'lib', 'agent-relay');
+    const version = path.join(prefix, 'versions', '2026.12.1');
+    fs.mkdirSync(version, { recursive: true });
+    for (const expected of [
+      path.join(prefix, 'current', 'agent_relay', 'helpers', 'agent-relay-probe'),
+      path.join(version, 'agent-relay-probe'),
+      '/usr/lib/agent-relay/agent_relay/helpers/agent-relay-probe',
+      path.join(home, '.local', 'bin', 'agent-relay-probe'),
+    ]) {
+      expect(findDesktopProbe('linux', home, {}, (candidate) => candidate === expected)).toBe(expected);
+    }
+  });
+
+  it('finds the standalone macOS helper without searching PATH', () => {
+    const prefix = path.join(home, '.local', 'lib', 'agent-relay');
+    for (const expected of [
+      path.join(prefix, 'current', 'agent_relay', 'helpers', 'agent-relay-probe'),
+      path.join(home, '.local', 'bin', 'agent-relay-probe'),
+      '/Applications/Agent Relay.app/Contents/Helpers/agent-relay-probe',
+    ]) {
+      // Only the expected test candidate is usable; a real /Applications app cannot win.
+      expect(findDesktopProbe('darwin', home, {}, (candidate) => candidate === expected)).toBe(expected);
+    }
+  });
+
+  it('finds a versioned Windows app helper and mixed-case settings', () => {
+    const root = path.join(home, 'Programs', 'AgentRelay');
+    const tree = path.join(root, '2026.12.1', 'AgentRelay-Windows-x64');
+    fs.mkdirSync(tree, { recursive: true });
+    const expected = path.join(tree, 'bin', 'agent-relay-probe.exe');
+    expect(
+      findDesktopProbe('win32', home, { LocalAppData: home }, (candidate) => candidate === expected)
+    ).toBe(expected);
+    expect(
+      findDesktopProbe(
+        'win32',
+        home,
+        { Agent_Relay_Probe: 'C:\\Tools\\agent-relay-probe.exe' },
+        (candidate) => candidate === 'C:\\Tools\\agent-relay-probe.exe'
+      )
+    ).toBe('C:\\Tools\\agent-relay-probe.exe');
+    const linked = path.join(home, '.local', 'bin', 'agent-relay-probe.exe');
+    expect(findDesktopProbe('win32', home, {}, (candidate) => candidate === linked)).toBe(linked);
+    expect(() => findDesktopProbe('win32', home, { LocalAppData: 'relative-folder' })).toThrow(
+      'LOCALAPPDATA'
+    );
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'rejects known helper links into package and npx cache folders',
+    () => {
+      const packageDir = path.join(home, 'project', 'node_modules', '.bin');
+      const cacheDir = path.join(home, '.npm', '_npx', 'example');
+      const linkedDir = path.join(home, '.local', 'bin');
+      fs.mkdirSync(packageDir, { recursive: true });
+      fs.mkdirSync(cacheDir, { recursive: true });
+      fs.mkdirSync(linkedDir, { recursive: true });
+      const packageHelper = path.join(packageDir, 'agent-relay-probe');
+      const cacheHelper = path.join(cacheDir, 'agent-relay-probe');
+      const linkedHelper = path.join(linkedDir, 'agent-relay-probe');
+      fs.writeFileSync(packageHelper, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+      fs.writeFileSync(cacheHelper, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+      for (const target of [packageHelper, cacheHelper]) {
+        fs.symlinkSync(target, linkedHelper);
+        expect(
+          findDesktopProbe(
+            process.platform,
+            home,
+            {},
+            (candidate) => candidate === linkedHelper && isUsableBinary(candidate)
+          )
+        ).toBeNull();
+        fs.unlinkSync(linkedHelper);
+      }
+    }
+  );
+  it('finds the installed macOS helper', () => {
+    const installed = path.join(home, '.agentworkforce', 'desktop', 'bin', 'agent-relay-probe');
+    expect(findDesktopProbe('darwin', home, {}, (candidate) => candidate === installed)).toBe(installed);
+  });
+  it('uses the macOS app bundle helper in both Applications folders', () => {
+    const system = '/Applications/Agent Relay.app/Contents/Helpers/Agent Relay Helper';
+    const user = path.join(
+      home,
+      'Applications',
+      'Agent Relay.app',
+      'Contents',
+      'Helpers',
+      'Agent Relay Helper'
+    );
+    expect(findDesktopProbe('darwin', home, {}, (candidate) => candidate === system)).toBe(system);
+    expect(findDesktopProbe('darwin', home, {}, (candidate) => candidate === user)).toBe(user);
+  });
+  it('refuses an explicit helper that is relative or unusable', () => {
+    expect(() => findDesktopProbe('darwin', home, { AGENT_RELAY_PROBE: './probe' })).toThrow(
+      'AGENT_RELAY_PROBE'
+    );
+    expect(() => findDesktopProbe('darwin', home, { AGENT_RELAY_PROBE: '/missing/probe' })).toThrow(
+      'AGENT_RELAY_PROBE'
+    );
+  });
+  it('ignores PATH entries and the Windows current directory', () => {
+    const good = path.join(home, 'bin', 'agent-relay-probe');
+    expect(
+      findDesktopProbe(
+        'linux',
+        home,
+        { PATH: `.:${path.join(home, 'bin')}` },
+        (candidate) => candidate === './agent-relay-probe' || candidate === good
+      )
+    ).toBeNull();
+    expect(
+      findDesktopProbe(
+        'win32',
+        home,
+        { PATH: '.;C:\\Tools' },
+        (candidate) => candidate === 'agent-relay-probe.exe'
+      )
+    ).toBeNull();
+  });
+  it('ignores a Windows Path key regardless of casing', () => {
+    expect(
+      findDesktopProbe(
+        'win32',
+        home,
+        { Path: 'C:\\Tools' },
+        (candidate) => candidate === 'C:\\Tools\\agent-relay-probe.exe'
+      )
+    ).toBeNull();
+  });
+  it('requires an explicit override for an arbitrary PATH helper', () => {
+    expect(
+      findDesktopProbe(
+        'linux',
+        home,
+        { PATH: '/path' },
+        (candidate) => candidate === '/path/agent-relay-probe'
+      )
+    ).toBeNull();
   });
 });
 
