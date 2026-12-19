@@ -539,7 +539,10 @@ impl Outbound {
             (Some(homes), Some(claim)) => homes
                 .for_claim(Some(&claim))
                 .ok_or_else(OutboundError::not_a_session),
-            (None, Some(_)) => Err(OutboundError::not_a_session()),
+            // A core that manages one Codex home alone has one inbox: every
+            // hook, which now always names its home, is answered from it,
+            // as before homes were named. The thread proof still applies.
+            (None, Some(_)) => Ok(default),
         }
     }
 
