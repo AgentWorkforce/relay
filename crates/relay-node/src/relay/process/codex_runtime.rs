@@ -97,6 +97,13 @@ impl CodexRuntimeProof {
         false
     }
 
+    /// Whether this proof's writer lock is under `home`'s
+    /// `thread-writer-locks/`: the Codex home the runtime holds the chat in.
+    pub(crate) fn in_home(&self, home: &Path) -> bool {
+        home.canonicalize()
+            .is_ok_and(|home| lock_in_home(&self.lock, &home))
+    }
+
     /// Revalidate process incarnation, executable, held lock and rollout.
     pub(crate) fn current(&self, table: &dyn ProcessTable, uid: u32, home: &Path) -> bool {
         let Ok(home) = home.canonicalize() else {
@@ -249,7 +256,8 @@ pub(crate) fn codex_runtime_proofs(
 }
 
 /// A copied profile's lock cannot confer authority on this catalog.
-fn lock_in_home(path: &Path, home: &Path) -> bool {
+/// `home` is already canonical.
+pub(crate) fn lock_in_home(path: &Path, home: &Path) -> bool {
     path.canonicalize()
         .ok()
         .is_some_and(|lock| lock.parent() == Some(home.join("thread-writer-locks").as_path()))

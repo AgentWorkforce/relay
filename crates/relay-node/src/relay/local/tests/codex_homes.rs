@@ -5,7 +5,7 @@ use super::*;
 use crate::relay::codex_dirs::CodexHomes;
 use crate::relay::inject::InputStore;
 use crate::relay::local::codex_homes::{
-    HomeKey, HOMES_UNREADABLE, HOME_NOT_SHARED, IN_SEVERAL_HOMES,
+    HomeKey, HOMES_UNREADABLE, HOME_NOT_SHARED, INDEX_FILE, IN_SEVERAL_HOMES, LEFT_HOME,
 };
 
 /// What one home's routes were asked to queue: (home, thread).
@@ -235,12 +235,20 @@ fn an_unshared_home_is_never_used() {
     assert_eq!(injector.final_answer(&target, "123456abcdef"), None);
     assert!(sent.lock().unwrap().is_empty());
 
+    // After a restart the binding is read back: still refused.
+    let fresh = injector_with(&world, config.clone(), &sent, inbox.clone());
+    assert!(matches!(
+        fresh.codex_route(&target),
+        CodexRoute::Refused(reason) if reason == HOME_NOT_SHARED
+    ));
+
     // Never proven there, the unshared home is not looked at: the thread is
     // the default home's, as before other homes.
-    let fresh = injector_with(&world, config, &sent, inbox);
-    assert!(matches!(fresh.codex_route(&target), CodexRoute::Default));
-    assert!(handed(&fresh.inject(&target, "never-shared", "hello")));
-    assert_eq!(*sent.lock().unwrap(), [(default, THREAD.to_string())]);
+    add_thread(&second, OTHER_THREAD);
+    let other = Target::new(SessionKind::Codex, OTHER_THREAD);
+    assert!(matches!(fresh.codex_route(&other), CodexRoute::Default));
+    assert!(handed(&fresh.inject(&other, "never-shared", "hello")));
+    assert_eq!(*sent.lock().unwrap(), [(default, OTHER_THREAD.to_string())]);
 }
 
 #[test]
@@ -436,6 +444,17 @@ fn with_choices(world: &World) -> LocalConfig {
     let mut config = world.sessions.config.clone();
     config.codex_homes = CodexHomes::at(Some(file), Vec::new());
     config
+}
+
+/// Another unarchived thread in `home`'s catalog.
+fn add_thread(home: &Path, thread: &str) {
+    rusqlite::Connection::open(home.join("state_5.sqlite"))
+        .unwrap()
+        .execute(
+            "insert into threads values (?1, 'Codex thread', 0, 'cli')",
+            [thread],
+        )
+        .unwrap();
 }
 
 fn archive(home: &Path, thread: &str) {
@@ -713,4 +732,337 @@ fn a_title_is_never_changed_in_the_default_home_for_a_thread_proven_elsewhere() 
         crate::relay::local::proven_codex_config(&config, &index, THREAD),
         None
     );
+}
+
+// Discovery (phase 3): every shared home's threads are listed, with the
+// same proofs as the default home's.
+
+/// A catalog in `home` with `threads`, each in `/code/relay`, as Codex
+/// writes it for discovery.
+fn seed_catalog(home: &Path, threads: &[&str]) {
+    std::fs::create_dir_all(home).unwrap();
+    let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+    db.execute_batch(
+        "create table threads (id text, title text, cwd text, archived integer, source text, updated_at integer)",
+    )
+    .unwrap();
+    for thread in threads {
+        db.execute(
+            "insert into threads values (?1, 'Codex thread', '/code/relay', 0, 'cli', 1790000000)",
+            [thread],
+        )
+        .unwrap();
+    }
+}
+
+/// A terminal Codex (pid `pid`) holding `thread`'s writer lock under
+/// `home`'s `thread-writer-locks/`.
+fn terminal_in(world: &World, pid: i32, home: &Path, thread: &str) {
+    let locks = home.join("thread-writer-locks");
+    std::fs::create_dir_all(&locks).unwrap();
+    let lock = locks.join(format!("{thread}.lock"));
+    std::fs::write(&lock, "").unwrap();
+    world.table.insert(
+        pid,
+        FakeProcess {
+            executable: Some(codex_exe()),
+            arguments: vec!["codex".into()],
+            has_terminal: true,
+            open_files: vec![lock],
+            ..process(1, 150)
+        },
+    );
+}
+
+/// The Codex rows one discovery pass lists, by thread: whether each is live.
+fn listed(sessions: &LocalSessions) -> HashMap<String, bool> {
+    sessions
+        .discover_partition(SessionPartition::Codex)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|row| (row.target.id, row.live))
+        .collect()
+}
+
+fn admitted(sessions: &LocalSessions, thread: &str) -> bool {
+    sessions
+        .auto_activation_sessions()
+        .iter()
+        .any(|row| row.target.id == thread)
+}
+
+#[test]
+fn a_second_homes_session_is_discovered_and_bound_to_its_home() {
+    let world = world();
+    let (default, second, _) = homes(&world);
+    seed_catalog(&default, &[OTHER_THREAD]);
+    seed_catalog(&second, &[THREAD]);
+    let sessions = LocalSessions::new(with_choices(&world), world.table.clone());
+
+    // Listed, not live: nothing holds its writer lock.
+    assert_eq!(
+        listed(&sessions),
+        HashMap::from([(OTHER_THREAD.into(), false), (THREAD.into(), false)])
+    );
+    assert_eq!(
+        sessions.codex_home_index.get(THREAD),
+        Some(HomeKey::Home(second.clone()))
+    );
+    assert!(!admitted(&sessions, THREAD));
+
+    // A lock under the default home proves nothing about `.codex-2`.
+    terminal_in(&world, 600, &default, THREAD);
+    assert_eq!(listed(&sessions).get(THREAD), Some(&false));
+    world.table.remove(600);
+
+    // A terminal Codex holding its lock under `.codex-2`: live, and
+    // admitted automatically like a default home's thread.
+    terminal_in(&world, 601, &second, THREAD);
+    assert_eq!(listed(&sessions).get(THREAD), Some(&true));
+    assert!(admitted(&sessions, THREAD));
+    // The writer must be a trusted Codex of this user.
+    world.table.insert(
+        601,
+        FakeProcess {
+            executable: Some(codex_exe()),
+            arguments: vec!["codex".into()],
+            has_terminal: true,
+            open_files: vec![second.join(format!("thread-writer-locks/{THREAD}.lock"))],
+            uid: UID + 1,
+            ..process(1, 150)
+        },
+    );
+    assert_eq!(listed(&sessions).get(THREAD), Some(&false));
+}
+
+#[test]
+fn an_unshared_home_is_not_listed() {
+    let world = world();
+    let (default, second, _) = homes(&world);
+    seed_catalog(&default, &[OTHER_THREAD]);
+    seed_catalog(&second, &[THREAD]);
+    terminal_in(&world, 600, &second, THREAD);
+    let config = with_choices(&world);
+    config
+        .codex_homes
+        .set_shared(second.to_str().unwrap(), false, &default)
+        .unwrap();
+    let sessions = LocalSessions::new(config.clone(), world.table.clone());
+    assert_eq!(
+        listed(&sessions),
+        HashMap::from([(OTHER_THREAD.into(), false)])
+    );
+    assert!(!admitted(&sessions, THREAD));
+    assert_eq!(sessions.codex_home_index.get(THREAD), None);
+
+    // Turned off after it was listed: gone from the next pass, and from
+    // the rows kept for presentation.
+    config
+        .codex_homes
+        .set_shared(second.to_str().unwrap(), true, &default)
+        .unwrap();
+    assert!(listed(&sessions).contains_key(THREAD));
+    config
+        .codex_homes
+        .set_shared(second.to_str().unwrap(), false, &default)
+        .unwrap();
+    assert!(!listed(&sessions).contains_key(THREAD));
+    assert!(!sessions
+        .sessions()
+        .iter()
+        .any(|row| row.target.id == THREAD));
+
+    // The default home turned off is not listed either.
+    config
+        .codex_homes
+        .set_shared(default.to_str().unwrap(), false, &default)
+        .unwrap();
+    assert!(listed(&sessions).is_empty());
+}
+
+#[test]
+fn a_running_only_home_is_remembered_but_not_listed_until_shared() {
+    use crate::relay::agents::SettingsExtension;
+    let world = world();
+    let (default, _, _) = homes(&world);
+    seed_catalog(&default, &[OTHER_THREAD]);
+    // A home neither a sibling, named nor added: only a running Codex's
+    // `CODEX_HOME` names it.
+    let work = world._temp.path().join("accounts").join("work");
+    seed_catalog(&work, &[THREAD]);
+    std::fs::write(work.join("auth.json"), "{}").unwrap();
+    world.table.insert(
+        610,
+        FakeProcess {
+            uid: crate::relay::peer::current_uid(),
+            executable: Some(codex_exe()),
+            arguments: vec!["codex".into()],
+            environment: [("CODEX_HOME".to_string(), work.display().to_string())].into(),
+            ..process(1, 160)
+        },
+    );
+    let config = with_choices(&world);
+    let sessions = LocalSessions::new(config.clone(), world.table.clone());
+    let target = Target::new(SessionKind::Codex, THREAD);
+
+    // The pass remembers it, but a process's claim shares nothing.
+    assert_eq!(
+        listed(&sessions),
+        HashMap::from([(OTHER_THREAD.into(), false)])
+    );
+    assert_eq!(config.codex_homes.recorded().running, vec![work.clone()]);
+    assert_eq!(sessions.codex_home_index.get(THREAD), None);
+    // Settings lists it, unshared.
+    let settings = crate::relay::codex_dirs::CodexHomeSettings {
+        homes: config.codex_homes.clone(),
+        default: default.clone(),
+        home: world._temp.path().to_path_buf(),
+    };
+    let row = |settings: &crate::relay::codex_dirs::CodexHomeSettings| {
+        settings.get()["codex_homes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["path"] == work.display().to_string())
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(row(&settings)["origin"], "running");
+    assert_eq!(row(&settings)["shared"], false);
+    // Nor is anything delivered there.
+    let sent = sent();
+    let injector = injector_with(
+        &world,
+        config.clone(),
+        &sent,
+        Arc::new(codex::stop_hook::StopHookInbox::default()),
+    );
+    assert!(matches!(injector.codex_route(&target), CodexRoute::Default));
+
+    // The person turns it on: listed, bound, and delivered to there.
+    config
+        .codex_homes
+        .set_shared(work.to_str().unwrap(), true, &default)
+        .unwrap();
+    assert_eq!(row(&settings)["shared"], true);
+    assert!(listed(&sessions).contains_key(THREAD));
+    assert_eq!(
+        sessions.codex_home_index.get(THREAD),
+        Some(HomeKey::Home(work.clone()))
+    );
+    assert!(handed(&injector.inject(&target, "running-home", "hello")));
+    assert_eq!(*sent.lock().unwrap(), [(work.clone(), THREAD.to_string())]);
+    // Still never trusted to hold a Codex program.
+    assert!(!config.codex_homes.install_homes(&default).contains(&work));
+}
+
+#[test]
+fn a_threads_home_survives_a_restart() {
+    let world = world();
+    let (_, second, _) = homes(&world);
+    seed_catalog(&second, &[THREAD]);
+    let config = with_choices(&world);
+    let sessions = LocalSessions::new(config.clone(), world.table.clone());
+    assert!(listed(&sessions).contains_key(THREAD));
+    let file = world._temp.path().join("relay").join(INDEX_FILE);
+    assert!(file.exists());
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "kept privately");
+    }
+
+    // The thread leaves every catalog, and the core restarts.
+    rusqlite::Connection::open(second.join("state_5.sqlite"))
+        .unwrap()
+        .execute("delete from threads", [])
+        .unwrap();
+    let restarted = LocalSessions::new(config.clone(), world.table.clone());
+    assert_eq!(
+        restarted.codex_home_index.get(THREAD),
+        Some(HomeKey::Home(second.clone()))
+    );
+    let sent = sent();
+    let injector = injector_with(
+        &world,
+        config,
+        &sent,
+        Arc::new(codex::stop_hook::StopHookInbox::default()),
+    );
+    let target = Target::new(SessionKind::Codex, THREAD);
+    // Refused in its own home, never sent to the default's.
+    assert!(matches!(
+        injector.codex_route(&target),
+        CodexRoute::Refused(reason) if reason == LEFT_HOME
+    ));
+    assert!(matches!(
+        injector.inject(&target, "after-restart", "hello"),
+        InjectOutcome::Refused(_)
+    ));
+    assert!(sent.lock().unwrap().is_empty());
+    // A Connect handoff accepted before the restart is observed in the
+    // store that took it, not settled in doubt against the default's.
+    std::fs::write(second.join("RECORDED"), "").unwrap();
+    assert_eq!(
+        injector.observe_connect(&target, "accepted-before", "hello"),
+        InjectOutcome::Delivered
+    );
+    // And withdrawing it reaches that home's queue.
+    assert!(injector.cleanup_router(&target).is_some());
+}
+
+#[test]
+fn a_thread_in_two_homes_is_listed_in_neither() {
+    let world = world();
+    let (default, second, third) = homes(&world);
+    seed_catalog(&second, &[THREAD]);
+    seed_catalog(&third, &[THREAD, OTHER_THREAD]);
+    terminal_in(&world, 600, &second, THREAD);
+    let sessions = LocalSessions::new(with_choices(&world), world.table.clone());
+    assert_eq!(
+        listed(&sessions),
+        HashMap::from([(OTHER_THREAD.into(), false)])
+    );
+    assert!(!admitted(&sessions, THREAD));
+    assert_eq!(sessions.codex_home_index.get(THREAD), None);
+
+    // The default home counts as one of the two: listed in neither.
+    std::fs::remove_dir_all(&third).unwrap();
+    seed_catalog(&default, &[THREAD]);
+    assert!(!listed(&sessions).contains_key(THREAD));
+    assert_eq!(sessions.codex_home_index.get(THREAD), None);
+
+    // Proven in `.codex-2`, then found only in `.codex-3`: delivery refuses
+    // it there, so it is not listed there either.
+    std::fs::remove_dir_all(&default).unwrap();
+    assert!(listed(&sessions).contains_key(THREAD));
+    std::fs::remove_dir_all(&second).unwrap();
+    seed_catalog(&third, &[THREAD]);
+    assert!(!listed(&sessions).contains_key(THREAD));
+    assert_eq!(
+        sessions.codex_home_index.get(THREAD),
+        Some(HomeKey::Home(second))
+    );
+}
+
+#[test]
+fn the_default_homes_listing_is_unchanged() {
+    let world = world();
+    let (default, second, _) = homes(&world);
+    seed_catalog(&default, &[THREAD]);
+    terminal_in(&world, 600, &default, THREAD);
+    let config = with_choices(&world);
+    let sessions = LocalSessions::new(config.clone(), world.table.clone());
+    // No other home: listed as before, nothing recorded or kept.
+    assert_eq!(listed(&sessions), HashMap::from([(THREAD.into(), true)]));
+    assert_eq!(sessions.codex_home_index.get(THREAD), None);
+    assert!(!world._temp.path().join("relay").join(INDEX_FILE).exists());
+
+    // Another home beside it with its own thread changes nothing here.
+    seed_catalog(&second, &[OTHER_THREAD]);
+    assert_eq!(
+        listed(&sessions),
+        HashMap::from([(THREAD.into(), true), (OTHER_THREAD.into(), false)])
+    );
+    assert_eq!(sessions.codex_home_index.get(THREAD), None);
 }

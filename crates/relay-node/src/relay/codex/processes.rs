@@ -125,6 +125,38 @@ pub fn terminal_thread_is_live(table: &dyn ProcessTable, uid: u32, thread: &str)
         .any(|session| drains_queue(table, uid, session.pid))
 }
 
+/// The threads (lowercased) whose writer lock under `home`'s
+/// `thread-writer-locks/` a trusted live Codex of this user holds while it
+/// runs queued messages (`drains_queue`): liveness the kernel proves in that
+/// home alone. A lock in another home, a copied profile's or a link out of
+/// the folder never counts, nor does a process's `CODEX_HOME`.
+pub fn queue_drained_in_home(table: &dyn ProcessTable, uid: u32, home: &Path) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let Ok(home) = home.canonicalize() else {
+        return found;
+    };
+    let mut trust = Trust::default();
+    for pid in table.all_pids() {
+        if table.process(pid).is_none_or(|p| p.uid != uid) || table.zombie(pid) {
+            continue;
+        }
+        let Some(executable) = table.executable(pid) else {
+            continue;
+        };
+        if !trust.trusted(table, &executable) || !drains_queue(table, uid, pid) {
+            continue;
+        }
+        found.extend(
+            table
+                .open_files(pid)
+                .iter()
+                .filter(|path| crate::relay::process::lock_in_home(path, &home))
+                .filter_map(|path| crate::relay::process::codex_thread_of_lock(path)),
+        );
+    }
+    found
+}
+
 /// Whether a trusted live Codex of this user backs `thread` now, of any
 /// kind: the one that runs its turns and their hooks. A turn a killed
 /// Codex left open in the rollout has none.

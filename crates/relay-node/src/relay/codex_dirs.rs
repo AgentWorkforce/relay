@@ -16,13 +16,17 @@
 //!
 //! A sibling or running folder counts only when it holds `state_5.sqlite` or
 //! `auth.json`, so `~/.codex-backup` is not a home. Each home is shared
-//! unless the person turns it off in Settings (`codex_home`). The added and
-//! seen homes and each home's choice are kept in `codex-homes.json` in the
-//! relay home.
+//! unless the person turns it off in Settings (`codex_home`), except a home
+//! known only from a running process: that is the process's own claim, so
+//! it is listed in Settings but stays unshared until the person turns it
+//! on. The added and seen homes and each home's choice are kept in
+//! `codex-homes.json` in the relay home.
 //!
-//! Delivery and reading use the shared homes (`local::codex_homes`): a
-//! self-registered thread proven in another shared home is delivered to and
-//! read there. Discovery and the hook still use the default home.
+//! Discovery, delivery and reading use the shared homes
+//! (`local::codex_homes`): every shared home's threads are listed, and a
+//! thread proven in another shared home is delivered to and read there.
+//! Discovery records running homes ([`CodexHomes::remember_running`]). The
+//! hook still uses the default home.
 
 use crate::relay::codex::CodexConfig;
 use crate::relay::config_dirs::{self, ConfigDirs, Recorded, Spec};
@@ -65,6 +69,8 @@ pub static SPEC: Spec = Spec {
     noun: "Codex home",
     plural: "Codex homes",
     choices: "Codex home choices",
+    // A running process's `CODEX_HOME` only nominates a home.
+    running_shared: false,
 };
 
 /// Where the extra homes come from: the environment's list and the file of
@@ -185,15 +191,19 @@ impl CodexHomes {
 
     /// Records the `CODEX_HOME` of each trusted running Codex of this user
     /// ([`running_homes`]), at most once every `SCAN_INTERVAL` in this
-    /// process.
+    /// process for each recorded file. Nothing is kept without a file.
     pub fn remember_running(&self, table: &dyn ProcessTable) -> bool {
-        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        static LAST: Mutex<Vec<(PathBuf, Instant)>> = Mutex::new(Vec::new());
+        let Some(file) = self.file() else {
+            return false;
+        };
         {
             let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-            if last.is_some_and(|at| at.elapsed() < SCAN_INTERVAL) {
+            last.retain(|(_, at)| at.elapsed() < SCAN_INTERVAL);
+            if last.iter().any(|(known, _)| known == file) {
                 return false;
             }
-            *last = Some(Instant::now());
+            last.push((file.to_path_buf(), Instant::now()));
         }
         self.record_running(&running_homes(table))
     }
@@ -240,20 +250,33 @@ impl CodexHomes {
         self.watched(&default.home)
             .into_iter()
             .filter(|dir| dir.shared)
-            .map(|dir| {
-                let config = if dir.origin == Origin::Default {
-                    default.clone()
-                } else {
-                    CodexConfig {
-                        home: dir.path.clone(),
-                        sqlite_home: dir.path.clone(),
-                        executable: default.executable.clone(),
-                        ipc_socket: dir.path.join("ipc/ipc.sock"),
-                    }
-                };
-                (dir.path, config)
-            })
+            .map(|dir| (dir.path.clone(), home_config(&dir, default)))
             .collect()
+    }
+
+    /// The `CodexConfig` of `home` while it is a watched home other than
+    /// the default, shared or not: for withdrawing the relay's own handoff
+    /// from a home turned off, which reads and delivers nothing.
+    pub fn watched_config(&self, home: &Path, default: &CodexConfig) -> Option<CodexConfig> {
+        self.watched(&default.home)
+            .into_iter()
+            .find(|dir| dir.origin != Origin::Default && dir.path == home)
+            .map(|dir| home_config(&dir, default))
+    }
+}
+
+/// A watched home's `CodexConfig`: the default home's is `default` itself;
+/// another's keeps its SQLite state in the home, runs the same `codex` and
+/// names the home's own `ipc/ipc.sock`.
+fn home_config(dir: &WatchedDir, default: &CodexConfig) -> CodexConfig {
+    if dir.origin == Origin::Default {
+        return default.clone();
+    }
+    CodexConfig {
+        home: dir.path.clone(),
+        sqlite_home: dir.path.clone(),
+        executable: default.executable.clone(),
+        ipc_socket: dir.path.join("ipc/ipc.sock"),
     }
 }
 
@@ -533,6 +556,48 @@ mod tests {
         std::fs::remove_file(signed_in.join("auth.json")).unwrap();
         assert!(homes.record_running(&[]));
         assert!(homes.recorded().running.is_empty());
+    }
+
+    #[test]
+    fn a_home_known_only_from_a_running_process_is_unshared_until_turned_on() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let default = root.join(".codex");
+        std::fs::create_dir(&default).unwrap();
+        let running = home(&root.join("work-codex"), "auth.json");
+        let homes = homes(root);
+        homes.record_running(std::slice::from_ref(&running));
+        let watched = |homes: &CodexHomes| {
+            homes
+                .watched(&default)
+                .into_iter()
+                .find(|dir| dir.path == running)
+                .unwrap()
+        };
+        assert_eq!(watched(&homes).origin, Origin::Running);
+        assert!(!watched(&homes).shared);
+        assert_eq!(homes.shared(&default), vec![default.clone()]);
+        // An agent may not turn it on; the person may.
+        let path = running.display().to_string();
+        assert_eq!(
+            homes.set_shared_as(&path, true, &default, Some("people only")),
+            Err("people only".into())
+        );
+        homes.set_shared(&path, true, &default).unwrap();
+        assert!(watched(&homes).shared);
+        assert!(homes.recorded().choice(&running).shared);
+        assert_eq!(
+            homes.shared(&default),
+            vec![default.clone(), running.clone()]
+        );
+        // Turned off again, nothing is written down: off is its default.
+        homes.set_shared(&path, false, &default).unwrap();
+        assert!(!watched(&homes).shared);
+        assert!(homes.recorded().folders.is_empty());
+        // Added in Settings too, it is the person's own: shared.
+        homes.set_added(&[path], root).unwrap();
+        assert_eq!(watched(&homes).origin, Origin::Added);
+        assert!(watched(&homes).shared);
     }
 
     #[test]
