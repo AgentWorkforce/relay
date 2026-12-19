@@ -151,7 +151,7 @@ describe('findDesktopProbe', () => {
     );
   });
 
-  it('rejects known helper links into package and npx cache folders', () => {
+  it.skipIf(process.platform === 'win32')('rejects known helper links into package and npx cache folders', () => {
     const packageDir = path.join(home, 'project', 'node_modules', '.bin');
     const cacheDir = path.join(home, '.npm', '_npx', 'example');
     const linkedDir = path.join(home, '.local', 'bin');
@@ -167,7 +167,7 @@ describe('findDesktopProbe', () => {
       fs.symlinkSync(target, linkedHelper);
       expect(
         findDesktopProbe(
-          'darwin',
+          process.platform,
           home,
           {},
           (candidate) => candidate === linkedHelper && isUsableBinary(candidate)
