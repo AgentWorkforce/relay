@@ -486,6 +486,42 @@ fn an_unreadable_catalog_leaves_a_thread_unproven() {
     assert_eq!(*sent.lock().unwrap(), [(second, THREAD.to_string())]);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_catalog_that_cannot_be_looked_at_is_not_absence() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = world();
+    let (_, second, _) = homes(&world);
+    seed_codex_thread(&second, THREAD);
+    // A home named in the environment, so it is watched without a marker,
+    // whose folder cannot be searched: its catalog cannot even be looked at.
+    let locked = world._temp.path().join("locked-home");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::metadata(locked.join("state_5.sqlite")).is_ok() {
+        // Running with privileges that bypass the folder's mode.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let mut config = world.sessions.config.clone();
+    config.codex_homes = CodexHomes::at(None, vec![locked.clone()]);
+    let sent = sent();
+    let injector = injector_with(
+        &world,
+        config,
+        &sent,
+        Arc::new(codex::stop_hook::StopHookInbox::default()),
+    );
+    let target = Target::new(SessionKind::Codex, THREAD);
+    let route = injector.codex_route(&target);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(
+        route,
+        CodexRoute::Unavailable(reason) if reason == HOMES_UNREADABLE
+    ));
+    assert!(sent.lock().unwrap().is_empty());
+}
+
 #[test]
 fn an_unshared_default_home_is_not_counted() {
     let world = world();

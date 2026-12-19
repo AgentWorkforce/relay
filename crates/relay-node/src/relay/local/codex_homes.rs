@@ -118,10 +118,19 @@ pub(super) struct HomeSet<'a> {
 /// catalog cannot be read. A home with no catalog at all (only `auth.json`)
 /// holds nothing.
 fn holds(config: &CodexConfig, thread: &str) -> Option<bool> {
-    if !config.sqlite_home.join("state_5.sqlite").exists() {
+    if catalog_missing(config)? {
         return Some(false);
     }
     codex::threads::contains_unarchived(config, thread)
+}
+
+/// Whether `config` has no catalog file at all: `None` when that cannot be
+/// told (a folder that cannot be searched), which is never absence.
+fn catalog_missing(config: &CodexConfig) -> Option<bool> {
+    match config.sqlite_home.join("state_5.sqlite").try_exists() {
+        Ok(exists) => Some(!exists),
+        Err(_) => None,
+    }
 }
 
 impl<'a> HomeSet<'a> {
@@ -266,7 +275,20 @@ impl<'a> HomeSet<'a> {
         let counted = self.counted();
         let mut homes_of: HashMap<String, Vec<HomeKey>> = HashMap::new();
         for (key, config) in &counted {
-            for id in codex::threads::archived_ids(config, unhinted.iter().map(|t| t.id.as_str())) {
+            // Every counted home must answer: a failed read could hide a
+            // second archived copy, so no thread without a home is retired.
+            let found = match catalog_missing(config) {
+                Some(true) => HashSet::new(),
+                Some(false) => match codex::threads::archived_ids_checked(
+                    config,
+                    unhinted.iter().map(|t| t.id.as_str()),
+                ) {
+                    Some(found) => found,
+                    None => return archived,
+                },
+                None => return archived,
+            };
+            for id in found {
                 homes_of.entry(id).or_default().push(key.clone());
             }
         }
