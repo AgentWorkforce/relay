@@ -16,7 +16,9 @@ impl LocalInjector {
             SessionKind::Codex => match self.codex_route(target) {
                 CodexRoute::Default => self.codex.inject(&target.id, message_id, text),
                 CodexRoute::Fleet(router) => router.inject(&target.id, message_id, text),
-                // Another Codex home takes the queue route alone.
+                // Another Codex home, as the default's Connect route but never
+                // steering or interrupting its turns: a Conductor chat's Stop
+                // hook once Agent Relay's hook is ready there, else the queue.
                 CodexRoute::Home(router, _) => {
                     router.inject_queued(&target.id, message_id, text, &|| None, false)
                 }

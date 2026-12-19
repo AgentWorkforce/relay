@@ -333,15 +333,22 @@ impl CodexRouter {
         self
     }
 
-    /// A router for another shared Codex home (`home`) over `routes`. It
-    /// shares no hook inbox with this router: the hook is not installed in
-    /// that home yet (phase 4), and the inbox's claims are keyed by message
-    /// alone, so a claim the default home's hook took must not settle the
-    /// same message for a thread in another home. With no inbox its hook is
-    /// never ready, and its threads take the queue route.
-    pub(crate) fn for_home(&self, routes: Arc<dyn CodexRoutes>, home: PathBuf) -> CodexRouter {
+    /// A router for another shared Codex home (`home`) over `routes`, with
+    /// that home's own hook inbox (`stop_hook::HomeHooks`), never this
+    /// router's: the inbox's claims are keyed by message alone, so a claim
+    /// the default home's hook took must not settle the same message for a
+    /// thread in another home. Its hook is ready only once Agent Relay's
+    /// hook is installed and trusted in that home; until then, or with no
+    /// inbox, its threads take the queue route.
+    pub(crate) fn for_home(
+        &self,
+        routes: Arc<dyn CodexRoutes>,
+        home: PathBuf,
+        inbox: Option<Arc<StopHookInbox>>,
+    ) -> CodexRouter {
         CodexRouter {
             hook_home: Some(home),
+            stop_hook: inbox,
             ..CodexRouter::new(routes)
         }
     }
@@ -560,6 +567,20 @@ impl CodexRouter {
     /// Whether `thread` is owned by a verified T3 Code backend on this host.
     pub fn is_t3_thread(&self, thread: &str) -> bool {
         self.routes.t3_owns(thread)
+    }
+
+    /// Delivers through Agent Relay's Codex hook when it is ready in this
+    /// router's home, else through the queue, but never steers, interrupts
+    /// or resumes a turn: another Codex home's threads are delivered this
+    /// way (`local::codex_homes`).
+    pub fn inject_hooked(
+        &self,
+        thread: &str,
+        message_id: &str,
+        text: &str,
+        pointer: &dyn Fn() -> Option<String>,
+    ) -> InjectOutcome {
+        self.inject_using(thread, message_id, text, pointer, (false, true, false))
     }
 
     /// Queues `text` for `thread`'s next turn boundary without mid-turn hooks,

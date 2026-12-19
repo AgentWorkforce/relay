@@ -415,6 +415,15 @@ pub trait SessionDirectory: Send + Sync + 'static {
         false
     }
 
+    /// The Codex home `thread` is proven in now, for its hook's inbox
+    /// (`codex::stop_hook::HomeHooks`): `Some(None)` for the desktop's
+    /// default home, `Some(Some(home))` for another shared home, `None`
+    /// while that cannot be proven (in two homes, or its home cannot be
+    /// read or is no longer shared). May block.
+    fn codex_hook_home(&self, _thread: &str) -> Option<Option<std::path::PathBuf>> {
+        Some(None)
+    }
+
     /// Registry files of running sessions that cannot be parsed, so those
     /// sessions are invisible until the file is readable again. May block.
     fn unreadable_session_files(&self) -> Vec<UnreadableSessionFile> {

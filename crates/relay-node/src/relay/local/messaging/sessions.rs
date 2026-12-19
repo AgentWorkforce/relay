@@ -68,18 +68,19 @@ impl CodexHarness {
             self.injector
                 .terminal_pointer(target, &payload.id, &payload.text, false)
         };
-        // Another Codex home has no hook yet (`StopHookInbox::ready_for`):
-        // its threads take the queue route alone.
-        let (router, hooks) = match self.injector.codex_route(target) {
-            CodexRoute::Fleet(router) => (router, hooks),
-            CodexRoute::Home(router, _) => (router, false),
+        // Another Codex home takes the hook route once Agent Relay's hook is
+        // ready there (`StopHookInbox::ready_for`), else the queue; its turns
+        // are never steered or interrupted (`CodexRouter::inject_hooked`).
+        let (router, hooks, home) = match self.injector.codex_route(target) {
+            CodexRoute::Fleet(router) => (router, hooks, false),
+            CodexRoute::Home(router, _) => (router, hooks, true),
             CodexRoute::Unavailable(reason) => {
                 return InjectOutcome::Waiting(reason);
             }
             CodexRoute::Refused(reason) => {
                 return InjectOutcome::Refused(reason);
             }
-            CodexRoute::Default => (self.injector.codex.clone(), hooks),
+            CodexRoute::Default => (self.injector.codex.clone(), hooks, false),
         };
         if !self
             .injector
@@ -96,7 +97,9 @@ impl CodexHarness {
         let input_store = router
             .input_store()
             .unwrap_or(crate::relay::inject::InputStore::Unavailable);
-        let outcome = if hooks {
+        let outcome = if hooks && home {
+            router.inject_hooked(&target.id, &payload.id, &payload.text, &pointer)
+        } else if hooks {
             router.inject_with(&target.id, &payload.id, &payload.text, &pointer)
         } else {
             router.inject_queued(&target.id, &payload.id, &payload.text, &pointer, false)

@@ -492,6 +492,10 @@ impl SessionDirectory for LocalSessions {
         )
     }
 
+    fn codex_hook_home(&self, thread: &str) -> Option<Option<PathBuf>> {
+        self.codex_thread_home(thread)
+    }
+
     fn unreadable_session_files(&self) -> Vec<UnreadableSessionFile> {
         claude::registry(&self.config.claude, &*self.table).unreadable
     }

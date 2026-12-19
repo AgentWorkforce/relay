@@ -16,10 +16,11 @@
 //! delivery proves membership again.
 //!
 //! Each other home gets its own `CodexRouter`, built on first use with that
-//! home's `CodexConfig` (`CodexHomes::shared_configs`). Agent Relay's Codex
-//! hook is installed only in the default home so far, so those routers report
-//! it not ready (`StopHookInbox::ready_for`) and their threads take the queue
-//! route (`CodexRouter::inject_queued`), never the hook's.
+//! home's `CodexConfig` (`CodexHomes::shared_configs`) and that home's own
+//! hook inbox (`stop_hook::HomeHooks`). Once Agent Relay's Codex hook is
+//! installed and trusted in the home, its threads take the hook route as the
+//! default home's do (`CodexRouter::inject_hooked`); until then they take
+//! the queue route. A turn in another home is never steered or interrupted.
 
 use super::*;
 use crate::relay::codex::router::CodexRoutes;
@@ -397,6 +398,17 @@ impl LocalSessions {
             .config(&self.config.codex)
     }
 
+    /// The home `thread` is proven in: `None` for the default home, the
+    /// other home's watched path for another; the outer `None` while it
+    /// cannot be proven (`SessionDirectory::codex_hook_home`).
+    pub(super) fn codex_thread_home(&self, thread: &str) -> Option<Option<PathBuf>> {
+        match HomeSet::read(&self.config).prove(&self.codex_home_index, thread) {
+            HomeProof::Default => Some(None),
+            HomeProof::Home(home, _) => Some(Some(home)),
+            HomeProof::Unavailable(_) | HomeProof::Refused(_) => None,
+        }
+    }
+
     /// Whether `thread` is proven in the default home (or there is no other).
     pub(super) fn codex_in_default_home(&self, thread: &str) -> bool {
         HomeSet::read(&self.config).prove(&self.codex_home_index, thread) == HomeProof::Default
@@ -407,6 +419,12 @@ impl LocalInjector {
     /// Shares `index` with the session directory.
     pub fn with_codex_home_index(mut self, index: CodexHomeIndex) -> Self {
         self.home_index = index;
+        self
+    }
+
+    /// Gives each other home's router its own hook inbox from `hooks`.
+    pub fn with_codex_home_hooks(mut self, hooks: Arc<codex::stop_hook::HomeHooks>) -> Self {
+        self.home_hooks = Some(hooks);
         self
     }
 
@@ -459,7 +477,8 @@ impl LocalInjector {
             }
         }
         let routes = (self.home_routes)(config.clone(), self.table.clone(), self.config.uid);
-        let router = Arc::new(self.codex.for_home(routes, home.to_path_buf()));
+        let inbox = self.home_hooks.as_ref().map(|hooks| hooks.inbox(home));
+        let router = Arc::new(self.codex.for_home(routes, home.to_path_buf(), inbox));
         routers.insert(
             home.to_path_buf(),
             HomeCodexRouter {

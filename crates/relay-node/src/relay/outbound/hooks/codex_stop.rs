@@ -1,8 +1,14 @@
 //! The route Agent Relay's Codex hook asks (`codex::stop_hook`):
 //!
 //! ```text
-//! POST /codex/stop-hook   {"session_id", "turn_id", "hook_event_name", "stop_hook_active"}
+//! POST /codex/stop-hook   {"session_id", "turn_id", "hook_event_name", "stop_hook_active",
+//!                          "codex_home"}
 //! ```
+//!
+//! `codex_home` is the hook's own `CODEX_HOME`, absent for the default
+//! home. It picks that home's hook inbox (`codex::stop_hook::HomeHooks`); a
+//! home that is not watched and shared is refused, and a message is handed
+//! over only to a thread proven in the home the call names.
 //!
 //! At SessionStart it answers with the session's Agent Relay preamble
 //! (`hosted_mcp::codex_preamble`); after a tool call and at a stop, with the
@@ -30,6 +36,10 @@ const JOIN_POLL: Duration = Duration::from_millis(250);
 #[cfg(test)]
 #[path = "codex_stop/affinity.rs"]
 mod affinity;
+
+#[cfg(test)]
+#[path = "codex_stop/homes.rs"]
+mod homes;
 
 /// Repeat the manual MCP join route after a verified tool call if the
 /// SessionStart context was missed. This does not register the chat.
@@ -100,9 +110,10 @@ impl Outbound {
         if uid != self.uid {
             return Err(OutboundError::not_this_user());
         }
-        let Some(inbox) = self.core.plugins.codex_stop_hook.clone() else {
+        let Some(default_inbox) = self.core.plugins.codex_stop_hook.clone() else {
             return Ok(json!({}));
         };
+        let inbox = self.codex_hook_inbox(default_inbox, fields)?;
         let thread = fields
             .get("session_id")
             .and_then(Value::as_str)
@@ -133,7 +144,7 @@ impl Outbound {
                 .and_then(Value::as_str)
                 .filter(|cwd| std::path::Path::new(cwd).is_absolute())
                 .map(str::to_string);
-            return self.codex_session_start(pid, thread, cwd).await;
+            return self.codex_session_start(pid, thread, cwd, &inbox).await;
         }
         if event_name == Some(crate::relay::codex::stop_hook::QUESTION_EVENT) {
             return self.codex_question_hook(pid, thread, fields).await;
@@ -207,7 +218,11 @@ impl Outbound {
         let injector = self.core.plugins.injector.clone();
         let core = self.core.clone();
         tokio::task::spawn_blocking(move || {
-            if !directory.codex_hook_turn_matches(pid, &thread, &turn) {
+            // Only a thread proven in the home whose inbox this is: a claim
+            // one home's hook takes never settles another home's message.
+            if directory.codex_hook_home(&thread) != Some(inbox.home().map(Into::into))
+                || !directory.codex_hook_turn_matches(pid, &thread, &turn)
+            {
                 return Err(OutboundError::not_a_session());
             }
             if refresh && inbox.take_discovery_refresh(&thread) {
@@ -381,6 +396,7 @@ impl Outbound {
         pid: i32,
         thread: String,
         cwd: Option<String>,
+        inbox: &crate::relay::codex::stop_hook::StopHookInbox,
     ) -> Result<Value, OutboundError> {
         let directory = self.core.plugins.sessions.clone();
         let trusted_host =
@@ -452,12 +468,7 @@ impl Outbound {
             if !self.setup.auto_activates(&session).await {
                 if self.core.workspace().is_none()
                     || !self.core.allows_self_registration()
-                    || !self
-                        .core
-                        .plugins
-                        .codex_stop_hook
-                        .as_ref()
-                        .is_some_and(|inbox| inbox.is_ready())
+                    || !inbox.is_ready()
                 {
                     return Ok(json!({}));
                 }
@@ -487,14 +498,43 @@ impl Outbound {
         // Only the helper's receipt acknowledgement spends the fallback.
         // A timeout or unreadable reply must leave later tool hooks able
         // to supply identity. Resume/compaction still gets fresh context.
-        if let Some(inbox) = self.core.plugins.codex_stop_hook.as_ref() {
-            answer["relayIdentityReceipt"] = json!(match identity.as_ref() {
-                Some((_, address, _)) =>
-                    inbox.startup_identity_receipt(&session.target.id, address, pid),
-                None => inbox.startup_join_receipt(&session.target.id, pid),
-            });
-        }
+        answer["relayIdentityReceipt"] = json!(match identity.as_ref() {
+            Some((_, address, _)) =>
+                inbox.startup_identity_receipt(&session.target.id, address, pid),
+            None => inbox.startup_join_receipt(&session.target.id, pid),
+        });
         Ok(answer)
+    }
+
+    /// The hook inbox of the Codex home a hook call names in `codex_home`
+    /// (the hook's own `CODEX_HOME`): the default home's when it names
+    /// none. A home that is not watched and shared, or a name that is not
+    /// an absolute path, is refused. The name is the call's own claim:
+    /// nothing is handed over until the thread is proven in that home.
+    fn codex_hook_inbox(
+        &self,
+        default: std::sync::Arc<crate::relay::codex::stop_hook::StopHookInbox>,
+        fields: &Map<String, Value>,
+    ) -> Result<std::sync::Arc<crate::relay::codex::stop_hook::StopHookInbox>, OutboundError> {
+        let claim = match fields.get("codex_home") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(home)) if home.is_empty() => None,
+            Some(Value::String(home)) => Some(std::path::PathBuf::from(home)),
+            Some(_) => {
+                return Err(OutboundError::new(
+                    400,
+                    "invalid_codex_home",
+                    "codex_home must be a Codex home's path.",
+                ))
+            }
+        };
+        match (&self.core.plugins.codex_home_hooks, claim) {
+            (_, None) => Ok(default),
+            (Some(homes), Some(claim)) => homes
+                .for_claim(Some(&claim))
+                .ok_or_else(OutboundError::not_a_session),
+            (None, Some(_)) => Err(OutboundError::not_a_session()),
+        }
     }
 
     /// What the Codex session `target` is told about itself: an agent
