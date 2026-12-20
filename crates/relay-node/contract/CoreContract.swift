@@ -6227,17 +6227,27 @@ public struct SpawnedAgentState: Codable, Equatable, Hashable, Sendable {
     /// It holds one of the node's places.
     public let holdsSlot: Bool
     public let node: NodeEvidence
+    /// The agent that spawned it, for showing who owns which agents: the
+    /// spawn's recorded orchestrator, else its vouched requester. Provenance
+    /// only; it grants nothing. Absent when neither is known and in older
+    /// cores.
+    public let orchestrator: SpawnedBy?
     public let process: ProcessEvidence
+    /// The Relay task the spawn works on (`relay_tasks.id`), when the spawn
+    /// named one.
+    public let taskId: String?
     /// Set once its session ended without being released.
     public let unfinished: UnfinishedWork?
     public let work: WorkEvidence
 
-    public init(account: String? = nil, harness: String, holdsSlot: Bool, node: NodeEvidence, process: ProcessEvidence, unfinished: UnfinishedWork? = nil, work: WorkEvidence) {
+    public init(account: String? = nil, harness: String, holdsSlot: Bool, node: NodeEvidence, orchestrator: SpawnedBy? = nil, process: ProcessEvidence, taskId: String? = nil, unfinished: UnfinishedWork? = nil, work: WorkEvidence) {
         self.account = account
         self.harness = harness
         self.holdsSlot = holdsSlot
         self.node = node
+        self.orchestrator = orchestrator
         self.process = process
+        self.taskId = taskId
         self.unfinished = unfinished
         self.work = work
     }
@@ -6247,7 +6257,9 @@ public struct SpawnedAgentState: Codable, Equatable, Hashable, Sendable {
         case harness
         case holdsSlot = "holds_slot"
         case node
+        case orchestrator
         case process
+        case taskId = "task_id"
         case unfinished
         case work
     }
@@ -6258,7 +6270,9 @@ public struct SpawnedAgentState: Codable, Equatable, Hashable, Sendable {
         self.harness = try c.decode(String.self, forKey: .harness)
         self.holdsSlot = try c.decode(Bool.self, forKey: .holdsSlot)
         self.node = try c.decode(NodeEvidence.self, forKey: .node)
+        self.orchestrator = try c.decodeIfPresent(SpawnedBy.self, forKey: .orchestrator)
         self.process = try c.decode(ProcessEvidence.self, forKey: .process)
+        self.taskId = try c.decodeIfPresent(String.self, forKey: .taskId)
         self.unfinished = try c.decodeIfPresent(UnfinishedWork.self, forKey: .unfinished)
         self.work = try c.decode(WorkEvidence.self, forKey: .work)
     }
@@ -6269,9 +6283,47 @@ public struct SpawnedAgentState: Codable, Equatable, Hashable, Sendable {
         try c.encode(self.harness, forKey: .harness)
         try c.encode(self.holdsSlot, forKey: .holdsSlot)
         try c.encode(self.node, forKey: .node)
+        try c.encode(self.orchestrator, forKey: .orchestrator)
         try c.encode(self.process, forKey: .process)
+        try c.encode(self.taskId, forKey: .taskId)
         try c.encode(self.unfinished, forKey: .unfinished)
         try c.encode(self.work, forKey: .work)
+    }
+}
+
+/// Who spawned an agent, as its row shows it.
+public struct SpawnedBy: Codable, Equatable, Hashable, Sendable {
+    /// Its immutable Relaycast id, when known.
+    public let agentId: String?
+    public let name: String?
+    /// Relaycast's own record of the spawn names this agent as its requester
+    /// or launcher. A claim the node could not check is `false`.
+    public let verified: Bool
+
+    public init(agentId: String? = nil, name: String? = nil, verified: Bool) {
+        self.agentId = agentId
+        self.name = name
+        self.verified = verified
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case agentId = "agent_id"
+        case name
+        case verified
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.agentId = try c.decodeIfPresent(String.self, forKey: .agentId)
+        self.name = try c.decodeIfPresent(String.self, forKey: .name)
+        self.verified = try c.decode(Bool.self, forKey: .verified)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.agentId, forKey: .agentId)
+        try c.encode(self.name, forKey: .name)
+        try c.encode(self.verified, forKey: .verified)
     }
 }
 
