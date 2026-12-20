@@ -23,8 +23,10 @@ use super::{
     Installed, SpawnFacet,
 };
 use crate::relay::claude::{self as claude_code, AgentEnvironment, ClaudeConfig};
+use crate::relay::claude_dirs::Origin;
 use crate::relay::inject::InjectOutcome;
 use crate::relay::process::ProcessTable;
+use crate::relay::spawn::account::SpawnAccount;
 use crate::relay::spawn::intents::Intent;
 use crate::relay::spawn::launch::{
     start_scoped_or_plain, start_with_input, stop_process, Launch, LaunchError, Launched, Message,
@@ -272,6 +274,13 @@ impl SpawnFacet for ClaudeAdapter {
             environment = agent_environment("claude", environment);
         }
         let mut environment = crate::relay::workspace::without_workspace_key_env(environment);
+        // After the desktop's hook, so the chosen login wins over its choice.
+        if let Some(account) = &launch.account {
+            let implicit = crate::relay::paths::home()
+                .map(|home| home.join(".claude"))
+                .ok();
+            account_environment(&mut environment, account, implicit.as_deref());
+        }
         environment.insert(
             "AGENT_RELAY_SPAWN_INPUT".into(),
             first_message(&launch.text),
@@ -328,6 +337,19 @@ impl SpawnFacet for ClaudeAdapter {
             process: Some(process),
             task,
         })
+    }
+
+    /// Every Claude config folder the core watches (`claude_dirs`), the
+    /// default first, each with the person's sharing choice.
+    fn accounts(&self) -> Option<Vec<SpawnAccount>> {
+        Some(
+            self.claude
+                .dirs
+                .watched(&self.claude.home)
+                .into_iter()
+                .map(|dir| SpawnAccount::new(dir.path, dir.origin == Origin::Default, dir.shared))
+                .collect(),
+        )
     }
 
     /// A Claude Code session whose transcript is in this login's
@@ -413,6 +435,57 @@ impl SpawnFacet for ClaudeAdapter {
     fn handover(&self) -> Option<&dyn HandoverFacet> {
         Some(self)
     }
+}
+
+/// What signs Claude Code in without its config folder's login: API keys,
+/// OAuth and session tokens (or descriptors carrying them), identity
+/// tokens, and the switches to another provider's credentials. A spawn
+/// that names an account runs under that folder's login alone, so none of
+/// them reaches it (Claude Code 2.1 reads each of these).
+pub const LOGIN_OVERRIDES: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_IDENTITY_TOKEN",
+    "ANTHROPIC_IDENTITY_TOKEN_FILE",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_GATEWAY",
+];
+
+/// Runs a spawned Claude under the login in `account`: its
+/// `CLAUDE_CONFIG_DIR`, with every [`LOGIN_OVERRIDES`] variable removed.
+/// `implicit` is the folder Claude Code uses with no `CLAUDE_CONFIG_DIR`
+/// at all (`~/.claude`): for that folder the variable is removed rather
+/// than set, because Claude Code keys its stored login (the macOS
+/// keychain entry, `~/.claude.json`) on whether the variable is set, and
+/// setting it to the default folder would find no login there.
+pub fn account_environment(
+    environment: &mut BTreeMap<String, String>,
+    account: &Path,
+    implicit: Option<&Path>,
+) {
+    environment.retain(|key, _| {
+        !LOGIN_OVERRIDES
+            .iter()
+            .any(|name| key.eq_ignore_ascii_case(name))
+            && !key.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR")
+    });
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if implicit.is_some_and(|implicit| real(implicit) == real(account)) {
+        return;
+    }
+    environment.insert(
+        "CLAUDE_CONFIG_DIR".into(),
+        account.to_string_lossy().into_owned(),
+    );
 }
 
 /// `claude -p` reading and writing stream-json, its input echoed into its

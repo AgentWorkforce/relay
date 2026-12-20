@@ -21,8 +21,11 @@ use crate::relay::codex::app_server::{self, Access, TurnError};
 use crate::relay::codex::rollout::{rollout_path, RolloutSummary};
 use crate::relay::codex::runner::{CodexRunner, SystemRunner};
 use crate::relay::codex::{self, processes, threads, CodexConfig};
+use crate::relay::codex_dirs::{CodexHomes, Origin};
 use crate::relay::inject::InjectOutcome;
+use crate::relay::local::{same_codex_home, CodexHomeIndex, CodexHomeKey};
 use crate::relay::process::ProcessTable;
+use crate::relay::spawn::account::SpawnAccount;
 use crate::relay::spawn::intents::Intent;
 use crate::relay::spawn::launch::{
     scope_arguments, scope_unit, stop_process, Launch, LaunchError, Launched, Message,
@@ -67,6 +70,9 @@ const START_TIMEOUT: Duration = Duration::from_secs(12);
 const SCANNED_THREADS: usize = 500;
 /// Leeway for clocks between the intent and Codex's record of the thread.
 const CREATED_LEEWAY_MS: i64 = 60_000;
+
+/// A spawned thread whose home the person stopped sharing.
+const HOME_NOT_SHARED: &str = "This Codex thread's Codex home is no longer shared.";
 
 /// Why Codex is installed but cannot be spawned here.
 pub const CODEX_NO_DAEMON: &str = "Codex here cannot start its app-server daemon, which spawned Codex agents run on. Install Codex with its own installer (https://chatgpt.com/codex/install.sh) or open the Codex app, then try again.";
@@ -125,16 +131,54 @@ pub struct CodexAdapter {
     pub uid: u32,
     pub runner: Arc<dyn CodexRunner>,
     pub systemd_run: Option<PathBuf>,
+    /// The other Codex homes the core watches (`codex_dirs`), which a
+    /// spawn may choose (`Launch::account`).
+    pub homes: CodexHomes,
+    /// Which home each thread a spawn started in another home is in,
+    /// kept in the relay home's `codex-thread-homes.json` with discovery's
+    /// bindings, so a restart still reaches it there.
+    pub index: CodexHomeIndex,
 }
 
 impl CodexAdapter {
     pub fn new(cx: &HarnessContext) -> CodexAdapter {
+        let env = |key: &str| cx.var(key);
+        let codex = CodexConfig::from_env(&env, &cx.home);
+        let relay_home = crate::relay::workspace::relay_home(&env, &cx.home);
+        let index = CodexHomeIndex::default();
+        index.attach(
+            relay_home.join(crate::relay::local::CODEX_INDEX_FILE),
+            &codex.home,
+        );
         CodexAdapter {
-            codex: CodexConfig::from_env(&|key| cx.var(key), &cx.home),
+            homes: CodexHomes::from_env(&env, &cx.home, &relay_home),
+            codex,
             table: cx.table.clone(),
             uid: cx.uid,
             runner: Arc::new(SystemRunner),
             systemd_run: cx.systemd_run.clone(),
+            index,
+        }
+    }
+
+    /// The shared home `home` names, with its configuration: the default
+    /// home's is [`Self::codex`] itself. `None` once it is no longer
+    /// watched and shared.
+    fn shared_home(&self, home: &Path) -> Option<(PathBuf, CodexConfig)> {
+        self.homes
+            .shared_configs(&self.codex)
+            .into_iter()
+            .find(|(path, _)| same_codex_home(path, home))
+    }
+
+    /// The configuration `thread` is reached with: the home a spawn
+    /// started it in, while that home is still watched and shared, else
+    /// the default home. `None` for a thread bound to a home the person
+    /// stopped sharing: nothing of it is read or reached then.
+    fn config_for(&self, thread: &str) -> Option<CodexConfig> {
+        match self.index.get(thread) {
+            Some(CodexHomeKey::Home(home)) => self.shared_home(&home).map(|(_, config)| config),
+            _ => Some(self.codex.clone()),
         }
     }
 
@@ -142,11 +186,15 @@ impl CodexAdapter {
     /// at once. Its own answer does not matter: the proxy fails if no
     /// daemon came up. The managed package's binary is used when it is
     /// installed, not `cli`: a version-managed CLI older than that package
-    /// cannot start it.
-    fn start_daemon(&self, cli: &Path) {
-        let starter =
-            managed_daemon_executable(&self.codex.home).unwrap_or_else(|| cli.to_path_buf());
-        let (home, sqlite_home) = (&self.codex.home, &self.codex.sqlite_home);
+    /// cannot start it. It starts in `config`'s home; with `account`,
+    /// without the variables that would sign it in some other way
+    /// (`CodexRunner::run_in_account`). Another home without a managed
+    /// package of its own runs the default home's.
+    fn start_daemon_in(&self, cli: &Path, config: &CodexConfig, account: bool) {
+        let starter = managed_daemon_executable(&config.home)
+            .or_else(|| managed_daemon_executable(&self.codex.home))
+            .unwrap_or_else(|| cli.to_path_buf());
+        let (home, sqlite_home) = (&config.home, &config.sqlite_home);
         let start = ["app-server", "daemon", "start"].map(String::from);
         let _ = match &self.systemd_run {
             // A daemon started from the core's cgroup would end with it.
@@ -156,8 +204,27 @@ impl CodexAdapter {
                     .chain(std::iter::once(starter.to_string_lossy().into_owned()))
                     .chain(start)
                     .collect();
+                if account {
+                    self.runner.run_in_account(
+                        systemd_run,
+                        &arguments,
+                        DAEMON_TIMEOUT,
+                        home,
+                        sqlite_home,
+                    )
+                } else {
+                    self.runner.run_in_home(
+                        systemd_run,
+                        &arguments,
+                        DAEMON_TIMEOUT,
+                        home,
+                        sqlite_home,
+                    )
+                }
+            }
+            None if account => {
                 self.runner
-                    .run_in_home(systemd_run, &arguments, DAEMON_TIMEOUT, home, sqlite_home)
+                    .run_in_account(&starter, &start, DAEMON_TIMEOUT, home, sqlite_home)
             }
             None => self
                 .runner
@@ -165,12 +232,24 @@ impl CodexAdapter {
         };
     }
 
-    /// What `app-server proxy` runs: the live app-server's binary when one
-    /// is up, else the managed package, else a running Codex, else `cli`.
-    fn proxy_executable(&self, cli: &Path) -> PathBuf {
-        processes::running_app_server_executable(self.table.as_ref(), self.uid)
+    /// The home a Codex process without `CODEX_HOME` runs in: `~/.codex`.
+    fn implicit_home(&self) -> PathBuf {
+        crate::relay::paths::home()
+            .map(|home| home.join(".codex"))
+            .unwrap_or_else(|_| self.codex.home.clone())
+    }
+
+    /// What `app-server proxy` runs for `config`'s home: the binary of the
+    /// daemon running in that home, else the package its daemon is started
+    /// with (its own, else the default home's), else `cli`, which started
+    /// it. Any home, the default included: an app-server running in
+    /// another home may be another version, so no running process is taken
+    /// without knowing its home.
+    fn proxy_executable(&self, cli: &Path, config: &CodexConfig) -> PathBuf {
+        let table = self.table.as_ref();
+        processes::running_app_server_in(table, self.uid, &config.home, &self.implicit_home())
+            .or_else(|| managed_daemon_executable(&config.home))
             .or_else(|| managed_daemon_executable(&self.codex.home))
-            .or_else(|| processes::running_executable(self.table.as_ref(), self.uid))
             .unwrap_or_else(|| cli.to_path_buf())
     }
 
@@ -179,16 +258,22 @@ impl CodexAdapter {
     /// With `start`, a daemon not running is started first, as a launch
     /// does, so a thread whose daemon stopped can still be archived.
     fn archive(&self, thread_id: &str, start: bool) -> Result<(), String> {
-        let (home, sqlite_home) = (&self.codex.home, &self.codex.sqlite_home);
+        let config = self
+            .config_for(thread_id)
+            .ok_or_else(|| HOME_NOT_SHARED.to_string())?;
+        let other = !same_codex_home(&config.home, &self.codex.home);
+        let (home, sqlite_home) = (&config.home, &config.sqlite_home);
         let cli = self.codex.executable.clone();
         // A terminal Codex is not the daemon. Start the package when no
         // app-server is up, then proxy with that package rather than the CLI.
+        // Started whenever it can be, as a launch does: a running
+        // app-server may be another home's (the process says not which), and
+        // starting one already running answers at once.
         if start
-            && processes::running_app_server_executable(self.table.as_ref(), self.uid).is_none()
-            && codex_daemon_possible(home)
+            && (codex_daemon_possible(home) || (other && codex_daemon_possible(&self.codex.home)))
         {
             if let Some(cli) = &cli {
-                self.start_daemon(cli);
+                self.start_daemon_in(cli, &config, other);
             }
         }
         let Some(cli) =
@@ -196,34 +281,56 @@ impl CodexAdapter {
         else {
             return Err("Codex is not installed on this computer".into());
         };
-        let executable = self.proxy_executable(&cli);
-        let mut stream = self
-            .runner
-            .proxy_in_home(&executable, home, sqlite_home)
-            .map_err(|error| format!("could not reach Codex's app-server: {error}"))?;
+        let executable = self.proxy_executable(&cli, &config);
+        let mut stream = if other {
+            self.runner.proxy_in_account(&executable, home, sqlite_home)
+        } else {
+            self.runner.proxy_in_home(&executable, home, sqlite_home)
+        }
+        .map_err(|error| format!("could not reach Codex's app-server: {error}"))?;
         app_server::archive_thread(stream.as_mut(), thread_id, START_TIMEOUT)
             .map_err(|error| format!("Codex did not archive its thread: {error}"))
     }
 
     /// The thread, created since the spawn began, whose rollout holds the
     /// turn the spawn's first message started.
+    /// The default home first, then every other shared home a spawn may
+    /// have chosen; a thread found in another is bound to it.
     fn thread_of(&self, intent: &Intent) -> Option<Target> {
         let since = intent.created_ms.saturating_sub(CREATED_LEEWAY_MS);
         let message_id = intent.message_id.as_str();
-        threads::created_since(&self.codex, since, SCANNED_THREADS)?
+        let found = |config: &CodexConfig| {
+            threads::created_since(config, since, SCANNED_THREADS)?
+                .into_iter()
+                .find(|id| {
+                    rollout_path(config, id)
+                        .and_then(|path| RolloutSummary::read(&path))
+                        .is_some_and(|summary| summary.turn_for(message_id).is_some())
+                })
+        };
+        if let Some(id) = found(&self.codex) {
+            return Some(Target::new(SessionKind::Codex, id.to_lowercase()));
+        }
+        self.homes
+            .shared_configs(&self.codex)
             .into_iter()
-            .find(|id| {
-                rollout_path(&self.codex, id)
-                    .and_then(|path| RolloutSummary::read(&path))
-                    .is_some_and(|summary| summary.turn_for(message_id).is_some())
+            .filter(|(path, _)| !same_codex_home(path, &self.codex.home))
+            .find_map(|(path, config)| {
+                let id = found(&config)?.to_lowercase();
+                self.index.bind_found(&id, &path).then_some(id)
             })
-            .map(|id| Target::new(SessionKind::Codex, id.to_lowercase()))
+            .map(|id| Target::new(SessionKind::Codex, id))
     }
 
     /// Whether the turn `message_id` started in `thread` is over by its
     /// rollout: the claim on a driven turn ends with it.
-    fn turn_ended(&self, thread: &str, message_id: &str) -> app_server::drive::Ended {
-        let codex = self.codex.clone();
+    fn turn_ended(
+        &self,
+        codex: &CodexConfig,
+        thread: &str,
+        message_id: &str,
+    ) -> app_server::drive::Ended {
+        let codex = codex.clone();
         let (thread, message_id) = (thread.to_string(), message_id.to_string());
         Box::new(move || crate::relay::codex::rollout::turn_ended(&codex, &thread, &message_id))
     }
@@ -232,7 +339,10 @@ impl CodexAdapter {
         if app_server::drive::awaiting_input(thread) {
             return (WorkState::Waiting, true);
         }
-        match rollout_path(&self.codex, thread).map(|path| RolloutSummary::load(&path)) {
+        let Some(codex) = self.config_for(thread) else {
+            return (WorkState::Unknown, false);
+        };
+        match rollout_path(&codex, thread).map(|path| RolloutSummary::load(&path)) {
             Some(Ok(summary)) if summary.active_turn.is_some() => (WorkState::Working, true),
             Some(Ok(_)) => (WorkState::Idle, false),
             // A thread with no rollout yet has run no turn.
@@ -241,7 +351,11 @@ impl CodexAdapter {
         }
     }
 
-    fn observe_one(&self, agent: &Watched, daemon: &CodexDaemon) -> Observation {
+    fn observe_one(
+        &self,
+        agent: &Watched,
+        daemon: &dyn Fn(&str) -> ProcessLiveness,
+    ) -> Observation {
         if !agent.alive {
             // Archived: finished with.
             return Observation {
@@ -251,7 +365,7 @@ impl CodexAdapter {
             };
         }
         let (work, turn_in_progress) = self.work(&agent.target.id);
-        match daemon.hosts(&agent.target.id) {
+        match daemon(&agent.target.id) {
             ProcessLiveness::Exited => Observation {
                 process: ProcessLiveness::Exited,
                 work: lifecycle::ended_work(turn_in_progress),
@@ -295,6 +409,18 @@ impl SpawnFacet for CodexAdapter {
         self.owns(target)
     }
 
+    /// Every Codex home the core watches (`codex_dirs`), the default
+    /// first, each with the person's sharing choice.
+    fn accounts(&self) -> Option<Vec<SpawnAccount>> {
+        Some(
+            self.homes
+                .watched(&self.codex.home)
+                .into_iter()
+                .map(|dir| SpawnAccount::new(dir.path, dir.origin == Origin::Default, dir.shared))
+                .collect(),
+        )
+    }
+
     /// An unarchived thread in this Codex home, by its recorded folder.
     fn fork_directory(&self, target: &Target) -> Option<PathBuf> {
         if !self.owns(target) {
@@ -324,18 +450,52 @@ impl SpawnFacet for CodexAdapter {
                     "Codex is not installed on this computer".into(),
                 ));
             };
-            if !codex_daemon_possible(&self.codex.home) {
+            // The chosen home, as watched; `None` is the default home. It
+            // was checked before the spawn took its place, but its owner
+            // may have stopped sharing it since.
+            let chosen = match &launch.account {
+                None => None,
+                Some(account) => Some(self.shared_home(account).ok_or_else(|| {
+                    LaunchError::Failed(format!(
+                        "{} is no longer a shared Codex home",
+                        account.display()
+                    ))
+                })?),
+            };
+            let config = chosen
+                .as_ref()
+                .map_or_else(|| self.codex.clone(), |(_, config)| config.clone());
+            let other = chosen
+                .as_ref()
+                .filter(|(path, _)| !same_codex_home(path, &self.codex.home))
+                .map(|(path, _)| path.clone());
+            if !codex_daemon_possible(&config.home) && !codex_daemon_possible(&self.codex.home) {
                 return Err(LaunchError::Unavailable(CODEX_NO_DAEMON.into()));
             }
-            self.start_daemon(&cli);
-            let (home, sqlite_home) = (&self.codex.home, &self.codex.sqlite_home);
-            let executable = self.proxy_executable(&cli);
-            let stream = self
-                .runner
-                .proxy_in_home(&executable, home, sqlite_home)
-                .map_err(|error| {
-                    LaunchError::Failed(format!("could not reach Codex's app-server: {error}"))
-                })?;
+            let account = launch.account.is_some();
+            // A daemon already up there keeps the environment it started
+            // with: one signed in by an API key would run the thread on it.
+            if account {
+                if let Some(problem) = processes::app_server_login_problem(
+                    self.table.as_ref(),
+                    self.uid,
+                    &config.home,
+                    &self.implicit_home(),
+                ) {
+                    return Err(LaunchError::Failed(problem));
+                }
+            }
+            self.start_daemon_in(&cli, &config, account);
+            let (home, sqlite_home) = (&config.home, &config.sqlite_home);
+            let executable = self.proxy_executable(&cli, &config);
+            let stream = if account {
+                self.runner.proxy_in_account(&executable, home, sqlite_home)
+            } else {
+                self.runner.proxy_in_home(&executable, home, sqlite_home)
+            }
+            .map_err(|error| {
+                LaunchError::Failed(format!("could not reach Codex's app-server: {error}"))
+            })?;
             let access = if launch.full_access {
                 Access::Full
             } else {
@@ -352,12 +512,17 @@ impl SpawnFacet for CodexAdapter {
                 START_TIMEOUT,
                 app_server::StartOptions {
                     created: Some(&|thread| {
+                        // Bound before anything else learns of it, so every
+                        // later read and delivery finds it in its own home.
+                        if let Some(home) = &other {
+                            self.index.bind_found(thread, home);
+                        }
                         on_started(
                             &Target::new(SessionKind::Codex, thread.to_lowercase()),
                             None,
                         )
                     }),
-                    ended: Some(&|thread| self.turn_ended(thread, &launch.message_id)),
+                    ended: Some(&|thread| self.turn_ended(&config, thread, &launch.message_id)),
                     fork: launch.fork.as_deref(),
                 },
             )
@@ -403,8 +568,13 @@ impl SpawnFacet for CodexAdapter {
 
     /// Codex's daemon hosts the thread; it lives while the thread is not
     /// archived.
+    /// A thread in a home no longer shared is not read: it keeps its
+    /// place, as any thread Codex says nothing of.
     fn alive(&self, target: &Target, _: Option<&SpawnedProcess>) -> bool {
-        !threads::archived_ids(&self.codex, vec![target.id.as_str()]).contains(&target.id)
+        let Some(codex) = self.config_for(&target.id) else {
+            return true;
+        };
+        !threads::archived_ids(&codex, vec![target.id.as_str()]).contains(&target.id)
     }
 
     fn stop(&self, target: &Target, process: Option<&SpawnedProcess>) {
@@ -428,20 +598,31 @@ impl SpawnFacet for CodexAdapter {
 
     fn observe(&self, agents: &[Watched]) -> Vec<Observation> {
         // Codex is asked only when a live Codex agent needs the answer.
-        let daemon = if !agents.iter().any(|agent| agent.alive) {
-            CodexDaemon::Loaded(BTreeSet::new())
-        } else if processes::running_executable(self.table.as_ref(), self.uid).is_none() {
-            CodexDaemon::NotRunning
-        } else {
-            CodexDaemon::Loaded(codex::app_server_loaded(
-                &self.codex,
-                self.table.as_ref(),
-                self.uid,
-            ))
+        // Each home's daemon is asked once, and only when a live Codex agent
+        // in that home needs the answer.
+        let running = agents.iter().any(|agent| agent.alive)
+            && processes::running_executable(self.table.as_ref(), self.uid).is_some();
+        let daemons: std::cell::RefCell<Vec<(CodexConfig, CodexDaemon)>> = Default::default();
+        let hosts = |thread: &str| {
+            if !running {
+                return CodexDaemon::NotRunning.hosts(thread);
+            }
+            let Some(config) = self.config_for(thread) else {
+                return ProcessLiveness::Unknown;
+            };
+            let mut daemons = daemons.borrow_mut();
+            if !daemons.iter().any(|(known, _)| *known == config) {
+                let loaded = codex::app_server_loaded(&config, self.table.as_ref(), self.uid);
+                daemons.push((config.clone(), CodexDaemon::Loaded(loaded)));
+            }
+            daemons
+                .iter()
+                .find(|(known, _)| *known == config)
+                .map_or(ProcessLiveness::Unknown, |(_, daemon)| daemon.hosts(thread))
         };
         agents
             .iter()
-            .map(|agent| self.observe_one(agent, &daemon))
+            .map(|agent| self.observe_one(agent, &hosts))
             .collect()
     }
 }
@@ -485,16 +666,30 @@ impl CodexAdapter {
         // starting or still drives (which the rollout may not show yet), is
         // a busy thread. The claim holds the thread until its connection
         // closes, so no second turn can start meanwhile.
+        let Some(codex) = self.config_for(&target.id) else {
+            return Some(InjectOutcome::Refused(HOME_NOT_SHARED.into()));
+        };
+        let other = !same_codex_home(&codex.home, &self.codex.home);
+        // A daemon there restarted with an API key would run the turn on it.
+        if other {
+            if let Some(problem) = processes::app_server_login_problem(
+                self.table.as_ref(),
+                self.uid,
+                &codex.home,
+                &self.implicit_home(),
+            ) {
+                return Some(InjectOutcome::Waiting(problem));
+            }
+        }
         let claim = app_server::drive::claim(&target.id)
-            .filter(|_| crate::relay::codex::rollout::idle(&self.codex, &target.id));
+            .filter(|_| crate::relay::codex::rollout::idle(&codex, &target.id));
         let Some(claim) = claim else {
             return Some(InjectOutcome::WaitingForTurn(
                 "Codex is finishing its current turn".into(),
             ));
         };
         // An archived thread is never resumed: it was released.
-        if crate::relay::codex::threads::contains_unarchived(&self.codex, &target.id) != Some(true)
-        {
+        if crate::relay::codex::threads::contains_unarchived(&codex, &target.id) != Some(true) {
             return Some(InjectOutcome::Waiting(
                 crate::relay::codex::router::NOT_RUNNING.into(),
             ));
@@ -509,11 +704,15 @@ impl CodexAdapter {
                 "Codex's app-server is not running".into(),
             ));
         };
-        let executable = self.proxy_executable(&live);
-        let Ok(stream) =
+        let executable = self.proxy_executable(&live, &codex);
+        let stream = if other {
             self.runner
-                .proxy_in_home(&executable, &self.codex.home, &self.codex.sqlite_home)
-        else {
+                .proxy_in_account(&executable, &codex.home, &codex.sqlite_home)
+        } else {
+            self.runner
+                .proxy_in_home(&executable, &codex.home, &codex.sqlite_home)
+        };
+        let Ok(stream) = stream else {
             return Some(InjectOutcome::Waiting(
                 "Codex's app-server is unavailable".into(),
             ));
@@ -530,7 +729,10 @@ impl CodexAdapter {
         };
         let result = app_server::send_spawned_checked(
             stream,
-            (claim, self.turn_ended(&target.id, message.message_id)),
+            (
+                claim,
+                self.turn_ended(&codex, &target.id, message.message_id),
+            ),
             (message.text, message.message_id),
             // As every Codex delivery: a peer-framed message is hidden
             // when relay messages are (`show_relay_messages` off); native

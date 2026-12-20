@@ -36,6 +36,7 @@
 //! spawned agent and taking it over) and `claim` (recording the node as the
 //! signed-in person's in Agent Relay).
 
+pub mod account;
 mod actions;
 mod claim;
 mod completions;
@@ -312,6 +313,9 @@ mod tests {
         /// The `RELAY_LAUNCH_CREDENTIAL` each launch's agent would start
         /// with (`launch::agent_environment`): never one.
         credentials: Mutex<Vec<Option<String>>>,
+        /// The Codex homes it watches (`Spawner::accounts`); `None` offers
+        /// no choice of login.
+        accounts: Option<Vec<account::SpawnAccount>>,
     }
 
     /// Answers each agent by name; `Running`/`Idle` for one not set.
@@ -357,6 +361,10 @@ mod tests {
                 proceed.recv().unwrap();
             }
             vec![codex::ID]
+        }
+
+        fn accounts(&self, _harness: HarnessId) -> Option<Vec<account::SpawnAccount>> {
+            self.accounts.clone()
         }
 
         fn launch(
@@ -716,6 +724,7 @@ mod tests {
             fork_from: None,
             approval_profile: None,
             launch_credential: None,
+            account: None,
         }
     }
 
@@ -1290,6 +1299,97 @@ mod tests {
             .as_str()
             .is_some_and(|error| error.starts_with("spawn_full_access_disabled")));
         assert_eq!(spawner.launched.lock().unwrap().len(), 1);
+    }
+
+    /// Codex homes beside a home folder: the default and `.codex-work`
+    /// shared, `.codex-private` watched but not shared, and `.codex-other`
+    /// a folder the core does not watch.
+    fn codex_homes(home: &std::path::Path) -> Vec<account::SpawnAccount> {
+        for name in [".codex", ".codex-work", ".codex-private", ".codex-other"] {
+            std::fs::create_dir_all(home.join(name)).unwrap();
+        }
+        vec![
+            account::SpawnAccount::new(home.join(".codex"), true, true),
+            account::SpawnAccount::new(home.join(".codex-work"), false, true),
+            account::SpawnAccount::new(home.join(".codex-private"), false, false),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_spawn_without_an_account_launches_under_the_default_login() {
+        let home = tempfile::tempdir().unwrap();
+        let spawner = Arc::new(FakeSpawner {
+            accounts: Some(codex_homes(home.path())),
+            ..FakeSpawner::default()
+        });
+        let core = core(home.path(), spawner.clone());
+        assert_eq!(spawn(&core, "w1").await["output"]["ready"], true);
+        assert_eq!(spawner.launched.lock().unwrap()[0].account, None);
+    }
+
+    #[tokio::test]
+    async fn a_spawn_runs_under_the_shared_login_it_names() {
+        let home = tempfile::tempdir().unwrap();
+        let spawner = Arc::new(FakeSpawner {
+            accounts: Some(codex_homes(home.path())),
+            ..FakeSpawner::default()
+        });
+        let core = core(home.path(), spawner.clone());
+        let (link, sent) = NodeLink::detached(node());
+        let frames = relaycast(link.clone(), sent);
+        let mut chosen = request("w1");
+        // Named another way: the folder as watched is what it runs under.
+        chosen.account = Some(home.path().join(".codex").join("..").join(".codex-work"));
+        let answer = core.clone().answer_spawn(link, chosen).await;
+        assert_eq!(answer["output"]["ready"], true, "{answer}");
+        let _ = frames.await.unwrap();
+        assert_eq!(
+            spawner.launched.lock().unwrap()[0].account,
+            Some(home.path().join(".codex-work"))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unwatched_unshared_or_unoffered_login_is_refused_before_anything_starts() {
+        let home = tempfile::tempdir().unwrap();
+        let homes = codex_homes(home.path());
+        for (case, (accounts, folder, reason)) in [
+            (
+                Some(homes.clone()),
+                ".codex-other",
+                "watches on this computer",
+            ),
+            (Some(homes.clone()), ".codex-private", "has not shared"),
+            (
+                Some(homes.clone()),
+                ".codex-missing",
+                "watches on this computer",
+            ),
+            (None, ".codex-work", "has no login to choose"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let spawner = Arc::new(FakeSpawner {
+                accounts,
+                ..FakeSpawner::default()
+            });
+            let core = core(home.path(), spawner.clone());
+            let (link, _sent) = NodeLink::detached(node());
+            let mut chosen = request(&format!("w{case}"));
+            chosen.account = Some(home.path().join(folder));
+            let refused = core.clone().answer_spawn(link, chosen).await;
+            let error = refused["error"].as_str().unwrap_or_default().to_string();
+            assert!(
+                error.starts_with("spawn_account_refused: ") && error.contains(reason),
+                "{folder}: {refused}"
+            );
+            assert!(spawner.launched.lock().unwrap().is_empty(), "{folder}");
+            assert!(
+                core.store.read(|store| store.registrations.is_empty()),
+                "{folder}"
+            );
+        }
     }
 
     #[tokio::test]

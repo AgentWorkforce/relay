@@ -457,6 +457,7 @@ fn host_arguments_pass_build_flag_explicitly_for_dev_and_profile() {
         message_id: "m1".into(),
         session_id: "11111111-2222-4333-8444-555555555555".into(),
         fork: None,
+        account: None,
     };
     let dev_cx = HarnessContext::local(
         &BTreeMap::new(),

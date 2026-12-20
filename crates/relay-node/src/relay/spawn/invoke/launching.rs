@@ -165,6 +165,7 @@ impl Core {
             fork_from: None,
             approval_profile: in_flight.intent.approval_profile,
             launch_credential: None,
+            account: None,
         };
         let saved = self.workspace().is_some_and(|workspace| {
             super::Scope::workspace(&workspace)

@@ -94,6 +94,89 @@ fn target_projection_drops_delivery_credentials_and_fails_closed_on_bad_counts()
 }
 
 #[test]
+fn a_target_lists_the_logins_each_spawn_capability_advertises_by_name() {
+    let data = json!({"id":"node_1","name":"test-desktop","live":true,"handlers_live":true,
+    "active_agents":0,"reserved_agents":0,"max_agents":4,
+    "capabilities":[
+        {"name":"spawn:claude","metadata":{"configured":{"accounts":[
+            {"path":".claude","label":".claude","default":true},
+            {"path":".claude-work","label":".claude-work","default":false},
+            {"path":"relative/.claude-x","label":"relative"},
+            {"path":"/Users/me/.claude-abs","label":".claude-abs"},
+            {"path":"..","label":"up"},
+            {"path":".claude-nolabel"},
+            "not-an-object"
+        ]}}},
+        {"name":"spawn:codex","metadata":{"configured":{"accounts":[
+            {"path":".codex-2","label":".codex-2"}
+        ]}}},
+        {"name":"relay:spawn-account:v1","kind":"capacity"},
+        {"name":"release","metadata":{"configured":{"accounts":[
+            {"path":".never","label":"never"}
+        ]}}},
+        "spawn:grok"
+    ]});
+    let listed = target(&data).unwrap();
+    let account = |harness: &str, path: &str, default: bool| SpawnControlAccount {
+        harness: harness.into(),
+        path: path.into(),
+        label: path.into(),
+        default,
+    };
+    // The account marker is kept, so a caller can check for it.
+    assert_eq!(
+        listed.capabilities,
+        [
+            "spawn:claude",
+            "spawn:codex",
+            "relay:spawn-account:v1",
+            "spawn:grok"
+        ]
+    );
+    // Only bare names: a path, which would carry a home folder, is not read.
+    assert_eq!(
+        listed.accounts,
+        [
+            account("claude", ".claude", true),
+            account("claude", ".claude-work", false),
+            account("codex", ".codex-2", false),
+        ]
+    );
+    // An older node lists none, and its target still reads.
+    let older = json!({"id":"node_2","name":"older","live":true,"handlers_live":true,
+        "active_agents":0,"max_agents":4,"capabilities":["spawn:claude"]});
+    assert!(target(&older).unwrap().accounts.is_empty());
+}
+
+#[test]
+fn an_account_refusal_crosses_the_bridge_as_its_code() {
+    let data = json!({"id":"i1","status":"failed",
+        "error":"spawn_account_refused: .claude-x is not a Claude login folder Agent Relay watches on this computer"});
+    assert_eq!(
+        receipt(&data).unwrap().error_code.as_deref(),
+        Some("spawn_account_refused")
+    );
+}
+
+#[test]
+fn spawn_invoke_params_take_an_optional_account() {
+    let base = json!({"node_id":"n","node_name":"desk","name":"w1","harness":"claude",
+        "task":"go","directory":"/tmp","idempotency_key":"spawn-test-20261015-0001"});
+    let plain: SpawnInvokeParams = serde_json::from_value(base.clone()).unwrap();
+    assert_eq!(plain.account, None);
+    assert!(serde_json::to_value(&plain)
+        .unwrap()
+        .get("account")
+        .is_none());
+    for name in [".claude-work", "/Users/me/.claude-work"] {
+        let mut chosen = base.clone();
+        chosen["account"] = json!(name);
+        let chosen: SpawnInvokeParams = serde_json::from_value(chosen).unwrap();
+        assert_eq!(chosen.account.as_deref(), Some(name));
+    }
+}
+
+#[test]
 fn release_replay_keeps_immutable_identity_after_the_local_agent_is_removed() {
     let folder = tempfile::tempdir().unwrap();
     let workspace = selected_workspace();

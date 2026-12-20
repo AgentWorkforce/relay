@@ -14,6 +14,7 @@ fn request() -> SpawnRequest {
         fork_from: None,
         approval_profile: None,
         launch_credential: None,
+        account: None,
     }
 }
 
