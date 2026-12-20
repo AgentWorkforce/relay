@@ -132,8 +132,11 @@ async fn an_unregistered_codex_thread_stays_off_the_relay_across_a_restart() {
     let core = host.core();
     host.retire(&core).await;
 
-    // The next pass, which a Codex Stop hook starts at once, leaves it off.
-    core.activate_new_sessions().await;
+    // The next pass, which a Codex Stop hook starts at once, leaves it off,
+    // and quietly: the pass's own filter skips it, so the registration's
+    // re-check never has to refuse it (no failure is recorded).
+    let failures = core.activate_new_sessions().await;
+    assert!(failures.is_empty(), "{failures:?}");
     assert_eq!(host.registrations(), 1, "not registered again");
     assert!(host.registered(&core).is_none());
 
@@ -275,4 +278,34 @@ async fn a_stopped_thread_does_not_return_after_the_keep_time() {
         assert_eq!(host.registrations(), 1, "retired at {retired}");
         assert!(host.registered(&restarted).is_none());
     }
+}
+
+/// The automatic registration re-checks the mark itself, apart from the
+/// pass's filter: a candidate that reaches it for a held thread (a race with
+/// the unregister) is refused, and is admitted once there is new activity.
+#[tokio::test]
+async fn an_automatic_registration_of_a_held_thread_is_refused_on_its_own() {
+    let host = Host::start(now_s() - 3600).await;
+    let core = host.core();
+    let retired = host.retire(&core).await;
+    let candidate = || {
+        host.sessions
+            .automatic_candidates()
+            .into_iter()
+            .find(|c| c.session.target == host.target)
+            .expect("the live thread is a candidate")
+    };
+
+    let refused = core.auto_activate_for_test(&candidate()).await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|message| message.contains("taken off the relay")),
+        "{refused:?}"
+    );
+    assert_eq!(host.registrations(), 1, "nothing registered");
+
+    host.touch(retired + RETIRED_SETTLE_MS + 60_000);
+    core.auto_activate_for_test(&candidate()).await.unwrap();
+    assert_eq!(host.registrations(), 2);
 }

@@ -16,6 +16,17 @@
 //!
 //! The thread key, the settle time and the keep time match the Desktop's own
 //! retired-thread journal, so the two layers agree on what is retired.
+//!
+//! Known edges, accepted:
+//! - `registeredAt` has whole seconds, so a row registered in the same
+//!   second as its own unregister is taken for a new one: a stale writer
+//!   could restore it, and that clears the mark. This keeps a kit's
+//!   immediate re-join working; an automatic join and an unregister inside
+//!   one second is not the rotation this guards against.
+//! - The union protects the marks only while a writer that holds them takes
+//!   part in the merge. A writer that does not know `retiredCodexThreads`
+//!   and rewrites the file while no such core runs drops them; the
+//!   Desktop's own journal, kept in a separate file, is the backstop then.
 
 use super::*;
 
@@ -46,19 +57,37 @@ enum Claim {
     Current,
 }
 
-/// `registration`'s claim on `name` and when it was made.
-fn claim_on(registration: &Registration, name: &str) -> Option<(Claim, Option<i64>)> {
+/// `registration`'s claim on `name`, when it was made, and the Relaycast
+/// agent id it was made with (the tiebreak between equal times).
+fn claim_on<'a>(
+    registration: &'a Registration,
+    name: &str,
+) -> Option<(Claim, Option<i64>, &'a str)> {
     if registration.alias_name() == Some(name) {
         let alias = registration.alias.as_ref()?;
-        return Some((Claim::Current, rfc3339_ms(&alias.registered_at)));
+        return Some((
+            Claim::Current,
+            rfc3339_ms(&alias.registered_at),
+            &alias.agent_id,
+        ));
     }
     if registration.name == name {
-        return Some((Claim::Current, rfc3339_ms(&registration.registered_at)));
+        return Some((
+            Claim::Current,
+            rfc3339_ms(&registration.registered_at),
+            &registration.agent_id,
+        ));
     }
     registration
         .retired()
         .find(|alias| alias.name == name)
-        .map(|alias| (Claim::Forwarding, rfc3339_ms(&alias.registered_at)))
+        .map(|alias| {
+            (
+                Claim::Forwarding,
+                rfc3339_ms(&alias.registered_at),
+                alias.agent_id.as_str(),
+            )
+        })
 }
 
 impl Store {
@@ -174,8 +203,9 @@ impl Store {
     /// registration holds. Its current alias is dropped when another session
     /// answers to that name with a stronger claim: the current name or
     /// alias of a registration made by hand or by the session itself, or an
-    /// automatic registration's current name or alias made later. A
-    /// forwarding alias never takes the name from a current one. Nothing is deleted on
+    /// automatic registration's current name or alias made later (on a tie,
+    /// the one with the larger Relaycast agent id). A forwarding alias never
+    /// takes the name from a current one. Nothing is deleted on
     /// Relaycast here: the name stays with the session that holds it.
     pub fn yield_contested_automatic_aliases(&mut self) -> Vec<String> {
         let contested: Vec<usize> = self
@@ -190,7 +220,7 @@ impl Store {
                     if other.target == r.target || other.base_url != r.base_url {
                         return false;
                     }
-                    let Some((claim, at)) = claim_on(other, &alias.name) else {
+                    let Some((claim, at, other_id)) = claim_on(other, &alias.name) else {
                         return false;
                     };
                     // A forwarding alias never takes the name from a
@@ -201,11 +231,16 @@ impl Store {
                     if other.auto_activated != Some(true) {
                         return true;
                     }
+                    // Between two automatic current claims the later one
+                    // wins; equal (whole-second) or both unreadable times
+                    // go to the larger agent id, so exactly one keeps it.
+                    let tie = other_id > alias.agent_id.as_str();
                     match (at, own) {
-                        (Some(at), Some(own)) => at > own,
+                        (Some(at), Some(own)) => at > own || (at == own && tie),
                         // An unreadable time on our side never wins.
                         (Some(_), None) => true,
-                        (None, _) => false,
+                        (None, Some(_)) => false,
+                        (None, None) => tie,
                     }
                 });
                 loses.then_some(index)

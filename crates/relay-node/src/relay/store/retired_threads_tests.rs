@@ -259,3 +259,37 @@ fn an_automatic_registration_never_keeps_a_lead_name_another_session_holds() {
         );
     }
 }
+
+/// Two automatic sessions whose current claims on one name share a second,
+/// or both have unreadable times, as a cross-writer merge can produce:
+/// exactly one keeps it, the one with the larger agent id, either way round.
+#[test]
+fn equal_automatic_claims_leave_exactly_one_holder() {
+    let claimant = |id: &str, agent: &str, registered_at: String| {
+        let mut r = registration(&format!("codex-{agent}"), codex(id), *RETIRED);
+        let mut a = alias("layered-relay", agent, *RETIRED);
+        a.registered_at = registered_at;
+        r.alias = Some(a);
+        r
+    };
+    for time in [at(*RETIRED), "unreadable".to_owned()] {
+        for order in [false, true] {
+            let low = claimant(OLD, "id-a", time.clone());
+            let high = claimant(LEAD, "id-b", time.clone());
+            let rows = if order {
+                vec![high, low]
+            } else {
+                vec![low, high]
+            };
+            let mut store = with(rows);
+            assert_eq!(store.yield_contested_automatic_aliases(), ["layered-relay"]);
+            let holders: Vec<_> = store
+                .registrations
+                .iter()
+                .filter(|r| r.alias_name() == Some("layered-relay"))
+                .map(|r| r.target.clone())
+                .collect();
+            assert_eq!(holders, [codex(LEAD)], "time {time}, order {order}");
+        }
+    }
+}
