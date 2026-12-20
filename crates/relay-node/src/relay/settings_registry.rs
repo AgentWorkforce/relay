@@ -441,6 +441,9 @@ mod tests {
             "history_retention_days",
             "question_escalation",
             "show_relay_messages",
+            // Which of the person's shared logins a spawn starts on.
+            "spawn_account_most_usage_claude",
+            "spawn_account_most_usage_codex",
             "spawn_billing_claude",
             "spawn_billing_codex",
             "spawn_max_agents",

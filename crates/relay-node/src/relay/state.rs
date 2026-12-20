@@ -273,6 +273,11 @@ pub struct SpawnedAgentState {
     /// The Relay task the spawn works on (`relay_tasks.id`), when the spawn
     /// named one.
     pub task_id: Option<String>,
+    /// The login it runs under, by its folder's name (`.claude-2`), when
+    /// the spawn named one or the host chose one; absent for the default
+    /// login nobody chose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 /// Who spawned an agent, as its row shows it.

@@ -220,6 +220,42 @@ pub fn resolve(
     }
 }
 
+/// The longest a spawn without `account` waits for the host's
+/// [`AccountChooser`]; past it, the spawn runs under the default login.
+pub const CHOOSE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Picks the login a spawn that names no `account` runs under, for a build
+/// of the core whose host knows something the core does not (how much of
+/// each login's plan is left, say). An unsupported internal seam, like the
+/// other plugins (`daemon::Plugins::spawn_account_chooser`).
+///
+/// The core asks only for a Claude or Codex spawn without `account` and
+/// without `fork_from` (a fork keeps its source's login), and only when the
+/// harness offers more than one login ([`offered`]). The answer is one of
+/// the offered labels; anything else, no answer, a panic or an answer later
+/// than [`CHOOSE_TIMEOUT`] leaves the spawn on the default login, as
+/// without a chooser. A chosen login is checked like a named one
+/// ([`resolve`]); a refused choice also falls back to the default login
+/// rather than failing the spawn. An explicit `account` always wins.
+pub trait AccountChooser: Send + Sync + 'static {
+    /// The label of the login to use, of `accounts` (each a bare folder
+    /// name directly under the user's home, as [`offered`] lists them), or
+    /// `None` for the default login. Must not block the async runtime.
+    fn choose(
+        &self,
+        harness: crate::relay::harness::HarnessId,
+        accounts: Vec<SpawnAccount>,
+    ) -> futures_util::future::BoxFuture<'static, Option<String>>;
+}
+
+/// Which of `offered` the chooser's `answer` names: the offered entry with
+/// that label, or `None` (the default login) for no answer or one that
+/// names nothing offered.
+pub fn chosen(offered: Vec<SpawnAccount>, answer: Option<String>) -> Option<SpawnAccount> {
+    let answer = answer?;
+    offered.into_iter().find(|account| account.label == answer)
+}
+
 /// How long a spawn waits for its account to be checked.
 pub const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -457,6 +493,27 @@ mod tests {
                 .unwrap_err()
                 .starts_with("spawn_account_refused: ")
         );
+    }
+
+    #[test]
+    fn a_choice_names_an_offered_login_or_leaves_the_default() {
+        let offered = vec![
+            SpawnAccount::new(PathBuf::from(".claude"), true, true),
+            SpawnAccount::new(PathBuf::from(".claude-2"), false, true),
+        ];
+        assert_eq!(
+            chosen(offered.clone(), Some(".claude-2".into())).map(|a| a.label),
+            Some(".claude-2".to_string())
+        );
+        assert_eq!(chosen(offered.clone(), None), None);
+        // Nothing offered by that name: never a folder the host made up.
+        for answer in [".claude-9", "/home/me/.claude-2", "", "../.claude-2"] {
+            assert_eq!(
+                chosen(offered.clone(), Some(answer.into())),
+                None,
+                "{answer}"
+            );
+        }
     }
 
     #[test]

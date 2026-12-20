@@ -343,6 +343,7 @@ impl Core {
             unfinished: record.unfinished,
             orchestrator: spawned_by(spawn),
             task_id: spawn.task_id.clone(),
+            account: spawn.account.clone(),
         })
     }
 

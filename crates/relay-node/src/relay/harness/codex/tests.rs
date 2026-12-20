@@ -400,6 +400,7 @@ fn it_owns_codex_threads_only() {
     let intent = Intent {
         orchestrator: None,
         task_id: None,
+        account: None,
         invocation_id: "inv_w1".into(),
         gate_launch: false,
         name: "w1".into(),

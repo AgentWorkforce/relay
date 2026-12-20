@@ -152,6 +152,12 @@ pub struct Intent {
     /// The Relay task the spawn works on, as its input named it.
     #[serde(rename = "taskID", default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    /// The login the agent runs under, by its folder's name
+    /// (`.claude-2`): the one the spawn named, or the one the host chose
+    /// (`account::AccountChooser`). Absent for the default login when
+    /// nobody chose it, and on intents from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 impl Intent {
@@ -221,6 +227,7 @@ impl Intent {
                 gate_launch: self.gate_launch,
                 orchestrator: self.orchestrator.clone(),
                 task_id: self.task_id.clone(),
+                account: self.account.clone(),
             }),
             control_url: self.control_url.clone(),
         }
@@ -509,6 +516,9 @@ fn known(current: &mut Intent, memory: &Intent) {
     if current.task_id.is_none() {
         current.task_id = memory.task_id.clone();
     }
+    if current.account.is_none() {
+        current.account = memory.account.clone();
+    }
 }
 
 impl Drop for InFlight {
@@ -567,6 +577,7 @@ pub(super) mod tests {
             control_url: None,
             orchestrator: None,
             task_id: None,
+            account: None,
         }
     }
 

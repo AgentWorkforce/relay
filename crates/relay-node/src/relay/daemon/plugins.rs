@@ -385,6 +385,10 @@ pub struct Plugins {
     /// left, attached to its spawn advertisement (`spawn::usage`); none
     /// advertises no usage.
     pub subscription_usage: Option<Arc<dyn crate::relay::spawn::usage::SubscriptionUsage>>,
+    /// Picks the login a Claude or Codex spawn that names no `account`
+    /// runs under (`spawn::account::AccountChooser`); none runs it under
+    /// the harness's default login.
+    pub spawn_account_chooser: Option<Arc<dyn crate::relay::spawn::account::AccountChooser>>,
 }
 
 impl Default for Plugins {
@@ -408,6 +412,7 @@ impl Default for Plugins {
             processes: crate::relay::process::ProcessSnapshot::system(),
             history_version: None,
             subscription_usage: None,
+            spawn_account_chooser: None,
         }
     }
 }

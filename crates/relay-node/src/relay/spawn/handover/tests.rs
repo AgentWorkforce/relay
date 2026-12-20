@@ -164,6 +164,7 @@ fn spawned(core: &Core, name: &str, kind: SessionKind, harness: HarnessId) {
     let intent = Intent {
         orchestrator: None,
         task_id: None,
+        account: None,
         invocation_id: format!("inv_{name}"),
         gate_launch: false,
         name: name.into(),

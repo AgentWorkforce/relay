@@ -107,6 +107,7 @@ pub(super) fn restorable(
         gate_launch: false,
         orchestrator,
         task_id,
+        account: receipt.account(),
     })
 }
 
