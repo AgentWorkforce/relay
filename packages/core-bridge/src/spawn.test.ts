@@ -263,6 +263,13 @@ describe('spawn helpers', () => {
     expect(calls[3].params).not.toHaveProperty('task_id');
   });
 
+  it('send inherited params fields while dropping an empty account or task_id', async () => {
+    const { client, calls } = fakeClient();
+    const params = Object.assign(Object.create(invoke) as typeof invoke, { account: '', task_id: '' });
+    await spawnInvoke(client, params);
+    expect(calls[0].params).toEqual(invoke);
+  });
+
   it('refuse empty or oversized tasks without echoing them', async () => {
     const { client, calls } = fakeClient();
     await invalidParams(spawnInvoke(client, { ...invoke, task: '   \n' }));

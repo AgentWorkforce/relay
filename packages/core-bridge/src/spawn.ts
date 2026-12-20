@@ -377,11 +377,11 @@ export async function spawnInvoke(
   const unset = params.account === '' || (params.account as unknown) === null;
   // Likewise an empty or null task_id is no task: not sent.
   const noTask = params.task_id === '' || (params.task_id as unknown) === null;
-  const sent = {
-    ...params,
-    ...(unset ? { account: undefined } : {}),
-    ...(noTask ? { task_id: undefined } : {}),
-  };
+  // Read through pick first, so a params object with inherited or accessor
+  // fields sends them, as before.
+  const sent = pick(params, SPAWN_INVOKE_KEYS);
+  if (unset) delete sent.account;
+  if (noTask) delete sent.task_id;
   if (sent.account !== undefined && !accountRequest(sent.account)) {
     throw invalid('account', "must be a login folder's name under the home folder or an absolute path");
   }
@@ -389,11 +389,7 @@ export async function spawnInvoke(
     throw invalid('task_id', 'must be 1 to 128 letters, digits, ".", "_", ":" or "-"');
   }
   return invocationOf(
-    await client.call<SpawnControlInvocation>(
-      'spawn.invoke',
-      pick(sent, SPAWN_INVOKE_KEYS),
-      spawnActionOptions(options)
-    )
+    await client.call<SpawnControlInvocation>('spawn.invoke', sent, spawnActionOptions(options))
   );
 }
 
