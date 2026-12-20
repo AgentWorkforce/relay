@@ -1082,3 +1082,62 @@ fn no_home_hosts_a_spawn_when_none_has_a_usable_codex() {
     missing.homes = homes;
     assert!(!missing.spawnable_in(&work));
 }
+
+/// A daemon's case name, its environment, and whether that environment is
+/// unreadable.
+type KeyedDaemonCase<'a> = (String, Vec<(&'a str, &'a Path)>, bool);
+
+#[test]
+fn an_only_usable_home_whose_daemon_carries_a_key_still_refuses_an_account_spawn() {
+    use crate::relay::spawn::launch::Spawner;
+    let home = tempfile::tempdir().unwrap();
+    let (codex, work, homes) = only_work_usable(home.path());
+    // Fixture values only, never a real key or token.
+    let key = Path::new("fixture-not-a-key");
+    let mut cases: Vec<KeyedDaemonCase> = crate::relay::codex::runner::LOGIN_OVERRIDES
+        .iter()
+        .map(|override_key| {
+            (
+                override_key.to_string(),
+                vec![("CODEX_HOME", work.as_path()), (*override_key, key)],
+                false,
+            )
+        })
+        .collect();
+    // A daemon whose environment cannot be read may be one too.
+    cases.push((
+        "unreadable".into(),
+        vec![("CODEX_HOME", work.as_path())],
+        true,
+    ));
+    for (case, environment, unreadable) in cases {
+        let table = Arc::new(FakeProcesses::default());
+        running_app_server_with(&table, &environment);
+        if unreadable {
+            table.unreadable_environment.lock().unwrap().insert(8);
+        }
+        let runner = Arc::new(FakeRunner::default());
+        let mut chosen = adapter(codex.clone(), runner.clone());
+        chosen.homes = homes.clone();
+        chosen.table = table;
+        // The newly admitted case: the default home cannot host, this one can.
+        assert_eq!(chosen.detect(), Installed::Unusable(CODEX_NO_DAEMON.into()));
+        let spawner = registry_of(chosen);
+        assert!(spawner.available_in(ID, &work), "{case}");
+        let mut into_work = launch(home.path());
+        into_work.account = Some(work.clone());
+        let refused = spawner.launch(&into_work, &|_, _| {});
+        let expected = if unreadable {
+            "cannot read".to_string()
+        } else {
+            case.clone()
+        };
+        assert!(
+            matches!(&refused, Err(LaunchError::Failed(reason)) if reason.contains(&expected)),
+            "{case}: {refused:?}"
+        );
+        // Nothing started there, and no thread reached the keyed daemon.
+        assert!(runner.runs.lock().unwrap().is_empty(), "{case}");
+        assert!(runner.proxies.lock().unwrap().is_empty(), "{case}");
+    }
+}
