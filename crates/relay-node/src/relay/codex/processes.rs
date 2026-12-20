@@ -238,9 +238,12 @@ fn is_orca_chat_codex(
         && table
             .executable(pid)
             .is_some_and(|exe| table.is_trusted_codex(&exe))
-        // Neither process was replaced while the slow checks ran.
-        && table.process(child.parent) == Some(parent)
-        && table.process(pid) == Some(child)
+        // Neither process was replaced while the slow checks ran, judged by
+        // the live table rather than a discovery snapshot's cached view.
+        && {
+            let fresh = table.uncached().unwrap_or(table);
+            fresh.process(child.parent) == Some(parent) && fresh.process(pid) == Some(child)
+        }
 }
 
 /// This user's `%LOCALAPPDATA%`, where Orca keeps its daemon host on
@@ -263,13 +266,17 @@ fn is_windows_orca_daemon_host(executable: &Path, local_app_data: &Path) -> bool
     use crate::relay::antigravity::proof::windows_key;
     let root = windows_key(local_app_data);
     let key = windows_key(executable);
-    // A drive-letter root (`c:\…`), judged as Windows judges it on every
-    // platform: `Path::is_absolute` rejects it elsewhere.
-    let root_is_absolute = matches!(
-        root.as_bytes(),
-        [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()
-    );
-    if !root_is_absolute {
+    // An absolute Windows root, judged as Windows judges it on every
+    // platform (`Path::is_absolute` rejects `C:\` elsewhere), before
+    // `windows_key` trims a drive root's separator: a drive (`c:\`), a UNC
+    // share (`\\server\share`) or a verbatim path (`\\?\c:\`).
+    let raw = local_app_data.to_string_lossy().replace('/', "\\");
+    let root_is_absolute = match raw.as_bytes() {
+        [drive, b':', b'\\', ..] => drive.is_ascii_alphabetic(),
+        [b'\\', b'\\', ..] => true,
+        _ => false,
+    };
+    if root.is_empty() || !root_is_absolute {
         return false;
     }
     let Some(rest) = key
@@ -1245,9 +1252,17 @@ pub(crate) mod tests {
     }
 
     /// Orca's daemon host on Windows under `local`, as Orca 1.4.310 lays it out.
+    /// Built as text so a Windows root joins the same way on every platform.
     fn orca_daemon_host(local: &Path) -> PathBuf {
-        local
-            .join(r"Orca\daemon-host-profiles\c8f6b2cdc7d509b5\1.4.310\build-7b3347ab7fa3\Orca.exe")
+        let local = local.to_string_lossy();
+        let separator = if local.is_empty() || local.ends_with('\\') {
+            ""
+        } else {
+            r"\"
+        };
+        PathBuf::from(format!(
+            r"{local}{separator}Orca\daemon-host-profiles\c8f6b2cdc7d509b5\1.4.310\build-7b3347ab7fa3\Orca.exe"
+        ))
     }
 
     #[test]
@@ -1301,9 +1316,31 @@ pub(crate) mod tests {
             assert!(!host(wrong), "{wrong}");
         }
         // A relative or empty `%LOCALAPPDATA%` trusts nothing.
-        for root in ["", r"AppData\Local"] {
+        for root in [
+            "",
+            r"AppData\Local",
+            r"C:AppData\Local",
+            r"\AppData\Local",
+            r"\\",
+        ] {
             let root = Path::new(root);
-            assert!(!is_windows_orca_daemon_host(&orca_daemon_host(root), root));
+            assert!(
+                !is_windows_orca_daemon_host(&orca_daemon_host(root), root),
+                "{root:?}"
+            );
+        }
+        // Every absolute Windows root form counts: a drive root, a UNC share
+        // and a verbatim path.
+        for root in [
+            r"D:\",
+            r"\\server\share\me\Local",
+            r"\\?\C:\Users\me\AppData\Local",
+        ] {
+            let root = Path::new(root);
+            assert!(
+                is_windows_orca_daemon_host(&orca_daemon_host(root), root),
+                "{root:?}"
+            );
         }
     }
 
@@ -1498,6 +1535,31 @@ pub(crate) mod tests {
         assert!(!is_windows_orca_codex(&reused, UID, 600, &local));
         // The server's pid reused by a later process.
         let reused = table((
+            600,
+            FakeProcess {
+                start: 11,
+                ..server()
+            },
+        ));
+        assert!(!is_windows_orca_codex(&reused, UID, 600, &local));
+
+        // Through a discovery snapshot, the recheck still reads the live
+        // table, not the facts the snapshot cached before the replacement.
+        let snapshot = |replace| {
+            crate::relay::process::ProcessSnapshot::with_window(
+                std::sync::Arc::new(table(replace)),
+                std::time::Duration::from_secs(60),
+            )
+        };
+        assert!(is_windows_orca_codex(
+            &snapshot((500, host())),
+            UID,
+            600,
+            &local
+        ));
+        let reused = snapshot((500, FakeProcess { start: 6, ..host() }));
+        assert!(!is_windows_orca_codex(&reused, UID, 600, &local));
+        let reused = snapshot((
             600,
             FakeProcess {
                 start: 11,
