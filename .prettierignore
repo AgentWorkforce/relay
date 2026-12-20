@@ -18,4 +18,5 @@ crates/relay-node/docs
 # Changelog Markdown and records are generated or frozen.
 /CHANGELOG.md
 changelog.d/legacy.md
+changelog.d/legacy-cutover.md
 changelog.d/*.json

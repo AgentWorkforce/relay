@@ -18,6 +18,7 @@ const shaPattern = /^[a-f0-9]{40}$/;
 const versionPattern = /^\d+\.\d+\.\d+(?:\+[\da-z-]+(?:\.[\da-z-]+)*)?$/i;
 const timestampPattern = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/;
 const prPattern = /^pr-\d{4}-\d\d-\d\d-\d+\.json$/;
+const pendingPattern = /^## \[Unreleased(?: - (Patch|Minor|Major))?\]\n\n([\s\S]*?)(?=^## \[|(?![\s\S]))/m;
 
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8' });
 const read = (name) => readFileSync(join(records, name), 'utf8');
@@ -25,6 +26,8 @@ const day = (timestamp) => timestamp.slice(0, 10);
 const descending = (a, b) => (a < b ? 1 : a > b ? -1 : 0);
 const prName = (entry) => `pr-${day(entry.mergedAt)}-${entry.number}.json`;
 const releaseName = (version) => `release-${version}.json`;
+const [legacyRelease, ...legacyPrNumbers] = read('legacy-cutover').trim().split(/\s+/);
+const legacyPullRequests = new Set(legacyPrNumbers.map(Number));
 
 const github = (...args) =>
   execFileSync('gh', ['api', ...args], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
@@ -54,6 +57,7 @@ function checkRelease(release, name) {
     !versionPattern.test(release.version) ||
     !timestampPattern.test(release.startedAt) ||
     !shaPattern.test(release.source) ||
+    (release.legacySnapshot !== undefined && release.legacySnapshot !== 'cutover') ||
     !Array.isArray(release.pullRequests) ||
     name !== releaseName(release.version)
   ) {
@@ -152,7 +156,7 @@ function recordPull(pull, entries) {
 }
 
 function collect(source, { entries, releases }) {
-  const start = releases[0]?.source ?? read('cutover').trim();
+  const start = releases[0]?.source ?? legacyRelease;
   if (!shaPattern.test(start) || !shaPattern.test(source)) {
     throw new Error('Invalid changelog source commit');
   }
@@ -214,20 +218,26 @@ function formatBody(seed, entries) {
   );
 }
 
-function visibleEntries(entries) {
+function visibleEntries(entries, covered = legacyPullRequests) {
   return entries
-    .filter(({ visible }) => visible)
+    .filter(({ number, visible }) => visible && !covered.has(number))
     .sort((a, b) => descending(a.mergedAt, b.mergedAt) || b.number - a.number);
 }
 
 function renderChangelog() {
   const { entries, releases } = loadRecords();
-  const legacy = read('legacy.md');
-  const pending = /^## \[Unreleased(?: - (Patch|Minor|Major))?\]\n\n([\s\S]*?)(?=^## \[|(?![\s\S]))/m.exec(
-    legacy
-  );
-  if (!pending) throw new Error('Missing pending section in the legacy changelog');
+  const original = read('legacy.md');
+  const unreleasedAt = original.indexOf('## [Unreleased');
+  const releasesAt = original.indexOf('\n## [', unreleasedAt + 1) + 1;
+  if (unreleasedAt < 0 || releasesAt === 0) throw new Error('Missing sections in the legacy changelog');
+  const legacy =
+    original.slice(0, unreleasedAt) + read('legacy-cutover.md') + '\n' + original.slice(releasesAt);
+  const originalPending = pendingPattern.exec(original);
+  const pending = pendingPattern.exec(legacy);
+  if (!originalPending || !pending) throw new Error('Missing pending section in the legacy changelog');
   const [, legacySeverity = '', legacyBody] = pending;
+  const firstWithRecovery = releases.findLastIndex(({ legacySnapshot }) => legacySnapshot === 'cutover');
+  const noCoveredPulls = new Set();
   const assigned = new Set();
   const published = releases.map((release, index) => {
     for (const { number, mergeCommit } of release.pullRequests) {
@@ -238,15 +248,21 @@ function renderChangelog() {
       }
       assigned.add(number);
     }
-    const seed = index === releases.length - 1 ? legacyBody : '';
-    const body = formatBody(seed, visibleEntries(release.pullRequests));
+    const withRecovery = release.legacySnapshot === 'cutover';
+    let seed = '';
+    if (withRecovery && index === firstWithRecovery) seed = legacyBody;
+    if (!withRecovery && index === releases.length - 1) seed = originalPending[2];
+    const body = formatBody(
+      seed,
+      visibleEntries(release.pullRequests, withRecovery ? legacyPullRequests : noCoveredPulls)
+    );
     return `## [${release.version}] - ${day(release.startedAt)}\n\n${body}`;
   });
   const unreleased = visibleEntries([...entries.values()].filter(({ number }) => !assigned.has(number)));
   const severity =
     severities[
       Math.max(
-        severities.indexOf(releases.length ? '' : legacySeverity),
+        severities.indexOf(firstWithRecovery < 0 ? legacySeverity : ''),
         ...unreleased.map((entry) => severities.indexOf(entry.severity))
       )
     ];
@@ -254,7 +270,7 @@ function renderChangelog() {
   return (
     legacy.slice(0, pending.index) +
     `## [${heading}]\n\n` +
-    formatBody(releases.length ? '' : legacyBody, unreleased) +
+    formatBody(firstWithRecovery < 0 ? legacyBody : '', unreleased) +
     published.join('') +
     legacy.slice(pending.index + pending[0].length)
   );
@@ -288,7 +304,7 @@ function main([command, ...args]) {
       `repos/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`
     ).trim();
     const name = releaseName(version);
-    const release = { version, startedAt, source, pullRequests: [] };
+    const release = { version, startedAt, source, legacySnapshot: 'cutover', pullRequests: [] };
     checkRelease(release, name);
     release.pullRequests = collect(source, state);
     writeRecord(name, release);
