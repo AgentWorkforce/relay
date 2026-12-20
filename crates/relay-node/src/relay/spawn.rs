@@ -634,7 +634,7 @@ mod tests {
 
     fn core_built(
         home: &std::path::Path,
-        spawner: Arc<FakeSpawner>,
+        spawner: Arc<dyn Spawner>,
         cloud: Arc<dyn crate::relay::cloud_session::CloudAccess>,
         relaycast: &str,
         account: Option<Arc<dyn crate::relay::daemon::AccountPlugin>>,
@@ -1390,6 +1390,141 @@ mod tests {
                 "{folder}"
             );
         }
+    }
+
+    /// Codex as the core spawns through it, on fixtures: a default home
+    /// `.codex` and a shared `.codex-work`, each with a fixture `auth.json`
+    /// (never a real login), and a managed Codex package in those of
+    /// `usable`. Its runner starts nothing and reaches no app-server.
+    fn codex_spawner(
+        home: &std::path::Path,
+        usable: &[&str],
+    ) -> (
+        Arc<dyn Spawner>,
+        Arc<crate::relay::codex::runner::tests::FakeRunner>,
+    ) {
+        let env = |key: &str| (key == "PATH").then(|| "/usr/bin".to_string());
+        let mut codex = crate::relay::codex::CodexConfig::from_env(&env, home);
+        codex.home = home.join(".codex");
+        codex.sqlite_home = codex.home.clone();
+        codex.executable = Some(home.join("bin/codex"));
+        let package = if cfg!(windows) {
+            "packages/standalone/current/codex.exe"
+        } else {
+            "packages/standalone/current/codex"
+        };
+        for name in [".codex", ".codex-work"] {
+            let folder = home.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("auth.json"), "{}").unwrap();
+            if usable.contains(&name) {
+                let binary = folder.join(package);
+                std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+                std::fs::write(&binary, "").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
+            }
+        }
+        let runner = Arc::new(crate::relay::codex::runner::tests::FakeRunner::default());
+        let adapter = crate::relay::harness::codex::CodexAdapter {
+            codex,
+            table: Arc::new(crate::relay::process::FakeProcesses::default()),
+            uid: 501,
+            runner: runner.clone(),
+            systemd_run: None,
+            homes: crate::relay::codex_dirs::CodexHomes::at(
+                Some(home.join("codex-homes.json")),
+                Vec::new(),
+            ),
+            index: crate::relay::local::CodexHomeIndex::default(),
+        };
+        let registry = crate::relay::harness::Registry::new(vec![Arc::new(adapter)]);
+        (Arc::new(super::launch::RegistrySpawner(registry)), runner)
+    }
+
+    /// The error a Codex spawn named `name`, in `account` (if any), is
+    /// answered with on `core`.
+    async fn codex_spawn_error(
+        core: &Arc<Core>,
+        home: &std::path::Path,
+        name: &str,
+        account: Option<std::path::PathBuf>,
+    ) -> String {
+        let (link, sent) = NodeLink::detached(node());
+        let _frames = relaycast(link.clone(), sent);
+        let mut spawn = request(name);
+        spawn.directory = Some(home.to_path_buf());
+        spawn.account = account;
+        let answer = core.clone().answer_spawn(link, spawn).await;
+        answer["error"].as_str().unwrap_or_default().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_spawn_into_the_only_usable_codex_home_is_admitted() {
+        let home = tempfile::tempdir().unwrap();
+        let (spawner, runner) = codex_spawner(home.path(), &[".codex-work"]);
+        let core = core_built(
+            home.path(),
+            spawner,
+            Arc::new(crate::relay::cloud_session::SignedOut),
+            "http://localhost:9",
+            None,
+        );
+        // Without an account, or in the default login, Codex cannot run.
+        for (name, account) in [("w1", None), ("w2", Some(home.path().join(".codex")))] {
+            let error = codex_spawn_error(&core, home.path(), name, account).await;
+            assert!(
+                error.starts_with("spawn_harness_unavailable: "),
+                "{name}: {error}"
+            );
+        }
+        assert!(runner.runs.lock().unwrap().is_empty());
+        // In `.codex-work`, which can host it, it is admitted and launched
+        // there: its daemon starts in that home, on the account route.
+        let work = home.path().join(".codex-work");
+        let error = codex_spawn_error(&core, home.path(), "w3", Some(work.clone())).await;
+        assert!(
+            error.starts_with("spawn_failed: could not reach Codex's app-server"),
+            "no app-server was scripted: {error}"
+        );
+        assert_eq!(
+            runner.run_homes.lock().unwrap().as_slice(),
+            std::slice::from_ref(&work)
+        );
+        assert_eq!(
+            runner.account_homes.lock().unwrap().as_slice(),
+            [work.clone(), work]
+        );
+    }
+
+    #[tokio::test]
+    async fn no_codex_spawn_is_admitted_when_no_home_has_a_usable_codex() {
+        let home = tempfile::tempdir().unwrap();
+        let (spawner, runner) = codex_spawner(home.path(), &[]);
+        let core = core_built(
+            home.path(),
+            spawner,
+            Arc::new(crate::relay::cloud_session::SignedOut),
+            "http://localhost:9",
+            None,
+        );
+        for (name, account) in [
+            ("w1", None),
+            ("w2", Some(home.path().join(".codex"))),
+            ("w3", Some(home.path().join(".codex-work"))),
+        ] {
+            let error = codex_spawn_error(&core, home.path(), name, account).await;
+            assert!(
+                error.starts_with("spawn_harness_unavailable: "),
+                "{name}: {error}"
+            );
+        }
+        assert!(runner.runs.lock().unwrap().is_empty());
+        assert!(core.store.read(|store| store.registrations.is_empty()));
     }
 
     #[tokio::test]

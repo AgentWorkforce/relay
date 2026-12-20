@@ -983,3 +983,101 @@ fn delivery_into_a_chosen_home_waits_while_its_daemon_carries_a_key() {
     );
     assert!(runner.proxies.lock().unwrap().is_empty());
 }
+
+/// Only `.codex-work` has a Codex whose daemon can start: the default home
+/// (`homes_with_work`'s, with its package removed) has none. A fixture
+/// `auth.json` only, never a real login.
+fn only_work_usable(home: &Path) -> (CodexConfig, PathBuf, CodexHomes) {
+    let (codex, work, homes) = homes_with_work(home);
+    std::fs::remove_dir_all(codex.home.join("packages")).unwrap();
+    install_codex(&work, STANDALONE);
+    (codex, work, homes)
+}
+
+/// The adapter as the core spawns through it.
+fn registry_of(adapter: CodexAdapter) -> crate::relay::spawn::launch::RegistrySpawner {
+    crate::relay::spawn::launch::RegistrySpawner(crate::relay::harness::Registry::new(vec![
+        Arc::new(adapter),
+    ]))
+}
+
+#[test]
+fn a_shared_home_with_a_usable_codex_hosts_a_spawn_when_the_default_cannot() {
+    use crate::relay::spawn::launch::Spawner;
+    let home = tempfile::tempdir().unwrap();
+    let (codex, work, homes) = only_work_usable(home.path());
+    let runner = Arc::new(FakeRunner::default());
+    let mut chosen = adapter(codex.clone(), runner.clone());
+    chosen.homes = homes.clone();
+    assert_eq!(chosen.detect(), Installed::Unusable(CODEX_NO_DAEMON.into()));
+    assert!(chosen.spawnable_in(&work));
+    assert!(!chosen.spawnable_in(&codex.home));
+    let spawner = registry_of(chosen);
+    // The default login cannot host an agent, so a spawn without an account
+    // is still not offered one; the harness is, for `.codex-work` only.
+    assert!(spawner.available().is_empty());
+    assert_eq!(spawner.offered(), [ID]);
+    assert!(spawner.available_in(ID, &work));
+    assert!(!spawner.available_in(ID, &codex.home));
+    let offered = crate::relay::spawn::account::offered(&spawner, ID, Some(home.path()));
+    assert_eq!(
+        offered,
+        [SpawnAccount {
+            path: PathBuf::from(".codex-work"),
+            label: ".codex-work".into(),
+            default: false,
+            shared: true,
+        }]
+    );
+    // A spawn into it starts that home's own daemon, on the account route.
+    let mut into_work = launch(home.path());
+    into_work.account = Some(work.clone());
+    assert!(
+        spawner.launch(&into_work, &|_, _| {}).is_err(),
+        "no app-server was scripted"
+    );
+    assert_eq!(
+        runner.run_homes.lock().unwrap().as_slice(),
+        std::slice::from_ref(&work)
+    );
+    assert_eq!(runner.runs.lock().unwrap()[0].0, work.join(STANDALONE));
+    assert_eq!(
+        runner.account_homes.lock().unwrap().as_slice(),
+        [work.clone(), work.clone()]
+    );
+    // No longer shared: neither offered nor hosting.
+    homes
+        .set_shared(&work.to_string_lossy(), false, &codex.home)
+        .unwrap();
+    assert!(!spawner.available_in(ID, &work));
+    assert!(spawner.offered().is_empty());
+    assert!(crate::relay::spawn::account::offered(&spawner, ID, Some(home.path())).is_empty());
+}
+
+#[test]
+fn no_home_hosts_a_spawn_when_none_has_a_usable_codex() {
+    use crate::relay::spawn::launch::Spawner;
+    let home = tempfile::tempdir().unwrap();
+    let (codex, work, homes) = homes_with_work(home.path());
+    std::fs::remove_dir_all(codex.home.join("packages")).unwrap();
+    let mut neither = adapter(codex.clone(), Arc::new(FakeRunner::default()));
+    neither.homes = homes;
+    assert!(!neither.spawnable_in(&work));
+    assert!(!neither.spawnable_in(&codex.home));
+    let spawner = registry_of(neither);
+    assert!(spawner.available().is_empty());
+    assert!(spawner.offered().is_empty());
+    assert!(crate::relay::spawn::account::offered(&spawner, ID, Some(home.path())).is_empty());
+    // A home the core does not watch is never one, whatever it holds.
+    let other = home.path().join("elsewhere/.codex-x");
+    install_codex(&other, STANDALONE);
+    assert!(!spawner.available_in(ID, &other));
+    // Nor is any home without a Codex command line at all.
+    let second = tempfile::tempdir().unwrap();
+    let (mut codex, work, homes) = only_work_usable(second.path());
+    assert!(work.is_dir());
+    codex.executable = None;
+    let mut missing = adapter(codex, Arc::new(FakeRunner::default()));
+    missing.homes = homes;
+    assert!(!missing.spawnable_in(&work));
+}

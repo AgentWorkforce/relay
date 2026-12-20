@@ -421,6 +421,18 @@ impl SpawnFacet for CodexAdapter {
         )
     }
 
+    /// A shared home whose daemon can start, though the default home's
+    /// cannot: the same files `launch` checks before it starts one there,
+    /// so what is offered and what launches agree. A home no longer
+    /// watched and shared, or whose sharing choice cannot be read
+    /// (`CodexHomes::watched`), is not.
+    fn spawnable_in(&self, account: &Path) -> bool {
+        self.codex.executable.is_some()
+            && self.shared_home(account).is_some_and(|(_, config)| {
+                codex_daemon_possible(&config.home) || codex_daemon_possible(&self.codex.home)
+            })
+    }
+
     /// An unarchived thread in this Codex home, by its recorded folder.
     fn fork_directory(&self, target: &Target) -> Option<PathBuf> {
         if !self.owns(target) {

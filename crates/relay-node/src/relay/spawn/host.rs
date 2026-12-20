@@ -111,7 +111,7 @@ impl Core {
                 node_name(&self.machine_prefix),
             )
         };
-        let harnesses = self.plugins.spawner.available();
+        let harnesses = self.plugins.spawner.offered();
         if harnesses.is_empty() {
             return Err(Some(
                 "No agent command line Agent Relay can spawn is installed on this computer.".into(),
@@ -352,8 +352,9 @@ impl Core {
                         harness: *harness,
                         billing: settings.billing(*harness),
                         full_access: settings.full_access(*harness),
-                        accounts: super::account::usable(
-                            self.plugins.spawner.accounts(*harness).unwrap_or_default(),
+                        accounts: super::account::offered(
+                            self.plugins.spawner.as_ref(),
+                            *harness,
                             crate::relay::paths::home().ok().as_deref(),
                         ),
                     })

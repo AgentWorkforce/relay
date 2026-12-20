@@ -466,7 +466,8 @@ async fn with_own_accounts(core: &Arc<Core>, workspace: &Workspace, listed: &mut
     }
 }
 
-/// The shared logins of each harness in `capabilities` (`spawn:<harness>`).
+/// The logins offered for each harness in `capabilities` (`spawn:<harness>`):
+/// only those an agent can be started under (`account::offered`).
 fn own_accounts(core: &Core, capabilities: &[String]) -> Vec<SpawnControlAccount> {
     capabilities
         .iter()
@@ -476,8 +477,9 @@ fn own_accounts(core: &Core, capabilities: &[String]) -> Vec<SpawnControlAccount
                 .and_then(crate::relay::harness::HarnessId::from_name)
         })
         .flat_map(|harness| {
-            super::account::usable(
-                core.plugins.spawner.accounts(harness).unwrap_or_default(),
+            super::account::offered(
+                core.plugins.spawner.as_ref(),
+                harness,
                 crate::relay::paths::home().ok().as_deref(),
             )
             .into_iter()
