@@ -25,8 +25,10 @@
 //! store's only once every tool accepted; when a tool refuses, the tools'
 //! settings changed first are put back. One that cannot be put back is
 //! recorded like any other change, and the refusal names it and why. A
-//! Claude folder or Codex home the batch removed or unshared is never put
-//! back (that would share it again): it stays narrowed and is named so.
+//! Claude folder or Codex home the batch removed or unshared, and Claude
+//! Code cloud sessions it turned off, are never put back (that would share
+//! them again): they stay narrowed and are named so. A rollback never
+//! widens sharing; every other setting is put back as it was.
 
 use super::{payload, Outbound, OutboundError, Purpose, Request};
 use crate::relay::contract::agents::{AgentSettingsChange, SettingsChange};
@@ -467,13 +469,26 @@ fn checked(fields: Map<String, Value>) -> Result<Map<String, Value>, OutboundErr
     }
 }
 
+/// The tool settings that share the person's data off this computer
+/// (Claude Code cloud sessions listed and uploaded). A refused batch never
+/// puts one back on: an agent only turns it off, and another process may
+/// have turned it off since, so its Off stays and is named as staying. The
+/// folders' sharing is kept the same way, by their own put-back
+/// (`ConfigDirs::restore_folders`). The store's settings, such as
+/// `spawn_share_usage`, are written last and never put back.
+const SHARING_KEPT_OFF: [&str; 1] = [crate::relay::claude_dirs::CLOUD_SETTING];
+
 /// The change that puts back each applied setting, in the shape a change
 /// takes: the folder list as the added folders' paths, one folder by its
-/// path and sharing, the first-run default as direct delivery itself.
+/// path and sharing, the first-run default as direct delivery itself. A
+/// setting of [`SHARING_KEPT_OFF`] is never put back on.
 fn restoring(before: &Map<String, Value>, applied: &[AgentSettingsChange]) -> Map<String, Value> {
     let mut restore = Map::new();
     for change in applied {
         let key = change.key.as_str();
+        if SHARING_KEPT_OFF.contains(&key) && before.get(key) != Some(&Value::Bool(false)) {
+            continue;
+        }
         let entry = match key {
             "claude_config_dirs" | CODEX_HOMES => before.get(key).map(|folders| {
                 let added: Vec<Value> = folders
@@ -2347,6 +2362,91 @@ mod tests {
         );
         let keys: Vec<&str> = changed.iter().map(|change| change.key.as_str()).collect();
         assert!(keys.contains(&"codex_homes"), "{changed:?}");
+    }
+
+    /// A refused batch that turned Claude Code cloud sessions off leaves
+    /// them off (an agent only turns them off; putting them back on would
+    /// share the person's cloud sessions again), and names the setting as
+    /// staying changed.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_claude_cloud_sessions_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (claude, _) = claude_folders(&root);
+        claude.dirs.set_cloud_sessions(true).unwrap();
+        let core = core_with(&root, vec![claude.clone(), OtherWriter::extension(|| {})]);
+        let batch = map(json!({"claude_cloud_sessions": false, OTHER_WRITER: true}));
+        let (changed, outcome, unrestored) = apply(&core, &batch, "agent").unwrap();
+        let error = outcome.unwrap_err();
+        assert_eq!(unrestored, None);
+        assert!(!claude.dirs.cloud_sessions());
+        assert!(
+            changed
+                .iter()
+                .any(|change| change.key == "claude_cloud_sessions"),
+            "{changed:?}"
+        );
+        let refusal = refused(error, &changed, unrestored);
+        assert!(
+            refusal
+                .message
+                .contains("stay changed: claude_cloud_sessions"),
+            "{}",
+            refusal.message
+        );
+    }
+
+    /// Another process turns cloud sessions off while a batch that also
+    /// turned them off runs: the refused batch's put-back does not turn
+    /// them back on from what it read before.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_claude_cloud_sessions_another_process_turned_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (claude, other) = claude_folders(&root);
+        claude.dirs.set_cloud_sessions(true).unwrap();
+        let core = core_with(
+            &root,
+            vec![
+                claude.clone(),
+                OtherWriter::extension(move || other.set_cloud_sessions(false).unwrap()),
+            ],
+        );
+        let batch = map(json!({"claude_cloud_sessions": false, OTHER_WRITER: true}));
+        let (_, outcome, _) = apply(&core, &batch, "agent").unwrap();
+        assert!(outcome.is_err());
+        assert!(!claude.dirs.cloud_sessions());
+    }
+
+    /// Another process reorders the homes while the batch runs: the put-back
+    /// leaves the order as that process wrote it (it can no longer tell
+    /// which order is the batch's), and the batch's removal stays.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_the_order_another_process_wrote() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (homes, other) = codex_homes(&root);
+        let [a, b, c] = ["a", "b", "c"].map(|name| root.join(name));
+        for dir in [&a, &b, &c] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        homes
+            .homes
+            .set_added(&[display(&a), display(&b), display(&c)], &root)
+            .unwrap();
+        let home = root.clone();
+        let reordered = [display(&b), display(&a)];
+        let core = core_with(
+            &root,
+            vec![
+                homes.clone(),
+                OtherWriter::extension(move || other.set_added(&reordered, &home).unwrap()),
+            ],
+        );
+        let batch = map(json!({"codex_homes": [display(&a), display(&b)], OTHER_WRITER: true}));
+        let (_, outcome, _) = apply(&core, &batch, "agent").unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(homes.homes.recorded().added, vec![b, a]);
     }
 
     /// A change only the saved record shows (dropping a home whose folder
