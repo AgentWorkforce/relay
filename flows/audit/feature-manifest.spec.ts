@@ -606,7 +606,7 @@ Run both of these and paste the real output:
 
 \`\`\`bash
 node scripts/audit-feature-manifest.mjs
-npx vitest run .agentworkforce/agents/relay-feature-guardian/manifest-contract.test.ts
+npx vitest run tests/fixtures/manifest-contract.test.ts
 \`\`\`
 
 The audit must print MANIFEST_CLEAN and the contract test must pass.

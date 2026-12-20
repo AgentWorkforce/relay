@@ -43,7 +43,7 @@ pub const DESCRIPTOR: Descriptor = Descriptor {
     id: ID,
     label: "Codex",
     full_access: Some(FullAccess {
-        detail: "Full access removes the sandbox for spawned Codex. Approval requests can be answered remotely; off keeps Codex in its workspace folder.",
+        detail: "Full access lets spawned Codex run outside the sandbox and use shell commands and MCP tools without approval prompts. Off uses the workspace sandbox, and its approval prompts go to the agent that spawned it, or to you if that agent cannot answer them.",
         default: true,
     }),
     billing: true,
@@ -229,6 +229,9 @@ impl CodexAdapter {
     }
 
     fn work(&self, thread: &str) -> (WorkState, bool) {
+        if app_server::drive::awaiting_input(thread) {
+            return (WorkState::Waiting, true);
+        }
         match rollout_path(&self.codex, thread).map(|path| RolloutSummary::load(&path)) {
             Some(Ok(summary)) if summary.active_turn.is_some() => (WorkState::Working, true),
             Some(Ok(_)) => (WorkState::Idle, false),
@@ -292,67 +295,26 @@ impl SpawnFacet for CodexAdapter {
         self.owns(target)
     }
 
-    fn deliver(&self, target: &Target, message: &Message) -> Option<InjectOutcome> {
+    /// An unarchived thread in this Codex home, by its recorded folder.
+    fn fork_directory(&self, target: &Target) -> Option<PathBuf> {
         if !self.owns(target) {
             return None;
         }
-        // Fails closed: an unreadable rollout, or a turn this process is
-        // starting or still drives (which the rollout may not show yet), is
-        // a busy thread. The claim holds the thread until its connection
-        // closes, so no second turn can start meanwhile.
-        let claim = app_server::drive::claim(&target.id)
-            .filter(|_| crate::relay::codex::rollout::idle(&self.codex, &target.id));
-        let Some(claim) = claim else {
-            return Some(InjectOutcome::WaitingForTurn(
-                "Codex is finishing its current turn".into(),
-            ));
-        };
-        // An archived thread is never resumed: it was released.
-        if crate::relay::codex::threads::contains_unarchived(&self.codex, &target.id) != Some(true)
-        {
-            return Some(InjectOutcome::Waiting(
-                crate::relay::codex::router::NOT_RUNNING.into(),
-            ));
-        }
-        // Proxy as a launch does: the live app-server's own binary, else the
-        // managed package, never an older terminal Codex that cannot reach
-        // the daemon a spawned thread runs on.
-        let Some(live) = processes::running_app_server_executable(self.table.as_ref(), self.uid)
-            .or_else(|| processes::running_executable(self.table.as_ref(), self.uid))
-        else {
-            return Some(InjectOutcome::Waiting(
-                "Codex's app-server is not running".into(),
-            ));
-        };
-        let executable = self.proxy_executable(&live);
-        let Ok(stream) =
-            self.runner
-                .proxy_in_home(&executable, &self.codex.home, &self.codex.sqlite_home)
-        else {
-            return Some(InjectOutcome::Waiting(
-                "Codex's app-server is unavailable".into(),
-            ));
-        };
-        Some(
-            match app_server::send_spawned(
-                stream,
-                (claim, self.turn_ended(&target.id, message.message_id)),
-                (message.text, message.message_id),
-                // As every Codex delivery: a peer-framed message is hidden
-                // when relay messages are (`show_relay_messages` off); the
-                // owner's plain text has no attribution and stays visible.
-                match crate::relay::codex::compact::enabled() {
-                    true => app_server::Hide::IfAble,
-                    false => app_server::Hide::Never,
-                },
-                START_TIMEOUT,
-            ) {
-                Ok(true) => InjectOutcome::Delivered,
-                Ok(false) => InjectOutcome::Waiting("Codex has not loaded its thread".into()),
-                Err(TurnError::Refused(reason)) => InjectOutcome::Retry(reason),
-                Err(TurnError::InDoubt(reason)) => InjectOutcome::InDoubt(reason),
-            },
-        )
+        let directory =
+            PathBuf::from(threads::read_unarchived(&self.codex, &target.id)?.directory?);
+        directory.is_absolute().then_some(directory)
+    }
+
+    fn deliver(&self, target: &Target, message: &Message) -> Option<InjectOutcome> {
+        self.deliver_guarded(target, message, None)
+    }
+    fn deliver_checked(
+        &self,
+        target: &Target,
+        message: &Message,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        self.deliver_guarded(target, message, Some(admit))
     }
 
     fn launch(&self, launch: &Launch, on_started: Started) -> Result<Launched, LaunchError> {
@@ -396,6 +358,7 @@ impl SpawnFacet for CodexAdapter {
                         )
                     }),
                     ended: Some(&|thread| self.turn_ended(thread, &launch.message_id)),
+                    fork: launch.fork.as_deref(),
                 },
             )
             .map_err(|error| {
@@ -507,3 +470,88 @@ impl CodexDaemon {
 
 #[cfg(test)]
 mod tests;
+
+impl CodexAdapter {
+    fn deliver_guarded(
+        &self,
+        target: &Target,
+        message: &Message,
+        admit: Option<&(dyn crate::relay::inject::NativeAdmission + Send + Sync)>,
+    ) -> Option<InjectOutcome> {
+        if !self.owns(target) {
+            return None;
+        }
+        // Fails closed: an unreadable rollout, or a turn this process is
+        // starting or still drives (which the rollout may not show yet), is
+        // a busy thread. The claim holds the thread until its connection
+        // closes, so no second turn can start meanwhile.
+        let claim = app_server::drive::claim(&target.id)
+            .filter(|_| crate::relay::codex::rollout::idle(&self.codex, &target.id));
+        let Some(claim) = claim else {
+            return Some(InjectOutcome::WaitingForTurn(
+                "Codex is finishing its current turn".into(),
+            ));
+        };
+        // An archived thread is never resumed: it was released.
+        if crate::relay::codex::threads::contains_unarchived(&self.codex, &target.id) != Some(true)
+        {
+            return Some(InjectOutcome::Waiting(
+                crate::relay::codex::router::NOT_RUNNING.into(),
+            ));
+        }
+        // Proxy as a launch does: the live app-server's own binary, else the
+        // managed package, never an older terminal Codex that cannot reach
+        // the daemon a spawned thread runs on.
+        let Some(live) = processes::running_app_server_executable(self.table.as_ref(), self.uid)
+            .or_else(|| processes::running_executable(self.table.as_ref(), self.uid))
+        else {
+            return Some(InjectOutcome::Waiting(
+                "Codex's app-server is not running".into(),
+            ));
+        };
+        let executable = self.proxy_executable(&live);
+        let Ok(stream) =
+            self.runner
+                .proxy_in_home(&executable, &self.codex.home, &self.codex.sqlite_home)
+        else {
+            return Some(InjectOutcome::Waiting(
+                "Codex's app-server is unavailable".into(),
+            ));
+        };
+        let denied = std::sync::Mutex::new(None);
+        let check = || {
+            if let Some(admit) = admit {
+                if let Err(outcome) = admit.check() {
+                    *denied.lock().unwrap() = Some(outcome);
+                    return Err(TurnError::Refused("Native admission deferred.".into()));
+                }
+            }
+            Ok(())
+        };
+        let result = app_server::send_spawned_checked(
+            stream,
+            (claim, self.turn_ended(&target.id, message.message_id)),
+            (message.text, message.message_id),
+            // As every Codex delivery: a peer-framed message is hidden
+            // when relay messages are (`show_relay_messages` off); native
+            // input (the owner's plain text, or a requester's or leader's
+            // text under the native-input header) stays visible.
+            match crate::relay::codex::compact::enabled() {
+                true => app_server::Hide::IfAble,
+                false => app_server::Hide::Never,
+            },
+            START_TIMEOUT,
+            message.codex_full_access_cwd,
+            Some(&check),
+        );
+        if let Some(outcome) = denied.into_inner().unwrap() {
+            return Some(outcome);
+        }
+        Some(match result {
+            Ok(true) => InjectOutcome::Delivered,
+            Ok(false) => InjectOutcome::Waiting("Codex has not loaded its thread".into()),
+            Err(TurnError::Refused(reason)) => InjectOutcome::Retry(reason),
+            Err(TurnError::InDoubt(reason)) => InjectOutcome::InDoubt(reason),
+        })
+    }
+}

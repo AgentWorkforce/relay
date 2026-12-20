@@ -1,0 +1,196 @@
+use super::{session_hook_socket, socket_response};
+use anyhow::Result;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::io::{BufReader, Read, Write};
+use std::time::Duration;
+
+const MAX_INPUT: u64 = 16 << 20;
+
+/// Antigravity lifecycle hook client (`antigravity-hook --event start|pre|post|stop`).
+/// Talks only to this user's session socket. On `stop` after normal turn
+/// completion (`NO_TOOL_CALL`), briefly waits for an incoming relay message.
+/// Later messages stay queued for the conversation's next hook invocation.
+pub fn antigravity_hook(development: bool, profile: Option<&str>, event: &str) -> Result<()> {
+    let Some(mut value) = input(std::io::stdin().lock(), event) else {
+        std::io::stdout().write_all(b"{}\n")?;
+        return Ok(());
+    };
+    let build =
+        crate::relay::outbound::Build::named(development, profile).map_err(anyhow::Error::msg)?;
+    let Some(socket) = session_hook_socket(None, &build) else {
+        std::io::stdout().write_all(b"{}\n")?;
+        return Ok(());
+    };
+    let wait = event == "stop" && value["terminationReason"].as_str() == Some("NO_TOOL_CALL");
+    let transcript = if wait {
+        value["transcriptPath"]
+            .as_str()
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute() && p.is_file())
+            .and_then(|p| std::fs::metadata(&p).ok().map(|m| (p, m.len())))
+    } else {
+        None
+    };
+    // Stop hooks are synchronous in Antigravity: a long poll leaves the chat
+    // showing "Working" after it has already answered. Keep a short idle
+    // window, while giving an in-flight poll enough time to return any
+    // message the core has already handed to this hook.
+    let until = std::time::Instant::now() + Duration::from_secs(if wait { 5 } else { 0 });
+    for poll in 0u64.. {
+        if poll > 0 && std::time::Instant::now() >= until {
+            break;
+        }
+        // The core logs a waiting stop hook's decision on its first poll only.
+        value["relayPoll"] = json!(poll);
+        let timeout = match event {
+            "start" => Duration::from_secs(18),
+            "stop" if wait => {
+                stop_poll_timeout(until.saturating_duration_since(std::time::Instant::now()))
+            }
+            "stop" => Duration::from_secs(5),
+            _ => Duration::from_secs(8),
+        };
+        // The server's blocking claim may resume after this socket poll has
+        // timed out. Leave a small response margin and fence the claim on the
+        // server while its journal lock is held.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis();
+        value["relayClaimDeadlineMs"] = json!(
+            now_ms
+                + timeout
+                    .saturating_sub(Duration::from_millis(500))
+                    .as_millis()
+        );
+        let body = serde_json::to_vec(&value)?;
+        let Ok((status, bytes)) =
+            socket_response(&socket, "POST", "/antigravity/hook", &body, timeout)
+        else {
+            break;
+        };
+        if status != 200 {
+            break;
+        }
+        let Some(mut answer) = parse_answer(&bytes) else {
+            break;
+        };
+        let wait_allowed = answer
+            .as_object_mut()
+            .and_then(|o| o.remove("relayWait"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if answer.as_object().is_some_and(|o| !o.is_empty()) {
+            let mut stdout = std::io::stdout();
+            stdout.write_all(serde_json::to_string(&answer)?.as_bytes())?;
+            stdout.write_all(b"\n")?;
+            stdout.flush()?;
+            return Ok(());
+        }
+        if !wait || !wait_allowed || std::time::Instant::now() >= until {
+            break;
+        }
+        if let Some((ref path, start_len)) = transcript {
+            if std::fs::metadata(path).is_ok_and(|m| m.len() != start_len) {
+                break;
+            }
+        }
+        std::thread::sleep(
+            Duration::from_millis(1000)
+                .min(until.saturating_duration_since(std::time::Instant::now())),
+        );
+    }
+    std::io::stdout().write_all(b"{}\n")?;
+    Ok(())
+}
+
+fn stop_poll_timeout(remaining: Duration) -> Duration {
+    remaining.max(Duration::from_secs(2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_poll_near_the_deadline_can_receive_an_in_flight_message() {
+        assert_eq!(
+            stop_poll_timeout(Duration::from_millis(1)),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            stop_poll_timeout(Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HookInput {
+    conversation_id: String,
+    cwd: Option<String>,
+    transcript_path: Option<String>,
+    workspace_paths: Option<Vec<String>>,
+    last_user_input: Option<String>,
+    termination_reason: Option<String>,
+    continuation_active: Option<bool>,
+    fully_idle: Option<bool>,
+}
+
+fn input<R: Read>(reader: R, event: &str) -> Option<Value> {
+    let hook: HookInput = serde_json::from_reader(BufReader::new(reader.take(MAX_INPUT))).ok()?;
+    let mut fields = serde_json::Map::new();
+    fields.insert("relayEvent".into(), json!(event));
+    fields.insert(
+        "conversationId".into(),
+        json!(hook.conversation_id.chars().take(128).collect::<String>()),
+    );
+    if let Some(cwd) = hook.cwd {
+        fields.insert(
+            "cwd".into(),
+            json!(cwd.chars().take(4096).collect::<String>()),
+        );
+    }
+    if let Some(transcript_path) = hook.transcript_path {
+        fields.insert(
+            "transcriptPath".into(),
+            json!(transcript_path.chars().take(4096).collect::<String>()),
+        );
+    }
+    if let Some(paths) = hook.workspace_paths {
+        let bounded: Vec<String> = paths
+            .into_iter()
+            .take(8)
+            .map(|p| p.chars().take(4096).collect())
+            .collect();
+        fields.insert("workspacePaths".into(), json!(bounded));
+    }
+    if let Some(text) = hook.last_user_input {
+        fields.insert(
+            "lastUserInput".into(),
+            json!(text.chars().take(128).collect::<String>()),
+        );
+    }
+    if let Some(reason) = hook.termination_reason {
+        fields.insert(
+            "terminationReason".into(),
+            json!(reason.chars().take(128).collect::<String>()),
+        );
+    }
+    if let Some(active) = hook.continuation_active {
+        fields.insert("continuationActive".into(), json!(active));
+    }
+    if let Some(idle) = hook.fully_idle {
+        fields.insert("fullyIdle".into(), json!(idle));
+    }
+    Some(Value::Object(fields))
+}
+
+fn parse_answer(bytes: &[u8]) -> Option<Value> {
+    let envelope: Value = serde_json::from_slice(bytes).ok()?;
+    if envelope.get("ok").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    envelope.get("data").cloned()
+}

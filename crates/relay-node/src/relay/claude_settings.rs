@@ -518,7 +518,12 @@ impl SettingsExtension for ClaudeSettings {
             ) else {
                 return Some(Err("Claude Code's folder is unknown.".into()));
             };
-            return Some(self.dirs.set_shared(path, shared, home));
+            let refusal =
+                crate::relay::settings_registry::agent_refusal(claude_dirs::CHOICE_SETTING);
+            return Some(
+                self.dirs
+                    .set_shared_as(path, shared, home, refusal.as_deref()),
+            );
         }
         if key == claude_dirs::CLOUD_SETTING {
             let Some(on) = value.as_bool() else {
@@ -537,7 +542,8 @@ impl SettingsExtension for ClaudeSettings {
                 )));
             };
             let home = crate::relay::paths::home().unwrap_or_default();
-            return Some(self.dirs.set_added(&folders, &home));
+            let refusal = crate::relay::settings_registry::agent_refusal(claude_dirs::SETTING);
+            return Some(self.dirs.set_added_as(&folders, &home, refusal.as_deref()));
         }
         if key == DEFAULT_SETTING {
             let Some(enabled) = value.as_bool() else {
@@ -572,6 +578,25 @@ impl SettingsExtension for ClaudeSettings {
 
     fn write_only(&self) -> &'static [&'static str] {
         &[DEFAULT_SETTING, claude_dirs::CHOICE_SETTING]
+    }
+
+    fn saved(&self) -> Map<String, Value> {
+        crate::relay::config_dirs::saved_state(
+            claude_dirs::SETTING,
+            claude_dirs::CHOICE_SETTING,
+            self.dirs.saved_folders(),
+        )
+    }
+
+    fn restore_saved(&self, saved: &Map<String, Value>) -> Result<(), String> {
+        match crate::relay::config_dirs::from_saved_state(
+            saved,
+            claude_dirs::SETTING,
+            claude_dirs::CHOICE_SETTING,
+        ) {
+            Some((added, folders)) => self.dirs.restore_folders(added, folders),
+            None => Ok(()),
+        }
     }
 }
 

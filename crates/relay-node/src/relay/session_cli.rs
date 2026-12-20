@@ -1,5 +1,5 @@
 //! The probe's self-limiting session-socket commands: `send`,
-//! `agents`, `whoami`, `read`, `fetch-attachment`,
+//! `agents`, `whoami`, `register`, `read`, `fetch-attachment`,
 //! `connect-send` and `subscribe-channel`.
 //!
 //! Codex's execpolicy rules match a command by its leading words only, so
@@ -39,21 +39,70 @@ pub enum SessionCommand {
         recipient: Recipient,
         reply_to: Option<String>,
         thread: Option<String>,
+        /// A delegate's structured owner approval (`--owner-approval`), a
+        /// JSON object passed through to Relaycast as given.
+        owner_approval: Option<String>,
+        /// The session's send token, as its reply command names it
+        /// (`--session-token`, `relay::session_tokens`).
+        session_token: Option<String>,
     },
     /// `agents`: `GET /agents`.
     Agents,
+    /// `end`: `POST /end`, with an exact owner approval reference.
+    End {
+        name: String,
+        approval_ref: String,
+    },
     /// `whoami`: `GET /whoami`.
     Whoami,
+    /// `webhook [--revoke]`: `POST` (or, with `revoke`, `DELETE`)
+    /// `/webhooks`, creating or deleting the calling session's own inbound
+    /// webhook. Not in [`ALLOWED_SUBCOMMANDS`]: its secret lets anyone who
+    /// holds it inject into the session, so a relayed message must not be
+    /// able to have a sandboxed session mint one without a person approving.
+    Webhook {
+        revoke: bool,
+    },
+    /// `register`: `POST /register`, identifying only the calling process.
+    Register {
+        name: Option<String>,
+        description: Option<String>,
+        mcp: Option<String>,
+    },
+    /// `relink`: repair the calling chat in its explicitly selected Cloud workspace.
+    /// This command is deliberately outside the unattended sandbox allowlist.
+    Relink {
+        workspace: String,
+    },
     /// `read <ref>`: `GET /messages?ref=<ref>`.
-    Read { message_ref: String },
+    Read {
+        message_ref: String,
+    },
+    SentDeliveries {
+        message_id: String,
+    },
     /// `fetch-attachment <file-id>`: `POST /attachments/fetch`.
-    FetchAttachment { file_id: String },
+    FetchAttachment {
+        file_id: String,
+    },
     /// `connect-send [--to <name>]`: `POST /connect/send`.
-    ConnectSend { to: Option<String> },
+    ConnectSend {
+        to: Option<String>,
+    },
     /// `subscribe-channel <channel> [--remove]`: `POST` (or, with
     /// `remove`, `DELETE`) `/channels/subscribe`, joining or leaving one
     /// channel as the calling session.
-    SubscribeChannel { channel: String, remove: bool },
+    SubscribeChannel {
+        channel: String,
+        remove: bool,
+    },
+    /// `subscribe-channel <channel> --create [--topic <text>]`: `POST
+    /// /channels`, creating the channel and joining it (an existing one is
+    /// joined) as the calling session.
+    CreateChannel {
+        channel: String,
+        topic: Option<String>,
+    },
 }
 
 /// The one request a [`SessionCommand`] makes.
@@ -73,10 +122,12 @@ impl SessionRequest {
 
 /// The subcommands Codex's sandbox rules allow (`SandboxRules`), each only
 /// on this core's own session socket.
-pub const ALLOWED_SUBCOMMANDS: [&str; 7] = [
+pub const ALLOWED_SUBCOMMANDS: [&str; 9] = [
     "send",
     "agents",
+    "end",
     "whoami",
+    "register",
     "read",
     "fetch-attachment",
     "connect-send",
@@ -85,6 +136,13 @@ pub const ALLOWED_SUBCOMMANDS: [&str; 7] = [
 
 /// The longest name, address, channel or id accepted.
 const MAX_FIELD: usize = 200;
+
+/// The longest `--owner-approval` accepted once percent-encoded, well
+/// inside the session socket's 64 KiB header limit.
+const MAX_ENCODED_OWNER_APPROVAL: usize = 48 * 1024;
+
+/// The longest channel topic accepted, in characters.
+const MAX_TOPIC: usize = 500;
 
 fn refuse(message: &str) -> anyhow::Error {
     SafeError(message.to_string()).into()
@@ -126,11 +184,18 @@ impl SessionCommand {
         match self {
             SessionCommand::Send { .. } => "send",
             SessionCommand::Agents => "agents",
+            SessionCommand::End { .. } => "end",
             SessionCommand::Whoami => "whoami",
+            SessionCommand::Relink { .. } => "relink",
+            SessionCommand::Webhook { .. } => "webhook",
+            SessionCommand::Register { .. } => "register",
             SessionCommand::Read { .. } => "read",
+            SessionCommand::SentDeliveries { .. } => "sent-deliveries",
             SessionCommand::FetchAttachment { .. } => "fetch-attachment",
             SessionCommand::ConnectSend { .. } => "connect-send",
-            SessionCommand::SubscribeChannel { .. } => "subscribe-channel",
+            SessionCommand::SubscribeChannel { .. } | SessionCommand::CreateChannel { .. } => {
+                "subscribe-channel"
+            }
         }
     }
 
@@ -151,15 +216,51 @@ impl SessionCommand {
                 recipient,
                 reply_to,
                 thread,
-            } => send_request(recipient, reply_to.as_deref(), thread.as_deref()),
+                owner_approval,
+                session_token,
+            } => send_request(
+                recipient,
+                reply_to.as_deref(),
+                thread.as_deref(),
+                owner_approval.as_deref(),
+                session_token.as_deref(),
+            ),
             SessionCommand::Agents => Ok(SessionRequest {
                 method: "GET",
                 path: "/agents".into(),
             }),
+            SessionCommand::End { .. } => {
+                self.typed_body()?;
+                Ok(SessionRequest {
+                    method: "POST",
+                    path: "/end".into(),
+                })
+            }
             SessionCommand::Whoami => Ok(SessionRequest {
                 method: "GET",
                 path: "/whoami".into(),
             }),
+            SessionCommand::Webhook { revoke } => Ok(SessionRequest {
+                method: if *revoke { "DELETE" } else { "POST" },
+                path: "/webhooks".into(),
+            }),
+            SessionCommand::Register { .. } => {
+                self.typed_body()?;
+                Ok(SessionRequest {
+                    method: "POST",
+                    path: "/register".into(),
+                })
+            }
+            SessionCommand::Relink { workspace } => {
+                let workspace = crate::relay::cloud_login::valid_workspace_id(workspace)
+                    .ok_or_else(|| {
+                        refuse("Use the intended Cloud workspace UUID for --workspace.")
+                    })?;
+                Ok(SessionRequest {
+                    method: "POST",
+                    path: format!("/relink?workspace={}", query_encode(&workspace)),
+                })
+            }
             SessionCommand::Read { message_ref } => {
                 if message_ref.len() != 12 || !message_ref.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Err(refuse(
@@ -169,6 +270,15 @@ impl SessionCommand {
                 Ok(SessionRequest {
                     method: "GET",
                     path: format!("/messages?ref={message_ref}"),
+                })
+            }
+            SessionCommand::SentDeliveries { message_id } => {
+                if !crate::relay::delivery::policy::is_plain_id(message_id) {
+                    return Err(refuse("Use a sent message ID."));
+                }
+                Ok(SessionRequest {
+                    method: "GET",
+                    path: format!("/messages?sent_message_id={message_id}"),
                 })
             }
             SessionCommand::FetchAttachment { file_id } => {
@@ -202,7 +312,77 @@ impl SessionCommand {
                     path: format!("/channels/subscribe?channel={}", query_encode(channel)),
                 })
             }
+            SessionCommand::CreateChannel { channel, topic } => {
+                if !valid_channel(channel) {
+                    return Err(refuse("Name one channel, with no spaces."));
+                }
+                let mut path = format!("/channels?channel={}", query_encode(channel));
+                if let Some(topic) = topic {
+                    let plain = !topic.trim().is_empty()
+                        && topic.chars().count() <= MAX_TOPIC
+                        && !topic.chars().any(char::is_control);
+                    if !plain {
+                        return Err(refuse(
+                            "--topic takes 1–500 characters, without control characters.",
+                        ));
+                    }
+                    path.push_str(&format!("&topic={}", query_encode(topic)));
+                }
+                Ok(SessionRequest {
+                    method: "POST",
+                    path,
+                })
+            }
         }
+    }
+
+    /// A body constructed solely from this command's typed fields. No
+    /// caller-supplied JSON, session id, target or process id is accepted:
+    /// the server identifies the session from the kernel peer PID and UID.
+    pub fn typed_body(&self) -> Result<Option<Vec<u8>>> {
+        if let SessionCommand::End { name, approval_ref } = self {
+            if crate::relay::spawn::wire::valid_name(Some(name)).as_deref() != Some(name.as_str())
+                || !crate::relay::delegation::is_approval_id(approval_ref)
+            {
+                return Err(refuse("Name one agent and a valid --approval-ref."));
+            }
+            return Ok(Some(serde_json::to_vec(&serde_json::json!({
+                "name": name,
+                "owner_approval": {"approval_ref": approval_ref}
+            }))?));
+        }
+        let SessionCommand::Register {
+            name,
+            description,
+            mcp,
+        } = self
+        else {
+            return Ok(None);
+        };
+        let mut fields = serde_json::Map::new();
+        if let Some(name) = name {
+            if crate::relay::agents::normalize_name(name).is_none() {
+                return Err(refuse(
+                    "Use 2–48 lowercase letters, digits and single dashes for --name.",
+                ));
+            }
+            fields.insert("name".into(), name.clone().into());
+        }
+        if let Some(description) = description {
+            if description.len() > 4096 || description.contains('\0') {
+                return Err(refuse(
+                    "--description takes at most 4096 bytes, without NUL characters.",
+                ));
+            }
+            fields.insert("description".into(), description.clone().into());
+        }
+        if let Some(mcp) = mcp {
+            if !crate::relay::hosted_mcp::valid_declaration(mcp) {
+                return Err(refuse("--mcp takes agent-relay-sessions or none."));
+            }
+            fields.insert("mcp".into(), mcp.clone().into());
+        }
+        Ok(Some(serde_json::to_vec(&fields)?))
     }
 
     /// The arguments after `--socket <socket>`, as this command is typed.
@@ -212,6 +392,8 @@ impl SessionCommand {
                 recipient,
                 reply_to,
                 thread,
+                owner_approval,
+                session_token,
             } => {
                 let mut parts = match recipient {
                     Recipient::To(name) => vec!["--to", name.as_str()],
@@ -224,10 +406,45 @@ impl SessionCommand {
                 if let Some(thread) = thread {
                     parts.extend(["--thread", thread.as_str()]);
                 }
+                if let Some(approval) = owner_approval {
+                    parts.extend(["--owner-approval", approval.as_str()]);
+                }
+                if let Some(token) = session_token {
+                    parts.extend(["--session-token", token.as_str()]);
+                }
                 parts
             }
             SessionCommand::Agents | SessionCommand::Whoami => Vec::new(),
+            SessionCommand::End { name, approval_ref } => {
+                vec![name.as_str(), "--approval-ref", approval_ref.as_str()]
+            }
+            SessionCommand::Relink { workspace } => vec!["--workspace", workspace.as_str()],
+            SessionCommand::Webhook { revoke } => {
+                if *revoke {
+                    vec!["--revoke"]
+                } else {
+                    Vec::new()
+                }
+            }
+            SessionCommand::Register {
+                name,
+                description,
+                mcp,
+            } => {
+                let mut parts = Vec::new();
+                if let Some(name) = name {
+                    parts.extend(["--name", name.as_str()]);
+                }
+                if let Some(description) = description {
+                    parts.extend(["--description", description.as_str()]);
+                }
+                if let Some(mcp) = mcp {
+                    parts.extend(["--mcp", mcp.as_str()]);
+                }
+                parts
+            }
             SessionCommand::Read { message_ref } => vec![message_ref.as_str()],
+            SessionCommand::SentDeliveries { message_id } => vec![message_id.as_str()],
             SessionCommand::FetchAttachment { file_id } => vec![file_id.as_str()],
             SessionCommand::ConnectSend { to } => match to {
                 Some(name) => vec!["--to", name.as_str()],
@@ -237,6 +454,13 @@ impl SessionCommand {
                 let mut parts = vec![channel.as_str()];
                 if *remove {
                     parts.push("--remove");
+                }
+                parts
+            }
+            SessionCommand::CreateChannel { channel, topic } => {
+                let mut parts = vec![channel.as_str(), "--create"];
+                if let Some(topic) = topic {
+                    parts.extend(["--topic", topic.as_str()]);
                 }
                 parts
             }
@@ -280,6 +504,8 @@ fn send_request(
     recipient: &Recipient,
     reply_to: Option<&str>,
     thread: Option<&str>,
+    owner_approval: Option<&str>,
+    session_token: Option<&str>,
 ) -> Result<SessionRequest> {
     let mut query = match recipient {
         Recipient::To(name) if valid_name(name) => format!("to={}", query_encode(name)),
@@ -318,6 +544,33 @@ fn send_request(
         }
         query.push_str(&format!("&thread_id={}", query_encode(thread)));
     }
+    if let Some(approval) = owner_approval {
+        if reply_to.is_some() || thread.is_some() {
+            return Err(refuse(
+                "--owner-approval goes on a direct message or channel post, not a reply.",
+            ));
+        }
+        crate::relay::delegation::owner_approval_json(approval)
+            .map_err(|reason| refuse(&reason))?;
+        // Sent exactly as given: the core and Relaycast never alter it. It
+        // rides in the request line, so its encoded form must fit the
+        // socket's header limit with room to spare.
+        let encoded = query_encode(approval);
+        if encoded.len() > MAX_ENCODED_OWNER_APPROVAL {
+            return Err(refuse(
+                "--owner-approval is too large once encoded; send it compact (no extra whitespace).",
+            ));
+        }
+        query.push_str(&format!("&owner_approval={encoded}"));
+    }
+    if let Some(token) = session_token {
+        if !crate::relay::session_tokens::well_formed(token) {
+            return Err(refuse(
+                "--session-token takes the token your reply command names.",
+            ));
+        }
+        query.push_str(&format!("&{}={token}", crate::relay::session_tokens::QUERY));
+    }
     Ok(SessionRequest {
         method: "POST",
         path: format!("/send?{query}"),
@@ -340,7 +593,7 @@ pub fn run(socket: &Path, command: &SessionCommand, body: Option<&str>) -> Resul
             std::io::stdin().read_to_end(&mut body)?;
             body
         }
-        None => Vec::new(),
+        None => command.typed_body()?.unwrap_or_default(),
     };
     let timeout = match command {
         SessionCommand::FetchAttachment { .. } => {
@@ -355,12 +608,125 @@ pub fn run(socket: &Path, command: &SessionCommand, body: Option<&str>) -> Resul
 mod tests {
     use super::*;
 
+    #[test]
+    fn send_carries_a_well_formed_session_token_only() {
+        let token = "ab".repeat(32);
+        let with = |value: &str| SessionCommand::Send {
+            recipient: Recipient::To("alice".into()),
+            reply_to: Some("m1".into()),
+            thread: None,
+            owner_approval: None,
+            session_token: Some(value.to_string()),
+        };
+        assert_eq!(
+            with(&token).request().unwrap().path,
+            format!("/send?to=alice&reply_to=m1&session_token={token}")
+        );
+        let line = with(&token)
+            .command_line(Path::new("/probe"), Path::new("/run/relay.sock"), None)
+            .unwrap();
+        assert!(line.contains(&format!("--session-token {token}")), "{line}");
+        for bad in ["", "short", "AB", "x&to=bob"] {
+            assert!(with(bad).request().is_err(), "{bad:?}");
+        }
+    }
+
     fn send(recipient: Recipient) -> SessionCommand {
         SessionCommand::Send {
             recipient,
             reply_to: None,
             thread: None,
+            owner_approval: None,
+            session_token: None,
         }
+    }
+
+    #[test]
+    fn relink_targets_one_workspace_and_requires_normal_command_permissions() {
+        let workspace = "c6f63f49-89fa-4364-8345-5abb6811f006";
+        let relink = SessionCommand::Relink {
+            workspace: workspace.into(),
+        };
+        assert_eq!(
+            relink.request().unwrap(),
+            SessionRequest {
+                method: "POST",
+                path: format!("/relink?workspace={workspace}"),
+            }
+        );
+        assert!(!ALLOWED_SUBCOMMANDS.contains(&relink.name()));
+        assert!(SessionCommand::Relink {
+            workspace: "/register".into()
+        }
+        .request()
+        .is_err());
+    }
+
+    #[test]
+    fn registration_builds_only_typed_json_and_escapes_description() {
+        let description = "Review \"release\"\nwith --path /settings and {\"target\":\"other\"}";
+        let command = SessionCommand::Register {
+            name: Some("Review-Bot".into()),
+            description: Some(description.into()),
+            mcp: Some("none".into()),
+        };
+        assert_eq!(
+            command.request().unwrap(),
+            SessionRequest {
+                method: "POST",
+                path: "/register".into()
+            }
+        );
+        assert!(
+            !command.sends_body(),
+            "registration never reads arbitrary JSON from stdin"
+        );
+        let body: serde_json::Value =
+            serde_json::from_slice(&command.typed_body().unwrap().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"name":"Review-Bot", "description":description, "mcp":"none"})
+        );
+        let empty = SessionCommand::Register {
+            name: None,
+            description: None,
+            mcp: None,
+        };
+        assert_eq!(empty.typed_body().unwrap().unwrap(), b"{}");
+        assert!(run(
+            Path::new("/does-not-exist"),
+            &command,
+            Some("{\"target\":\"other\"}")
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("no --body"));
+    }
+
+    #[test]
+    fn registration_refuses_invalid_fields_before_socket_access() {
+        for name in ["", "a", "bad name", "a--b", "../register", "x&target=other"] {
+            let command = SessionCommand::Register {
+                name: Some(name.into()),
+                description: None,
+                mcp: None,
+            };
+            assert!(command.request().is_err(), "{name:?}");
+        }
+        for description in ["x".repeat(4097), "a\0b".into()] {
+            let command = SessionCommand::Register {
+                name: None,
+                description: Some(description),
+                mcp: None,
+            };
+            assert!(command.request().is_err());
+        }
+        let command = SessionCommand::Register {
+            name: None,
+            description: None,
+            mcp: Some("other-server".into()),
+        };
+        assert!(command.request().is_err());
     }
 
     #[test]
@@ -392,6 +758,8 @@ mod tests {
                     recipient: Recipient::To("alice".into()),
                     reply_to: Some("m1".into()),
                     thread: None,
+                    owner_approval: None,
+                    session_token: None,
                 },
                 "POST",
                 "/send?to=alice&reply_to=m1",
@@ -401,12 +769,41 @@ mod tests {
                     recipient: Recipient::Channel("#swarm".into()),
                     reply_to: None,
                     thread: Some("123".into()),
+                    owner_approval: None,
+                    session_token: None,
                 },
                 "POST",
                 "/send?channel=%23swarm&thread_id=123",
             ),
             (SessionCommand::Agents, "GET", "/agents"),
+            (
+                SessionCommand::End {
+                    name: "other-agent".into(),
+                    approval_ref: "apv_7Q2abcdEF".into(),
+                },
+                "POST",
+                "/end",
+            ),
             (SessionCommand::Whoami, "GET", "/whoami"),
+            (
+                SessionCommand::Webhook { revoke: false },
+                "POST",
+                "/webhooks",
+            ),
+            (
+                SessionCommand::Webhook { revoke: true },
+                "DELETE",
+                "/webhooks",
+            ),
+            (
+                SessionCommand::Register {
+                    name: None,
+                    description: None,
+                    mcp: None,
+                },
+                "POST",
+                "/register",
+            ),
             (
                 SessionCommand::Read {
                     message_ref: "0123456789ab".into(),
@@ -443,6 +840,22 @@ mod tests {
                 "/channels/subscribe?channel=swarm",
             ),
             (
+                SessionCommand::CreateChannel {
+                    channel: "#swarm".into(),
+                    topic: None,
+                },
+                "POST",
+                "/channels?channel=%23swarm",
+            ),
+            (
+                SessionCommand::CreateChannel {
+                    channel: "swarm".into(),
+                    topic: Some("Release work & more".into()),
+                },
+                "POST",
+                "/channels?channel=swarm&topic=Release%20work%20%26%20more",
+            ),
+            (
                 SessionCommand::ConnectSend {
                     to: Some("host".into()),
                 },
@@ -454,6 +867,44 @@ mod tests {
             let request = command.request().unwrap();
             assert_eq!((request.method, request.path.as_str()), (method, path));
         }
+    }
+
+    #[test]
+    fn end_only_sends_a_name_and_approval_reference() {
+        let command = SessionCommand::End {
+            name: "other-agent".into(),
+            approval_ref: "apv_7Q2abcdEF".into(),
+        };
+        assert_eq!(
+            command.typed_body().unwrap().unwrap(),
+            br#"{"name":"other-agent","owner_approval":{"approval_ref":"apv_7Q2abcdEF"}}"#
+        );
+        let spawned_name = SessionCommand::End {
+            name: "review_worker".into(),
+            approval_ref: "apv_7Q2abcdEF".into(),
+        };
+        assert_eq!(spawned_name.request().unwrap().path, "/end");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &spawned_name.typed_body().unwrap().unwrap()
+            )
+            .unwrap()["name"],
+            "review_worker"
+        );
+        for name in ["", "@other-agent", "other agent", "../other"] {
+            assert!(SessionCommand::End {
+                name: name.into(),
+                approval_ref: "apv_7Q2abcdEF".into()
+            }
+            .request()
+            .is_err());
+        }
+        assert!(SessionCommand::End {
+            name: "other-agent".into(),
+            approval_ref: "apv_bad".into()
+        }
+        .request()
+        .is_err());
     }
 
     // No value can add a query parameter, change the route or reach
@@ -507,12 +958,16 @@ mod tests {
                 recipient: Recipient::To("alice".into()),
                 reply_to: Some(bad.into()),
                 thread: None,
+                owner_approval: None,
+                session_token: None,
             };
             assert!(reply.request().is_err(), "reply_to {bad:?}");
             let thread = SessionCommand::Send {
                 recipient: Recipient::Channel("swarm".into()),
                 reply_to: None,
                 thread: Some(bad.into()),
+                owner_approval: None,
+                session_token: None,
             };
             assert!(thread.request().is_err(), "thread {bad:?}");
             let fetch = SessionCommand::FetchAttachment {
@@ -526,12 +981,16 @@ mod tests {
             recipient: Recipient::Channel("swarm".into()),
             reply_to: Some("m1".into()),
             thread: None,
+            owner_approval: None,
+            session_token: None,
         };
         assert!(channel_reply.request().is_err());
         let dm_thread = SessionCommand::Send {
             recipient: Recipient::To("alice".into()),
             reply_to: None,
             thread: Some("1".into()),
+            owner_approval: None,
+            session_token: None,
         };
         assert!(dm_thread.request().is_err());
         for bad in [
@@ -554,6 +1013,8 @@ mod tests {
             recipient: Recipient::To("alice".into()),
             reply_to: Some("m1".into()),
             thread: None,
+            owner_approval: None,
+            session_token: None,
         }
         .command_line(
             Path::new("/opt/relay/probe"),
@@ -583,5 +1044,86 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("--to takes"));
+    }
+}
+
+#[cfg(test)]
+mod owner_approval_tests {
+    use super::*;
+
+    fn send(recipient: Recipient, approval: &str) -> SessionCommand {
+        SessionCommand::Send {
+            recipient,
+            reply_to: None,
+            thread: None,
+            owner_approval: Some(approval.into()),
+            session_token: None,
+        }
+    }
+
+    #[test]
+    fn send_passes_an_owner_approval_through_as_given() {
+        let approval = r#"{"v":1,"owner_id":"hum_owner","actions":[{"class":"merge","target":"acme/api#12"}]}"#;
+        let request = send(Recipient::To("alice".into()), approval)
+            .request()
+            .unwrap();
+        assert_eq!(request.route(), "/send");
+        let query = request.path.split_once('?').unwrap().1;
+        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
+            .into_owned()
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("to".into(), "alice".into()),
+                ("owner_approval".into(), approval.into())
+            ]
+        );
+        let channel = send(Recipient::Channel("screens".into()), approval)
+            .request()
+            .unwrap();
+        assert!(channel
+            .path
+            .starts_with("/send?channel=screens&owner_approval="));
+        assert_eq!(
+            send(Recipient::To("alice".into()), approval).arguments(),
+            vec!["--to", "alice", "--owner-approval", approval]
+        );
+    }
+
+    #[test]
+    fn send_refuses_an_owner_approval_that_is_not_an_object_or_on_a_reply() {
+        for bad in ["not json", "[1]", "\"text\"", ""] {
+            assert!(
+                send(Recipient::To("alice".into()), bad).request().is_err(),
+                "{bad}"
+            );
+        }
+        let large = format!(r#"{{"quote":"{}"}}"#, "q".repeat(50 * 1024));
+        assert!(send(Recipient::To("alice".into()), &large)
+            .request()
+            .is_err());
+        // Under 32 KiB, but whitespace that encodes past the header limit.
+        let padded = format!("{{{}\"v\":1}}", " ".repeat(20 * 1024));
+        assert!(padded.len() < 32 * 1024);
+        assert!(send(Recipient::To("alice".into()), &padded)
+            .request()
+            .is_err());
+        let reply = SessionCommand::Send {
+            recipient: Recipient::To("alice".into()),
+            reply_to: Some("m_1".into()),
+            thread: None,
+            owner_approval: Some("{}".into()),
+            session_token: None,
+        };
+        assert!(reply.request().is_err());
+        let thread = SessionCommand::Send {
+            recipient: Recipient::Channel("screens".into()),
+            reply_to: None,
+            thread: Some("m_1".into()),
+            owner_approval: Some("{}".into()),
+            session_token: None,
+        };
+        assert!(thread.request().is_err());
     }
 }

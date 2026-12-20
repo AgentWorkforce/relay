@@ -20,17 +20,22 @@
 //!
 //! Each `spawn:<harness>` capability carries `metadata.configured` (what the
 //! person or an agent set: billing, full access, maximum agents,
-//! repositories, whether teammates may spawn here; and what the node is:
-//! `node_kind` `desktop` on `machine`) and `metadata.live` (measured for this frame: places and
-//! resources, stamped `observed_at`). `release` carries the agents it can
-//! release with their lifecycle, and the places reclaimed from agents that
-//! ended unreleased. Relaycast's heartbeat and inventory frames are strict,
-//! so capability metadata is the one place for these.
+//! repositories, whether teammates may spawn here; privacy-gated recent
+//! folders; and what the node is: `node_kind` `desktop` on `machine`) and
+//! `metadata.live` (measured for this frame: places and resources, stamped
+//! `observed_at`, and the harness's subscription usage when the host
+//! measured it, `usage`). `release` carries the agents it can release with their
+//! lifecycle, and the places reclaimed from agents that ended unreleased.
+//! Relaycast's heartbeat and inventory frames are strict, so capability
+//! metadata is the one place for these.
 
 use super::lifecycle::WorkCounts;
 use super::resources::Resources;
 use crate::relay::state::{ProcessEvidence, SpawnSlots, UnfinishedWork, WorkEvidence};
+use crate::relay::workspace::Secret;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 mod action;
@@ -39,9 +44,28 @@ pub use action::*;
 /// The capacity this node offers. A bare `spawn` must never be advertised:
 /// Relaycast would pin every spawn in the workspace to this node.
 pub const RELEASE: &str = "release";
+/// Spawns here accept `fork_from` for the harnesses its metadata lists.
+pub const FORK_CAPABILITY: &str = "relay:spawn-fork:v1";
+/// This node parses and enforces per-spawn `approval_profile` values.
+/// Older nodes ignore that input, so callers must find this marker before
+/// sending an explicit policy. The marker grants no approval authority.
+pub const APPROVAL_PROFILE_CAPABILITY: &str = "relay:spawn-approval-profile:v1";
+/// This node resolves an omitted `approval_profile` itself
+/// (`ApprovalProfile::resolve`): `full_access` where its owner has full access
+/// on for the harness (`metadata.configured.full_access`), else `requester`,
+/// with approvable prompts sent to the spawning agent and not to the machine
+/// owner. Its spawn answers carry `approval_profile`,
+/// `approval_profile_source` and, without full access, `prompts_to`. Callers
+/// describe an omitted profile only for nodes that advertise this; older
+/// nodes keep their earlier default. It grants no approval authority.
+pub const APPROVAL_DEFAULT_CAPABILITY: &str = "relay:spawn-approval-default:v1";
 /// What kind of node this is, in each `spawn:<harness>` capability's
 /// `metadata.configured.node_kind`: a person's desktop.
 pub const NODE_KIND: &str = "desktop";
+
+/// The most working folders a node publishes after the person opts into
+/// teammate spawning. A bounded list keeps capability heartbeats small.
+pub const MAX_RECENT_FOLDERS: usize = 10;
 
 /// Relaycast's frame version.
 pub const WIRE_VERSION: u64 = 1;
@@ -49,6 +73,123 @@ pub const WIRE_VERSION: u64 = 1;
 /// A harness a spawn node offers, by the id Relaycast routes it by
 /// (`spawn:<id>`): one of the harnesses this core knows (`relay::harness`).
 pub use crate::relay::harness::HarnessId;
+
+/// How one spawn handles harness permission prompts. An absent profile is
+/// resolved by the node when it spawns (`ApprovalProfile::resolve`):
+/// `full_access` where the machine owner has full access on for the
+/// harness, otherwise `requester`, so an agent spawned by another agent
+/// never sends per-command prompts to the machine owner by default. A
+/// profile limits only the spawning agent: with **Approvals from workspace
+/// leaders** (`spawn_leader_approvals`) on, listed workspace leaders may
+/// approve or deny the session's approvable requests whatever the profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalProfile {
+    /// Keep prompts with the signed-in machine owner: the spawning agent may
+    /// not answer them. With `spawn_leader_approvals` on, the session's
+    /// approve/deny requests also go to the workspace leaders, who may
+    /// approve or deny them; choices, forms, input and local verification
+    /// stay with the owner.
+    Interactive,
+    /// Also let the immutable agent that requested the spawn answer over its
+    /// authenticated Relay DM.
+    Requester,
+    /// Launch without prompts, but only when the machine owner already
+    /// enabled full access for this harness.
+    FullAccess,
+}
+
+impl ApprovalProfile {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "interactive" => Some(Self::Interactive),
+            "requester" => Some(Self::Requester),
+            "full_access" => Some(Self::FullAccess),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Interactive => "interactive",
+            Self::Requester => "requester",
+            Self::FullAccess => "full_access",
+        }
+    }
+
+    /// The profile a spawn runs under: the one it asked for, else
+    /// `full_access` when the machine owner has full access on for its
+    /// harness (`full_access`), else `requester`. An omitted profile never
+    /// resolves to `interactive`: prompts of a spawned agent go to the agent
+    /// that spawned it, not to the machine owner, unless the owner asks for
+    /// them (`interactive`, or approvals from the spawning agent turned off).
+    pub fn resolve(requested: Option<Self>, full_access: bool) -> Self {
+        requested.unwrap_or(if full_access {
+            Self::FullAccess
+        } else {
+            Self::Requester
+        })
+    }
+}
+
+/// Adds to a spawn's answer the approval profile it runs under (`effective`)
+/// and whether the caller asked for it (`requested`) or the node chose it,
+/// and, when the node chose one without full access, says so with what
+/// turns it on: the spawned agent will ask the agent that spawned it before
+/// acting where its harness would ask.
+pub fn with_approval_profile(
+    mut output: Value,
+    harness: Option<HarnessId>,
+    requested: Option<ApprovalProfile>,
+    effective: ApprovalProfile,
+    spawner_answers: bool,
+) -> Value {
+    output["approval_profile"] = json!(effective.name());
+    output["approval_profile_source"] = json!(if requested.is_some() {
+        "requested"
+    } else {
+        "node_default"
+    });
+    // Where the agent's approvable prompts go without full access: the
+    // machine owner for `interactive`; else, for the harnesses that send them
+    // over Relay (Codex, Claude), the spawning agent while it may answer them
+    // here (`spawner_answers`: approvals from it on, and an account), or the
+    // machine owner; the other harnesses refuse, or cannot be asked, what
+    // would ask.
+    let routed = harness.is_some_and(|harness| {
+        harness == crate::relay::harness::codex::ID || harness == crate::relay::harness::claude::ID
+    });
+    if effective != ApprovalProfile::FullAccess {
+        output["prompts_to"] = json!(match effective {
+            ApprovalProfile::Interactive => "machine_owner",
+            _ if routed && spawner_answers => "spawning_agent",
+            _ if routed => "machine_owner",
+            _ => "refused",
+        });
+    }
+    if let Some(harness) =
+        harness.filter(|_| requested.is_none() && effective != ApprovalProfile::FullAccess)
+    {
+        let label = harness.label();
+        let full_access_offered = harness.descriptor().full_access.is_some();
+        let without = if routed && spawner_answers {
+            "this agent's permission prompts go to the agent that spawned it, unless the machine owner turns approvals from spawning agents off"
+        } else if routed {
+            "this agent's permission prompts go to the machine owner, as spawning agents cannot answer them here (approvals from them are off, or no account is signed in)"
+        } else {
+            "actions this agent's harness would ask about are refused or cannot be answered remotely"
+        };
+        output["full_access_available"] = json!(false);
+        output["full_access_note"] = json!(if full_access_offered {
+            format!(
+                "Full access was off for {label} on this computer when this agent was spawned, so {without}. The machine owner can turn on \"{label}: full access\" once in Agent Relay Desktop settings (Spawning) to run later spawned {label} agents without prompts."
+            )
+        } else {
+            format!("{label} has no full access mode on this computer, so {without}.")
+        });
+    }
+    output
+}
 
 /// `POST /v1/nodes`: enrolls (or re-enrolls) this computer's spawn node.
 /// No `machine_id`: Relaycast could match it to a broker node this computer
@@ -102,7 +243,8 @@ pub struct HarnessConfigured {
     pub full_access: bool,
 }
 
-/// What the person or an agent set: stable between edits.
+/// What this node offers in every spawn capability. Most fields are stable
+/// between edits; recent folder suggestions change as spawns are saved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Configured {
     pub max_agents: u32,
@@ -113,6 +255,10 @@ pub struct Configured {
     pub teammates: bool,
     /// Owner/name keys of the repositories this computer offers to work in.
     pub repositories: Vec<String>,
+    /// Newest-first absolute working folders used by saved spawns. `None`
+    /// means the person has not opted into publishing paths to teammates;
+    /// `Some(empty)` means they opted in but no saved spawn has a folder.
+    pub recent_folders: Option<Vec<String>>,
     /// The harnesses offered, in order.
     pub harnesses: Vec<HarnessConfigured>,
 }
@@ -147,6 +293,10 @@ pub struct Live {
     pub resources: Resources,
     pub agents: Vec<LiveAgent>,
     pub reclaimed: Vec<Reclaimed>,
+    /// Each offered harness's subscription usage, already in its bounded
+    /// wire form (`usage::HarnessUsage::to_json`), by harness id. A harness
+    /// missing here advertises no `usage`.
+    pub usage: BTreeMap<&'static str, Value>,
 }
 
 /// Everything the node says about itself in one frame.
@@ -162,7 +312,7 @@ fn evidence(state: &impl serde::Serialize, at: &Option<String>) -> Value {
 
 impl Advertisement {
     fn configured_for(&self, harness: &HarnessConfigured) -> Value {
-        json!({
+        let mut configured = json!({
             "harness": harness.harness.name(),
             "billing": harness.billing.name(),
             "full_access": harness.full_access,
@@ -171,12 +321,16 @@ impl Advertisement {
             "node_kind": NODE_KIND,
             "machine": self.configured.machine,
             "teammates": self.configured.teammates,
-        })
+        });
+        if let Some(folders) = &self.configured.recent_folders {
+            configured["recent_folders"] = json!(folders);
+        }
+        configured
     }
 
-    fn live_node(&self) -> Value {
+    fn live_node(&self, harness: HarnessId) -> Value {
         let (slots, work) = (&self.live.slots, &self.live.work);
-        json!({
+        let mut live = json!({
             "observed_at": self.live.observed_at,
             "slots": {
                 "max": slots.max,
@@ -189,7 +343,11 @@ impl Advertisement {
                 "unknown": work.unknown,
             },
             "resources": self.live.resources.to_json(),
-        })
+        });
+        if let Some(usage) = self.live.usage.get(harness.name()) {
+            live["usage"] = usage.clone();
+        }
+        live
     }
 
     fn live_agents(&self) -> Value {
@@ -226,7 +384,7 @@ impl Advertisement {
                     "kind": "capacity",
                     "metadata": {
                         "configured": self.configured_for(harness),
-                        "live": self.live_node(),
+                        "live": self.live_node(harness.harness),
                     },
                 })
             })
@@ -237,8 +395,34 @@ impl Advertisement {
                     "metadata": {"live": self.live_agents()},
                 }),
                 json!({"name": ERROR_DETAILS_CAPABILITY, "kind": ERROR_DETAILS_KIND}),
+                json!({"name": APPROVAL_PROFILE_CAPABILITY, "kind": "capacity"}),
+                json!({"name": APPROVAL_DEFAULT_CAPABILITY, "kind": "capacity"}),
             ])
+            .chain(self.fork_capability())
             .collect()
+    }
+
+    /// `relay:spawn-fork:v1` with the offered harnesses that can start as a
+    /// copy of a session, and the `machine` its agents' `host` metadata
+    /// names, so a requester finds the node holding an agent. An older node
+    /// never lists it and ignores `fork_from`, so a requester must find it
+    /// before asking for a fork.
+    fn fork_capability(&self) -> Option<Value> {
+        let harnesses: Vec<&str> = self
+            .configured
+            .harnesses
+            .iter()
+            .map(|harness| harness.harness)
+            .filter(|harness| crate::relay::spawn::fork::supported(*harness))
+            .map(HarnessId::name)
+            .collect();
+        (!harnesses.is_empty()).then(|| {
+            json!({
+                "name": FORK_CAPABILITY,
+                "kind": "capacity",
+                "metadata": {"harnesses": harnesses, "machine": self.configured.machine},
+            })
+        })
     }
 
     /// Slot utilization is unknown without a finite cap, never fabricated as zero.
@@ -492,9 +676,34 @@ pub struct SpawnRequest {
     pub harness: HarnessId,
     pub name: String,
     pub task: String,
-    /// Absolute; `None` for the person's home folder.
+    /// Absolute; `None` for the person's home folder, or for a fork, the
+    /// folder of the session it copies.
     pub directory: Option<PathBuf>,
+    /// The agent on this computer whose session the new agent starts as a
+    /// copy of (`fork_from`), continuing its conversation.
+    pub fork_from: Option<String>,
+    /// Per-spawn approval policy. `None` lets the node choose
+    /// (`ApprovalProfile::resolve`): full access where the machine owner has
+    /// it on for the harness, otherwise `requester`. It limits only
+    /// the spawning agent: with `spawn_leader_approvals` on, workspace
+    /// leaders may approve or deny under any profile, `interactive`
+    /// included.
+    pub approval_profile: Option<ApprovalProfile>,
+    /// The one-time `sh_lt_` credential Control added for this launch on a
+    /// gate-only install (`input.launch_credential`), for the agent's
+    /// relaygate registration. Read once from the frame, taken out of the
+    /// request when the spawn is answered, and presented by the node to
+    /// relaygate once, inside the launch and before the harness starts
+    /// (`Core::register_launch_at_gate`); dropped as soon as that returns.
+    /// Never handed to the agent's process and never kept anywhere else:
+    /// not in the intent, the ledger or any file, and never logged (its
+    /// `Debug` shows only the prefix). `None` when Control sent none: a
+    /// spawn exactly as before.
+    pub launch_credential: Option<Secret>,
 }
+
+/// What a launch credential starts with.
+pub const LAUNCH_CREDENTIAL_PREFIX: &str = "sh_lt_";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseRequest {
@@ -559,17 +768,60 @@ pub fn invoke(frame: &Value) -> Option<Result<Invoke, (String, String)>> {
         Some(path) if Path::new(path).is_absolute() => Some(PathBuf::from(path)),
         Some(_) => return fail("spawn_invalid_input: worker_cwd must be an absolute path"),
     };
+    // A value that is present but not a name is refused, not read as a plain
+    // spawn: that would start an empty agent the caller believes is a fork.
+    let fork_from = match &input["fork_from"] {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(source) if source.is_empty() => None,
+        serde_json::Value::String(source) => match valid_name(Some(source)) {
+            Some(source) if source != name => Some(source),
+            _ => return fail("spawn_invalid_input: fork_from must name another agent"),
+        },
+        _ => return fail("spawn_invalid_input: fork_from must name another agent"),
+    };
+    let approval_profile = match &input["approval_profile"] {
+        Value::Null => None,
+        Value::String(profile) => match ApprovalProfile::from_name(profile) {
+            Some(profile) => Some(profile),
+            None => {
+                return fail(
+                    "spawn_invalid_input: approval_profile must be interactive, requester or full_access",
+                )
+            }
+        },
+        _ => {
+            return fail(
+                "spawn_invalid_input: approval_profile must be interactive, requester or full_access",
+            )
+        }
+    };
+    // Absent is a spawn as before. A value that is not a launch credential
+    // is refused rather than handed to the agent or dropped: the agent
+    // could not register at the gate with it.
+    let launch_credential = match &input["launch_credential"] {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(credential)
+            if credential.len() > LAUNCH_CREDENTIAL_PREFIX.len()
+                && credential.starts_with(LAUNCH_CREDENTIAL_PREFIX) =>
+        {
+            Some(Secret::new(credential.clone()))
+        }
+        _ => return fail("spawn_invalid_input: launch_credential is not a launch credential"),
+    };
     Some(Ok(Invoke::Spawn(SpawnRequest {
         invocation_id,
         harness,
         name,
         task,
         directory,
+        fork_from,
+        approval_profile,
+        launch_credential,
     })))
 }
 
 /// Cloud's own rule for a spawned agent's name.
-fn valid_name(name: Option<&str>) -> Option<String> {
+pub(crate) fn valid_name(name: Option<&str>) -> Option<String> {
     let name = name?;
     let bytes = name.as_bytes();
     let valid = (1..=64).contains(&bytes.len())
@@ -607,8 +859,9 @@ mod tests {
             configured: Configured {
                 max_agents: 8,
                 machine: "Test-Mac-Mini".into(),
-                teammates: false,
+                teammates: true,
                 repositories: vec!["AgentWorkforce/relay-desktop".into()],
+                recent_folders: Some(vec!["/Users/me/src/relay-desktop".into()]),
                 harnesses: harnesses
                     .iter()
                     .map(|harness| HarnessConfigured {
@@ -658,7 +911,34 @@ mod tests {
                         pending_deliveries: Some(2),
                     },
                 }],
+                usage: BTreeMap::new(),
             },
+        }
+    }
+
+    #[test]
+    fn each_harness_carries_only_its_own_subscription_usage() {
+        let mut advertisement = advertisement(&harness::ids(), 0);
+        let usage = json!({"source": "claude-oauth-usage", "used_percent": 100.0,
+            "exhausted": true, "limited_until": "2026-12-02T02:00:00Z", "windows": []});
+        advertisement.live.usage.insert("claude", usage.clone());
+        for frame in [
+            identity().register("node_register_1", &advertisement),
+            identity().heartbeat(&advertisement),
+        ] {
+            let live = |name: &str| {
+                frame["capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|c| c["name"] == name)
+                    .unwrap()["metadata"]["live"]
+                    .clone()
+            };
+            assert_eq!(live("spawn:claude")["usage"], usage);
+            assert_eq!(live("spawn:claude")["slots"]["max"], 8);
+            assert!(live("spawn:codex").get("usage").is_none());
+            assert!(live("release").get("usage").is_none());
         }
     }
 
@@ -682,8 +962,13 @@ mod tests {
                 "spawn:grok",
                 "spawn:muse",
                 "spawn:devin",
+                "spawn:droid",
+                "spawn:agy",
                 "release",
-                "relay:spawn-error-details-v1"
+                "relay:spawn-error-details-v1",
+                "relay:spawn-approval-profile:v1",
+                "relay:spawn-approval-default:v1",
+                "relay:spawn-fork:v1"
             ]
         );
         assert!(frame["capabilities"]
@@ -696,6 +981,51 @@ mod tests {
         assert_eq!(frame["repo_keys"], json!(["AgentWorkforce/relay-desktop"]));
     }
 
+    // Where an answer says prompts go follows what this node will do now:
+    // the spawning agent only while it may answer them here.
+    #[test]
+    fn an_answer_says_where_prompts_go_without_full_access() {
+        use crate::relay::harness::{codex, opencode};
+        let answer = |harness, requested, effective, spawner| {
+            with_approval_profile(json!({}), Some(harness), requested, effective, spawner)
+        };
+        let full = answer(codex::ID, None, ApprovalProfile::FullAccess, true);
+        assert!(full.get("prompts_to").is_none());
+        assert_eq!(full["approval_profile_source"], "node_default");
+        let routed = answer(codex::ID, None, ApprovalProfile::Requester, true);
+        assert_eq!(routed["prompts_to"], "spawning_agent");
+        assert_eq!(routed["full_access_available"], false);
+        let off = answer(codex::ID, None, ApprovalProfile::Requester, false);
+        assert_eq!(off["prompts_to"], "machine_owner");
+        assert!(off["full_access_note"].as_str().unwrap().contains("go to the machine owner"));
+        let refused = answer(opencode::ID, None, ApprovalProfile::Requester, true);
+        assert_eq!(refused["prompts_to"], "refused");
+        let asked = answer(codex::ID, Some(ApprovalProfile::Interactive), ApprovalProfile::Interactive, true);
+        assert_eq!(asked["prompts_to"], "machine_owner");
+        assert_eq!(asked["approval_profile_source"], "requested");
+        assert!(asked.get("full_access_note").is_none());
+    }
+
+    #[test]
+    fn registration_and_heartbeat_advertise_enforced_approval_profiles() {
+        let advertisement = advertisement(&harness::ids(), 0);
+        for frame in [
+            identity().register("node_register_1", &advertisement),
+            identity().heartbeat(&advertisement),
+        ] {
+            for marker in [APPROVAL_PROFILE_CAPABILITY, APPROVAL_DEFAULT_CAPABILITY] {
+                let markers: Vec<&Value> = frame["capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|capability| capability["name"] == marker)
+                    .collect();
+                assert_eq!(markers.len(), 1, "{marker}");
+                assert_eq!(markers[0]["kind"], "capacity");
+            }
+        }
+    }
+
     #[test]
     fn configured_and_live_facts_ride_apart_in_capability_metadata() {
         let frame = identity().heartbeat(&advertisement(&harness::ids(), 2));
@@ -704,7 +1034,8 @@ mod tests {
             codex["configured"],
             json!({"harness": "codex", "billing": "subscription", "full_access": true,
                 "max_agents": 8, "repositories": ["AgentWorkforce/relay-desktop"],
-                "node_kind": "desktop", "machine": "Test-Mac-Mini", "teammates": false})
+                "recent_folders": ["/Users/me/src/relay-desktop"],
+                "node_kind": "desktop", "machine": "Test-Mac-Mini", "teammates": true})
         );
         assert_eq!(codex["live"]["observed_at"], "2026-10-14T10:00:00Z");
         assert_eq!(
@@ -736,6 +1067,16 @@ mod tests {
     }
 
     #[test]
+    fn configured_omits_private_folders_when_publication_is_not_enabled() {
+        let mut advertisement = advertisement(&[codex::ID], 0);
+        advertisement.configured.teammates = false;
+        advertisement.configured.recent_folders = None;
+        let configured =
+            &identity().heartbeat(&advertisement)["capabilities"][0]["metadata"]["configured"];
+        assert!(configured.get("recent_folders").is_none());
+    }
+
+    #[test]
     fn a_heartbeat_says_handlers_are_live_and_reports_held_places_as_load() {
         let frame = identity().heartbeat(&advertisement(&[claude::ID], 2));
         assert_eq!(frame["handlers_live"], true);
@@ -744,6 +1085,30 @@ mod tests {
         assert_eq!(frame["load"], 0.25);
         assert_eq!(frame["load_reported"], true);
         assert_eq!(frame["capabilities"][0]["name"], "spawn:claude");
+    }
+
+    #[test]
+    fn forking_is_advertised_for_the_offered_harnesses_that_can_fork() {
+        let fork = |harnesses: &[HarnessId]| {
+            identity().heartbeat(&advertisement(harnesses, 0))["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == FORK_CAPABILITY)
+                .cloned()
+        };
+        let all = fork(&harness::ids()).unwrap();
+        assert_eq!(all["kind"], "capacity");
+        assert_eq!(
+            all["metadata"]["harnesses"],
+            json!(["codex", "claude", "grok"])
+        );
+        assert_eq!(all["metadata"]["machine"], "Test-Mac-Mini");
+        assert_eq!(
+            fork(&[crate::relay::harness::grok::ID]).unwrap()["metadata"]["harnesses"],
+            json!(["grok"])
+        );
+        assert_eq!(fork(&[crate::relay::harness::opencode::ID]), None);
     }
 
     #[test]
@@ -884,7 +1249,8 @@ mod tests {
         };
         let frame = json!({"v": 1, "type": "action.invoke", "invocation_id": "inv_1",
             "action": "spawn:codex", "input": {"name": "w1", "cli": "codex", "task": " fix CI ",
-            "target_node": "mac-desktop", "worker_cwd": repo, "verify_ready": true}});
+            "target_node": "mac-desktop", "worker_cwd": repo, "verify_ready": true,
+            "approval_profile": "requester"}});
         let Some(Ok(Invoke::Spawn(request))) = invoke(&frame) else {
             panic!("not a spawn")
         };
@@ -892,6 +1258,109 @@ mod tests {
         assert_eq!(request.name, "w1");
         assert_eq!(request.task, "fix CI");
         assert_eq!(request.directory, Some(PathBuf::from(repo)));
+        assert_eq!(request.fork_from, None);
+        assert_eq!(request.approval_profile, Some(ApprovalProfile::Requester));
+        // No launch credential sent: none read, a spawn as before.
+        assert_eq!(request.launch_credential, None);
+    }
+
+    #[test]
+    fn advertised_approval_profiles_are_parsed_and_omission_keeps_the_node_default() {
+        for (profile, expected) in [
+            (json!("interactive"), Some(ApprovalProfile::Interactive)),
+            (json!("requester"), Some(ApprovalProfile::Requester)),
+            (json!("full_access"), Some(ApprovalProfile::FullAccess)),
+            (Value::Null, None),
+        ] {
+            let mut input = json!({"name": "w1", "task": "go"});
+            if !profile.is_null() {
+                input["approval_profile"] = profile;
+            }
+            let Some(Ok(Invoke::Spawn(request))) = invoke(&json!({
+                "type": "action.invoke", "invocation_id": "inv_1", "action": "spawn:codex", "input": input
+            })) else {
+                panic!("not a spawn")
+            };
+            assert_eq!(request.approval_profile, expected);
+        }
+    }
+
+    #[test]
+    fn an_invalid_approval_profile_is_refused_instead_of_silently_dropped() {
+        for profile in [json!("always"), json!(true), json!({"mode": "requester"})] {
+            assert!(matches!(
+                invoke(&json!({"type": "action.invoke", "invocation_id": "inv_1",
+                    "action": "spawn:codex", "input": {"name": "w1", "task": "go",
+                    "approval_profile": profile}})),
+                Some(Err((_, error))) if error.contains("approval_profile")
+            ));
+        }
+    }
+
+    /// Control's launch credential is read from the spawn's input, and a
+    /// value that is not one is refused, never presented to relaygate.
+    #[test]
+    fn a_launch_credential_is_read_once_from_the_spawn_input() {
+        let spawn = |input: Value| {
+            invoke(&json!({"type": "action.invoke", "invocation_id": "inv_1",
+                "action": "spawn:claude", "input": input}))
+        };
+        let Some(Ok(Invoke::Spawn(request))) =
+            spawn(json!({"name": "w1", "task": "go", "launch_credential": "sh_lt_fixture0123"}))
+        else {
+            panic!("not a spawn")
+        };
+        assert_eq!(
+            request.launch_credential,
+            Some(Secret::new("sh_lt_fixture0123"))
+        );
+        // Its `Debug` (anything that prints the request) never shows it.
+        assert!(!format!("{request:?}").contains("fixture0123"));
+        let Some(Ok(Invoke::Spawn(request))) =
+            spawn(json!({"name": "w1", "launch_credential": null}))
+        else {
+            panic!("not a spawn")
+        };
+        assert_eq!(request.launch_credential, None);
+        for credential in [
+            json!(""),
+            json!("sh_lt_"),
+            json!("rk_live_fixture"),
+            json!(7),
+            json!({"token": "sh_lt_fixture"}),
+        ] {
+            assert!(matches!(
+                spawn(json!({"name": "w1", "launch_credential": credential})),
+                Some(Err((_, error))) if error.starts_with("spawn_invalid_input")
+            ));
+        }
+    }
+
+    #[test]
+    fn a_fork_names_another_valid_agent() {
+        let spawn = |input: Value| {
+            invoke(&json!({"type": "action.invoke", "invocation_id": "inv_1",
+                "action": "spawn:claude", "input": input}))
+        };
+        let Some(Ok(Invoke::Spawn(request))) =
+            spawn(json!({"name": "planner-fork", "task": "go on", "fork_from": "planner"}))
+        else {
+            panic!("not a spawn")
+        };
+        assert_eq!(request.fork_from.as_deref(), Some("planner"));
+        for source in [
+            json!("planner-fork"),
+            json!("-planner"),
+            json!("plan ner"),
+            json!({"name": "planner"}),
+            json!(7),
+            json!(["planner"]),
+        ] {
+            assert!(matches!(
+                spawn(json!({"name": "planner-fork", "fork_from": source})),
+                Some(Err((_, error))) if error.starts_with("spawn_invalid_input")
+            ));
+        }
     }
 
     #[test]

@@ -163,8 +163,12 @@ fn core(home: &std::path::Path, spawner: Arc<FakeClaude>) -> (Arc<Core>, Arc<Tur
 fn spawned(core: &Core, name: &str, kind: SessionKind, harness: HarnessId) {
     let intent = Intent {
         invocation_id: format!("inv_{name}"),
+        gate_launch: false,
         name: name.into(),
         harness,
+        approval_profile: None,
+        approval_profile_defaulted: false,
+        codex_full_access: false,
         node_id: "node_desktop_1".into(),
         node_name: "test-desk-desktop".into(),
         title: "Fix CI".into(),
@@ -182,8 +186,10 @@ fn spawned(core: &Core, name: &str, kind: SessionKind, harness: HarnessId) {
         agent_id: None,
         token: None,
         requester: None,
+        launcher: None,
         target: None,
         process: None,
+        control_url: None,
     };
     let process = (kind == SessionKind::ClaudeTerminal).then_some(HEADLESS);
     let registration = intent.registration(

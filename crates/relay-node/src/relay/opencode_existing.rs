@@ -33,7 +33,6 @@ use crate::relay::process::ProcessTable;
 use crate::relay::store::random_hex;
 use crate::relay::workspace::Secret;
 use base64::Engine;
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -726,27 +725,8 @@ impl Journal {
 
     fn with_lock<T>(&self, binding: &Binding, run: impl FnOnce() -> T) -> std::io::Result<T> {
         let path = self.lock_path(binding);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .custom_flags(platform::O_NOFOLLOW)
-            .mode(0o600)
-            .open(path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file()
-            || metadata.uid() != platform::getuid()
-            || metadata.mode() & 0o077 != 0
-        {
-            return Err(std::io::Error::new(
-                ErrorKind::PermissionDenied,
-                "OpenCode route lock is not private",
-            ));
-        }
-        file.lock_exclusive()?;
-        let result = run();
-        FileExt::unlock(&file)?;
-        Ok(result)
+        let _file = crate::platform::fs::lock_exclusive(&path)?;
+        Ok(run())
     }
 
     fn claim(&self, request: &Request<'_>) -> std::io::Result<Claim> {
@@ -910,7 +890,11 @@ impl OpenCodeInjector {
             || !(Duration::from_secs(1)..=Duration::from_secs(120)).contains(&request.timeout))
     }
 
-    fn inject_locked(&self, request: &Request<'_>, admit: Option<&dyn Fn() -> bool>) -> Outcome {
+    fn inject_locked(
+        &self,
+        request: &Request<'_>,
+        admit: Option<&dyn crate::relay::inject::NativeAdmission>,
+    ) -> Outcome {
         match self.journal.claim(request) {
             Ok(Claim::Completed(receipt_id)) => return Outcome::Completed { receipt_id },
             Ok(Claim::Reconcile) => return self.reconcile(request),
@@ -939,8 +923,7 @@ impl OpenCodeInjector {
         let prompt = format!("{base}/session/{}/prompt_async", request.binding.session_id);
         // All provider reads are complete. Recheck the core's current owner,
         // scope and opt-in at the last boundary before mutating this session.
-        if !native::may_submit(request, admit) {
-            let outcome = Outcome::Refused(Failure::CancelledBeforeSend);
+        if let Err(outcome) = native::may_submit(request, admit) {
             return if self.journal.release(request).is_ok() {
                 outcome
             } else {

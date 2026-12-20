@@ -1,0 +1,10 @@
+{
+  "number": 2420,
+  "title": "ci: migrate to GitHub-hosted runners",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-15T10:45:54Z",
+  "mergeCommit": "dca79377bb506642db0b2ca0a0eb9ef6cc7324b0",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

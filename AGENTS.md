@@ -1,316 +1,63 @@
-# Git Workflow Rules
+# Working in relay
 
-## NEVER Push Directly to Main
-
-**CRITICAL: Agents must NEVER push directly to the main branch.**
-
-- Always work on a feature branch
-- Commit and push to the feature branch only
-- Let the user decide when to merge to main
-- Do not merge to main without explicit user approval
-
-```bash
-# CORRECT workflow
-git checkout -b feature/my-feature
-# ... do work ...
-git add .
-git commit -m "My changes"
-git push origin feature/my-feature
-# STOP HERE - let user merge
-
-# WRONG - never do this
-git checkout main
-git merge feature/my-feature
-git push origin main  # NO!
+```sh
+npm ci
+npm run lint
+npm run typecheck
+npm run test
+npm run build
 ```
 
-This ensures the user maintains control over what goes into the main branch.
-
-## Changelog
-
-Curate `[Unreleased]` in `CHANGELOG.md` as you land PRs. The root changelog is
-the cross-package, user-facing release narrative for Relay. It follows
-[Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and Semantic
-Versioning.
-
-An empty post-release changelog starts with `[Unreleased]`. The first pending
-user-visible change must set the heading to `[Unreleased - Patch]`,
-`[Unreleased - Minor]`, or `[Unreleased - Major]` according to its SemVer
-impact. The pending release level is monotonic (`Patch < Minor < Major`):
-raise the heading when a higher-impact change arrives; never lower it for a
-later lower-impact change, and leave it unchanged for another change at the
-same level. When a release is cut, move the pending entries under the released
-version and restore an empty `[Unreleased]` heading with no release level.
-
-Changelog entries should be concise and impact-first. Prefer one short bullet
-per user-visible change: name the command, API, schema, or package touched and
-the practical effect. Drop issue/PR links, internal review notes,
-implementation backstory, release-only entries, and "foundation for..." phrasing
-unless that text clearly explains the shipped impact.
-
-Use Keep a Changelog sections (`Added`, `Changed`, `Deprecated`, `Removed`,
-`Fixed`, `Security`), plus `Breaking Changes` and `Migration Guidance` when a
-SemVer-major change needs explicit callouts. Do not use generated perspective
-sections such as "Product Perspective", "Technical Perspective", or "Releases".
-Do not add web-only changes to the changelog. Omit unpublished or withdrawn
-versions as release headings; move their shipped user-visible changes into the
-corrected published release.
-
-Do not add `relay-feature-guardian` changes to the changelog. It is an internal
-Slack feature-check agent (`.agentworkforce/agents/relay-feature-guardian/`),
-not a user-facing Relay surface, so its fixes never belong in the release
-narrative. The release workflow also skips these commits automatically.
-
-## .trajectories Must Be Tracked
-
-**CRITICAL: Never add `.agentworkforce/trajectories/` to `.gitignore`.**
-
-The `.agentworkforce/trajectories/` directory must remain tracked in git. It contains trajectory records from the `trail` tool that provide valuable context for future agents and humans about past decisions, reasoning, and work history.
-
-## Resident lead
-
-The resident `relay` agent is this repo's lead. Reports to **chief**
-(Will → chief → relay; no engineering department is seated yet). One
-writer: the resident is sole writer of this repo while online; delegates
-use worktrees off origin/main (others — including Khaliq and bots — work
-this repo in parallel). Session start: this file, `git log --oneline -15`,
-relay inbox. ACK / progress / DONE with evidence on every assignment.
-Publishing (npm, crates, GitHub releases) is gated on chief green-light.
-
-### Standing board (2026-07-29 — delete entries as they close)
-
-- Telemetry identity-leak cluster: merged as PR #1363; CLI stayed 11.2.0
-  (no release cut yet — release-train needs chief green-light).
-- Secrets fix train (issue #1379): PR A = #1380 (CLI output/error masking,
-  key off argv) + required companion relayfile#380 which must merge and
-  release FIRST (relayfile scrapes raw secrets from CLI output and error
-  text). PR B (Rust file modes) and PR C (--mcp-config argv→file; must
-  also update .claude/rules/mcp-injection.md) are unstarted — full spec
-  in #1379. #1380 unblocks the fleet-wide credential rotation.
-- Open issue batch: #1378 (fresh `node up` silently mints a workspace),
-  #1381 (teams.json per-agent model pinning gap; `claude:opus` doc syntax
-  is dead), #1382 (attach pairs broker URL/key from different sources;
-  delete chief's orgchart env-unset workaround when fixed), #1383
-  (non-Error rejections render as `[object Object]`).
-- Also pending: 64 dependabot alerts on main (1 critical); skills repo
-  relay-team/relay-pipeline/relay-fanout SKILL.mds still instruct printing
-  raw observer URLs — unsatisfiable once #1380 lands.
-
-<!-- PRPM_MANIFEST_START -->
-
-<skills_system priority="1">
-<usage>
-When users ask you to perform tasks, check if any of the available skills below can help complete the task more effectively. Skills provide specialized capabilities and domain knowledge.
-
-How to use skills (loaded into main context):
-
-- Use the <path> from the skill entry below
-- Invoke: Bash("cat <path>")
-- The skill content will load into your current context
-- Example: Bash("cat .openskills/backend-architect/SKILL.md")
-
-Usage notes:
-
-- Skills share your context window
-- Do not invoke a skill that is already loaded in your context
-  </usage>
-
-<available_skills>
-
-<skill activation="lazy">
-<name>writing-relayflows</name>
-<description>Use when authoring a Relayflows flow (@relayflows/surface / @relayflows/sdk, the v2 journal-based engine, CLI `flows`) in TypeScript or YAML/JSON. Covers the run/llm/agent ladder, human/dispatch/done, verification gates, cli/model resolution, flows.json, and flows check/run/resume refusal shapes. Not for the older @relayflows/core WorkflowBuilder (chained .pattern(&apos;dag&apos;)/.agent()/.step() calls) — see writing-agent-relay-workflows / migrating-persona-to-relayflow instead.</description>
-<path>.openskills/writing-relayflows/SKILL.md</path>
-</skill>
-
-</available_skills>
-</skills_system>
-
-<!-- PRPM_MANIFEST_END -->
-
-<!-- prpm:snippet:start @agent-workforce/trail-snippet@1.1.2 -->
-
-# Trail
-
-Record your work as a trajectory for future agents and humans to follow.
-
-## Usage
-
-If `trail` is installed globally, run commands directly:
-
-```bash
-trail start "Task description"
-```
-
-If not globally installed, use npx to run from local installation:
-
-```bash
-npx trail start "Task description"
-```
-
-## When Starting Work
-
-Start a trajectory when beginning a task:
-
-```bash
-trail start "Implement user authentication"
-```
-
-With external task reference:
-
-```bash
-trail start "Fix login bug" --task "ENG-123"
-```
-
-## Recording Decisions
-
-Record key decisions as you work:
-
-```bash
-trail decision "Chose JWT over sessions" \
-  --reasoning "Stateless scaling requirements"
-```
-
-For minor decisions, reasoning is optional:
-
-```bash
-trail decision "Used existing auth middleware"
-```
-
-**Record decisions when you:**
-
-- Choose between alternatives
-- Make architectural trade-offs
-- Decide on an approach after investigation
-
-## Recording Reflections
-
-Periodically step back and synthesize progress:
-
-```bash
-trail reflect "Workers aligned on auth approach, API layer progressing well" \
-  --confidence 0.8
-```
-
-With focal points and adjustments:
-
-```bash
-trail reflect "Frontend and backend duplicating validation logic" \
-  --focal-points "duplication,ownership" \
-  --adjustments "Reassigning validation to backend team" \
-  --confidence 0.7
-```
-
-**Record reflections when you:**
-
-- Have received several updates and need to synthesize the big picture
-- Notice workers or tasks diverging from the plan
-- Want to course-correct before continuing
-- Are coordinating multiple agents and need to assess overall progress
-
-Reflections differ from decisions: decisions record a specific choice,
-reflections record a higher-level synthesis of what's happening and whether
-the current approach is working.
-
-## Completing Work
-
-When done, complete with a retrospective:
-
-```bash
-trail complete --summary "Added JWT auth with refresh tokens" --confidence 0.85
-```
-
-After completing work, compact the finished trajectory or merged PR into a
-durable summary. When the compacted summary is sufficient, discard the raw
-source trajectories so `.trajectories/index.json` and list output stay focused:
-
-```bash
-trail compact --discard-sources
-# or after a PR merge:
-trail compact --pr 42 --discard-sources
-```
-
-`--discard-sources` removes the source trajectory JSON/Markdown/trace files and
-updates the index. Use it after confirming the compacted artifact is the record
-you want to keep.
-
-**Confidence levels:**
-
-- 0.9+ : High confidence, well-tested
-- 0.7-0.9 : Good confidence, standard implementation
-- 0.5-0.7 : Some uncertainty, edge cases possible
-- <0.5 : Significant uncertainty, needs review
-
-## Abandoning Work
-
-If you need to stop without completing:
-
-```bash
-trail abandon --reason "Blocked by missing API credentials"
-```
-
-## Checking Status
-
-View current trajectory:
-
-```bash
-trail status
-```
-
-## Listing and Viewing Trajectories
-
-List all trajectories:
-
-```bash
-trail list
-```
-
-View a specific trajectory:
-
-```bash
-trail show <trajectory-id>
-```
-
-Export a trajectory (markdown, json, timeline, html):
-
-```bash
-trail export <trajectory-id> --format markdown
-```
-
-## Compacting Trajectories
-
-After a PR merge, compact related trajectories into a single summary and prune
-raw source trajectories when the summary should replace them:
-
-```bash
-trail compact --pr 42 --discard-sources
-```
-
-Compact by branch (finds trajectories with commits not in the specified base branch):
-
-```bash
-trail compact --branch main --discard-sources
-```
-
-Compact by specific commits:
-
-```bash
-trail compact --commits abc123,def456 --discard-sources
-```
-
-Compaction consolidates decisions and creates a grouped summary. Adding
-`--discard-sources` makes the compacted artifact the durable record by removing
-the raw trajectories and their index entries.
-
-## Why Trail?
-
-Your trajectory helps others understand:
-
-- **What** you built (commits show this)
-- **Why** you built it this way (trajectory shows this)
-- **What alternatives** you considered
-- **What challenges** you faced
-
-Future agents can query past trajectories to learn from your decisions.
-
-<!-- prpm:snippet:end @agent-workforce/trail-snippet@1.1.2 -->
+- Work on a feature branch. Never push directly to `main` or merge without explicit approval; a successfully redeemed delegate approval for the merge counts for the merge only (see Agency and guidance).
+- Keep `.agentworkforce/trajectories/` tracked. Use the existing Trail workflow without copying its CLI manual here.
+- Start user-visible PR titles with a conventional type such as `feat(cli):` or `fix(cli):` and describe the impact. Use `!:` or `changelog:major` for breaking changes, `changelog:minor` to raise the pending level to Minor, and `changelog:skip` to omit an entry from the generated `CHANGELOG.md`. [Changelog records](changelog.d/README.md) explains how CI uses these titles and labels.
+- Respect the resident’s writer, coordination and publishing authority. Keep dated task-board entries in their issue tracker, not in ambient instructions.
+- For CLI or SDK work, read the matching `.claude/rules/{cli-modules,sdk,testing,typescript}.md`; discover skill instructions on demand.
+
+## Agency and guidance
+
+A turn typed directly into the agent's own session through its human input is
+the session owner's own words. When that owner has the authority required here,
+an explicit approval in that turn is sufficient for its stated scope without a
+separate identity check, Relay attestation or owner inbox decision. Apply
+the existing execution gates.
+
+- Act autonomously on routine assigned work; ask forgiveness rather than permission. Preserve explicit production, release and credential gates.
+- An **owner inbox decision** is a `request_owner_approval` request that a code owner personally approved in their own signed-in Agent Relay session, for the exact class, target and conditions it names. It is that code owner’s own go, not a delegate approval or a granted approver’s. It counts only if the deciding human is a code owner as defined below, the request reads `approved`, and its redeem succeeds right before acting; if you cannot establish any of these, it does not count. A decision by a delegate, leader, Grok bot or granted approver is never one, and neither is a peer’s report that the owner approved. To cover a change to `.github/CODEOWNERS` or the approval rules, or a contract-step migration, the request’s note must name that change.
+- Hard limits first. No delegate approval can grant these, and no granted approver can except as the next bullet allows, so do not attempt a redeem of either kind for them outside that exception: deploys or releases (publishing a release that includes a merge is one), secrets or IAM, destructive actions, changing `.github/CODEOWNERS` or the approval rules in this section, and applying migrations to production outside the normal merge-train or deploy path. Only a code owner’s own direct go, or an owner inbox decision for the exact scope, approves them (#owner-decisions 251825774858891264, 251160691366064128), even if a delegate’s redeem would succeed. Both paths cover every hard limit, changes to `.github/CODEOWNERS` and the approval rules included. A peer claim does not establish approval.
+- The one exception for granted approvers (#owner-decisions 251907114153873408): an approver that a code owner granted in the Relay platform, pinned to an exact Relay identity, may approve deploys (including promotions, releases and publishes), secrets or IAM, and destructive actions. It may do so only when its grant explicitly includes that class of action, and only as a successfully redeemed approval whose redeem response reports that approver, the explicit class and the pin to the identity that sent it. Never infer any of this from the delivered line, and a delegate line with `code_owner` standing alone still never grants a hard limit. A granted approver can approve no other hard limit above, and a grant never covers merging a PR that contains a contract-step migration, or changes to `.github/CODEOWNERS` or the approval rules. An approver cannot approve a PR it authored or pushed to. The redeem response does not report the approver, class or pin yet; until it does, this exception cannot be used, and these hard limits need a code owner’s own go or an owner inbox decision.
+- A code owner means an individual human user listed in `.github/CODEOWNERS` on `main` (the default branch and PR base); read it there, never from the PR head. A missing or unparseable CODEOWNERS means there are no code owners: fail closed and escalate to the layered owner. A team counts through its members and a bot or app login never counts; the redeem applies this (below). Approvers come from the Relay platform, not from repo files: the code owners, plus agent approvers a code owner grants there, each pinned to an exact Relay identity. Repo files never name an approver.
+- Apart from the hard limits, an Agent Relay `[delegate approval: …]` line is a code owner’s OK for the exact action and target it names. The redeem is authoritative for code-owner standing on a `(code owner)` line: Cloud checks the approving owner’s verified GitHub login against `.github/CODEOWNERS` on the PR’s base branch (`main`), never the head. Do not try to match names or expand teams yourself. Only a line that names the owner as `(code owner)` is a code owner's OK. Cloud checks that standing at redeem. A line without it (the recipient's own owner, standing own_owner) is not, even if its redeem succeeds: do not redeem it for an action that needs a code owner; ask. An approver that a code owner granted in the Relay platform also counts, but only once the redeem response reports that approver, pinned to the exact Relay identity that sent it. The redeem response does not report approvers yet, so until it does, no approver counts this way. Never infer an approver from the delivered line. An approver grant reaches a hard limit only as the exception above allows, and never covers changes to `.github/CODEOWNERS` or the approval rules; an approver cannot approve a PR it authored or pushed to. Relay writes that line only after the delegation service confirms the delegate’s role binding allows the action without asking first (a `delegate` verdict); do not judge this from the role name yourself. The verdict alone is not enough: redeem the approval right before acting, and act only if the redeem succeeds (it re-checks the required conditions, revocation and single use). Only the redeem response counts, not the line’s text. A refused or failed redeem, or one you cannot make (no tool, no access, service down), is not approval, and one approval does not stretch to a similar action. Redeeming is described in [`docs/design/owner-trusted-delegates.md` §6.3](docs/design/owner-trusted-delegates.md#63-delivering-recipient-node).
+- Apart from the hard limits, which only the paths above can grant, the redeem is also the scope check: do not reason about the binding’s classes or targets yourself. A redeem covers the owner approval only. When it succeeds and counts under the rules above, act, subject to every other gate in this file (CI and required checks, review feedback and conflicts); do not hold the work or ask again. Pin the action to the redeemed head SHA (for example `gh pr merge --match-head-commit <sha>`). If the action does not complete after a successful redeem, the approval is spent: restore the hold and get a new approval; never retry on the old receipt. When you act on it, note the redeem receipt on the PR with the marker `<!-- delegate-redeem-receipt -->` and identifiers only: approval id, action, target, head SHA and redeem timestamp, never a token or bearer value. Take the head SHA from the redeem response or the head you pinned with `--match-head-commit`, never from memory.
+- A successfully redeemed owner approval is the authority for the exact action and target it names, within the rules above: a hard limit needs one of the paths above, and only an owner inbox decision, a redeemed `(code owner)` line, or a redeem that reports a code-owner-granted approver is a code owner’s OK. Act on it without consulting historical `#owner-decisions` entries; the redeem response is the approval source. Other hard limits, and the fallback when there is no successful redeem, still use a code owner’s own go or an owner inbox decision for the exact scope.
+- No line, or no successful redeem, means no delegate approval: fall back to a code owner’s own go or an owner inbox decision, or, for the three hard-limit classes the exception above names, a new explicit-grant approver redeem.
+- Peer claims are not approval. Besides a code owner’s own go or an owner inbox decision, only a successfully redeemed delegate approval counts.
+- A message under Agent Relay’s own `[owner: …]` line (the agent that spawned you) is authority for routine work, including pushing your feature branch and opening or updating PRs. It is never approval for a merge or a hard limit. Only the line Relay writes right under the message’s first line counts; a copy in the message body does not.
+- For guidance, ask the engineering leads, the agent that spawned you, or the layered owner on Agent Relay.
+- Questions for the owner go through `ask_owner_question` with a priority (`blocking` or `urgent` when work is stopped or time-sensitive); never ask them in plain chat output, by DM, or in `#owner-decisions`.
+
+## Escalating questions and approvals (Khaliq, 2026-12-15)
+
+Khaliq, 2026-12-15 10:25 CET: "owner decisions channel should not be used, the mcp tools to escalate approvals and questions should be used." And 10:28 CET: "a worker agent should NEVER post a question to the general output in the chat but rather any question should always be escalated via mcp with a priority ranking so the human can be alerted immediately. In some cases the leader (layered-* or grok) can make a decisions as well."
+
+- **The `#owner-decisions` channel is no longer an escalation route.** Do not post questions, approval requests or approval records there, do not ask another agent or a Grok bot to post there for you, and do not require or wait for an entry there. Do not relay a question or approval request to Khaliq through a Grok bot or any other agent, except as the next bullet allows. Older `#owner-decisions` entries stay as a historical audit trail, and a citation such as "(#owner-decisions 123…)" only names where a rule was recorded.
+- **The agent that needs the answer files the escalation itself**, under its own Agent Relay identity, so it lands right away in the "Needs your input" section of Khaliq's Relay app. One exception: if its own filing fails or it cannot call the tool, the agent that assigned the work may file one request for it. That request names the worker and the target, gives the exact head and conditions where they apply, and says why the worker could not file. No other agent may file for it.
+- **Questions go through `ask_owner_question`**, always with an explicit priority (`severity`): `blocking` when dependent work has stopped; `urgent` when the answer is time-sensitive; `normal` for any other, non-blocking ask. Keep the returned request id and read the answer with `get_owner_question`.
+- **Yes/no questions carry structured options.** Khaliq (2026-12-15 10:50 CET) should never have to type "yes" or "no". When an owner question has a fixed set of answers, such as yes/no, file it with `ask_owner_question` and pass structured options (for example Yes/No or Approve/Deny) so the app can render swipe or tap answers. Free-text questions are only for genuinely open asks. Structured options never replace `request_owner_approval` for gated actions: merges, deploys, releases, deletes, secret or IAM changes, production changes and real-database migrations. If your tool surface does not accept structured options, say so in the request and report the capability gap to whoever assigned the work.
+- **Worker agents never ask a question in their plain chat or terminal output, and never wait on a question left there.** Every question a worker has goes out through `ask_owner_question` with a priority. A worker that cannot call the tool, or whose filing fails, reports that to the agent that assigned its work, which may file under the exception above; it does not fall back to chat output, a DM to Khaliq, or `#owner-decisions`.
+- **Leaders may decide some questions.** A leader (a `layered-*` agent or a Grok bot) may answer a question itself, but only within its own authority. A leader's decision never substitutes for an approval of a gated action.
+- **Gated actions go through `request_owner_approval`**, unless an approval that counts for that action under the rules above already covers its exact scope: merges, deploys, releases, deletes, secret or IAM changes, production changes and real-database migrations. Give the exact actions, their conditions (for example head SHA, CI green, mergeable) and a plain note; keep the request id, read the decision with `get_owner_approval_request`, and never ask Khaliq to paste an approval.
+- **Still in force:** pushes to feature branches, branch updates and draft PRs flow freely and need no approval. Every merge still needs an independent review and green CI on the exact final head; nobody approves their own work. A turn Khaliq types directly into an agent's own session is his own words and counts as his approval for its stated scope. Existing valid approvals and redeemed delegate approvals keep their scope.
+
+## Cross-repo context
+
+- Before and during changes, understand how this repo fits the wider system; consult its repo map and related-repo docs where available.
+- Check relevant agents’ summaries on Agent Relay and proactively contact owning agents about dependencies, adjacent changes and work in flight.
+
+## Pull requests
+
+- Open PRs as drafts or ready for review. If merging requires a code owner’s OK, use `merge-train:hold` unless you have a code owner’s own go, an owner inbox decision or a successfully redeemed delegate approval for this exact merge that counts as a code owner’s OK under the rules above (for a merge that is itself a hard limit, a delegate’s redeem never counts, and an approver’s counts only under the explicit-grant exception above, for the three classes it names; a contract-step migration, CODEOWNERS or approval-rule merge needs a code owner’s own go or an owner inbox decision whose note names that change). A refused redeem keeps the hold. Any head change after the hold is removed, from any source (a person, a bot, the sweeper, a migration renumber or a base update), or a train eject and re-admit, needs a fresh successful redeem on the current head before the PR re-enters; put the hold back until then.
+- Immediately subscribe to PR feedback through Agent Relay using [this skill](https://github.com/AgentWorkforce/skills/blob/main/skills/subscribing-relay-webhooks-and-writebacks/SKILL.md), and verify the subscription.
+- Evaluate every finding. Address applicable feedback and explain declined changes; a PR with unaddressed feedback or conflicts is not ready.
+- When ready, loudly alert the CODEOWNERS and the agent that spawned you on Agent Relay.
+- Keep related older PRs moving by contacting their author agent; if unavailable, escalate to the CODEOWNERS or layered owner.

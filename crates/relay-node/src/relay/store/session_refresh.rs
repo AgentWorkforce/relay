@@ -43,6 +43,23 @@ impl Store {
 }
 
 impl StoreFile {
+    fn latest(&self, store: &Store) -> Result<(Store, Option<Store>), StoreError> {
+        match self.read() {
+            Contents::Missing => Ok((store.clone(), None)),
+            Contents::Store(theirs) => Ok((
+                Store::merged(&self.baseline, store, &theirs.store),
+                Some(theirs.store),
+            )),
+            Contents::Undecodable => Err(StoreError::ChangedUnreadable {
+                path: self.path.clone(),
+            }),
+            Contents::Unreadable(reason) => Err(StoreError::Unreadable {
+                path: self.path.clone(),
+                reason,
+            }),
+        }
+    }
+
     /// `store` merged with the file's current contents, then `change`d, all
     /// under the store's lock; written back only when the file lacks it.
     /// Like `save`, it refuses a file it cannot read or decode rather than
@@ -56,25 +73,9 @@ impl StoreFile {
             return Err(blocked.clone());
         }
         self.with_lock(|file| {
-            let (mut merged, theirs) = match file.read() {
-                Contents::Missing => (store.clone(), None),
-                Contents::Store(theirs) => (
-                    Store::merged(&file.baseline, store, &theirs.store),
-                    Some(theirs.store),
-                ),
-                Contents::Undecodable => {
-                    return Err(StoreError::ChangedUnreadable {
-                        path: file.path.clone(),
-                    })
-                }
-                Contents::Unreadable(reason) => {
-                    return Err(StoreError::Unreadable {
-                        path: file.path.clone(),
-                        reason,
-                    })
-                }
-            };
+            let (mut merged, theirs) = file.latest(store)?;
             let result = change(&mut merged);
+            file.check_owner_input_capacity(&merged)?;
             if theirs.as_ref() != Some(&merged) {
                 file.write(&merged)?;
             }
@@ -91,6 +92,26 @@ impl StoreFile {
 }
 
 impl StoreHandle {
+    /// Reads current state while holding the lock shared by all store writes.
+    /// The callback may commit a dependent update, but cannot re-enter the store.
+    pub(crate) fn with_latest_locked<T>(
+        &self,
+        action: impl FnOnce(&Store) -> T,
+    ) -> Result<T, StoreError> {
+        blocking(|| {
+            let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let super::HandleState { store, file, .. } = &mut *state;
+            if let Some(blocked) = &file.blocked {
+                return Err(blocked.clone());
+            }
+            file.with_lock(|file| {
+                let (mut latest, _) = file.latest(store)?;
+                latest.launch_gates = store.launch_gates.clone();
+                Ok(action(&latest))
+            })
+        })
+    }
+
     /// Adopts what other processes wrote since this one last read or wrote
     /// the file, such as a session they refreshed.
     pub fn reload(&self) -> Result<(), StoreError> {
@@ -170,6 +191,47 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    #[test]
+    fn dependent_commit_uses_the_same_lock_as_store_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("injectable-agents.json");
+        let reader = StoreHandle::open(path.clone(), "test");
+        let writer = StoreHandle::open(path, "test");
+        reader.launch_gates(|gates| {
+            let now = chrono::Utc::now();
+            gates.0.insert(
+                "launched".into(),
+                super::super::LaunchGate {
+                    invocation_id: "invocation".into(),
+                    gate_url: "https://example.test".into(),
+                    agent_id: "launched-agent".into(),
+                    token: Secret::new("fixture-token"),
+                    gate: super::super::GateEnrolment::launched(
+                        now,
+                        now + chrono::TimeDelta::minutes(5),
+                    ),
+                },
+            );
+        });
+        writer
+            .update(|store| store.mobile_claude_handoff = Some(false))
+            .unwrap();
+        let contender = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.path().join("injectable-agents.json.lock"))
+            .unwrap();
+        reader
+            .with_latest_locked(|store| {
+                assert!(!store.mobile_claude_handoff_on());
+                assert_eq!(store.launch_gates.0["launched"].agent_id, "launched-agent");
+                let error = FileExt::try_lock_exclusive(&contender).unwrap_err();
+                assert!(crate::platform::fs::lock_held(&error), "{error:?}");
+            })
+            .unwrap();
+        FileExt::try_lock_exclusive(&contender).unwrap();
+    }
+
     fn session(access: &str, refresh: &str) -> CloudSession {
         CloudSession {
             access_token: Secret::new(access),
@@ -191,6 +253,7 @@ mod tests {
                 account_workspace_id: Some("workspace".into()),
                 name: None,
                 relayfile_workspace_id: None,
+                gate_url: None,
             }),
             ..Store::default()
         }
@@ -283,6 +346,36 @@ mod tests {
         );
         let reopened = StoreHandle::open(path, "desk");
         assert_eq!(reopened.read(|s| s.cloud_session.clone()), Some(kept));
+    }
+
+    // A gate recovery proof another process kept meanwhile is the one
+    // returned, never replaced by a stale copy's new proof: relaygate may
+    // already hold it.
+    #[test]
+    fn a_gate_recovery_kept_by_another_process_is_reused() {
+        const GATE: &str = "https://gate.corp.test";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("injectable-agents.json");
+        let stale = StoreHandle::open(path.clone(), "desk");
+        stale.update(|_| ()).unwrap();
+        let other = StoreHandle::open(path.clone(), "desk");
+        other
+            .update_latest(|s| {
+                s.keep_gate_recovery(GATE, "codex-x", Secret::new("theirs-0123456789abcdef"))
+            })
+            .unwrap();
+        assert_eq!(stale.read(|s| s.gate_recovery(GATE, "codex-x")), None);
+        let kept = stale
+            .update_latest(|s| {
+                s.keep_gate_recovery(GATE, "codex-x", Secret::new("ours-0123456789abcdef"))
+            })
+            .unwrap();
+        assert_eq!(kept.expose(), "theirs-0123456789abcdef");
+        let reopened = StoreHandle::open(path, "desk");
+        assert_eq!(
+            reopened.read(|s| s.gate_recovery(GATE, "codex-x")),
+            Some(Secret::new("theirs-0123456789abcdef"))
+        );
     }
 
     #[test]

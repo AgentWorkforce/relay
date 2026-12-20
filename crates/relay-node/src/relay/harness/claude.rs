@@ -47,7 +47,7 @@ pub const DESCRIPTOR: Descriptor = Descriptor {
     id: ID,
     label: "Claude",
     full_access: Some(FullAccess {
-        detail: "Spawned Claude runs with --dangerously-skip-permissions. Off lets it edit files; anything else that would ask can be answered remotely.",
+        detail: "Spawned Claude runs with --dangerously-skip-permissions. Off lets it edit files; anything else that would ask goes to the agent that spawned it, or to you if that agent cannot answer it.",
         default: true,
     }),
     billing: true,
@@ -63,8 +63,31 @@ fn adapter(cx: &HarnessContext) -> Arc<dyn HarnessAdapter> {
 }
 
 /// How long a new Claude process gets to publish its session and show
-/// that it took its first message.
+/// that it took its first message. Kept under Relaycast's 30 s dispatch
+/// timeout, after which it may dispatch the spawn again and reject this
+/// node's late answer.
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Why no relay-ready session record matched a Claude process (a record
+/// for its session, pid and start time, with a messaging socket): it ended
+/// (or its pid went to another process) first, or it was still running at
+/// the deadline; with how much it had written to `log` by then.
+fn not_ready(ended: bool, log: &Path) -> String {
+    let what = if ended {
+        "ended before a matching relay-ready session record appeared".to_owned()
+    } else {
+        format!(
+            "was still running but no matching relay-ready session record appeared within {} s",
+            READY_TIMEOUT.as_secs()
+        )
+    };
+    let written = std::fs::metadata(log).map_or_else(
+        |_| "no output".to_owned(),
+        |log| format!("{} bytes of output", log.len()),
+    );
+    format!("Claude Code {what} ({written}); see {}", log.display())
+}
+
 /// How much of a log's end is read.
 const LOG_TAIL: u64 = 64 * 1024;
 /// How much of a log's start is read for the first message's receipt: its
@@ -119,14 +142,14 @@ impl ClaudeAdapter {
             }
             let replaced =
                 launched.is_some_and(|launched| !launched.is(self.table.process(launched.pid)));
-            if replaced || self.table.process_gone(pid) || Instant::now() >= deadline {
+            // Exited but unreaped (a container whose init never reaps)
+            // keeps its pid and start time: ended, not slow.
+            let gone = self.table.process_gone(pid) || self.table.zombie(pid);
+            if replaced || gone || Instant::now() >= deadline {
                 if let Some(launched) = launched {
                     stop_process(self.table.as_ref(), launched.pid, Some(launched.start));
                 }
-                return Err(format!(
-                    "Claude Code did not start its session; see {}",
-                    log.display()
-                ));
+                return Err(not_ready(replaced || gone, log));
             }
             std::thread::sleep(Duration::from_millis(250));
         }
@@ -159,31 +182,21 @@ impl ClaudeAdapter {
     }
 
     fn log_state(&self, session_id: &str) -> Option<WorkState> {
-        let tail = read_tail(&channel::log_path(&self.logs, session_id), LOG_TAIL)?;
-        log_state(&tail)
+        session_log_state(&self.logs, session_id)
     }
 
     /// A native turn into a spawned Claude's own input, once it is idle.
     fn deliver_native(&self, session: &str, message: &Message) -> InjectOutcome {
-        if !channel::reading(&self.logs, session) {
-            return InjectOutcome::Waiting("Claude is not running".into());
-        }
-        if requests::waiting(session) {
-            return InjectOutcome::WaitingForTurn(
-                "Claude is waiting for an answer to its request".into(),
-            );
-        }
-        if channel::starting(&self.logs, session)
-            || self.log_state(session) != Some(WorkState::Idle)
-        {
-            return InjectOutcome::WaitingForTurn("Claude is finishing its current turn".into());
-        }
-        match channel::submit(&self.logs, session, message.text, message.message_id) {
-            Ok(()) => InjectOutcome::Delivered,
-            Err(SendError::Closed) => InjectOutcome::Waiting("Claude is not running".into()),
-            Err(SendError::NotWritten(reason)) => InjectOutcome::Retry(reason),
-            Err(SendError::Partial(reason)) => InjectOutcome::InDoubt(reason),
-        }
+        self.deliver_native_checked(session, message, &|| true)
+    }
+
+    fn deliver_native_checked(
+        &self,
+        session: &str,
+        message: &Message,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> InjectOutcome {
+        deliver_native_checked(&self.logs, session, message.text, message.message_id, admit)
     }
 
     fn observe_one(&self, agent: &Watched) -> Observation {
@@ -258,13 +271,14 @@ impl SpawnFacet for ClaudeAdapter {
         if let Some(agent_environment) = &self.environment {
             environment = agent_environment("claude", environment);
         }
+        let mut environment = crate::relay::workspace::without_workspace_key_env(environment);
         environment.insert(
             "AGENT_RELAY_SPAWN_INPUT".into(),
             first_message(&launch.text),
         );
         // Its turns' state on its output, so a native turn waits for idle.
         environment.insert("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS".into(), "1".into());
-        let arguments = arguments(session_id, launch.full_access);
+        let arguments = arguments(session_id, launch.fork.as_deref(), launch.full_access);
         let unit = crate::relay::spawn::launch::scope_unit(session_id);
         let start = |scope: Option<(&Path, &str)>| {
             start_with_input(
@@ -316,6 +330,27 @@ impl SpawnFacet for ClaudeAdapter {
         })
     }
 
+    /// A Claude Code session whose transcript is in this login's
+    /// `projects/`, where `--resume` finds it, by the folder it ran in.
+    fn fork_directory(&self, target: &Target) -> Option<PathBuf> {
+        if target.kind != SessionKind::ClaudeTerminal {
+            return None;
+        }
+        let (transcript, live) =
+            claude_code::transcript::path(&self.claude, self.table.as_ref(), &target.id)?;
+        if !transcript.starts_with(self.claude.projects()) {
+            return None;
+        }
+        let directory = live.and_then(|session| session.cwd).or_else(|| {
+            read_head(&transcript, LOG_HEAD)?
+                .split(|byte| *byte == b'\n')
+                .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+                .find_map(|entry| entry["cwd"].as_str().map(str::to_string))
+        })?;
+        let directory = PathBuf::from(directory);
+        directory.is_absolute().then_some(directory)
+    }
+
     /// By the process it started or the session it published.
     fn find(&self, intent: &Intent) -> Option<(Target, Option<SpawnedProcess>)> {
         let process = intent.process.or_else(|| {
@@ -357,6 +392,19 @@ impl SpawnFacet for ClaudeAdapter {
             .then(|| self.deliver_native(&target.id, message))
     }
 
+    fn owner_native_supported(&self, target: &Target) -> bool {
+        self.owns(target)
+    }
+    fn deliver_checked(
+        &self,
+        target: &Target,
+        message: &Message,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        (message.native && self.native_input(target))
+            .then(|| self.deliver_native_checked(&target.id, message, admit))
+    }
+
     fn poll_requests(&self, target: &Target) -> Option<bool> {
         self.owns(target)
             .then(|| channel::poll(&self.logs, &target.id) == channel::Poll::Live)
@@ -373,7 +421,9 @@ impl SpawnFacet for ClaudeAdapter {
 /// prompts, MCP elicitations and dialogs come to the core on its output
 /// (`--permission-prompt-tool stdio`) rather than being refused. Like the
 /// broker's workers it loads the person's own MCP servers and connectors.
-pub fn arguments(session_id: &str, full_access: bool) -> Vec<String> {
+/// A fork resumes `fork`'s transcript into its own new session
+/// (`--fork-session`), leaving the original untouched.
+pub fn arguments(session_id: &str, fork: Option<&str>, full_access: bool) -> Vec<String> {
     let mut arguments: Vec<String> = [
         "-p",
         "--input-format",
@@ -389,6 +439,9 @@ pub fn arguments(session_id: &str, full_access: bool) -> Vec<String> {
     ]
     .map(String::from)
     .to_vec();
+    if let Some(source) = fork {
+        arguments.extend(["--resume".into(), source.into(), "--fork-session".into()]);
+    }
     if full_access {
         arguments.push("--dangerously-skip-permissions".into());
     } else {
@@ -496,6 +549,53 @@ fn event_state(event: &Value) -> Option<WorkState> {
         | "control_response"
         | "control_cancel_request" => None,
         _ => Some(WorkState::Working),
+    }
+}
+
+/// Current turn state from `session_id`'s stream-json output log.
+fn session_log_state(logs: &Path, session_id: &str) -> Option<WorkState> {
+    let tail = read_tail(&channel::log_path(logs, session_id), LOG_TAIL)?;
+    log_state(&tail)
+}
+
+/// Writes a native user turn into a spawned Claude's stream-json stdin FIFO
+/// once it is idle.
+pub(crate) fn deliver_native(
+    logs: &Path,
+    session: &str,
+    text: &str,
+    message_id: &str,
+) -> InjectOutcome {
+    deliver_native_checked(logs, session, text, message_id, &|| true)
+}
+
+/// Writes a native user turn into a spawned Claude's stream-json stdin FIFO
+/// once it is idle, checking `admit` immediately before writing.
+pub(crate) fn deliver_native_checked(
+    logs: &Path,
+    session: &str,
+    text: &str,
+    message_id: &str,
+    admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+) -> InjectOutcome {
+    if !channel::reading(logs, session) {
+        return InjectOutcome::Waiting("Claude is not running".into());
+    }
+    if requests::waiting(session) {
+        return InjectOutcome::WaitingForTurn(
+            "Claude is waiting for an answer to its request".into(),
+        );
+    }
+    if channel::starting(logs, session) || session_log_state(logs, session) != Some(WorkState::Idle)
+    {
+        return InjectOutcome::WaitingForTurn("Claude is finishing its current turn".into());
+    }
+    match channel::submit_checked(logs, session, text, message_id, admit) {
+        Ok(()) => InjectOutcome::Delivered,
+        Err(SendError::Admission(outcome)) => outcome,
+        Err(SendError::Closed) => InjectOutcome::Waiting("Claude is not running".into()),
+        Err(SendError::NotWritten(reason)) => InjectOutcome::Retry(reason),
+        Err(SendError::Partial(reason)) => InjectOutcome::InDoubt(reason),
     }
 }
 

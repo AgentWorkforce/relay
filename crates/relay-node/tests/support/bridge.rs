@@ -13,6 +13,7 @@ use agent_relay_node::relay::sessions::{
 };
 use agent_relay_node::relay::store::{SessionKind, Target};
 use agent_relay_node::relay::transport::{CoreReadHalf, CoreStream, CoreWriteHalf};
+use agent_relay_node::relay::workspace::Secret;
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -125,6 +126,13 @@ pub struct FakeSessions(
     pub Mutex<Option<CopilotReceiptGate>>,
     /// The native hook's already-claimed message, when a fixture supplies one.
     pub Mutex<Value>,
+    /// Pids under a host process holding several sessions: their caller is
+    /// unattributed, and these are the sessions that host holds.
+    pub Mutex<HashMap<i32, Vec<DiscoveredSession>>>,
+    /// The live route binding a registration of each target is pinned to.
+    pub Mutex<HashMap<Target, String>>,
+    /// A specific native caller failure, before any registration lookup.
+    pub Mutex<HashMap<i32, CallerMiss>>,
 );
 
 pub struct CopilotReceiptGate {
@@ -154,7 +162,22 @@ impl FakeSessions {
             Mutex::default(),
             Mutex::default(),
             Mutex::default(),
+            Mutex::default(),
+            Mutex::default(),
+            Mutex::default(),
         )
+    }
+
+    /// Makes `reference` the live route binding of `target`, as a Pi
+    /// session's extension registry gives one.
+    pub fn bind_route(&self, target: Target, reference: &str) {
+        self.14.lock().unwrap().insert(target, reference.into());
+    }
+
+    /// Makes `pid` a process under a host holding `held`, so its caller is
+    /// unattributed unless a send token names one of them.
+    pub fn call_from_host(&self, pid: i32, held: Vec<DiscoveredSession>) {
+        self.13.lock().unwrap().insert(pid, held);
     }
 
     /// Makes the provider record `target` as archived.
@@ -175,6 +198,10 @@ impl FakeSessions {
 }
 
 impl SessionDirectory for FakeSessions {
+    fn route_binding(&self, target: &Target) -> Option<String> {
+        self.14.lock().unwrap().get(target).cloned()
+    }
+
     fn copilot_context_accepted(&self, sid: &str, context: &str) -> bool {
         let gate = self.11.lock().unwrap().take();
         if let Some(gate) = gate {
@@ -240,8 +267,14 @@ impl SessionDirectory for FakeSessions {
     }
 
     fn caller(&self, pid: i32) -> Result<DiscoveredSession, CallerMiss> {
+        if let Some(miss) = self.15.lock().unwrap().get(&pid) {
+            return Err(miss.clone());
+        }
         if let Some(file) = self.3.lock().unwrap().get(&pid) {
             return Err(CallerMiss::Unreadable(file.clone()));
+        }
+        if self.13.lock().unwrap().contains_key(&pid) {
+            return Err(CallerMiss::Unattributed);
         }
         self.1
             .lock()
@@ -249,6 +282,16 @@ impl SessionDirectory for FakeSessions {
             .get(&pid)
             .cloned()
             .ok_or(CallerMiss::NotASession)
+    }
+
+    fn caller_among_held(&self, pid: i32, claimed: &Target) -> Option<DiscoveredSession> {
+        self.13
+            .lock()
+            .unwrap()
+            .get(&pid)?
+            .iter()
+            .find(|session| &session.target == claimed)
+            .cloned()
     }
 
     /// Activation admits a session the test names (`.8`) once it is live
@@ -321,6 +364,9 @@ pub struct Injected {
 pub struct FakeInjector {
     pub injected: Mutex<Vec<Injected>>,
     pub outcomes: Mutex<VecDeque<InjectOutcome>>,
+    /// A provider's current result for a particular message, until changed.
+    pub message_outcomes: Mutex<HashMap<String, InjectOutcome>>,
+    pub connect_observed: Mutex<Vec<String>>,
     pub hint: Mutex<Option<String>>,
     pub note: Mutex<Option<String>>,
     pub answers: Mutex<HashMap<String, String>>,
@@ -343,6 +389,13 @@ impl FakeInjector {
 
     pub fn then(&self, outcome: InjectOutcome) {
         self.outcomes.lock().unwrap().push_back(outcome);
+    }
+
+    pub fn set_message_outcome(&self, message: &str, outcome: InjectOutcome) {
+        self.message_outcomes
+            .lock()
+            .unwrap()
+            .insert(message.into(), outcome);
     }
 
     pub fn cancelled(&self) -> Vec<(Target, String)> {
@@ -368,11 +421,22 @@ impl Injector for FakeInjector {
             std::thread::sleep(Duration::from_millis(5));
         }
         self.holding.store(false, Ordering::SeqCst);
+        if let Some(outcome) = self.message_outcomes.lock().unwrap().get(message_id) {
+            return outcome.clone();
+        }
         self.outcomes
             .lock()
             .unwrap()
             .pop_front()
             .unwrap_or(InjectOutcome::Delivered)
+    }
+
+    fn observe_connect(&self, target: &Target, message_id: &str, text: &str) -> InjectOutcome {
+        self.connect_observed
+            .lock()
+            .unwrap()
+            .push(message_id.into());
+        self.inject(target, message_id, text)
     }
 
     fn note_pending(
@@ -434,6 +498,12 @@ pub struct FakeCloud {
     pub account: Mutex<Option<CloudAccount>>,
     pub answers: Mutex<HashMap<String, Result<Value, CloudError>>>,
     pub calls: Mutex<Vec<(String, String, Option<Value>)>>,
+    /// What `device_token` hands out; `None` reads as signed out.
+    pub device_token: Mutex<Option<Secret>>,
+    /// Runs as the request `METHOD path` arrives, before it is answered:
+    /// what changes while that request is in flight.
+    #[allow(clippy::type_complexity)]
+    pub during: Mutex<HashMap<String, Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl FakeCloud {
@@ -446,6 +516,8 @@ impl FakeCloud {
             })),
             answers: Mutex::new(HashMap::new()),
             calls: Mutex::new(Vec::new()),
+            device_token: Mutex::new(None),
+            during: Mutex::new(HashMap::new()),
         }
     }
 
@@ -490,6 +562,9 @@ impl CloudAccess for FakeCloud {
             .lock()
             .unwrap()
             .push((method.into(), path.clone(), body));
+        if let Some(during) = self.during.lock().unwrap().get(&format!("{method} {path}")) {
+            during();
+        }
         let answer = self
             .answers
             .lock()
@@ -499,8 +574,14 @@ impl CloudAccess for FakeCloud {
             .unwrap_or(Err(CloudError::Status {
                 status: 404,
                 message: None,
+                code: None,
             }));
         Box::pin(async move { answer })
+    }
+
+    fn device_token(&self) -> BoxFuture<'_, Option<Secret>> {
+        let token = self.device_token.lock().unwrap().clone();
+        Box::pin(async move { token })
     }
 }
 

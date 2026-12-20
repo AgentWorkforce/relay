@@ -17,9 +17,9 @@ function createFakeEventsSurface() {
     return () => set.delete(handler);
   });
   const emit = (event: RelayMessagingEvent) => {
-    for (const key of new Set([event.type, 'any'])) {
-      for (const handler of handlers.get(key) ?? []) handler(event);
-    }
+    // Relaycast snapshots both sets before invoking the first handler.
+    const pending = [...(handlers.get(event.type) ?? []), ...(handlers.get('any') ?? [])];
+    for (const handler of pending) handler(event);
   };
   const surface = {
     connect: vi.fn(),
@@ -32,7 +32,7 @@ function createFakeEventsSurface() {
     disconnect: ReturnType<typeof vi.fn>;
     subscribe: ReturnType<typeof vi.fn>;
   };
-  return { surface, emit };
+  return { surface, emit, on, listenerCount: () => handlers.get('any')?.size ?? 0 };
 }
 
 function messageCreated(messageId: string, text = 'hi', channel = 'general'): RelayMessagingEvent {
@@ -44,7 +44,7 @@ function messageCreated(messageId: string, text = 'hi', channel = 'general'): Re
 }
 
 describe('createEventFanIn', () => {
-  it('forwards events from a source added before connect', () => {
+  it('keeps an already streaming source silent until the first connect', () => {
     const fanIn = createEventFanIn(undefined);
     const { surface, emit } = createFakeEventsSurface();
     fanIn.addSource(surface);
@@ -54,6 +54,9 @@ describe('createEventFanIn', () => {
       received.push(event);
     });
 
+    emit(messageCreated('before-connect'));
+    expect(received).toHaveLength(0);
+    expect(surface.on).not.toHaveBeenCalled();
     fanIn.connect();
     expect(surface.connect).toHaveBeenCalledTimes(1);
 
@@ -153,6 +156,140 @@ describe('createEventFanIn', () => {
     expect(received).toHaveLength(2);
   });
 
+  it('keeps a source added after disconnect silent until reconnect', async () => {
+    const fanIn = createEventFanIn(undefined);
+    fanIn.addSource(createFakeEventsSurface().surface);
+    const handler = vi.fn();
+    fanIn.on('messageCreated', handler);
+    fanIn.connect();
+    await fanIn.disconnect();
+
+    // Another owner can have an active connection to a newly registered source.
+    const late = createFakeEventsSurface();
+    fanIn.addSource(late.surface);
+    late.emit(messageCreated('while-disconnected'));
+    expect(handler).not.toHaveBeenCalled();
+
+    fanIn.connect();
+    late.emit(messageCreated('after-reconnect'));
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(handler).toHaveBeenCalledWith(messageCreated('after-reconnect'));
+  });
+
+  it('keeps a source added during teardown idle and forwards once per connection', async () => {
+    const fanIn = createEventFanIn(undefined);
+    const initial = createFakeEventsSurface();
+    const late = createFakeEventsSurface();
+    const handler = vi.fn();
+    fanIn.on('any', handler);
+    fanIn.addSource(initial.surface);
+    fanIn.connect();
+    const closing = fanIn.disconnect();
+    fanIn.addSource(late.surface);
+    late.emit(messageCreated('closing'));
+    await closing;
+    expect(late.surface.disconnect).not.toHaveBeenCalled();
+    expect(late.surface.on).not.toHaveBeenCalled();
+
+    for (let cycle = 1; cycle <= 2; cycle++) {
+      fanIn.connect();
+      fanIn.addSource(late.surface);
+      fanIn.connect();
+      late.emit(messageCreated('live'));
+      await fanIn.disconnect();
+      expect(late.listenerCount()).toBe(0);
+      late.emit(messageCreated('idle'));
+      expect(handler).toHaveBeenCalledTimes(cycle);
+      expect(late.surface.on).toHaveBeenCalledTimes(cycle);
+    }
+  });
+
+  it('stops connecting other sources when a synchronous listener disconnects', async () => {
+    const fanIn = createEventFanIn(undefined);
+    const first = createFakeEventsSurface();
+    const second = createFakeEventsSurface();
+    fanIn.addSource(first.surface);
+    fanIn.addSource(second.surface);
+    first.surface.connect.mockImplementationOnce(() => first.emit(messageCreated('stop')));
+    let closing: Promise<void> | undefined;
+    fanIn.on('messageCreated', () => {
+      closing = fanIn.disconnect();
+    });
+    const handler = vi.fn();
+    fanIn.on('any', handler);
+
+    fanIn.connect();
+    await closing;
+    second.emit(messageCreated('idle'));
+    expect(second.surface.connect).not.toHaveBeenCalled();
+    expect(second.surface.on).not.toHaveBeenCalled();
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it('connects a source added synchronously by another source exactly once', () => {
+    const fanIn = createEventFanIn(undefined);
+    const first = createFakeEventsSurface();
+    const late = createFakeEventsSurface();
+    fanIn.addSource(first.surface);
+    first.surface.connect.mockImplementationOnce(() => {
+      fanIn.connect();
+      fanIn.addSource(late.surface);
+    });
+    fanIn.connect();
+    expect(first.surface.connect).toHaveBeenCalledTimes(1);
+    expect(late.surface.connect).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])(
+    'drops a previously copied callback (immediate reconnect: %s)',
+    async (reconnect) => {
+      const fanIn = createEventFanIn(undefined);
+      const source = createFakeEventsSurface();
+      const handler = vi.fn();
+      fanIn.on('any', handler);
+      fanIn.addSource(source.surface);
+      fanIn.connect();
+      let closing: Promise<void> | undefined;
+      const off = source.surface.on('messageCreated', () => {
+        off();
+        closing = fanIn.disconnect();
+        if (reconnect) fanIn.connect();
+      });
+      source.emit(messageCreated('stale'));
+      await closing;
+      expect(handler).not.toHaveBeenCalled();
+      expect(source.surface.disconnect).toHaveBeenCalledTimes(reconnect ? 0 : 1);
+      source.emit(messageCreated('live'));
+      expect(handler).toHaveBeenCalledTimes(reconnect ? 1 : 0);
+    }
+  );
+
+  it('isolates subscription and cleanup failures so other sources can connect and detach', async () => {
+    const onError = vi.fn();
+    const fanIn = createEventFanIn(undefined, { onError });
+    const broken = createFakeEventsSurface();
+    const working = createFakeEventsSurface();
+    const failure = new Error('subscription failed');
+    broken.on.mockImplementationOnce(() => {
+      throw failure;
+    });
+    fanIn.addSource(broken.surface);
+    fanIn.addSource(working.surface);
+    fanIn.connect();
+    expect(onError).toHaveBeenCalledWith(failure);
+    expect(working.listenerCount()).toBe(1);
+    await fanIn.disconnect();
+
+    const cleanupFailure = new Error('cleanup failed');
+    broken.on.mockReturnValueOnce(() => {
+      throw cleanupFailure;
+    });
+    fanIn.connect();
+    await fanIn.disconnect();
+    expect(onError).toHaveBeenCalledWith(cleanupFailure);
+    expect(working.listenerCount()).toBe(0);
+  });
+
   it('never dedupes per-source transport events', () => {
     const fanIn = createEventFanIn(undefined);
     const a = createFakeEventsSurface();
@@ -223,6 +360,40 @@ describe('createEventFanIn', () => {
       vi.advanceTimersByTime(1001);
       expect(onError).toHaveBeenCalledTimes(1);
       expect(String(onError.mock.calls[0][0])).toContain('no registered agent');
+    });
+
+    it('does not revive the workspace fallback or warning for an agent added while idle', async () => {
+      const fallback = createFakeEventsSurface();
+      const agent = createFakeEventsSurface();
+      const onError = vi.fn();
+      const handler = vi.fn();
+      const fanIn = createEventFanIn(fallback.surface, { onError, noSourceWarningMs: 1000 });
+      fanIn.on('any', handler);
+      fanIn.connect();
+      await fanIn.disconnect();
+      expect(vi.getTimerCount()).toBe(0);
+      fanIn.addSource(agent.surface);
+      expect(fanIn.hasAgentSources()).toBe(true);
+      agent.emit(messageCreated('idle'));
+      fanIn.connect();
+      vi.advanceTimersByTime(1001);
+      fallback.emit(messageCreated('fallback'));
+      agent.emit(messageCreated('live'));
+      expect(fallback.surface.connect).toHaveBeenCalledTimes(1);
+      expect(onError).not.toHaveBeenCalled();
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect(handler).toHaveBeenCalledWith(messageCreated('live'));
+    });
+
+    it('retires the fallback when its connect callback adds the first agent', () => {
+      const fallback = createFakeEventsSurface();
+      const fanIn = createEventFanIn(fallback.surface);
+      const agent = createFakeEventsSurface();
+      fallback.surface.connect.mockImplementationOnce(() => fanIn.addSource(agent.surface));
+      fanIn.connect();
+      expect(fallback.surface.disconnect).toHaveBeenCalledTimes(1);
+      expect(agent.surface.connect).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
     });
 
     it('stays silent when an agent source arrives in time', () => {

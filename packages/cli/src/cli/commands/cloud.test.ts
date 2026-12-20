@@ -69,11 +69,12 @@ import {
   ensureAuthenticated,
   ensureCloudSession,
   readStoredAuth,
+  upsertCloudWorkerRecord,
 } from '@agent-relay/cloud';
 import { track } from '../telemetry/index.js';
 
 import { buildCloudSyncPatchExcludeArgs, registerCloudCommands, type CloudDependencies } from './cloud.js';
-import { createDefaultAssignmentRunner } from './cloud-worker.js';
+import { createDefaultAssignmentRunner, registerCloudWorkerCommands } from './cloud-worker.js';
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -143,7 +144,6 @@ describe('registerCloudCommands', () => {
     expect(cloud).toBeDefined();
     expect(cloud?.commands.map((command) => command.name())).toEqual([
       'worker',
-      'room',
       'integration',
       'login',
       'logout',
@@ -167,6 +167,14 @@ describe('registerCloudCommands', () => {
       vi.mocked(readStoredAuth).mockResolvedValue(null);
       vi.mocked(ensureAuthenticated).mockResolvedValue({} as never);
       cloudMocks.isHeadlessEnvironment.mockReturnValue(false);
+    });
+
+    it.each(['', ' ${CLOUD_URL} '])('rejects an unusable --api-url %j before login', async (value) => {
+      const { program } = createHarness();
+      await expect(
+        program.parseAsync(['cloud', 'login', '--api-url', value], { from: 'user' })
+      ).rejects.toThrow();
+      expect(vi.mocked(ensureAuthenticated)).not.toHaveBeenCalled();
     });
 
     it('exposes --device for headless hosts', () => {
@@ -344,6 +352,322 @@ describe('registerCloudCommands', () => {
     );
   });
 
+  it.each([false, true])('re-enters the standalone executable for a daemon (live PID: %s)', async (live) => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-worker-daemon-'));
+    const worker = {
+      baseUrl: 'https://cloud.test',
+      workerId: 'wrk_1',
+      pid: live ? process.pid : undefined,
+      workerToken: 'ocl_wrk_secret',
+      name: 'demo',
+      heartbeatIntervalMs: 30_000,
+      registeredAt: '2026-06-13T00:00:00.000Z',
+      updatedAt: '2026-06-13T00:00:00.000Z',
+    };
+    cloudMocks.resolveCloudWorkerRecord.mockReturnValueOnce(worker);
+    const child = new EventEmitter() as EventEmitter & { pid: number; unref: ReturnType<typeof vi.fn> };
+    child.pid = process.pid;
+    child.unref = vi.fn();
+    const spawned = Promise.withResolvers<void>();
+    const spawnProcess = vi.fn(() => {
+      spawned.resolve();
+      return child;
+    }) as never;
+    const program = new Command();
+    program.exitOverride();
+    registerCloudWorkerCommands(program, {
+      log: vi.fn(),
+      error: vi.fn(),
+      exit: vi.fn() as never,
+      env: { AGENT_RELAY_HOME: tmpHome },
+      spawnProcess,
+      now: () => new Date('2026-06-13T00:00:00.000Z'),
+      cwd: () => '/checkout',
+      fetchImpl: vi.fn() as never,
+      resolveAgentRelayCliEntrypoint: () => '/$bunfs/root/packages/cli/dist/cli/index.js',
+    });
+
+    vi.useFakeTimers();
+    try {
+      const run = program.parseAsync(['worker', 'start', '--daemon', '--once'], { from: 'user' });
+      await spawned.promise;
+      vi.advanceTimersByTime(499);
+      expect(upsertCloudWorkerRecord).not.toHaveBeenCalled();
+      expect(child.unref).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      await run;
+
+      expect(spawnProcess).toHaveBeenCalledWith(
+        process.execPath,
+        [
+          'cloud',
+          'worker',
+          'start',
+          '--worker-id',
+          'wrk_1',
+          '--base-url',
+          'https://cloud.test',
+          '--foreground-child',
+          '--once',
+        ],
+        expect.objectContaining({ detached: true })
+      );
+      expect(child.unref).toHaveBeenCalledOnce();
+      if (live) {
+        expect(upsertCloudWorkerRecord).not.toHaveBeenCalled();
+      } else {
+        expect(upsertCloudWorkerRecord).toHaveBeenCalledWith(
+          expect.objectContaining({ pid: process.pid }),
+          expect.anything()
+        );
+      }
+    } finally {
+      vi.useRealTimers();
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['SIGINT', 'SIGTERM'] as const)(
+    'cancels a detached worker on %s during startup',
+    async (signal) => {
+      const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-worker-cancel-'));
+      const before = process.listeners(signal);
+      const child = Object.assign(new EventEmitter(), {
+        pid: process.pid,
+        kill: vi.fn(() => {
+          // A worker may exit cleanly after handling SIGTERM, even in --once mode.
+          queueMicrotask(() => child.emit('exit', 0, null));
+          return true;
+        }),
+        unref: vi.fn(),
+      });
+      cloudMocks.resolveCloudWorkerRecord.mockReturnValueOnce({
+        baseUrl: 'https://cloud.test',
+        workerId: 'wrk_1',
+        name: 'demo',
+      });
+      const program = new Command();
+      registerCloudWorkerCommands(program, {
+        env: { AGENT_RELAY_HOME: tmpHome },
+        log: vi.fn(),
+        spawnProcess: vi.fn(() => {
+          queueMicrotask(() => {
+            // Invoke only this command's listener, never signal the test runner.
+            for (const listener of process.listeners(signal)) {
+              if (!before.includes(listener)) listener(signal);
+            }
+          });
+          return child;
+        }) as never,
+      });
+      try {
+        await expect(
+          program.parseAsync(['worker', 'start', '--daemon', '--once'], { from: 'user' })
+        ).rejects.toThrow(/cancelled/);
+        expect(child.kill).toHaveBeenCalledWith('SIGTERM');
+        expect(child.unref).not.toHaveBeenCalled();
+        expect(upsertCloudWorkerRecord).not.toHaveBeenCalled();
+        expect(process.listeners(signal)).toEqual(before);
+      } finally {
+        fs.rmSync(tmpHome, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it.each(['ignored', 'false', 'throws', 'error', 'no exit'] as const)(
+    'bounds shutdown when the detached worker does not exit on SIGTERM (%s)',
+    async (outcome) => {
+      const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-worker-shutdown-'));
+      const before = process.listeners('SIGINT');
+      const child = Object.assign(new EventEmitter(), {
+        pid: process.pid,
+        unref: vi.fn(),
+        kill: vi.fn((signal: string) => {
+          if (outcome === 'throws') throw new Error('kill failed');
+          if (outcome === 'error') child.emit('error', new Error('kill failed'));
+          if (outcome === 'ignored' && signal === 'SIGKILL') child.emit('exit', null, signal);
+          return outcome !== 'false' && outcome !== 'error';
+        }),
+      });
+      cloudMocks.resolveCloudWorkerRecord.mockReturnValueOnce({
+        baseUrl: 'https://cloud.test',
+        workerId: 'wrk_1',
+        name: 'demo',
+      });
+      const program = new Command();
+      const spawned = Promise.withResolvers<void>();
+      registerCloudWorkerCommands(program, {
+        env: { AGENT_RELAY_HOME: tmpHome },
+        log: vi.fn(),
+        spawnProcess: (() => {
+          spawned.resolve();
+          return child;
+        }) as never,
+      });
+      vi.useFakeTimers();
+      try {
+        const run = program.parseAsync(['worker', 'start', '--daemon'], { from: 'user' });
+        await spawned.promise;
+        const cancel = process.listeners('SIGINT').find((listener) => !before.includes(listener))!;
+        cancel('SIGINT');
+        cancel('SIGINT');
+        vi.advanceTimersByTime(3499);
+        expect(child.kill.mock.calls).toEqual([['SIGTERM']]);
+        vi.advanceTimersByTime(1001);
+        await expect(run).rejects.toThrow(outcome === 'ignored' ? /cancelled/ : /could not confirm.*PID/);
+        expect(child.kill.mock.calls).toEqual([['SIGTERM'], ['SIGKILL']]);
+        expect(child.unref).toHaveBeenCalledTimes(outcome === 'ignored' ? 0 : 1);
+        expect(upsertCloudWorkerRecord).not.toHaveBeenCalled();
+        expect(process.listeners('SIGINT')).toEqual(before);
+        expect(child.listenerCount('error')).toBe(0);
+        expect(child.listenerCount('exit')).toBe(0);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+        fs.rmSync(tmpHome, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it.each(['../outside', '..\\outside', 'C:outside'])(
+    'rejects unsafe worker IDs before accessing daemon logs (%s)',
+    async (workerId) => {
+      const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-worker-path-'));
+      const worker = { baseUrl: 'https://cloud.test', workerId, name: 'demo' };
+      cloudMocks.resolveCloudWorkerRecord.mockReturnValueOnce(worker).mockReturnValueOnce(worker);
+      const program = new Command();
+      const spawnProcess = vi.fn(() => {
+        throw new Error('unexpected spawn');
+      });
+      registerCloudWorkerCommands(program, { env: { AGENT_RELAY_HOME: tmpHome }, spawnProcess });
+      try {
+        await expect(program.parseAsync(['worker', 'start', '--daemon'], { from: 'user' })).rejects.toThrow(
+          /Invalid worker ID/
+        );
+        await expect(program.parseAsync(['worker', 'logs'], { from: 'user' })).rejects.toThrow(
+          /Invalid worker ID/
+        );
+        expect(spawnProcess).not.toHaveBeenCalled();
+        expect(fs.readdirSync(tmpHome)).toEqual([]);
+      } finally {
+        fs.rmSync(tmpHome, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it('shows the first failed daemon log without a saved PID or log path', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-worker-logs-'));
+    const worker = { baseUrl: 'https://cloud.test', workerId: 'wrk_1', name: 'demo' };
+    cloudMocks.resolveCloudWorkerRecord.mockReturnValueOnce(worker).mockReturnValueOnce(worker);
+    const program = new Command();
+    registerCloudWorkerCommands(program, {
+      env: { AGENT_RELAY_HOME: tmpHome },
+      log: vi.fn(),
+      spawnProcess: vi.fn((_cmd, _args, options) => {
+        fs.writeSync(options.stdio[2], 'failed to bootstrap');
+        const child = new EventEmitter();
+        queueMicrotask(() => child.emit('exit', 1, null));
+        return child;
+      }) as never,
+    });
+    const write = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    try {
+      await expect(program.parseAsync(['worker', 'start', '--daemon'], { from: 'user' })).rejects.toThrow(
+        /code 1/
+      );
+      expect(upsertCloudWorkerRecord).not.toHaveBeenCalled();
+      await program.parseAsync(['worker', 'logs'], { from: 'user' });
+      expect(write).toHaveBeenCalledWith('failed to bootstrap');
+      if (process.platform !== 'win32') {
+        const logPath = path.join(tmpHome, 'cloud-workers', 'wrk_1.log');
+        expect(fs.statSync(logPath).mode & 0o077).toBe(0);
+      }
+    } finally {
+      write.mockRestore();
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    'spawn error',
+    'missing pid',
+    'interrupted spawn error',
+    'exit code',
+    'signal',
+    'clean exit',
+    'completed once',
+    'once with live daemon',
+    'already exited',
+  ] as const)('checks daemon startup before saving the worker (%s)', async (outcome) => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-worker-start-'));
+    const log = vi.fn();
+    const before = process.listeners('SIGINT');
+    const child = Object.assign(new EventEmitter(), {
+      pid: outcome === 'missing pid' || outcome.endsWith('spawn error') ? undefined : process.pid,
+      exitCode: outcome === 'already exited' ? 17 : null,
+      unref: vi.fn(),
+    });
+    cloudMocks.resolveCloudWorkerRecord.mockReturnValueOnce({
+      baseUrl: 'https://cloud.test',
+      workerId: 'wrk_1',
+      name: 'demo',
+      pid: outcome === 'once with live daemon' ? process.pid : undefined,
+    });
+    const program = new Command();
+    registerCloudWorkerCommands(program, {
+      env: { AGENT_RELAY_HOME: tmpHome },
+      log,
+      spawnProcess: vi.fn(() => {
+        queueMicrotask(() => {
+          if (outcome === 'already exited') return;
+          if (outcome === 'missing pid') {
+            vi.advanceTimersByTime(500);
+            return;
+          }
+          if (outcome === 'interrupted spawn error') {
+            process.listeners('SIGINT').find((listener) => !before.includes(listener))!('SIGINT');
+          }
+          if (outcome.endsWith('spawn error')) child.emit('error', new Error('spawn failed'));
+          else if (outcome === 'signal') child.emit('exit', null, 'SIGTERM');
+          else child.emit('exit', outcome === 'exit code' ? 1 : 0, null);
+        });
+        return child;
+      }) as never,
+    });
+    const args = ['worker', 'start', '--daemon'];
+    const once = outcome === 'completed once' || outcome === 'once with live daemon';
+    if (once) args.push('--once');
+    vi.useFakeTimers();
+    try {
+      const run = program.parseAsync(args, { from: 'user' });
+      if (once) {
+        await run;
+        if (outcome === 'once with live daemon') {
+          expect(upsertCloudWorkerRecord).not.toHaveBeenCalled();
+        } else {
+          expect(upsertCloudWorkerRecord).toHaveBeenCalledWith(
+            expect.objectContaining({ pid: undefined, logPath: expect.any(String) }),
+            expect.anything()
+          );
+        }
+        expect(log).toHaveBeenCalledWith(expect.stringContaining('completed'));
+      } else {
+        await expect(run).rejects.toThrow(
+          outcome.endsWith('spawn error') ? /spawn failed.*Logs/ : /Cloud worker daemon.*[Ll]ogs/
+        );
+        expect(upsertCloudWorkerRecord).not.toHaveBeenCalled();
+      }
+      expect(log).not.toHaveBeenCalledWith(expect.stringContaining('daemon started'));
+      expect(process.listeners('SIGINT')).toEqual(before);
+      expect(child.listenerCount('error')).toBe(0);
+      expect(child.listenerCount('exit')).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
   it('materializes Cloud assignments into relayflows args and child env without persisting secrets', async () => {
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-worker-relayflows-'));
     const spawnCalls: Array<{
@@ -408,7 +732,7 @@ describe('registerCloudCommands', () => {
         now: () => new Date('2026-06-13T00:00:00.000Z'),
         cwd: () => tmpHome,
         fetchImpl: vi.fn() as never,
-        resolveRelayflowsCliEntrypoint: () => '/opt/relayflows/dist/cli.js',
+        resolveAgentRelayCliEntrypoint: () => '/opt/agent-relay/dist/cli/index.js',
       });
 
       await runner({
@@ -421,7 +745,7 @@ describe('registerCloudCommands', () => {
           relaycastBaseUrl: 'https://relaycast.test',
           relayfileUrl: 'https://relayfile.test',
           relayfileToken: 'relayfile_secret',
-          workflow: 'version: "1.0"\nworkflows: []\n',
+          workflow: 'version: "0.1.0"\nname: cloud-worker-test\nsteps: []\n',
           fileType: 'yaml',
           sourceFileType: 'yaml',
           workflowFileName: '../workflow.yaml',
@@ -435,9 +759,6 @@ describe('registerCloudCommands', () => {
           envSecrets: {
             OPENAI_API_KEY: 'sk-secret',
           },
-          resumeRunId: 'run_previous',
-          startFrom: 'repair',
-          previousRunId: 'run_cache',
         },
         worker,
         signal: new AbortController().signal,
@@ -461,17 +782,7 @@ describe('registerCloudCommands', () => {
       const call = spawnCalls[0]!;
       const workflowPath = path.join(tmpHome, 'cloud-workers', 'runs', 'run_relayflows', 'workflow.yaml');
       expect(call.command).toBe(process.execPath);
-      expect(call.args).toEqual([
-        '/opt/relayflows/dist/cli.js',
-        'run',
-        workflowPath,
-        '--resume',
-        'run_previous',
-        '--start-from',
-        'repair',
-        '--previous-run-id',
-        'run_cache',
-      ]);
+      expect(call.args).toEqual(['/opt/agent-relay/dist/cli/index.js', 'flows', 'run', workflowPath]);
       expect(call.cwd).toBe(path.dirname(workflowPath));
       expect(call.env).toMatchObject({
         BASE_ENV: 'kept',
@@ -486,7 +797,7 @@ describe('registerCloudCommands', () => {
       });
 
       const workflowFile = fs.readFileSync(workflowPath, 'utf-8');
-      expect(workflowFile).toBe('version: "1.0"\nworkflows: []\n');
+      expect(workflowFile).toBe('version: "0.1.0"\nname: cloud-worker-test\nsteps: []\n');
       expect(fs.readFileSync(path.join(path.dirname(workflowPath), 'lib', 'helper.txt'), 'utf-8')).toBe(
         'helper from main archive'
       );
@@ -497,6 +808,126 @@ describe('registerCloudCommands', () => {
       expect(persisted).not.toContain('sk-secret');
       expect(persisted).not.toContain('relayfile_secret');
       expect(persisted).not.toContain('rk_live_secret');
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses state-bearing assignments before invoking the v2 worker runtime', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-worker-state-selector-'));
+    const spawnProcess = vi.fn();
+    const fetchImpl = vi.fn();
+    const runner = createDefaultAssignmentRunner({
+      log: vi.fn(),
+      error: vi.fn(),
+      exit: vi.fn() as never,
+      env: { AGENT_RELAY_HOME: tmpHome },
+      spawnProcess: spawnProcess as never,
+      now: () => new Date('2026-06-13T00:00:00.000Z'),
+      cwd: () => tmpHome,
+      fetchImpl: fetchImpl as never,
+      resolveAgentRelayCliEntrypoint: () => '/opt/agent-relay/dist/cli/index.js',
+    });
+
+    try {
+      await expect(
+        runner({
+          assignment: { runId: 'run_stateful' } as never,
+          payload: {
+            runId: 'run_stateful',
+            workspaceId: 'rw_1',
+            relayWorkspaceId: 'rw_relay',
+            relaycastApiKey: 'rk_live_secret',
+            relayfileUrl: 'https://relayfile.test',
+            relayfileToken: 'relayfile_secret',
+            workflow: 'version: "0.1.0"\nname: cloud-worker-test\nsteps: []\n',
+            fileType: 'yaml',
+            sourceFileType: 'yaml',
+            workflowFileName: 'workflow.yaml',
+            s3CodeKey: 'code/archive.tgz',
+            cliCredentials: {
+              ref: 'sh_clicred_ref',
+              path: '/api/v1/workers/{workerId}/assignments/run_stateful/cli-credentials',
+            },
+            resumeRunId: 'run_previous',
+            startFrom: 'repair',
+            previousRunId: 'run_cache',
+          },
+          worker: {
+            baseUrl: 'https://cloud.test',
+            workerId: 'wrk_1',
+            workerToken: 'ocl_wrk_secret',
+            name: 'demo',
+            heartbeatIntervalMs: 30_000,
+            registeredAt: '2026-06-13T00:00:00.000Z',
+            updatedAt: '2026-06-13T00:00:00.000Z',
+          },
+          signal: new AbortController().signal,
+        })
+      ).rejects.toThrow(/state-bearing v2 assignment selectors: resumeRunId, startFrom, previousRunId/);
+      expect(spawnProcess).not.toHaveBeenCalled();
+      expect(cloudMocks.downloadCloudWorkerAssignmentStorage).not.toHaveBeenCalled();
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(fs.existsSync(path.join(tmpHome, 'cloud-workers', 'runs', 'run_stateful'))).toBe(false);
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it('supplies explicit empty input to TypeScript Cloud worker flows', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-worker-typescript-'));
+    const spawnProcess = vi.fn((_command: string, _args: string[]) => {
+      const child = new EventEmitter() as EventEmitter & { killed: boolean; kill: () => boolean };
+      child.killed = false;
+      child.kill = () => true;
+      queueMicrotask(() => child.emit('exit', 0, null));
+      return child;
+    }) as never;
+    const runner = createDefaultAssignmentRunner({
+      log: vi.fn(),
+      error: vi.fn(),
+      exit: vi.fn() as never,
+      env: { AGENT_RELAY_HOME: tmpHome },
+      spawnProcess,
+      now: () => new Date('2026-06-13T00:00:00.000Z'),
+      cwd: () => '/checkout',
+      fetchImpl: vi.fn() as never,
+      resolveAgentRelayCliEntrypoint: () => 'packages/cli/dist/cli/index.js',
+    });
+
+    try {
+      await runner({
+        assignment: { runId: 'run_typescript' } as never,
+        payload: {
+          runId: 'run_typescript',
+          workspaceId: 'rw_1',
+          relayWorkspaceId: 'rw_relay',
+          relaycastApiKey: 'rk_live_secret',
+          relayfileUrl: 'https://relayfile.test',
+          relayfileToken: 'relayfile_secret',
+          workflow: 'export default async function flow() {}\n',
+          fileType: 'ts',
+          sourceFileType: 'ts',
+          workflowFileName: 'review.flow.ts',
+        },
+        worker: {
+          baseUrl: 'https://cloud.test',
+          workerId: 'wrk_1',
+          workerToken: 'ocl_wrk_secret',
+          name: 'demo',
+          heartbeatIntervalMs: 30_000,
+          registeredAt: '2026-06-13T00:00:00.000Z',
+          updatedAt: '2026-06-13T00:00:00.000Z',
+        },
+        signal: new AbortController().signal,
+      });
+
+      const workflowPath = path.join(tmpHome, 'cloud-workers', 'runs', 'run_typescript', 'review.flow.ts');
+      expect(spawnProcess).toHaveBeenCalledWith(
+        process.execPath,
+        ['/checkout/packages/cli/dist/cli/index.js', 'flows', 'run', workflowPath, '--input', '{}'],
+        expect.objectContaining({ cwd: path.dirname(workflowPath) })
+      );
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
@@ -887,6 +1318,18 @@ describe('registerCloudCommands', () => {
     expect(optionNames).toContain('--poll-interval');
   });
 
+  it.each([
+    ['--offset', '1e6'],
+    ['--offset', '9007199254740993'],
+    ['--poll-interval', '1m'],
+  ])('rejects invalid log arguments %s %s', async (flag, value) => {
+    const { program } = createHarness();
+
+    await expect(
+      program.parseAsync(['cloud', 'logs', 'run-1', flag, value], { from: 'user' })
+    ).rejects.toMatchObject({ code: 'commander.invalidArgument' });
+  });
+
   it('sync has --dry-run option', () => {
     const { program } = createHarness();
     const cloud = program.commands.find((command) => command.name() === 'cloud');
@@ -900,12 +1343,12 @@ describe('registerCloudCommands', () => {
   it('sync excludes volatile workflow bookkeeping files when applying patches', () => {
     const args = buildCloudSyncPatchExcludeArgs();
 
-    expect(args).toContain('--exclude=".agent-bin/**"');
-    expect(args).toContain('--exclude=".relayfile.acl"');
-    expect(args).toContain('--exclude=".relayfile-mount-state.json"');
-    expect(args).toContain('--exclude=".relayfile-mount-state.json.tmp-*"');
-    expect(args).toContain('--exclude=".trajectories/**"');
-    expect(args).toContain('--exclude=".workflow-context/**"');
+    expect(args).toContain('--exclude=.agent-bin/**');
+    expect(args).toContain('--exclude=.relayfile.acl');
+    expect(args).toContain('--exclude=.relayfile-mount-state.json');
+    expect(args).toContain('--exclude=.relayfile-mount-state.json.tmp-*');
+    expect(args).toContain('--exclude=.trajectories/**');
+    expect(args).toContain('--exclude=.workflow-context/**');
   });
 
   it('registers cloud cancel subcommand', () => {
@@ -965,6 +1408,96 @@ describe('registerCloudCommands', () => {
     expect(deps.log).toHaveBeenCalledWith('  relay: push failed: base_branch_moved: Base branch moved');
   });
 
+  it.each([undefined, null, 42, '', ' \t\r\n'])(
+    'cloud sync rejects missing patch data (%s)',
+    async (patch) => {
+      const { program, deps } = createHarness();
+      cloudMocks.syncWorkflowPatch.mockResolvedValueOnce({ hasChanges: true, patch });
+
+      await expect(
+        program.parseAsync(['cloud', 'sync', 'run-42', '--dry-run'], { from: 'user' })
+      ).rejects.toThrow('Server reported changes but returned no patch data');
+      expect(deps.log).not.toHaveBeenCalledWith(expect.stringContaining('No changes to sync'));
+    }
+  );
+
+  it.each(['', ' \n', 42])('cloud sync validates every changed patch before printing (%s)', async (patch) => {
+    const { program, deps } = createHarness();
+    cloudMocks.syncWorkflowPatch.mockResolvedValueOnce({
+      patches: {
+        cloud: { patch: 'CLOUD_PATCH_BODY', hasChanges: true },
+        relay: { patch, hasChanges: true },
+      },
+    });
+
+    await expect(
+      program.parseAsync(['cloud', 'sync', 'run-42', '--dry-run'], { from: 'user' })
+    ).rejects.toThrow('Server reported changes but returned no patch data');
+    expect(deps.log).not.toHaveBeenCalledWith(expect.stringContaining('Patch for "cloud"'));
+  });
+
+  it.each([null, 1, {}, { hasChanges: 'false', patch: 'ignored' }])(
+    'cloud sync rejects malformed paths before printing patches (%j)',
+    async (entry) => {
+      const { program, deps } = createHarness();
+      cloudMocks.syncWorkflowPatch.mockResolvedValueOnce({
+        patches: { cloud: { hasChanges: true, patch: 'valid' }, relay: entry },
+      });
+
+      await expect(
+        program.parseAsync(['cloud', 'sync', 'run-42', '--dry-run'], { from: 'user' })
+      ).rejects.toThrow('Malformed per-path patch');
+      expect(deps.log).not.toHaveBeenCalledWith(expect.stringContaining('Patch for'));
+    }
+  );
+
+  it.each([
+    { hasChanges: true, patch: ' \n' },
+    { hasChanges: true, patches: {} },
+    { hasChanges: true, patches: [] },
+    { hasChanges: true, patches: null },
+    { patches: { relay: { hasChanges: true, patch: null } } },
+  ])('cloud sync rejects invalid data before attempting to apply (%j)', async (response) => {
+    const { program, deps } = createHarness();
+    cloudMocks.syncWorkflowPatch.mockResolvedValueOnce(response);
+
+    await expect(program.parseAsync(['cloud', 'sync', 'run-42'], { from: 'user' })).rejects.toThrow(
+      /no patch data|Malformed per-path patch/
+    );
+    expect(deps.log).not.toHaveBeenCalledWith(expect.stringContaining('No changes to sync'));
+  });
+
+  it('cloud sync applies a legacy patch with a literal temporary path', async () => {
+    const { program, deps } = createHarness();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync $HOME-'));
+    const tmpdir = vi.spyOn(os, 'tmpdir').mockReturnValue(dir);
+    try {
+      cloudMocks.syncWorkflowPatch.mockResolvedValueOnce({
+        hasChanges: true,
+        patch:
+          'diff --git a/x b/x\nnew file mode 100644\n--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+hello\n' +
+          'diff --git a/.relayfile.acl b/.relayfile.acl\nnew file mode 100644\n' +
+          '--- /dev/null\n+++ b/.relayfile.acl\n@@ -0,0 +1 @@\n+ignored\n',
+      });
+      await program.parseAsync(['cloud', 'sync', 'run-42', '--dir', dir], { from: 'user' });
+      expect(fs.readFileSync(path.join(dir, 'x'), 'utf8')).toBe('hello\n');
+      expect(fs.existsSync(path.join(dir, '.relayfile.acl'))).toBe(false);
+      expect(deps.log).toHaveBeenCalledWith('Patch applied successfully.');
+    } finally {
+      tmpdir.mockRestore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('cloud sync refuses to auto-apply even one named patch and sanitizes its label', async () => {
+    const { program, deps } = createHarness();
+    cloudMocks.syncWorkflowPatch.mockResolvedValueOnce({
+      patches: { 'relay\n\x1b[31mrepo': { hasChanges: true, patch: 'diff' } },
+    });
+    await expect(program.parseAsync(['cloud', 'sync', 'run-42'], { from: 'user' })).rejects.toThrow('exit:1');
+    expect(deps.error).toHaveBeenCalledWith(expect.stringContaining('1 per-path patch (relay repo)'));
+  });
+
   it('cloud sync refuses to apply multi-path responses (no silent data loss)', async () => {
     const { program, deps } = createHarness();
     cloudMocks.syncWorkflowPatch.mockResolvedValueOnce({
@@ -982,16 +1515,23 @@ describe('registerCloudCommands', () => {
     expect(deps.log).not.toHaveBeenCalledWith('No changes to sync — the workflow did not modify any files.');
   });
 
-  it('cloud sync --dry-run prints each multi-path patch', async () => {
+  it('cloud sync --dry-run prints only changed patches with their original whitespace', async () => {
     const { program, deps } = createHarness();
+    const patch = '  CLOUD_PATCH_BODY \r\n';
     cloudMocks.syncWorkflowPatch.mockResolvedValueOnce({
       patches: {
-        cloud: { patch: 'CLOUD_PATCH_BODY', hasChanges: true },
+        cloud: { patch, hasChanges: true },
         relay: { patch: '', hasChanges: false },
       },
     });
 
-    await program.parseAsync(['node', 'agent-relay', 'cloud', 'sync', 'run-42', '--dry-run']);
+    const stdout = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    try {
+      await program.parseAsync(['node', 'agent-relay', 'cloud', 'sync', 'run-42', '--dry-run']);
+      expect(stdout).toHaveBeenCalledExactlyOnceWith(patch);
+    } finally {
+      stdout.mockRestore();
+    }
 
     expect(deps.log).toHaveBeenCalledWith(expect.stringContaining('Patch for "cloud" (dry run)'));
     expect(deps.log).not.toHaveBeenCalledWith(expect.stringContaining('Patch for "relay"'));
@@ -1795,7 +2335,9 @@ describe('registerCloudCommands', () => {
 
     const output = log.mock.calls.flat().join('\n');
     expect(output).toContain('Enrolled node "kjglaptop" (node_abc) in workspace rw_123');
-    expect(output).toContain("Run 'relay node up'");
+    expect(output).not.toContain('node up');
+    expect(output).toContain('no runtime was started');
+    expect(output).toContain('https://agentrelay.com/docs/headless-server');
     expect(output).not.toContain('nt_secret');
   });
 
@@ -1829,6 +2371,7 @@ describe('registerCloudCommands', () => {
     expect(stderr).toContain('persisting credentials failed');
     expect(stderr).toContain('EACCES');
     expect(stderr).toContain('/tmp/recovery-123.json');
+    expect(stderr).not.toContain('node up');
     expect(stderr).not.toContain('nt_secret');
     expect(log.mock.calls.flat().join('\n')).not.toContain('Enrolled node');
   });
@@ -1858,6 +2401,7 @@ describe('registerCloudCommands', () => {
     // Last resort: a printed token beats a lost one.
     const stderr = error.mock.calls.flat().join('\n');
     expect(stderr).toContain('SAVE THESE CREDENTIALS');
+    expect(stderr).not.toContain('node up');
     expect(stderr).toContain('nt_secret');
   });
 
@@ -1931,7 +2475,7 @@ describe('registerCloudCommands', () => {
     expect(output).toContain('node_abc');
     // The pinned key holds a workspace *key* and the enrollment holds a
     // workspace *id*, so the link cannot be verified locally. Say which
-    // workspace will actually be served and do not claim more than that.
+    // workspace the enrollment names without claiming a runtime is serving it.
     expect(output).toContain('rw_123');
     expect(output).toContain('was not verified');
   });
@@ -1960,6 +2504,7 @@ describe('registerCloudCommands', () => {
     const warned = warn.mock.calls.flat().join('\n');
     expect(warned).toContain('already linked to node node_existing');
     expect(warned).toContain('node_new');
+    expect(warned).not.toContain('node up');
   });
 
   it('cloud enroll survives a pin write failure without failing the redeemed enrollment', async () => {

@@ -9,7 +9,8 @@ impl LocalInjector {
             self.table.clone(),
             &managed.journal("opencode"),
         )
-        .ok();
+        .ok()
+        .map(Arc::new);
         self.managed = Some(managed);
         self
     }
@@ -53,7 +54,7 @@ impl LocalInjector {
         delivery_id: &str,
         message_id: &str,
         text: &str,
-        admit: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        admit: Option<&(dyn crate::relay::inject::NativeAdmission + Send + Sync)>,
     ) -> InjectOutcome {
         let Some(journal) = &self.config.opencode_open_journal else {
             return InjectOutcome::Refused("The OpenCode plugin route is turned off.".into());
@@ -91,7 +92,7 @@ impl LocalInjector {
         delivery_id: &str,
         message_id: &str,
         text: &str,
-        admit: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        admit: Option<&(dyn crate::relay::inject::NativeAdmission + Send + Sync)>,
     ) -> InjectOutcome {
         let key = format!("{}\0{message_id}", registration.target.key());
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -149,7 +150,7 @@ impl LocalInjector {
         registration: &crate::relay::store::Registration,
         route: &crate::relay::inject::DeliveryRoute<'_>,
         text: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> InjectOutcome {
         let Some(binding) = self.managed_opencode_binding(registration) else {
             return InjectOutcome::Refused(
@@ -170,15 +171,30 @@ impl LocalInjector {
         )
     }
 
+    /// The router of the Codex home a registration's thread is proven in:
+    /// the default router as before, or another shared home's. A thread
+    /// whose home cannot be proven gets the outcome to report instead.
+    fn codex_native_router(
+        &self,
+        registration: &crate::relay::store::Registration,
+    ) -> Result<Arc<CodexRouter>, InjectOutcome> {
+        match self.codex_home_route(&registration.target) {
+            CodexRoute::Default | CodexRoute::Fleet(_) => Ok(self.codex.clone()),
+            CodexRoute::Home(router, _) => Ok(router),
+            CodexRoute::Unavailable(reason) => Err(InjectOutcome::Waiting(reason)),
+            CodexRoute::Refused(reason) => Err(InjectOutcome::Refused(reason)),
+        }
+    }
+
     pub(super) fn has_native_continuation_choice(
         &self,
         registration: &crate::relay::store::Registration,
         route: &crate::relay::inject::DeliveryRoute<'_>,
     ) -> bool {
         match registration.target.kind {
-            SessionKind::Codex => self
-                .codex
-                .native_choice(&registration.target.id, route.message_id),
+            SessionKind::Codex => self.codex_native_router(registration).is_ok_and(|router| {
+                router.native_choice(&registration.target.id, route.message_id)
+            }),
             SessionKind::Pi => crate::relay::pi::has_native_choice(
                 &self.config.pi,
                 self.config.uid,
@@ -210,7 +226,9 @@ impl LocalInjector {
             return false;
         }
         match registration.target.kind {
-            SessionKind::Codex => self.codex.native_continuation(&registration.target.id),
+            SessionKind::Codex => self
+                .codex_native_router(registration)
+                .is_ok_and(|router| router.native_continuation(&registration.target.id)),
             SessionKind::Pi => crate::relay::pi::native_continuation(
                 &self.config.pi,
                 &*self.table,
@@ -244,7 +262,7 @@ impl LocalInjector {
         registration: &crate::relay::store::Registration,
         route: &crate::relay::inject::DeliveryRoute<'_>,
         text: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> InjectOutcome {
         if !route.native || !crate::relay::native_continuation::eligible(registration) {
             return InjectOutcome::Refused(
@@ -252,12 +270,27 @@ impl LocalInjector {
             );
         }
         match registration.target.kind {
-            SessionKind::Codex => self.codex.inject_native_existing_guarded(
-                &registration.target.id,
-                route.message_id,
-                text,
-                admit,
-            ),
+            SessionKind::Codex => {
+                let router = match self.codex_native_router(registration) {
+                    Ok(router) => router,
+                    Err(outcome) => return outcome,
+                };
+                match route.voice_fast_until {
+                    Some(deadline) => router.inject_native_existing_fast_guarded_until(
+                        &registration.target.id,
+                        route.message_id,
+                        text,
+                        admit,
+                        deadline,
+                    ),
+                    None => router.inject_native_existing_guarded(
+                        &registration.target.id,
+                        route.message_id,
+                        text,
+                        admit,
+                    ),
+                }
+            }
             SessionKind::Pi => crate::relay::pi::send_native_guarded(
                 &self.config.pi,
                 &*self.table,
@@ -429,7 +462,7 @@ mod tests {
             LocalInjector::new(config, table.clone(), router, ServingPath::default())
                 .with_managed(manager.clone());
         let provider = Arc::new(Provider::default());
-        injector.opencode = Some(
+        injector.opencode = Some(Arc::new(
             opencode_existing::OpenCodeInjector::new(
                 table,
                 provider.clone(),
@@ -437,7 +470,7 @@ mod tests {
                 &manager.journal("opencode"),
             )
             .unwrap(),
-        );
+        ));
         let registration: crate::relay::store::Registration = serde_json::from_value(json!({
             "name":"managed","agentID":"agent","target":{"kind":"opencode","id":"ses_native"},
             "baseURL":"https://example.test","registeredAt":"2026-10-25T00:00:00Z"

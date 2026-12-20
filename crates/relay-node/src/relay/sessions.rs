@@ -12,6 +12,24 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+/// Internal admission evidence. A loaded Codex chat can join without an
+/// idle delivery route; this authority can never arrive through an RPC.
+#[derive(Clone, Debug)]
+pub struct AutomaticCandidate {
+    pub session: DiscoveredSession,
+    pub(crate) runtime: Option<crate::relay::process::CodexRuntimeProof>,
+}
+
+impl AutomaticCandidate {
+    /// Existing providers admit only sessions with an established live route.
+    pub fn live(session: DiscoveredSession) -> Option<Self> {
+        session.live.then_some(Self {
+            session,
+            runtime: None,
+        })
+    }
+}
+
 /// A session found on this computer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DiscoveredSession {
@@ -59,8 +77,18 @@ pub struct UnreadableSessionFile {
 /// Why no session is named for a caller.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CallerMiss {
-    /// No supported live session is among the caller's ancestors.
+    /// No supported live session is among the caller's ancestors, and no
+    /// agent process of this user's is either.
     NotASession,
+    /// The caller runs under an agent process of this user's, but no one
+    /// session can be named for it: the agent holds several sessions or
+    /// none, or the tag it set names none of them. Anything that sends as
+    /// the person must treat it as a session, not as the person.
+    Unattributed,
+    /// A trusted shared Codex host holds a chat without a rollout or a
+    /// durable record. It is still an agent caller, never the person; no
+    /// chat can be named without proof that the missing runtime stopped.
+    CodexHistoryUnavailable,
     /// The nearest session around the caller is running, but its own
     /// registry file does not parse.
     Unreadable(UnreadableSessionFile),
@@ -70,6 +98,7 @@ pub enum CallerMiss {
 /// its own rows; an unavailable domain keeps its previous rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SessionPartition {
+    Droid,
     All,
     Codex,
     Claude,
@@ -80,6 +109,7 @@ pub enum SessionPartition {
     Devin,
     CursorCli,
     Copilot,
+    Antigravity,
     OpenClaw,
     Hermes,
 }
@@ -87,6 +117,7 @@ pub enum SessionPartition {
 impl SessionPartition {
     pub fn for_target(target: &Target) -> Self {
         match target.kind {
+            SessionKind::Droid => Self::Droid,
             SessionKind::Codex => Self::Codex,
             SessionKind::ClaudeTerminal | SessionKind::ClaudeCloud => Self::Claude,
             SessionKind::Grok | SessionKind::GrokOpen => Self::Grok,
@@ -96,6 +127,7 @@ impl SessionPartition {
             SessionKind::Devin => Self::Devin,
             SessionKind::CursorCli => Self::CursorCli,
             SessionKind::Copilot => Self::Copilot,
+            SessionKind::Antigravity => Self::Antigravity,
             SessionKind::OpenClaw => Self::OpenClaw,
             SessionKind::Hermes => Self::Hermes,
         }
@@ -106,7 +138,24 @@ impl SessionPartition {
     }
 }
 
+/// Where a session directory reads the organization's forced repositories
+/// (`SessionDirectory::forced_repositories_from`).
+pub type ForcedRepositories = std::sync::Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+
+pub use crate::relay::native_consumption::ReadTurn as NativeReadTurn;
+
 pub trait SessionDirectory: Send + Sync + 'static {
+    /// Trusted helper read in an exact provider-announced turn. Default is
+    /// unknown; session tags or a successful GET alone cannot establish it.
+    fn native_read_turn(
+        &self,
+        _pid: i32,
+        _target: &Target,
+        _message_ref: &str,
+        _helper: &std::path::Path,
+    ) -> Option<NativeReadTurn> {
+        None
+    }
     /// Whether this native chat acknowledged the current identity context.
     fn copilot_context_accepted(&self, _sid: &str, _context: &str) -> bool {
         false
@@ -118,6 +167,32 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// A peer-authenticated Copilot hook; ordinary callers cannot name chats
     /// held by a multiplexing runtime.
     fn copilot_hook(&self, _pid: i32, _payload: &serde_json::Value) -> Option<serde_json::Value> {
+        None
+    }
+
+    /// The trusted command-line helper for Antigravity hooks.
+    fn configure_antigravity_helper(&self, _executable: std::path::PathBuf) {}
+
+    /// A peer-authenticated Antigravity lifecycle hook request. `still_current`
+    /// fences workspace/identity-generation changes immediately before claiming
+    /// an inbox message.
+    fn antigravity_hook(
+        &self,
+        _pid: i32,
+        _payload: &serde_json::Value,
+        _still_current: &(dyn Fn() -> bool + Sync),
+    ) -> Option<serde_json::Value> {
+        None
+    }
+
+    /// An Antigravity-owned sidecar may nudge an idle desktop chat whose
+    /// current workspace still has an offered hook message.
+    fn antigravity_wake_candidate(
+        &self,
+        _pid: i32,
+        _allowed: &(dyn Fn(&str, &str) -> bool + Sync),
+        _still_current: &(dyn Fn() -> bool + Sync),
+    ) -> Option<String> {
         None
     }
 
@@ -133,6 +208,21 @@ pub trait SessionDirectory: Send + Sync + 'static {
         _target: &Target,
         _caller_pid: i32,
     ) -> Option<crate::relay::mobile_handoff::Runtime> {
+        None
+    }
+
+    /// Whether the one live Claude Code session for `target` runs in a host
+    /// that owns its input (`claude::host_owns_input`), so no native owner
+    /// route can reach it in this process. `None` when that cannot be told.
+    /// Grants nothing; it only keeps a fresh owner message off a dead route.
+    fn claude_host_owns_input(&self, _target: &Target) -> Option<bool> {
+        None
+    }
+
+    /// A verified ChatGPT app Codex server holds this exact thread and drains
+    /// its queue, but offers no native window-owner route. `None` is unknown.
+    /// This is only used before a fresh owner's route is selected.
+    fn codex_app_host_owns_input(&self, _target: &Target) -> Option<bool> {
         None
     }
 
@@ -176,6 +266,13 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// Shared fleet ownership refresh, once per cadence rather than per domain.
     fn refresh_presentation_authority(&self) {}
 
+    /// Whether a registered session missing from the listing is still left
+    /// out of it, as [`Self::filter_presentation`] leaves its row out.
+    /// Must use cached data only.
+    fn presentation_hides(&self, _target: &Target) -> bool {
+        false
+    }
+
     /// Apply the latest shared authority to both fresh and retained rows.
     /// Must use cached data only; called on the presentation task.
     fn filter_presentation(&self, sessions: Vec<DiscoveredSession>) -> Vec<DiscoveredSession> {
@@ -214,6 +311,39 @@ pub trait SessionDirectory: Send + Sync + 'static {
             .collect()
     }
 
+    /// Internal admission evidence; public discovery is not caller authority.
+    fn automatic_candidates(&self) -> Vec<AutomaticCandidate> {
+        self.auto_activation_sessions()
+            .into_iter()
+            .filter_map(AutomaticCandidate::live)
+            .collect()
+    }
+
+    /// Freshly revalidate internal authority immediately before admission.
+    fn automatic_candidate_current(&self, candidate: &AutomaticCandidate) -> bool {
+        candidate.runtime.is_none() && candidate.session.live
+    }
+
+    /// Runtime presence and deliverability are deliberately distinct.
+    fn present_targets(&self, discovered: &[DiscoveredSession]) -> HashSet<Target> {
+        discovered
+            .iter()
+            .filter(|s| s.live)
+            .map(|s| s.target.clone())
+            .collect()
+    }
+
+    /// Of these hand-registered targets, the ones still held by the evidence
+    /// their registration accepted. Presence only: never admits or delivers.
+    fn registered_present(&self, _targets: &[Target]) -> HashSet<Target> {
+        HashSet::new()
+    }
+
+    /// This only schedules global discovery and grants no chat identity.
+    fn trusted_codex_discovery_signal(&self, _pid: i32) -> bool {
+        false
+    }
+
     /// What each of `sessions` (with its working directory, when known) is
     /// doing, from its own records (`relay::activity`). May block.
     fn activity(
@@ -229,6 +359,13 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// Told on every reconcile pass whether open Pi sessions join the relay
     /// by themselves, so the Pi extension's banner can say so. May block.
     fn pi_auto_join(&self, _auto_join: bool) {}
+
+    /// Given once, when the core starts, where to read the repositories the
+    /// organization makes join the relay by themselves (`relay::repositories`):
+    /// a live session in one of them is eligible even in a directory
+    /// automatic activation leaves out. It is read on every check, so no
+    /// caller can leave an older list in place.
+    fn forced_repositories_from(&self, _source: ForcedRepositories) {}
 
     fn archived(&self, _targets: &[Target]) -> HashSet<Target> {
         HashSet::new()
@@ -251,6 +388,26 @@ pub trait SessionDirectory: Send + Sync + 'static {
         Err(CallerMiss::NotASession)
     }
 
+    /// The session `claimed`, when `caller(pid)` names none only because
+    /// the nearest agent process above `pid` holds several sessions, and
+    /// `claimed` is one that very process holds. A session held by any
+    /// other process is never named. The claim itself (a send token) is
+    /// checked by the caller of this. May block.
+    fn caller_among_held(&self, _pid: i32, _claimed: &Target) -> Option<DiscoveredSession> {
+        None
+    }
+
+    /// Whether this Cursor hook's process ancestry proves the exact
+    /// conversation supplied by its payload. Editor hooks need not have
+    /// the conversation environment variable that ordinary tools carry.
+    /// This is hook authentication only, not generic caller identity.
+    fn cursor_hook_matches(&self, pid: i32, conversation: &str) -> bool {
+        self.caller(pid).is_ok_and(|session| {
+            session.target.kind == crate::relay::store::SessionKind::CursorCli
+                && session.target.id == conversation
+        })
+    }
+
     /// Whether a hook's nearest trusted writer holds only this Codex thread.
     /// SessionStart lacks a turn id, so a shared writer must defer context.
     /// May block; ordinary caller identity resolution is separate.
@@ -262,6 +419,23 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// records this active turn, with trusted writer/uid/start/lock proof.
     /// Consuming hooks cannot use an inherited parent session id alone. May block.
     fn codex_hook_turn_matches(&self, _pid: i32, _thread: &str, _turn: &str) -> bool {
+        false
+    }
+
+    /// The Codex home `thread` is proven in now, for its hook's inbox
+    /// (`codex::stop_hook::HomeHooks`): `Some(None)` for the desktop's
+    /// default home, `Some(Some(home))` for another shared home, `None`
+    /// while that cannot be proven (in two homes, or its home cannot be
+    /// read or is no longer shared). May block.
+    fn codex_hook_home(&self, _thread: &str) -> Option<Option<std::path::PathBuf>> {
+        Some(None)
+    }
+
+    /// Whether no Codex home's catalog holds `thread` yet, and none ever
+    /// proved it (a session so new its rollout is not indexed): only then
+    /// may its SessionStart name a home before the home is proven. Every
+    /// catalog must be readable. May block.
+    fn codex_hook_thread_is_new(&self, _thread: &str) -> bool {
         false
     }
 

@@ -1,0 +1,10 @@
+{
+  "number": 2477,
+  "title": "ci(fast-path): run on the owner's recorded instruction, not an environment",
+  "author": "agent-relay-code[bot]",
+  "mergedAt": "2026-12-17T09:26:55Z",
+  "mergeCommit": "85d31f916d552c57dad39a8c72f5fa59a0d9b2be",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

@@ -119,6 +119,16 @@ function errorDetails(error) {
       6,
     ],
   };
+  if (code === 'codex_history_unavailable') {
+    return {
+      message: safeText(
+        error?.response?.error?.message,
+        'Codex chat history is unavailable. Fully quit and reopen the app running your Codex chats, then retry.'
+      ),
+      exitCode: 6,
+      code,
+    };
+  }
   if (code === 'session_file_unreadable') {
     return {
       message: safeText(

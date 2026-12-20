@@ -9,8 +9,9 @@ impl LocalSessions {
     /// conversation, or nobody when `below`, the walk's last step, is a
     /// process it started before `/clear` began that conversation (it
     /// belongs to the conversation that was cleared, which no longer runs)
-    /// or the process changed after the registry was read. `None` when
-    /// `process` is no Claude Code session.
+    /// or the process changed after the registry was read, or the kernel does
+    /// not show `process` running Claude Code (`ProcessTable::is_trusted_claude`).
+    /// `None` when no registry record names `process`.
     pub(super) fn claude_caller(
         &self,
         claude: &claude::Registry,
@@ -25,20 +26,27 @@ impl LocalSessions {
                     .as_deref()
                     .is_some_and(|start| claude_start_matches(table.start_clock(), start, &process))
         })?;
+        // The registry file is this user's to write, so a record matching a
+        // live pid and start time does not show the process is Claude Code.
+        // The kernel's executable must: a record naming any other program
+        // names no one, and the walk stops here rather than passing on to an
+        // outer session.
+        let claude_code = table.is_trusted_claude(process.pid);
         let cleared = below.is_some_and(|child| {
             claude::started_before_clear(&self.config.claude, table, session, child)
         });
         Some(
-            (!cleared && table.process(process.pid) == Some(process))
+            (claude_code && !cleared && table.process(process.pid) == Some(process))
                 .then(|| Target::new(SessionKind::ClaudeTerminal, session.session_id.clone()))
-                .ok_or(CallerMiss::NotASession),
+                .ok_or(CallerMiss::Unattributed),
         )
     }
 
     /// Whether the nearest agent process of this user's above `pid` (itself
     /// included) is OpenCode, rather than a Claude Code session, a trusted
-    /// Codex, a Grok leader, Muse, Devin, `cursor-agent` or a Cursor editor
-    /// extension host, or a VS Code Copilot runtime.
+    /// Codex, a Grok leader, Muse, Factory Droid, Devin, `cursor-agent` or a Cursor editor
+    /// extension host, a VS Code Copilot runtime, or a Pi or Oh My Pi
+    /// harness running Agent Relay's extension.
     pub(super) fn opencode_is_nearest(&self, pid: i32, claude: &claude::Registry) -> bool {
         let table = &*self.table;
         let mut current = pid;
@@ -61,10 +69,22 @@ impl LocalSessions {
                     || crate::relay::existing_session::grok::is_leader(&table.arguments(current))
                     || (self.config.muse_open
                         && crate::relay::muse::is_muse_process(table, current))
+                    || crate::relay::droid::caller(
+                        &crate::relay::droid::DroidConfig::from_local(&self.config),
+                        table,
+                        current,
+                    )
+                    .is_some()
                     || devin::is_devin_process(table, current)
                     || crate::relay::cursor_cli::is_cursor_process(table, current)
                     || crate::relay::cursor_cli::editor::is_editor_host(table, current)
-                    || crate::relay::hook_agents::is_copilot_process(table, current);
+                    || crate::relay::hook_agents::is_copilot_process(table, current)
+                    || crate::relay::antigravity::proof::is_antigravity_process(
+                        table,
+                        current,
+                        self.config.uid,
+                    )
+                    || super::pi_caller::is_holder(&self.config, table, current);
                 if agent {
                     return false;
                 }
@@ -75,10 +95,10 @@ impl LocalSessions {
     }
 
     /// Whether the nearest agent process of this user's above `pid` (itself
-    /// included) is Devin, Cursor CLI/editor or VS Code Copilot
-    /// one, rather than a Claude Code session, a trusted Codex, a Grok
+    /// included) is Factory Droid, Devin, Cursor CLI/editor, VS Code Copilot,
+    /// or a Pi or Oh My Pi harness holding its extension registry, rather than a Claude Code session, a trusted Codex, a Grok
     /// leader, OpenCode or Muse. It is what stops an environment tag a nested
-    /// Devin, Cursor or Copilot session inherited from an enclosing agent naming that
+    /// Droid, Devin, Cursor, Copilot, Pi or Oh My Pi session inherited from an enclosing agent naming that
     /// outer session: the file its own process holds, or the editor's hook
     /// record, decides instead.
     pub(super) fn devin_is_nearest(&self, pid: i32, claude: &claude::Registry) -> bool {
@@ -92,10 +112,22 @@ impl LocalSessions {
                 return false;
             };
             if process.uid == self.config.uid {
-                if devin::is_devin_process(table, current)
+                if crate::relay::droid::caller(
+                    &crate::relay::droid::DroidConfig::from_local(&self.config),
+                    table,
+                    current,
+                )
+                .is_some()
+                    || devin::is_devin_process(table, current)
                     || crate::relay::cursor_cli::is_cursor_process(table, current)
                     || crate::relay::cursor_cli::editor::is_editor_host(table, current)
                     || crate::relay::hook_agents::is_copilot_process(table, current)
+                    || crate::relay::antigravity::proof::is_antigravity_process(
+                        table,
+                        current,
+                        self.config.uid,
+                    )
+                    || super::pi_caller::is_holder(&self.config, table, current)
                 {
                     return true;
                 }

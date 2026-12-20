@@ -19,7 +19,7 @@ pub(super) fn relaycast_rest(invocation: Value) -> (String, Arc<Mutex<Vec<String
 
 /// Relaycast's REST API answering each request line that starts with a
 /// route's prefix with its status and body, and anything else with 404.
-fn relaycast_routes(
+pub(super) fn relaycast_routes(
     routes: Vec<(&'static str, &'static str, Value)>,
 ) -> (String, Arc<Mutex<Vec<String>>>) {
     use std::io::{Read, Write};
@@ -77,7 +77,10 @@ async fn the_requester_relaycast_recorded_is_named_and_owed_the_final_answer() {
     let answer = core.clone().answer_spawn(link, request("w1")).await;
     assert_eq!(
         answer,
-        wire::action_output("inv_w1", wire::spawned("w1", Some(&core.config.home)))
+        wire::action_output(
+            "inv_w1",
+            by_default(wire::spawned("w1", Some(&core.config.home)))
+        )
     );
     assert!(
         seen.lock()

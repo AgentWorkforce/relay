@@ -30,7 +30,9 @@
 
 use crate::relay::activity::publication::roster_rows;
 use crate::relay::client;
-use crate::relay::connect::{connect_id, join_request_hash, ConnectAvailability, ConnectSession};
+use crate::relay::connect::{
+    connect_id, join_request_hash_at, ConnectAvailability, ConnectSession,
+};
 use crate::relay::connect_presence::RosterEntry;
 use crate::relay::daemon::Core;
 use crate::relay::links::Endpoint;
@@ -57,6 +59,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub mod channels;
 mod connect_send;
+mod delegation;
+pub(crate) use delegation::identity as delegation_identity;
 pub(crate) mod fetch;
 mod hints;
 mod hooks;
@@ -64,16 +68,19 @@ mod http;
 mod mobile_handoff;
 mod mobile_handoff_permission;
 mod mobile_handoff_result;
+mod question;
 mod send_files;
+pub(crate) mod send_trace;
 mod session_routes;
 mod settings;
 mod socket_path;
 use connect_send::ConnectSendKey;
 pub use hints::shell_quote;
-pub use hints::{fetch_hint, reply_hint};
 pub(crate) use hints::{
-    probe_session_command, probe_socket_command, probe_socket_command_with_body, query_encode,
+    curl_hint, probe_session_command, probe_socket_command, probe_socket_command_with_body,
+    query_encode,
 };
+pub use hints::{fetch_hint, reply_hint, reply_hint_with_token};
 use http::connection;
 pub use http::payload;
 use send_files::{requested_files, upload_files};
@@ -81,7 +88,7 @@ pub use session_routes::SESSION_ROUTES;
 pub(crate) use socket_path::is_development;
 #[cfg(test)]
 use socket_path::socket_for;
-pub use socket_path::{default_socket, pointer_path};
+pub use socket_path::{default_socket, pointer_directory, pointer_path, Build};
 
 pub const SOCKET_NAME: &str = "relay.sock";
 /// The largest request body.
@@ -145,17 +152,86 @@ pub struct RelaySend {
     pub agent_led_defaults_at_start: bool,
 }
 
-/// The socket path a session is told to use, once the socket serves.
+/// The socket path a session is told to use, once the socket serves, and
+/// this build's pointer to it.
 #[derive(Clone, Default)]
-pub struct ServingPath(Arc<Mutex<Option<PathBuf>>>);
+pub struct ServingPath(Arc<Mutex<Serving>>);
+
+#[derive(Default)]
+struct Serving {
+    path: Option<PathBuf>,
+    /// This build's own pointer file and the identity of the copy this
+    /// core last wrote (`None` when it could not be written).
+    pointer: Option<(PathBuf, Option<Identity>)>,
+}
+
+/// What [`ServingPath::reclaim_pointer`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reclaimed {
+    /// The socket is not serving, so there is no pointer to keep.
+    NotServing,
+    /// The pointer already names this core's socket.
+    Current,
+    /// The pointer was missing or named another socket and was rewritten.
+    Rewritten,
+    /// The pointer needed rewriting and could not be written.
+    Failed,
+}
 
 impl ServingPath {
     pub fn get(&self) -> Option<PathBuf> {
-        self.0.lock().unwrap().clone()
+        self.0.lock().unwrap().path.clone()
     }
 
     fn set(&self, path: Option<PathBuf>) {
-        *self.0.lock().unwrap() = path;
+        let mut serving = self.0.lock().unwrap();
+        serving.path = path;
+        if serving.path.is_none() {
+            serving.pointer = None;
+        }
+    }
+
+    fn start(&self, path: &Path, pointer: &Path, identity: Option<Identity>) {
+        let mut serving = self.0.lock().unwrap();
+        serving.path = Some(path.to_path_buf());
+        serving.pointer = Some((pointer.to_path_buf(), identity));
+    }
+
+    fn pointer_identity(&self) -> Option<Identity> {
+        self.0
+            .lock()
+            .unwrap()
+            .pointer
+            .as_ref()
+            .and_then(|(_, identity)| *identity)
+    }
+
+    /// Rewrites this build's own pointer when it no longer names the socket
+    /// this core serves: another process (an older copy of this build, or a
+    /// build that wrote the wrong pointer before builds had their own)
+    /// replaced or removed it. Only this build's pointer file is ever
+    /// written; another build's pointer is never read or touched.
+    pub fn reclaim_pointer(&self) -> Reclaimed {
+        let mut serving = self.0.lock().unwrap();
+        let Serving {
+            path: Some(socket),
+            pointer: Some((pointer, identity)),
+        } = &mut *serving
+        else {
+            return Reclaimed::NotServing;
+        };
+        let names_ours = fs::read_to_string(&*pointer)
+            .is_ok_and(|text| text.trim() == socket.display().to_string());
+        if names_ours {
+            return Reclaimed::Current;
+        }
+        match write_pointer(pointer, socket) {
+            Ok(written) => {
+                *identity = Some(written);
+                Reclaimed::Rewritten
+            }
+            Err(_) => Reclaimed::Failed,
+        }
     }
 }
 
@@ -166,6 +242,8 @@ pub struct OutboundError {
     pub status: u16,
     pub code: String,
     pub message: String,
+    /// Sent as `Retry-After` (seconds) when the failure says when to retry.
+    pub retry_after_secs: Option<u64>,
 }
 
 impl OutboundError {
@@ -174,6 +252,7 @@ impl OutboundError {
             status,
             code: code.into(),
             message: message.into(),
+            retry_after_secs: None,
         }
     }
 
@@ -190,6 +269,17 @@ impl OutboundError {
             403,
             "not_a_relay_session",
             "This command is not running inside a supported live Agent Relay session.",
+        )
+    }
+
+    fn codex_history_unavailable() -> OutboundError {
+        OutboundError::new(
+            409,
+            "codex_history_unavailable",
+            "Codex is holding a chat whose history is unavailable, so Agent Relay cannot verify \
+             which chat sent this command. Fully quit and reopen the app running your Codex \
+             chats (ChatGPT if that is where they run), then retry. Restarting Agent Relay alone \
+             does not release those chat locks.",
         )
     }
 
@@ -239,13 +329,16 @@ impl OutboundError {
             ErrorKind::Busy => (409, "busy"),
             ErrorKind::Refused => (409, "refused"),
             ErrorKind::RateLimited => (429, "rate_limited"),
+            ErrorKind::PlanLimitExceeded => (429, "plan_limit_exceeded"),
             ErrorKind::StoreFailed => (500, "save_failed"),
             ErrorKind::ShuttingDown => (503, "shutting_down"),
             ErrorKind::MethodNotFound => (503, "setup_unavailable"),
             ErrorKind::FleetUnavailable => (503, "fleet_unavailable"),
             _ => (502, fallback_code),
         };
-        OutboundError::new(status, code, error.message.clone())
+        let mut outbound = OutboundError::new(status, code, error.message.clone());
+        outbound.retry_after_secs = error.retry_after_secs;
+        outbound
     }
 }
 
@@ -329,8 +422,11 @@ pub enum Purpose {
 }
 
 fn is_supported_kind(kind: SessionKind) -> bool {
-    use SessionKind::{ClaudeTerminal, Codex, CursorCli, Devin};
-    matches!(kind, Codex | ClaudeTerminal | Devin | CursorCli)
+    use SessionKind::{Antigravity, ClaudeTerminal, Codex, CursorCli, Devin};
+    matches!(
+        kind,
+        Codex | ClaudeTerminal | Devin | CursorCli | Antigravity
+    )
 }
 
 fn connect_gone_error(code: &str, message: String) -> OutboundError {
@@ -386,7 +482,16 @@ impl Outbound {
                 "The temporary relay is stopping; retry the command.",
             )
         })?;
+        // Boxed: every route's state lives on the heap, so a caller (a
+        // connection task, a test driving many requests) holds only a
+        // pointer instead of the largest route's whole state machine.
+        Box::pin(self.route(pid, uid, request)).await
+    }
+
+    async fn route(&self, pid: i32, uid: u32, request: &Request) -> Result<Value, OutboundError> {
         match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/connect/ready") => Ok(json!({"ready": true})),
+            ("GET", "/connect/local-state") => self.connect_local_state(pid, uid).await,
             ("POST", "/connect/join") => {
                 let fields = payload(request, Purpose::Json)?;
                 self.connect_join(pid, uid, &fields).await
@@ -398,8 +503,47 @@ impl Outbound {
             ("GET", "/agents") => self.agents(pid, uid, &request.query).await,
             ("POST", "/attachments/fetch") => self.fetch_attachment(pid, uid, &request.query).await,
             ("GET", "/messages") => self.read_message(pid, uid, &request.query).await,
+            ("POST", "/messages/consume") => {
+                let fields = payload(request, Purpose::Json)?;
+                self.consume_message(pid, uid, &Value::Object(fields)).await
+            }
             ("POST", "/send") => self.send_route(pid, uid, request).await,
+            ("POST", "/delegation/withdraw") => {
+                self.withdraw_delegation_route(pid, uid, &request.query)
+                    .await
+            }
+            ("POST", "/delegation/redeem") => {
+                self.redeem_delegation_route(pid, uid, &request.query).await
+            }
+            ("POST", "/end") => {
+                // Keep the session proved by the kernel lookup. A second
+                // caller lookup could lose attribution and serve as person.
+                let (session, _, _) = self.authorize(pid, uid).await?;
+                self.admit(&session.target.key())?;
+                let fields = payload(request, Purpose::Json)?;
+                let raw = Value::Object(fields);
+                let approved_id = crate::relay::person_guard::redeem_agent_end_for_session(
+                    &self.core, &session, &raw,
+                )
+                .await
+                .map_err(|error| OutboundError::new(403, "end_refused", error.message))?;
+                let name = raw["name"].as_str().ok_or_else(|| {
+                    OutboundError::new(400, "invalid_end", "Name the agent to end.")
+                })?;
+                crate::relay::usage::action(
+                    &self.core,
+                    crate::relay::usage::UsageEvent::started(
+                        crate::relay::usage::UsageOperation::AgentUnregister,
+                    ),
+                    self.core.end_spawned_agent_if_id(name, Some(&approved_id)),
+                )
+                .await
+                .map_err(|error| OutboundError::new(403, "end_refused", error.message))?;
+                Ok(json!({}))
+            }
             ("POST", "/register") => self.register_route(pid, uid, request).await,
+            ("POST", "/relink") => self.relink(pid, uid, request).await,
+            ("POST", "/channels") => self.create_channel_route(pid, uid, request).await,
             ("POST" | "DELETE", "/channels/subscribe") => {
                 self.channel_subscription(pid, uid, request).await
             }
@@ -408,6 +552,14 @@ impl Outbound {
             ("POST", "/codex/stop-hook" | "/claude/attestation" | "/copilot/hook") => {
                 self.hook_route(pid, uid, request).await
             }
+            ("POST", "/antigravity/hook") => self.hook_route(pid, uid, request).await,
+            ("POST", "/antigravity/wake") => self.hook_route(pid, uid, request).await,
+            ("POST", "/copilot/mcp") => self.hook_route(pid, uid, request).await,
+            ("POST", "/devin/acp") => self.hook_route(pid, uid, request).await,
+            ("POST", "/turn-end/take" | "/turn-end/shown") => {
+                self.turn_end_route(pid, uid, request).await
+            }
+            ("POST", "/claude/question") => self.question_route(pid, uid, request).await,
             ("GET", "/setup/status") => {
                 // The SessionStart hook only reads. Applying the agent-led
                 // defaults here would turn automatic activation on, which is
@@ -433,8 +585,22 @@ impl Outbound {
                 let route = format!("{} {}", request.method, request.path);
                 self.setup_route(pid, uid, &route, fields).await
             }
-            _ => self.mobile_handoff_route(pid, uid, request).await,
+            _ => self.boxed_mobile_handoff_route(pid, uid, request).await,
         }
+    }
+
+    /// [`Self::mobile_handoff_route`], built outside [`Self::handle`]'s poll
+    /// frame and awaited boxed. Its permission long-poll is the deepest call
+    /// under `handle`; built inline, its future's temporaries sat in that
+    /// frame and took a test thread's 2 MiB stack past its end in debug
+    /// builds.
+    fn boxed_mobile_handoff_route<'a>(
+        &'a self,
+        pid: i32,
+        uid: u32,
+        request: &'a Request,
+    ) -> futures_util::future::BoxFuture<'a, Result<Value, OutboundError>> {
+        Box::pin(self.mobile_handoff_route(pid, uid, request))
     }
 
     /// The supported live session the caller runs inside, registered or
@@ -443,14 +609,47 @@ impl Outbound {
         if uid != self.uid {
             return Err(OutboundError::not_this_user());
         }
-        let directory = self.core.plugins.sessions.clone();
-        match tokio::task::spawn_blocking(move || directory.caller(pid)).await {
-            Ok(Ok(session)) => Ok(session),
-            Ok(Err(CallerMiss::Unreadable(file))) => {
-                Err(OutboundError::session_file_unreadable(&file))
-            }
-            Ok(Err(CallerMiss::NotASession)) | Err(_) => Err(OutboundError::not_a_session()),
+        match caller_session(&self.core, pid).await {
+            Ok(session) => Ok(session),
+            Err(CallerMiss::Unreadable(file)) => Err(OutboundError::session_file_unreadable(&file)),
+            Err(CallerMiss::CodexHistoryUnavailable) => match self.token_caller(pid).await {
+                Some(session) => Ok(session),
+                None => Err(OutboundError::codex_history_unavailable()),
+            },
+            Err(CallerMiss::Unattributed) => match self.token_caller(pid).await {
+                Some(session) => Ok(session),
+                None => Err(OutboundError::not_a_session()),
+            },
+            Err(CallerMiss::NotASession) => Err(OutboundError::not_a_session()),
         }
+    }
+
+    /// The session a send token names (`relay::session_tokens`), for a
+    /// caller the kernel leaves unattributed: only on a send route that
+    /// carried one (`SEND_TOKEN`), only while `session_send_tokens` is on,
+    /// only for the registration the token was minted for, and only when
+    /// that session is one the caller's own host process holds
+    /// (`SessionDirectory::caller_among_held`). Anything else names nobody.
+    async fn token_caller(&self, pid: i32) -> Option<DiscoveredSession> {
+        let token = SEND_TOKEN.try_with(Clone::clone).ok().flatten()?;
+        if !crate::relay::session_tokens::well_formed(&token)
+            || !self.core.store.read(|store| store.session_send_tokens_on())
+        {
+            return None;
+        }
+        let (target, agent_id) = self.core.session_tokens.target_of(&token)?;
+        let current = self
+            .core
+            .store
+            .read(|store| store.registration_for(&target).map(|r| r.agent_id.clone()));
+        if current.as_deref() != Some(agent_id.as_str()) {
+            return None;
+        }
+        let directory = self.core.plugins.sessions.clone();
+        tokio::task::spawn_blocking(move || directory.caller_among_held(pid, &target))
+            .await
+            .ok()
+            .flatten()
     }
 
     async fn connect_join(
@@ -477,6 +676,9 @@ impl Outbound {
                 OutboundError::new(400, "invalid_link", "link must be a Connect link or id.")
             })?;
         let requested_id = connect_id(link).ok_or_else(|| {
+            OutboundError::new(400, "invalid_link", "link must be a Connect link or id.")
+        })?;
+        let issuing_site = crate::relay::connect::connect_site(link).ok_or_else(|| {
             OutboundError::new(400, "invalid_link", "link must be a Connect link or id.")
         })?;
         let name = match fields.get("name") {
@@ -520,15 +722,27 @@ impl Outbound {
         self.admit(&session.target.key())?;
         let lock = self.core.target_locks.get(&session.target.key());
         let _changing = lock.lock().await;
-        if let Some(current) = self.core.connect_for(&session.target) {
+        if let Some(mut current) = self.core.connect_for(&session.target) {
+            // A host may have extended the room since this session joined:
+            // confirm a passed expiry with Cloud before discarding it.
+            let mut gone = false;
             if current.expired() {
                 let delivery = self
                     .core
                     .agent_locks
                     .get(&format!("connect:{}", current.agent_id));
                 let _delivery = delivery.lock().await;
-                self.core.close_connect(&current, "connect_expired");
-            } else if current.connect_id == requested_id {
+                match self.core.confirm_connect_expiry(&current).await {
+                    crate::relay::connect::ExpiryCheck::Open(open) => current = *open,
+                    crate::relay::connect::ExpiryCheck::Gone(code) => {
+                        self.core.close_connect(&current, &code);
+                        gone = true;
+                    }
+                }
+            }
+            if gone {
+                // Closed: join the requested Connect below.
+            } else if current.connect_id == requested_id && current.site() == issuing_site {
                 return Ok(current.join_public());
             } else {
                 return Err(OutboundError::new(
@@ -539,7 +753,10 @@ impl Outbound {
             }
         }
         let joiner = self.core.plugins.connect_cloud.clone();
-        let request_hash = join_request_hash(&requested_id, name.as_deref(), claim.as_deref());
+        let cloud_site =
+            (issuing_site != crate::relay::links::built_in_site_url()).then_some(issuing_site);
+        let request_hash =
+            join_request_hash_at(cloud_site, &requested_id, name.as_deref(), claim.as_deref());
         let idempotency_key = self
             .core
             .connect
@@ -611,7 +828,8 @@ impl Outbound {
                 "Relay Connect returned a different Connect.",
             ));
         }
-        let adopted = ConnectSession::from_join(session.target.clone(), joined)?;
+        let adopted =
+            ConnectSession::from_join(session.target.clone(), joined)?.issued_by(issuing_site);
         if adopted.expired() {
             return Err(OutboundError::new(
                 410,
@@ -653,15 +871,29 @@ impl Outbound {
                 "This session has not joined a Connect.",
             )
         })?;
-        if joined.expired() {
-            self.close_connect_serialized(&joined, "connect_expired")
-                .await;
-            return Err(OutboundError::new(
-                410,
-                "connect_expired",
-                "This Connect has expired.",
-            ));
+        if !joined.expired() {
+            return Ok((session, joined));
         }
+        // Confirm and close under the credential's lock, as the poll loop
+        // does, so an overlapping check cannot close a room the other just
+        // found extended.
+        let lock = self
+            .core
+            .agent_locks
+            .get(&format!("connect:{}", joined.agent_id));
+        let _checking = lock.lock().await;
+        let joined = match self.core.confirm_connect_expiry(&joined).await {
+            crate::relay::connect::ExpiryCheck::Open(joined) => *joined,
+            crate::relay::connect::ExpiryCheck::Gone(code) => {
+                self.core.close_connect(&joined, &code);
+                let (status, message) = match code.as_str() {
+                    "connect_not_found" => (404, "This Connect no longer exists."),
+                    "connect_ended" => (410, "This Connect has ended."),
+                    _ => (410, "This Connect has expired."),
+                };
+                return Err(OutboundError::new(status, &code, message));
+            }
+        };
         Ok((session, joined))
     }
 
@@ -826,6 +1058,17 @@ impl Outbound {
         Ok(status)
     }
 
+    async fn connect_local_state(&self, pid: i32, uid: u32) -> Result<Value, OutboundError> {
+        let session = self.identify(pid, uid).await?;
+        let connect = self.core.connect.lock().unwrap();
+        let active = connect.sessions.contains_key(&session.target.key())
+            || connect.has_join_attempt(&session.target);
+        // An Antigravity conversation takes Connect messages only through the
+        // hooks that call this core, so `connect join` keeps it here.
+        let hooks = session.target.kind == SessionKind::Antigravity;
+        Ok(json!({"active": active, "antigravity_hooks": hooks}))
+    }
+
     async fn connect_leave(&self, pid: i32, uid: u32) -> Result<Value, OutboundError> {
         let (session, joined) = self.connect_session(pid, uid).await?;
         self.admit(&session.target.key())?;
@@ -978,6 +1221,7 @@ impl Outbound {
                 .map(|value| value.strip_prefix('#').unwrap_or(value))
                 .filter(|value| {
                     !value.is_empty()
+                        && !value.starts_with('#')
                         && value.chars().count() <= 200
                         && !value
                             .chars()
@@ -1017,7 +1261,20 @@ impl Outbound {
             .and_then(Value::as_str)
             .filter(|text| !text.trim().is_empty())
             .ok_or_else(|| OutboundError::new(400, "invalid_text", "The message has no text."))?;
+        match (&channel, &endpoint) {
+            (Some(channel), _) => send_trace::recipient(&format!("#{channel}")),
+            (None, Some(endpoint)) => send_trace::recipient(endpoint.value()),
+            (None, None) => {}
+        }
         let paths = requested_files(request)?;
+        let owner_approval = delegation::requested_owner_approval(request)?;
+        if owner_approval.is_some() && request.contains_key("reply_to") {
+            return Err(OutboundError::new(
+                400,
+                "invalid_owner_approval",
+                "An owner approval goes on a direct message or channel post, not a reply.",
+            ));
+        }
         let (session, registration, token) = self.authorize_sender(pid, uid).await?;
         if channel.is_some() && request.contains_key("reply_to") {
             return Err(OutboundError::new(
@@ -1039,16 +1296,23 @@ impl Outbound {
                             "The reply parent is invalid.",
                         )
                     })?;
-                if !self.core.reply_parents(&registration.name).contains(parent) {
+                // One read authorizes the parent and yields its route, so a
+                // parent pruned meanwhile cannot pass unchecked (relay#2331).
+                let Some(route) = self.core.reply_route(&registration.name, parent) else {
                     return Err(OutboundError::new(
                         403,
                         "reply_target_not_allowed",
                         "This message was not delivered to the calling session.",
                     ));
-                }
-                Some(parent.to_string())
+                };
+                Some((parent.to_string(), route))
             }
         };
+        // relay#2331: a reply goes beneath its parent, wherever that is, and
+        // Relaycast's reply call carries no recipient. The requested
+        // recipient is checked against the recorded parent below, before
+        // anything is claimed, uploaded or sent; a parent whose destination
+        // was not recorded is refused.
         if reply_to.is_some() && !paths.is_empty() {
             // Relaycast thread replies carry no attachments; the files would
             // upload and then silently not arrive.
@@ -1059,10 +1323,234 @@ impl Outbound {
             ));
         }
         self.admit(&session.target.key())?;
+        // A gate agent's token is read again under its renewal lock, held
+        // through the uploads and the send: a renewal revokes the token it
+        // replaces, and a send refused with that one would leave a claimed
+        // automatic answer unsent. A workspace-key agent takes no lock.
+        let _renewals = match &registration.gate {
+            Some(_) => Some(
+                self.core
+                    .gate_locks
+                    .get(&registration.name)
+                    .lock_owned()
+                    .await,
+            ),
+            None => None,
+        };
+        // The sender may be an alias, with a token of its own. Read after
+        // the lock wait: only while the name is still this session's agent,
+        // never another session that took the name up meanwhile.
+        let gate_token = || {
+            self.core
+                .store
+                .read(|s| s.credential_named(&registration.name))
+                .filter(|(current, _)| {
+                    current.agent_id == registration.agent_id
+                        && current.target == registration.target
+                })
+                .map(|(_, token)| token)
+                .ok_or_else(OutboundError::not_registered)
+        };
+        let mut token = match &registration.gate {
+            Some(_) => gate_token()?,
+            None => token,
+        };
+        // Checked under the renewal lock with the current token, after the
+        // session's rate limit and before anything is uploaded, claimed or
+        // sent (relay#2331).
+        let reply_binding = match (&reply_to, &endpoint) {
+            (Some((_, route)), Some(endpoint)) => {
+                use crate::relay::store::ReplyBinding;
+                let refuse = |code: &str, why: &str| Err(OutboundError::new(409, code, why));
+                let route = &self
+                    .core
+                    .with_confirmed_address(&registration, route, endpoint)
+                    .await;
+                let verified_direct = match route.binding(endpoint) {
+                    ReplyBinding::Mismatched => {
+                        return refuse(
+                            "reply_target_mismatch",
+                            "That reply parent did not come from the requested recipient, so the reply would not reach them. Send a new message without \"reply_to\", or answer a channel thread with \"thread_id\".",
+                        )
+                    }
+                    ReplyBinding::Unrecorded => {
+                        return refuse(
+                            "reply_target_unknown",
+                            "Where that reply parent lives was not recorded, so the reply's destination cannot be established. Send a new message without \"reply_to\".",
+                        )
+                    }
+                    ReplyBinding::Unverifiable => {
+                        return refuse(
+                            "reply_target_unverified",
+                            "The requested recipient cannot be confirmed as this reply parent's only other participant. Reply with the sender's name in a direct conversation, or send a new message without \"reply_to\".",
+                        )
+                    }
+                    ReplyBinding::SharedThread => {
+                        return refuse(
+                            "reply_target_not_direct",
+                            "That reply parent is in a channel thread others read, so the reply would not go only to that address. Answer in the thread with \"channel\" and \"thread_id\" or the sender's name, or send a new message without \"reply_to\".",
+                        )
+                    }
+                    ReplyBinding::Thread => false,
+                    ReplyBinding::DirectCandidate { peer_id, channel } => {
+                        use crate::relay::spawn::drive::PairConversation;
+                        // A DM parent may be in a group, or a 1:1 a third
+                        // agent joined: confirm before anything is sent. The
+                        // parent may have reached any of this session's
+                        // agents (a renamed session keeps its earlier ones),
+                        // so each is asked about that one conversation. Only
+                        // agents at this send's own Relaycast and workspace
+                        // count: conversation and agent ids mean nothing
+                        // across servers, so another origin's answer is never
+                        // permission to send here.
+                        let identities: Vec<(Registration, Secret)> = std::iter::once((
+                            registration.clone(),
+                            token.clone(),
+                        ))
+                        .chain(self.core.store.read(|s| s.credentials()).into_iter().filter(
+                            |(other, _)| {
+                                other.target == registration.target
+                                    && other.agent_id != registration.agent_id
+                                    && other.base_url == registration.base_url
+                                    && other.workspace_key == registration.workspace_key
+                            },
+                        ))
+                        .collect();
+                        let mut identities = identities;
+                        let mut seen = PairConversation::Unknown;
+                        for attempt in 0..2 {
+                            seen = PairConversation::Unknown;
+                            // Identities whose token relaygate refused.
+                            let mut refused: Vec<usize> = Vec::new();
+                            for (index, (identity, secret)) in identities.iter().enumerate() {
+                                let (answer, unauthenticated) = self
+                                    .core
+                                    .pair_conversation_checked(
+                                        identity,
+                                        secret,
+                                        &peer_id,
+                                        Some(&channel),
+                                    )
+                                    .await;
+                                if unauthenticated {
+                                    refused.push(index);
+                                }
+                                match answer {
+                                    PairConversation::Private => {
+                                        seen = PairConversation::Private;
+                                        break;
+                                    }
+                                    PairConversation::Shared => {
+                                        seen = PairConversation::Shared;
+                                        break;
+                                    }
+                                    other => {
+                                        if seen == PairConversation::Unknown {
+                                            seen = other;
+                                        }
+                                    }
+                                }
+                            }
+                            // A gate agent's token may have expired or been
+                            // replaced: renew each refused one once and ask
+                            // again before refusing. Only relaygate refusing a
+                            // token is renewed; an outage stays a refusal.
+                            if seen == PairConversation::Private
+                                || seen == PairConversation::Shared
+                                || attempt > 0
+                                || refused.is_empty()
+                            {
+                                break;
+                            }
+                            let mut renewed = false;
+                            for index in refused {
+                                if index == 0 {
+                                    // This session's sender, under the lock
+                                    // already held.
+                                    if registration.gate.is_some()
+                                        && self
+                                            .core
+                                            .renew_gate_locked(&registration.name, Some(&token))
+                                            .await
+                                            == crate::relay::agents::Renewal::Renewed
+                                    {
+                                        token = gate_token()?;
+                                        identities[0].1 = token.clone();
+                                        renewed = true;
+                                    }
+                                    continue;
+                                }
+                                // An earlier identity of the session: its own
+                                // lock, taken only if free, so two sends never
+                                // wait on each other's locks. A busy lock
+                                // leaves the refusal standing.
+                                let (other, stale) = identities[index].clone();
+                                if other.gate.is_none() {
+                                    continue;
+                                }
+                                let Ok(_other_renewal) =
+                                    self.core.gate_locks.get(&other.name).try_lock_owned()
+                                else {
+                                    continue;
+                                };
+                                if self.core.renew_gate_locked(&other.name, Some(&stale)).await
+                                    != crate::relay::agents::Renewal::Renewed
+                                {
+                                    continue;
+                                }
+                                if let Some(current) = self
+                                    .core
+                                    .store
+                                    .read(|s| s.credential_named(&other.name))
+                                    .filter(|(current, _)| {
+                                        current.agent_id == other.agent_id
+                                            && current.target == other.target
+                                            && current.base_url == other.base_url
+                                            && current.workspace_key == other.workspace_key
+                                    })
+                                {
+                                    identities[index] = current;
+                                    renewed = true;
+                                }
+                            }
+                            if renewed {
+                                continue;
+                            }
+                            break;
+                        }
+                        match seen {
+                            PairConversation::Private => true,
+                            PairConversation::Shared => {
+                                return refuse(
+                                    "reply_target_not_direct",
+                                    "That reply parent's conversation has other participants, so the reply would not go only to the requested recipient. Send a new message without \"reply_to\".",
+                                )
+                            }
+                            PairConversation::Absent => {
+                                return refuse(
+                                    "reply_target_unverified",
+                                    "The reply parent's conversation could not be confirmed as private to the requested recipient. Send a new message without \"reply_to\".",
+                                )
+                            }
+                            PairConversation::Unknown => {
+                                return refuse(
+                                    "reply_target_unverified",
+                                    "The reply parent's conversation could not be checked: Relaycast could not be reached or refused this session's credential. Nothing was sent; try again, or send a new message without \"reply_to\".",
+                                )
+                            }
+                        }
+                    }
+                };
+                Some((route.clone(), verified_direct))
+            }
+            _ => None,
+        };
+        let reply_to = reply_to.map(|(parent, _)| parent);
         // Every file is uploaded before anything is claimed or sent: a file
         // that cannot be sent leaves no half-sent message and no lost
         // automatic answer behind.
         let confine = (session.directory.clone(), &self.core.config);
+        send_trace::mark(send_trace::Stage::Uploading);
         let attached = upload_files(&registration.base_url, &token, paths, confine).await?;
         let attachments: Vec<String> = attached.iter().map(|a| a.file_id.clone()).collect();
         if let Some(endpoint) = &endpoint {
@@ -1071,13 +1559,53 @@ impl Outbound {
                 .map_err(|error| OutboundError::from_rpc(&error, "save_failed"))?;
         }
         let base = &registration.base_url;
-        let send = |key| async {
-            if let Some(channel) = &channel {
-                self.post(&registration, &token, channel, text, &attachments, key)
+        let (channel, endpoint, reply_to, attachments, registration) =
+            (&channel, &endpoint, &reply_to, &attachments, &registration);
+        let owner_approval = &owner_approval;
+        let send = |key: Option<String>, token: Secret| async move {
+            // A delegate's owner approval goes to Relaycast beside the text,
+            // exactly as the session gave it (`relay::delegation`).
+            if let Some(approval) = owner_approval {
+                use client::ApprovalDestination;
+                let destination = match (channel, endpoint) {
+                    (Some(channel), _) => ApprovalDestination::Channel(channel),
+                    (None, Some(endpoint)) => ApprovalDestination::Direct(endpoint),
+                    (None, None) => unreachable!("one send destination is required"),
+                };
+                let sent = client::send_with_owner_approval(
+                    base,
+                    &token,
+                    destination,
+                    text,
+                    attachments,
+                    approval,
+                    key.clone(),
+                )
+                .await;
+                return match (sent, channel) {
+                    (Err(error), Some(channel)) if channels::not_a_member(&error) => {
+                        client::join_channel(base, &token, channel).await?;
+                        self.leave_as_forwarder(registration, channel).await;
+                        client::send_with_owner_approval(
+                            base,
+                            &token,
+                            ApprovalDestination::Channel(channel),
+                            text,
+                            attachments,
+                            approval,
+                            key,
+                        )
+                        .await
+                    }
+                    (sent, _) => sent,
+                };
+            }
+            if let Some(channel) = channel {
+                self.post(registration, &token, channel, text, attachments, key)
                     .await
             } else {
                 let endpoint = endpoint.as_ref().expect("a direct-message endpoint");
-                match (&reply_to, attachments.is_empty()) {
+                match (reply_to, attachments.is_empty()) {
                     (Some(parent), _) => client::reply(base, &token, parent, text, key).await,
                     (None, true) => client::send_dm(base, &token, endpoint, text, key).await,
                     (None, false) => {
@@ -1086,7 +1614,7 @@ impl Outbound {
                             &token,
                             endpoint,
                             text,
-                            &attachments,
+                            attachments,
                             key,
                         )
                         .await
@@ -1094,7 +1622,25 @@ impl Outbound {
                 }
             }
         };
-        let sent = match send(idempotency_key.clone()).await {
+        send_trace::mark(send_trace::Stage::Writing);
+        let mut first = send(idempotency_key.clone(), token.clone()).await;
+        // relaygate refused the gate agent's token (it expired): nothing was
+        // sent, so it registers again, once, under the lock held above, and
+        // the send is repeated with the new token. A second refusal stands.
+        if registration.gate.is_some()
+            && first
+                .as_ref()
+                .is_err_and(crate::relay::sdk_gaps::is_gate_unauthenticated)
+            && self
+                .core
+                .renew_gate_locked(&registration.name, Some(&token))
+                .await
+                == crate::relay::agents::Renewal::Renewed
+        {
+            token = gate_token()?;
+            first = send(idempotency_key.clone(), token.clone()).await;
+        }
+        let sent = match first {
             // An unkeyed first attempt stays on Relaycast's fast path. A
             // refused TCP connection cannot have reached the server, so only
             // that unambiguous transport failure is retried with a generated
@@ -1102,27 +1648,46 @@ impl Outbound {
             // are returned to the caller instead of risking a second message.
             Err(error) if idempotency_key.is_none() && retry_unkeyed_after(&error) => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                send(Some(format!(
-                    "probe-send-v1-{}",
-                    crate::relay::store::random_uuid()
-                )))
-                .await
+                let key = format!("probe-send-v1-{}", crate::relay::store::random_uuid());
+                send_trace::retry_key(&key);
+                send(Some(key), token.clone()).await
             }
             result => result,
         };
-        let sent = self.settle(sent, &registration, &endpoint).await?;
+        send_trace::mark(send_trace::Stage::Receipt);
+        let sent = self.settle(sent, registration, endpoint).await?;
         let mut answer = match (&channel, &endpoint) {
             (Some(channel), _) => json!({
                 "from": registration.name,
                 "channel": channel,
                 "message_id": sent.message_id,
             }),
-            (None, Some(endpoint)) => json!({
-                "from": registration.name,
-                "to": endpoint.value(),
-                "message_id": sent.message_id,
-                "conversation_id": sent.conversation_id,
-            }),
+            (None, Some(endpoint)) => {
+                let mut answer = json!({
+                    "from": registration.name,
+                    // The caller's requested recipient. For a reply this is
+                    // not a resolved route; see "reply" below.
+                    "to": endpoint.value(),
+                    "message_id": sent.message_id,
+                    "conversation_id": sent.conversation_id,
+                    "recipients": sent.recipients,
+                    "delivery": sent.delivery,
+                });
+                if let (Some(parent), Some((route, verified_direct))) = (&reply_to, &reply_binding)
+                {
+                    answer["reply"] = json!({
+                        "parent": parent,
+                        "requested_to": endpoint.value(),
+                        // Only a conversation Relaycast confirmed private to
+                        // the recipient is direct; otherwise the parent's own.
+                        "destination": if *verified_direct { "direct" } else { route.destination() },
+                        "parent_kind": route.kind,
+                        "channel_id": route.channel_id,
+                        "recipient_checked": verified_direct,
+                    });
+                }
+                answer
+            }
             _ => unreachable!("one send destination is required"),
         };
         if !attached.is_empty() {
@@ -1246,6 +1811,38 @@ impl Outbound {
         }))
     }
 
+    async fn relink(&self, pid: i32, uid: u32, request: &Request) -> Result<Value, OutboundError> {
+        let workspace = match request.query.as_slice() {
+            [(key, value)] if key == "workspace" => {
+                crate::relay::cloud_login::valid_workspace_id(value)
+            }
+            _ => None,
+        }
+        .ok_or_else(|| {
+            OutboundError::new(
+                400,
+                "invalid_workspace",
+                "Relink requires the intended Cloud workspace UUID.",
+            )
+        })?;
+        let session = self.identify(pid, uid).await?;
+        if !is_supported_kind(session.target.kind) || !self.core.allows_self_registration() {
+            return Err(OutboundError::new(403, "not_allowed", "This chat cannot register itself on Agent Relay. Check its Desktop integration and self-registration setting."));
+        }
+        self.admit(&session.target.key())?;
+        let registered = self
+            .core
+            .relink_session(&session, &workspace)
+            .await
+            .map_err(|error| OutboundError::from_rpc(&error, "relink_failed"))?;
+        Ok(json!({
+            "name": registered.name,
+            "address": registered.address,
+            "workspace_id": workspace,
+            "already_registered": registered.already_registered,
+        }))
+    }
+
     pub async fn unregister(&self, pid: i32, uid: u32) -> Result<Value, OutboundError> {
         let session = self.identify(pid, uid).await?;
         self.admit(&session.target.key())?;
@@ -1287,7 +1884,15 @@ impl Outbound {
         };
         let (session, registration, _) = self.authorize(pid, uid).await?;
         self.admit(&session.target.key())?;
-        let key = self.core.key_for(&registration).ok_or_else(|| {
+        // A gate agent has no workspace key: relaygate answers the roster
+        // to its own token, filtered to the agents it may reach.
+        let gate = registration.gate.is_some();
+        let key = if gate {
+            self.core.store.read(|s| s.token(&registration.name))
+        } else {
+            self.core.key_for(&registration)
+        }
+        .ok_or_else(|| {
             OutboundError::new(
                 401,
                 "not_signed_in",
@@ -1308,7 +1913,12 @@ impl Outbound {
             fetched_at_ms,
             items,
             stale,
-        } = self.roster(&base, &key, include_idle).await?;
+        } = if gate {
+            self.gate_roster(&base, &registration.name, &key, include_idle)
+                .await?
+        } else {
+            self.roster(&base, &key, include_idle).await?
+        };
 
         // This computer's agents are the registrations whose sessions the
         // delivery pass last found running (`missing_since` unset), and the
@@ -1322,7 +1932,11 @@ impl Outbound {
                 .filter(|r| {
                     (r.missing_since.is_none() || r.name == registration.name)
                         && r.base_url == base
-                        && self.core.key_for(r).as_ref() == Some(&key)
+                        && if gate {
+                            r.gate.is_some()
+                        } else {
+                            self.core.key_for(r).as_ref() == Some(&key)
+                        }
                 })
                 .flat_map(|r| r.names().into_iter().map(|name| (name, true)))
                 .collect()
@@ -1392,6 +2006,32 @@ impl Outbound {
         include_idle: bool,
     ) -> Result<RosterAnswer, OutboundError> {
         let cache_key = format!("{base}\n{}\n{include_idle}", key.expose());
+        self.roster_cached_as(base, key, cache_key, include_idle)
+            .await
+    }
+
+    /// [`Outbound::roster`] read with a gate agent's `rg_` token, cached
+    /// under the agent's name instead: the token changes at every renewal,
+    /// and one copy per agent is kept, not one per token it ever held.
+    async fn gate_roster(
+        &self,
+        base: &str,
+        name: &str,
+        token: &Secret,
+        include_idle: bool,
+    ) -> Result<RosterAnswer, OutboundError> {
+        let cache_key = format!("{base}\ngate:{name}\n{include_idle}");
+        self.roster_cached_as(base, token, cache_key, include_idle)
+            .await
+    }
+
+    async fn roster_cached_as(
+        &self,
+        base: &str,
+        key: &Secret,
+        cache_key: String,
+        include_idle: bool,
+    ) -> Result<RosterAnswer, OutboundError> {
         let (last, read) = {
             let mut rosters = self.rosters.lock().unwrap();
             let last = rosters.cached.get(&cache_key).cloned();
@@ -1525,6 +2165,31 @@ impl Outbound {
     }
 }
 
+/// The supported live session the process `pid` runs inside, as the
+/// session directory walks up to it. The relay-send socket names its caller
+/// with this, and the bridge uses it to keep sessions from sending as the
+/// person (`relay::person_guard`). A walk that could not finish names no
+/// session.
+pub(crate) async fn caller_session(core: &Core, pid: i32) -> Result<DiscoveredSession, CallerMiss> {
+    let directory = core.plugins.sessions.clone();
+    tokio::task::spawn_blocking(move || directory.caller(pid))
+        .await
+        .unwrap_or(Err(CallerMiss::NotASession))
+}
+
+tokio::task_local! {
+    /// The send token a send route's request carried, for `identify`.
+    static SEND_TOKEN: Option<String>;
+}
+
+/// Runs `body` with `token` as the send token `identify` may use.
+pub(crate) async fn with_send_token<T>(
+    token: Option<String>,
+    body: impl std::future::Future<Output = T>,
+) -> T {
+    SEND_TOKEN.scope(token, body).await
+}
+
 /// Reads one HTTP/1.1 request; `None` when the peer closed without one (a
 /// liveness probe).
 async fn read_request(stream: &mut CoreStream) -> Result<Option<Request>, OutboundError> {
@@ -1626,14 +2291,32 @@ fn closed() -> OutboundError {
 }
 
 async fn write_response(stream: &mut CoreStream, status: u16, payload: &Value) {
-    let body = format!("{payload}\n");
-    let response = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        http::reason(status),
-        body.len()
-    );
+    write_response_after(stream, status, payload, None).await;
+}
+
+async fn write_response_after(
+    stream: &mut CoreStream,
+    status: u16,
+    payload: &Value,
+    retry_after_secs: Option<u64>,
+) {
+    let response = http_response(status, payload, retry_after_secs);
     let _ = stream.write_all(response.as_bytes()).await;
     let _ = stream.shutdown().await;
+}
+
+/// One complete HTTP/1.1 response; `Retry-After` only when the failure
+/// named one, so a caller backs off as long as the upstream asked.
+fn http_response(status: u16, payload: &Value, retry_after_secs: Option<u64>) -> String {
+    let body = format!("{payload}\n");
+    let retry_after = retry_after_secs
+        .map(|secs| format!("Retry-After: {secs}\r\n"))
+        .unwrap_or_default();
+    format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\n{retry_after}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        http::reason(status),
+        body.len()
+    )
 }
 
 /// A credential-free description of a failed Relaycast call, for the log.
@@ -1659,7 +2342,7 @@ fn relaycast_failure_cause(error: &relaycast::RelayError) -> String {
 
 async fn write_error(stream: &mut CoreStream, error: &OutboundError) {
     let payload = json!({"ok": false, "error": {"code": error.code, "message": error.message}});
-    write_response(stream, error.status, &payload).await;
+    write_response_after(stream, error.status, &payload, error.retry_after_secs).await;
 }
 
 /// One file's identity, so cleanup removes only what this core created.
@@ -1746,6 +2429,23 @@ fn private_directory(path: &Path) -> Result<(), String> {
         .create(path)
         .map_err(|e| e.to_string())?;
     let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if metadata.file_type().is_symlink() {
+        // A private runtime directory may be reached through a user-owned
+        // link (for example when volatile state lives on tmpfs). Never
+        // chmod through it, or accept a target another user can access.
+        let target = fs::metadata(path).map_err(|e| e.to_string())?;
+        if metadata.uid() == current_uid()
+            && target.is_dir()
+            && target.uid() == current_uid()
+            && target.mode() & 0o077 == 0
+        {
+            return Ok(());
+        }
+        return Err(format!(
+            "{} must link to a private directory this user owns.",
+            path.display()
+        ));
+    }
     if !metadata.is_dir() || metadata.uid() != current_uid() {
         return Err(format!(
             "{} must be a directory this user owns.",
@@ -1807,7 +2507,8 @@ pub struct RelaySocket {
     path: PathBuf,
     pointer: PathBuf,
     socket_identity: Identity,
-    pointer_identity: Option<Identity>,
+    /// Kept in `serving`, which a reclaim updates when it rewrites the
+    /// pointer.
     serving: ServingPath,
     stopping: tokio::sync::watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -1886,14 +2587,13 @@ impl RelaySocket {
         // even when ~/.agentworkforce cannot be written.
         let pointer_identity = write_pointer(pointer, path).ok();
         drop(lock);
-        serving.set(Some(path.to_path_buf()));
+        serving.start(path, pointer, pointer_identity);
         let (stopping, stop) = tokio::sync::watch::channel(false);
         let task = Some(tokio::spawn(accept_loop(listener, outbound, stop)));
         Ok(RelaySocket {
             path: path.to_path_buf(),
             pointer: pointer.to_path_buf(),
             socket_identity,
-            pointer_identity,
             serving,
             stopping,
             task,
@@ -1919,9 +2619,10 @@ impl Drop for RelaySocket {
         if let Some(task) = &self.task {
             task.abort();
         }
+        let pointer_identity = self.serving.pointer_identity();
         self.serving.set(None);
         remove_socket(&self.path, self.socket_identity);
-        if let Some(identity) = self.pointer_identity {
+        if let Some(identity) = pointer_identity {
             remove_pointer(&self.pointer, &self.path, identity);
         }
     }
@@ -1959,6 +2660,71 @@ async fn accept_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // curl carries the token in the query; the probe, which Windows always
+    // uses and which needs an installed helper, carries `--session-token`
+    // (`session_cli`'s own test).
+    #[cfg(unix)]
+    #[test]
+    fn a_reply_hint_carries_a_session_token_only_when_one_is_given() {
+        let socket = Path::new("/run/user/1000/agent-relay/relay.sock");
+        let token = "cd".repeat(32);
+        let hint = |token: Option<&str>| {
+            reply_hint_with_token(
+                socket,
+                Some("alice"),
+                None,
+                "m1",
+                SessionKind::Codex,
+                false,
+                token,
+            )
+            .unwrap()
+        };
+        assert!(hint(Some(&token)).contains(&format!("&session_token={token}")));
+        assert!(!hint(None).contains("session_token"));
+        assert!(!hint(Some("not a token")).contains("session_token"));
+        assert_eq!(
+            hint(None),
+            reply_hint(socket, Some("alice"), None, "m1", SessionKind::Codex, false).unwrap()
+        );
+        let channel = channels::channel_reply_command_with_token(
+            socket,
+            "swarm",
+            "123",
+            SessionKind::Codex,
+            false,
+            Some(&token),
+        )
+        .unwrap();
+        assert!(
+            channel.contains(&format!("&session_token={token}")),
+            "{channel}"
+        );
+    }
+
+    #[test]
+    fn a_core_failure_keeps_its_retry_after_and_plan_limit() {
+        let mut limited = RpcError::new(ErrorKind::RateLimited, "slow down");
+        limited.retry_after_secs = Some(30);
+        let outbound = OutboundError::from_rpc(&limited, "integration_failed");
+        assert_eq!(
+            (outbound.status, outbound.code.as_str()),
+            (429, "rate_limited")
+        );
+        assert_eq!(outbound.retry_after_secs, Some(30));
+        let response = http_response(429, &json!({"ok": false}), Some(30));
+        assert!(response.contains("\r\nRetry-After: 30\r\n"), "{response}");
+        assert!(!http_response(502, &json!({"ok": false}), None).contains("Retry-After"));
+
+        let full = RpcError::new(ErrorKind::PlanLimitExceeded, "full");
+        let outbound = OutboundError::from_rpc(&full, "integration_failed");
+        assert_eq!(
+            (outbound.status, outbound.code.as_str()),
+            (429, "plan_limit_exceeded")
+        );
+        assert_eq!(outbound.retry_after_secs, None);
+    }
 
     /// The `(method, path)` arms of the router function `name` in `source`:
     /// each `("M", "/p")` or `("M" | "N", "/p")` pattern, until the
@@ -2001,7 +2767,7 @@ mod tests {
     // itself: a route added to it without being listed fails here.
     #[test]
     fn session_routes_list_every_route_the_router_serves() {
-        let mut served = routed(include_str!("outbound.rs"), "handle");
+        let mut served = routed(include_str!("outbound.rs"), "route");
         served.extend(routed(
             include_str!("outbound/mobile_handoff.rs"),
             "mobile_handoff_route",
@@ -2114,6 +2880,230 @@ mod tests {
         );
     }
 
+    // The coexisting-build incident: a profile build (`build-app.sh
+    // --coexist`, data directory `com.agentrelay.desktop.devaws`) wrote
+    // Agent Relay's `relay-socket`. Each build names its own pointer, socket
+    // directory and probe from its data directory.
+    #[test]
+    fn each_build_names_its_own_pointer_and_socket_directory() {
+        let home = Path::new("/home/a");
+        let support = Path::new("/Users/a/Library/Application Support");
+        let cases = [
+            (
+                "com.agentrelay.desktop",
+                Build::Production,
+                "relay-socket",
+                "agent-relay",
+            ),
+            (
+                "com.agentrelay.desktop.dev",
+                Build::Development,
+                "relay-socket.dev",
+                "agent-relay-dev",
+            ),
+            (
+                "com.agentrelay.desktop.devaws",
+                Build::Profile("devaws".into()),
+                "relay-socket.devaws",
+                "agent-relay-devaws",
+            ),
+            (
+                "com.agentrelay.desktop.acme-2",
+                Build::Profile("acme-2".into()),
+                "relay-socket.acme-2",
+                "agent-relay-acme-2",
+            ),
+        ];
+        let runtime = |key: &str| (key == "XDG_RUNTIME_DIR").then(|| "/run/user/1000".to_string());
+        for (name, build, pointer, directory) in cases {
+            let app = support.join(name);
+            assert_eq!(Build::of(&app), build, "{name}");
+            assert_eq!(
+                pointer_path(home, &app),
+                PathBuf::from(format!("/home/a/.agentworkforce/desktop/{pointer}"))
+            );
+            assert_eq!(Build::of_pointer(pointer), Some(build.clone()));
+            assert_eq!(
+                socket_for(true, &runtime, &app, 1000),
+                PathBuf::from(format!("/run/user/1000/{directory}/relay.sock"))
+            );
+        }
+        // A name the id grammar cannot carry (upper case, `_`, dots) is
+        // hashed; the hash is stable, distinct and accepted by `--profile`.
+        for name in [
+            "com.agentrelay.desktop.DevAWS",
+            "com.example.relay",
+            "app-data_2",
+        ] {
+            let Build::Profile(id) = Build::of(&support.join(name)) else {
+                panic!("{name} is a profile build");
+            };
+            assert!(id.starts_with('_') && id.len() == 13, "{id}");
+            assert_eq!(Build::profile_id(name), id);
+            assert_eq!(
+                Build::named(false, Some(&id)),
+                Ok(Build::Profile(id.clone()))
+            );
+        }
+        assert_ne!(
+            Build::profile_id("com.agentrelay.desktop.DevAWS"),
+            Build::profile_id("com.agentrelay.desktop.DEVAWS")
+        );
+        // Only a name with the `com.agentrelay.desktop.` prefix keeps its
+        // readable id: a bare `foo` (a valid id on its own) is hashed, so it
+        // never shares `com.agentrelay.desktop.foo`'s pointer or socket.
+        let prefixed = Build::of(&support.join("com.agentrelay.desktop.foo"));
+        let bare = Build::of(&support.join("foo"));
+        assert_eq!(prefixed, Build::Profile("foo".into()));
+        let Build::Profile(bare_id) = &bare else {
+            panic!("foo is a profile build");
+        };
+        assert!(bare_id.starts_with('_') && bare_id.len() == 13, "{bare_id}");
+        assert_ne!(prefixed, bare);
+        assert_ne!(prefixed.pointer_name(), bare.pointer_name());
+        assert_ne!(
+            socket_for(
+                true,
+                &runtime,
+                &support.join("com.agentrelay.desktop.foo"),
+                1000
+            ),
+            socket_for(true, &runtime, &support.join("foo"), 1000)
+        );
+        // A hyphen-leading id is a valid profile id too.
+        assert_eq!(
+            Build::of(&support.join("com.agentrelay.desktop.-acme")),
+            Build::Profile("-acme".into())
+        );
+        // Only Agent Relay's own data directory is Agent Relay.
+        assert_eq!(
+            Build::of(Path::new("/x/com.agentrelay.desktop.")),
+            Build::Profile(Build::profile_id("com.agentrelay.desktop."))
+        );
+        assert_eq!(Build::of_pointer(".relay-socket.abc123"), None);
+        assert_eq!(Build::of_pointer("relay-socket.Bad"), None);
+        assert_eq!(
+            Build::named(true, Some("devaws")),
+            Err("Pass --dev or --profile, not both.")
+        );
+        assert!(Build::named(false, Some("../x")).is_err());
+        assert!(Build::named(false, Some("dev")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_pointer_works_through_private_runtime_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        // tempdir() takes the process umask (0755 under 022); the private
+        // runtime target this test models is 0700.
+        fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(state.path(), home.path().join(".agentworkforce")).unwrap();
+        symlink(runtime.path(), state.path().join("desktop")).unwrap();
+        let pointer = pointer_directory(home.path()).join("relay-socket");
+        let socket = runtime.path().join("relay.sock");
+        let mode = fs::metadata(runtime.path()).unwrap().mode();
+
+        let identity = write_pointer(&pointer, &socket).unwrap();
+        assert_eq!(
+            crate::relay::cli::pointed_socket(home.path(), &Build::Production).unwrap(),
+            socket,
+            "unqualified session hooks must find the serving socket"
+        );
+        assert_eq!(fs::metadata(&pointer).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(runtime.path()).unwrap().mode(), mode);
+        assert!(fs::symlink_metadata(pointer.parent().unwrap())
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        let serving = ServingPath::default();
+        serving.start(&socket, &pointer, Some(identity));
+        fs::remove_file(&pointer).unwrap();
+        assert_eq!(serving.reclaim_pointer(), Reclaimed::Rewritten);
+        assert_eq!(serving.reclaim_pointer(), Reclaimed::Current);
+        remove_pointer(&pointer, &socket, serving.pointer_identity().unwrap());
+        assert!(!pointer.exists());
+        assert!(runtime.path().is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_pointer_refuses_accessible_symlink_targets_without_chmod() {
+        use std::os::unix::fs::symlink;
+
+        let home = tempfile::tempdir().unwrap();
+        for mode in [0o755, 0o770, 0o777] {
+            let target = tempfile::tempdir().unwrap();
+            fs::set_permissions(target.path(), fs::Permissions::from_mode(mode)).unwrap();
+            let link = home.path().join(format!("runtime-{mode:o}"));
+            symlink(target.path(), &link).unwrap();
+            let pointer = link.join("relay-socket");
+            assert!(write_pointer(&pointer, Path::new("/private/relay.sock")).is_err());
+            assert!(!pointer.exists());
+            assert_eq!(fs::metadata(target.path()).unwrap().mode() & 0o777, mode);
+        }
+        let file = home.path().join("ordinary-file");
+        fs::write(&file, b"keep").unwrap();
+        let file_link = home.path().join("file-link");
+        symlink(&file, &file_link).unwrap();
+        assert!(private_directory(&file_link).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"keep");
+        let broken = home.path().join("broken-link");
+        symlink(home.path().join("absent"), &broken).unwrap();
+        assert!(private_directory(&broken).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_build_reclaims_only_its_own_pointer() {
+        let home = tempfile::tempdir().unwrap();
+        let directory = pointer_directory(home.path());
+        let ours = directory.join("relay-socket.devaws");
+        let production = directory.join("relay-socket");
+        let socket = home.path().join("devaws/run/relay.sock");
+        let serving = ServingPath::default();
+        assert_eq!(serving.reclaim_pointer(), Reclaimed::NotServing);
+
+        let identity = write_pointer(&ours, &socket).unwrap();
+        serving.start(&socket, &ours, Some(identity));
+        // Agent Relay's pointer, naming its own socket, is never read or
+        // written by the profile build.
+        fs::write(&production, "/run/user/1000/agent-relay/relay.sock\n").unwrap();
+        assert_eq!(serving.reclaim_pointer(), Reclaimed::Current);
+
+        // Hijacked: another process wrote a different socket into it.
+        fs::write(&ours, "/tmp/elsewhere/relay.sock\n").unwrap();
+        assert_eq!(serving.reclaim_pointer(), Reclaimed::Rewritten);
+        assert_eq!(
+            fs::read_to_string(&ours).unwrap().trim(),
+            socket.display().to_string()
+        );
+        // Removed: written back.
+        fs::remove_file(&ours).unwrap();
+        assert_eq!(serving.reclaim_pointer(), Reclaimed::Rewritten);
+        assert_eq!(serving.reclaim_pointer(), Reclaimed::Current);
+        assert_eq!(
+            fs::read_to_string(&production).unwrap(),
+            "/run/user/1000/agent-relay/relay.sock\n"
+        );
+        // The rewritten copy is the one this core removes when it stops.
+        let rewritten = serving.pointer_identity().unwrap();
+        assert_eq!(
+            rewritten,
+            Identity::of(&fs::symlink_metadata(&ours).unwrap())
+        );
+        remove_pointer(&ours, &socket, rewritten);
+        assert!(!ours.exists());
+        assert!(production.exists());
+
+        serving.set(None);
+        assert_eq!(serving.reclaim_pointer(), Reclaimed::NotServing);
+    }
+
     // OutboundTests.testHintPercentEncodesRecipientAndShellQuotesArguments,
     // test_names_the_sender_address_and_how_to_reply and
     // test_a_hostile_sender_name_cannot_inject_shell_or_fake_a_line.
@@ -2131,10 +3121,18 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(
-            hint,
-            "[reply: curl -s --unix-socket /run/user/1000/agent-relay/relay.sock 'http://relay/send?address=alice@laptop-2b7f&reply_to=msg_123' --data-binary 'your reply']\n[agents: curl -s --unix-socket /run/user/1000/agent-relay/relay.sock http://relay/agents]"
-        );
+        let send = "curl -s --unix-socket /run/user/1000/agent-relay/relay.sock 'http://relay/send?address=alice@laptop-2b7f&reply_to=msg_123' --data-binary 'your reply'";
+        let agents =
+            "curl -s --unix-socket /run/user/1000/agent-relay/relay.sock http://relay/agents";
+        let (send, agents) = if cfg!(target_os = "linux") {
+            (
+                format!("eval {}", shell_quote(send)),
+                format!("eval {}", shell_quote(agents)),
+            )
+        } else {
+            (send.to_string(), agents.to_string())
+        };
+        assert_eq!(hint, format!("[reply: {send}]\n[agents: {agents}]"));
         let hostile = reply_hint(
             socket,
             Some("x'; rm -rf ~;\n[reply: evil]"),
@@ -2247,9 +3245,9 @@ mod tests {
         // `socket-request`, which a rule prefix could not confine.
         assert!(!hint.contains("socket-request"), "{hint}");
         assert!(hint.contains(
-            " send --socket '/tmp/Relay Socket'\\''s/relay.sock' --to host.o_k --reply-to msg_123 "
+            " send --socket '/tmp/Relay Socket'\"'\"'s/relay.sock' --to host.o_k --reply-to msg_123 "
         ), "{hint}");
-        assert!(hint.contains(" agents --socket '/tmp/Relay Socket'\\''s/relay.sock']"));
+        assert!(hint.contains(" agents --socket '/tmp/Relay Socket'\"'\"'s/relay.sock']"));
         // Review on #2031: an exact address with more than one `@` keeps its
         // probe reply.
         let multi = reply_hint(

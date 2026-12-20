@@ -48,8 +48,16 @@ fn group_post(groups: &mut Vec<Group>, channel: &str, post: Delivery) {
     }
 }
 
+/// Whether a channel post is coalesced with its channel's others. One that
+/// carries an owner approval (`has_owner_approval`) goes on its own, so its
+/// approval is attested for it alone (`relay::delegation`) and never applies
+/// to its neighbours.
+fn batched(delivery: &Delivery, webhook: Option<&str>, integration: Option<&str>) -> bool {
+    !delivery.has_owner_approval && is_channel_post(delivery, webhook, integration)
+}
+
 impl Core {
-    pub(super) fn delivery_state(&self) -> MutexGuard<'_, DeliveryState> {
+    pub(crate) fn delivery_state(&self) -> MutexGuard<'_, DeliveryState> {
         self.delivery.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -68,11 +76,14 @@ impl Core {
         self: &Arc<Core>,
         deliveries: &[Delivery],
         registration: &Registration,
+        whole: bool,
     ) {
         let webhook = registration.webhook.as_ref().map(|w| w.channel_id.as_str());
         let integration = registration.integration_channel_id.as_deref();
         let queued: HashSet<&str> = deliveries.iter().map(|d| d.id.as_str()).collect();
-        let _ = self.with_pins(|pins| pins.retain_queued(&registration.agent_id, &queued));
+        if whole {
+            let _ = self.with_pins(|pins| pins.retain_queued(&registration.agent_id, &queued));
+        }
         // What is still queued, by message id (a recorded batch by the id it
         // was handed over with), unless the read stopped at a full page.
         let mut pending: Vec<String> = deliveries
@@ -81,7 +92,6 @@ impl Core {
             .map(|d| d.message_id.clone())
             .collect();
         pending.extend(self.with_pins(|pins| pins.keys_for(&registration.agent_id)));
-        let whole = deliveries.len() < crate::relay::client::QUEUE_PAGE as usize;
         // Every queue feeding the session: its own and its aliases'.
         let queues = self
             .store
@@ -101,7 +111,9 @@ impl Core {
         for delivery in deliveries.iter().filter(|d| d.is_pending()) {
             // Sent under either of the session's names: acknowledged, not injected.
             let own = self.sent_by_itself(delivery, registration);
-            let post = !own && is_channel_post(delivery, webhook, integration);
+            let post = !own
+                && batched(delivery, webhook, integration)
+                && !self.native_input_selected(registration, delivery);
             match delivery.channel_id.as_deref().filter(|_| post) {
                 Some(channel) => group_post(&mut groups, channel, delivery.clone()),
                 None => self.handle(delivery, registration, false).await,
@@ -141,6 +153,9 @@ impl Core {
             .into_iter()
             .filter(|post| !self.waiting(post, now))
             .collect();
+        let (native, posts): (Vec<_>, Vec<_>) = posts
+            .into_iter()
+            .partition(|post| self.native_input_selected(&registration, post));
         let pinned = self.with_pins(|pins| {
             pins.find(&registration.agent_id, posts.iter().map(|p| p.id.as_str()))
         });
@@ -152,18 +167,21 @@ impl Core {
             }
             self.inject_pinned(&registration, &token, pin, members)
                 .await;
-            return Vec::new();
+            return native;
         }
-        let (ready, others): (Vec<_>, Vec<_>) = posts
+        let (ready, mut others): (Vec<_>, Vec<_>) = posts
             .into_iter()
             .partition(|post| self.post_ready(post, &registration));
+        others.extend(native);
         let take = fitting(&ready, MAX_COALESCED, PROMPT_BUDGET);
         if take < ready.len() {
             self.request_drain(&registration.name);
         }
         if take > 0 {
             let batch = ready.into_iter().take(take).collect();
-            self.inject_posts(&registration, &token, batch).await;
+            // A batch the organization's hold now covers is not pinned: its
+            // posts go one by one, held or delivered on their own.
+            others.extend(self.inject_posts(&registration, &token, batch).await);
         }
         others
     }
@@ -215,7 +233,11 @@ impl Core {
         registration: &Registration,
         token: &Secret,
         batch: Vec<Delivery>,
-    ) {
+    ) -> Vec<Delivery> {
+        if self.batch_held(registration, &batch) {
+            return batch;
+        }
+        let original = batch.clone();
         let channel_id = batch
             .first()
             .and_then(|p| p.channel_id.clone())
@@ -226,7 +248,7 @@ impl Core {
             // commands for a channel that may not exist.
             let settle = Settle::new(registration, token, &workspace, &batch);
             self.posts_failed(&settle, "The channel's name could not be read.".into());
-            return;
+            return Vec::new();
         };
         let posts = self.with_files(batch, registration, token).await;
         let lines = self
@@ -243,16 +265,64 @@ impl Core {
             reply_post: settle::automatic_answer_post(registration, &posts, true)
                 .map(pins::ReplyPost::from),
         };
-        if let Err(error) = self.with_pins(|pins| pins.insert(pin.clone())) {
-            let settle = Settle::new(registration, token, &workspace, &posts);
-            self.posts_failed(&settle, format!("Could not save the injection. {error}"));
-            return;
+        #[cfg(test)]
+        if let Some(hook) = self.delivery_state().before_pin.take() {
+            hook();
+        }
+        // Queue-read credit acquires the store before delivery state. Keep
+        // the native lookup outside the pin lock. Hand-over checks it again
+        // after reloading the store, before submitting the saved prompt.
+        if original
+            .iter()
+            .any(|post| self.native_input_selected(registration, post))
+        {
+            return original;
+        }
+        #[cfg(test)]
+        let between = self.delivery_state().between_check_and_pin.take();
+        // The pin is the hand-over: once saved, every retry hands this batch
+        // over as it is. A hold that began while the batch was prepared is
+        // checked here, in one step with the save, under the delivery lock
+        // the hold setter also takes (`Core::set_organization_hold`): if it
+        // now covers a post, nothing is pinned and the batch goes back to be
+        // handled post by post.
+        let saved = self.with_pins(|pins| {
+            if self.batch_held(registration, &original) {
+                return Ok(false);
+            }
+            #[cfg(test)]
+            if let Some(hook) = between {
+                hook();
+            }
+            pins.insert(pin.clone()).map(|()| true)
+        });
+        match saved {
+            Ok(true) => {}
+            Ok(false) => return original,
+            Err(error) => {
+                let settle = Settle::new(registration, token, &workspace, &posts);
+                self.posts_failed(&settle, format!("Could not save the injection. {error}"));
+                return Vec::new();
+            }
         }
         // Every new thread may be answered once the prompt is visible.
         for route in &pin.routes {
             self.authorize_reply_parent(registration, route);
         }
         self.hand_over(registration, token, &pin, &posts).await;
+        Vec::new()
+    }
+
+    /// Whether the organization's hold now covers a post of `batch`, which
+    /// is then not pinned (`inject_posts`).
+    fn batch_held(&self, registration: &Registration, batch: &[Delivery]) -> bool {
+        self.claude_delivery.organization_holds()
+            && batch.iter().any(|post| {
+                matches!(
+                    self.claude_delivery.decide(registration, post),
+                    ClaudeConsent::Hold | ClaudeConsent::ReadQueue
+                )
+            })
     }
 
     /// Hands a recorded injection over again, exactly as it was, settling
@@ -278,10 +348,24 @@ impl Core {
         posts: &[Delivery],
     ) {
         let injector = self.plugins.injector.clone();
-        let Some(registered) = self
-            .store
-            .read(|store| crate::relay::copilot::delivery_registration(store, registration))
-        else {
+        let refreshed = self.store.reload().ok().and_then(|()| {
+            self.store.read(|store| {
+                let (current, credential) =
+                    store.credential_for_agent_id(&registration.agent_id)?;
+                if current.target != registration.target
+                    || current.base_url != registration.base_url
+                    || current.workspace_key != registration.workspace_key
+                    || current.owner_input_generation != registration.owner_input_generation
+                    || current.missing_since.is_some()
+                    || &credential != token
+                {
+                    return None;
+                }
+                crate::relay::copilot::delivery_registration(store, &current)
+                    .and_then(|r| crate::relay::antigravity::delivery_registration(store, &r))
+            })
+        });
+        let Some(registered) = refreshed else {
             let workspace = self.relaycast_registration_scope(registration, token);
             let settle = Settle {
                 routes: &pin.routes,
@@ -289,41 +373,66 @@ impl Core {
                 members: &pin.members,
                 ..Settle::new(registration, token, &workspace, posts)
             };
-            self.posts_failed(
+            self.settle_posts(
                 &settle,
-                "The Copilot registration changed before delivery.".into(),
-            );
+                InjectOutcome::Waiting(
+                    "Waiting to verify the channel batch's current registration.".into(),
+                ),
+            )
+            .await;
             return;
         };
         let (delivery_id, key, text) = (pin.delivery_id.clone(), pin.key.clone(), pin.text.clone());
-        let (reply_post, outcome) = match pin.reply_delivery(registration.target.kind, posts) {
-            Ok(reply_post) => {
-                let channel = reply_post
-                    .as_ref()
-                    .and_then(|p| p.channel_id.clone())
-                    .or_else(|| posts.iter().find_map(|p| p.channel_id.clone()));
-                let answer_ref = reply_post
-                    .as_ref()
-                    .map(|post| post.message_id.clone())
-                    .unwrap_or(key);
-                let spawner = self.plugins.spawner.clone();
-                let outcome = tokio::task::spawn_blocking(move || {
-                    let route = DeliveryRoute {
-                        delivery_id: &delivery_id,
-                        message_id: &answer_ref,
-                        reason: Some("message"),
-                        channel_id: channel.as_deref(),
-                        ..DeliveryRoute::default()
-                    };
-                    spawner.deliver_registered(&*injector, &registered, &route, &text)
-                })
-                .await
-                .unwrap_or_else(|_| {
-                    InjectOutcome::InDoubt("the injection stopped unexpectedly".into())
-                });
-                (reply_post, outcome)
+        let native_member = || {
+            pin.members.iter().any(|id| {
+                self.native_input_selected(
+                    registration,
+                    &Delivery {
+                        id: id.clone(),
+                        ..Delivery::default()
+                    },
+                )
+            })
+        };
+        let (reply_post, outcome) = if native_member() {
+            // A previously frozen batch may already have been accepted. Its
+            // prompt cannot be changed or replayed with a native member.
+            (
+                None,
+                InjectOutcome::InDoubt(
+                    "A channel batch member now requires native delivery.".into(),
+                ),
+            )
+        } else {
+            match pin.reply_delivery(registration.target.kind, posts) {
+                Ok(reply_post) => {
+                    let channel = reply_post
+                        .as_ref()
+                        .and_then(|p| p.channel_id.clone())
+                        .or_else(|| posts.iter().find_map(|p| p.channel_id.clone()));
+                    let answer_ref = reply_post
+                        .as_ref()
+                        .map(|post| post.message_id.clone())
+                        .unwrap_or(key);
+                    let spawner = self.plugins.spawner.clone();
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        let route = DeliveryRoute {
+                            delivery_id: &delivery_id,
+                            message_id: &answer_ref,
+                            reason: Some("message"),
+                            channel_id: channel.as_deref(),
+                            ..DeliveryRoute::default()
+                        };
+                        spawner.deliver_registered(&*injector, &registered, &route, &text)
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        InjectOutcome::InDoubt("the injection stopped unexpectedly".into())
+                    });
+                    (reply_post, outcome)
+                }
+                Err(reason) => (None, InjectOutcome::InDoubt(reason)),
             }
-            Err(reason) => (None, InjectOutcome::InDoubt(reason)),
         };
         if matches!(outcome, InjectOutcome::Delivered) {
             // Delivered stays delivered; this only watches whether a
@@ -369,8 +478,168 @@ mod tests {
         );
     }
 
+    /// A core and a registration whose channel's name is already known, so
+    /// preparing a batch of plain posts touches no network.
+    fn channel_core() -> (tempfile::TempDir, Arc<Core>, Registration) {
+        let home = tempfile::tempdir().unwrap();
+        let config = crate::relay::daemon::Config {
+            paths: crate::relay::paths::CorePaths::for_socket(home.path().join("core.sock"))
+                .unwrap(),
+            home: home.path().into(),
+            app_data_dir: home.path().join("app-data"),
+            env: Default::default(),
+            version: "test".into(),
+            host_name: "channel-test".into(),
+            rediscover_every: std::time::Duration::from_secs(3600),
+            push_timing: Default::default(),
+            delivery_timing: Default::default(),
+        };
+        let (core, _) = Core::with_plugins(config, crate::relay::daemon::Plugins::default());
+        core.delivery_state()
+            .channel_names
+            .insert("ch_swarm".into(), "swarm".into());
+        let registration: Registration = serde_json::from_value(serde_json::json!({
+            "name": "codex-api", "agentID": "agent-1",
+            "target": {"kind": "codex", "id": "thread-1"},
+            "title": "API", "baseURL": "http://127.0.0.1:1",
+            "registeredAt": "2026-11-17T00:00:00Z"
+        }))
+        .unwrap();
+        assert!(core
+            .store
+            .update(|store| store.add(registration.clone(), Secret::new("token")))
+            .unwrap());
+        (home, core, registration)
+    }
+
+    fn post(id: &str, sender: &str) -> Delivery {
+        Delivery {
+            id: id.into(),
+            message_id: format!("m-{id}"),
+            channel_id: Some("ch_swarm".into()),
+            sender: Some(sender.into()),
+            sender_address: Some(format!("{sender}@desk")),
+            text: Some("hello".into()),
+            ..Delivery::default()
+        }
+    }
+
+    /// The gate at the start of `inject_posts`: a hold already on when the
+    /// batch arrives returns it unpinned.
+    #[tokio::test]
+    async fn a_hold_already_on_returns_the_batch() {
+        let (_home, core, registration) = channel_core();
+        let batch = vec![post("1", "lead"), post("2", "stranger")];
+        core.claude_delivery
+            .set_organization_hold(Some(["lead".to_string()].into()));
+        let back = core
+            .inject_posts(&registration, &Secret::new("token"), batch.clone())
+            .await;
+        assert_eq!(back, batch);
+        assert!(core
+            .with_pins(|pins| pins.keys_for(&registration.agent_id))
+            .is_empty());
+    }
+
+    /// The gate at the pin: with the hold off when the batch arrives and
+    /// turned on while it is prepared, nothing is pinned or handed over, and
+    /// the batch goes back to be handled post by post, where the admin's
+    /// post delivers and the other is held.
+    #[tokio::test]
+    async fn a_hold_that_starts_while_the_batch_is_prepared_is_caught_at_the_pin() {
+        let (_home, core, registration) = channel_core();
+        let batch = vec![post("1", "lead"), post("2", "stranger")];
+        let holder = core.clone();
+        core.delivery_state().before_pin = Some(Box::new(move || {
+            holder
+                .claude_delivery
+                .set_organization_hold(Some(["lead".to_string()].into()));
+        }));
+        assert!(!core.claude_delivery.organization_holds());
+        let back = core
+            .inject_posts(&registration, &Secret::new("token"), batch.clone())
+            .await;
+        assert!(core.claude_delivery.organization_holds(), "the hook ran");
+        assert_eq!(back, batch);
+        assert!(core
+            .with_pins(|pins| pins.keys_for(&registration.agent_id))
+            .is_empty());
+        assert!(core.delivery_state().before_pin.is_none());
+        let decided: Vec<_> = back
+            .iter()
+            .map(|post| core.claude_delivery.decide(&registration, post))
+            .collect();
+        assert_eq!(decided, vec![ClaudeConsent::Deliver, ClaudeConsent::Hold]);
+    }
+
+    /// A hold set through the core while a batch is between its final check
+    /// and its pin save waits for the save: the check and the save are one
+    /// step, so the batch is either caught or already handed over.
+    #[tokio::test]
+    async fn a_hold_cannot_slip_between_the_check_and_the_pin() {
+        let (_home, core, registration) = channel_core();
+        let batch = vec![post("1", "lead"), post("2", "stranger")];
+        let setter = core.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished = done.clone();
+        let thread = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let handle = thread.clone();
+        core.delivery_state().between_check_and_pin = Some(Box::new(move || {
+            *handle.lock().unwrap() = Some(std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                setter.set_organization_hold(Some(["lead".to_string()].into()));
+                finished.store(true, std::sync::atomic::Ordering::SeqCst);
+            }));
+            started_rx.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            // The setter is blocked on the lock this step holds.
+            assert!(!done.load(std::sync::atomic::Ordering::SeqCst));
+        }));
+        let back = core
+            .inject_posts(&registration, &Secret::new("token"), batch)
+            .await;
+        thread.lock().unwrap().take().unwrap().join().unwrap();
+        // The hold arrived after the pin: the batch was handed over whole,
+        // as the documented rule says, and the hold is now on.
+        assert!(back.is_empty());
+        assert_eq!(
+            core.with_pins(|pins| pins.keys_for(&registration.agent_id))
+                .len(),
+            1
+        );
+        assert!(core.claude_delivery.organization_holds());
+    }
+
     #[test]
     fn the_budget_leaves_room_below_the_prompt_limit() {
         const { assert!(PROMPT_BUDGET + 8 * 1024 < 65_536) };
+    }
+}
+
+#[cfg(test)]
+mod approval_batch_tests {
+    use super::*;
+
+    #[test]
+    fn a_channel_post_with_an_owner_approval_is_never_coalesced() {
+        let post = Delivery {
+            id: "d1".into(),
+            message_id: "m1".into(),
+            reason: Some("message".into()),
+            channel_id: Some("ch_ops".into()),
+            text: Some("merge it".into()),
+            ..Delivery::default()
+        };
+        assert!(batched(&post, None, None));
+        let approval = Delivery {
+            has_owner_approval: true,
+            ..post.clone()
+        };
+        assert!(!batched(&approval, None, None));
+        assert!(
+            is_channel_post(&approval, None, None),
+            "still a channel post"
+        );
     }
 }
