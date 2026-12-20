@@ -38,7 +38,7 @@ To check idle delivery, send another session a DM from the tab. Have
 that session reply to the exact sender address and ask for a short
 acknowledgement. Leave the tab idle while Codex polls its queue. This
 check covers local terminals. For Orca's separate native Chat server, see
-[Codex in Orca on macOS](../../docs/harnesses/orca.md).
+[Codex in Orca on macOS and Windows](../../docs/harnesses/orca.md).
 
 ## Layout
 

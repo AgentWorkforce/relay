@@ -676,6 +676,7 @@ fn a_restart_finds_the_session_by_its_record_and_ends_a_half_started_leader() {
     let intent = |target: Option<&str>, process: Option<SpawnedProcess>| Intent {
         orchestrator: None,
         task_id: None,
+        account: None,
         invocation_id: "inv-1".into(),
         gate_launch: false,
         name: "g1".into(),
@@ -1084,6 +1085,7 @@ fn only_a_spawned_grok_takes_messages_through_its_leader() {
     let intent = Intent {
         orchestrator: None,
         task_id: None,
+        account: None,
         invocation_id: "inv-1".into(),
         gate_launch: false,
         name: "g1".into(),

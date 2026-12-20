@@ -1,8 +1,8 @@
-# Codex in Orca on macOS
+# Codex in Orca on macOS and Windows
 
 ## Native Chat
 
-Install Orca as `/Applications/Orca.app` and [set up Relay](../quickstart.md)
+On macOS, install Orca as `/Applications/Orca.app` and [set up Relay](../quickstart.md)
 for Codex on the same Mac. Relay recognizes only the helper at
 `/Applications/Orca.app/Contents/MacOS/orca-provider-exec`, so a copy under
 another name or folder, such as `Orca Beta.app`, is not discovered. Before
@@ -20,6 +20,21 @@ through `codex queue`, which needs a Codex version with that command on the
 core's path. Use the same Codex home and SQLite directory as the core.
 Separate account homes, remote hosts and chats that have released their
 writer lock are outside this check.
+
+### Windows
+
+On Windows, Orca 1.4.310 runs each native chat's Codex as a stdio
+app-server under its daemon host. That daemon host is a copy of `Orca.exe`
+that Orca keeps at
+`%LOCALAPPDATA%\Orca\daemon-host-profiles\<profile>\<version>\build-<id>\Orca.exe`.
+Relay recognizes only that layout under this user's `%LOCALAPPDATA%`.
+`<profile>` is 16 hex digits and `<id>` is 12. The installed
+`Orca.exe`, a copy in the temp folder or another user's profile, and any
+other folder shape are not discovered. The other checks match macOS: both
+processes belong to this user, the child is a trusted Codex stdio
+app-server, and both processes are checked again at the end. This is a
+liveness check only and never identifies a caller. Choose **Chat UI** and
+send a first prompt as above. Then use the same round trip.
 
 ## Verify an idle round trip
 

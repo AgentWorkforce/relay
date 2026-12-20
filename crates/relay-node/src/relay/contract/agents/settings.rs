@@ -96,6 +96,15 @@ pub struct SettingsValues {
     /// person turns it on. Absent in older cores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawn_share_usage: Option<bool>,
+    /// Whether a Claude spawn that names no account starts on the shared,
+    /// signed-in Claude login with the most usage left
+    /// (`spawn::account::AccountChooser`). On unless turned off. Owned by
+    /// the desktop's chooser: absent in a core without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_account_most_usage_claude: Option<bool>,
+    /// The same for a Codex spawn and the shared, signed-in Codex homes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_account_most_usage_codex: Option<bool>,
     /// Whose delegates' approvals this computer's sessions accept: `off`,
     /// `own_owner` (delegates of the person who owns this computer or the
     /// spawn) or `code_owners` (also delegates of any code owner of each
@@ -596,6 +605,20 @@ pub struct SettingsChange {
     )]
     #[schemars(with = "bool")]
     pub spawn_share_usage: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub spawn_account_most_usage_claude: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub spawn_account_most_usage_codex: Option<bool>,
     /// Whose delegates' approvals this computer's sessions accept: `off`,
     /// `own_owner` (delegates of the person who owns this computer or the
     /// spawn) or `code_owners` (also delegates of any code owner of each
