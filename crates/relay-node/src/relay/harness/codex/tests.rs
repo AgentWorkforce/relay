@@ -1016,6 +1016,7 @@ fn a_shared_home_with_a_usable_codex_hosts_a_spawn_when_the_default_cannot() {
     // The default login cannot host an agent, so a spawn without an account
     // is still not offered one; the harness is, for `.codex-work` only.
     assert!(spawner.available().is_empty());
+    assert!(!spawner.is_available(ID));
     assert_eq!(spawner.offered(), [ID]);
     assert!(spawner.available_in(ID, &work));
     assert!(!spawner.available_in(ID, &codex.home));

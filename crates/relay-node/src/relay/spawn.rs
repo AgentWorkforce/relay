@@ -1474,6 +1474,8 @@ mod tests {
             "http://localhost:9",
             None,
         );
+        // The node offers Codex, for the login that can host it.
+        assert_eq!(core.wanted_spawn_node().unwrap().harnesses, [codex::ID]);
         // Without an account, or in the default login, Codex cannot run.
         for (name, account) in [("w1", None), ("w2", Some(home.path().join(".codex")))] {
             let error = codex_spawn_error(&core, home.path(), name, account).await;
@@ -1517,6 +1519,7 @@ mod tests {
             ("w2", Some(home.path().join(".codex"))),
             ("w3", Some(home.path().join(".codex-work"))),
         ] {
+            assert!(core.wanted_spawn_node().is_err(), "nothing is offered");
             let error = codex_spawn_error(&core, home.path(), name, account).await;
             assert!(
                 error.starts_with("spawn_harness_unavailable: "),

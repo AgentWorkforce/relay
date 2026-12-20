@@ -128,16 +128,17 @@ pub fn usable(accounts: Vec<SpawnAccount>, home: Option<&Path>) -> Vec<SpawnAcco
 
 /// The logins `harness` offers on `spawner`, as published ([`usable`]):
 /// every shared one while its default login can host an agent
-/// (`Spawner::available`); otherwise only the shared ones it can still
-/// start an agent under (`Spawner::available_in`), so no login is listed
-/// that a spawn would then be refused for. Blocking: it reads the folders.
+/// (`Spawner::is_available`, which asks no other harness); otherwise only
+/// the shared ones it can still start an agent under
+/// (`Spawner::available_in`), so no login is listed that a spawn would
+/// then be refused for. Blocking: it reads the folders.
 pub fn offered(
     spawner: &dyn super::launch::Spawner,
     harness: crate::relay::harness::HarnessId,
     home: Option<&Path>,
 ) -> Vec<SpawnAccount> {
     let accounts = spawner.accounts(harness).unwrap_or_default();
-    let hosting = if spawner.available().contains(&harness) {
+    let hosting = if spawner.is_available(harness) {
         accounts
     } else {
         accounts

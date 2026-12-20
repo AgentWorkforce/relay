@@ -357,6 +357,7 @@ impl Core {
                             *harness,
                             crate::relay::paths::home().ok().as_deref(),
                         ),
+                        default_login: self.plugins.spawner.is_available(*harness),
                     })
                     .collect(),
             },

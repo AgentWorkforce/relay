@@ -146,6 +146,10 @@ pub trait Spawner: Send + Sync {
     fn accounts(&self, _harness: HarnessId) -> Option<Vec<super::account::SpawnAccount>> {
         None
     }
+    /// Whether `harness` is in [`Self::available`], asking only that one.
+    fn is_available(&self, harness: HarnessId) -> bool {
+        self.available().contains(&harness)
+    }
     /// Whether `harness` can start an agent under `account`, a shared
     /// login folder it watches, though it is not in [`Self::available`]
     /// with its default login. Blocking: it reads the folder.
@@ -394,6 +398,12 @@ impl Spawner for RegistrySpawner {
 
     fn accounts(&self, harness: HarnessId) -> Option<Vec<super::account::SpawnAccount>> {
         self.0.get(harness)?.spawn()?.accounts()
+    }
+
+    fn is_available(&self, harness: HarnessId) -> bool {
+        self.0
+            .get(harness)
+            .is_some_and(|adapter| adapter.spawn().is_some() && adapter.detect() == Installed::Yes)
     }
 
     fn available_in(&self, harness: HarnessId, account: &Path) -> bool {
