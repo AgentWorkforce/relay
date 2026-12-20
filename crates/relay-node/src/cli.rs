@@ -60,7 +60,7 @@ pub fn main() {
     // A half-set Cloudflare Access service token fails before anything
     // connects, naming the variable (never a value).
     if let Err(error) = relay::cf_access::check() {
-        eprintln!("Agent Relay cannot start: {error}.");
+        eprintln!("{}", cf_access_failure(&error));
         // Not 2: hook commands share this entry, and Claude Code reads a
         // hook's exit status 2 as a blocking error.
         std::process::exit(1);
@@ -76,6 +76,12 @@ pub fn main() {
         }
         std::process::exit(1);
     }
+}
+
+/// Why the core cannot start with the environment's Cloudflare Access
+/// service token: the variable at fault, never a value.
+fn cf_access_failure(error: &relay::cf_access::ConfigError) -> String {
+    format!("Agent Relay cannot start: its Cloudflare Access service token settings cannot be used: {error}.")
 }
 
 fn run(cli: Cli) -> Result<()> {
@@ -584,5 +590,25 @@ mod sandbox_rule_reach_tests {
             "0123456789ab"
         ])
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod startup_error_tests {
+    use super::*;
+    use relay::cf_access::{ConfigError, CLIENT_ID_ENV, CLIENT_SECRET_ENV};
+
+    /// cs#30: an unusable Cloudflare Access token fails every command, hooks
+    /// included, naming the setting and the variable at fault.
+    #[test]
+    fn a_cloudflare_access_failure_names_the_setting_and_variable() {
+        let message = cf_access_failure(&ConfigError::IdWithoutSecret);
+        assert!(message.starts_with(
+            "Agent Relay cannot start: its Cloudflare Access service token settings cannot be used: "
+        ));
+        assert!(message.contains(CLIENT_ID_ENV) && message.contains(CLIENT_SECRET_ENV));
+        assert!(message.ends_with('.'));
+        let message = cf_access_failure(&ConfigError::InvalidValue(CLIENT_ID_ENV));
+        assert!(message.contains(CLIENT_ID_ENV) && message.contains("the value is not shown"));
     }
 }

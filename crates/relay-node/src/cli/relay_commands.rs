@@ -762,7 +762,7 @@ pub fn run(command: RelayCommands) -> Result<()> {
             dev,
             socket,
             profile,
-        } => relay::cli::codex_stop_hook(socket.as_deref(), &build(dev, profile)?),
+        } => relay::cli::codex_stop_hook(socket.as_deref(), &codex_hook_build(dev, profile)?),
         RelayCommands::DevinHook { dev } => relay::cli::devin_hook(dev),
         RelayCommands::CopilotHook { dev, event } => relay::cli::copilot_hook(dev, &event),
         RelayCommands::AntigravityHook {
@@ -817,6 +817,17 @@ pub fn run(command: RelayCommands) -> Result<()> {
 /// The build a command's `--dev` and `--profile` name.
 fn build(development: bool, profile: Option<String>) -> Result<relay::outbound::Build> {
     relay::outbound::Build::named(development, profile.as_deref()).map_err(user_error)
+}
+
+/// [`build`] for Agent Relay's Codex hook, whose failure says that the
+/// hook's own command line is at fault (never the value it names).
+fn codex_hook_build(development: bool, profile: Option<String>) -> Result<relay::outbound::Build> {
+    relay::outbound::Build::named(development, profile.as_deref()).map_err(|reason| {
+        relay::daemon::SafeError(format!(
+            "Agent Relay's Codex hook could not start: its command names no valid build. {reason}"
+        ))
+        .into()
+    })
 }
 
 #[cfg(test)]
@@ -986,5 +997,30 @@ mod tests {
             conflicting.push("--dev");
             assert!(parse(&conflicting).is_err());
         }
+    }
+
+    /// cs#30: a Codex hook command with an invalid build says that the
+    /// hook's command is at fault, never the value it names.
+    #[test]
+    fn an_invalid_codex_hook_build_names_the_hook_command() {
+        let text = |result: anyhow::Result<crate::relay::outbound::Build>| {
+            result
+                .unwrap_err()
+                .downcast::<crate::relay::daemon::SafeError>()
+                .unwrap()
+                .0
+        };
+        let both = text(super::codex_hook_build(true, Some("acme".into())));
+        assert_eq!(
+            both,
+            "Agent Relay's Codex hook could not start: its command names no valid build. \
+             Pass --dev or --profile, not both."
+        );
+        let bad = text(super::codex_hook_build(false, Some("not a/profile".into())));
+        assert!(bad.starts_with(
+            "Agent Relay's Codex hook could not start: its command names no valid build. --profile"
+        ));
+        assert!(!bad.contains("not a/profile"));
+        assert!(super::codex_hook_build(false, None).is_ok());
     }
 }

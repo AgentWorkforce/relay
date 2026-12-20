@@ -83,6 +83,12 @@ pub const PRETOOL_MATCHER: &str = "^(request_user_input|mcp__agent[-_]relay__joi
 /// does stop, like one that fails, lets the tool run.
 pub const QUESTION_TIMEOUT_SECS: u64 = 30;
 
+/// How long Codex waits for the hook at every other event, in seconds, as
+/// `hooks.json` names it. The hook client's SessionStart wait
+/// (`cli::SESSION_START_TIMEOUT`) and the core's wait for a registration
+/// there are derived from it, so Codex never stops a SessionStart hook.
+pub const HOOK_TIMEOUT_SECS: u64 = 10;
+
 /// Writes `hooks.json` atomically, keeping its mode; `backup` is the copy
 /// kept beside it the first time.
 fn write_hooks(path: &Path, backup: Option<&[u8]>, bytes: &[u8]) -> Result<(), String> {
@@ -538,7 +544,7 @@ impl CodexStopHookSettings {
             return json!({"matcher": PRETOOL_MATCHER, "hooks": [{"type": "command",
                 "command": self.command, "timeout": QUESTION_TIMEOUT_SECS}]});
         }
-        json!({"hooks": [{"type": "command", "command": self.command, "timeout": 10}]})
+        json!({"hooks": [{"type": "command", "command": self.command, "timeout": HOOK_TIMEOUT_SECS}]})
     }
 
     /// Whether this build's hook is in the file, for either event: an
