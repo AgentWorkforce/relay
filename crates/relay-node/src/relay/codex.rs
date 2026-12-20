@@ -724,8 +724,7 @@ fn session(thread: CodexThread, live: bool, host: Option<String>) -> DiscoveredS
 }
 
 /// Another shared Codex home's threads as sessions, as [`try_discover`]
-/// lists the desktop's own (`docs/design/codex-multiple-homes.md`,
-/// section 2): the 40 most recently updated, newest first, `None` when the
+/// lists the desktop's own: the 40 most recently updated, newest first, `None` when the
 /// home's database cannot be read. Its threads are reached only through the
 /// queue, so a thread is live only while a trusted Codex of this user that
 /// runs queued messages holds its writer lock under this home's

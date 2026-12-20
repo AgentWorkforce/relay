@@ -190,7 +190,8 @@ pub const LAUNCH_CREDENTIAL_ENV: &str = "RELAY_LAUNCH_CREDENTIAL";
 /// Access service token ([`crate::relay::cf_access`]) with the path of its
 /// secret file. Removing the path only keeps the child from being pointed
 /// at the file: a child running as the same user can still read the file
-/// itself (`docs/self-hosting/README.md` says how to avoid that).
+/// itself (remove the file once the core is up, or run agents under
+/// another account, to avoid that).
 pub const AGENT_SECRET_ENV: [&str; 6] = [
     "CLOUD_API_ACCESS_TOKEN",
     "CLOUD_API_REFRESH_TOKEN",

@@ -1,5 +1,4 @@
-//! Delivery into, and reading from, Codex threads in any shared Codex home
-//! (`docs/design/codex-multiple-homes.md`, section 3).
+//! Delivery into, and reading from, Codex threads in any shared Codex home.
 //!
 //! A thread's home is proven by catalog membership: it must hold an
 //! unarchived row (`threads::contains_unarchived`) in exactly one shared
@@ -646,8 +645,7 @@ impl OtherHomeThreads {
 }
 
 impl LocalSessions {
-    /// One discovery pass over every shared Codex home
-    /// (`docs/design/codex-multiple-homes.md`, section 2), given the
+    /// One discovery pass over every shared Codex home, given the
     /// default home's rows as `codex::try_discover` read them (`None` when
     /// its catalog cannot be read, as before other homes).
     ///
