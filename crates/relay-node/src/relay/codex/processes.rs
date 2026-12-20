@@ -263,7 +263,13 @@ fn is_windows_orca_daemon_host(executable: &Path, local_app_data: &Path) -> bool
     use crate::relay::antigravity::proof::windows_key;
     let root = windows_key(local_app_data);
     let key = windows_key(executable);
-    if root.is_empty() || !Path::new(local_app_data).is_absolute() {
+    // A drive-letter root (`c:\…`), judged as Windows judges it on every
+    // platform: `Path::is_absolute` rejects it elsewhere.
+    let root_is_absolute = matches!(
+        root.as_bytes(),
+        [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()
+    );
+    if !root_is_absolute {
         return false;
     }
     let Some(rest) = key
