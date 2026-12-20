@@ -213,6 +213,15 @@ impl Completion {
         super::orchestrator::of_output(&self.output)
     }
 
+    /// The login the receipt's answer says the agent runs under, when one
+    /// was named or chosen; absent on receipts from older cores.
+    pub(super) fn account(&self) -> Option<String> {
+        self.output["account"]
+            .as_str()
+            .filter(|name| super::account::bare_name(name))
+            .map(str::to_owned)
+    }
+
     pub(super) fn verification(&self) -> Option<String> {
         self.output
             .pointer("/warning/verification")
@@ -273,6 +282,10 @@ pub(super) fn spawned_output(registration: &Registration, spawner_answers: bool)
     // record the spawn's parent edge (absent on older records).
     if let Some(spawn) = spawn {
         output = super::orchestrator::with_provenance(output, spawn);
+        // The login it runs under, when one was named or chosen.
+        if let (Some(account), Some(fields)) = (&spawn.account, output.as_object_mut()) {
+            fields.insert("account".into(), Value::String(account.clone()));
+        }
     }
     // The profile the spawn runs under, as it was saved (absent on spawns
     // saved by older cores), so a replay answers as the first answer did.

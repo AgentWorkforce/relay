@@ -265,6 +265,11 @@ pub struct SpawnedAgentState {
     pub work: WorkEvidence,
     /// Set once its session ended without being released.
     pub unfinished: Option<UnfinishedWork>,
+    /// The login it runs under, by its folder's name (`.claude-2`), when
+    /// the spawn named one or the host chose one; absent for the default
+    /// login nobody chose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 /// Where the Agent Relay sign-in stands.

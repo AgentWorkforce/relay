@@ -691,6 +691,7 @@ fn intent(target: Option<Target>, process: Option<SpawnedProcess>) -> Intent {
     Intent {
         orchestrator: None,
         task_id: None,
+        account: None,
         invocation_id: "inv_o1".into(),
         gate_launch: false,
         name: "o1".into(),
