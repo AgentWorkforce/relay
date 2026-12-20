@@ -34,6 +34,7 @@ fn intent(target: Option<&str>, process: Option<SpawnedProcess>) -> Intent {
     Intent {
         orchestrator: None,
         task_id: None,
+        account: None,
         invocation_id: "inv-1".into(),
         gate_launch: false,
         name: "a1".into(),

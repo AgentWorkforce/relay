@@ -1391,6 +1391,29 @@ Launch:
   liveness and restart recovery read it there; once its home is no longer
   shared, delivery is refused and the thread is neither read nor archived.
 
+Host choice: a spawn that names no `account` and no `fork_from` may still run
+under another shared login, when the build registers a chooser
+(`Plugins::spawn_account_chooser`, `spawn::account::AccountChooser`). The
+desktop's picks the signed-in login with the most usage left. The core asks
+it only when the harness offers more than one login (the listing above, by
+bare names) and waits at most 3 s (`spawn::account::CHOOSE_TIMEOUT`). An
+answer that is not one of the offered labels, no answer, a late one, or a
+choice the checks above refuse leaves the spawn on the default login; it
+never fails the spawn. An explicit `account` always wins, and a fork keeps
+its source's login and is never offered one. Without a chooser, a spawn
+without `account` runs under the default login as before.
+
+Record: the login an agent runs under, by its folder's bare name, is kept
+with the spawn (`SpawnOrigin.account`) and reported as `account` in the
+spawn's answer (`output.account`, replays and restores included) and in
+`status.agents[].spawn.account`, when the spawn named one or the host chose
+one (the default included). It is absent for the default login nobody chose
+and on spawns from older cores.
+
+Settings: `spawn_account_most_usage_claude` and
+`spawn_account_most_usage_codex` are the desktop chooser's own on/off
+settings per harness, on unless turned off; absent in a core without one.
+
 ### Subscription usage on spawn advertisements
 
 A spawn node can tell requesters how much of each harness's subscription

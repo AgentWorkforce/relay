@@ -263,7 +263,21 @@ impl Core {
         // on a volume that stalls must not hold the node or pile up threads.
         // The same lookup says whether the harness can host an agent under
         // that login when its default login cannot (`Spawner::available_in`).
-        let resolved = match &request.account {
+        // No login named: the host may pick one of the shared logins
+        // (`account::AccountChooser`), checked below as a named one is. A
+        // fork keeps its source's login; a named login always wins.
+        let host_choice = match (&request.account, &request.fork_from) {
+            (None, None) => self.host_account_choice(request.harness).await,
+            _ => None,
+        };
+        // The chosen default login runs as one without `account` does.
+        let requested = request.account.clone().or_else(|| {
+            host_choice
+                .as_ref()
+                .filter(|choice| !choice.default)
+                .map(|choice| choice.path.clone())
+        });
+        let resolved = match &requested {
             None => None,
             Some(requested) => {
                 let (spawner, harness, requested) = (
@@ -298,6 +312,19 @@ impl Core {
         // A harness whose default login cannot host an agent is admitted
         // only for a spawn naming a shared login that can; one without an
         // account, or naming any other, is refused as before.
+        // A host's choice that is refused (unshared since it was listed,
+        // say) leaves the spawn on the default login, never refuses it: the
+        // caller named none.
+        let resolved = match resolved {
+            Some((Err(reason), _)) if request.account.is_none() => {
+                crate::relay::diagnostics::write(format_args!(
+                    "spawn @{}: the host's choice of login was refused, using the default login: {reason}",
+                    request.name
+                ));
+                None
+            }
+            resolved => resolved,
+        };
         if !available && !matches!(&resolved, Some((Ok(_), true))) {
             let reason = self
                 .plugins
@@ -311,9 +338,18 @@ impl Core {
                 });
             return Err(self.harness_unavailable(link, request.harness, reason));
         }
-        let account = match resolved {
-            None => None,
-            Some((resolved, _)) => Some(resolved?.path),
+        let (account, account_label) = match resolved {
+            // The default login: its label only when the host chose it.
+            None => (
+                None,
+                host_choice
+                    .filter(|choice| choice.default)
+                    .map(|choice| choice.label),
+            ),
+            Some((resolved, _)) => {
+                let resolved = resolved?;
+                (Some(resolved.path), Some(resolved.label))
+            }
         };
         if self
             .store
@@ -336,7 +372,7 @@ impl Core {
                         request,
                         launch_credential,
                         &settings,
-                        account,
+                        (account, account_label),
                         &mut left,
                     )
                     .await;
@@ -359,13 +395,50 @@ impl Core {
         result
     }
 
+    /// The login the host picks for a spawn of `harness` that names none
+    /// (`Plugins::spawn_account_chooser`), of those the harness offers
+    /// (`account::offered`), or `None`: no chooser, fewer than two logins,
+    /// no answer, a late one or one naming nothing offered.
+    async fn host_account_choice(
+        &self,
+        harness: HarnessId,
+    ) -> Option<super::account::SpawnAccount> {
+        let chooser = self.plugins.spawn_account_chooser.clone()?;
+        let spawner = self.plugins.spawner.clone();
+        let home = self.config.home.clone();
+        let listed_home = home.clone();
+        let offered = super::account::Lookups::shared()
+            .run(
+                format!("{}\0offered", harness.label()),
+                super::account::LOOKUP_TIMEOUT,
+                move || super::account::offered(spawner.as_ref(), harness, Some(&listed_home)),
+            )
+            .await
+            .ok()?;
+        if offered.len() < 2 {
+            return None;
+        }
+        let answer = tokio::time::timeout(
+            super::account::CHOOSE_TIMEOUT,
+            tokio::spawn(chooser.choose(harness, offered.clone())),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        // Checked by its absolute path under the home it was listed from.
+        super::account::chosen(offered, answer).map(|account| super::account::SpawnAccount {
+            path: home.join(&account.label),
+            ..account
+        })
+    }
+
     async fn spawn_claimed(
         &self,
         link: &NodeLink,
         request: &SpawnRequest,
         launch_credential: &mut Option<Secret>,
         settings: &SpawnSettings,
-        account: Option<PathBuf>,
+        (account, account_label): (Option<PathBuf>, Option<String>),
         left: &mut Option<(Intent, Unanswered)>,
     ) -> Result<Value, SpawnError> {
         // An omitted profile resolves here, once, and is saved with the
@@ -461,6 +534,7 @@ impl Core {
                 // asked (below); the task as the input named it.
                 orchestrator: orchestrator::stamp(request.owner.as_ref(), None),
                 task_id: request.task_id.clone(),
+                account: account_label,
             },
         };
         in_flight

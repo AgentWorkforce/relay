@@ -341,6 +341,7 @@ impl Core {
             process: record.process_evidence(now),
             work: record.work_evidence(now),
             unfinished: record.unfinished,
+            account: spawn.account.clone(),
         })
     }
 

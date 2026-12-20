@@ -145,6 +145,7 @@ fn restart_finds_only_its_live_host_and_never_adopts_a_reused_pid() {
     let intent = Intent {
         orchestrator: None,
         task_id: None,
+        account: None,
         invocation_id: "test-invocation".into(),
         gate_launch: false,
         name: "worker".into(),

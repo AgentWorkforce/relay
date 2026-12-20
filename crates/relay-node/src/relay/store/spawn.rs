@@ -127,6 +127,12 @@ pub struct SpawnOrigin {
     /// `task_id` input named it. Absent when none was given.
     #[serde(rename = "taskID", default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    /// The login the agent runs under, by its folder's name
+    /// (`.claude-2`): the one the spawn named, or the one the host chose
+    /// (`spawn::account::AccountChooser`). Absent for the default login
+    /// when nobody chose it, and on records from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 impl SpawnOrigin {
