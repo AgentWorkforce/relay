@@ -25,10 +25,12 @@
 //! store's only once every tool accepted; when a tool refuses, the tools'
 //! settings changed first are put back. One that cannot be put back is
 //! recorded like any other change, and the refusal names it and why. A
-//! Claude folder or Codex home the batch removed or unshared, and Claude
-//! Code cloud sessions it turned off, are never put back (that would share
-//! them again): they stay narrowed and are named so. A rollback never
-//! widens sharing; every other setting is put back as it was.
+//! setting whose On widens something (data leaving this computer,
+//! consent, sharing, or who can reach or act in the person's sessions:
+//! `PUT_BACK`) is never put back on, and a folder or entry the batch
+//! removed is never added back: the batch's narrowing, and another
+//! process's since, stays and is named so. Every other setting is put back
+//! as it was.
 
 use super::{payload, Outbound, OutboundError, Purpose, Request};
 use crate::relay::contract::agents::{AgentSettingsChange, SettingsChange};
@@ -469,26 +471,78 @@ fn checked(fields: Map<String, Value>) -> Result<Map<String, Value>, OutboundErr
     }
 }
 
-/// The tool settings that share the person's data off this computer
-/// (Claude Code cloud sessions listed and uploaded). A refused batch never
-/// puts one back on: an agent only turns it off, and another process may
-/// have turned it off since, so its Off stays and is named as staying. The
-/// folders' sharing is kept the same way, by their own put-back
-/// (`ConfigDirs::restore_folders`). The store's settings, such as
-/// `spawn_share_usage`, are written last and never put back.
-const SHARING_KEPT_OFF: [&str; 1] = [crate::relay::claude_dirs::CLOUD_SETTING];
+/// Whether turning a tool setting on (or adding to it) widens something a
+/// refused batch's put-back must not widen again: data leaving this
+/// computer, consent, sharing, or who can reach or act in the person's
+/// sessions. Every setting a change takes that is not the store's (store
+/// settings are written last and never put back) is listed here; a test
+/// fails for one that is not, and an unlisted one counts as widening.
+const PUT_BACK: [(&str, Widens); 23] = [
+    // Sharing and data leaving this computer.
+    ("analytics_enabled", Widens::Yes),
+    (crate::relay::claude_dirs::CLOUD_SETTING, Widens::Yes),
+    ("claude_config_dirs", Widens::Yes),
+    ("claude_config_dir", Widens::Yes),
+    (CODEX_HOMES, Widens::Yes),
+    (CODEX_HOME, Widens::Yes),
+    // Routes into the person's sessions and tools (reach).
+    ("direct_delivery", Widens::Yes),
+    ("direct_delivery_default", Widens::Yes),
+    ("antigravity_direct_delivery", Widens::Yes),
+    ("cursor_direct_delivery", Widens::Yes),
+    ("devin_direct_delivery", Widens::Yes),
+    ("claude_session_hook", Widens::Yes),
+    ("codex_stop_hook", Widens::Yes),
+    ("hermes_agent", Widens::Yes),
+    ("openclaw_gateway", Widens::Yes),
+    ("opencode_plugin", Widens::Yes),
+    ("pi_extension", Widens::Yes),
+    (crate::relay::repositories::SETTING, Widens::Yes),
+    // Who may act as or like the person (access).
+    ("contractor_access", Widens::Yes),
+    ("grok_leader", Widens::Yes),
+    (crate::relay::trusted::SETTING, Widens::Yes),
+    (crate::relay::trusted::MEMBERS_SETTING, Widens::Yes),
+    // How long session history is kept here; it leaves nothing.
+    (
+        crate::relay::contract::agents::history_retention::SETTING,
+        Widens::No,
+    ),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Widens {
+    Yes,
+    No,
+}
+
+fn widens_on_put_back(key: &str) -> bool {
+    PUT_BACK
+        .iter()
+        .find(|(known, _)| *known == key)
+        .is_none_or(|(_, widens)| *widens == Widens::Yes)
+}
+
+/// Whether `value`, as a put-back would write it, turns nothing on: off,
+/// `"off"`, or a folder's choice unshared. A list or anything else may add
+/// entries back, so it is not.
+fn narrow_value(value: &Value) -> bool {
+    matches!(value, Value::Bool(false))
+        || value.as_str() == Some("off")
+        || value.get("shared") == Some(&Value::Bool(false))
+}
 
 /// The change that puts back each applied setting, in the shape a change
 /// takes: the folder list as the added folders' paths, one folder by its
 /// path and sharing, the first-run default as direct delivery itself. A
-/// setting of [`SHARING_KEPT_OFF`] is never put back on.
+/// setting that widens ([`PUT_BACK`]) is put back only when that turns
+/// nothing on, so the batch's own narrowing, and another process's since,
+/// stays and is named as staying changed; every other setting is put back
+/// as it was.
 fn restoring(before: &Map<String, Value>, applied: &[AgentSettingsChange]) -> Map<String, Value> {
     let mut restore = Map::new();
     for change in applied {
         let key = change.key.as_str();
-        if SHARING_KEPT_OFF.contains(&key) && before.get(key) != Some(&Value::Bool(false)) {
-            continue;
-        }
         let entry = match key {
             "claude_config_dirs" | CODEX_HOMES => before.get(key).map(|folders| {
                 let added: Vec<Value> = folders
@@ -514,6 +568,9 @@ fn restoring(before: &Map<String, Value>, applied: &[AgentSettingsChange]) -> Ma
             _ => before.get(key).map(|value| (key, value.clone())),
         };
         if let Some((key, value)) = entry {
+            if widens_on_put_back(key) && !narrow_value(&value) {
+                continue;
+            }
             restore.insert(key.to_string(), value);
         }
     }
@@ -1585,12 +1642,11 @@ mod tests {
             from: None,
             ..changed[0].clone()
         };
+        // Neither is put back: one would share the home again, the other
+        // could add homes back.
         assert_eq!(
             Value::Object(restoring(&before, &[changed[0].clone(), list])),
-            json!({
-                "codex_home": {"path": "/h/.codex", "shared": true},
-                "codex_homes": ["/opt/codex"],
-            })
+            json!({})
         );
     }
 
@@ -1636,7 +1692,7 @@ mod tests {
                 applied("claude_config_dirs", None),
                 applied(
                     "claude_config_dir",
-                    Some(folder("/h/.claude", "default", true)),
+                    Some(folder("/h/.claude", "default", false)),
                 ),
                 applied("direct_delivery_default", Some(json!(false))),
             ],
@@ -1645,8 +1701,9 @@ mod tests {
             Value::Object(restore.clone()),
             json!({
                 "auto_join_general": false,
-                "claude_config_dirs": ["/opt/claude"],
-                "claude_config_dir": {"path": "/h/.claude", "shared": true},
+                // The list is never put back (it could add folders back);
+                // a folder's choice only to unshared.
+                "claude_config_dir": {"path": "/h/.claude", "shared": false},
                 "direct_delivery": false,
             })
         );
@@ -2362,6 +2419,157 @@ mod tests {
         );
         let keys: Vec<&str> = changed.iter().map(|change| change.key.as_str()).collect();
         assert!(keys.contains(&"codex_homes"), "{changed:?}");
+    }
+
+    /// Every setting a change takes that a refused batch's put-back can
+    /// write (any not the store's) is classified as widening or not: a new
+    /// one fails here until it is, and counts as widening meanwhile.
+    #[test]
+    fn every_setting_a_put_back_writes_is_classified() {
+        let keys = crate::relay::settings_registry::properties(schemars::schema_for!(
+            crate::relay::contract::agents::SettingsChange
+        ));
+        let unclassified: Vec<&String> = keys
+            .keys()
+            .filter(|key| !store_key(key))
+            .filter(|key| !PUT_BACK.iter().any(|(known, _)| known == key))
+            .collect();
+        assert!(unclassified.is_empty(), "classify: {unclassified:?}");
+        assert!(widens_on_put_back("a_setting_added_later"));
+        assert!(!widens_on_put_back("history_retention_days"));
+    }
+
+    /// A widening setting is put back only to off; another is put back as it
+    /// was, on included.
+    #[test]
+    fn a_put_back_never_turns_a_widening_setting_on() {
+        let before = map(json!({
+            "analytics_enabled": true,
+            "contractor_access": true,
+            "trusted_relay_senders": ["a@x"],
+            "direct_delivery": false,
+            "history_retention_days": 30,
+        }));
+        let change = |key: &str| AgentSettingsChange {
+            at: "t".into(),
+            by: "agent".into(),
+            key: key.into(),
+            from: None,
+            to: String::new(),
+        };
+        let applied: Vec<AgentSettingsChange> = [
+            "analytics_enabled",
+            "contractor_access",
+            "trusted_relay_senders",
+            "direct_delivery",
+            "history_retention_days",
+        ]
+        .map(change)
+        .to_vec();
+        assert_eq!(
+            Value::Object(restoring(&before, &applied)),
+            json!({"direct_delivery": false, "history_retention_days": 30})
+        );
+    }
+
+    /// A tool setting kept by a test extension, so `apply` runs its
+    /// put-back; `other` is the value another process writes during the
+    /// batch, if any.
+    struct Toggle {
+        key: &'static str,
+        value: std::sync::Mutex<bool>,
+        other: Option<bool>,
+    }
+
+    impl crate::relay::agents::SettingsExtension for Toggle {
+        fn get(&self) -> Map<String, Value> {
+            let mut values = Map::new();
+            values.insert(self.key.into(), json!(*self.value.lock().unwrap()));
+            values
+        }
+
+        fn set(&self, key: &str, value: &Value) -> Option<Result<(), String>> {
+            (key == self.key).then(|| {
+                *self.value.lock().unwrap() = value.as_bool().unwrap();
+                Ok(())
+            })
+        }
+    }
+
+    /// The batch turns `key` off and is refused after another process
+    /// (when `other` is given) wrote it: what `key` is afterwards, and the
+    /// refusal's message.
+    fn refused_off(key: &'static str, other: Option<bool>) -> (bool, String) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let toggle = std::sync::Arc::new(Toggle {
+            key,
+            value: std::sync::Mutex::new(true),
+            other,
+        });
+        let writer = toggle.clone();
+        let core = core_with(
+            &root,
+            vec![
+                toggle.clone(),
+                OtherWriter::extension(move || {
+                    if let Some(value) = writer.other {
+                        *writer.value.lock().unwrap() = value;
+                    }
+                }),
+            ],
+        );
+        let mut batch = map(json!({OTHER_WRITER: true}));
+        batch.insert(key.into(), json!(false));
+        let (changed, outcome, unrestored) = apply(&core, &batch, "agent").unwrap();
+        let message = refused(outcome.unwrap_err(), &changed, unrestored).message;
+        let value = *toggle.value.lock().unwrap();
+        (value, message)
+    }
+
+    /// A refused batch that turned analytics off leaves it off, and names it.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_analytics_off() {
+        let (on, message) = refused_off("analytics_enabled", None);
+        assert!(!on);
+        assert!(
+            message.contains("stay changed: analytics_enabled"),
+            "{message}"
+        );
+    }
+
+    /// Another process turns analytics off during the batch: the put-back
+    /// does not turn it on from what it read before.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_analytics_another_process_turned_off() {
+        let (on, _) = refused_off("analytics_enabled", Some(false));
+        assert!(!on);
+    }
+
+    /// The same for settings that widen reach and access.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_reach_and_access_settings_off() {
+        for key in [
+            "contractor_access",
+            "devin_direct_delivery",
+            "trust_workspace_members",
+        ] {
+            let (on, message) = refused_off(key, None);
+            assert!(!on, "{key}");
+            assert!(
+                message.contains(&format!("stay changed: {key}")),
+                "{message}"
+            );
+            assert!(!refused_off(key, Some(false)).0, "{key}");
+        }
+    }
+
+    /// A tool setting not yet classified counts as widening: a refused
+    /// batch's Off stays (fail closed).
+    #[tokio::test]
+    async fn a_refused_batch_keeps_an_unclassified_setting_off() {
+        let (on, message) = refused_off("a_setting_added_later", None);
+        assert!(!on, "{message}");
     }
 
     /// A refused batch that turned Claude Code cloud sessions off leaves

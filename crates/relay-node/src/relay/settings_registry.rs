@@ -327,7 +327,7 @@ fn inlined(schema: Value, definitions: &Map<String, Value>) -> Value {
 }
 
 /// A schema's properties, by name.
-fn properties(schema: schemars::Schema) -> Map<String, Value> {
+pub(crate) fn properties(schema: schemars::Schema) -> Map<String, Value> {
     schema
         .as_object()
         .and_then(|object| object.get("properties"))
