@@ -90,14 +90,25 @@ impl Store {
             .retain(|_, retired| now_ms.saturating_sub(*retired) < RETIRED_KEEP_MS);
     }
 
-    /// Whether automatic activation must leave `target` off the relay: its
-    /// thread is retired and its provider records no update at least
-    /// [`RETIRED_SETTLE_MS`] after the retirement. An update missing, older
-    /// than that, or a replay of the turn that was stopped keeps it held.
-    pub fn codex_thread_held(&self, target: &Target, updated_at_ms: Option<i64>) -> bool {
+    /// Whether automatic activation must leave `target` off the relay at
+    /// `now_ms`: its thread is retired, the mark has not expired (it lasts
+    /// [`RETIRED_KEEP_MS`], whether or not a store write pruned it since),
+    /// and its provider records no update at least [`RETIRED_SETTLE_MS`]
+    /// after the retirement (an update exactly that long after counts). An
+    /// update missing, older than that, or a replay of the turn that was
+    /// stopped keeps it held.
+    pub fn codex_thread_held(
+        &self,
+        target: &Target,
+        updated_at_ms: Option<i64>,
+        now_ms: i64,
+    ) -> bool {
         let Some(retired) = self.codex_thread_retired_at(target) else {
             return false;
         };
+        if now_ms.saturating_sub(retired) >= RETIRED_KEEP_MS {
+            return false;
+        }
         !updated_at_ms.is_some_and(|updated| updated >= retired.saturating_add(RETIRED_SETTLE_MS))
     }
 
@@ -161,10 +172,10 @@ impl Store {
 
     /// An automatic registration never speaks under a name another
     /// registration holds. Its current alias is dropped when another session
-    /// answers to that name with a stronger claim: any claim of a
-    /// registration made by hand or by the session itself, or an automatic
-    /// registration's current name or alias made later. A forwarding alias
-    /// never takes the name from a current one. Nothing is deleted on
+    /// answers to that name with a stronger claim: the current name or
+    /// alias of a registration made by hand or by the session itself, or an
+    /// automatic registration's current name or alias made later. A
+    /// forwarding alias never takes the name from a current one. Nothing is deleted on
     /// Relaycast here: the name stays with the session that holds it.
     pub fn yield_contested_automatic_aliases(&mut self) -> Vec<String> {
         let contested: Vec<usize> = self
@@ -182,16 +193,20 @@ impl Store {
                     let Some((claim, at)) = claim_on(other, &alias.name) else {
                         return false;
                     };
+                    // A forwarding alias never takes the name from a
+                    // current one, whoever registered it.
+                    if claim != Claim::Current {
+                        return false;
+                    }
                     if other.auto_activated != Some(true) {
                         return true;
                     }
-                    claim == Claim::Current
-                        && match (at, own) {
-                            (Some(at), Some(own)) => at > own,
-                            // An unreadable time on our side never wins.
-                            (Some(_), None) => true,
-                            (None, _) => false,
-                        }
+                    match (at, own) {
+                        (Some(at), Some(own)) => at > own,
+                        // An unreadable time on our side never wins.
+                        (Some(_), None) => true,
+                        (None, _) => false,
+                    }
                 });
                 loses.then_some(index)
             })

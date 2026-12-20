@@ -5,7 +5,7 @@ use crate::relay::daemon::{Config, Core, Plugins};
 use crate::relay::delivery::DeliveryTiming;
 use crate::relay::paths::CorePaths;
 use crate::relay::push::PushTiming;
-use crate::relay::store::RETIRED_SETTLE_MS;
+use crate::relay::store::{RETIRED_KEEP_MS, RETIRED_SETTLE_MS};
 
 #[path = "../../../../tests/support/fake_relaycast.rs"]
 mod fake_relaycast;
@@ -203,4 +203,76 @@ async fn joining_a_retired_thread_by_hand_still_works_and_clears_it() {
         .store
         .read(|store| store.codex_thread_retired_at(&host.target))
         .is_none());
+}
+
+/// Moves the thread's retirement to `retired` (ms) and its last update an
+/// hour before that, as if both happened that long ago. Written to the store
+/// file while no core runs, as a merge keeps the latest retirement.
+fn age(host: &Host, retired: i64) {
+    let path = host.temp.path().join("app-data/injectable-agents.json");
+    let mut store: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    store["retiredCodexThreads"][THREAD.to_ascii_lowercase()] = retired.into();
+    std::fs::write(&path, serde_json::to_vec(&store).unwrap()).unwrap();
+    host.touch(retired - 3_600_000);
+}
+
+/// A still-running, idle thread across a restart: held just before the
+/// 30-day keep time, and back by itself just after it. Expiry alone lets a
+/// live idle thread return; this is the bound the Desktop journal keeps too.
+#[tokio::test]
+async fn a_live_idle_thread_is_held_until_the_keep_time_then_returns() {
+    let host = Host::start(now_s() - 3600).await;
+    let core = host.core();
+    host.retire(&core).await;
+    drop(core);
+    let now = crate::relay::state::now_ms();
+
+    let retired = now - RETIRED_KEEP_MS + 60_000;
+    age(&host, retired);
+    let restarted = host.core();
+    assert_eq!(
+        restarted
+            .store
+            .read(|s| s.codex_thread_retired_at(&host.target)),
+        Some(retired)
+    );
+    restarted.activate_new_sessions().await;
+    assert_eq!(host.registrations(), 1, "held just before 30 days");
+    assert!(host.registered(&restarted).is_none());
+    drop(restarted);
+
+    age(&host, now - RETIRED_KEEP_MS - 60_000);
+    let restarted = host.core();
+    assert!(restarted.activate_new_sessions().await.is_empty());
+    assert_eq!(
+        host.registrations(),
+        2,
+        "a live thread returns after 30 days"
+    );
+    assert!(host.registered(&restarted).is_some());
+}
+
+/// A stopped thread across a restart: after the keep time its mark is gone,
+/// but with no running process there is no runtime proof, so it is still not
+/// registered.
+#[tokio::test]
+async fn a_stopped_thread_does_not_return_after_the_keep_time() {
+    let host = Host::start(now_s() - 3600).await;
+    let core = host.core();
+    host.retire(&core).await;
+    drop(core);
+    host._table.remove(500);
+    let now = crate::relay::state::now_ms();
+
+    for retired in [
+        now - RETIRED_KEEP_MS + 60_000,
+        now - RETIRED_KEEP_MS - 60_000,
+    ] {
+        age(&host, retired);
+        let restarted = host.core();
+        restarted.activate_new_sessions().await;
+        assert_eq!(host.registrations(), 1, "retired at {retired}");
+        assert!(host.registered(&restarted).is_none());
+    }
 }

@@ -820,9 +820,9 @@ impl Core {
             runtime_admission
         };
         if candidate.is_some()
-            && self
-                .store
-                .read(|s| s.codex_thread_held(target, session.updated_at_ms))
+            && self.store.read(|s| {
+                s.codex_thread_held(target, session.updated_at_ms, crate::relay::state::now_ms())
+            })
         {
             return Err(RpcError::new(
                 ErrorKind::Refused,
@@ -1992,9 +1992,10 @@ impl Core {
         let moved = self.follow_cleared(&cleared);
         // A Codex thread taken off the relay stays off until it shows new
         // activity; replayed or stopped-turn writes keep it held.
+        let now_ms = crate::relay::state::now_ms();
         self.store.read(|store| {
             found.retain(|target, candidate| {
-                !store.codex_thread_held(target, candidate.session.updated_at_ms)
+                !store.codex_thread_held(target, candidate.session.updated_at_ms, now_ms)
             })
         });
         let now = chrono::Utc::now();
