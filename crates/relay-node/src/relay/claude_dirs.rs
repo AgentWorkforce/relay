@@ -225,13 +225,10 @@ impl ClaudeDirs {
         self.generic().saved_folders::<Recorded>()
     }
 
-    /// Puts back what [`Self::saved_folders`] returned, under the lock.
-    pub fn restore_folders(
-        &self,
-        added: Vec<PathBuf>,
-        folders: BTreeMap<PathBuf, FolderChoice>,
-    ) -> Result<(), String> {
-        self.generic().restore_folders::<Recorded>(added, folders)
+    /// Undoes this thread's journaled writes, under the lock
+    /// ([`ConfigDirs::restore_folders`]).
+    pub fn restore_folders(&self) -> Result<(), String> {
+        self.generic().restore_folders::<Recorded>()
     }
 
     /// Whether the person turned Claude Code cloud sessions on.

@@ -313,25 +313,60 @@ impl ConfigDirs {
 
     /// The added folders and the choices as saved, not as `watched` shows
     /// them (which leaves out missing folders and names each by one
-    /// origin), so a refused settings batch can put them back exactly.
+    /// origin), so a refused settings batch can tell what it changed.
     pub fn saved_folders<R: Record>(&self) -> (Vec<PathBuf>, BTreeMap<PathBuf, FolderChoice>) {
         let recorded = self.recorded::<R>();
         (recorded.added().clone(), recorded.folders().clone())
     }
 
-    /// Puts back what [`Self::saved_folders`] returned, under the file's
-    /// lock; the running folders are left as they are.
-    pub fn restore_folders<R: Record>(
-        &self,
-        added: Vec<PathBuf>,
-        folders: BTreeMap<PathBuf, FolderChoice>,
-    ) -> Result<(), String> {
-        self.update(|recorded: &mut R| {
-            let changed = *recorded.added() != added || *recorded.folders() != folders;
-            *recorded.added_mut() = added;
-            *recorded.folders_mut() = folders;
-            changed
-        })
+    /// Undoes this thread's own writes to the file since its [`Journal`]
+    /// began (a refused settings batch's), newest first, under the file's
+    /// lock, against the record as it is now, so another writer's change in
+    /// the meantime (the probe's, the other app's) is kept. While no other
+    /// writer has written the file since a write (its revision is still
+    /// the one that write stamped), the folders still listed go back in
+    /// the order that write read them. A folder this thread added comes
+    /// out, and no folder ever comes back: a removal stays, this thread's
+    /// own too, since a folder back on the list may be shared again.
+    /// A choice goes back only while
+    /// it is still the one written, and never so that a folder is shared
+    /// again: an Off stays, whoever wrote it. The running folders are left
+    /// as they are. Nothing is undone without a journal.
+    pub fn restore_folders<R: Record>(&self) -> Result<(), String> {
+        let Some(file) = self.file.as_deref() else {
+            return Ok(());
+        };
+        let written = JOURNAL.with(|journal| {
+            let mut journal = journal.borrow_mut();
+            let Some(writes) = journal.as_mut() else {
+                return Vec::new();
+            };
+            let (own, other) = std::mem::take(writes)
+                .into_iter()
+                .partition(|write| write.file == file);
+            *writes = other;
+            own
+        });
+        if written.is_empty() {
+            return Ok(());
+        }
+        self.locked_update(
+            |recorded: &mut R, revision| {
+                let mut changed = false;
+                // The revision each write found is the one the write before
+                // it stamped, and the file's now is the last one's, while
+                // no other writer came in between.
+                let mut next = revision;
+                let mut exact = true;
+                for write in written.iter().rev() {
+                    exact &= next.as_deref() == Some(write.revision.as_str());
+                    changed |= undo(recorded, write, exact);
+                    next = write.found.clone();
+                }
+                Ok(changed)
+            },
+            false,
+        )
     }
 
     /// Adds `seen` to the running folders, dropping those gone from disk.
@@ -373,6 +408,18 @@ impl ConfigDirs {
         &self,
         change: impl FnOnce(&mut R) -> Result<bool, String>,
     ) -> Result<(), String> {
+        self.locked_update(|recorded: &mut R, _| change(recorded), true)
+    }
+
+    /// [`Self::try_update`], whose `change` is also given the revision the
+    /// file has (the one a journaled write stamped, if no other write came
+    /// since); `noted` puts the write in this thread's [`Journal`], when one
+    /// is kept, stamped with a new revision. Any other write leaves none.
+    fn locked_update<R: Record>(
+        &self,
+        change: impl FnOnce(&mut R, Option<String>) -> Result<bool, String>,
+        noted: bool,
+    ) -> Result<(), String> {
         if let Some(refusal) = &self.refusal {
             return Err(refusal.clone());
         }
@@ -389,21 +436,51 @@ impl ConfigDirs {
         let _lock = FileLock::exclusive(&lock_path(file)).map_err(failed)?;
         // Discovery must not overwrite unreadable consent choices with the
         // permissive read-only fallback while recording a newly seen login.
-        let mut recorded: R = match std::fs::read(file) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
-                format!(
-                    "Could not decode {} at {}: {error}",
-                    self.spec.choices,
-                    file.display()
-                )
-            })?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => R::default(),
+        let (mut recorded, found): (R, _) = match std::fs::read(file) {
+            Ok(bytes) => (
+                serde_json::from_slice(&bytes).map_err(|error| {
+                    format!(
+                        "Could not decode {} at {}: {error}",
+                        self.spec.choices,
+                        file.display()
+                    )
+                })?,
+                serde_json::from_slice::<Revision>(&bytes)
+                    .ok()
+                    .and_then(|stamp| stamp.revision),
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (R::default(), None),
             Err(error) => return Err(failed(error)),
         };
-        if !change(&mut recorded)? {
+        let journaled = noted && JOURNAL.with(|journal| journal.borrow().is_some());
+        let before = journaled.then(|| folders_of(&recorded));
+        if !change(&mut recorded, found.clone())? {
             return Ok(());
         }
-        write_private(file, &recorded).map_err(failed)
+        let Some(before) = before else {
+            return write_private(file, &recorded).map_err(failed);
+        };
+        let revision = new_revision();
+        let stamped = Revised {
+            recorded: &recorded,
+            revision: &revision,
+        };
+        write_private(file, &stamped).map_err(failed)?;
+        {
+            let write = Written {
+                file: file.to_path_buf(),
+                found,
+                revision,
+                before,
+                after: folders_of(&recorded),
+            };
+            JOURNAL.with(|journal| {
+                if let Some(writes) = journal.borrow_mut().as_mut() {
+                    writes.push(write);
+                }
+            });
+        }
+        Ok(())
     }
 
     /// Every watched folder, the default first, each once by real path.
@@ -470,16 +547,120 @@ pub fn saved_state(
     saved
 }
 
-/// The added folders and choices [`saved_state`] wrote, if it is theirs.
-pub fn from_saved_state(
-    saved: &serde_json::Map<String, serde_json::Value>,
-    list_key: &str,
-    choice_key: &str,
-) -> Option<(Vec<PathBuf>, BTreeMap<PathBuf, FolderChoice>)> {
-    Some((
-        serde_json::from_value(saved.get(list_key)?.clone()).ok()?,
-        serde_json::from_value(saved.get(choice_key)?.clone()).ok()?,
-    ))
+/// The added folders and the choices of one record.
+type Folders = (Vec<PathBuf>, BTreeMap<PathBuf, FolderChoice>);
+
+fn folders_of<R: Record>(recorded: &R) -> Folders {
+    (recorded.added().clone(), recorded.folders().clone())
+}
+
+/// One write this thread made to a recorded file: the folders as read under
+/// the lock and as written, and the file's revision then and as stamped.
+struct Written {
+    file: PathBuf,
+    found: Option<String>,
+    revision: String,
+    before: Folders,
+    after: Folders,
+}
+
+/// The revision a journaled write stamps beside the record. Every other
+/// write, an older core's included, leaves none, so a put-back can tell
+/// whether another writer wrote the file since.
+#[derive(Deserialize)]
+struct Revision {
+    #[serde(default)]
+    revision: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Revised<'a, R: Serialize> {
+    #[serde(flatten)]
+    recorded: &'a R,
+    revision: &'a str,
+}
+
+/// A revision no other write has: this process, a count and the time.
+fn new_revision() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    format!("{}-{next}-{nanos}", std::process::id())
+}
+
+thread_local! {
+    /// This thread's writes since its [`Journal`] began; `None` keeps none.
+    static JOURNAL: std::cell::RefCell<Option<Vec<Written>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Notes this thread's writes to the recorded files while it lives, so a
+/// refused settings batch undoes only its own
+/// ([`ConfigDirs::restore_folders`]), not another writer's.
+pub struct Journal(());
+
+impl Journal {
+    pub fn start() -> Journal {
+        JOURNAL.with(|journal| *journal.borrow_mut() = Some(Vec::new()));
+        Journal(())
+    }
+}
+
+impl Drop for Journal {
+    fn drop(&mut self) {
+        JOURNAL.with(|journal| *journal.borrow_mut() = None);
+    }
+}
+
+/// Undoes `write` in `recorded`, as it is now; true when that changed it.
+/// A folder the write added comes out; no folder ever comes back, since a
+/// folder back on the list is watched and may be shared again: the write's
+/// own removals stay, like its own Offs. `exact` (no other writer wrote
+/// since) also puts the folders still listed back in the order the write
+/// read them. A choice the write changed goes back only while it is still
+/// the one written, and never to one that may share more: an Off it wrote
+/// stays.
+fn undo<R: Record>(recorded: &mut R, write: &Written, exact: bool) -> bool {
+    let ((added_before, choices_before), (added_after, choices_after)) =
+        (&write.before, &write.after);
+    let added = recorded.added_mut();
+    let was = added.clone();
+    added.retain(|path| added_before.contains(path) || !added_after.contains(path));
+    if exact {
+        // Stable: a folder the write did not find keeps its place after
+        // those it did.
+        added.sort_by_key(|path| {
+            added_before
+                .iter()
+                .position(|known| known == path)
+                .unwrap_or(usize::MAX)
+        });
+    }
+    let mut changed = *added != was;
+    let folders = recorded.folders_mut();
+    let paths: std::collections::BTreeSet<&PathBuf> =
+        choices_before.keys().chain(choices_after.keys()).collect();
+    for path in paths {
+        let (was, wrote) = (choices_before.get(path), choices_after.get(path));
+        if was == wrote || folders.get(path) != wrote {
+            continue;
+        }
+        // Back to `was` only when it shares no more than what was written:
+        // it is Off, or what was written is On.
+        let narrower =
+            was.is_some_and(|choice| !choice.shared) || wrote.is_some_and(|choice| choice.shared);
+        if !narrower {
+            continue;
+        }
+        match was {
+            Some(choice) => folders.insert(path.clone(), choice.clone()),
+            None => folders.remove(path),
+        };
+        changed = true;
+    }
+    changed
 }
 
 /// The `<prefix>` and `<prefix>-<name>` folders beside `default` that count
@@ -664,6 +845,80 @@ mod tests {
             file: Some(root.join("relay").join(MARKED.file)),
             refusal: None,
         }
+    }
+
+    /// A put-back undoes this thread's own writes since its journal began
+    /// (an addition, a share), and keeps what another writer did meanwhile
+    /// (its addition, its Off), against the record as it is now.
+    #[test]
+    fn a_put_back_undoes_only_this_threads_own_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let default = root.join(".tool");
+        let [a, b, c] = ["a", "b", "c"].map(|name| root.join(name));
+        for dir in [&default, &a, &b, &c] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let name = |path: &Path| path.display().to_string();
+        let dirs = dirs(&root);
+        dirs.set_added::<Recorded>(&[name(&a)], &root).unwrap();
+        dirs.set_shared::<Recorded>(&name(&a), false, &default)
+            .unwrap();
+        let journal = Journal::start();
+        dirs.set_added::<Recorded>(&[name(&a), name(&b)], &root)
+            .unwrap();
+        dirs.set_shared::<Recorded>(&name(&a), true, &default)
+            .unwrap();
+        let other = dirs.clone();
+        let (root_, default_) = (root.clone(), default.clone());
+        let names = [name(&a), name(&b), name(&c)];
+        let b_ = name(&b);
+        std::thread::spawn(move || {
+            other.set_added::<Recorded>(&names, &root_).unwrap();
+            other.set_shared::<Recorded>(&b_, false, &default_).unwrap();
+        })
+        .join()
+        .unwrap();
+        dirs.restore_folders::<Recorded>().unwrap();
+        drop(journal);
+        let recorded = dirs.recorded::<Recorded>();
+        assert_eq!(recorded.added, vec![a.clone(), c.clone()]);
+        assert!(!recorded.choice(&a).shared, "{recorded:?}");
+        assert!(!recorded.choice(&b).shared, "{recorded:?}");
+        assert!(recorded.choice(&c).shared, "{recorded:?}");
+    }
+
+    /// A put-back never shares a folder again: an Off written since by
+    /// another writer, or by this thread, stays.
+    #[test]
+    fn a_put_back_never_shares_a_folder_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let default = root.join(".tool");
+        let [a, b] = ["a", "b"].map(|name| root.join(name));
+        for dir in [&default, &a, &b] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let name = |path: &Path| path.display().to_string();
+        let dirs = dirs(&root);
+        dirs.set_added::<Recorded>(&[name(&a), name(&b)], &root)
+            .unwrap();
+        let journal = Journal::start();
+        // This thread shares nothing new but unshares `b`; another writer
+        // unshares `a`.
+        dirs.set_shared::<Recorded>(&name(&b), false, &default)
+            .unwrap();
+        let other = dirs.clone();
+        let (a_, default_) = (name(&a), default.clone());
+        std::thread::spawn(move || other.set_shared::<Recorded>(&a_, false, &default_).unwrap())
+            .join()
+            .unwrap();
+        dirs.restore_folders::<Recorded>().unwrap();
+        drop(journal);
+        let recorded = dirs.recorded::<Recorded>();
+        assert!(!recorded.choice(&a).shared, "{recorded:?}");
+        assert!(!recorded.choice(&b).shared, "{recorded:?}");
+        assert_eq!(recorded.added, vec![a, b]);
     }
 
     #[test]
