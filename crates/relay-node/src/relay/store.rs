@@ -1224,6 +1224,15 @@ pub struct Store {
     /// so stale writers cannot resurrect retired outbox rows or consume cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retired_native_reads: Option<BTreeSet<String>>,
+    /// Codex threads explicitly taken off the relay (lowercase thread id to
+    /// retirement time in ms): automatic activation leaves them off until
+    /// they show new activity (`store::retired_threads`).
+    #[serde(
+        rename = "retiredCodexThreads",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub retired_codex_threads: BTreeMap<String, i64>,
     /// Append-only host observations. Merge preserves history present in any snapshot.
     /// An offline rewrite that removes this field can erase history; an absent
     /// journal cannot authorize acceptance.
@@ -1299,6 +1308,8 @@ mod activation_failures;
 mod archives;
 pub mod ingress_records;
 mod merge_helpers;
+mod retired_threads;
+pub use retired_threads::{RETIRED_KEEP_MS, RETIRED_SETTLE_MS};
 
 /// A workspace-key rotation whose saved-copy rewrite has not landed: the
 /// superseded key, the origin it was found at, and the workspace id the
@@ -1415,6 +1426,8 @@ impl Store {
         {
             return false;
         }
+        // Registered again: the thread is no longer retired.
+        self.clear_retired_thread(&registration.target);
         registration.reconcile_owner_input_generations(
             self.registrations.iter().find(|r| {
                 r.agent_id == registration.agent_id && r.base_url == registration.base_url
