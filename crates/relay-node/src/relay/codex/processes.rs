@@ -168,34 +168,72 @@ pub fn thread_is_live(table: &dyn ProcessTable, uid: u32, thread: &str) -> bool 
 
 /// Whether `pid` is a trusted Codex that runs queued messages for the
 /// threads it holds: the TUI, a Conductor or Paseo session's app-server, an
-/// Orca native Chat's app-server (macOS), or the Codex desktop app's own
-/// app-server.
+/// Orca native Chat's app-server (macOS and Windows), or the Codex desktop
+/// app's own app-server.
 pub fn drains_queue(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
     is_terminal_codex(table, pid)
         || is_conductor_codex(table, uid, pid)
         || is_paseo_codex(table, uid, pid)
         || (cfg!(target_os = "macos") && is_orca_codex(table, uid, pid))
+        || (cfg!(windows)
+            && windows_local_app_data()
+                .is_some_and(|local| is_windows_orca_codex(table, uid, pid, &local)))
         || is_codex_app_codex(table, uid, pid)
 }
 
 /// The helper Orca's native Chat starts its Codex under on macOS.
 const ORCA_PROVIDER_EXEC: &str = "/Applications/Orca.app/Contents/MacOS/orca-provider-exec";
 
-/// Whether `pid` is the trusted Codex app-server an Orca native Chat runs:
-/// a stdio `app-server` of this user's, started directly by this user's
-/// `orca-provider-exec` helper in `/Applications/Orca.app`. Like Conductor's,
-/// it runs a chat's queued messages once the chat is idle (Orca 1.4.310).
-/// Orca's terminal tabs run the TUI instead (`is_terminal_codex`). This is
-/// liveness for queue delivery only: it never authorizes a caller. Only
-/// `drains_queue` on macOS consults it.
+/// Whether `pid` is the trusted Codex app-server an Orca native Chat runs on
+/// macOS: a stdio `app-server` of this user's, started directly by this
+/// user's `orca-provider-exec` helper in `/Applications/Orca.app`. Like
+/// Conductor's, it runs a chat's queued messages once the chat is idle (Orca
+/// 1.4.310). Orca's terminal tabs run the TUI instead (`is_terminal_codex`).
+/// This is liveness for queue delivery only: it never authorizes a caller.
+/// Only `drains_queue` on macOS consults it.
 fn is_orca_codex(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
+    is_orca_chat_codex(table, uid, pid, |parent| {
+        parent == Path::new(ORCA_PROVIDER_EXEC)
+    })
+}
+
+/// Whether `pid` is the trusted Codex app-server an Orca native Chat runs on
+/// Windows: a stdio `app-server` of this user's, started directly by this
+/// user's Orca daemon host (`is_windows_orca_daemon_host`). Orca 1.4.310
+/// runs each native chat's Codex under that daemon rather than a helper,
+/// and it runs a chat's queued messages once the chat is idle. This is
+/// liveness for queue delivery only: it never authorizes a caller. Only
+/// `drains_queue` on Windows consults it.
+fn is_windows_orca_codex(
+    table: &dyn ProcessTable,
+    uid: u32,
+    pid: i32,
+    local_app_data: &Path,
+) -> bool {
+    is_orca_chat_codex(table, uid, pid, |parent| {
+        is_windows_orca_daemon_host(parent, local_app_data)
+    })
+}
+
+/// The checks Orca's native Chat Codex passes on every platform: this user's
+/// trusted Codex stdio `app-server`, whose direct parent is this user's and
+/// runs an executable `trusted_parent` accepts, with both processes the same
+/// ones once the slow checks are done.
+fn is_orca_chat_codex(
+    table: &dyn ProcessTable,
+    uid: u32,
+    pid: i32,
+    trusted_parent: impl Fn(&Path) -> bool,
+) -> bool {
     let Some(child) = table.process(pid).filter(|p| p.uid == uid && p.parent > 1) else {
         return false;
     };
     let Some(parent) = table.process(child.parent).filter(|p| p.uid == uid) else {
         return false;
     };
-    table.executable(child.parent).as_deref() == Some(Path::new(ORCA_PROVIDER_EXEC))
+    table
+        .executable(child.parent)
+        .is_some_and(|exe| trusted_parent(&exe))
         && is_stdio_app_server(&table.arguments(pid))
         && table
             .executable(pid)
@@ -203,6 +241,65 @@ fn is_orca_codex(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
         // Neither process was replaced while the slow checks ran.
         && table.process(child.parent) == Some(parent)
         && table.process(pid) == Some(child)
+}
+
+/// This user's `%LOCALAPPDATA%`, where Orca keeps its daemon host on
+/// Windows; none when unset or not an absolute path.
+fn windows_local_app_data() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+/// Whether the Windows path `executable` is the Orca daemon host Orca
+/// installs for this user, compared as Windows compares paths:
+/// `<local_app_data>\Orca\daemon-host-profiles\<profile>\<version>\build-<id>\Orca.exe`,
+/// where `<profile>` is the 16 hex digits Orca derives from its user data
+/// folder, `<version>` the app version, and `<id>` the 12 random hex digits
+/// of that build. Orca copies its own signed app there and runs native chats
+/// under it. Any other folder (the temp folder, another user's profile, a
+/// `..` step or a name of another shape) is not the daemon host.
+fn is_windows_orca_daemon_host(executable: &Path, local_app_data: &Path) -> bool {
+    use crate::relay::antigravity::proof::windows_key;
+    let root = windows_key(local_app_data);
+    let key = windows_key(executable);
+    if root.is_empty() || !Path::new(local_app_data).is_absolute() {
+        return false;
+    }
+    let Some(rest) = key
+        .strip_prefix(&root)
+        .and_then(|rest| rest.strip_prefix(r"\orca\daemon-host-profiles\"))
+    else {
+        return false;
+    };
+    let hex = |text: &str, length: usize| {
+        text.len() == length && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
+    let version = |text: &str| {
+        let (release, prerelease) = match text.split_once('-') {
+            Some((release, prerelease)) => (release, Some(prerelease)),
+            None => (text, None),
+        };
+        let parts: Vec<&str> = release.split('.').collect();
+        (3..=4).contains(&parts.len())
+            && parts
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+            && prerelease.is_none_or(|prerelease| {
+                !prerelease.is_empty()
+                    && prerelease
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.')
+            })
+    };
+    match rest.split('\\').collect::<Vec<_>>()[..] {
+        [profile, release, build, "orca.exe"] => {
+            hex(profile, 16)
+                && version(release)
+                && build.strip_prefix("build-").is_some_and(|id| hex(id, 12))
+        }
+        _ => false,
+    }
 }
 
 /// Whether `pid` is the Codex desktop app's own app-server (the ChatGPT
@@ -1139,6 +1236,269 @@ pub(crate) mod tests {
             },
         );
         assert!(!is_orca_codex(&table, UID, 600));
+    }
+
+    /// Orca's daemon host on Windows under `local`, as Orca 1.4.310 lays it out.
+    fn orca_daemon_host(local: &Path) -> PathBuf {
+        local
+            .join(r"Orca\daemon-host-profiles\c8f6b2cdc7d509b5\1.4.310\build-7b3347ab7fa3\Orca.exe")
+    }
+
+    #[test]
+    fn only_orcas_own_daemon_host_is_trusted_on_windows() {
+        let local = Path::new(r"C:\Users\me\AppData\Local");
+        let host = |path: &str| is_windows_orca_daemon_host(Path::new(path), local);
+        assert!(is_windows_orca_daemon_host(&orca_daemon_host(local), local));
+        // Windows compares paths without case, with either separator, and
+        // `QueryFullProcessImageNameW` can report a verbatim path.
+        assert!(host(
+            r"c:\users\ME\appdata\local\ORCA\Daemon-Host-Profiles\C8F6B2CDC7D509B5\1.4.310\BUILD-7B3347AB7FA3\orca.EXE"
+        ));
+        assert!(host(
+            "C:/Users/me/AppData/Local/Orca/daemon-host-profiles/c8f6b2cdc7d509b5/1.4.310/build-7b3347ab7fa3/Orca.exe"
+        ));
+        assert!(host(
+            r"\\?\C:\Users\me\AppData\Local\Orca\daemon-host-profiles\c8f6b2cdc7d509b5\1.4.310\build-7b3347ab7fa3\Orca.exe"
+        ));
+        assert!(host(
+            r"C:\Users\me\AppData\Local\Orca\daemon-host-profiles\c8f6b2cdc7d509b5\1.5.0-beta.2\build-7b3347ab7fa3\Orca.exe"
+        ));
+        for wrong in [
+            // The installed app, its other programs and Orca's other folders.
+            r"C:\Users\me\AppData\Local\Programs\orca\Orca.exe",
+            r"C:\Users\me\AppData\Local\Programs\orca\resources\bin\orca.exe",
+            r"C:\Users\me\AppData\Local\Orca\daemon-host-profiles\c8f6b2cdc7d509b5\1.4.310\build-7b3347ab7fa3\resources\bin\orca-terminal-host.exe",
+            r"C:\Users\me\AppData\Local\Orca\daemon-host-profiles\c8f6b2cdc7d509b5\1.4.310\build-7b3347ab7fa3\codex.exe",
+            r"C:\Users\me\AppData\Roaming\orca\daemon-host\1.4.310\build-7b3347ab7fa3\Orca.exe",
+            // The temp folder, another user's profile or another drive.
+            r"C:\Users\me\AppData\Local\Temp\Orca\daemon-host-profiles\c8f6b2cdc7d509b5\1.4.310\build-7b3347ab7fa3\Orca.exe",
+            r"C:\Windows\Temp\Orca\daemon-host-profiles\c8f6b2cdc7d509b5\1.4.310\build-7b3347ab7fa3\Orca.exe",
+            r"C:\Users\other\AppData\Local\Orca\daemon-host-profiles\c8f6b2cdc7d509b5\1.4.310\build-7b3347ab7fa3\Orca.exe",
+            r"D:\Users\me\AppData\Local\Orca\daemon-host-profiles\c8f6b2cdc7d509b5\1.4.310\build-7b3347ab7fa3\Orca.exe",
+            r"C:\Users\me\AppData\LocalLow\Orca\daemon-host-profiles\c8f6b2cdc7d509b5\1.4.310\build-7b3347ab7fa3\Orca.exe",
+            // Steps out of or around the layout.
+            r"C:\Users\me\AppData\Local\Orca\daemon-host-profiles\..\..\Temp\x\1.4.310\build-7b3347ab7fa3\Orca.exe",
+            r"C:\Users\me\AppData\Local\Orca\daemon-host-profiles\c8f6b2cdc7d509b5\..\1.4.310\build-7b3347ab7fa3\Orca.exe",
+            r"C:\Users\me\AppData\Local\Orca\daemon-host-profiles\c8f6b2cdc7d509b5\1.4.310\build-7b3347ab7fa3\x\Orca.exe",
+            r"C:\Users\me\AppData\Local\Orca\daemon-host-profiles\c8f6b2cdc7d509b5\build-7b3347ab7fa3\Orca.exe",
+            // Names of another shape.
+            r"C:\Users\me\AppData\Local\Orca\daemon-host-profiles\c8f6b2cdc7d509b\1.4.310\build-7b3347ab7fa3\Orca.exe",
+            r"C:\Users\me\AppData\Local\Orca\daemon-host-profiles\c8f6b2cdc7d509bz\1.4.310\build-7b3347ab7fa3\Orca.exe",
+            r"C:\Users\me\AppData\Local\Orca\daemon-host-profiles\c8f6b2cdc7d509b5\1.4\build-7b3347ab7fa3\Orca.exe",
+            r"C:\Users\me\AppData\Local\Orca\daemon-host-profiles\c8f6b2cdc7d509b5\1.4.310-\build-7b3347ab7fa3\Orca.exe",
+            r"C:\Users\me\AppData\Local\Orca\daemon-host-profiles\c8f6b2cdc7d509b5\v1.4.310\build-7b3347ab7fa3\Orca.exe",
+            r"C:\Users\me\AppData\Local\Orca\daemon-host-profiles\c8f6b2cdc7d509b5\1.4.310\build-7b3347ab7fa\Orca.exe",
+            r"C:\Users\me\AppData\Local\Orca\daemon-host-profiles\c8f6b2cdc7d509b5\1.4.310\7b3347ab7fa3\Orca.exe",
+            r"C:\Users\me\AppData\Local\Orca\daemon-host-profiles\c8f6b2cdc7d509b5\1.4.310\build-7b3347ab7fa3\Orca.exe.exe",
+            r"Orca\daemon-host-profiles\c8f6b2cdc7d509b5\1.4.310\build-7b3347ab7fa3\Orca.exe",
+        ] {
+            assert!(!host(wrong), "{wrong}");
+        }
+        // A relative or empty `%LOCALAPPDATA%` trusts nothing.
+        for root in ["", r"AppData\Local"] {
+            let root = Path::new(root);
+            assert!(!is_windows_orca_daemon_host(&orca_daemon_host(root), root));
+        }
+    }
+
+    #[test]
+    fn an_orca_native_chats_own_stdio_server_drains_the_queue_on_windows() {
+        let local = PathBuf::from(r"C:\Users\me\AppData\Local");
+        let table = trusted_table();
+        let parent = |path: &Path, uid| {
+            table.insert(
+                500,
+                FakeProcess {
+                    uid,
+                    executable: Some(path.to_path_buf()),
+                    ..process(1, 5)
+                },
+            );
+        };
+        let server = |args: &[&str]| {
+            table.insert(
+                600,
+                FakeProcess {
+                    open_files: vec![lock(SESSION)],
+                    parent: 500,
+                    ..codex_process(10, args)
+                },
+            );
+        };
+        let host = orca_daemon_host(&local);
+        parent(&host, UID);
+        // What Orca 1.4.310 runs: hook overrides, then a stdio app-server.
+        server(&["codex.exe", "-c", "hooks.state={}", "app-server"]);
+        assert!(is_windows_orca_codex(&table, UID, 600, &local));
+        // The macOS helper check does not accept the Windows daemon host.
+        assert!(!is_orca_codex(&table, UID, 600));
+        // `drains_queue` consults this user's real `%LOCALAPPDATA%`, and only
+        // on Windows.
+        let live = windows_local_app_data().filter(|_| cfg!(windows));
+        if let Some(real) = &live {
+            parent(&orca_daemon_host(real), UID);
+        }
+        assert_eq!(
+            terminal_thread_is_live(&table, UID, SESSION),
+            live.is_some()
+        );
+        assert!(!terminal_thread_is_live(&table, UID, OTHER));
+        parent(&host, UID);
+        server(&["codex.exe", "app-server", "--listen", "stdio://"]);
+        assert!(is_windows_orca_codex(&table, UID, 600, &local));
+
+        // Another user's daemon host, or one in an untrusted folder.
+        parent(&host, UID + 1);
+        assert!(!is_windows_orca_codex(&table, UID, 600, &local));
+        assert!(!terminal_thread_is_live(&table, UID, SESSION));
+        for untrusted in [
+            r"C:\Users\me\AppData\Local\Temp\Orca\daemon-host-profiles\c8f6b2cdc7d509b5\1.4.310\build-7b3347ab7fa3\Orca.exe",
+            r"C:\Users\me\AppData\Local\Programs\orca\Orca.exe",
+            r"C:\Users\me\Downloads\Orca.exe",
+        ] {
+            parent(Path::new(untrusted), UID);
+            assert!(
+                !is_windows_orca_codex(&table, UID, 600, &local),
+                "{untrusted}"
+            );
+        }
+        // A daemon host whose executable cannot be read.
+        table.insert(500, process(1, 5));
+        assert!(!is_windows_orca_codex(&table, UID, 600, &local));
+
+        // A shared listener, the proxy, the daemon or `exec` is not the
+        // chat's own server.
+        parent(&host, UID);
+        for args in [
+            &["codex.exe", "app-server", "--listen", "ws://127.0.0.1:4500"][..],
+            &["codex.exe", "app-server", "--listen=unix://"],
+            &["codex.exe", "app-server", "proxy"],
+            &["codex.exe", "app-server", "daemon"],
+            &["codex.exe", "exec", "resume", SESSION],
+        ] {
+            server(args);
+            assert!(!is_windows_orca_codex(&table, UID, 600, &local), "{args:?}");
+        }
+
+        // An untrusted executable, another user's server, or a server that
+        // is not the daemon host's direct child.
+        table.insert(
+            600,
+            FakeProcess {
+                executable: Some(PathBuf::from(r"C:\Users\me\AppData\Local\Temp\codex.exe")),
+                open_files: vec![lock(SESSION)],
+                parent: 500,
+                ..codex_process(10, &["codex.exe", "app-server"])
+            },
+        );
+        assert!(!is_windows_orca_codex(&table, UID, 600, &local));
+        table.insert(
+            600,
+            FakeProcess {
+                uid: UID + 1,
+                open_files: vec![lock(SESSION)],
+                parent: 500,
+                ..codex_process(10, &["codex.exe", "app-server"])
+            },
+        );
+        assert!(!is_windows_orca_codex(&table, UID, 600, &local));
+        table.insert(
+            550,
+            FakeProcess {
+                executable: Some(PathBuf::from(r"C:\Windows\System32\cmd.exe")),
+                ..process(500, 7)
+            },
+        );
+        table.insert(
+            600,
+            FakeProcess {
+                open_files: vec![lock(SESSION)],
+                parent: 550,
+                ..codex_process(10, &["codex.exe", "app-server"])
+            },
+        );
+        assert!(!is_windows_orca_codex(&table, UID, 600, &local));
+        // The daemon host's liveness never vouches for a caller.
+        server(&["codex.exe", "app-server"]);
+        assert!(is_windows_orca_codex(&table, UID, 600, &local));
+        assert_eq!(codex_caller_thread(&table, 600, UID), None);
+    }
+
+    /// A table that replaces a process while Codex trust is checked.
+    struct Replacing {
+        inner: FakeProcesses,
+        replace: (i32, FakeProcess),
+    }
+
+    impl ProcessTable for Replacing {
+        fn process(&self, pid: i32) -> Option<ProcessInfo> {
+            self.inner.process(pid)
+        }
+        fn all_pids(&self) -> Vec<i32> {
+            self.inner.all_pids()
+        }
+        fn executable(&self, pid: i32) -> Option<PathBuf> {
+            self.inner.executable(pid)
+        }
+        fn is_trusted_codex(&self, executable: &Path) -> bool {
+            let (pid, process) = &self.replace;
+            self.inner.insert(*pid, process.clone());
+            self.inner.is_trusted_codex(executable)
+        }
+        fn command_line(&self, pid: i32) -> CommandLine {
+            self.inner.command_line(pid)
+        }
+        fn open_files(&self, pid: i32) -> Vec<PathBuf> {
+            self.inner.open_files(pid)
+        }
+        fn cwd(&self, pid: i32) -> Option<PathBuf> {
+            self.inner.cwd(pid)
+        }
+        fn start_clock(&self) -> StartClock {
+            self.inner.start_clock()
+        }
+    }
+
+    #[test]
+    fn an_orca_chat_replaced_during_its_checks_is_not_trusted_on_windows() {
+        let local = PathBuf::from(r"C:\Users\me\AppData\Local");
+        let host = || FakeProcess {
+            executable: Some(orca_daemon_host(&local)),
+            ..process(1, 5)
+        };
+        let server = || FakeProcess {
+            open_files: vec![lock(SESSION)],
+            parent: 500,
+            ..codex_process(10, &["codex.exe", "app-server"])
+        };
+        let table = |replace| {
+            let table = Replacing {
+                inner: trusted_table(),
+                replace,
+            };
+            table.inner.insert(500, host());
+            table.inner.insert(600, server());
+            table
+        };
+        // Unchanged: the same processes are trusted.
+        assert!(is_windows_orca_codex(
+            &table((500, host())),
+            UID,
+            600,
+            &local
+        ));
+        // The daemon host's pid reused by a later process.
+        let reused = table((500, FakeProcess { start: 6, ..host() }));
+        assert!(!is_windows_orca_codex(&reused, UID, 600, &local));
+        // The server's pid reused by a later process.
+        let reused = table((
+            600,
+            FakeProcess {
+                start: 11,
+                ..server()
+            },
+        ));
+        assert!(!is_windows_orca_codex(&reused, UID, 600, &local));
     }
 
     #[test]
