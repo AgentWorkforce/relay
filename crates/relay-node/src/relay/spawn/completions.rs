@@ -202,6 +202,17 @@ impl Completion {
         self.output["worker_cwd"].as_str().map(str::to_string)
     }
 
+    /// The `owner` and `task_id` the answer reported, kept with a restored
+    /// origin; none on receipts from older cores.
+    pub(super) fn provenance(
+        &self,
+    ) -> (
+        Option<crate::relay::store::SpawnOrchestrator>,
+        Option<String>,
+    ) {
+        super::orchestrator::of_output(&self.output)
+    }
+
     pub(super) fn verification(&self) -> Option<String> {
         self.output
             .pointer("/warning/verification")
@@ -258,6 +269,11 @@ pub(super) fn spawned_output(registration: &Registration, spawner_answers: bool)
         }
         None => wire::spawned(&registration.name, directory),
     };
+    // Who spawned it and for which task, as saved, so Cloud and Control
+    // record the spawn's parent edge (absent on older records).
+    if let Some(spawn) = spawn {
+        output = super::orchestrator::with_provenance(output, spawn);
+    }
     // The profile the spawn runs under, as it was saved (absent on spawns
     // saved by older cores), so a replay answers as the first answer did.
     match spawn.and_then(|spawn| Some((spawn, spawn.approval_profile?))) {
@@ -287,6 +303,8 @@ impl Core {
         let key = registration.workspace_key.as_ref().ok_or_else(invalid)?;
         let harness = HarnessId::from_name(&spawn.harness).ok_or_else(invalid)?;
         let request = SpawnRequest {
+            owner: None,
+            task_id: None,
             invocation_id: spawn.invocation_id.clone(),
             harness,
             name: registration.name.clone(),

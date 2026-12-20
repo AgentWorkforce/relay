@@ -157,6 +157,8 @@ impl Core {
             error.text()
         ));
         let request = super::SpawnRequest {
+            owner: None,
+            task_id: None,
             invocation_id: in_flight.intent.invocation_id.clone(),
             name: in_flight.intent.name.clone(),
             harness: in_flight.intent.harness,

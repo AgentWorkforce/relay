@@ -115,6 +115,18 @@ pub struct SpawnOrigin {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub gate_launch: bool,
+    /// The agent or orchestrator that spawned this one, for the task tree
+    /// (`spawn::orchestrator`): the spawn's `owner` input when Relaycast's
+    /// recorded requester or launcher is that agent, else the requester.
+    /// Provenance only: it never grants owner input, approvals or release
+    /// (`owner` and `requester` keep those). Absent on records from before
+    /// it was kept, and on spawns with neither an owner nor a requester.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator: Option<SpawnOrchestrator>,
+    /// The Relay task this spawn works on (`relay_tasks.id`), as the spawn's
+    /// `task_id` input named it. Absent when none was given.
+    #[serde(rename = "taskID", default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
 }
 
 impl SpawnOrigin {
@@ -157,6 +169,55 @@ pub struct SpawnOwner {
     pub actor_id: String,
     #[serde(rename = "authorityHash")]
     pub authority_hash: String,
+}
+
+/// The agent (or orchestrator) that spawned another, as the spawn records
+/// it for the Managers task tree. Each field is optional so a caller can
+/// name itself by any of them; `verified` says the name and id are the ones
+/// Relaycast recorded for the invocation (`spawn::orchestrator::stamp`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnOrchestrator {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(rename = "agentID", default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// The caller's own structured reference to itself. With `verified`, it
+    /// is still only what the vouched agent said of itself.
+    #[serde(rename = "agentRef", default, skip_serializing_if = "Option::is_none")]
+    pub agent_ref: Option<AgentRef>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verified: bool,
+}
+
+/// An agent's structured reference, in the work-groups shape:
+/// `{ session: { source, sessionId }, registrationRef, relayAddress }`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionRef>,
+    #[serde(
+        rename = "registrationRef",
+        alias = "registration_ref",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub registration_ref: Option<String>,
+    #[serde(
+        rename = "relayAddress",
+        alias = "relay_address",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub relay_address: Option<String>,
+}
+
+/// A harness session: where it came from (`codex`, `claude-terminal`, …)
+/// and its id there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRef {
+    pub source: String,
+    #[serde(rename = "sessionId", alias = "session_id")]
+    pub session_id: String,
 }
 
 /// One harness's spawn settings as the person chose them; a missing value

@@ -419,6 +419,7 @@ impl Advertisement {
                 json!({"name": APPROVAL_PROFILE_CAPABILITY, "kind": "capacity"}),
                 json!({"name": APPROVAL_DEFAULT_CAPABILITY, "kind": "capacity"}),
                 json!({"name": ACCOUNT_CAPABILITY, "kind": "capacity"}),
+                json!({"name": super::orchestrator::OWNER_CAPABILITY, "kind": "capacity"}),
             ])
             .chain(self.fork_capability())
             .collect()
@@ -729,6 +730,12 @@ pub struct SpawnRequest {
     /// path; the node checks it against the folders its owner shares
     /// (`spawn::account::resolve`) before anything starts.
     pub account: Option<PathBuf>,
+    /// The agent or orchestrator the input says spawned this one
+    /// (`owner`): only a claim until the node checks it against Relaycast's
+    /// record of the invocation (`orchestrator::stamp`). `None` when omitted.
+    pub owner: Option<crate::relay::store::SpawnOrchestrator>,
+    /// The Relay task this spawn works on (`task_id`); `None` when omitted.
+    pub task_id: Option<String>,
 }
 
 /// What a launch credential starts with.
@@ -852,6 +859,10 @@ pub fn invoke(frame: &Value) -> Option<Result<Invoke, (String, String)>> {
     if account.is_some() && fork_from.is_some() {
         return fail("spawn_invalid_input: account cannot be combined with fork_from");
     }
+    // Both optional: a spawn without them is the spawn it was, and one the
+    // node cannot read is ignored, never refused (`orchestrator`).
+    let owner = super::orchestrator::claimed_owner(input);
+    let task_id = super::orchestrator::task_id(input);
     Some(Ok(Invoke::Spawn(SpawnRequest {
         invocation_id,
         harness,
@@ -862,6 +873,8 @@ pub fn invoke(frame: &Value) -> Option<Result<Invoke, (String, String)>> {
         approval_profile,
         launch_credential,
         account,
+        owner,
+        task_id,
     })))
 }
 
@@ -1015,6 +1028,7 @@ mod tests {
                 "relay:spawn-approval-profile:v1",
                 "relay:spawn-approval-default:v1",
                 "relay:spawn-account:v1",
+                "relay:spawn-owner:v1",
                 "relay:spawn-fork:v1"
             ]
         );
@@ -1350,6 +1364,41 @@ mod tests {
             };
             assert_eq!(request.account, expected);
         }
+    }
+
+    #[test]
+    fn an_owner_and_task_id_are_read_when_given_and_absent_or_unreadable_is_a_spawn_as_before() {
+        let Some(Ok(Invoke::Spawn(plain))) = spawn_with(json!({"name": "w1", "task": "go"})) else {
+            panic!("not a spawn")
+        };
+        assert_eq!((plain.owner, plain.task_id), (None, None));
+        let Some(Ok(Invoke::Spawn(request))) = spawn_with(json!({"name": "w1", "task": "go",
+            "task_id": "task-1",
+            "owner": {"name": "lead", "agent_id": "agent_lead", "verified": true,
+                "agent_ref": {"session": {"source": "claude-terminal", "sessionId": "s1"},
+                    "registrationRef": "agent_lead", "relayAddress": "lead@desk"}}}))
+        else {
+            panic!("not a spawn")
+        };
+        assert_eq!(request.task_id.as_deref(), Some("task-1"));
+        let owner = request.owner.unwrap();
+        assert_eq!(owner.agent_id.as_deref(), Some("agent_lead"));
+        assert!(!owner.verified, "never vouched for by the input");
+        assert_eq!(
+            owner.agent_ref.unwrap().session.unwrap().source,
+            "claude-terminal"
+        );
+        let Some(Ok(Invoke::Spawn(ignored))) = spawn_with(json!({"name": "w1", "task": "go",
+            "owner": "lead", "task_id": 1}))
+        else {
+            panic!("an unreadable owner or task never refuses the spawn")
+        };
+        assert_eq!((ignored.owner, ignored.task_id), (None, None));
+        let advertisement = advertisement(&[codex::ID], 0);
+        assert!(advertisement
+            .capabilities()
+            .iter()
+            .any(|capability| capability["name"] == super::super::orchestrator::OWNER_CAPABILITY));
     }
 
     #[test]

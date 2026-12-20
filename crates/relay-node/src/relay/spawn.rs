@@ -54,6 +54,7 @@ mod ledger;
 pub mod lifecycle;
 pub mod node;
 pub mod observe;
+pub mod orchestrator;
 mod reconcile;
 mod recover;
 mod release;
@@ -461,6 +462,7 @@ mod tests {
     mod requester_approvals;
     mod restart_reasons;
     mod session_end;
+    mod spawn_owner;
     mod spawned_binding;
     mod unanswered_register;
 
@@ -716,6 +718,8 @@ mod tests {
 
     fn request(name: &str) -> SpawnRequest {
         SpawnRequest {
+            owner: None,
+            task_id: None,
             invocation_id: format!("inv_{name}"),
             harness: codex::ID,
             name: name.into(),
@@ -2075,6 +2079,8 @@ mod tests {
 
     fn interrupted(name: &str, registered: bool, target: Option<Target>) -> intents::Intent {
         intents::Intent {
+            orchestrator: None,
+            task_id: None,
             invocation_id: format!("inv_{name}"),
             gate_launch: false,
             name: name.into(),

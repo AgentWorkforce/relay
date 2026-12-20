@@ -689,6 +689,8 @@ fn a_session_the_registry_cannot_prove_ends_its_server() {
 
 fn intent(target: Option<Target>, process: Option<SpawnedProcess>) -> Intent {
     Intent {
+        orchestrator: None,
+        task_id: None,
         invocation_id: "inv_o1".into(),
         gate_launch: false,
         name: "o1".into(),

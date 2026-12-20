@@ -7,6 +7,7 @@ use super::intents::{self, InFlight, Intent};
 use super::launch::{Launch, LaunchError};
 use super::ledger::Starting;
 use super::node::NodeLink;
+use super::orchestrator;
 use super::report_back::{self, ReportBack};
 use super::unanswered::Unanswered;
 use super::wire::{self, HarnessId, InventoryAgent, SpawnFailure, SpawnRequest};
@@ -440,6 +441,10 @@ impl Core {
                 target: None,
                 process: None,
                 control_url: workspace.control_url.clone(),
+                // The input's claim, unverified, until Relaycast names who
+                // asked (below); the task as the input named it.
+                orchestrator: orchestrator::stamp(request.owner.as_ref(), None),
+                task_id: request.task_id.clone(),
             },
         };
         in_flight
@@ -506,6 +511,7 @@ impl Core {
             let _ = in_flight.update(|intent| {
                 intent.requester = Some(asked.requester.clone());
                 intent.launcher = asked.launcher.clone();
+                intent.orchestrator = orchestrator::stamp(request.owner.as_ref(), Some(asked));
             });
         }
         let requester = asked.map(|asked| asked.requester);

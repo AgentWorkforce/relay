@@ -339,7 +339,7 @@ behind skips the backlog: if subscribed to `status`, it receives one fresh
 | `roster.list`                                | `{"where"?, "include_idle"?, "q"?}`                                                                                                  | `{"agents":[{"name","address","kind","where":"this_computer"\|"cloud"\|"other_desktop","status":"active"\|"idle","liveness":"live"\|"idle"\|"offline","last_seen_ms","description","host","owner_hash","session_id","is_self","provider","activity"?:{"turn"?:"working"\|"idle","repo"?,"branch"?,"doing"?,"updated_ms"?}}],"unread_statuses":[…],"fetched_at_ms"}`; without `include_idle`, the running agents (`live`, `idle`), one Relaycast read per running status; with it, every agent; a status whose read fails leaves out only its agents and is listed in `unread_statuses` (every read failing fails the list); see People and their agents (relay-desktop `agents-people.md`) | 2a       |
 | `roster.get`                                 | `{"to"\|"address","message_id"?}`                                                                                                    | `{"known","agent":{…roster.list's agent}\|null,"message":"queued"\|"delivered"\|"picked_up"\|"no_such_agent"\|null}`: one recipient (`GET /v1/agents/{name}`) and, with `message_id`, its row in Relaycast's `pending_deliveries`; `known: false` (and nothing else) when the key's workspace is not the one your messages go to                                                                                                                                                                                                                                                                                                                                                           | 2a       |
 | `spawn.targets`                              | —                                                                                                                                    | Typed online node identities, known spawn capabilities and capacity, and `accounts` (`[{"harness","path","label","default"}]`, the shared logins a spawn may choose; this computer's own node lists the core's current folders); no credentials or delivery configuration                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | 2b       |
-| `spawn.invoke`                               | `{"caller_name"?,"node_id","node_name","name","harness","task","directory","idempotency_key","account"?}`                             | Typed native invocation receipt; exact advertised target, which must be this computer's own spawn node (status and release can only bind a worker spawned here), and absolute folder required; `account`, one of the target's `accounts` for the harness, picks the login (see Spawn accounts)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | 2b       |
+| `spawn.invoke`                               | `{"caller_name"?,"node_id","node_name","name","harness","task","directory","idempotency_key","account"?,"task_id"?}`                  | Typed native invocation receipt; exact advertised target, which must be this computer's own spawn node (status and release can only bind a worker spawned here), and absolute folder required; `account`, one of the target's `accounts` for the harness, picks the login (see Spawn accounts); a session caller's own identity is sent as the spawn's `owner`, with `task_id` when given (see Spawn owner and task)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | 2b       |
 | `spawn.status`                               | `{"caller_name"?,"action":"spawn"\|"release","invocation_id"}`                                                                        | Typed native invocation status; agent_id/name/node are enriched only from an exact same-workspace local spawn invocation, whether or not the worker still runs; raw input/output and provider error text are omitted                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | 2b       |
 | `spawn.release`                              | `{"caller_name"?,"node_id","node_name","name","expected_agent_id","idempotency_key"}`                                                 | Typed exact-release receipt; first release proves a local spawn by its exact saved identity (a crashed or ended worker included), private credential-free claims permit identical replay after removal; `released` is true only when the provider reported the exact agent released, never inferred from `status`                                                                                                                                                                                                                                                                                                                                                                            | 2b       |
 | `spawn.claim.retry`                          | —                                                                                                                                    | Asks Agent Relay Cloud at once to record this computer's spawn node as the signed-in person's, whatever the backoff after a failed claim (`status.spawn.claim`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | 2b       |
@@ -1281,6 +1281,44 @@ credentials. The control bridge adds no user-facing layout or platform-specific 
 agent-relay-node call spawn.targets --json
 agent-relay-node call spawn.status --params '{"caller_name":"my-local-agent","action":"spawn","invocation_id":"invocation_id_from_receipt"}' --json
 ```
+
+### Spawn owner and task
+
+A spawn records who spawned it and the Relay task it works on, so Cloud and
+Control can build the Managers task tree (`relay_tasks`, `relay_spawns`).
+
+Wire: the spawn's `input.owner` and `input.task_id` (Relaycast's
+`action.invoke`). `owner` is `{"name"?,"agent_id"?,"agent_ref"?}` (Cloud's
+`agent_name` reads as `name`), and `agent_ref` uses the work-groups shape,
+`{"session": {"source", "sessionId"}, "registrationRef", "relayAddress"}`
+(snake_case keys are read too). `task_id` is up to 128 letters, digits, `.`,
+`_`, `:` or `-`. Both are optional. If either is absent, `null` or can't be
+read, it is ignored and the spawn goes ahead without it; it is never
+`spawn_invalid_input`. An older payload, or one carrying an `owner` of
+another shape, spawns as before.
+
+The input's `owner` is a claim. The node checks it against Relaycast's record
+of the invocation (`GET /v1/actions/spawn/invocations/<id>`, the same record
+that names the requester). If the recorded requester or launcher is the agent
+the claim names (by `agent_id` when given, else by name), the node keeps the
+claim with Relaycast's name and id and marks it `verified`. If the claim names
+another agent, the node uses the recorded requester instead and drops the
+claim's `agent_ref`. With no claim, the requester is the owner. While
+Relaycast names nobody, a claim is kept unverified. The node keeps the result
+as `spawn.orchestrator` and the task as `spawn.taskID` on the agent's
+registration and its spawn intent, so both survive a restart. It answers with
+them in the spawn's output: `owner` (with `"verified": true` when checked)
+and `task_id`, on the first answer and on every replay. The owner is
+provenance only. It grants no owner input, approval or release: those still
+use `spawn.owner` and the recorded requester.
+
+The bridge's `spawn.invoke` takes `task_id`, never an owner. A session caller
+(a Claude or Codex session spawning through this computer) sends its own
+registration as `owner`: name, agent id, `agent_ref.session` from its harness
+session, `registrationRef` (its agent id) and `relayAddress` (its direct
+address). A service caller's strict spawn can't carry either through
+Relaycast's strict contract yet, so a `task_id` from one is `invalid_params`.
+The node advertises `relay:spawn-owner:v1`. An older node ignores both fields.
 
 ### Spawn accounts
 

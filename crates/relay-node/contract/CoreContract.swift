@@ -5900,8 +5900,16 @@ public struct SpawnInvokeParams: Codable, Equatable, Hashable, Sendable {
     public let nodeId: String
     public let nodeName: String
     public let task: String
+    /// The Relay task the agent works on (`relay_tasks.id`): up to 128
+    /// letters, digits, `.`, `_`, `:` or `-`. Sent on with the spawn, kept
+    /// with the agent and echoed in its answer, for the task tree. A
+    /// session caller's own identity is sent as the spawn's `owner` with
+    /// it; neither is ever read from these parameters. Omitted, no task.
+    /// Service callers' strict spawns cannot carry it yet and are refused
+    /// (`invalid_params`) when it is given.
+    public let taskId: String?
 
-    public init(account: String? = nil, callerName: String? = nil, directory: String, harness: String, idempotencyKey: String, name: String, nodeId: String, nodeName: String, task: String) {
+    public init(account: String? = nil, callerName: String? = nil, directory: String, harness: String, idempotencyKey: String, name: String, nodeId: String, nodeName: String, task: String, taskId: String? = nil) {
         self.account = account
         self.callerName = callerName
         self.directory = directory
@@ -5911,6 +5919,7 @@ public struct SpawnInvokeParams: Codable, Equatable, Hashable, Sendable {
         self.nodeId = nodeId
         self.nodeName = nodeName
         self.task = task
+        self.taskId = taskId
     }
 
     enum CodingKeys: String, CodingKey {
@@ -5923,6 +5932,7 @@ public struct SpawnInvokeParams: Codable, Equatable, Hashable, Sendable {
         case nodeId = "node_id"
         case nodeName = "node_name"
         case task
+        case taskId = "task_id"
     }
 
     public init(from decoder: Decoder) throws {
@@ -5936,6 +5946,7 @@ public struct SpawnInvokeParams: Codable, Equatable, Hashable, Sendable {
         self.nodeId = try c.decode(String.self, forKey: .nodeId)
         self.nodeName = try c.decode(String.self, forKey: .nodeName)
         self.task = try c.decode(String.self, forKey: .task)
+        self.taskId = try c.decodeIfPresent(String.self, forKey: .taskId)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -5949,6 +5960,7 @@ public struct SpawnInvokeParams: Codable, Equatable, Hashable, Sendable {
         try c.encode(self.nodeId, forKey: .nodeId)
         try c.encode(self.nodeName, forKey: .nodeName)
         try c.encode(self.task, forKey: .task)
+        try c.encodeIfPresent(self.taskId, forKey: .taskId)
     }
 }
 

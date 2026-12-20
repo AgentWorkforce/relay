@@ -398,6 +398,8 @@ fn it_owns_codex_threads_only() {
     assert!(!codex.owns(&Target::new(SessionKind::ClaudeTerminal, THREAD)));
     // A thread recorded on the intent is found as it is.
     let intent = Intent {
+        orchestrator: None,
+        task_id: None,
         invocation_id: "inv_w1".into(),
         gate_launch: false,
         name: "w1".into(),
