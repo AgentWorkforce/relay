@@ -2487,6 +2487,7 @@ mod tests {
     mod automatic_admission;
     mod codex_homes;
     mod pi_caller;
+    mod retired_threads;
 
     mod spawned_delivery;
     use super::*;

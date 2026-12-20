@@ -99,6 +99,7 @@ impl Store {
             ],
             retired_native_reads.as_ref(),
         );
+        let retired_codex_threads = Store::merged_retired_threads([base, ours, theirs]);
         if ours == base && preserves_journals(theirs) {
             let mut result = theirs.clone();
             result.ingress_records = ingress_records;
@@ -106,6 +107,7 @@ impl Store {
             result.retired_owner_inputs = retired_owner_inputs;
             result.native_reads = native_reads;
             result.retired_native_reads = retired_native_reads;
+            result.retired_codex_threads = retired_codex_threads;
             result.archived_session_keys = Store::merged_archive_keys(ours, theirs);
             result.spawn_recent_folders = spawn::merge_recent_folders(base, ours, theirs);
             preserve_spawn_origins(&mut result, &[ours, base]);
@@ -114,6 +116,7 @@ impl Store {
             result.retire_displaced_native_reads(ours, &[base, ours, theirs]);
             result.preserve_owner_input_generations(&[base, ours, theirs]);
             result.retire_displaced_owner_inputs(&[base, ours, theirs]);
+            result.enforce_retired_threads();
             return result;
         }
         if theirs == base && preserves_journals(ours) {
@@ -123,6 +126,7 @@ impl Store {
             result.retired_owner_inputs = retired_owner_inputs;
             result.native_reads = native_reads;
             result.retired_native_reads = retired_native_reads;
+            result.retired_codex_threads = retired_codex_threads;
             result.archived_session_keys = Store::merged_archive_keys(ours, theirs);
             result.spawn_recent_folders = spawn::merge_recent_folders(base, ours, theirs);
             preserve_spawn_origins(&mut result, &[theirs, base]);
@@ -131,6 +135,7 @@ impl Store {
             result.retire_displaced_native_reads(ours, &[base, ours, theirs]);
             result.preserve_owner_input_generations(&[base, ours, theirs]);
             result.retire_displaced_owner_inputs(&[base, ours, theirs]);
+            result.enforce_retired_threads();
             return result;
         }
         let (registrations, tokens) =
@@ -143,6 +148,7 @@ impl Store {
             retired_owner_inputs,
             native_reads,
             retired_native_reads,
+            retired_codex_threads,
             agent_owners: merge_maps(&base.agent_owners, &ours.agent_owners, &theirs.agent_owners),
             agent_repositories: merge_maps(
                 &base.agent_repositories,
@@ -456,6 +462,7 @@ impl Store {
         result.retire_displaced_native_reads(ours, &[base, ours, theirs]);
         result.preserve_owner_input_generations(&[base, ours, theirs]);
         result.retire_displaced_owner_inputs(&[base, ours, theirs]);
+        result.enforce_retired_threads();
         result
     }
 
