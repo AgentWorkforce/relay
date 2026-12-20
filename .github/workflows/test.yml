@@ -12,9 +12,11 @@ permissions:
   contents: read
   pull-requests: read
 
+# Pull requests cancel superseded runs. Each push to main keeps its own run,
+# so a quick later merge never cancels an earlier revision's Node checks.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
   AGENT_RELAY_TELEMETRY_DISABLED: 1
