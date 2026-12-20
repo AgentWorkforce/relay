@@ -920,12 +920,21 @@ export function registerFleetCommands(
               onProgress: (progress) => {
                 const elapsedSeconds = Math.floor(progress.waitedMs / 1_000);
                 if (progress.wait) {
-                  const ownerState = progress.wait.ownerStatus ?? 'unknown';
+                  const details = [
+                    ...(progress.wait.ownerStatus ? [progress.wait.ownerStatus] : []),
+                    ...(progress.wait.ownerUpdatedAt
+                      ? [`owner updated ${progress.wait.ownerUpdatedAt}`]
+                      : []),
+                    `lease expires ${progress.wait.leaseExpiresAt}`,
+                    `${elapsedSeconds}s elapsed`,
+                  ];
                   deps.warn(
-                    `Materializing ${repository} into Relayfile: waiting on output lock held by clone job ${progress.wait.ownerJobId} (${ownerState}; owner updated ${progress.wait.ownerUpdatedAt ?? 'unknown'}; lease expires ${progress.wait.leaseExpiresAt}; ${elapsedSeconds}s elapsed).`
+                    `Materializing ${repository} into Relayfile: waiting on output lock held by clone job ${progress.wait.ownerJobId} (${details.join('; ')}).`
                   );
                   return;
                 }
+                // The first poll of an unblocked clone is routine; report only waits that last.
+                if (elapsedSeconds === 0) return;
                 deps.warn(
                   `Materializing ${repository} into Relayfile (${progress.status}; ${elapsedSeconds}s elapsed).`
                 );

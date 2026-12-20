@@ -1371,6 +1371,20 @@ describe('fleet command support', () => {
     const warnings: string[] = [];
     const materializeCloudRelayfileRepository = vi.fn(async (_input, options) => {
       events.push('materialize');
+      // The first poll of an unblocked clone is routine and is not printed.
+      options?.onProgress?.({ status: 'queued', waitedMs: 400 });
+      options?.onProgress?.({
+        status: 'queued',
+        waitedMs: 5_000,
+        wait: {
+          reason: 'waiting_on_output_lock',
+          ownerJobId: 'unknown-owner-job',
+          ownerStatus: null,
+          ownerStartedAt: null,
+          ownerUpdatedAt: null,
+          leaseExpiresAt: '2026-10-02T10:16:00.000Z',
+        },
+      });
       options?.onProgress?.({
         status: 'queued',
         waitedMs: 65_000,
@@ -1383,6 +1397,7 @@ describe('fleet command support', () => {
           leaseExpiresAt: '2026-10-02T10:16:00.000Z',
         },
       });
+      options?.onProgress?.({ status: 'running', waitedMs: 95_000 });
       return {
         cloudWorkspaceId: 'cloud-workspace',
         repository: 'AgentWorkforce/cloud',
@@ -1500,7 +1515,9 @@ describe('fleet command support', () => {
     // The generated identity is printed before Cloud work so an interrupted
     // run can be resumed with --sandbox-id instead of creating a second sandbox.
     expect(warnings).toEqual([
+      'Materializing AgentWorkforce/cloud into Relayfile: waiting on output lock held by clone job unknown-owner-job (lease expires 2026-10-02T10:16:00.000Z; 5s elapsed).',
       'Materializing AgentWorkforce/cloud into Relayfile: waiting on output lock held by clone job older-clone-job (running; owner updated 2026-10-02T10:01:00.000Z; lease expires 2026-10-02T10:16:00.000Z; 65s elapsed).',
+      'Materializing AgentWorkforce/cloud into Relayfile (running; 95s elapsed).',
       `Cloud sandbox identity: ${String(ensureInput.sandboxId)}. If this command is interrupted, re-run it with --sandbox-id ${String(ensureInput.sandboxId)} to resume the same sandbox instead of creating another.`,
       'Cloud sandbox preparation: relayfile_mount_bootstrap (pending, generation 2).',
     ]);

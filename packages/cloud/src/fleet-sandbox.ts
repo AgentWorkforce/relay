@@ -85,8 +85,11 @@ export type CloudRelayfileRepositoryProgress = {
 
 export type CloudRelayfileRepositoryMaterializeOptions = CloudFleetSandboxRequestOptions & {
   pollIntervalMs?: number;
-  /** Receives bounded, credential-free status while the Cloud clone remains non-terminal. */
-  onProgress?: (progress: CloudRelayfileRepositoryProgress) => void;
+  /**
+   * Receives bounded, credential-free status while the Cloud clone remains non-terminal.
+   * Advisory only: a thrown error or a rejected returned promise is ignored and polling continues.
+   */
+  onProgress?: (progress: CloudRelayfileRepositoryProgress) => void | PromiseLike<void>;
 };
 
 export type CloudFleetSandboxProviderId =
@@ -638,6 +641,14 @@ function readCloudRelayfileRepositoryWait(
     ownerUpdatedAt,
     leaseExpiresAt,
   };
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    (typeof value === 'object' || typeof value === 'function') &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === 'function'
+  );
 }
 
 function waitForDelay(ms: number, signal: AbortSignal): Promise<void> {
@@ -1260,7 +1271,12 @@ export async function materializeCloudRelayfileRepository(
       if (waitKey !== undefined) lastReportedWaitKey = waitKey;
       lastProgressAt = now;
       try {
-        options.onProgress(progress);
+        const observed: unknown = options.onProgress(progress);
+        if (isThenable(observed)) {
+          observed.then(undefined, () => {
+            // Progress is advisory; a rejected async observer must not surface as an unhandled rejection.
+          });
+        }
       } catch {
         // Progress is advisory; an observer must not abort a healthy materialization.
       }

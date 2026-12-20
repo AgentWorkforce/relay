@@ -614,6 +614,64 @@ describe('Cloud fleet sandbox client', () => {
         { status: 'running', waitedMs: 25_000, ownerJobId: 'newer-clone-job' },
       ]);
     });
+
+    it('ignores a rejected async progress observer without an unhandled rejection', async () => {
+      const unhandled = vi.fn();
+      process.on('unhandledRejection', unhandled);
+      try {
+        queueMaterialization([
+          { status: 'queued', wait: lockWait('older-clone-job') },
+          { status: 'running', wait: lockWait('older-clone-job') },
+        ]);
+        // A plain function: vi.fn would attach its own handlers to the returned promise.
+        let observed = 0;
+        const onProgress = async (): Promise<void> => {
+          observed += 1;
+          throw new Error('async progress observer failed');
+        };
+        const result = materializeCloudRelayfileRepository(
+          { workspaceId: 'rw_abc', repository: 'AgentWorkforce/cloud', revision },
+          { pollIntervalMs: POLL_MS, onProgress }
+        );
+
+        await vi.advanceTimersByTimeAsync(2 * POLL_MS);
+        await expect(result).resolves.toMatchObject({ revision });
+        // Node reports unhandled rejections after the microtask queue drains.
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(observed).toBe(2);
+        expect(unhandled).not.toHaveBeenCalled();
+      } finally {
+        process.off('unhandledRejection', unhandled);
+      }
+    });
+
+    it.each([
+      { field: 'ownerJobId', label: 'an ANSI escape', value: 'job\u001b[31mred' },
+      { field: 'ownerJobId', label: 'a newline', value: 'job\nForged: clone completed' },
+      { field: 'ownerJobId', label: 'a carriage return', value: 'job\rForged' },
+      { field: 'ownerJobId', label: 'separators', value: 'job; lease expires never' },
+      { field: 'ownerJobId', label: 'an overlong value', value: 'a'.repeat(129) },
+      { field: 'ownerStatus', label: 'an unknown status', value: 'stalled' },
+      { field: 'ownerStatus', label: 'an ANSI escape', value: '\u001b[2Jrunning' },
+      { field: 'ownerStatus', label: 'a newline', value: 'running\nForged: clone completed' },
+      { field: 'ownerStatus', label: 'a non-string', value: 7 },
+      { field: 'ownerUpdatedAt', label: 'a newline', value: '2026-10-02T10:01:00.000Z\nForged' },
+      {
+        field: 'leaseExpiresAt',
+        label: 'an overlong value',
+        value: `2026-10-02T10:16:00.000Z${' '.repeat(64)}`,
+      },
+    ])('drops wait metadata whose $field contains $label', async ({ field, value }) => {
+      queueMaterialization([{ status: 'queued', wait: { ...lockWait('older-clone-job'), [field]: value } }]);
+      const { onProgress, result } = startMaterialization();
+
+      await vi.advanceTimersByTimeAsync(POLL_MS);
+      await expect(result).resolves.toMatchObject({ revision });
+      // Only the generic status reaches the observer, so none of the Cloud text can be printed.
+      expect(onProgress.mock.calls).toEqual([[{ status: 'queued', waitedMs: 0 }]]);
+      const delivered = JSON.stringify(onProgress.mock.calls);
+      expect(delivered).not.toMatch(/\\u001b|\\n|\\r|Forged|stalled/);
+    });
   });
 
   it('rejects a completed clone that did not produce the requested live Relayfile revision', async () => {
