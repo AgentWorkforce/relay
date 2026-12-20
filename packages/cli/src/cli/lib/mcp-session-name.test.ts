@@ -14,6 +14,11 @@ describe('clientLabel', () => {
     ['cursor-vscode', 'cursor'],
     ['gemini-cli-mcp-client', 'gemini'],
     ['Visual Studio Code', 'vscode'],
+    ['command-code-mcp-client', 'command-code'],
+    ['Command Code', 'command-code'],
+    ['cmdc', 'command-code'],
+    ['zcode', 'zcode'],
+    ['dsh-mcp-client', 'deepseek'],
   ])('%s -> %s', (clientName, label) => {
     expect(clientLabel(clientName)).toBe(label);
   });
@@ -29,6 +34,8 @@ describe('clientLabel', () => {
 
   it('keeps an unknown client name, trimmed of client suffixes', () => {
     expect(clientLabel('zed-mcp-client')).toBe('zed');
+    expect(clientLabel('dshell')).toBe('dshell');
+    expect(clientLabel('cmdline-tool')).toBe('cmdline-tool');
     expect(clientLabel('My Editor')).toBe('my-editor');
   });
 

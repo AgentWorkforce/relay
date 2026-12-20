@@ -1023,7 +1023,7 @@ describe('relay init guided flow', () => {
     expect(script.shown.join('\n')).not.toContain('not trusted yet');
     // Detected tools are pre-checked; every supported tool is offered.
     expect(script.shown).toContain(
-      'options Claude Code*,Codex,OpenCode,Grok CLI,Pi*,Devin (local CLI),Cursor (editor and CLI)'
+      'options Claude Code*,Codex,OpenCode,Grok CLI,Pi*,Devin (local CLI),Cursor (editor and CLI),Command Code,ZCode Desktop,DeepSeek Harness'
     );
     expect(createWorkspace).not.toHaveBeenCalled();
     expect(boundOrigin('rk_live_corp')).toBe('https://relay.corp.test');
@@ -2294,6 +2294,39 @@ describe('relay init message injection', () => {
     expect(output).toMatch(/Grok CLI\s+not injected: Grok is not installed\./);
     expect(fs.readFileSync(path.join(project, '.grok', 'config.toml'), 'utf8')).toContain('agent-relay');
     expect(fs.existsSync(path.join(project, '.mcp.json'))).toBe(false);
+  });
+
+  it('gives tools the core has no route into the MCP server, in their user config', async () => {
+    installedRelayNode();
+    const core = fakeCore();
+    const { run, logs } = setup(core.deps);
+    await run('--tools', 'codex,command-code,zcode,deepseek');
+
+    expect(core.sets()).toEqual([{ codex_stop_hook: true }, { auto_activate: true }]);
+    const output = logs.join('\n');
+    expect(output).toMatch(/Codex\s+injected through/);
+    expect(fs.existsSync(path.join(project, '.codex', 'config.toml'))).toBe(false);
+    expect(fs.readFileSync(path.join(toolHome, '.commandcode', 'mcp.json'), 'utf8')).toContain('agent-relay');
+    expect(fs.readFileSync(path.join(toolHome, '.zcode', 'cli', 'config.json'), 'utf8')).toContain(
+      'agent-relay'
+    );
+    expect(fs.readFileSync(path.join(toolHome, '.dsh', 'cordis.patch.yml'), 'utf8')).toContain(
+      'serverName: agent-relay'
+    );
+    expect(output).toContain('checks the Relay inbox itself');
+  });
+
+  it('starts no core when every chosen tool is MCP-only', async () => {
+    installedRelayNode();
+    const core = fakeCore();
+    const { run } = setup(core.deps);
+    await run('--tools', 'zcode');
+
+    expect(core.deps.startCore).not.toHaveBeenCalled();
+    expect(core.sets()).toEqual([]);
+    expect(fs.readFileSync(path.join(toolHome, '.zcode', 'cli', 'config.json'), 'utf8')).toContain(
+      'agent-relay'
+    );
   });
 
   it('installs the Pi extension only for Pi, records it, and removes it on --uninstall', async () => {

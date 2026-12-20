@@ -18,11 +18,11 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
-  TOOL_IDS,
+  INJECTABLE_TOOL_IDS,
   findToolTarget,
   writeKeepingMode,
+  type InjectableToolId,
   type ToolContext,
-  type ToolId,
 } from './agent-tools-mcp.js';
 
 /** The skill's name in AgentWorkforce/skills. */
@@ -35,7 +35,7 @@ export const RELAY_SKILL_SOURCE = `https://github.com/AgentWorkforce/skills#${RE
 export const SKILLS_CLI_PACKAGE = 'skills@1.7.4';
 
 /** The `skills` CLI's agent name for each tool init sets up. */
-const SKILLS_AGENT: Record<ToolId, string> = {
+const SKILLS_AGENT: Record<InjectableToolId, string> = {
   claude: 'claude-code',
   codex: 'codex',
   opencode: 'opencode',
@@ -124,7 +124,7 @@ export const defaultRunSkillsCli: RunSkillsCli = (args, { env, cwd }) => {
  * @param ctx - Home and environment the tool resolves against
  * @returns The tool's global skills folder
  */
-export function skillsDirFor(id: ToolId, ctx: ToolContext): string {
+export function skillsDirFor(id: InjectableToolId, ctx: ToolContext): string {
   const env = ctx.env;
   switch (id) {
     case 'claude':
@@ -142,7 +142,7 @@ export function skillsDirFor(id: ToolId, ctx: ToolContext): string {
 }
 
 /** The skill's own folder for `id`. */
-function skillDir(id: ToolId, ctx: ToolContext): string {
+function skillDir(id: InjectableToolId, ctx: ToolContext): string {
   return path.join(skillsDirFor(id, ctx), RELAY_SKILL_NAME);
 }
 
@@ -318,7 +318,7 @@ export function applySkillChange(
  * @returns The line to print and the record to keep
  */
 export function installRelaySkill(
-  tools: ToolId[],
+  tools: InjectableToolId[],
   ctx: ToolContext,
   recorded: RelaySkillRecord | undefined,
   run: RunSkillsCli
@@ -371,12 +371,12 @@ function mergeLocks(recorded: SkillLockRecord[], written: SkillLockRecord | unde
 }
 
 function install(
-  tools: ToolId[],
+  tools: InjectableToolId[],
   ctx: ToolContext,
   recorded: RelaySkillRecord | undefined,
   run: RunSkillsCli
 ): SkillInstallResult {
-  const byPath = new Map<string, ToolId[]>();
+  const byPath = new Map<string, InjectableToolId[]>();
   for (const id of tools) byPath.set(skillDir(id, ctx), [...(byPath.get(skillDir(id, ctx)) ?? []), id]);
   const { before, kept } = plan([...byPath.keys()], recorded);
   const targets = [...before.keys()];
@@ -516,7 +516,7 @@ export function uninstallRelaySkill(
   ctx: ToolContext
 ): SkillUninstallResult | undefined {
   if (!recorded) return undefined;
-  const allowed = new Set(TOOL_IDS.map((id) => skillDir(id, ctx)));
+  const allowed = new Set(INJECTABLE_TOOL_IDS.map((id) => skillDir(id, ctx)));
   const lock = lockFile(ctx);
   const removed: string[] = [];
   const changed: string[] = [];
@@ -609,7 +609,7 @@ function restoreLock(record: SkillLockRecord): boolean {
   }
 }
 
-function toolLabel(id: ToolId): string {
+function toolLabel(id: InjectableToolId): string {
   return findToolTarget(id)?.label ?? id;
 }
 

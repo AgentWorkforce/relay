@@ -21,6 +21,9 @@ const KNOWN_CLIENTS: ReadonlyArray<[RegExp, string]> = [
   [/^(?:visual-studio-code|vscode)/, 'vscode'],
   [/^windsurf/, 'windsurf'],
   [/^(?:droid|factory)/, 'droid'],
+  [/^(?:command-?code|cmdc?(?:$|-))/, 'command-code'], // Command Code's CLI is `cmd` (`cmdc` on Windows)
+  [/^zcode/, 'zcode'],
+  [/^dsh(?:$|-)/, 'deepseek'], // DeepSeek Harness: dsh-mcp-client
 ];
 
 /** Client names that say which MCP library connected, not which tool. */

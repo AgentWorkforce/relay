@@ -20,7 +20,7 @@ import path from 'node:path';
 
 import { tryConnectCore, type CoreClient } from '@agent-relay/core-bridge';
 
-import type { ToolId } from './agent-tools-mcp.js';
+import { isInjectableTool, type InjectableToolId, type ToolId } from './agent-tools-mcp.js';
 import type { ClaudeFileState, OpenCodeState, PiState } from './init-leftovers.js';
 import type { EnginePlatform } from './relaycast-engine-install.js';
 import { relaySkillRecordOf, type RelaySkillRecord } from './relay-skill.js';
@@ -157,7 +157,7 @@ const setting = (key: string, read = key): CoreSetting => ({ write: key, read })
 export const AUTO_ACTIVATE = setting('auto_activate');
 
 /** How the core injects into each tool, and the settings that turn it on. */
-export const CORE_DELIVERY: Record<ToolId, { settings: CoreSetting[]; route: string }> = {
+export const CORE_DELIVERY: Record<InjectableToolId, { settings: CoreSetting[]; route: string }> = {
   claude: {
     // `direct_delivery_default` sets crossSessionInbound to accept only when
     // the person has not chosen a value themselves.
@@ -224,10 +224,10 @@ type SettingsValues = Record<string, unknown>;
 /**
  * The read keys of a tool's core settings.
  * @param id - The agent tool
- * @returns e.g. `['direct_delivery', 'claude_session_hook']` for Claude Code
+ * @returns e.g. `['direct_delivery', 'claude_session_hook']` for Claude Code; none for an MCP-only tool
  */
 export function deliveryKeys(id: ToolId): string[] {
-  return CORE_DELIVERY[id].settings.map((s) => s.read);
+  return isInjectableTool(id) ? CORE_DELIVERY[id].settings.map((s) => s.read) : [];
 }
 
 /**
@@ -248,7 +248,7 @@ export function deliveryKeys(id: ToolId): string[] {
  */
 export async function enableDelivery(
   client: CoreClient,
-  tools: ToolId[],
+  tools: InjectableToolId[],
   owned: string[] = []
 ): Promise<DeliveryOutcome> {
   let values = await client.call<SettingsValues>('settings.get');

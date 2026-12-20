@@ -28,9 +28,29 @@ import path from 'node:path';
 import { isBundledBunEntrypointPath } from './agent-relay-mcp-command.js';
 import { describeError } from './describe-error.js';
 
+/** The agent tools the Agent Relay core can inject messages into. */
+export const INJECTABLE_TOOL_IDS = ['claude', 'codex', 'opencode', 'grok', 'pi', 'devin', 'cursor'] as const;
+export type InjectableToolId = (typeof INJECTABLE_TOOL_IDS)[number];
+
+/**
+ * Agent tools that get only the Relay MCP server: the core has no route into
+ * their sessions, so their agents check the Relay inbox themselves.
+ */
+export const MCP_ONLY_TOOL_IDS = ['command-code', 'zcode', 'deepseek'] as const;
+export type McpOnlyToolId = (typeof MCP_ONLY_TOOL_IDS)[number];
+
 /** The agent tools `relay init` can connect. */
-export const TOOL_IDS = ['claude', 'codex', 'opencode', 'grok', 'pi', 'devin', 'cursor'] as const;
+export const TOOL_IDS = [...INJECTABLE_TOOL_IDS, ...MCP_ONLY_TOOL_IDS] as const;
 export type ToolId = (typeof TOOL_IDS)[number];
+
+/**
+ * Whether the core can inject messages into a tool's sessions.
+ * @param id - The agent tool
+ * @returns True for tools with a core delivery route
+ */
+export function isInjectableTool(id: ToolId): id is InjectableToolId {
+  return (INJECTABLE_TOOL_IDS as readonly string[]).includes(id);
+}
 
 /** Where an entry is installed: this project, or the user's global config. */
 export type InstallScope = 'project' | 'global';
@@ -70,7 +90,16 @@ export function defaultToolContext(projectRoot: string): ToolContext {
   return { projectRoot, home: os.homedir(), env: process.env };
 }
 
-type ConfigFormat = { kind: 'json'; container: 'mcpServers' | 'mcp' } | { kind: 'toml' };
+/**
+ * How a config file holds MCP servers. A JSON `container` is a dotted path to
+ * the server map (`mcp.servers` is `{"mcp": {"servers": {…}}}`). A
+ * `yaml-patch` file is DeepSeek Harness's list of plugin patches, where our
+ * server is one block relay init marks as its own.
+ */
+type ConfigFormat =
+  | { kind: 'json'; container: 'mcpServers' | 'mcp' | 'mcp.servers' }
+  | { kind: 'toml' }
+  | { kind: 'yaml-patch' };
 
 /** How one agent tool takes an MCP server. */
 export interface ToolTarget {
@@ -79,7 +108,21 @@ export interface ToolTarget {
   /** Executable name looked up on PATH. */
   binary: string;
   format: ConfigFormat;
+  /** The format of `file` when the tool reads more than one kind of file. Defaults to `format`. */
+  formatAt?(file: string, ctx: ToolContext): ConfigFormat;
+  /**
+   * Set when the tool has no project config relay init writes: both scopes
+   * then use the user's own config, and removing the project scope leaves it.
+   */
+  globalOnly?: boolean;
+  /** False when the executable name is too common to show the tool is installed. Defaults to true. */
+  detectByBinary?: boolean;
   configPath(scope: InstallScope, ctx: ToolContext): string;
+  /**
+   * Other files our entry may be in from an earlier run, when the tool reads
+   * one of several files: install moves it out of them, uninstall removes it.
+   */
+  otherPaths?(scope: InstallScope, ctx: ToolContext): string[];
   /** Directories whose presence means the tool has been used on this machine. */
   detectPaths(ctx: ToolContext): string[];
   /** The tool's config entry for our server. */
@@ -103,6 +146,49 @@ function codexHome(ctx: ToolContext): string {
 function piAgentDir(ctx: ToolContext): string {
   const configured = ctx.env.PI_CODING_AGENT_DIR;
   return configured && path.isAbsolute(configured) ? configured : path.join(ctx.home, '.pi', 'agent');
+}
+
+function deepSeekHome(ctx: ToolContext): string {
+  // DeepSeek Harness treats a blank DSH_HOME as unset.
+  const configured = ctx.env.DSH_HOME?.trim();
+  return configured && path.isAbsolute(configured) ? configured : path.join(ctx.home, '.dsh');
+}
+
+/** ZCode Desktop's own user config, which holds servers under `mcp.servers`. */
+function zcodeNativeConfig(ctx: ToolContext): string {
+  return path.join(ctx.home, '.zcode', 'cli', 'config.json');
+}
+
+/** The shared `.agents` MCP file ZCode Desktop reads while its own config has no servers. */
+function zcodeSharedConfig(ctx: ToolContext): string {
+  return path.join(ctx.home, '.agents', 'mcp.json');
+}
+
+/** Server names in a JSON config, ignoring a file that is missing or not plain JSON. */
+function jsonServerNames(file: string, container: string): string[] {
+  try {
+    const text = readText(file);
+    if (text === undefined) return [];
+    const servers = jsonServers(file, parseJsonObject(file, text), container, false);
+    return servers ? Object.keys(servers) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The file ZCode Desktop reads our server from. It reads its own config while
+ * that names any server, else `~/.agents/mcp.json`; so a server of ours added
+ * to its own config would hide every server in the shared file. Ours goes in
+ * its own config unless that has no other server and the shared file has some.
+ */
+function zcodeConfigPath(ctx: ToolContext): string {
+  const own = jsonServerNames(zcodeNativeConfig(ctx), 'mcp.servers').filter(
+    (name) => name !== MCP_SERVER_NAME
+  );
+  if (own.length > 0) return zcodeNativeConfig(ctx);
+  const shared = jsonServerNames(zcodeSharedConfig(ctx), 'mcpServers');
+  return shared.length > 0 ? zcodeSharedConfig(ctx) : zcodeNativeConfig(ctx);
 }
 
 function envFlags(flag: string, env: Record<string, string>): string[] {
@@ -274,6 +360,54 @@ export const TOOL_TARGETS: readonly ToolTarget[] = [
         : path.join(ctx.home, '.cursor', 'mcp.json'),
     detectPaths: (ctx) => [path.join(ctx.home, '.cursor')],
     entry: (launch, env) => stdioEntry(launch, env),
+  },
+  {
+    id: 'command-code',
+    label: 'Command Code',
+    // Its CLI is `cmd`, and `cmdc` on Windows, where `cmd` is the shell.
+    binary: process.platform === 'win32' ? 'cmdc' : 'cmd',
+    format: { kind: 'json', container: 'mcpServers' },
+    // Command Code's project servers live in .mcp.json, the file Claude Code
+    // uses for its own, so relay init writes only the user config.
+    globalOnly: true,
+    configPath: (_scope, ctx) => path.join(ctx.home, '.commandcode', 'mcp.json'),
+    detectPaths: (ctx) => [path.join(ctx.home, '.commandcode')],
+    entry: (launch, env) => ({ transport: 'stdio', ...stdioEntry(launch, env) }),
+    note: () => 'Start a new Command Code session to load Relay; its agent checks the Relay inbox itself.',
+  },
+  {
+    id: 'zcode',
+    label: 'ZCode Desktop',
+    binary: 'zcode',
+    format: { kind: 'json', container: 'mcp.servers' },
+    formatAt: (file, ctx) =>
+      file === zcodeSharedConfig(ctx)
+        ? { kind: 'json', container: 'mcpServers' }
+        : { kind: 'json', container: 'mcp.servers' },
+    globalOnly: true,
+    configPath: (_scope, ctx) => zcodeConfigPath(ctx),
+    otherPaths: (_scope, ctx) =>
+      [zcodeNativeConfig(ctx), zcodeSharedConfig(ctx)].filter((file) => file !== zcodeConfigPath(ctx)),
+    detectPaths: (ctx) => [path.join(ctx.home, '.zcode')],
+    entry: (launch, env) => ({ type: 'stdio', ...stdioEntry(launch, env) }),
+    note: () =>
+      'Reload MCP in ZCode Desktop (or start a new session) to load Relay; its agent checks the Relay inbox itself.',
+  },
+  {
+    id: 'deepseek',
+    label: 'DeepSeek Harness',
+    binary: 'dsh',
+    // `dsh` is also the name of the distributed shell some systems ship.
+    detectByBinary: false,
+    format: { kind: 'yaml-patch' },
+    // DeepSeek Harness applies $DSH_HOME/cordis.patch.yml on top of every
+    // profile, including ones made later.
+    globalOnly: true,
+    configPath: (_scope, ctx) => path.join(deepSeekHome(ctx), 'cordis.patch.yml'),
+    detectPaths: (ctx) => [deepSeekHome(ctx)],
+    entry: stdioEntry,
+    note: () =>
+      'Start a new DeepSeek Harness session to load Relay; its agent checks the Relay inbox itself.',
   },
 ];
 
@@ -539,7 +673,7 @@ export interface DetectedTool {
 export function detectTools(ctx: ToolContext): DetectedTool[] {
   const found: DetectedTool[] = [];
   for (const target of TOOL_TARGETS) {
-    const binaryPath = findOnPath(target.binary, ctx.env);
+    const binaryPath = target.detectByBinary === false ? undefined : findOnPath(target.binary, ctx.env);
     const configDir = target.detectPaths(ctx).find((dir) => {
       try {
         return fs.statSync(dir).isDirectory();
@@ -852,17 +986,24 @@ function jsonServers(
   container: string,
   create: boolean
 ): Record<string, unknown> | undefined {
-  const servers = doc[container];
-  if (servers === undefined) {
-    if (!create) return undefined;
-    const fresh: Record<string, unknown> = {};
-    doc[container] = fresh;
-    return fresh;
+  let current = doc;
+  const keys = container.split('.');
+  for (const [index, key] of keys.entries()) {
+    const shown = keys.slice(0, index + 1).join('.');
+    const next = current[key];
+    if (next === undefined) {
+      if (!create) return undefined;
+      const fresh: Record<string, unknown> = {};
+      current[key] = fresh;
+      current = fresh;
+      continue;
+    }
+    if (!next || typeof next !== 'object' || Array.isArray(next)) {
+      throw new Error(`${file}: "${shown}" is not an object; it was left unchanged.`);
+    }
+    current = next as Record<string, unknown>;
   }
-  if (!servers || typeof servers !== 'object' || Array.isArray(servers)) {
-    throw new Error(`${file}: "${container}" is not an object; it was left unchanged.`);
-  }
-  return servers as Record<string, unknown>;
+  return current;
 }
 
 function jsonEntry(target: ToolTarget, raw: unknown): ExistingEntry | undefined {
@@ -1025,14 +1166,168 @@ function tomlWithout(text: string): string {
   return result ? `${result}\n` : '';
 }
 
+// --- YAML patch (DeepSeek Harness) ------------------------------------------
+//
+// $DSH_HOME/cordis.patch.yml is a top-level YAML list of patch entries. Our
+// server is one `insert` entry for DeepSeek Harness's MCP client plugin,
+// written between two marker comments; every other line is kept byte for
+// byte. Only a block between our markers is ever rewritten or removed.
+
+const YAML_BEGIN = `# >>> ${MCP_SERVER_NAME} (relay init) >>>`;
+const YAML_END = `# <<< ${MCP_SERVER_NAME} (relay init) <<<`;
+const DSH_MCP_PLUGIN = '@deepseek-ai/dsh-mcp-client';
+
+/** A YAML single-quoted scalar. */
+function yamlString(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+function yamlUnquote(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
+    return trimmed.slice(1, -1).replace(/''/g, "'");
+  }
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    try {
+      return JSON.parse(trimmed) as string;
+    } catch {
+      return trimmed.slice(1, -1);
+    }
+  }
+  return trimmed;
+}
+
+function renderYamlPatch(entry: Record<string, unknown>, eol: string): string {
+  const env = (entry.env ?? {}) as Record<string, string>;
+  const args = (entry.args ?? []) as string[];
+  const lines = [
+    YAML_BEGIN,
+    '- insert:',
+    `    - id: mcp-${MCP_SERVER_NAME}`,
+    `      name: ${yamlString(DSH_MCP_PLUGIN)}`,
+    '      config:',
+    `        serverName: ${MCP_SERVER_NAME}`,
+    '        transport: stdio',
+    `        command: ${yamlString(String(entry.command ?? ''))}`,
+    ...(args.length > 0 ? ['        args:', ...args.map((arg) => `          - ${yamlString(arg)}`)] : []),
+    ...(Object.keys(env).length > 0
+      ? [
+          '        env:',
+          ...Object.entries(env).map(([key, value]) => `          ${key}: ${yamlString(value)}`),
+        ]
+      : []),
+    YAML_END,
+  ];
+  return `${lines.join(eol)}${eol}`;
+}
+
+/** Where our marked block is: from its first line to past its end marker's line break. */
+function yamlBlock(text: string): { start: number; end: number } | undefined {
+  const start = text.indexOf(YAML_BEGIN);
+  if (start === -1) return undefined;
+  const endMarker = text.indexOf(YAML_END, start);
+  if (endMarker === -1) return undefined;
+  let end = endMarker + YAML_END.length;
+  if (text.startsWith('\r\n', end)) end += 2;
+  else if (text.startsWith('\n', end)) end += 1;
+  return { start, end };
+}
+
+/** The lines of a patch file that are neither blank nor comments. */
+function yamlEntries(text: string): string[] {
+  return text.split(/\r?\n/).filter((line) => line.trim() !== '' && !line.trimStart().startsWith('#'));
+}
+
+/** Whether a line outside our block names an MCP server `agent-relay`. */
+function yamlHasForeignServer(text: string): boolean {
+  return yamlEntries(text).some((line) => {
+    const match = /^\s*(?:-\s+)?serverName:\s*(.*?)\s*(?:\s#.*)?$/.exec(line);
+    return Boolean(match && yamlUnquote(match[1]) === MCP_SERVER_NAME);
+  });
+}
+
+function yamlPatchEntry(text: string): ExistingEntry | undefined {
+  const block = yamlBlock(text);
+  if (!block) {
+    if (!yamlHasForeignServer(text)) return undefined;
+    // The person's own entry: its command only says whether it is a temporary package launch.
+    const command = yamlEntries(text)
+      .map((line) => /^\s*command:\s*(.*)$/.exec(line))
+      .find(Boolean);
+    return { managed: false, command: command ? yamlUnquote(command[1]) : undefined };
+  }
+  const entry: ExistingEntry = { managed: false, args: [], env: {} };
+  let section: 'args' | 'env' | undefined;
+  for (const line of text.slice(block.start, block.end).split(/\r?\n/)) {
+    const field = /^ {8}(\w+):\s*(.*)$/.exec(line);
+    if (field) {
+      section = field[1] === 'args' || field[1] === 'env' ? field[1] : undefined;
+      if (field[1] === 'command') entry.command = yamlUnquote(field[2]);
+      continue;
+    }
+    const arg = /^ {10}-\s+(.*)$/.exec(line);
+    if (section === 'args' && arg) entry.args!.push(yamlUnquote(arg[1]));
+    const env = /^ {10}([A-Za-z0-9_]+):\s*(.*)$/.exec(line);
+    if (section === 'env' && env) entry.env![env[1]] = yamlUnquote(env[2]);
+  }
+  entry.managed = entry.env?.[MANAGED_ENV_KEY] === MANAGED_ENV_VALUE;
+  return entry;
+}
+
+/** The file with our block in place of the one it has, or appended to its list. */
+function yamlPatchWith(file: string, text: string, entry: Record<string, unknown>): string {
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const rendered = renderYamlPatch(entry, eol);
+  const block = yamlBlock(text);
+  if (block) return `${text.slice(0, block.start)}${rendered}${text.slice(block.end)}`;
+  const entries = yamlEntries(text);
+  if (entries.length === 0) {
+    return `${text}${text === '' || text.endsWith('\n') ? '' : eol}${rendered}`;
+  }
+  if (entries.length === 1 && entries[0].trim() === '[]') {
+    // An empty list becomes a list holding our entry.
+    const rest = text
+      .split(/\r?\n/)
+      .filter((line) => line.trim() !== '[]')
+      .join(eol)
+      .replace(/(\r?\n)+$/, '');
+    return rest.trim() === '' ? rendered : `${rest}${eol}${eol}${rendered}`;
+  }
+  if (!entries[0].startsWith('- ')) {
+    throw new Error(
+      `${file} is not a top-level list of patch entries; it was left unchanged. ` +
+        `Add the ${MCP_SERVER_NAME} MCP server by hand.`
+    );
+  }
+  return `${text}${text.endsWith('\n') ? eol : `${eol}${eol}`}${rendered}`;
+}
+
+/** The file without our block. A list left with no entries becomes `[]`, which DeepSeek Harness accepts. */
+function yamlPatchWithout(text: string): string {
+  const block = yamlBlock(text);
+  if (!block) return text;
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const before = text.slice(0, block.start).replace(/(\r?\n){2,}$/, eol);
+  const rest = `${before}${text.slice(block.end)}`;
+  if (rest.trim() === '' || yamlEntries(rest).length > 0) return rest.trim() === '' ? '' : rest;
+  return `${rest}${rest.endsWith('\n') ? '' : eol}[]${eol}`;
+}
+
 // --- Shared ------------------------------------------------------------------
 
-function readEntry(target: ToolTarget, file: string): ExistingEntry | undefined {
+/** The format of one of a tool's config files. */
+function formatOf(target: ToolTarget, file: string, ctx: ToolContext): ConfigFormat {
+  return target.formatAt?.(file, ctx) ?? target.format;
+}
+
+function readEntry(target: ToolTarget, file: string, ctx: ToolContext): ExistingEntry | undefined {
   const text = readText(file);
   if (text === undefined) return undefined;
-  if (target.format.kind === 'toml') return tomlEntry(text);
+  const format = formatOf(target, file, ctx);
+  if (format.kind === 'toml') return tomlEntry(text);
+  if (format.kind === 'yaml-patch') return yamlPatchEntry(text);
   const doc = parseJsonObject(file, text);
-  const servers = jsonServers(file, doc, target.format.container, false);
+  const servers = jsonServers(file, doc, format.container, false);
   return jsonEntry(target, servers?.[MCP_SERVER_NAME]);
 }
 
@@ -1083,7 +1378,9 @@ export function writeKeepingMode(file: string, contents: string, fallbackMode = 
 
 /** Mode for a new file: private for user-level tool state, readable otherwise. */
 function newFileMode(target: ToolTarget, scope: InstallScope): number {
-  return scope === 'global' && ['claude', 'devin', 'cursor'].includes(target.id) ? 0o600 : 0o644;
+  return scope === 'global' && ['claude', 'devin', 'cursor', 'command-code', 'zcode'].includes(target.id)
+    ? 0o600
+    : 0o644;
 }
 
 function writeEntryFile(
@@ -1091,11 +1388,17 @@ function writeEntryFile(
   scope: InstallScope,
   file: string,
   launch: McpLaunch,
-  env: Record<string, string>
+  env: Record<string, string>,
+  ctx: ToolContext
 ): void {
   const text = readText(file);
   const entry = target.entry(launch, env);
-  if (target.format.kind === 'toml') {
+  const format = formatOf(target, file, ctx);
+  if (format.kind === 'yaml-patch') {
+    writeKeepingMode(file, yamlPatchWith(file, text ?? '', entry), newFileMode(target, scope));
+    return;
+  }
+  if (format.kind === 'toml') {
     const base = text === undefined ? '' : tomlWithout(text);
     const separator = base === '' ? '' : base.endsWith('\n\n') ? '' : base.endsWith('\n') ? '\n' : '\n\n';
     writeKeepingMode(file, `${base}${separator}${renderToml(entry)}`, newFileMode(target, scope));
@@ -1103,7 +1406,7 @@ function writeEntryFile(
   }
   const doc = text === undefined ? {} : parseJsonObject(file, text);
   if (text === undefined && target.id === 'opencode') doc.$schema = 'https://opencode.ai/config.json';
-  const servers = jsonServers(file, doc, target.format.container, true)!;
+  const servers = jsonServers(file, doc, format.container, true)!;
   servers[MCP_SERVER_NAME] = entry;
   const indent = text === undefined ? 2 : jsonIndent(text);
   writeKeepingMode(file, `${JSON.stringify(doc, null, indent)}\n`, newFileMode(target, scope));
@@ -1113,22 +1416,35 @@ function writeEntryFile(
  * Remove our entry. A file left holding nothing but an empty server list (one
  * relay init created) is deleted, as is its now-empty project directory.
  */
-function removeEntryFile(target: ToolTarget, file: string, tidy = false): void {
+function removeEntryFile(target: ToolTarget, file: string, ctx: ToolContext, tidy = false): void {
   const text = readText(file);
   if (text === undefined) return;
+  const format = formatOf(target, file, ctx);
   let next: string;
   let empty: boolean;
-  if (target.format.kind === 'toml') {
+  if (format.kind === 'toml') {
     next = tomlWithout(text);
+    empty = next.trim() === '';
+  } else if (format.kind === 'yaml-patch') {
+    next = yamlPatchWithout(text);
     empty = next.trim() === '';
   } else {
     const doc = parseJsonObject(file, text);
-    const servers = jsonServers(file, doc, target.format.container, false);
+    const servers = jsonServers(file, doc, format.container, false);
     if (!servers) return;
     delete servers[MCP_SERVER_NAME];
     next = `${JSON.stringify(doc, null, jsonIndent(text))}\n`;
+    const [top, ...nested] = format.container.split('.');
     const keys = Object.keys(doc).filter((key) => key !== '$schema');
-    empty = Object.keys(servers).length === 0 && keys.length === 1 && keys[0] === target.format.container;
+    // Only a file holding nothing but the (empty) server map counts as empty.
+    let inner: unknown = doc[top];
+    const onlyPath = nested.every((key) => {
+      const record = inner as Record<string, unknown>;
+      const ok = Object.keys(record).length === 1 && key in record;
+      inner = record[key];
+      return ok;
+    });
+    empty = Object.keys(servers).length === 0 && keys.length === 1 && keys[0] === top && onlyPath;
   }
   if (tidy && empty) {
     fs.rmSync(file, { force: true });
@@ -1156,16 +1472,42 @@ export function entryEnv(target: ToolTarget): Record<string, string> {
   return { [MANAGED_ENV_KEY]: MANAGED_ENV_VALUE, [CLIENT_ENV_KEY]: target.id };
 }
 
+/** The scope a tool's entry really goes in: the user's own config for a global-only tool. */
+function effectiveScope(target: ToolTarget, scope: InstallScope): InstallScope {
+  return target.globalOnly ? 'global' : scope;
+}
+
+/** Why a project-scope request went into the user's config instead, for a global-only tool. */
+function globalOnlyMessage(target: ToolTarget, scope: InstallScope): string | undefined {
+  return target.globalOnly && scope === 'project'
+    ? `${target.label} has no project config relay init writes, so its entry is in your user config.`
+    : undefined;
+}
+
+function joinMessages(...messages: Array<string | undefined>): string | undefined {
+  const present = messages.filter((message): message is string => Boolean(message));
+  return present.length > 0 ? present.join(' ') : undefined;
+}
+
+/** Take our entry out of the other files a tool may read it from; another server there is left alone. */
+function removeFromOtherPaths(target: ToolTarget, scope: InstallScope, ctx: ToolContext): void {
+  for (const other of target.otherPaths?.(scope, ctx) ?? []) {
+    if (readEntry(target, other, ctx)?.managed) removeEntryFile(target, other, ctx);
+  }
+}
+
 /**
  * Install (or update) the Relay MCP server in one tool. Never throws: a
  * failure is reported in the result so the other tools still get set up.
  */
 export function installTool(target: ToolTarget, launch: McpLaunch, op: ToolOperation): ToolResult {
-  const file = target.configPath(op.scope, op.ctx);
-  const base = { id: target.id, label: target.label, scope: op.scope, path: file };
+  const scope = effectiveScope(target, op.scope);
+  const file = target.configPath(scope, op.ctx);
+  const base = { id: target.id, label: target.label, scope, path: file };
   const env = entryEnv(target);
+  const scopeMessage = globalOnlyMessage(target, op.scope);
   try {
-    const existing = readEntry(target, file);
+    const existing = readEntry(target, file, op.ctx);
     if (existing && !existing.managed) {
       return {
         ...base,
@@ -1177,27 +1519,37 @@ export function installTool(target: ToolTarget, launch: McpLaunch, op: ToolOpera
             : ''),
       };
     }
-    if (existing && sameEntry(existing, launch, env)) return { ...base, status: 'unchanged' };
+    if (existing && sameEntry(existing, launch, env)) {
+      removeFromOtherPaths(target, scope, op.ctx);
+      return { ...base, status: 'unchanged', message: scopeMessage };
+    }
     const status = existing ? 'updated' : 'installed';
-    const message =
+    const message = joinMessages(
+      scopeMessage,
       existing && oldTemporaryEntry(existing)
         ? 'Replaced an older saved temporary package launch with a lasting Relay install.'
-        : undefined;
+        : undefined
+    );
 
     const binary = op.useToolCli === false ? undefined : findOnPath(target.binary, op.ctx.env);
-    const cliArgs = binary ? target.cliAdd?.(op.scope, launch, env) : undefined;
+    const cliArgs = binary ? target.cliAdd?.(scope, launch, env) : undefined;
     if (binary && cliArgs) {
       // `claude mcp add` refuses a name that exists, so drop our old entry first.
-      if (existing) removeEntryFile(target, file);
+      if (existing) removeEntryFile(target, file, op.ctx);
       const run = (op.runTool ?? defaultRunTool)(binary, cliArgs, {
         cwd: op.ctx.projectRoot,
         env: { ...op.ctx.env, HOME: op.ctx.home },
       });
-      const written = run.status === 0 ? readEntry(target, file) : undefined;
-      if (written && sameEntry(written, launch, env)) return { ...base, status, method: 'cli', message };
+      const written = run.status === 0 ? readEntry(target, file, op.ctx) : undefined;
+      if (written && sameEntry(written, launch, env)) {
+        removeFromOtherPaths(target, scope, op.ctx);
+        return { ...base, status, method: 'cli', message };
+      }
       // The CLI failed, or wrote somewhere else: fall back to the file itself.
     }
-    writeEntryFile(target, op.scope, file, launch, env);
+    writeEntryFile(target, scope, file, launch, env, op.ctx);
+    // Written first, so a failure here leaves the old entry where it was.
+    removeFromOtherPaths(target, scope, op.ctx);
     return { ...base, status, method: 'file', message };
   } catch (error) {
     return { ...base, status: 'failed', message: describeError(error) };
@@ -1206,28 +1558,39 @@ export function installTool(target: ToolTarget, launch: McpLaunch, op: ToolOpera
 
 /** Remove the entry `relay init` added to one tool, and nothing else. */
 export function uninstallTool(target: ToolTarget, op: ToolOperation): ToolResult {
-  const file = target.configPath(op.scope, op.ctx);
+  const file = target.configPath(effectiveScope(target, op.scope), op.ctx);
   const base = { id: target.id, label: target.label, scope: op.scope, path: file };
+  // A global-only tool's entry is in the user's config, which only the global scope removes.
+  if (target.globalOnly && op.scope === 'project') return { ...base, status: 'absent' };
   try {
-    const existing = readEntry(target, file);
-    if (!existing) return { ...base, status: 'absent' };
-    if (!existing.managed) {
+    const files = [file, ...(target.otherPaths?.(op.scope, op.ctx) ?? [])];
+    const found = files
+      .map((candidate) => ({ file: candidate, entry: readEntry(target, candidate, op.ctx) }))
+      .filter((item): item is { file: string; entry: ExistingEntry } => item.entry !== undefined);
+    if (found.length === 0) return { ...base, status: 'absent' };
+    const managed = found.filter((item) => item.entry.managed);
+    if (managed.length === 0) {
+      const [first] = found;
       return {
         ...base,
+        path: first.file,
         status: 'kept',
         message:
-          `The "${MCP_SERVER_NAME}" server in ${file} was not added by relay init; it was left as is.` +
-          (oldTemporaryEntry(existing)
+          `The "${MCP_SERVER_NAME}" server in ${first.file} was not added by relay init; it was left as is.` +
+          (oldTemporaryEntry(first.entry)
             ? ' Its saved temporary package command should be replaced with a lasting Relay install.'
             : ''),
       };
     }
-    removeEntryFile(target, file, true);
+    for (const item of managed) removeEntryFile(target, item.file, op.ctx, true);
     return {
       ...base,
+      path: managed[0].file,
       status: 'removed',
       method: 'file',
-      message: oldTemporaryEntry(existing) ? 'Removed an older saved temporary package launch.' : undefined,
+      message: managed.some((item) => oldTemporaryEntry(item.entry))
+        ? 'Removed an older saved temporary package launch.'
+        : undefined,
     };
   } catch (error) {
     return { ...base, status: 'failed', message: describeError(error) };

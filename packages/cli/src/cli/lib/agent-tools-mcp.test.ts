@@ -60,12 +60,28 @@ const EXPECTED_PATHS: Record<ToolId, Record<InstallScope, string>> = {
   pi: { project: 'my-project/.pi/mcp.json', global: 'home/.pi/agent/mcp.json' },
   devin: { project: 'my-project/.devin/mcp_config.json', global: 'home/.config/devin/mcp_config.json' },
   cursor: { project: 'my-project/.cursor/mcp.json', global: 'home/.cursor/mcp.json' },
+  // Global-only: both scopes name the user's own config.
+  'command-code': { project: 'home/.commandcode/mcp.json', global: 'home/.commandcode/mcp.json' },
+  zcode: { project: 'home/.zcode/cli/config.json', global: 'home/.zcode/cli/config.json' },
+  deepseek: { project: 'home/.dsh/cordis.patch.yml', global: 'home/.dsh/cordis.patch.yml' },
 };
+
+/** The scopes a tool's config writer is exercised in: a global-only tool has no project config. */
+const scopesOf = (id: ToolId): InstallScope[] =>
+  findToolTarget(id)!.globalOnly ? ['global'] : ['project', 'global'];
+
+const DSH_EXISTING =
+  "# my patches\n- insert:\n    - id: mcp-github\n      name: '@deepseek-ai/dsh-mcp-client'\n" +
+  '      config:\n        serverName: github\n        command: gh-mcp\n';
 
 /** Unrelated content a person already has in each tool's config. */
 function existingContent(id: ToolId): string {
   if (id === 'codex' || id === 'grok') {
     return '# my settings\nmodel = "o3"\n\n[mcp_servers.github]\ncommand = "gh-mcp"\nargs = []\n';
+  }
+  if (id === 'deepseek') return DSH_EXISTING;
+  if (id === 'zcode') {
+    return `${JSON.stringify({ theme: 'dark', mcp: { servers: { github: { command: 'gh-mcp' } } } }, null, 4)}\n`;
   }
   const container = id === 'opencode' ? 'mcp' : 'mcpServers';
   return `${JSON.stringify({ theme: 'dark', [container]: { github: { command: 'gh-mcp' } } }, null, 4)}\n`;
@@ -77,8 +93,16 @@ function expectUnrelatedContentKept(id: ToolId, text: string): void {
     expect(text).toContain('[mcp_servers.github]\ncommand = "gh-mcp"');
     return;
   }
+  if (id === 'deepseek') {
+    expect(text.startsWith(DSH_EXISTING)).toBe(true);
+    return;
+  }
   const doc = JSON.parse(text);
   expect(doc.theme).toBe('dark');
+  if (id === 'zcode') {
+    expect(doc.mcp.servers.github).toEqual({ command: 'gh-mcp' });
+    return;
+  }
   expect(doc[id === 'opencode' ? 'mcp' : 'mcpServers'].github).toEqual({ command: 'gh-mcp' });
 }
 
@@ -143,7 +167,7 @@ describe('parseToolsFlag', () => {
 });
 
 describe.each(TOOL_IDS)('%s config writer', (id) => {
-  describe.each(['project', 'global'] as const)('%s scope', (scope) => {
+  describe.each(scopesOf(id))('%s scope', (scope) => {
     const op = () => ({ ctx, scope, useToolCli: false });
     const file = () => target(id).configPath(scope, ctx);
 
@@ -181,7 +205,11 @@ describe.each(TOOL_IDS)('%s config writer', (id) => {
       const own =
         id === 'codex' || id === 'grok'
           ? '[mcp_servers.agent-relay]\ncommand = "npx"\nargs = ["agent-relay", "mcp"]\n'
-          : `${JSON.stringify({ [id === 'opencode' ? 'mcp' : 'mcpServers']: { 'agent-relay': { command: id === 'opencode' ? ['npx', 'agent-relay', 'mcp'] : 'npx' } } }, null, 2)}\n`;
+          : id === 'deepseek'
+            ? '- insert:\n    - id: mine\n      config:\n        serverName: agent-relay\n        command: npx\n'
+            : id === 'zcode'
+              ? `${JSON.stringify({ mcp: { servers: { 'agent-relay': { command: 'npx' } } } }, null, 2)}\n`
+              : `${JSON.stringify({ [id === 'opencode' ? 'mcp' : 'mcpServers']: { 'agent-relay': { command: id === 'opencode' ? ['npx', 'agent-relay', 'mcp'] : 'npx' } } }, null, 2)}\n`;
       fs.mkdirSync(path.dirname(file()), { recursive: true });
       fs.writeFileSync(file(), own);
 
@@ -206,7 +234,7 @@ describe.each(TOOL_IDS)('%s config writer', (id) => {
         status: 'updated',
         message: expect.stringContaining('older saved temporary package'),
       });
-      expect(read(file())).not.toContain('"npx"');
+      expect(read(file())).not.toMatch(/"npx"|'npx'/);
     });
 
     it('uninstall removes only its entry', () => {
@@ -734,5 +762,178 @@ it('offers exactly the supported tools', () => {
     'pi',
     'devin',
     'cursor',
+    'command-code',
+    'zcode',
+    'deepseek',
   ]);
+});
+
+describe('MCP-only tools', () => {
+  const op = (scope: InstallScope) => ({ ctx, scope, useToolCli: false });
+  const marked = (id: ToolId) => ({ [MANAGED_ENV_KEY]: MANAGED_ENV_VALUE, [CLIENT_ENV_KEY]: id });
+
+  it('writes Command Code stdio servers with a transport, privately', () => {
+    installTool(target('command-code'), launch, op('global'));
+    const file = path.join(ctx.home, '.commandcode', 'mcp.json');
+    expect(JSON.parse(read(file))).toEqual({
+      mcpServers: {
+        'agent-relay': {
+          transport: 'stdio',
+          command: launch.command,
+          args: ['mcp'],
+          env: marked('command-code'),
+        },
+      },
+    });
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  it('puts a global-only tool in the user config for project scope, and leaves it on project uninstall', () => {
+    const file = path.join(ctx.home, '.commandcode', 'mcp.json');
+    expect(installTool(target('command-code'), launch, op('project'))).toMatchObject({
+      status: 'installed',
+      scope: 'global',
+      path: file,
+      message: expect.stringContaining('no project config'),
+    });
+    expect(fs.existsSync(path.join(ctx.projectRoot, '.mcp.json'))).toBe(false);
+    expect(uninstallTool(target('command-code'), op('project')).status).toBe('absent');
+    expect(read(file)).toContain(MANAGED_ENV_KEY);
+    expect(uninstallTool(target('command-code'), op('global')).status).toBe('removed');
+  });
+
+  describe('ZCode Desktop', () => {
+    const own = () => path.join(ctx.home, '.zcode', 'cli', 'config.json');
+    const shared = () => path.join(ctx.home, '.agents', 'mcp.json');
+    const write = (file: string, doc: unknown) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`);
+    };
+
+    it('writes its own config under mcp.servers', () => {
+      installTool(target('zcode'), launch, op('global'));
+      expect(JSON.parse(read(own()))).toEqual({
+        mcp: {
+          servers: {
+            'agent-relay': { type: 'stdio', command: launch.command, args: ['mcp'], env: marked('zcode') },
+          },
+        },
+      });
+      expect(fs.existsSync(shared())).toBe(false);
+    });
+
+    it('uses ~/.agents/mcp.json while its own config has no server, so it does not hide those', () => {
+      write(own(), { mcp: { servers: {} } });
+      write(shared(), { mcpServers: { memory: { command: 'npx' } } });
+      expect(installTool(target('zcode'), launch, op('global'))).toMatchObject({
+        status: 'installed',
+        path: shared(),
+      });
+      expect(JSON.parse(read(own()))).toEqual({ mcp: { servers: {} } });
+      expect(JSON.parse(read(shared())).mcpServers).toMatchObject({
+        memory: { command: 'npx' },
+        'agent-relay': { command: launch.command },
+      });
+      expect(uninstallTool(target('zcode'), op('global'))).toMatchObject({
+        status: 'removed',
+        path: shared(),
+      });
+      expect(JSON.parse(read(shared()))).toEqual({ mcpServers: { memory: { command: 'npx' } } });
+    });
+
+    it('moves its entry to ~/.agents/mcp.json once that has servers and its own config has only ours', () => {
+      installTool(target('zcode'), launch, op('global'));
+      write(shared(), { mcpServers: { memory: { command: 'npx' } } });
+      expect(installTool(target('zcode'), launch, op('global'))).toMatchObject({ path: shared() });
+      expect(JSON.parse(read(own()))).toEqual({ mcp: { servers: {} } });
+      expect(JSON.parse(read(shared())).mcpServers['agent-relay']).toMatchObject({ command: launch.command });
+    });
+
+    it('stays in its own config while that has other servers', () => {
+      write(own(), { mcp: { servers: { github: { command: 'gh-mcp' } } } });
+      write(shared(), { mcpServers: { memory: { command: 'npx' } } });
+      expect(installTool(target('zcode'), launch, op('global'))).toMatchObject({ path: own() });
+      expect(JSON.parse(read(shared()))).toEqual({ mcpServers: { memory: { command: 'npx' } } });
+    });
+  });
+
+  describe('DeepSeek Harness', () => {
+    const patch = () => path.join(ctx.home, '.dsh', 'cordis.patch.yml');
+    const write = (text: string) => {
+      fs.mkdirSync(path.dirname(patch()), { recursive: true });
+      fs.writeFileSync(patch(), text);
+    };
+
+    it('adds one marked MCP client entry', () => {
+      installTool(target('deepseek'), launch, op('global'));
+      expect(read(patch())).toBe(
+        [
+          '# >>> agent-relay (relay init) >>>',
+          '- insert:',
+          '    - id: mcp-agent-relay',
+          "      name: '@deepseek-ai/dsh-mcp-client'",
+          '      config:',
+          '        serverName: agent-relay',
+          '        transport: stdio',
+          `        command: '${launch.command}'`,
+          '        args:',
+          "          - 'mcp'",
+          '        env:',
+          `          ${MANAGED_ENV_KEY}: '${MANAGED_ENV_VALUE}'`,
+          `          ${CLIENT_ENV_KEY}: 'deepseek'`,
+          '# <<< agent-relay (relay init) <<<',
+          '',
+        ].join('\n')
+      );
+    });
+
+    it('honours DSH_HOME, ignoring a blank one', () => {
+      ctx.env = { PATH: '', DSH_HOME: '/x/dsh' };
+      expect(target('deepseek').configPath('global', ctx)).toBe('/x/dsh/cordis.patch.yml');
+      ctx.env = { PATH: '', DSH_HOME: '  ' };
+      expect(target('deepseek').configPath('global', ctx)).toBe(patch());
+    });
+
+    it('round-trips quotes in paths without rewriting the file', () => {
+      const quoted: McpLaunch = { command: "/Users/o'neil/bin/agent-relay", args: ['mcp'], reason: 'test' };
+      installTool(target('deepseek'), quoted, op('global'));
+      expect(read(patch())).toContain("command: '/Users/o''neil/bin/agent-relay'");
+      expect(installTool(target('deepseek'), quoted, op('global')).status).toBe('unchanged');
+    });
+
+    it('fills an empty list, and leaves an empty list behind', () => {
+      write('# patches\n[]\n');
+      installTool(target('deepseek'), launch, op('global'));
+      const text = read(patch());
+      expect(text.startsWith('# patches\n\n# >>> agent-relay')).toBe(true);
+      expect(text).not.toContain('[]');
+      expect(uninstallTool(target('deepseek'), op('global')).status).toBe('removed');
+      expect(read(patch())).toBe('# patches\n[]\n');
+    });
+
+    it('keeps CRLF line endings', () => {
+      write(DSH_EXISTING.replace(/\n/g, '\r\n'));
+      installTool(target('deepseek'), launch, op('global'));
+      expect(read(patch()).replace(/\r\n/g, '')).not.toContain('\n');
+    });
+
+    it('refuses a file that is not a top-level list', () => {
+      write('profiles:\n  web: {}\n');
+      expect(installTool(target('deepseek'), launch, op('global'))).toMatchObject({
+        status: 'failed',
+        message: expect.stringContaining('not a top-level list'),
+      });
+      expect(read(patch())).toBe('profiles:\n  web: {}\n');
+    });
+
+    it('is detected by its config folder, not by a dsh on PATH', () => {
+      const bin = path.join(root, 'bin');
+      fs.mkdirSync(bin);
+      fs.writeFileSync(path.join(bin, 'dsh'), '#!/bin/sh\n', { mode: 0o755 });
+      ctx.env = { PATH: bin };
+      expect(detectTools(ctx).map((tool) => tool.id)).not.toContain('deepseek');
+      fs.mkdirSync(path.join(ctx.home, '.dsh'));
+      expect(detectTools(ctx).map((tool) => tool.id)).toContain('deepseek');
+    });
+  });
 });

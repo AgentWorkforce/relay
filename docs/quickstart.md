@@ -144,8 +144,23 @@ relay init --hosted --tools all
 relay init --url https://relay.example.com:8443 --key <workspace-key> --tools none
 ```
 
-`--tools` takes `claude`, `codex`, `opencode`, `grok`, `pi`, `devin`, `cursor`, `all`, or
-`none`. `--scope` is `project` or `global`.
+`--tools` takes `claude`, `codex`, `opencode`, `grok`, `pi`, `devin`, `cursor`,
+`command-code`, `zcode`, `deepseek`, `all`, or `none`. `--scope` is `project` or
+`global`.
+
+Command Code, ZCode Desktop and DeepSeek Harness get only the Relay MCP server:
+the core has no way to type into their sessions, so their agents check the Relay
+inbox themselves. Each of them reads MCP servers from the user's own config, so
+their entry always goes there, whatever `--scope` says:
+
+| Tool             | Config `relay init` writes                                                                                                         |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Command Code     | `~/.commandcode/mcp.json`                                                                                                          |
+| ZCode Desktop    | `~/.zcode/cli/config.json`, or `~/.agents/mcp.json` while ZCode's own config has no other server (ZCode reads that file only then) |
+| DeepSeek Harness | `$DSH_HOME/cordis.patch.yml` (default `~/.dsh`), as one marked entry for its MCP client plugin                                     |
+
+Reload MCP in ZCode Desktop, or start a new Command Code or DeepSeek Harness
+session, to load it.
 
 To remove what `relay init` added, and nothing else:
 

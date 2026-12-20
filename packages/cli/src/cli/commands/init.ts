@@ -27,6 +27,7 @@ import {
   findOnPath,
   findToolTarget,
   installTool,
+  isInjectableTool,
   npxPackageSpec,
   parseToolsFlag,
   resolveMcpLaunch,
@@ -34,6 +35,7 @@ import {
   uninstallTool,
   isEphemeralPath,
   writeKeepingMode,
+  type InjectableToolId,
   type InstallScope,
   type McpLaunch,
   type RunTool,
@@ -1609,7 +1611,7 @@ interface InjectionSetup {
  */
 async function setupInjection(
   deps: InitCommandDependencies,
-  tools: ToolId[],
+  tools: InjectableToolId[],
   setup: ServerSetup
 ): Promise<InjectionSetup | { reason: string }> {
   const session = await ensureCore(deps, { preferDesktop: true });
@@ -2021,7 +2023,7 @@ function writeDeliveryRecord(record: DeliveryRecord): void {
  */
 function installSkill(
   deps: InitCommandDependencies,
-  injected: ToolId[],
+  injected: InjectableToolId[],
   ctx: ToolContext
 ): string | undefined {
   if (injected.length === 0) return undefined;
@@ -2256,14 +2258,17 @@ interface DeliveryPlan {
   injection?: InjectionSetup;
   /** Why injection is not used, when it was wanted. */
   unavailable?: string;
-  injected: ToolId[];
+  injected: InjectableToolId[];
   mcp: ToolId[];
   removedMcp: ToolResult[];
   /** Core settings init had turned on for tools now on the MCP server, turned off again. */
   turnedOff: string[];
 }
 
-/** Set up injection for `tools` when wanted; whatever it cannot serve goes to the MCP server. */
+/**
+ * Set up injection for `tools` when wanted; whatever it cannot serve goes to
+ * the MCP server, as do tools the core has no route into.
+ */
 async function planDelivery(
   deps: InitCommandDependencies,
   tools: ToolId[],
@@ -2278,14 +2283,20 @@ async function planDelivery(
     const turnedOff = await turnOffInjection(deps, recordedKeysFor(tools));
     return { injected: [], mcp: tools, removedMcp: [], turnedOff };
   }
-  const injection = await setupInjection(deps, tools, setup);
+  const injectable = tools.filter(isInjectableTool);
+  const mcpOnly = tools.filter((id) => !isInjectableTool(id));
+  if (injectable.length === 0) return { injected: [], mcp: mcpOnly, removedMcp: [], turnedOff: [] };
+  const injection = await setupInjection(deps, injectable, setup);
   if ('reason' in injection)
     return { unavailable: injection.reason, injected: [], mcp: tools, removedMcp: [], turnedOff: [] };
-  const injected = injection.results.filter((r) => r.status !== 'failed').map((r) => r.id);
+  const injected = injection.results
+    .filter((r) => r.status !== 'failed')
+    .map((r) => r.id)
+    .filter(isInjectableTool);
   return {
     injection,
     injected,
-    mcp: injection.results.filter((r) => r.status === 'failed').map((r) => r.id),
+    mcp: [...injection.results.filter((r) => r.status === 'failed').map((r) => r.id), ...mcpOnly],
     removedMcp: removeSupersededMcp(injected, ctx),
     turnedOff: [],
   };
@@ -2318,6 +2329,9 @@ function injectionLines(plan: DeliveryPlan, ctx: ToolContext): string[] {
     injectionScopeNote(),
   ];
 }
+
+/** How a tool the core has no route into gets messages. */
+const MCP_ONLY_ROUTE = 'the Relay MCP server (its agent checks the Relay inbox itself)';
 
 /** `relay init` without prompts: flags, then sensible defaults. */
 async function runPlain(deps: InitCommandDependencies, o: InitOptions): Promise<void> {
@@ -2515,7 +2529,12 @@ async function runGuided(deps: InitCommandDependencies, o: InitOptions): Promise
   const summary =
     delivery === 'inject'
       ? [
-          ...tools.map((id) => `${findToolTarget(id)!.label.padEnd(18)} ${CORE_DELIVERY[id].route}`),
+          ...tools.map(
+            (id) =>
+              `${findToolTarget(id)!.label.padEnd(18)} ${
+                isInjectableTool(id) ? CORE_DELIVERY[id].route : MCP_ONLY_ROUTE
+              }`
+          ),
           '',
           'Messages are injected into running sessions by the Agent Relay core, which relay init',
           'starts in the background (or reuses, when the desktop app already runs one).',
