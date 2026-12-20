@@ -22,6 +22,12 @@ pub struct SessionSpawn {
     /// It was taken over: its headless process was stopped, and the session
     /// is the person's to run in an interactive client, under the same name.
     pub taken_over: bool,
+    /// The login it runs under, by its folder's name (`.claude-2`), when
+    /// its spawn named one or the host chose one
+    /// (`spawn::account::AccountChooser`); absent for the default login
+    /// nobody chose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 /// `agents.transcript`'s parameters: a spawned agent by name, read from

@@ -1463,6 +1463,13 @@ pub(crate) mod tests {
                 .as_deref(),
             Some(".codex-work")
         );
+        assert_eq!(
+            core.session_spawn(&registration)
+                .unwrap()
+                .account
+                .as_deref(),
+            Some(".codex-work")
+        );
     }
 
     #[tokio::test]

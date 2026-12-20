@@ -1406,7 +1406,7 @@ without `account` runs under the default login as before.
 Record: the login an agent runs under, by its folder's bare name, is kept
 with the spawn (`SpawnOrigin.account`) and reported as `account` in the
 spawn's answer (`output.account`, replays and restores included) and in
-`status.agents[].spawn.account`, when the spawn named one or the host chose
+`status.agents[].spawn.account` and `sessions.list`'s `registration.spawn.account`, when the spawn named one or the host chose
 one (the default included). It is absent for the default login nobody chose
 and on spawns from older cores.
 

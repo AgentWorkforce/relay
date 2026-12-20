@@ -4342,6 +4342,11 @@ public struct SessionRegistration: Codable, Equatable, Hashable, Sendable {
 /// What the apps may do with a session Agent Relay spawned, as
 /// `sessions.list` reports it on its registration.
 public struct SessionSpawn: Codable, Equatable, Hashable, Sendable {
+    /// The login it runs under, by its folder's name (`.claude-2`), when
+    /// its spawn named one or the host chose one
+    /// (`spawn::account::AccountChooser`); absent for the default login
+    /// nobody chose.
+    public let account: String?
     /// Agent Relay runs it headless and it can be handed to an interactive
     /// client (`agents.take_over`); until then its transcript is its own
     /// output (`agents.transcript`), and resuming it elsewhere is never
@@ -4354,13 +4359,15 @@ public struct SessionSpawn: Codable, Equatable, Hashable, Sendable {
     /// is the person's to run in an interactive client, under the same name.
     public let takenOver: Bool
 
-    public init(canTakeOver: Bool, harness: String, takenOver: Bool) {
+    public init(account: String? = nil, canTakeOver: Bool, harness: String, takenOver: Bool) {
+        self.account = account
         self.canTakeOver = canTakeOver
         self.harness = harness
         self.takenOver = takenOver
     }
 
     enum CodingKeys: String, CodingKey {
+        case account
         case canTakeOver = "can_take_over"
         case harness
         case takenOver = "taken_over"
@@ -4368,6 +4375,7 @@ public struct SessionSpawn: Codable, Equatable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.account = try c.decodeIfPresent(String.self, forKey: .account)
         self.canTakeOver = try c.decode(Bool.self, forKey: .canTakeOver)
         self.harness = try c.decode(String.self, forKey: .harness)
         self.takenOver = try c.decode(Bool.self, forKey: .takenOver)
@@ -4375,6 +4383,7 @@ public struct SessionSpawn: Codable, Equatable, Hashable, Sendable {
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(self.account, forKey: .account)
         try c.encode(self.canTakeOver, forKey: .canTakeOver)
         try c.encode(self.harness, forKey: .harness)
         try c.encode(self.takenOver, forKey: .takenOver)
