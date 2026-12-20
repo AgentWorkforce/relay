@@ -2298,7 +2298,7 @@ pub(crate) mod tests {
 
     #[test]
     fn owner_only_tool_confirmation_rejects_requester_and_accepts_owner_choice() {
-        const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bdb7e";
+        const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bdb7f";
         let server = FakeAppServer::new(|request| match request["method"].as_str() {
             Some("thread/loaded/list") => {
                 Some(server_frame(&json!({"id":2,"result":{"data":[THREAD]}})))
