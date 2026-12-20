@@ -286,6 +286,9 @@ impl Core {
                     requested.clone(),
                 );
                 let key = format!("{}\0{}", harness.label(), requested.to_string_lossy());
+                // The caller named no login: a host's choice that cannot
+                // be checked leaves the spawn on the default login.
+                let chosen_by_host = request.account.is_none();
                 let resolved = super::account::Lookups::shared()
                     .run(key, super::account::LOOKUP_TIMEOUT, move || {
                         let resolved = super::account::resolve(
@@ -305,8 +308,12 @@ impl Core {
                     .map_err(|error| match error {
                         None => "spawn_failed: checking the chosen account timed out. Check that its folder is available, then retry.",
                         Some(_) => "spawn_failed: could not check the chosen account",
-                    })?;
-                Some(resolved)
+                    });
+                match resolved {
+                    Ok(resolved) => Some(resolved),
+                    Err(reason) if chosen_by_host => Some((Err(reason.to_string()), false)),
+                    Err(reason) => return Err(reason.into()),
+                }
             }
         };
         // A harness whose default login cannot host an agent is admitted
