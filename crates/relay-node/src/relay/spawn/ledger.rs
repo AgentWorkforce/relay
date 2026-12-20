@@ -341,6 +341,8 @@ impl Core {
             process: record.process_evidence(now),
             work: record.work_evidence(now),
             unfinished: record.unfinished,
+            orchestrator: spawned_by(spawn),
+            task_id: spawn.task_id.clone(),
         })
     }
 
@@ -436,4 +438,74 @@ fn inventory_entry(registration: &Registration) -> Option<(String, InventoryAgen
         session_ref: session_ref(&spawn.invocation_id),
     };
     Some((spawn.node_id.clone(), agent))
+}
+
+/// Who spawned the agent: its recorded orchestrator, else the requester
+/// Relaycast vouched for (spawns from before orchestrators were kept).
+fn spawned_by(spawn: &crate::relay::store::SpawnOrigin) -> Option<crate::relay::state::SpawnedBy> {
+    if let Some(orchestrator) = spawn
+        .orchestrator
+        .as_ref()
+        .filter(|o| o.name.is_some() || o.agent_id.is_some())
+    {
+        return Some(crate::relay::state::SpawnedBy {
+            name: orchestrator.name.clone(),
+            agent_id: orchestrator.agent_id.clone(),
+            verified: orchestrator.verified,
+        });
+    }
+    spawn
+        .requester
+        .as_ref()
+        .map(|requester| crate::relay::state::SpawnedBy {
+            name: Some(requester.name.clone()),
+            agent_id: Some(requester.agent_id.clone()),
+            verified: true,
+        })
+}
+
+#[cfg(test)]
+mod spawned_by_tests {
+    use super::spawned_by;
+    use crate::relay::store::SpawnOrigin;
+    use serde_json::json;
+
+    fn origin(extra: serde_json::Value) -> SpawnOrigin {
+        let mut value = json!({"nodeID": "node-1", "nodeName": "desk", "invocationID": "inv_1", "harness": "codex"});
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn the_recorded_orchestrator_names_who_spawned_it() {
+        let spawn = origin(json!({
+            "orchestrator": {"name": "kjgrok", "agentID": "agent_kj", "verified": true},
+            "requester": {"name": "launcher", "agentID": "agent_launch"},
+            "taskID": "task-1"
+        }));
+        let by = spawned_by(&spawn).unwrap();
+        assert_eq!(by.name.as_deref(), Some("kjgrok"));
+        assert_eq!(by.agent_id.as_deref(), Some("agent_kj"));
+        assert!(by.verified);
+    }
+
+    #[test]
+    fn an_older_spawn_falls_back_to_its_vouched_requester() {
+        let by = spawned_by(&origin(
+            json!({"requester": {"name": "grokbot", "agentID": "agent_grok"}}),
+        ))
+        .unwrap();
+        assert_eq!(by.name.as_deref(), Some("grokbot"));
+        assert!(by.verified);
+    }
+
+    #[test]
+    fn an_unchecked_claim_stays_unverified_and_nobody_is_none() {
+        let claimed = spawned_by(&origin(json!({"orchestrator": {"name": "lead"}}))).unwrap();
+        assert!(!claimed.verified);
+        assert_eq!(spawned_by(&origin(json!({}))), None);
+    }
 }

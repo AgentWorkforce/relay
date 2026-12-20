@@ -265,6 +265,25 @@ pub struct SpawnedAgentState {
     pub work: WorkEvidence,
     /// Set once its session ended without being released.
     pub unfinished: Option<UnfinishedWork>,
+    /// The agent that spawned it, for showing who owns which agents: the
+    /// spawn's recorded orchestrator, else its vouched requester. Provenance
+    /// only; it grants nothing. Absent when neither is known and in older
+    /// cores.
+    pub orchestrator: Option<SpawnedBy>,
+    /// The Relay task the spawn works on (`relay_tasks.id`), when the spawn
+    /// named one.
+    pub task_id: Option<String>,
+}
+
+/// Who spawned an agent, as its row shows it.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq, Default, JsonSchema, Deserialize)]
+pub struct SpawnedBy {
+    pub name: Option<String>,
+    /// Its immutable Relaycast id, when known.
+    pub agent_id: Option<String>,
+    /// Relaycast's own record of the spawn names this agent as its requester
+    /// or launcher. A claim the node could not check is `false`.
+    pub verified: bool,
 }
 
 /// Where the Agent Relay sign-in stands.
