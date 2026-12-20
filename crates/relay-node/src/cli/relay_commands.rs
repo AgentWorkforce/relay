@@ -320,6 +320,16 @@ pub enum RelayCommands {
         #[arg(long)]
         dev: bool,
     },
+    /// Agent Relay's Command Code lifecycle hook, which Command Code runs
+    /// when a session starts, after each tool call and when a turn ends:
+    /// records which session its `command-code` process holds, and drains
+    /// the session's relay inbox into it (`additionalContext`, or `block`
+    /// when the turn stops).
+    CommandCodeHook {
+        /// Ask Agent Relay Dev's core for turn-end advisories.
+        #[arg(long)]
+        dev: bool,
+    },
     /// Copilot's native lifecycle hook, installed by Agent Relay setup.
     CopilotHook {
         #[arg(long)]
@@ -764,6 +774,7 @@ pub fn run(command: RelayCommands) -> Result<()> {
             profile,
         } => relay::cli::codex_stop_hook(socket.as_deref(), &build(dev, profile)?),
         RelayCommands::DevinHook { dev } => relay::cli::devin_hook(dev),
+        RelayCommands::CommandCodeHook { dev } => relay::cli::command_code_hook(dev),
         RelayCommands::CopilotHook { dev, event } => relay::cli::copilot_hook(dev, &event),
         RelayCommands::AntigravityHook {
             dev,

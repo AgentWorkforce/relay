@@ -198,6 +198,14 @@ pub fn plugins_with_options(
             &std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-relay-node")),
         ),
     ));
+    // Command Code's lifecycle hooks in ~/.commandcode/settings.json record
+    // each running session and drain the inbox deliveries stage into it.
+    let command_code_settings = Arc::new(crate::relay::command_code::CommandCodeSettings::new(
+        &crate::relay::command_code::CommandCodeConfig::from_home(&local.devin.home),
+        crate::relay::command_code::CommandCodeSettings::command_for(
+            &std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-relay-node")),
+        ),
+    ));
     // Agent Relay's Antigravity hooks in ~/.gemini/config/hooks.json hand
     // staged messages to the session at its next tool call or turn end. An
     // installed copy is brought up to date off the start path in production.
@@ -449,6 +457,7 @@ pub fn plugins_with_options(
                         grok_settings,
                         opencode_settings,
                         devin_settings,
+                        command_code_settings,
                         cursor_settings,
                         antigravity_settings,
                         stop_hook_settings,

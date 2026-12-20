@@ -325,6 +325,11 @@ impl LocalSessions {
             SessionPartition::Pi => self.pi_sessions(),
             SessionPartition::OpenCode => self.opencode_sessions(),
             SessionPartition::Devin => self.devin_sessions(),
+            SessionPartition::CommandCode => crate::relay::command_code::discover(
+                &crate::relay::command_code::CommandCodeConfig::from_local(&self.config),
+                &*self.scans,
+                self.config.uid,
+            ),
             SessionPartition::Copilot => crate::relay::copilot::discover(
                 &self.config.copilot,
                 &*self.scans,

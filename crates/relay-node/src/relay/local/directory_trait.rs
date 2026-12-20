@@ -222,6 +222,7 @@ impl SessionDirectory for LocalSessions {
             SessionPartition::OpenCode,
             SessionPartition::Devin,
             SessionPartition::Droid,
+            SessionPartition::CommandCode,
             SessionPartition::CursorCli,
             SessionPartition::Copilot,
             SessionPartition::Antigravity,
@@ -577,6 +578,7 @@ fn fallback_title(kind: SessionKind) -> &'static str {
         SessionKind::OpenCode | SessionKind::OpenCodeOpen => "OpenCode session",
         SessionKind::MuseOpen => "Muse session",
         SessionKind::Devin => "Devin session",
+        SessionKind::CommandCode => "Command Code session",
         SessionKind::CursorCli => "Cursor CLI session",
         SessionKind::Copilot => "Copilot chat",
         SessionKind::Antigravity => "Antigravity session",
@@ -656,6 +658,13 @@ impl LocalSessions {
                 self.config.uid,
                 &target.id,
             ),
+            SessionKind::CommandCode => crate::relay::command_code::discover(
+                &crate::relay::command_code::CommandCodeConfig::from_local(&self.config),
+                &*self.table,
+                self.config.uid,
+            )
+            .into_iter()
+            .find(|row| row.target == target),
             SessionKind::Copilot => crate::relay::copilot::session(
                 &self.config.copilot,
                 &*self.table,
@@ -847,6 +856,11 @@ impl LocalSessions {
                 // holds its conversation open, which is also its caller
                 // proof; like Codex, it joins only with the opt-in.
                 SessionKind::CursorCli | SessionKind::Copilot | SessionKind::Antigravity => true,
+                // A Command Code row exists only while the `command-code`
+                // process its hook recorded is still running, which is also
+                // its caller proof; like Cursor CLI, it joins only with the
+                // opt-in.
+                SessionKind::CommandCode => true,
                 SessionKind::OpenClaw | SessionKind::Hermes => false,
             }
         }

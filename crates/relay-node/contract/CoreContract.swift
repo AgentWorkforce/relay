@@ -4219,10 +4219,16 @@ public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Send
     /// `language_server`, reached through lifecycle hooks in
     /// `~/.gemini/config/hooks.json` (`relay::antigravity`).
     case antigravity
+    /// A Command Code (`command-code`) session a person runs in a terminal.
+    /// Agent Relay's lifecycle hooks in `~/.commandcode/settings.json`
+    /// record which session the `command-code` process holds when it starts
+    /// or resumes one, and drain the session's inbox into the conversation
+    /// at its next tool call or when its turn ends (`relay::command_code`).
+    case commandCode
     /// A value this build does not know, as the core sent it.
     case unknown(String)
 
-    public static let allCases: [SessionKind] = [.droid, .pi, .omp, .codex, .claudeTerminal, .claudeCloud, .grok, .grokOpen, .opencode, .museOpen, .opencodeOpen, .devin, .cursorCli, .copilot, .openclaw, .hermes, .antigravity]
+    public static let allCases: [SessionKind] = [.droid, .pi, .omp, .codex, .claudeTerminal, .claudeCloud, .grok, .grokOpen, .opencode, .museOpen, .opencodeOpen, .devin, .cursorCli, .copilot, .openclaw, .hermes, .antigravity, .commandCode]
 
     public init(rawValue: String) {
         switch rawValue {
@@ -4243,6 +4249,7 @@ public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Send
         case "openclaw": self = .openclaw
         case "hermes": self = .hermes
         case "antigravity": self = .antigravity
+        case "command-code": self = .commandCode
         default: self = .unknown(rawValue)
         }
     }
@@ -4266,6 +4273,7 @@ public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Send
         case .openclaw: return "openclaw"
         case .hermes: return "hermes"
         case .antigravity: return "antigravity"
+        case .commandCode: return "command-code"
         case .unknown(let value): return value
         }
     }
@@ -4523,6 +4531,9 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
     public let codexHomes: [String]?
     /// Adds or removes Agent Relay's Codex Stop hook.
     public let codexStopHook: Bool?
+    /// Adds or removes Agent Relay's lifecycle hooks in Command Code's
+    /// `~/.commandcode/settings.json`.
+    public let commandCodeDirectDelivery: Bool?
     /// Whether the tools found here are connected once signed in.
     public let connectDetectedTools: Bool?
     public let contractorAccess: Bool?
@@ -4618,7 +4629,7 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
     /// Replaces the relay senders trusted like the person.
     public let trustedRelaySenders: [String]?
 
-    public init(acceptSpawns: Bool? = nil, allowSelfRegistration: Bool? = nil, analyticsEnabled: Bool? = nil, antigravityDirectDelivery: Bool? = nil, autoActivate: Bool? = nil, autoJoinGeneral: Bool? = nil, autoJoinRepositories: [String]? = nil, claudeCloudSessions: Bool? = nil, claudeConfigDir: ClaudeConfigDirChange? = nil, claudeConfigDirs: [String]? = nil, claudeSessionHook: Bool? = nil, codexHome: CodexHomeChange? = nil, codexHomes: [String]? = nil, codexStopHook: Bool? = nil, connectDetectedTools: Bool? = nil, contractorAccess: Bool? = nil, cursorDirectDelivery: Bool? = nil, delegatedApprovalsFrom: String? = nil, devinDirectDelivery: Bool? = nil, directDelivery: Bool? = nil, directDeliveryDefault: Bool? = nil, grokLeader: Bool? = nil, hermesAgent: Bool? = nil, historyRetentionDays: Int? = nil, mobileClaudeHandoff: Bool? = nil, mobileNativeContinuation: Bool? = nil, openclawGateway: Bool? = nil, opencodeAutoActivate: Bool? = nil, opencodePlugin: Bool? = nil, piAutoActivate: Bool? = nil, piExtension: Bool? = nil, questionEscalation: String? = nil, questionEscalationInbox: String? = nil, sessionSendTokens: Bool? = nil, showRelayMessages: Bool? = nil, spawnAllowTeammates: Bool? = nil, spawnBillingClaude: String? = nil, spawnBillingCodex: String? = nil, spawnDelegateApprovals: Bool? = nil, spawnFullAccessClaude: Bool? = nil, spawnFullAccessCodex: Bool? = nil, spawnHarnesses: [String: SpawnHarnessSettings]? = nil, spawnLeaderApprovals: Bool? = nil, spawnMaxAgents: Int? = nil, spawnNativeInput: Bool? = nil, spawnNodeName: String? = nil, spawnRepositories: [String]? = nil, spawnRequesterApprovals: Bool? = nil, spawnShareUsage: Bool? = nil, teammateNativeInput: Bool? = nil, trustWorkspaceMembers: Bool? = nil, trustedRelaySenders: [String]? = nil) {
+    public init(acceptSpawns: Bool? = nil, allowSelfRegistration: Bool? = nil, analyticsEnabled: Bool? = nil, antigravityDirectDelivery: Bool? = nil, autoActivate: Bool? = nil, autoJoinGeneral: Bool? = nil, autoJoinRepositories: [String]? = nil, claudeCloudSessions: Bool? = nil, claudeConfigDir: ClaudeConfigDirChange? = nil, claudeConfigDirs: [String]? = nil, claudeSessionHook: Bool? = nil, codexHome: CodexHomeChange? = nil, codexHomes: [String]? = nil, codexStopHook: Bool? = nil, commandCodeDirectDelivery: Bool? = nil, connectDetectedTools: Bool? = nil, contractorAccess: Bool? = nil, cursorDirectDelivery: Bool? = nil, delegatedApprovalsFrom: String? = nil, devinDirectDelivery: Bool? = nil, directDelivery: Bool? = nil, directDeliveryDefault: Bool? = nil, grokLeader: Bool? = nil, hermesAgent: Bool? = nil, historyRetentionDays: Int? = nil, mobileClaudeHandoff: Bool? = nil, mobileNativeContinuation: Bool? = nil, openclawGateway: Bool? = nil, opencodeAutoActivate: Bool? = nil, opencodePlugin: Bool? = nil, piAutoActivate: Bool? = nil, piExtension: Bool? = nil, questionEscalation: String? = nil, questionEscalationInbox: String? = nil, sessionSendTokens: Bool? = nil, showRelayMessages: Bool? = nil, spawnAllowTeammates: Bool? = nil, spawnBillingClaude: String? = nil, spawnBillingCodex: String? = nil, spawnDelegateApprovals: Bool? = nil, spawnFullAccessClaude: Bool? = nil, spawnFullAccessCodex: Bool? = nil, spawnHarnesses: [String: SpawnHarnessSettings]? = nil, spawnLeaderApprovals: Bool? = nil, spawnMaxAgents: Int? = nil, spawnNativeInput: Bool? = nil, spawnNodeName: String? = nil, spawnRepositories: [String]? = nil, spawnRequesterApprovals: Bool? = nil, spawnShareUsage: Bool? = nil, teammateNativeInput: Bool? = nil, trustWorkspaceMembers: Bool? = nil, trustedRelaySenders: [String]? = nil) {
         self.acceptSpawns = acceptSpawns
         self.allowSelfRegistration = allowSelfRegistration
         self.analyticsEnabled = analyticsEnabled
@@ -4633,6 +4644,7 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         self.codexHome = codexHome
         self.codexHomes = codexHomes
         self.codexStopHook = codexStopHook
+        self.commandCodeDirectDelivery = commandCodeDirectDelivery
         self.connectDetectedTools = connectDetectedTools
         self.contractorAccess = contractorAccess
         self.cursorDirectDelivery = cursorDirectDelivery
@@ -4688,6 +4700,7 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         case codexHome = "codex_home"
         case codexHomes = "codex_homes"
         case codexStopHook = "codex_stop_hook"
+        case commandCodeDirectDelivery = "command_code_direct_delivery"
         case connectDetectedTools = "connect_detected_tools"
         case contractorAccess = "contractor_access"
         case cursorDirectDelivery = "cursor_direct_delivery"
@@ -4744,6 +4757,7 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         self.codexHome = try c.decodeIfPresent(CodexHomeChange.self, forKey: .codexHome)
         self.codexHomes = try c.decodeIfPresent([String].self, forKey: .codexHomes)
         self.codexStopHook = try c.decodeIfPresent(Bool.self, forKey: .codexStopHook)
+        self.commandCodeDirectDelivery = try c.decodeIfPresent(Bool.self, forKey: .commandCodeDirectDelivery)
         self.connectDetectedTools = try c.decodeIfPresent(Bool.self, forKey: .connectDetectedTools)
         self.contractorAccess = try c.decodeIfPresent(Bool.self, forKey: .contractorAccess)
         self.cursorDirectDelivery = try c.decodeIfPresent(Bool.self, forKey: .cursorDirectDelivery)
@@ -4800,6 +4814,7 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         try c.encodeIfPresent(self.codexHome, forKey: .codexHome)
         try c.encodeIfPresent(self.codexHomes, forKey: .codexHomes)
         try c.encodeIfPresent(self.codexStopHook, forKey: .codexStopHook)
+        try c.encodeIfPresent(self.commandCodeDirectDelivery, forKey: .commandCodeDirectDelivery)
         try c.encodeIfPresent(self.connectDetectedTools, forKey: .connectDetectedTools)
         try c.encodeIfPresent(self.contractorAccess, forKey: .contractorAccess)
         try c.encodeIfPresent(self.cursorDirectDelivery, forKey: .cursorDirectDelivery)
@@ -4896,6 +4911,11 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
     /// relayed messages show in Conductor's Codex chats. Absent where
     /// Conductor has never run.
     public let codexStopHook: Bool?
+    /// Whether Agent Relay's lifecycle hooks are in Command Code's
+    /// `~/.commandcode/settings.json`, so a Command Code session gets its
+    /// messages after its next tool call or when its turn ends. Off unless
+    /// turned on. Absent where Command Code has never run.
+    public let commandCodeDirectDelivery: Bool?
     /// Whether the tools found here are connected once the person is signed
     /// in; nothing is written to a tool before. On unless turned off.
     public let connectDetectedTools: Bool?
@@ -5122,7 +5142,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
     /// off, signed out, or Cloud's list has not been read lately.
     public let workspaceMembers: [TrustedWorkspaceMember]?
 
-    public init(acceptSpawns: Bool? = nil, agentChanges: [AgentSettingsChange]? = nil, allowSelfRegistration: Bool, analyticsEnabled: Bool? = nil, antigravityDirectDelivery: Bool? = nil, autoActivate: Bool, autoJoinGeneral: Bool? = nil, autoJoinRepositories: [String]? = nil, claudeCloudSessions: Bool? = nil, claudeConfigDirs: [ClaudeConfigDir]? = nil, claudeSessionHook: Bool? = nil, codexHomes: [CodexHome]? = nil, codexStopHook: Bool? = nil, connectDetectedTools: Bool? = nil, contractorAccess: Bool? = nil, cursorDirectDelivery: Bool? = nil, delegatedApprovalsFrom: String? = nil, detectedTools: [String]? = nil, devinDirectDelivery: Bool? = nil, directDelivery: Bool? = nil, directDeliveryManaged: String? = nil, grokLeader: Bool? = nil, hermesAgent: Bool? = nil, historyRetentionDays: Int? = nil, mobileClaudeHandoff: Bool? = nil, mobileClaudeHandoffSupported: Bool? = nil, mobileNativeContinuation: Bool? = nil, mobileNativeContinuationSupported: Bool? = nil, openclawGateway: Bool? = nil, openclawUnlimitedVersion: String? = nil, opencodeAutoActivate: Bool? = nil, opencodePlugin: Bool? = nil, organizationPolicy: OrganizationPolicyState? = nil, piAutoActivate: Bool? = nil, piExtension: Bool? = nil, questionEscalation: String? = nil, questionEscalationCoverage: [String: QuestionCoverage]? = nil, questionEscalationInbox: String? = nil, questionEscalationStatus: String? = nil, sessionSendTokens: Bool? = nil, showRelayMessages: Bool? = nil, spawnAllowTeammates: Bool? = nil, spawnBillingClaude: String? = nil, spawnBillingCodex: String? = nil, spawnDelegateApprovals: Bool? = nil, spawnFullAccessClaude: Bool? = nil, spawnFullAccessCodex: Bool? = nil, spawnHarnesses: [String: SpawnHarnessSettings]? = nil, spawnLeaderApprovals: Bool? = nil, spawnMaxAgents: Int? = nil, spawnNativeInput: Bool? = nil, spawnNodeName: String? = nil, spawnRepositories: [String]? = nil, spawnRequesterApprovals: Bool? = nil, spawnShareUsage: Bool? = nil, teammateNativeInput: Bool? = nil, trustWorkspaceMembers: Bool? = nil, trustedRelaySenders: [String]? = nil, workspaceLeaders: WorkspaceLeaders? = nil, workspaceMembers: [TrustedWorkspaceMember]? = nil) {
+    public init(acceptSpawns: Bool? = nil, agentChanges: [AgentSettingsChange]? = nil, allowSelfRegistration: Bool, analyticsEnabled: Bool? = nil, antigravityDirectDelivery: Bool? = nil, autoActivate: Bool, autoJoinGeneral: Bool? = nil, autoJoinRepositories: [String]? = nil, claudeCloudSessions: Bool? = nil, claudeConfigDirs: [ClaudeConfigDir]? = nil, claudeSessionHook: Bool? = nil, codexHomes: [CodexHome]? = nil, codexStopHook: Bool? = nil, commandCodeDirectDelivery: Bool? = nil, connectDetectedTools: Bool? = nil, contractorAccess: Bool? = nil, cursorDirectDelivery: Bool? = nil, delegatedApprovalsFrom: String? = nil, detectedTools: [String]? = nil, devinDirectDelivery: Bool? = nil, directDelivery: Bool? = nil, directDeliveryManaged: String? = nil, grokLeader: Bool? = nil, hermesAgent: Bool? = nil, historyRetentionDays: Int? = nil, mobileClaudeHandoff: Bool? = nil, mobileClaudeHandoffSupported: Bool? = nil, mobileNativeContinuation: Bool? = nil, mobileNativeContinuationSupported: Bool? = nil, openclawGateway: Bool? = nil, openclawUnlimitedVersion: String? = nil, opencodeAutoActivate: Bool? = nil, opencodePlugin: Bool? = nil, organizationPolicy: OrganizationPolicyState? = nil, piAutoActivate: Bool? = nil, piExtension: Bool? = nil, questionEscalation: String? = nil, questionEscalationCoverage: [String: QuestionCoverage]? = nil, questionEscalationInbox: String? = nil, questionEscalationStatus: String? = nil, sessionSendTokens: Bool? = nil, showRelayMessages: Bool? = nil, spawnAllowTeammates: Bool? = nil, spawnBillingClaude: String? = nil, spawnBillingCodex: String? = nil, spawnDelegateApprovals: Bool? = nil, spawnFullAccessClaude: Bool? = nil, spawnFullAccessCodex: Bool? = nil, spawnHarnesses: [String: SpawnHarnessSettings]? = nil, spawnLeaderApprovals: Bool? = nil, spawnMaxAgents: Int? = nil, spawnNativeInput: Bool? = nil, spawnNodeName: String? = nil, spawnRepositories: [String]? = nil, spawnRequesterApprovals: Bool? = nil, spawnShareUsage: Bool? = nil, teammateNativeInput: Bool? = nil, trustWorkspaceMembers: Bool? = nil, trustedRelaySenders: [String]? = nil, workspaceLeaders: WorkspaceLeaders? = nil, workspaceMembers: [TrustedWorkspaceMember]? = nil) {
         self.acceptSpawns = acceptSpawns
         self.agentChanges = agentChanges
         self.allowSelfRegistration = allowSelfRegistration
@@ -5136,6 +5156,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         self.claudeSessionHook = claudeSessionHook
         self.codexHomes = codexHomes
         self.codexStopHook = codexStopHook
+        self.commandCodeDirectDelivery = commandCodeDirectDelivery
         self.connectDetectedTools = connectDetectedTools
         self.contractorAccess = contractorAccess
         self.cursorDirectDelivery = cursorDirectDelivery
@@ -5199,6 +5220,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         case claudeSessionHook = "claude_session_hook"
         case codexHomes = "codex_homes"
         case codexStopHook = "codex_stop_hook"
+        case commandCodeDirectDelivery = "command_code_direct_delivery"
         case connectDetectedTools = "connect_detected_tools"
         case contractorAccess = "contractor_access"
         case cursorDirectDelivery = "cursor_direct_delivery"
@@ -5263,6 +5285,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         self.claudeSessionHook = try c.decodeIfPresent(Bool.self, forKey: .claudeSessionHook)
         self.codexHomes = try c.decodeIfPresent([CodexHome].self, forKey: .codexHomes)
         self.codexStopHook = try c.decodeIfPresent(Bool.self, forKey: .codexStopHook)
+        self.commandCodeDirectDelivery = try c.decodeIfPresent(Bool.self, forKey: .commandCodeDirectDelivery)
         self.connectDetectedTools = try c.decodeIfPresent(Bool.self, forKey: .connectDetectedTools)
         self.contractorAccess = try c.decodeIfPresent(Bool.self, forKey: .contractorAccess)
         self.cursorDirectDelivery = try c.decodeIfPresent(Bool.self, forKey: .cursorDirectDelivery)
@@ -5327,6 +5350,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         try c.encodeIfPresent(self.claudeSessionHook, forKey: .claudeSessionHook)
         try c.encodeIfPresent(self.codexHomes, forKey: .codexHomes)
         try c.encodeIfPresent(self.codexStopHook, forKey: .codexStopHook)
+        try c.encodeIfPresent(self.commandCodeDirectDelivery, forKey: .commandCodeDirectDelivery)
         try c.encodeIfPresent(self.connectDetectedTools, forKey: .connectDetectedTools)
         try c.encodeIfPresent(self.contractorAccess, forKey: .contractorAccess)
         try c.encodeIfPresent(self.cursorDirectDelivery, forKey: .cursorDirectDelivery)

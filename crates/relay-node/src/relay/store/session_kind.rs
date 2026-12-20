@@ -93,6 +93,13 @@ pub enum SessionKind {
     /// `~/.gemini/config/hooks.json` (`relay::antigravity`).
     #[serde(rename = "antigravity")]
     Antigravity,
+    /// A Command Code (`command-code`) session a person runs in a terminal.
+    /// Agent Relay's lifecycle hooks in `~/.commandcode/settings.json`
+    /// record which session the `command-code` process holds when it starts
+    /// or resumes one, and drain the session's inbox into the conversation
+    /// at its next tool call or when its turn ends (`relay::command_code`).
+    #[serde(rename = "command-code")]
+    CommandCode,
 }
 
 impl SessionKind {
@@ -115,6 +122,7 @@ impl SessionKind {
             SessionKind::Pi => "pi",
             SessionKind::Omp => "omp",
             SessionKind::Antigravity => "antigravity",
+            SessionKind::CommandCode => "command-code",
         }
     }
 

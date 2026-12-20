@@ -124,6 +124,7 @@ pub fn reach(kind: SessionKind) -> Reach {
         SessionKind::Copilot => Available("copilot chat delivery hooks (stop, end_turn)"),
         SessionKind::Antigravity => Available("antigravity lifecycle hooks (Stop, NO_TOOL_CALL)"),
         SessionKind::Devin => Available("devin_direct_delivery (Stop)"),
+        SessionKind::CommandCode => Available("command_code_direct_delivery (Stop)"),
         SessionKind::CursorCli => Available("cursor_cli hooks (stop, completed)"),
         SessionKind::ClaudeTerminal => Available("claude_session_hook (Stop)"),
         SessionKind::ClaudeCloud => {
@@ -152,7 +153,7 @@ pub fn reach(kind: SessionKind) -> Reach {
 
 /// Every session kind, for [`reach_report`]. [`reach`] matches each one by
 /// name, so a new kind cannot be added without deciding its reach.
-pub const KINDS: [SessionKind; 17] = [
+pub const KINDS: [SessionKind; 18] = [
     SessionKind::ClaudeTerminal,
     SessionKind::ClaudeCloud,
     SessionKind::Codex,
@@ -170,6 +171,7 @@ pub const KINDS: [SessionKind; 17] = [
     SessionKind::Hermes,
     SessionKind::Droid,
     SessionKind::Antigravity,
+    SessionKind::CommandCode,
 ];
 
 /// [`reach`] for every kind, as `status.get`-style JSON: `{kind:
@@ -193,7 +195,10 @@ pub fn reach_report() -> Value {
 pub fn served_over_socket(kind: SessionKind) -> bool {
     matches!(
         kind,
-        SessionKind::ClaudeTerminal | SessionKind::Devin | SessionKind::CursorCli
+        SessionKind::ClaudeTerminal
+            | SessionKind::Devin
+            | SessionKind::CommandCode
+            | SessionKind::CursorCli
     )
 }
 
@@ -363,7 +368,10 @@ mod tests {
                 served_over_socket(kind),
                 matches!(
                     kind,
-                    SessionKind::ClaudeTerminal | SessionKind::Devin | SessionKind::CursorCli
+                    SessionKind::ClaudeTerminal
+                        | SessionKind::Devin
+                        | SessionKind::CommandCode
+                        | SessionKind::CursorCli
                 )
             );
         }

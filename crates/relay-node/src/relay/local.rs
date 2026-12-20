@@ -695,6 +695,17 @@ impl LocalSessions {
                 .map(|id| Target::new(SessionKind::Antigravity, id))
                 .ok_or(CallerMiss::Unattributed);
             }
+            // Command Code: the session the hook recorded for this exact
+            // `command-code` process, or nobody.
+            if let Some(caller) = crate::relay::command_code::caller(
+                &crate::relay::command_code::CommandCodeConfig::from_local(&self.config),
+                table,
+                uid,
+                current,
+                process,
+            ) {
+                return caller;
+            }
             if let Some(caller) = lock_held::caller(&self.config, table, pid, current, process) {
                 return caller;
             }
@@ -1529,6 +1540,16 @@ impl LocalInjector {
             SessionKind::Droid | SessionKind::Devin | SessionKind::CursorCli => {
                 lock_held::can_reply(&self.config, &*self.table, target)
             }
+            // A Command Code tool runs under the `command-code` process whose
+            // record names this session, which names the caller on the
+            // socket (`command_code::caller`).
+            SessionKind::CommandCode => crate::relay::command_code::session(
+                &crate::relay::command_code::CommandCodeConfig::from_local(&self.config),
+                &*self.table,
+                self.config.uid,
+                &target.id,
+            )
+            .is_some(),
             // A Pi or Oh My Pi session's tools run under the process holding
             // its binding, which names the caller on the socket
             // (`pi_caller`), so while that binding is live it can answer.

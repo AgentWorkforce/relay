@@ -44,6 +44,7 @@ fn supported(kind: SessionKind) -> bool {
         | SessionKind::MuseOpen
         | SessionKind::OpenCodeOpen
         | SessionKind::Devin
+        | SessionKind::CommandCode
         | SessionKind::CursorCli
         | SessionKind::Copilot
         | SessionKind::Antigravity => true,

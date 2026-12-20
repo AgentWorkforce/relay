@@ -10,7 +10,7 @@ impl LocalSessions {
     /// The sessions the nearest agent process of this user's above `pid`
     /// (itself included) holds, when it is such a host and holds more than
     /// one; empty otherwise, and empty when the nearest agent is any other
-    /// (a Claude Code session, a CLI Codex, Grok, Muse, Devin, Cursor CLI,
+    /// (a Claude Code session, a CLI Codex, Grok, Muse, Devin, Command Code, Cursor CLI,
     /// Factory Droid, Copilot, or a Pi or Oh My Pi extension holder).
     pub(super) fn held_by_host(&self, pid: i32) -> Vec<Target> {
         let table = &*self.table;
@@ -78,6 +78,7 @@ impl LocalSessions {
                         )
                         || crate::relay::muse::is_muse_process(table, current)
                         || devin::is_devin_process(table, current)
+                        || crate::relay::command_code::is_command_code_process(table, current)
                         || cursor_cli::is_cursor_process(table, current)
                         || crate::relay::hook_agents::is_copilot_process(table, current)
                         || super::pi_caller::is_holder(&self.config, table, current)

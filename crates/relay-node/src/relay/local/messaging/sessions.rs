@@ -1,4 +1,4 @@
-//! Local session messaging runtimes: Codex, Devin, Cursor CLI, Factory Droid,
+//! Local session messaging runtimes: Codex, Devin, Command Code, Cursor CLI, Factory Droid,
 //! Copilot, Antigravity, Pi, and Oh My Pi.
 
 use super::super::{CodexRoute, LocalInjector};
@@ -267,6 +267,55 @@ impl MessagingHarness for CursorCliHarness {
         _framing: FramingPolicy,
     ) -> InjectOutcome {
         self.deliver_cursor(target, payload)
+    }
+}
+
+/// A Command Code session a person runs, reached through the inbox its
+/// lifecycle hooks drain.
+pub(super) struct CommandCodeHarness {
+    injector: Arc<LocalInjector>,
+}
+
+impl CommandCodeHarness {
+    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
+        Self { injector }
+    }
+}
+
+impl MessagingHarness for CommandCodeHarness {
+    fn runtime_id(&self) -> &'static str {
+        "command-code"
+    }
+
+    fn matches(&self, target: &Target) -> bool {
+        target.kind == SessionKind::CommandCode
+    }
+
+    fn capabilities(&self, _target: &Target) -> MessagingCapabilities {
+        capabilities_with_queue(
+            "Command Code inbox hooks",
+            DeliverySupport::unsupported(
+                "Command Code's inbox drains on PostToolUse mid-turn; stop-only queueing is not wired yet",
+            ),
+            "Command Code sessions have no direct interrupt route",
+            "Command Code delivers via PostToolUse / Stop hooks",
+        )
+    }
+
+    fn wake(
+        &self,
+        target: &Target,
+        payload: &MessagePayload,
+        _framing: FramingPolicy,
+    ) -> InjectOutcome {
+        crate::relay::command_code::send(
+            &crate::relay::command_code::CommandCodeConfig::from_local(&self.injector.config),
+            &*self.injector.table,
+            self.injector.config.uid,
+            &target.id,
+            &payload.id,
+            &payload.text,
+        )
     }
 }
 

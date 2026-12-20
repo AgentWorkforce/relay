@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 use QuestionCoverageState::{Covered, NotApplicable, NotCovered, Partial};
 
 /// Every kind of session, in the order the table lists them.
-pub const KINDS: [SessionKind; 17] = [
+pub const KINDS: [SessionKind; 18] = [
     SessionKind::ClaudeTerminal,
     SessionKind::ClaudeCloud,
     SessionKind::Codex,
@@ -33,6 +33,7 @@ pub const KINDS: [SessionKind; 17] = [
     SessionKind::OpenClaw,
     SessionKind::Hermes,
     SessionKind::Antigravity,
+    SessionKind::CommandCode,
 ];
 
 /// One kind's row: its name as people know it, its state and why.
@@ -112,6 +113,12 @@ Grok runs it for that tool and honours its refusal is not yet proven, so Grok as
             "ask_user_question, through Agent Relay's Devin hooks (devin_direct_delivery), which \
 are off until turned on; not where Devin's config holds a PreToolUse value that is not a list. \
 Its argument names are read from the Devin CLI itself; not yet proven in a live session.",
+        ),
+        SessionKind::CommandCode => row(
+            "Command Code",
+            NotCovered,
+            "Not yet: Agent Relay's Command Code hooks do not hand its questions over, so Command \
+Code asks as usual.",
         ),
         SessionKind::Droid => row(
             "Droid",
@@ -226,6 +233,7 @@ mod tests {
             SessionKind::OpenClaw => 14,
             SessionKind::Hermes => 15,
             SessionKind::Antigravity => 16,
+            SessionKind::CommandCode => 17,
         }
     }
 

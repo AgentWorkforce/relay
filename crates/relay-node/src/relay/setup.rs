@@ -128,13 +128,15 @@ impl Setup {
     }
 
     /// Whether a session of `kind` gets relayed messages without a hold:
-    /// Codex always; Claude Code when its setting accepts them; Devin and
-    /// Cursor CLI when the desktop's hooks are in their configuration —
+    /// Codex always; Claude Code when its setting accepts them; Devin,
+    /// Command Code and Cursor CLI when the desktop's hooks are in their
+    /// configuration —
     /// without them a staged inbox file is queued but never spoken.
     pub fn session_delivers_directly(&self, kind: SessionKind) -> bool {
         match kind {
             SessionKind::ClaudeTerminal => self.direct.delivers_directly(),
             SessionKind::Devin => self.hooks_on(crate::relay::devin::SETTING),
+            SessionKind::CommandCode => self.hooks_on(crate::relay::command_code::SETTING),
             SessionKind::CursorCli => self.hooks_on(crate::relay::cursor_cli::SETTING),
             _ => true,
         }

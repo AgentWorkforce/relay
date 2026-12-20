@@ -2423,6 +2423,7 @@ mod tests {
             (SessionKind::OpenCodeOpen, "OpenCode session"),
             (SessionKind::MuseOpen, "Muse session"),
             (SessionKind::Devin, "Devin session"),
+            (SessionKind::CommandCode, "Command Code session"),
             (SessionKind::CursorCli, "Cursor CLI session"),
             (SessionKind::Copilot, "Copilot chat"),
             (SessionKind::Antigravity, "Antigravity session"),

@@ -44,13 +44,14 @@ pub const RECORDS: [&str; 3] = [
 /// spawned here, as approvals from the owner's delegates let theirs; `connect_detected_tools` turns on the routes into the tools found here).
 /// An agent may turn them off. A setting whose
 /// value is `"on"`/`"off"` rather than a boolean counts `"on"` as on.
-pub const PERSON_TURNS_ON: [&str; 32] = [
+pub const PERSON_TURNS_ON: [&str; 33] = [
     "accept_spawns",
     "allow_self_registration",
     crate::relay::antigravity::DIRECT_DELIVERY_SETTING,
     "auto_activate",
     crate::relay::claude_dirs::CLOUD_SETTING,
     "codex_stop_hook",
+    crate::relay::command_code::SETTING,
     "connect_detected_tools",
     "contractor_access",
     "cursor_direct_delivery",
@@ -271,6 +272,7 @@ fn unavailable(key: &str) -> String {
         "openclaw_gateway" | "openclaw_unlimited_version" => Some("OpenClaw"),
         "hermes_agent" => Some("Hermes"),
         "devin_direct_delivery" => Some("Devin"),
+        crate::relay::command_code::SETTING => Some(crate::relay::command_code::LABEL),
         "cursor_direct_delivery" => Some("Cursor CLI"),
         "trusted_relay_senders" => Some("OpenClaw and Hermes"),
         _ => None,

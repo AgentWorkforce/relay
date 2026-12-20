@@ -722,6 +722,64 @@ pub fn devin_hook(development: bool) -> Result<()> {
     Ok(())
 }
 
+/// Agent Relay's Command Code lifecycle hook
+/// (`command_code::CommandCodeSettings` installs it). Reads Command Code's
+/// hook payload on stdin, records which session the `command-code` process
+/// above it holds, and prints the injection for the event: pending inbox
+/// messages as `additionalContext` after a tool call, or a `block` decision
+/// when the turn stops, with the build's turn-end advisory. The files are
+/// settled only once the answer is fully written. Any failure prints
+/// nothing and exits 0, so a hook boundary never breaks the session.
+pub fn command_code_hook(development: bool) -> Result<()> {
+    let mut input = Vec::new();
+    let _ = std::io::stdin().take(4 << 20).read_to_end(&mut input);
+    let payload = serde_json::from_slice::<Value>(&input).unwrap_or_else(|_| json!({}));
+    let Ok(home) = paths::home() else {
+        return Ok(());
+    };
+    let config = crate::relay::command_code::CommandCodeConfig::from_home(&home);
+    crate::relay::command_code::register(
+        &config,
+        &crate::relay::process::SystemProcesses::default(),
+        &payload,
+    );
+    let mut answer = crate::relay::command_code::hook_answer(&config, &payload);
+    let session = payload["session_id"].as_str().unwrap_or("");
+    let turn_end = (payload["hook_event_name"] == "Stop"
+        && !payload["stop_hook_active"].as_bool().unwrap_or(false)
+        && crate::relay::command_code::is_session_id(session))
+    .then(|| {
+        let socket = session_hook_socket(None, &hook_build(development))?;
+        let advisory = turn_end_take(&socket, SessionKind::CommandCode, session)?;
+        Some((socket, advisory))
+    })
+    .flatten();
+    if let Some((_, advisory)) = &turn_end {
+        let (output, consumed) = answer.unwrap_or_else(|| (json!({}), Vec::new()));
+        answer = Some((
+            crate::relay::turn_end_advisories::merge_stop(output, &advisory.text),
+            consumed,
+        ));
+    }
+    if let Some((output, consumed)) = answer {
+        let mut stdout = std::io::stdout();
+        let written = serde_json::to_vec(&output)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| {
+                stdout.write_all(&bytes)?;
+                stdout.write_all(b"\n")?;
+                stdout.flush()
+            });
+        if written.is_ok() {
+            crate::relay::devin::settle(&consumed);
+            if let Some((socket, advisory)) = &turn_end {
+                turn_end_shown(socket, SessionKind::CommandCode, session, &advisory.ids);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn owned_real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| {
         meta.file_type().is_dir() && crate::platform::fs::owned_by_current_user(&meta)

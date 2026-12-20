@@ -510,15 +510,47 @@ pub(crate) fn send_with_legacy_dev(
         }
         Ok(_) => {}
     }
-    let name = inbox::message_file(session_id, message_id);
     let inbox = config.inbox();
+    stage_in_inbox(&inbox, "Devin", table, session_id, message_id, text, || {
+        let Some(held) = held(config, table, uid, session_id) else {
+            return Some(InjectOutcome::Waiting(
+                "that Devin session is not running".into(),
+            ));
+        };
+        // An unreachable, over-long or refused frame falls back to the
+        // session's durable queue, which loses nothing the pipe would.
+        inject_fd(Path::new("/proc"), table, held.pid)
+            .filter(|fd| pipe_prompt(fd, session_id, message_id, text).is_ok())
+            .map(|_| InjectOutcome::Delivered)
+    })
+}
+
+/// Stages `text` as `session_id`'s message `message_id` in the hook-drained
+/// `inbox` (Devin's, or another harness's whose hooks share this queue),
+/// renamed into place once written and synced, so a hook boundary never
+/// reads a partial message. `label` names the harness in what the outcome
+/// says. A repeat of a delivery already staged or drained converges instead
+/// of staging again. `before_write` runs once the message is known to be
+/// new and in size: it refuses (the session is not running) or settles the
+/// delivery by another route, or with `None` lets it be staged.
+pub(crate) fn stage_in_inbox(
+    inbox: &Path,
+    label: &str,
+    table: &dyn ProcessTable,
+    session_id: &str,
+    message_id: &str,
+    text: &str,
+    before_write: impl FnOnce() -> Option<InjectOutcome>,
+) -> InjectOutcome {
+    let name = inbox::message_file(session_id, message_id);
+    let inbox = inbox.to_path_buf();
     let target = inbox.join(&name);
     // Route selection and staging share the hook/ACP claim lock. A racing
     // claimant cannot remove a staged file between observation and the pipe
     // fallback and make one delivery take both routes.
     let _route = match inbox::route_lock(&inbox) {
         Ok(lock) => lock,
-        Err(_) => return InjectOutcome::Retry("could not lock Devin's inbox".into()),
+        Err(_) => return InjectOutcome::Retry(format!("could not lock {label}'s inbox")),
     };
     if let Some(outcome) = inbox::observe_source_locked(&inbox, table, session_id, &name, text) {
         return outcome;
@@ -533,48 +565,40 @@ pub(crate) fn send_with_legacy_dev(
         return InjectOutcome::Delivered;
     }
     match inbox::recovery::retained(&inbox, &name) {
-        Ok(Some(path)) => return InjectOutcome::Refused(format!("This older oversized Devin message is retained for recovery at {}. It was not automatically delivered.",path.display())),
-        Err(_) => return InjectOutcome::Retry("Could not inspect Devin's retained message; its delivery remains queued.".into()),
+        Ok(Some(path)) => return InjectOutcome::Refused(format!("This older oversized {label} message is retained for recovery at {}. It was not automatically delivered.",path.display())),
+        Err(_) => return InjectOutcome::Retry(format!("Could not inspect {label}'s retained message; its delivery remains queued.")),
         Ok(None) => {},
     }
     match inbox::recovery::oversized_locked(&inbox, &target) {
-        Ok(Some(path)) => return InjectOutcome::Refused(format!("This older oversized Devin message is retained for recovery at {}. It was not automatically delivered.",path.display())),
-        Err(_) => return InjectOutcome::Retry("Could not inspect Devin's staged message; its delivery remains queued.".into()),
+        Ok(Some(path)) => return InjectOutcome::Refused(format!("This older oversized {label} message is retained for recovery at {}. It was not automatically delivered.",path.display())),
+        Err(_) => return InjectOutcome::Retry(format!("Could not inspect {label}'s staged message; its delivery remains queued.")),
         Ok(None) => {},
     }
     if target.exists() {
         match inbox::staged_body_matches(&target, text) {
             Ok(true) => {}
             Ok(false) => {
-                return InjectOutcome::Refused(
-                    "The same Devin message ID was reused with a different body.".into(),
-                )
+                return InjectOutcome::Refused(format!(
+                    "The same {label} message ID was reused with a different body."
+                ))
             }
             Err(_) => {
-                return InjectOutcome::Retry(
-                    "Could not read Devin's staged message; its delivery remains queued.".into(),
-                )
+                return InjectOutcome::Retry(format!(
+                    "Could not read {label}'s staged message; its delivery remains queued."
+                ))
             }
         }
-        return InjectOutcome::Accepted(
-            "in Devin's local inbox; delivery has not yet been confirmed".into(),
-        );
+        return InjectOutcome::Accepted(format!(
+            "in {label}'s local inbox; delivery has not yet been confirmed"
+        ));
     }
     if text.len() as u64 > inbox::MAX_TEXT {
-        return InjectOutcome::Refused(
-            "The Devin message exceeds the supported size; it was not staged.".into(),
-        );
+        return InjectOutcome::Refused(format!(
+            "The {label} message exceeds the supported size; it was not staged."
+        ));
     }
-    let Some(held) = held(config, table, uid, session_id) else {
-        return InjectOutcome::Waiting("that Devin session is not running".into());
-    };
-    if let Some(fd) = inject_fd(Path::new("/proc"), table, held.pid) {
-        match pipe_prompt(&fd, session_id, message_id, text) {
-            Ok(()) => return InjectOutcome::Delivered,
-            // An unreachable, over-long or refused frame falls back to the
-            // session's durable queue, which loses nothing the pipe would.
-            Err(_) => {}
-        }
+    if let Some(outcome) = before_write() {
+        return outcome;
     }
     if let Some(waiting) = inbox::capacity_outcome(&inbox) {
         return waiting;

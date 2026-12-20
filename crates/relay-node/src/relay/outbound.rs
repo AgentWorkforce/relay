@@ -422,10 +422,10 @@ pub enum Purpose {
 }
 
 fn is_supported_kind(kind: SessionKind) -> bool {
-    use SessionKind::{Antigravity, ClaudeTerminal, Codex, CursorCli, Devin};
+    use SessionKind::{Antigravity, ClaudeTerminal, Codex, CommandCode, CursorCli, Devin};
     matches!(
         kind,
-        Codex | ClaudeTerminal | Devin | CursorCli | Antigravity
+        Codex | ClaudeTerminal | Devin | CommandCode | CursorCli | Antigravity
     )
 }
 
