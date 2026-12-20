@@ -92,6 +92,14 @@ export interface SpawnInvokeParams {
    * core refuses a folder its owner has not shared (`spawn_account_refused`).
    */
   account?: string;
+  /**
+   * The Relay task the agent works on (`relay_tasks.id`): up to 128 letters,
+   * digits, `.`, `_`, `:` or `-`. Kept with the agent and echoed in its
+   * answer, for the task tree. Omit it (or send it empty) for no task. A
+   * connection bound by `authenticate` cannot carry it yet: the core refuses
+   * it there (`invalid_params`).
+   */
+  task_id?: string;
 }
 
 /** Which invocation family `spawn.status` reads. */
@@ -196,6 +204,7 @@ export const SPAWN_INVOKE_KEYS = [
   'directory',
   'idempotency_key',
   'account',
+  'task_id',
 ] as const satisfies readonly (keyof SpawnInvokeParams)[];
 export const SPAWN_STATUS_KEYS = [
   'caller_name',
@@ -214,6 +223,8 @@ export const SPAWN_RELEASE_KEYS = [
 const SEGMENT = /^[A-Za-z0-9_-]{1,200}$/;
 const MIN_KEY_LENGTH = 16;
 const MAX_TASK_BYTES = 64 * 1024;
+/** A task id the node keeps, as `valid_task_id` in relay-node reads it. */
+const TASK_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 
 /**
  * The default timeout of `spawn.invoke` and `spawn.release`: six minutes,
@@ -364,9 +375,18 @@ export async function spawnInvoke(
   // An empty or null account is the default login, as the core reads it:
   // not sent.
   const unset = params.account === '' || (params.account as unknown) === null;
-  const sent = unset ? { ...params, account: undefined } : params;
+  // Likewise an empty or null task_id is no task: not sent.
+  const noTask = params.task_id === '' || (params.task_id as unknown) === null;
+  const sent = {
+    ...params,
+    ...(unset ? { account: undefined } : {}),
+    ...(noTask ? { task_id: undefined } : {}),
+  };
   if (sent.account !== undefined && !accountRequest(sent.account)) {
     throw invalid('account', "must be a login folder's name under the home folder or an absolute path");
+  }
+  if (sent.task_id !== undefined && (typeof sent.task_id !== 'string' || !TASK_ID.test(sent.task_id))) {
+    throw invalid('task_id', 'must be 1 to 128 letters, digits, ".", "_", ":" or "-"');
   }
   return invocationOf(
     await client.call<SpawnControlInvocation>(

@@ -245,6 +245,24 @@ describe('spawn helpers', () => {
     expect(calls[3].params).not.toHaveProperty('account');
   });
 
+  it('send a task_id last, drop an empty one and refuse one the node would not keep', async () => {
+    const { client, calls } = fakeClient();
+    for (const task_id of ['a b', 'task/1', 'x'.repeat(129), 'é', 7 as unknown as string]) {
+      await invalidParams(spawnInvoke(client, { ...invoke, task_id }));
+    }
+    expect(calls).toEqual([]);
+    const id = '00000000-0000-4000-8000-000000000001';
+    await spawnInvoke(client, { ...invoke, account: '.claude-work', task_id: id });
+    expect(calls[0].params).toMatchObject({ account: '.claude-work', task_id: id });
+    expect(Object.keys(calls[0].params as object).slice(-2)).toEqual(['account', 'task_id']);
+    await spawnInvoke(client, { ...invoke, task_id: 'org:task.v1_x-' + 'y'.repeat(114) });
+    expect(calls[1].params).toHaveProperty('task_id');
+    await spawnInvoke(client, { ...invoke, task_id: '' });
+    expect(calls[2].params).not.toHaveProperty('task_id');
+    await spawnInvoke(client, { ...invoke, task_id: null as unknown as string });
+    expect(calls[3].params).not.toHaveProperty('task_id');
+  });
+
   it('refuse empty or oversized tasks without echoing them', async () => {
     const { client, calls } = fakeClient();
     await invalidParams(spawnInvoke(client, { ...invoke, task: '   \n' }));
