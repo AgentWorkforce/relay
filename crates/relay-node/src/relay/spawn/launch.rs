@@ -146,6 +146,23 @@ pub trait Spawner: Send + Sync {
     fn accounts(&self, _harness: HarnessId) -> Option<Vec<super::account::SpawnAccount>> {
         None
     }
+    /// Whether `harness` is in [`Self::available`], asking only that one.
+    fn is_available(&self, harness: HarnessId) -> bool {
+        self.available().contains(&harness)
+    }
+    /// Whether `harness` can start an agent under `account`, a shared
+    /// login folder it watches, though it is not in [`Self::available`]
+    /// with its default login. Blocking: it reads the folder.
+    fn available_in(&self, _harness: HarnessId, _account: &Path) -> bool {
+        false
+    }
+    /// What this computer's spawn node offers: [`Self::available`], then
+    /// each harness that is not but can still host an agent under one of
+    /// its shared logins ([`Self::available_in`]). Only those logins are
+    /// listed for it (`account::offered`). Blocking.
+    fn offered(&self) -> Vec<HarnessId> {
+        self.available()
+    }
     /// The folder of `target`'s session when `harness` can start an agent
     /// as a copy of it (`Launch::fork`); `None` when it cannot. Blocking.
     fn fork_directory(&self, _harness: HarnessId, _target: &Target) -> Option<PathBuf> {
@@ -381,6 +398,36 @@ impl Spawner for RegistrySpawner {
 
     fn accounts(&self, harness: HarnessId) -> Option<Vec<super::account::SpawnAccount>> {
         self.0.get(harness)?.spawn()?.accounts()
+    }
+
+    fn is_available(&self, harness: HarnessId) -> bool {
+        self.0
+            .get(harness)
+            .is_some_and(|adapter| adapter.spawn().is_some() && adapter.detect() == Installed::Yes)
+    }
+
+    fn available_in(&self, harness: HarnessId, account: &Path) -> bool {
+        self.0
+            .get(harness)
+            .and_then(|adapter| adapter.spawn())
+            .is_some_and(|facet| facet.spawnable_in(account))
+    }
+
+    fn offered(&self) -> Vec<HarnessId> {
+        let available = self.available();
+        self.0
+            .adapters()
+            .filter(|adapter| adapter.spawn().is_some())
+            .map(|adapter| adapter.descriptor().id)
+            .filter(|harness| {
+                available.contains(harness)
+                    || self.accounts(*harness).is_some_and(|accounts| {
+                        accounts.iter().any(|account| {
+                            account.shared && self.available_in(*harness, &account.path)
+                        })
+                    })
+            })
+            .collect()
     }
 
     fn find(&self, intent: &super::intents::Intent) -> Option<(Target, Option<SpawnedProcess>)> {

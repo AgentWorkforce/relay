@@ -255,6 +255,10 @@ pub struct HarnessConfigured {
     /// owner shares, the default first. Empty for a harness with no
     /// choice, which then lists none.
     pub accounts: Vec<super::account::SpawnAccount>,
+    /// Its default login can host an agent (`Spawner::is_available`), so
+    /// a spawn without `account`, and a fork, can run. `false` for a
+    /// harness offered only under a shared login (`Spawner::offered`).
+    pub default_login: bool,
 }
 
 /// What this node offers in every spawn capability. Most fields are stable
@@ -435,6 +439,8 @@ impl Advertisement {
             .configured
             .harnesses
             .iter()
+            // A fork names no login, so it runs under the default one.
+            .filter(|harness| harness.default_login)
             .map(|harness| harness.harness)
             .filter(|harness| crate::relay::spawn::fork::supported(*harness))
             .map(HarnessId::name)
@@ -927,6 +933,7 @@ mod tests {
                         billing: Billing::Subscription,
                         full_access: *harness == codex::ID,
                         accounts: Vec::new(),
+                        default_login: true,
                     })
                     .collect(),
             },
@@ -1178,6 +1185,30 @@ mod tests {
             json!(["grok"])
         );
         assert_eq!(fork(&[crate::relay::harness::opencode::ID]), None);
+    }
+
+    #[test]
+    fn a_harness_offered_only_under_a_shared_login_is_not_advertised_for_forks() {
+        // A fork names no login, so it would run under the default one,
+        // which cannot host an agent here.
+        let mut advertisement = advertisement(&[codex::ID, claude::ID], 0);
+        advertisement.configured.harnesses[0].default_login = false;
+        let frame = identity().heartbeat(&advertisement);
+        let capabilities = frame["capabilities"].as_array().unwrap();
+        // Still offered for a spawn that names that login.
+        assert!(capabilities.iter().any(|c| c["name"] == "spawn:codex"));
+        let fork = capabilities
+            .iter()
+            .find(|c| c["name"] == FORK_CAPABILITY)
+            .unwrap();
+        assert_eq!(fork["metadata"]["harnesses"], json!(["claude"]));
+        advertisement.configured.harnesses[1].default_login = false;
+        let frame = identity().heartbeat(&advertisement);
+        assert!(!frame["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == FORK_CAPABILITY));
     }
 
     #[test]

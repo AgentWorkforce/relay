@@ -1787,6 +1787,14 @@ impl Core {
             }
         }
         applied?;
+        // Whether a shared Codex home can host an agent decides whether the
+        // spawn node offers Codex (`Spawner::offered`): it is checked again.
+        if changes
+            .keys()
+            .any(|key| crate::relay::codex_dirs::is_home_setting(key))
+        {
+            self.sync_spawn_node_soon();
+        }
         Ok(self.settings())
     }
 

@@ -126,6 +126,29 @@ pub fn usable(accounts: Vec<SpawnAccount>, home: Option<&Path>) -> Vec<SpawnAcco
         .collect()
 }
 
+/// The logins `harness` offers on `spawner`, as published ([`usable`]):
+/// every shared one while its default login can host an agent
+/// (`Spawner::is_available`, which asks no other harness); otherwise only
+/// the shared ones it can still start an agent under
+/// (`Spawner::available_in`), so no login is listed that a spawn would
+/// then be refused for. Blocking: it reads the folders.
+pub fn offered(
+    spawner: &dyn super::launch::Spawner,
+    harness: crate::relay::harness::HarnessId,
+    home: Option<&Path>,
+) -> Vec<SpawnAccount> {
+    let accounts = spawner.accounts(harness).unwrap_or_default();
+    let hosting = if spawner.is_available(harness) {
+        accounts
+    } else {
+        accounts
+            .into_iter()
+            .filter(|account| account.shared && spawner.available_in(harness, &account.path))
+            .collect()
+    };
+    usable(hosting, home)
+}
+
 /// A network path (`\\server\share`, `\\?\UNC\…`) or device path: never
 /// touched for a spawn caller, since looking one up can reach out to
 /// another computer. No watched login folder is one.

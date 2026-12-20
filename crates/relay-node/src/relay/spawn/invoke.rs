@@ -256,7 +256,49 @@ impl Core {
                 message,
             ));
         }
-        if !self.plugins.spawner.available().contains(&request.harness) {
+        let available = self.plugins.spawner.available().contains(&request.harness);
+        // Before a place is taken: a login its owner does not share is
+        // refused with nothing started. Off the async workers and bounded
+        // (`account::Lookups`), as the working folder's check is: a folder
+        // on a volume that stalls must not hold the node or pile up threads.
+        // The same lookup says whether the harness can host an agent under
+        // that login when its default login cannot (`Spawner::available_in`).
+        let resolved = match &request.account {
+            None => None,
+            Some(requested) => {
+                let (spawner, harness, requested) = (
+                    self.plugins.spawner.clone(),
+                    request.harness,
+                    requested.clone(),
+                );
+                let key = format!("{}\0{}", harness.label(), requested.to_string_lossy());
+                let resolved = super::account::Lookups::shared()
+                    .run(key, super::account::LOOKUP_TIMEOUT, move || {
+                        let resolved = super::account::resolve(
+                            harness.label(),
+                            spawner.accounts(harness),
+                            &requested,
+                            crate::relay::paths::home().ok().as_deref(),
+                        );
+                        // Checked only when needed, on the folder as watched.
+                        let hosts = !available
+                            && resolved
+                                .as_ref()
+                                .is_ok_and(|account| spawner.available_in(harness, &account.path));
+                        (resolved, hosts)
+                    })
+                    .await
+                    .map_err(|error| match error {
+                        None => "spawn_failed: checking the chosen account timed out. Check that its folder is available, then retry.",
+                        Some(_) => "spawn_failed: could not check the chosen account",
+                    })?;
+                Some(resolved)
+            }
+        };
+        // A harness whose default login cannot host an agent is admitted
+        // only for a spawn naming a shared login that can; one without an
+        // account, or naming any other, is refused as before.
+        if !available && !matches!(&resolved, Some((Ok(_), true))) {
             let reason = self
                 .plugins
                 .spawner
@@ -269,35 +311,9 @@ impl Core {
                 });
             return Err(self.harness_unavailable(link, request.harness, reason));
         }
-        // Before a place is taken: a login its owner does not share is
-        // refused with nothing started. Off the async workers and bounded
-        // (`account::Lookups`), as the working folder's check is: a folder
-        // on a volume that stalls must not hold the node or pile up threads.
-        let account = match &request.account {
+        let account = match resolved {
             None => None,
-            Some(requested) => {
-                let (spawner, harness, requested) = (
-                    self.plugins.spawner.clone(),
-                    request.harness,
-                    requested.clone(),
-                );
-                let key = format!("{}\0{}", harness.label(), requested.to_string_lossy());
-                let resolved = super::account::Lookups::shared()
-                    .run(key, super::account::LOOKUP_TIMEOUT, move || {
-                        super::account::resolve(
-                            harness.label(),
-                            spawner.accounts(harness),
-                            &requested,
-                            crate::relay::paths::home().ok().as_deref(),
-                        )
-                    })
-                    .await
-                    .map_err(|error| match error {
-                        None => "spawn_failed: checking the chosen account timed out. Check that its folder is available, then retry.",
-                        Some(_) => "spawn_failed: could not check the chosen account",
-                    })??;
-                Some(resolved.path)
-            }
+            Some((resolved, _)) => Some(resolved?.path),
         };
         if self
             .store
