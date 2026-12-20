@@ -171,7 +171,9 @@ fn apply(
                 .into_iter()
                 .filter(|change| !covered(&change.key))
                 .collect();
-        let restore = restoring(&before, &applied);
+        // Only what still holds what this batch wrote is put back: another
+        // writer's value since is theirs, and stays.
+        let restore = still_written(restoring(&before, &applied), &core.settings(), changes);
         if !restore.is_empty() {
             if let Err(error) = core.set_settings(&restore) {
                 failures.push(error.message);
@@ -530,6 +532,48 @@ fn narrow_value(value: &Value) -> bool {
     matches!(value, Value::Bool(false))
         || value.as_str() == Some("off")
         || value.get("shared") == Some(&Value::Bool(false))
+}
+
+/// The part of `restore` whose setting still holds, in `now`, the value
+/// `changes` (this batch) wrote: a setting another writer changed since
+/// keeps that writer's value. Read under the batch's `writing()` lock,
+/// right before the put-back is written. A setting whose written value
+/// cannot be told is left as it is.
+fn still_written(
+    restore: Map<String, Value>,
+    now: &Map<String, Value>,
+    changes: &Map<String, Value>,
+) -> Map<String, Value> {
+    restore
+        .into_iter()
+        .filter(|(key, _)| {
+            let (asked_key, now_key) = match key.as_str() {
+                "direct_delivery" if !changes.contains_key("direct_delivery") => {
+                    ("direct_delivery_default", "direct_delivery")
+                }
+                key => (key, key),
+            };
+            let Some(asked) = changes.get(asked_key) else {
+                return false;
+            };
+            match key.as_str() {
+                "claude_config_dir" | CODEX_HOME => {
+                    let list = match key.as_str() {
+                        CODEX_HOME => CODEX_HOMES,
+                        _ => "claude_config_dirs",
+                    };
+                    let path = asked["path"].as_str().map(str::trim);
+                    now.get(list)
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .find(|folder| folder["path"].as_str() == path)
+                        .is_some_and(|folder| folder["shared"] == asked["shared"])
+                }
+                _ => now.get(now_key) == Some(asked),
+            }
+        })
+        .collect()
 }
 
 /// The change that puts back each applied setting, in the shape a change
@@ -2562,6 +2606,82 @@ mod tests {
             );
             assert!(!refused_off(key, Some(false)).0, "{key}");
         }
+    }
+
+    /// A tool setting of any value, kept by a test extension.
+    struct Kept {
+        key: &'static str,
+        value: std::sync::Mutex<Value>,
+    }
+
+    impl crate::relay::agents::SettingsExtension for Kept {
+        fn get(&self) -> Map<String, Value> {
+            let mut values = Map::new();
+            values.insert(self.key.into(), self.value.lock().unwrap().clone());
+            values
+        }
+
+        fn set(&self, key: &str, value: &Value) -> Option<Result<(), String>> {
+            (key == self.key).then(|| {
+                *self.value.lock().unwrap() = value.clone();
+                Ok(())
+            })
+        }
+    }
+
+    /// `key` starts at `start`; the batch writes `asked` and is refused
+    /// after another process (when `other` is given) wrote it: its value
+    /// afterwards.
+    fn refused_with(key: &'static str, start: Value, asked: Value, other: Option<Value>) -> Value {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let kept = std::sync::Arc::new(Kept {
+            key,
+            value: std::sync::Mutex::new(start),
+        });
+        let writer = kept.clone();
+        let core = core_with(
+            &root,
+            vec![
+                kept.clone(),
+                OtherWriter::extension(move || {
+                    if let Some(value) = other {
+                        *writer.value.lock().unwrap() = value;
+                    }
+                }),
+            ],
+        );
+        let mut batch = map(json!({OTHER_WRITER: true}));
+        batch.insert(key.into(), asked);
+        let (_, outcome, unrestored) = apply(&core, &batch, "agent").unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(unrestored, None);
+        let value = kept.value.lock().unwrap().clone();
+        value
+    }
+
+    /// A setting that widens nothing is put back while it holds what the
+    /// batch wrote, and keeps another process's value written since.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_a_retention_another_process_set() {
+        let key = "history_retention_days";
+        assert_eq!(refused_with(key, json!(30), json!(90), None), json!(30));
+        assert_eq!(
+            refused_with(key, json!(30), json!(90), Some(json!(7))),
+            json!(7)
+        );
+    }
+
+    /// The batch turns a widening setting off when it is off already, and
+    /// another process turns it on while the batch runs: the put-back to
+    /// off from what was read before does not override that On.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_a_widening_setting_another_process_turned_on() {
+        let key = "contractor_access";
+        assert_eq!(
+            refused_with(key, json!(false), json!(false), Some(json!(true))),
+            json!(true)
+        );
     }
 
     /// A tool setting not yet classified counts as widening: a refused
