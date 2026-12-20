@@ -28,11 +28,59 @@ pub fn enabled() -> bool {
 }
 
 /// Held by tests that set the process-wide flag or depend on its value.
+/// In test builds a store load or save (`adopt`) sets the flag only on the
+/// thread holding it, so another test's store cannot flip the flag under
+/// the holder, and the holder's own loads and saves still set it.
 #[cfg(test)]
-pub static FLAG_LOCK: Mutex<()> = Mutex::new(());
+pub static FLAG_LOCK: FlagLock = FlagLock(Mutex::new(()));
+
+#[cfg(test)]
+thread_local! {
+    static HOLDS_FLAG_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `FLAG_LOCK`: a mutex that remembers which thread holds it.
+#[cfg(test)]
+pub struct FlagLock(Mutex<()>);
+
+/// Held while a test owns the flag. Not `Send` (it holds a `MutexGuard`), so
+/// it is dropped on the thread that took it.
+#[cfg(test)]
+pub struct FlagGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl FlagLock {
+    /// Takes the lock, recovering it from a test that panicked holding it.
+    /// Returns a `LockResult` so callers keep `.lock().unwrap…()`.
+    pub fn lock(&'static self) -> std::sync::LockResult<FlagGuard> {
+        let held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        HOLDS_FLAG_LOCK.with(|holds| holds.set(true));
+        Ok(FlagGuard(held))
+    }
+}
+
+#[cfg(test)]
+impl Drop for FlagGuard {
+    fn drop(&mut self) {
+        HOLDS_FLAG_LOCK.with(|holds| holds.set(false));
+    }
+}
 
 pub fn set_enabled(on: bool) {
     COMPACT.store(on, Ordering::Relaxed);
+}
+
+/// Sets the flag from the store as it loads or a save adopts it
+/// (`StoreHandle::open_agent_store`, `HandleState::saved`). Outside test
+/// builds this is `set_enabled`. In test builds only the thread holding
+/// `FLAG_LOCK` sets it, so tests running side by side cannot race a test
+/// that owns the flag.
+pub fn adopt(on: bool) {
+    #[cfg(test)]
+    if !HOLDS_FLAG_LOCK.with(std::cell::Cell::get) {
+        return;
+    }
+    set_enabled(on);
 }
 
 /// What one thread's history holds of one message's whole text.
