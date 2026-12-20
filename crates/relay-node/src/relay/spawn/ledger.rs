@@ -440,28 +440,33 @@ fn inventory_entry(registration: &Registration) -> Option<(String, InventoryAgen
     Some((spawn.node_id.clone(), agent))
 }
 
-/// Who spawned the agent: its recorded orchestrator, else the requester
-/// Relaycast vouched for (spawns from before orchestrators were kept).
+/// Who spawned the agent: its orchestrator when the node verified it, else
+/// the requester Relaycast vouched for (which also covers spawns from before
+/// orchestrators were kept), else an unchecked claim, marked unverified so
+/// it is never shown as a confirmed parent.
 fn spawned_by(spawn: &crate::relay::store::SpawnOrigin) -> Option<crate::relay::state::SpawnedBy> {
-    if let Some(orchestrator) = spawn
+    let named = spawn
         .orchestrator
         .as_ref()
-        .filter(|o| o.name.is_some() || o.agent_id.is_some())
-    {
-        return Some(crate::relay::state::SpawnedBy {
-            name: orchestrator.name.clone(),
-            agent_id: orchestrator.agent_id.clone(),
-            verified: orchestrator.verified,
-        });
+        .filter(|o| o.name.is_some() || o.agent_id.is_some());
+    let claim = |o: &crate::relay::store::SpawnOrchestrator, verified: bool| {
+        crate::relay::state::SpawnedBy {
+            name: o.name.clone(),
+            agent_id: o.agent_id.clone(),
+            verified,
+        }
+    };
+    if let Some(orchestrator) = named.filter(|o| o.verified) {
+        return Some(claim(orchestrator, true));
     }
-    spawn
-        .requester
-        .as_ref()
-        .map(|requester| crate::relay::state::SpawnedBy {
+    if let Some(requester) = &spawn.requester {
+        return Some(crate::relay::state::SpawnedBy {
             name: Some(requester.name.clone()),
             agent_id: Some(requester.agent_id.clone()),
             verified: true,
-        })
+        });
+    }
+    named.map(|orchestrator| claim(orchestrator, false))
 }
 
 #[cfg(test)]
@@ -497,6 +502,17 @@ mod spawned_by_tests {
         let by = spawned_by(&origin(
             json!({"requester": {"name": "grokbot", "agentID": "agent_grok"}}),
         ))
+        .unwrap();
+        assert_eq!(by.name.as_deref(), Some("grokbot"));
+        assert!(by.verified);
+    }
+
+    #[test]
+    fn a_vouched_requester_wins_over_an_unchecked_claim() {
+        let by = spawned_by(&origin(json!({
+            "orchestrator": {"name": "stale-lead"},
+            "requester": {"name": "grokbot", "agentID": "agent_grok"}
+        })))
         .unwrap();
         assert_eq!(by.name.as_deref(), Some("grokbot"));
         assert!(by.verified);
