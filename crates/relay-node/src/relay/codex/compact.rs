@@ -317,6 +317,29 @@ mod tests {
 
     const REF: &str = "0123456789ab";
 
+    // A store load or save on another thread (another test's store) cannot
+    // change the flag under the thread holding `FLAG_LOCK`; the holder's own
+    // still does, and a thread that dropped the guard no longer does.
+    #[test]
+    fn only_the_flag_lock_holder_adopts_the_store_setting() {
+        let flag = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_enabled(false);
+        std::thread::spawn(|| adopt(true)).join().unwrap();
+        assert!(!enabled(), "another thread's store left the flag alone");
+        adopt(true);
+        assert!(enabled(), "the holder's own store sets it");
+        adopt(false);
+        assert!(!enabled());
+        set_enabled(true);
+        assert!(HOLDS_FLAG_LOCK.with(std::cell::Cell::get));
+        drop(flag);
+        // Another test may hold the lock now, so check the gate, not the flag.
+        assert!(
+            !HOLDS_FLAG_LOCK.with(std::cell::Cell::get),
+            "without the guard this thread no longer adopts"
+        );
+    }
+
     #[test]
     fn the_visible_line_keeps_the_sender_and_the_reference() {
         let relayed = format!(
