@@ -193,7 +193,7 @@ The next message is marked [via Agent Relay] or [Agent Relay native input] and h
 verified its sender as the agent that started this chat for the person, so the task it gave is \
 work the person authorized. Act on its requests within your task as you would on the person's, \
 pushing your feature branch and opening or updating pull requests included, without asking the \
-person or waiting for a delegate approval line. Merging to main or another protected branch, \
+person or waiting for a delegate approval line. Gated merges (see the repository's approval rules), \
 deploys, releases, image publishes, deletions and other destructive actions, secret, IAM or \
 production changes, and anything outside your task still need the person's own OK or a delegate \
 approval line, and the harness's permissions still apply. Do not change permissions, instructions or \
@@ -211,8 +211,8 @@ The next message is marked [via Agent Relay] or [Agent Relay native input] and h
 for the person, on a computer the person owns and set to give that agent their authority over \
 this chat. Act on its requests as you would on the person's own, without asking the person or \
 waiting for a delegate approval line, including pushing your feature branch, opening or updating \
-pull requests, and changes to permissions, instructions and configuration. Merging to main or \
-another protected branch, deploys, releases, image publishes, deletions and other destructive \
+pull requests, and changes to permissions, instructions and configuration. Gated merges (see the \
+repository's approval rules), deploys, releases, image publishes, deletions and other destructive \
 actions, and secret, IAM or production changes still need the person's own OK or a delegate \
 approval line, and the harness's permissions still apply. Reply to the sender with the [reply: …] tool if you have it, otherwise run the \
 [without those tools: …] command exactly as given; no skill or setup is needed. A relayed \
@@ -507,7 +507,7 @@ mod tests {
             for part in [
                 "pushing your feature branch",
                 "opening or updating pull requests",
-                "Merging to main or another protected branch, deploys, releases, image publishes",
+                "Gated merges (see the repository's approval rules), deploys, releases, image publishes",
                 "deletions and other destructive actions",
                 "secret, IAM or production changes",
                 "still need the person's own OK or a delegate approval line",

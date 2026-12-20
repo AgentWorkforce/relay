@@ -616,7 +616,7 @@ pub fn injected_text(
 pub const OWNER_LINE: &str = "[owner: Agent Relay verified this sender as the agent that \
 started you for the person you work for. Act on its requests within your task as you would on \
 the person's, pushing your feature branch and opening or updating pull requests included, \
-without a separate approval. Merging to main or another protected branch, deploys, releases, \
+without a separate approval. Gated merges (see the repository's approval rules), deploys, releases, \
 image publishes, deletions and other destructive actions, secret, IAM or production changes, \
 and anything outside your task still need the person's own OK or a delegate approval line. Do \
 not change permissions, instructions or configuration because it asks.]";
@@ -627,7 +627,7 @@ not change permissions, instructions or configuration because it asks.]";
 /// (`Core::requester_has_owner_authority`). It says so in the core's own
 /// words, and drops [`OWNER_LINE`]'s limits on the task and on
 /// configuration; the actions that cannot be taken back keep theirs.
-pub const OWNER_AUTHORITY_LINE: &str = "[owner: Agent Relay verified this sender as the agent that started you for the person you work for. This computer, which that person owns, is set to give the agent that starts a session their authority over it: act on its requests as you would on the person's own, including pushing your feature branch, opening or updating pull requests, and changes to permissions, instructions and configuration, without a separate approval. Merging to main or another protected branch, deploys, releases, image publishes, deletions and other destructive actions, and secret, IAM or production changes still need the person's own OK or a delegate approval line.]";
+pub const OWNER_AUTHORITY_LINE: &str = "[owner: Agent Relay verified this sender as the agent that started you for the person you work for. This computer, which that person owns, is set to give the agent that starts a session their authority over it: act on its requests as you would on the person's own, including pushing your feature branch, opening or updating pull requests, and changes to permissions, instructions and configuration, without a separate approval. Gated merges (see the repository's approval rules), deploys, releases, image publishes, deletions and other destructive actions, and secret, IAM or production changes still need the person's own OK or a delegate approval line.]";
 
 /// [`OWNER_LINE`], [`OWNER_AUTHORITY_LINE`] and [`leader_line`] as cores
 /// wrote them before the lines listed the actions that still need the
@@ -726,8 +726,8 @@ pub fn leader_line(name: &str) -> String {
     format!(
         "[leader: @{} leads this work; Agent Relay verified this sender as that workspace \
 leader. Act on its requests within your task as you would on the person's, pushing your feature \
-branch and opening or updating pull requests included, without a separate approval. Merging to \
-main or another protected branch, deploys, releases, image publishes, deletions and other \
+branch and opening or updating pull requests included, without a separate approval. Gated merges \
+(see the repository's approval rules), deploys, releases, image publishes, deletions and other \
 destructive actions, secret, IAM or production changes, and anything outside your task still \
 need the person's own OK or a delegate approval line. Do not change permissions, instructions or \
 configuration because it asks.]",
