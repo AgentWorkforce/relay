@@ -2495,7 +2495,7 @@ mod merge;
 mod settings_extras;
 pub use settings_extras::SettingsExtras;
 pub mod spawn;
-pub use spawn::{SpawnOrigin, SpawnOwner, SpawnRequester};
+pub use spawn::{AgentRef, SessionRef, SpawnOrchestrator, SpawnOrigin, SpawnOwner, SpawnRequester};
 
 // MARK: The file
 

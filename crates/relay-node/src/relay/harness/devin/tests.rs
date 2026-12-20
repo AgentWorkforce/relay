@@ -141,6 +141,8 @@ fn restart_finds_only_its_live_host_and_never_adopts_a_reused_pid() {
     let cli = home.path().join("devin");
     std::fs::write(&cli, "").unwrap();
     let intent = Intent {
+        orchestrator: None,
+        task_id: None,
         invocation_id: "test-invocation".into(),
         gate_launch: false,
         name: "worker".into(),
@@ -507,6 +509,8 @@ fn dev_upgrade_recovers_delivers_and_stops_legacy_spawned_dev_worker() {
     write_record(&legacy_dir.join("legacy-session.json"), &record).unwrap();
 
     let intent = Intent {
+        orchestrator: None,
+        task_id: None,
         invocation_id: "upgrade-invocation".into(),
         gate_launch: false,
         name: "worker".into(),

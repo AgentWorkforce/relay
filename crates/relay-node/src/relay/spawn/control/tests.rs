@@ -529,3 +529,58 @@ fn release_receipts_match_the_shared_vectors() {
 }
 
 mod callers;
+
+#[test]
+fn a_session_caller_sends_its_own_identity_as_owner_with_an_optional_task() {
+    // A Claude or Codex session spawning through native spawn controls is
+    // named by the registration this core authenticated, never by params.
+    let caller_registration = registered();
+    let orchestrator =
+        crate::relay::spawn::orchestrator::of_session(&caller_registration, "test-desk");
+    let caller = Caller::Session {
+        agent_id: caller_registration.agent_id.clone(),
+        token: Secret::new("test-agent-secret"),
+        recheck: None,
+        orchestrator,
+    };
+    let mut params: SpawnInvokeParams = serde_json::from_value(json!({"node_id":"n",
+        "node_name":"desk","name":"w1","harness":"claude","task":"go","directory":"/tmp",
+        "idempotency_key":"spawn-test-20261015-0001"}))
+    .unwrap();
+    let input = session_provenance(&caller, &params).unwrap();
+    assert_eq!(
+        Value::Object(input.clone()),
+        json!({"owner": {"name": "test-caller", "agent_id": "agent_caller", "agent_ref": {
+            "session": {"source": "codex", "sessionId": "thread-test"},
+            "registrationRef": "agent_caller",
+            "relayAddress": "test-caller@test-desk-agent_caller"}}})
+    );
+    // What the receiving node reads back is the same agent, still a claim.
+    let claimed = crate::relay::spawn::orchestrator::claimed_owner(&Value::Object(input)).unwrap();
+    assert_eq!(claimed.agent_id.as_deref(), Some("agent_caller"));
+    assert!(!claimed.verified);
+
+    params.task_id = Some("task-1".into());
+    let input = session_provenance(&caller, &params).unwrap();
+    assert_eq!(input["task_id"], "task-1");
+}
+
+#[test]
+fn spawn_invoke_params_take_an_optional_task_id_and_never_an_owner() {
+    let base = json!({"node_id":"n","node_name":"desk","name":"w1","harness":"claude",
+        "task":"go","directory":"/tmp","idempotency_key":"spawn-test-20261015-0001"});
+    let plain: SpawnInvokeParams = serde_json::from_value(base.clone()).unwrap();
+    assert_eq!(plain.task_id, None);
+    assert!(serde_json::to_value(&plain)
+        .unwrap()
+        .get("task_id")
+        .is_none());
+    let mut with_task = base.clone();
+    with_task["task_id"] = json!("task-1");
+    let with_task: SpawnInvokeParams = serde_json::from_value(with_task).unwrap();
+    assert_eq!(with_task.task_id.as_deref(), Some("task-1"));
+    // The owner is the authenticated caller; a caller cannot claim another.
+    let mut claimed = base;
+    claimed["owner"] = json!({"name": "someone-else"});
+    assert!(serde_json::from_value::<SpawnInvokeParams>(claimed).is_err());
+}

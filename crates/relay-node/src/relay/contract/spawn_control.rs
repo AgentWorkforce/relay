@@ -33,6 +33,15 @@ pub struct SpawnInvokeParams {
     /// that would ignore it is never asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// The Relay task the agent works on (`relay_tasks.id`): up to 128
+    /// letters, digits, `.`, `_`, `:` or `-`. Sent on with the spawn, kept
+    /// with the agent and echoed in its answer, for the task tree. A
+    /// session caller's own identity is sent as the spawn's `owner` with
+    /// it; neither is ever read from these parameters. Omitted, no task.
+    /// Service callers' strict spawns cannot carry it yet and are refused
+    /// (`invalid_params`) when it is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
