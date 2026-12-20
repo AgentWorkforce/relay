@@ -280,6 +280,12 @@ pub trait SpawnFacet: Send + Sync {
     fn fork_directory(&self, _target: &Target) -> Option<PathBuf> {
         None
     }
+    /// Every login folder this harness watches, shared or not, for a spawn
+    /// to run under (`Launch::account`); `None` when it has no logins to
+    /// choose between, so a spawn naming one is refused.
+    fn accounts(&self) -> Option<Vec<crate::relay::spawn::account::SpawnAccount>> {
+        None
+    }
     /// The session and process of a spawn a restart interrupted, from what
     /// its intent recorded.
     fn find(&self, intent: &Intent) -> Option<(Target, Option<SpawnedProcess>)> {

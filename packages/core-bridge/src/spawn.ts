@@ -40,6 +40,28 @@ export interface SpawnControlTarget {
   active_agents: number;
   reserved_agents: number;
   max_agents: number;
+  /**
+   * The logins a spawn on this target may choose (`SpawnInvokeParams.account`):
+   * the config folders its owner shares, per harness, the default first.
+   * Empty for a node that offers no choice; an older core omits it.
+   */
+  accounts?: SpawnControlAccount[];
+}
+
+/** One login a spawn may run under (`SpawnControlAccount`). */
+export interface SpawnControlAccount {
+  /** The harness it is a login of (`claude`, `codex`). */
+  harness: string;
+  /**
+   * The folder's bare name under the node's home (`.claude-work`, `.claude`
+   * for the default), never a path with the home in it: the value of
+   * `SpawnInvokeParams.account`.
+   */
+  path: string;
+  /** What a picker shows: the same bare name. */
+  label: string;
+  /** The harness's default login, which a spawn without `account` uses. */
+  default: boolean;
 }
 
 /** The result of `spawn.targets`. */
@@ -61,6 +83,15 @@ export interface SpawnInvokeParams {
   task: string;
   directory: string;
   idempotency_key: string;
+  /**
+   * The login the agent runs under: one of the target's `accounts` for this
+   * harness, by its `path` (a bare folder name under the node's home, such
+   * as `.claude-work`), or an absolute folder path. The node takes an
+   * absolute path from any caller, but only for a folder it watches and its
+   * owner shares. Anything else is refused. Omit it for the harness's default login. The
+   * core refuses a folder its owner has not shared (`spawn_account_refused`).
+   */
+  account?: string;
 }
 
 /** Which invocation family `spawn.status` reads. */
@@ -107,6 +138,7 @@ export const SPAWN_ERROR_CODES = [
   'spawn_target_offline',
   'spawn_agent_name_in_use',
   'spawn_disabled',
+  'spawn_account_refused',
   'release_identity_mismatch',
   'release_failed',
   'handler_unavailable',
@@ -163,6 +195,7 @@ export const SPAWN_INVOKE_KEYS = [
   'task',
   'directory',
   'idempotency_key',
+  'account',
 ] as const satisfies readonly (keyof SpawnInvokeParams)[];
 export const SPAWN_STATUS_KEYS = [
   'caller_name',
@@ -277,6 +310,22 @@ export async function spawnTargets(client: CoreClient, options?: CallOptions): P
 }
 
 /**
+ * A bare folder name under the home folder (`.claude-work`): one component,
+ * not `.` or `..`, with no separator, drive or NUL.
+ */
+function bareName(name: string): boolean {
+  return name.length > 0 && name.length <= 255 && name !== '.' && name !== '..' && !/[/\\:\0]/.test(name);
+}
+
+/** What `account` may be: a bare folder name, or an absolute path. */
+function accountRequest(account: unknown): boolean {
+  return (
+    typeof account === 'string' &&
+    (bareName(account) || (path.isAbsolute(account) && !account.includes('\0')))
+  );
+}
+
+/**
  * Starts an agent on this computer's own spawn node (`spawn.invoke`). This
  * makes Relaycast calls; poll on a second connection while it runs.
  * @param client - A greeted connection to the Agent Relay core.
@@ -312,10 +361,17 @@ export async function spawnInvoke(
   ) {
     throw invalid('directory', 'must be an absolute path');
   }
+  // An empty or null account is the default login, as the core reads it:
+  // not sent.
+  const unset = params.account === '' || (params.account as unknown) === null;
+  const sent = unset ? { ...params, account: undefined } : params;
+  if (sent.account !== undefined && !accountRequest(sent.account)) {
+    throw invalid('account', "must be a login folder's name under the home folder or an absolute path");
+  }
   return invocationOf(
     await client.call<SpawnControlInvocation>(
       'spawn.invoke',
-      pick(params, SPAWN_INVOKE_KEYS),
+      pick(sent, SPAWN_INVOKE_KEYS),
       spawnActionOptions(options)
     )
   );

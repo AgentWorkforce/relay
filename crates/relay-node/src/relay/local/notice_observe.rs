@@ -18,7 +18,13 @@ impl LocalInjector {
             // always uses this injector's own router, fleet-bound or not.
             // Observe that same router's queue and rollout.
             SessionKind::Codex if notice_uses_codex_router(registration) => {
-                observe_codex_notice(&self.codex, &registration.target.id, message_id)
+                // The thread's own Codex home's router, the default as before.
+                match self.bookkeeping_router(&registration.target) {
+                    Some(router) => {
+                        observe_codex_notice(&router, &registration.target.id, message_id)
+                    }
+                    None => NoticeObservation::Unsupported,
+                }
             }
             // A relay-spawned Codex is first offered to its harness, whose
             // app-server turn leaves no queue item; the router cannot tell a

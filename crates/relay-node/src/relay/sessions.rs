@@ -266,6 +266,13 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// Shared fleet ownership refresh, once per cadence rather than per domain.
     fn refresh_presentation_authority(&self) {}
 
+    /// Whether a registered session missing from the listing is still left
+    /// out of it, as [`Self::filter_presentation`] leaves its row out.
+    /// Must use cached data only.
+    fn presentation_hides(&self, _target: &Target) -> bool {
+        false
+    }
+
     /// Apply the latest shared authority to both fresh and retained rows.
     /// Must use cached data only; called on the presentation task.
     fn filter_presentation(&self, sessions: Vec<DiscoveredSession>) -> Vec<DiscoveredSession> {
@@ -412,6 +419,23 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// records this active turn, with trusted writer/uid/start/lock proof.
     /// Consuming hooks cannot use an inherited parent session id alone. May block.
     fn codex_hook_turn_matches(&self, _pid: i32, _thread: &str, _turn: &str) -> bool {
+        false
+    }
+
+    /// The Codex home `thread` is proven in now, for its hook's inbox
+    /// (`codex::stop_hook::HomeHooks`): `Some(None)` for the desktop's
+    /// default home, `Some(Some(home))` for another shared home, `None`
+    /// while that cannot be proven (in two homes, or its home cannot be
+    /// read or is no longer shared). May block.
+    fn codex_hook_home(&self, _thread: &str) -> Option<Option<std::path::PathBuf>> {
+        Some(None)
+    }
+
+    /// Whether no Codex home's catalog holds `thread` yet, and none ever
+    /// proved it (a session so new its rollout is not indexed): only then
+    /// may its SessionStart name a home before the home is proven. Every
+    /// catalog must be readable. May block.
+    fn codex_hook_thread_is_new(&self, _thread: &str) -> bool {
         false
     }
 

@@ -115,6 +115,8 @@ pub enum CloudError {
     Status {
         status: u16,
         message: Option<String>,
+        /// Cloud's machine-readable error code, if it sent one.
+        code: Option<String>,
     },
     /// Cloud could not be reached, or answered with something unreadable.
     Unreachable,
@@ -332,6 +334,10 @@ pub fn status_error(answer: &Answer) -> CloudError {
     CloudError::Status {
         status: answer.status,
         message: (answer.status < 500).then(|| answer.message()).flatten(),
+        code: answer.body["code"]
+            .as_str()
+            .or(answer.body["error"]["code"].as_str())
+            .map(str::to_string),
     }
 }
 
@@ -481,6 +487,7 @@ pub fn identity_from_whoami(value: Value) -> Result<Identity, CloudError> {
     let user_id = string(user, "id").ok_or(CloudError::Status {
         status: 200,
         message: Some("Agent Relay did not say who is signed in.".into()),
+        code: None,
     })?;
     Ok(Identity {
         user_id,
@@ -552,6 +559,13 @@ mod tests {
             status_error(&denied),
             CloudError::Status { status: 403, .. }
         ));
+        let coded = answer(
+            403,
+            json!({"code": "desktop_proof_required", "error": "Forbidden"}),
+        );
+        assert!(matches!(status_error(&coded), CloudError::Status {
+            status: 403, code: Some(code), ..
+        } if code == "desktop_proof_required"));
         let other = answer(409, json!({"error": "gate_only"}));
         assert!(matches!(
             status_error(&other),

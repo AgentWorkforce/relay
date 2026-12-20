@@ -352,6 +352,10 @@ impl Core {
                         harness: *harness,
                         billing: settings.billing(*harness),
                         full_access: settings.full_access(*harness),
+                        accounts: super::account::usable(
+                            self.plugins.spawner.accounts(*harness).unwrap_or_default(),
+                            crate::relay::paths::home().ok().as_deref(),
+                        ),
                     })
                     .collect(),
             },

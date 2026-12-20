@@ -94,6 +94,7 @@ interface FlowSpawnInvokeParams {
   task: string;
   directory: string;
   idempotency_key: string;
+  account?: string;
 }
 
 interface FlowSpawnStatusParams {

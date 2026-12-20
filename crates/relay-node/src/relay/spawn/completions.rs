@@ -295,6 +295,7 @@ impl Core {
             fork_from: None,
             approval_profile: spawn.approval_profile,
             launch_credential: None,
+            account: None,
         };
         Scope::new(&registration.base_url, key)
             .save(

@@ -406,6 +406,7 @@ mod tests {
             fork_from: Some("planner".into()),
             approval_profile: None,
             launch_credential: None,
+            account: None,
         }
     }
 

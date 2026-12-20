@@ -1,8 +1,14 @@
 //! The route Agent Relay's Codex hook asks (`codex::stop_hook`):
 //!
 //! ```text
-//! POST /codex/stop-hook   {"session_id", "turn_id", "hook_event_name", "stop_hook_active"}
+//! POST /codex/stop-hook   {"session_id", "turn_id", "hook_event_name", "stop_hook_active",
+//!                          "codex_home"}
 //! ```
+//!
+//! `codex_home` is the hook's own `CODEX_HOME`, absent for the default
+//! home. It picks that home's hook inbox (`codex::stop_hook::HomeHooks`); a
+//! home that is not watched and shared is refused, and a message is handed
+//! over only to a thread proven in the home the call names.
 //!
 //! At SessionStart it answers with the session's Agent Relay preamble
 //! (`hosted_mcp::codex_preamble`); after a tool call and at a stop, with the
@@ -43,6 +49,10 @@ const JOIN_POLL: Duration = Duration::from_millis(250);
 #[cfg(test)]
 #[path = "codex_stop/affinity.rs"]
 mod affinity;
+
+#[cfg(test)]
+#[path = "codex_stop/homes.rs"]
+mod homes;
 
 /// Repeat the manual MCP join route after a verified tool call if the
 /// SessionStart context was missed. This does not register the chat.
@@ -113,9 +123,10 @@ impl Outbound {
         if uid != self.uid {
             return Err(OutboundError::not_this_user());
         }
-        let Some(inbox) = self.core.plugins.codex_stop_hook.clone() else {
+        let Some(default_inbox) = self.core.plugins.codex_stop_hook.clone() else {
             return Ok(json!({}));
         };
+        let inbox = self.codex_hook_inbox(default_inbox, fields)?;
         let thread = fields
             .get("session_id")
             .and_then(Value::as_str)
@@ -147,10 +158,24 @@ impl Outbound {
                 .filter(|cwd| std::path::Path::new(cwd).is_absolute())
                 .map(str::to_string);
             let compacted = fields.get("source").and_then(Value::as_str) == Some(COMPACT_SOURCE);
-            return self.codex_session_start(pid, thread, cwd, compacted).await;
+            // The registration wait runs from here, the home proof included.
+            let deadline = tokio::time::Instant::now() + JOIN_WAIT;
+            if !self.codex_hook_home_allows(&inbox, &thread, true).await {
+                return Err(OutboundError::not_a_session());
+            }
+            return self
+                .codex_session_start(pid, thread, cwd, compacted, &inbox, deadline)
+                .await;
         }
         if event_name == Some(crate::relay::codex::stop_hook::QUESTION_EVENT) {
-            return self.codex_question_hook(pid, thread, fields).await;
+            // The question's budget runs from here, the home proof included.
+            let arrived = std::time::Instant::now();
+            if !self.codex_hook_home_allows(&inbox, &thread, false).await {
+                return Err(OutboundError::not_a_session());
+            }
+            return self
+                .codex_question_hook_within(pid, thread, fields, QUESTION_BUDGET, arrived)
+                .await;
         }
         let Some(event) = HookEvent::named(event_name) else {
             return Ok(json!({}));
@@ -221,7 +246,11 @@ impl Outbound {
         let injector = self.core.plugins.injector.clone();
         let core = self.core.clone();
         tokio::task::spawn_blocking(move || {
-            if !directory.codex_hook_turn_matches(pid, &thread, &turn) {
+            // Only a thread proven in the home whose inbox this is: a claim
+            // one home's hook takes never settles another home's message.
+            if directory.codex_hook_home(&thread) != Some(inbox.home().map(Into::into))
+                || !directory.codex_hook_turn_matches(pid, &thread, &turn)
+            {
                 return Err(OutboundError::not_a_session());
             }
             if refresh && inbox.take_discovery_refresh(&thread) {
@@ -303,27 +332,16 @@ impl Outbound {
     /// writer that called, is answered. Anything else (another tool, a
     /// session not on the relay, escalation off, input that does not parse,
     /// a question not sent within `question::ROUTE_LIMIT`) answers `{}`, and
-    /// Codex shows the question as usual.
-    async fn codex_question_hook(
-        &self,
-        pid: i32,
-        thread: String,
-        fields: &Map<String, Value>,
-    ) -> Result<Value, OutboundError> {
-        self.codex_question_hook_within(pid, thread, fields, QUESTION_BUDGET)
-            .await
-    }
-
-    /// `codex_question_hook`, where the question may take `budget` in all
-    /// from the request's arrival.
+    /// Codex shows the question as usual. The question may take `budget`
+    /// in all from the request's arrival (`arrived`).
     async fn codex_question_hook_within(
         &self,
         pid: i32,
         thread: String,
         fields: &Map<String, Value>,
         budget: std::time::Duration,
+        arrived: std::time::Instant,
     ) -> Result<Value, OutboundError> {
-        let arrived = std::time::Instant::now();
         use crate::relay::codex::stop_hook::QUESTION_TOOL;
         if fields.get("tool_name").and_then(Value::as_str) != Some(QUESTION_TOOL) {
             return Ok(json!({}));
@@ -389,8 +407,9 @@ impl Outbound {
     /// relay, so for one that activation admits the pass runs now, and the
     /// answer waits briefly for its name. `cwd` is the folder Codex names in
     /// the hook's input, which activation checks when the directory does
-    /// not know the thread yet. Its waits for a registration end
-    /// [`JOIN_WAIT`] after the request arrived. After a compaction (`compacted`) the context also
+    /// not know the thread yet. Its waits for a registration end at
+    /// `deadline`, [`JOIN_WAIT`] after the request arrived. After a
+    /// compaction (`compacted`) the context also
     /// restores how to reply (`hosted_mcp::codex_compaction_rule`).
     async fn codex_session_start(
         &self,
@@ -398,8 +417,9 @@ impl Outbound {
         thread: String,
         cwd: Option<String>,
         compacted: bool,
+        inbox: &crate::relay::codex::stop_hook::StopHookInbox,
+        deadline: tokio::time::Instant,
     ) -> Result<Value, OutboundError> {
-        let deadline = tokio::time::Instant::now() + JOIN_WAIT;
         let directory = self.core.plugins.sessions.clone();
         let trusted_host =
             tokio::task::spawn_blocking(move || directory.trusted_codex_discovery_signal(pid))
@@ -477,12 +497,7 @@ impl Outbound {
             if !self.setup.auto_activates(&session).await {
                 if self.core.workspace().is_none()
                     || !self.core.allows_self_registration()
-                    || !self
-                        .core
-                        .plugins
-                        .codex_stop_hook
-                        .as_ref()
-                        .is_some_and(|inbox| inbox.is_ready())
+                    || !inbox.is_ready()
                 {
                     return Ok(json!({}));
                 }
@@ -525,14 +540,79 @@ impl Outbound {
         // Only the helper's receipt acknowledgement spends the fallback.
         // A timeout or unreadable reply must leave later tool hooks able
         // to supply identity. Resume/compaction still gets fresh context.
-        if let Some(inbox) = self.core.plugins.codex_stop_hook.as_ref() {
-            answer["relayIdentityReceipt"] = json!(match identity.as_ref() {
-                Some((_, address, _)) =>
-                    inbox.startup_identity_receipt(&session.target.id, address, pid),
-                None => inbox.startup_join_receipt(&session.target.id, pid),
-            });
-        }
+        answer["relayIdentityReceipt"] = json!(match identity.as_ref() {
+            Some((_, address, _)) =>
+                inbox.startup_identity_receipt(&session.target.id, address, pid),
+            None => inbox.startup_join_receipt(&session.target.id, pid),
+        });
         Ok(answer)
+    }
+
+    /// The hook inbox of the Codex home a hook call names in `codex_home`
+    /// (the hook's own `CODEX_HOME`): the default home's when it names
+    /// none. A home that is not watched and shared, or a name that is not
+    /// an absolute path, is refused. The name is the call's own claim:
+    /// nothing is handed over until the thread is proven in that home.
+    fn codex_hook_inbox(
+        &self,
+        default: std::sync::Arc<crate::relay::codex::stop_hook::StopHookInbox>,
+        fields: &Map<String, Value>,
+    ) -> Result<std::sync::Arc<crate::relay::codex::stop_hook::StopHookInbox>, OutboundError> {
+        let claim = match fields.get("codex_home") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(home)) if home.is_empty() => None,
+            Some(Value::String(home)) => Some(std::path::PathBuf::from(home)),
+            Some(_) => {
+                return Err(OutboundError::new(
+                    400,
+                    "invalid_codex_home",
+                    "codex_home must be a Codex home's path.",
+                ))
+            }
+        };
+        match (&self.core.plugins.codex_home_hooks, claim) {
+            (_, None) => Ok(default),
+            (Some(homes), Some(claim)) => homes
+                .for_claim(Some(&claim))
+                .ok_or_else(OutboundError::not_a_session),
+            // A core that manages one Codex home alone has one inbox: every
+            // hook, which now always names its home, is answered from it,
+            // as before homes were named. The thread proof still applies.
+            (None, Some(_)) => Ok(default),
+        }
+    }
+
+    /// Whether `thread` is proven in the home whose inbox a hook call chose.
+    /// At SessionStart (`starting`), a thread no catalog holds yet and no
+    /// home ever proved (`codex_hook_thread_is_new`: a new session) is
+    /// allowed in any home it names; a thread in the default home's catalog,
+    /// one proven in another home, or one that cannot be proven, is not.
+    async fn codex_hook_home_allows(
+        &self,
+        inbox: &crate::relay::codex::stop_hook::StopHookInbox,
+        thread: &str,
+        starting: bool,
+    ) -> bool {
+        let directory = self.core.plugins.sessions.clone();
+        let thread = thread.to_string();
+        let named = inbox.home().is_some();
+        let proven = tokio::task::spawn_blocking(move || {
+            let proven = directory.codex_hook_home(&thread);
+            // The default home is also where a thread no catalog holds yet
+            // is proven: only a new session may name another home then.
+            let new = starting
+                && named
+                && proven == Some(None)
+                && directory.codex_hook_thread_is_new(&thread);
+            (proven, new)
+        })
+        .await
+        .ok();
+        match (proven, inbox.home()) {
+            (Some((Some(proven), _)), home) if proven.as_deref() == home => true,
+            (Some((_, new)), _) => new,
+            (None, _) => false,
+        }
     }
 
     /// What the Codex session `target` is told about itself: an agent
@@ -1420,7 +1500,7 @@ mod tests {
         };
         let slow = question("request_user_input", asked(), Some("question-turn-slow"));
         let answer = outbound
-            .codex_question_hook_within(42, THREAD.into(), &slow, budget)
+            .codex_question_hook_within(42, THREAD.into(), &slow, budget, std::time::Instant::now())
             .await
             .unwrap();
         assert_eq!(answer, json!({}));
@@ -1431,7 +1511,13 @@ mod tests {
         own["questions"][0]["question"] = json!("Which cache should the service use?");
         let quick = question("request_user_input", own, Some("question-turn"));
         let answer = outbound
-            .codex_question_hook_within(42, THREAD.into(), &quick, budget)
+            .codex_question_hook_within(
+                42,
+                THREAD.into(),
+                &quick,
+                budget,
+                std::time::Instant::now(),
+            )
             .await
             .unwrap();
         assert_eq!(answer["hookSpecificOutput"]["permissionDecision"], "deny");

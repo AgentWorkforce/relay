@@ -1,7 +1,7 @@
 //! Local session messaging runtimes: Codex, Devin, Cursor CLI, Factory Droid,
 //! Copilot, Antigravity, Pi, and Oh My Pi.
 
-use super::super::{FleetCodexResolutionRouter, LocalInjector};
+use super::super::{CodexRoute, LocalInjector};
 use crate::relay::harness::messaging::{
     DeliverySupport, FramingPolicy, MessagePayload, MessagingCapabilities, MessagingHarness,
 };
@@ -68,15 +68,18 @@ impl CodexHarness {
             self.injector
                 .terminal_pointer(target, &payload.id, &payload.text, false)
         };
-        let router = match self.injector.fleet_codex_router(target) {
-            FleetCodexResolutionRouter::Bound(router) => router,
-            FleetCodexResolutionRouter::Unavailable(reason) => {
+        // Another Codex home takes the hook route once Agent Relay's hook is
+        // ready there (`StopHookInbox::ready_for`), else the queue; its
+        // router never steers or interrupts a turn (`CodexRouter::for_home`).
+        let (router, hooks) = match self.injector.codex_route(target) {
+            CodexRoute::Fleet(router) | CodexRoute::Home(router, _) => (router, hooks),
+            CodexRoute::Unavailable(reason) => {
                 return InjectOutcome::Waiting(reason);
             }
-            FleetCodexResolutionRouter::Refused(reason) => {
+            CodexRoute::Refused(reason) => {
                 return InjectOutcome::Refused(reason);
             }
-            FleetCodexResolutionRouter::NotManaged => self.injector.codex.clone(),
+            CodexRoute::Default => (self.injector.codex.clone(), hooks),
         };
         if !self
             .injector
@@ -121,7 +124,7 @@ impl MessagingHarness for CodexHarness {
     }
 
     fn capabilities(&self, target: &Target) -> MessagingCapabilities {
-        let queue_support = if self.injector.codex.is_t3_thread(&target.id) {
+        let queue_support = if self.injector.hinted_router(target).is_t3_thread(&target.id) {
             DeliverySupport::unsupported(crate::relay::codex::router::T3_QUEUE_UNSUPPORTED)
         } else {
             DeliverySupport::native("Codex FIFO queue / app-server (no mid-turn hook)")

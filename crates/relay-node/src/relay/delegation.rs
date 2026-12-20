@@ -1125,6 +1125,7 @@ impl Core {
                     CloudError::Status {
                         status: 403,
                         message: Some(message),
+                        ..
                     } if account.site_url == PUBLIC_STAGING_SITE => match message.as_str() {
                         "desktop_credential_required" => {
                             VerificationFailure::DesktopCredentialRequired
@@ -1366,12 +1367,30 @@ impl Core {
             }
             // Cloud's refusal of the request itself (a 4xx) is a refusal;
             // anything else leaves the approval as it was.
-            Err(CloudError::Status { status, .. }) if (400..500).contains(&status) => {
+            Err(CloudError::Status { status, code, .. }) if (400..500).contains(&status) => {
+                let reason = code
+                    .as_deref()
+                    .filter(|code| {
+                        !code.is_empty()
+                            && code.len() <= 64
+                            && code
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                    })
+                    .unwrap_or(match status {
+                        400 => "invalid_request",
+                        403 => "forbidden",
+                        404 => "not_found",
+                        409 => "conflict",
+                        429 => "rate_limited",
+                        _ => "refused",
+                    });
                 log(format_args!(
-                    "approval {approval_id} not redeemed: HTTP {status}"
+                    "approval {approval_id} not redeemed: {reason} (HTTP {status})"
                 ));
-                Redeemed::refused("refused")
+                Redeemed::refused(reason)
             }
+            Err(CloudError::Rejected) => Redeemed::refused("unauthorized"),
             Err(_) => unavailable(),
         }
     }

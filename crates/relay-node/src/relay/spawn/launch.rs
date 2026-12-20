@@ -50,6 +50,9 @@ pub struct Launch {
     /// The harness's own id of the session this agent starts as a copy of:
     /// its whole conversation so far, then `text` as the next turn.
     pub fork: Option<String>,
+    /// The login it runs under: a config folder the person shares
+    /// (`account::resolve` checked it). `None` is the harness's default.
+    pub account: Option<PathBuf>,
 }
 
 /// Told the agent's session and process as soon as the launch started them,
@@ -138,6 +141,11 @@ pub trait Spawner: Send + Sync {
     }
     /// Starts one agent. Blocking, for up to about a minute (Muse waits 60 s).
     fn launch(&self, launch: &Launch, started: Started) -> Result<Launched, LaunchError>;
+    /// Every login folder `harness` watches here, shared or not
+    /// (`account::SpawnAccount`); `None` when it has no logins to choose.
+    fn accounts(&self, _harness: HarnessId) -> Option<Vec<super::account::SpawnAccount>> {
+        None
+    }
     /// The folder of `target`'s session when `harness` can start an agent
     /// as a copy of it (`Launch::fork`); `None` when it cannot. Blocking.
     fn fork_directory(&self, _harness: HarnessId, _target: &Target) -> Option<PathBuf> {
@@ -369,6 +377,10 @@ impl Spawner for RegistrySpawner {
 
     fn fork_directory(&self, harness: HarnessId, target: &Target) -> Option<PathBuf> {
         self.0.get(harness)?.spawn()?.fork_directory(target)
+    }
+
+    fn accounts(&self, harness: HarnessId) -> Option<Vec<super::account::SpawnAccount>> {
+        self.0.get(harness)?.spawn()?.accounts()
     }
 
     fn find(&self, intent: &super::intents::Intent) -> Option<(Target, Option<SpawnedProcess>)> {
@@ -1292,6 +1304,7 @@ mod tests {
                 message_id: "m1".into(),
                 session_id: "s1".into(),
                 fork: None,
+                account: None,
             }
         }
 

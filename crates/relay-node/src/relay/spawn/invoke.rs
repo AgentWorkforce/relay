@@ -19,6 +19,7 @@ use crate::relay::workspace::Secret;
 use chrono::Utc;
 use launching::LaunchFailure;
 use serde_json::Value;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -267,6 +268,36 @@ impl Core {
                 });
             return Err(self.harness_unavailable(link, request.harness, reason));
         }
+        // Before a place is taken: a login its owner does not share is
+        // refused with nothing started. Off the async workers and bounded
+        // (`account::Lookups`), as the working folder's check is: a folder
+        // on a volume that stalls must not hold the node or pile up threads.
+        let account = match &request.account {
+            None => None,
+            Some(requested) => {
+                let (spawner, harness, requested) = (
+                    self.plugins.spawner.clone(),
+                    request.harness,
+                    requested.clone(),
+                );
+                let key = format!("{}\0{}", harness.label(), requested.to_string_lossy());
+                let resolved = super::account::Lookups::shared()
+                    .run(key, super::account::LOOKUP_TIMEOUT, move || {
+                        super::account::resolve(
+                            harness.label(),
+                            spawner.accounts(harness),
+                            &requested,
+                            crate::relay::paths::home().ok().as_deref(),
+                        )
+                    })
+                    .await
+                    .map_err(|error| match error {
+                        None => "spawn_failed: checking the chosen account timed out. Check that its folder is available, then retry.",
+                        Some(_) => "spawn_failed: could not check the chosen account",
+                    })??;
+                Some(resolved.path)
+            }
+        };
         if self
             .store
             .read(|store| store.registrations.iter().any(|r| r.name == request.name))
@@ -283,7 +314,14 @@ impl Core {
         let result = match self.claim_name(&request.name) {
             Ok(()) => {
                 let result = self
-                    .spawn_claimed(link, request, launch_credential, &settings, &mut left)
+                    .spawn_claimed(
+                        link,
+                        request,
+                        launch_credential,
+                        &settings,
+                        account,
+                        &mut left,
+                    )
                     .await;
                 self.release_name(&request.name);
                 result
@@ -310,6 +348,7 @@ impl Core {
         request: &SpawnRequest,
         launch_credential: &mut Option<Secret>,
         settings: &SpawnSettings,
+        account: Option<PathBuf>,
         left: &mut Option<(Intent, Unanswered)>,
     ) -> Result<Value, SpawnError> {
         // An omitted profile resolves here, once, and is saved with the
@@ -493,6 +532,7 @@ impl Core {
             message_id: in_flight.intent.message_id.clone(),
             session_id: in_flight.intent.session_id.clone(),
             fork: fork.map(|fork| fork.session_id),
+            account,
         };
         // On a gate-only install the launch's one-time credential registers
         // the agent at relaygate, here and before the harness starts; the
@@ -642,7 +682,10 @@ impl Core {
             ),
         );
         self.request_drain(&request.name);
-        Ok(completions::spawned_output(&registration, self.spawner_answers()))
+        Ok(completions::spawned_output(
+            &registration,
+            self.spawner_answers(),
+        ))
     }
 }
 

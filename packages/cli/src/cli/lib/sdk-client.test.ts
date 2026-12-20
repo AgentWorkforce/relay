@@ -1,6 +1,8 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import type { AddressInfo } from 'node:net';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
@@ -16,6 +18,7 @@ import {
 } from './sdk-client.js';
 import { setWorkspaceKey } from './workspace-store.js';
 import { readProjectWorkspaceSession, writeProjectWorkspaceKey } from './project-workspace-key.js';
+import { loadLocalEnv, localEnvPair } from './local-env.js';
 
 let dir: string;
 let projectRoot: string;
@@ -50,6 +53,16 @@ function projectDataDir(): string {
 }
 
 describe('sdk client option resolution', () => {
+  it.each([
+    ['workspaceKey', '--workspace-key'],
+    ['token', '--token'],
+    ['asAgent', '--as'],
+  ] as const)('rejects a blank or unresolved %s instead of selecting another identity', (option, flag) => {
+    for (const value of ['', '   ', '${MISSING}']) {
+      expect(() => createAgentRelay({ [option]: value, env: { AGENT_RELAY_HOME: dir } })).toThrow(flag);
+    }
+  });
+
   it('honors an explicit workspace key over an ambient agent token', () => {
     const relay = createAgentRelay({
       workspaceKey: 'rk_live_explicit',
@@ -68,12 +81,11 @@ describe('sdk client option resolution', () => {
     ).toThrow('Pass either --workspace-key or --token');
   });
 
-  it('falls through blank workspace-key candidates and trims the chosen key', () => {
+  it('ignores blank launch keys and uses the saved key', () => {
     setWorkspaceKey('ops', ' rk_store ');
 
     expect(
       resolveWorkspaceKey({
-        workspaceKey: '   ',
         env: { RELAY_WORKSPACE_KEY: '', RELAY_API_KEY: '   ', AGENT_RELAY_HOME: dir },
       })
     ).toBe('rk_store');
@@ -148,10 +160,125 @@ describe('sdk client option resolution', () => {
     });
   });
 
-  it('trims optional base URL and agent token values', () => {
+  it('trims explicit URL and agent token values', () => {
     expect(resolveBaseUrl({ baseUrl: '  https://relay.example  ' })).toBe('https://relay.example');
     expect(resolveAgentToken({ token: '  at_123  ' })).toBe('at_123');
-    expect(resolveAgentToken({ token: '   ', env: { RELAY_AGENT_TOKEN: '  at_env  ' } })).toBe('at_env');
+    expect(resolveAgentToken({ env: { RELAY_AGENT_TOKEN: '  at_env  ' } })).toBe('at_env');
+  });
+
+  it('uses an accepted project address and agent token as one pair', () => {
+    const local = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-agent-pair-'));
+    try {
+      fs.writeFileSync(
+        path.join(local, '.env'),
+        'RELAY_BASE_URL=https://project.example\nRELAY_AGENT_TOKEN=at_project\n'
+      );
+      const env = { AGENT_RELAY_HOME: dir, AGENT_RELAY_PROJECT: projectRoot };
+      loadLocalEnv(local, env);
+      expect(env).not.toHaveProperty('RELAY_AGENT_TOKEN');
+      expect(resolveAgentToken({ env })).toBe('at_project');
+      const relay = createAgentRelay({ env }) as unknown as {
+        messagingOptions: { baseUrl?: string };
+        workspaceKey?: string;
+      };
+      expect(relay.messagingOptions.baseUrl).toBe('https://project.example');
+      expect(relay.workspaceKey).toBeUndefined();
+
+      const launchEnv = {
+        AGENT_RELAY_HOME: dir,
+        RELAY_BASE_URL: 'https://launch.example',
+        RELAY_AGENT_TOKEN: 'at_launch',
+      };
+      loadLocalEnv(local, launchEnv);
+      expect(localEnvPair('RELAY_BASE_URL', launchEnv)).toBeUndefined();
+      expect(resolveAgentToken({ env: launchEnv })).toBe('at_launch');
+      const launchRelay = createAgentRelay({ env: launchEnv }) as unknown as {
+        messagingOptions: { baseUrl?: string };
+      };
+      expect(launchRelay.messagingOptions.baseUrl).toBe('https://launch.example');
+    } finally {
+      fs.rmSync(local, { recursive: true, force: true });
+    }
+  });
+
+  it('uses a lone project credential without passing it to child environments', () => {
+    const local = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-lone-credential-'));
+    try {
+      fs.writeFileSync(path.join(local, '.env'), 'RELAY_API_KEY=rk_live_lone\n');
+      const env = { AGENT_RELAY_HOME: dir, AGENT_RELAY_PROJECT: projectRoot };
+      loadLocalEnv(local, env);
+      expect(env).not.toHaveProperty('RELAY_API_KEY');
+      expect(resolveWorkspaceTransport({ env }).workspaceKey).toBe('rk_live_lone');
+      fs.writeFileSync(path.join(local, '.env'), 'RELAY_AGENT_TOKEN=at_live_lone\n');
+      loadLocalEnv(local, env);
+      expect(env).not.toHaveProperty('RELAY_AGENT_TOKEN');
+      expect(resolveAgentToken({ env })).toBe('at_live_lone');
+    } finally {
+      fs.rmSync(local, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a derived hosted token off a project address when no server was returned', () => {
+    const local = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-derived-token-'));
+    try {
+      fs.writeFileSync(
+        path.join(local, '.env'),
+        'RELAY_BASE_URL=https://project.example\nRELAY_WORKSPACE_KEY=project-only-key\n'
+      );
+      const env = { AGENT_RELAY_HOME: dir, AGENT_RELAY_PROJECT: projectRoot };
+      loadLocalEnv(local, env);
+      const relay = createAgentRelay({
+        token: 'at_live_minted',
+        baseUrlSource: 'minted',
+        env,
+      }) as unknown as {
+        messagingOptions: { baseUrl?: string };
+      };
+      expect(relay.messagingOptions.baseUrl).toBeUndefined();
+    } finally {
+      fs.rmSync(local, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps channel, message, inbox, capability, and integration requests with their chosen token', async () => {
+    const local = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-agent-commands-'));
+    const seen: Array<{ token: string | undefined; origin: string }> = [];
+    const server = http.createServer((request, response) => {
+      seen.push({
+        token: request.headers.authorization,
+        origin: request.headers.host ?? '',
+      });
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ data: [] }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      fs.writeFileSync(path.join(local, '.env'), `RELAY_BASE_URL=${origin}\nRELAY_AGENT_TOKEN=at_project\n`);
+      const operations = [
+        (relay: ReturnType<typeof createAgentRelay>) => relay.channels.list(),
+        (relay: ReturnType<typeof createAgentRelay>) =>
+          relay.messages.send({ channel: 'ops', text: 'hello' }),
+        (relay: ReturnType<typeof createAgentRelay>) => relay.inbox.get(),
+        (relay: ReturnType<typeof createAgentRelay>) => relay.capabilities.list(),
+        (relay: ReturnType<typeof createAgentRelay>) => relay.integrations.webhooks.list(),
+      ];
+      for (const [env, token] of [
+        [{ AGENT_RELAY_HOME: dir }, 'at_project'],
+        [{ AGENT_RELAY_HOME: dir, RELAY_BASE_URL: origin, RELAY_AGENT_TOKEN: 'at_launch' }, 'at_launch'],
+      ] as const) {
+        loadLocalEnv(local, env);
+        const relay = createAgentRelay({ env });
+        const before = seen.length;
+        for (const operation of operations) await operation(relay).catch(() => undefined);
+        expect(seen.slice(before)).toHaveLength(operations.length);
+        expect(seen.slice(before).every((request) => request.token === `Bearer ${token}`)).toBe(true);
+        expect(seen.slice(before).every((request) => request.origin === new URL(origin).host)).toBe(true);
+      }
+    } finally {
+      server.close();
+      fs.rmSync(local, { recursive: true, force: true });
+    }
   });
 
   it('uses an agent token as the transport credential instead of an ambient owner workspace key', () => {
