@@ -1165,7 +1165,11 @@ export async function materializeCloudRelayfileRepository(
   const jobId = requiredString(requestPayload, 'jobId', 'Cloud Relayfile repository materializer');
   const expectedPaths = expectedRelayfileRepositoryPaths(owner, repo);
   const materializationStartedAt = Date.now();
-  let lastProgressSignature: string | undefined;
+  let lastReportedStatus: CloudRelayfileRepositoryProgress['status'] | undefined;
+  // Identity of the last valid wait reported. It survives polls whose wait metadata is absent or
+  // invalid, so metadata that alternates between valid and invalid is throttled to the repeat
+  // interval instead of producing an update on every poll.
+  let lastReportedWaitKey: string | undefined;
   let lastProgressAt = 0;
 
   for (;;) {
@@ -1247,17 +1251,13 @@ export async function materializeCloudRelayfileRepository(
       waitedMs: Math.max(0, now - materializationStartedAt),
       ...(wait ? { wait } : {}),
     };
-    const progressSignature = JSON.stringify([
-      progress.status,
-      progress.wait?.reason,
-      progress.wait?.ownerJobId,
-      progress.wait?.ownerStatus,
-    ]);
-    if (
-      options.onProgress &&
-      (progressSignature !== lastProgressSignature || now - lastProgressAt >= CLOUD_CLONE_PROGRESS_REPEAT_MS)
-    ) {
-      lastProgressSignature = progressSignature;
+    const waitKey = wait ? JSON.stringify([wait.reason, wait.ownerJobId, wait.ownerStatus]) : undefined;
+    const statusChanged = status !== lastReportedStatus;
+    const waitOwnerChanged = waitKey !== undefined && waitKey !== lastReportedWaitKey;
+    const repeatDue = now - lastProgressAt >= CLOUD_CLONE_PROGRESS_REPEAT_MS;
+    if (options.onProgress && (statusChanged || waitOwnerChanged || repeatDue)) {
+      lastReportedStatus = status;
+      if (waitKey !== undefined) lastReportedWaitKey = waitKey;
       lastProgressAt = now;
       try {
         options.onProgress(progress);
