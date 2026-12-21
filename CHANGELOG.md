@@ -9,9 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- feat(relay-node): file harness questions in the owner&#39;s inbox with severity and Yes/No choices (#2516, miyaontherelay, 2026-12-21)
+- feat(relay-node): prove Grok 1.0.116 question escalation and say why Droid is not covered (#2515, khaliqgant, 2026-12-21)
 - feat(relay-node): host and join self-hosted Relay Connect rooms (#2512, khaliqgant, 2026-12-21)
 - feat(relay-node): keep a Cloud answer&#39;s Retry-After (#2513, miyaontherelay, 2026-12-21)
 - feat(relay-node): accept an optional source on SessionOverviewParams (#2511, miyaontherelay, 2026-12-21)
+
+### Fixed
+
+- fix(relay-node): prevent panic on missing fields in POST /claude/question (#2451, crubn, 2026-12-21)
+- fix(relay-node): keep a self-hosted Connect seat whose bearer was rotated (#2514, khaliqgant, 2026-12-21)
 
 ## [18.25.0] - 2026-12-21
 

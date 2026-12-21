@@ -1,0 +1,67 @@
+# Question escalation
+
+When a session running on Agent Relay asks its person a question with its
+harness's ask-the-user tool, Agent Relay's hook for that harness takes the
+question over before the dialog is shown. The session keeps working on what
+does not depend on the answer, and the answer arrives in the session as one
+line of input: `[Answer to question q…] 2. SQLite`.
+
+The setting `question_escalation` is on unless turned off. Which harnesses
+it reaches, and how, is the table in
+`crates/relay-node/src/relay/question/coverage.rs`, served by `settings.get`
+as `question_escalation_coverage`.
+
+## Where the question goes
+
+1. **The owner's inbox ("Needs your input")**, when nobody is named in
+   `question_escalation_inbox` and the Desktop is signed in to an Agent Relay
+   site that serves owner questions. Each question the harness asked becomes
+   one inbox item:
+   - severity `blocking`, so the owner is alerted at once;
+   - its options as structured `choices` (2 to 10), with `multi_select` and
+     `allow_other` (free text) when the harness allows them. Two options that
+     read as yes/no (approve/deny, allow/deny) get the ids `yes` and `no`, and
+     the apps show them as a swipe. Other options get `o1`…`o10`;
+   - `source`: the harness, session, tool, and repository (branch), shown
+     beside the question;
+   - it expires with the question (30 minutes).
+
+   The answer is read by polling the item every 3 seconds. When every item
+   is answered, the chosen labels (or the owner's words, where the question
+   takes them) are typed into the session, or returned as the spawned Codex
+   request's result. An item that expires or is cancelled in the inbox closes
+   the question, and the session is told to continue without it. A question
+   that expires first has its open items cancelled.
+
+2. **A direct message**, otherwise: to the agent named in
+   `question_escalation_inbox`, or to the owner's person identity whenever
+   the inbox does not take the question: nobody is signed in, the site
+   refuses it (an older Cloud or Control, an expired
+   sign-in, any 4xx), or filing takes longer than 8 seconds. Items filed by
+   a failed or late attempt are cancelled. The answer is a reply
+   `answer <ref> <n|text>`.
+
+A question that cannot be taken over either way is asked in the session as
+it would be with escalation off.
+
+## The inbox route
+
+relay-node calls one route with the signed-in Desktop's bearer, proving the
+asking agent with its own Relaycast id and token (`agent_id`, `agent_token`);
+the site derives the owner from them:
+
+```
+POST /cloud/api/v1/workspaces/{workspace}/messaging/owner-questions
+  file:   {agent_id, agent_token, question, severity, idempotency_key,
+           inbox_version: 1, expires_in_minutes, choices?, multi_select?,
+           allow_other?, source?}
+  read:   {agent_id, agent_token, request_id}
+  cancel: {agent_id, agent_token, request_id, cancel: true}
+→ {request_id, status: pending|answered|expired|cancelled, answer,
+   choice_ids, choice_id, …}
+```
+
+Each item is filed under its own idempotency key, so a retried request
+replays the same item. A question the inbox did not take is not retried
+there: it goes as a direct message, and the same question asked again within
+20 seconds follows it.
