@@ -2422,6 +2422,31 @@ async fn a_question_is_filed_in_the_owners_inbox_and_its_tapped_answer_typed() {
     assert!(matches!(&again, Escalation::Sent { reference: other, .. } if other != reference));
 }
 
+/// A gate-only install files in the inbox too, proved by the agent's
+/// relaygate token, which the site checks with relaygate.
+#[tokio::test]
+async fn a_gate_only_question_is_filed_in_the_inbox() {
+    let (base, _hits) = relaycast(false);
+    let asker = registration(
+        "asker-gate-inbox",
+        Target::new(SessionKind::ClaudeTerminal, "sess-gate-inbox"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "pending"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    core.workspace.lock().unwrap().as_mut().unwrap().gate_url = Some(base.clone());
+    assert!(core.delegation_unavailable().is_some(), "gate-only");
+    let escalation = core.escalate_question(&asker, asked(&input())).await;
+    assert!(
+        matches!(&escalation, Escalation::Sent { inbox, .. } if inbox == owner_inbox::INBOX),
+        "{escalation:?}"
+    );
+    let filed = cloud.calls("file");
+    assert_eq!(filed.len(), 1, "{filed:?}");
+    assert_eq!(filed[0]["agent_id"], "agent-asker-gate-inbox");
+}
+
 /// The same question asked again while it is open is not filed again; a
 /// direct message cannot answer an inbox question.
 #[tokio::test]

@@ -183,11 +183,9 @@ impl Core {
         base_key: &str,
         input_hash: &str,
     ) -> Option<Escalation> {
-        // A gate-only install's agents hold no token the site can check: the
-        // agent's token goes nowhere but where delegation would send it.
-        if self.delegation_unavailable().is_some() {
-            return None;
-        }
+        // On a gate-only install the token is the agent's relaygate token,
+        // which the site checks with relaygate against this user's synced
+        // Desktop identities.
         let account = self.plugins.cloud.account()?;
         if fell_back().contains_key(&(base_key.to_string(), registration.agent_id.clone())) {
             return None;

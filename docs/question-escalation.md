@@ -35,8 +35,8 @@ as `question_escalation_coverage`.
 
 2. **A direct message**, otherwise: to the agent named in
    `question_escalation_inbox`, or to the owner's person identity whenever
-   the inbox does not take the question: nobody is signed in, the install is
-   gate-only, the site refuses it (an older Cloud or Control, an expired
+   the inbox does not take the question: nobody is signed in, the site
+   refuses it (an older Cloud or Control, an expired
    sign-in, any 4xx), or filing takes longer than 8 seconds. Items filed by
    a failed or late attempt are cancelled. The answer is a reply
    `answer <ref> <n|text>`.
