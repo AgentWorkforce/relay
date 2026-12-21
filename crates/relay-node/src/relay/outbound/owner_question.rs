@@ -157,14 +157,7 @@ pub(crate) fn ask_object(value: &Value) -> Result<Value, OutboundError> {
         (_, true) => return Err(invalid("Use yes_no or choices, not both.")),
         (choices, false) => Some(checked_choices(choices)?),
     };
-    // Version 1 of the inbox: structured choices, a 60-minute default
-    // lifetime and a 1440-minute cap.
-    let mut body = json!({
-        "question": question,
-        "severity": severity,
-        "idempotency_key": key,
-        "inbox_version": 1,
-    });
+    let mut body = json!({"question": question, "severity": severity, "idempotency_key": key});
     match &value["expires_in_minutes"] {
         Value::Null => {}
         minutes => match minutes.as_u64() {
@@ -247,6 +240,17 @@ fn checked_choices(choices: &Value) -> Result<Value, OutboundError> {
         out.push(checked);
     }
     Ok(Value::Array(out))
+}
+
+/// `body` as the inbox takes it: a new question goes as version 1 of the
+/// inbox (structured choices, a 60-minute default lifetime and a
+/// 1440-minute cap). Added only here, past every check of what the caller
+/// sent, so a checked question can be checked again unchanged.
+fn for_inbox(mut body: Value) -> Value {
+    if body.get("question").is_some() {
+        body["inbox_version"] = json!(1);
+    }
+    body
 }
 
 /// Calls through Copilot's authenticated question hook use the tool's name
@@ -361,6 +365,7 @@ impl Outbound {
             }
             let cloud = self.core.plugins.connect_cloud.clone();
             let connect_id = room.connect_id.clone();
+            let body = for_inbox(body);
             tokio::task::spawn_blocking(move || {
                 cloud.owner_question(room.site(), &room.connect_id, &room.token, &body)
             })
@@ -451,6 +456,7 @@ impl Outbound {
         }
         let path = route(&account.workspace_id);
         let expected_id = body["request_id"].as_str().map(str::to_owned);
+        body = for_inbox(body);
         body["agent_id"] = json!(registration.agent_id);
         body["agent_token"] = json!(token.expose());
         let answer = cloud
@@ -500,7 +506,6 @@ mod tests {
                 "question": "Ship the release?",
                 "severity": "blocking",
                 "idempotency_key": "release-1",
-                "inbox_version": 1,
                 "choices": [{"id": "yes", "label": "Yes"}, {"id": "no", "label": "No"}],
             })
         );
@@ -579,6 +584,26 @@ mod tests {
             json!({"choices": [choice(1), {"id": "b", "label": "x", "description": "a\nb"}]})
         )
         .is_ok());
+    }
+
+    /// What the probe sends (`SessionCommand::owner_question_body`) passes
+    /// the socket's check unchanged, for every option it can carry.
+    #[test]
+    fn a_checked_question_passes_the_check_again_unchanged() {
+        for extra in [
+            json!({}),
+            json!({"yes_no": true, "expires_in_minutes": 90}),
+            json!({"choices": [{"id": "a", "label": "A", "description": "First"}, {"id": "b", "label": "B"}],
+                   "multi_select": true, "allow_other": true}),
+        ] {
+            let checked = ask(extra).unwrap();
+            assert!(checked.get("inbox_version").is_none());
+            assert_eq!(ask_object(&checked).unwrap(), checked);
+            assert_eq!(for_inbox(checked.clone())["inbox_version"], 1);
+        }
+        assert!(for_inbox(json!({"request_id": "huq_abcdefgh"}))
+            .get("inbox_version")
+            .is_none());
     }
 
     #[test]

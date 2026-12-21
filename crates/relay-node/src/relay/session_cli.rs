@@ -1294,6 +1294,57 @@ mod owner_approval_tests {
         );
     }
 
+    /// The probe's body is what the socket takes: it passes the socket's
+    /// own check unchanged (#2444 review: a field added by the first check
+    /// made the second refuse every probe question).
+    #[test]
+    fn an_owner_questions_probe_body_passes_the_sockets_check() {
+        let command = SessionCommand::AskOwnerQuestion {
+            severity: "normal".into(),
+            idempotency_key: "-key".into(),
+            connect: true,
+            options: OwnerOptions {
+                choices: vec![
+                    OwnerChoice {
+                        id: "a".into(),
+                        label: "A = first".into(),
+                        description: Some("--first".into()),
+                    },
+                    OwnerChoice {
+                        id: "b".into(),
+                        label: "B".into(),
+                        description: None,
+                    },
+                ],
+                multi_select: true,
+                allow_other: true,
+                expires_in_minutes: Some(120),
+                ..Default::default()
+            },
+        };
+        assert_eq!(command.request().unwrap().path, "/connect/owner/questions");
+        let body = command.owner_question_body("Which one?").unwrap();
+        assert_eq!(
+            crate::relay::outbound::owner_question::ask_object(&body).unwrap(),
+            body
+        );
+        let yes_no = SessionCommand::AskOwnerQuestion {
+            severity: "blocking".into(),
+            idempotency_key: "k".into(),
+            connect: false,
+            options: OwnerOptions {
+                yes_no: true,
+                ..Default::default()
+            },
+        };
+        let body = yes_no.owner_question_body("Ship?").unwrap();
+        assert_eq!(body["choices"][0]["id"], "yes");
+        assert_eq!(
+            crate::relay::outbound::owner_question::ask_object(&body).unwrap(),
+            body
+        );
+    }
+
     #[test]
     fn send_refuses_an_owner_approval_that_is_not_an_object_or_on_a_reply() {
         for bad in ["not json", "[1]", "\"text\"", ""] {
