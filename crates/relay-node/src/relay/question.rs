@@ -913,9 +913,51 @@ impl Core {
     ) -> Option<String> {
         let args = &text::copilot_args(args)?;
         let questions = text::copilot_questions(args)?;
+        self.escalate_tool_question_within(registration, questions, args, cwd, limit)
+            .await
+    }
+
+    /// Antigravity's `ask_question` (`args`), from `registration`'s
+    /// conversation: the reason its tool call is denied with once the
+    /// question went to the inbox; `None` otherwise, and Antigravity asks as
+    /// usual.
+    pub(crate) async fn escalate_antigravity_question(
+        &self,
+        registration: &Registration,
+        args: &Value,
+        cwd: &str,
+    ) -> Option<String> {
+        self.escalate_antigravity_question_within(registration, args, cwd, ROUTE_LIMIT)
+            .await
+    }
+
+    /// `escalate_antigravity_question` within `limit`.
+    pub(crate) async fn escalate_antigravity_question_within(
+        &self,
+        registration: &Registration,
+        args: &Value,
+        cwd: &str,
+        limit: Duration,
+    ) -> Option<String> {
+        let questions = text::antigravity_questions(args)?;
+        self.escalate_tool_question_within(registration, questions, args, cwd, limit)
+            .await
+    }
+
+    /// A tool's question a hook refuses once it is sent (Copilot's,
+    /// Antigravity's): the reason to refuse it with, or `None`, and the
+    /// harness asks as usual.
+    async fn escalate_tool_question_within(
+        &self,
+        registration: &Registration,
+        questions: Vec<text::Question>,
+        input: &Value,
+        cwd: &str,
+        limit: Duration,
+    ) -> Option<String> {
         let asked = Asked {
             questions,
-            input: args,
+            input,
             cwd,
             via: Via::Session,
         };

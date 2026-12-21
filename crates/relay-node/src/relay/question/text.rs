@@ -52,7 +52,8 @@ pub const MAX_OPTIONS: usize = 50;
 
 /// The questions a hook hands over in its `tool_input`: Claude's
 /// `AskUserQuestion` (`multiSelect`), Devin's `ask_user_question`
-/// (`multi_select`) or Grok's, which share the shape `{questions: [{question,
+/// (`multi_select`), Grok's or Antigravity's `ask_question`
+/// (`is_multi_select`), which share the shape `{questions: [{question,
 /// header, options: [{label, description}] or [label]}]}`. Each always takes
 /// an answer in the user's own words. Empty for any other shape.
 pub fn hook_questions(input: &Value) -> Vec<Question> {
@@ -103,7 +104,9 @@ pub fn hook_questions(input: &Value) -> Vec<Question> {
                 })
                 .filter(|choice| !choice.label.is_empty())
                 .collect(),
-            multi: question["multiSelect"] == true || question["multi_select"] == true,
+            multi: question["multiSelect"] == true
+                || question["multi_select"] == true
+                || question["is_multi_select"] == true,
             free: true,
         })
         .collect()
@@ -181,6 +184,28 @@ pub fn codex_tool_questions(input: &Value) -> Option<Vec<Question>> {
             })
             .collect(),
     )
+}
+
+/// The questions in Antigravity's `ask_question` arguments (agy 1.6.1):
+/// `{questions: [{question, options: [label], is_multi_select?}]}`.
+/// Antigravity adds a write-in choice to every question itself, so each
+/// takes text. `None` for any other shape, so Antigravity asks it.
+pub fn antigravity_questions(args: &Value) -> Option<Vec<Question>> {
+    let asked = args["questions"].as_array()?;
+    let known = !asked.is_empty()
+        && asked.iter().all(|question| {
+            question["options"]
+                .as_array()
+                .is_some_and(|options| options.iter().all(Value::is_string))
+                && question
+                    .get("is_multi_select")
+                    .is_none_or(|multi| multi.is_boolean() || multi.is_null())
+        });
+    if !known {
+        return None;
+    }
+    let questions = hook_questions(args);
+    (questions.len() == asked.len()).then_some(questions)
 }
 
 /// Copilot's `toolArgs` as an object: GitHub's hook reference shows it as

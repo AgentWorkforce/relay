@@ -81,6 +81,7 @@ impl Outbound {
         if uid != self.uid {
             return Err(OutboundError::not_this_user());
         }
+        let arrived = std::time::Instant::now();
         let workspace = self.core.workspace();
         let generation = self.core.plugins.cloud.identity_sync_generation();
         let directory = self.core.plugins.sessions.clone();
@@ -151,6 +152,21 @@ impl Outbound {
         if !claimed && !unchanged {
             return Err(OutboundError::not_a_session());
         }
+        if fields.get("relayEvent").and_then(Value::as_str)
+            == Some(crate::relay::antigravity::QUESTION_FLAG)
+        {
+            // The proof above took part of the time Antigravity waits for
+            // this hook: a question that might not be sent before it gives
+            // up is not sent at all, and Antigravity asks it.
+            let Some(sid) = fields.get("conversationId").and_then(Value::as_str) else {
+                return Ok(json!({}));
+            };
+            if !question_time_left(arrived.elapsed()) {
+                return Ok(json!({}));
+            }
+            let target = Target::new(SessionKind::Antigravity, sid);
+            return Ok(self.antigravity_question(&target, fields).await);
+        }
         let answer = match advisory_target
             .filter(|_| unchanged)
             .and_then(|target| Some((self.core.take_turn_end_advisory(&target)?, target)))
@@ -204,6 +220,93 @@ impl Outbound {
             return Err(OutboundError::not_a_session());
         }
         Ok(answer)
+    }
+}
+
+impl Outbound {
+    /// Antigravity's `ask_question`, from a conversation whose hook proof
+    /// just passed: with question escalation on, the question goes to the
+    /// question inbox and the tool call is denied with the reason, so the
+    /// conversation keeps working and the answer arrives as a message.
+    /// Anything else (another tool, a conversation not on the relay,
+    /// escalation off, arguments of another shape, a question not sent
+    /// within `question::ROUTE_LIMIT`) answers `{}`, and Antigravity asks
+    /// as usual.
+    async fn antigravity_question(&self, target: &Target, fields: &Map<String, Value>) -> Value {
+        let call = fields.get("toolCall").cloned().unwrap_or(Value::Null);
+        if call["name"].as_str() != Some(crate::relay::antigravity::QUESTION_TOOL) {
+            return json!({});
+        }
+        let Some(registration) = self
+            .core
+            .store
+            .read(|store| store.registration_for(target).cloned())
+        else {
+            return json!({});
+        };
+        let cwd = fields
+            .get("cwd")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let reason = self
+            .core
+            .escalate_antigravity_question(&registration, &call["args"], cwd)
+            .await;
+        antigravity_question_answer(reason.as_deref())
+    }
+}
+
+/// How long an Antigravity `PreToolUse` for `ask_question` may take in all,
+/// from the request's arrival: inside the hook client's own wait
+/// (`cli::antigravity_hook::QUESTION_WAIT`, 28 s) and Antigravity's hook
+/// timeout (30 s).
+const QUESTION_BUDGET: std::time::Duration = std::time::Duration::from_secs(27);
+
+/// Time kept back for answering once the question was sent.
+const QUESTION_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a full `question::ROUTE_LIMIT` (and the margin) still fits in
+/// the budget after `elapsed` was spent proving the caller.
+fn question_time_left(elapsed: std::time::Duration) -> bool {
+    elapsed + crate::relay::question::ROUTE_LIMIT + QUESTION_MARGIN <= QUESTION_BUDGET
+}
+
+/// Antigravity's `PreToolUse` answer for `ask_question`: denied with
+/// `reason` once the question went to the inbox (`{"decision": "deny",
+/// "reason"}`, which agy enforces for a tool without permission
+/// resources since 1.5.27), otherwise `{}`, which allows it.
+fn antigravity_question_answer(reason: Option<&str>) -> Value {
+    match reason {
+        Some(reason) => json!({"decision": "deny", "reason": reason}),
+        None => json!({}),
+    }
+}
+
+#[cfg(test)]
+mod question_tests {
+    use super::*;
+
+    /// A slow proof leaves no time to send the question: Antigravity asks
+    /// it as usual instead of both.
+    #[test]
+    fn a_slow_proof_leaves_the_question_to_antigravity() {
+        use std::time::Duration;
+        assert!(question_time_left(Duration::ZERO));
+        assert!(question_time_left(Duration::from_secs(5)));
+        assert!(!question_time_left(Duration::from_secs(6)));
+        assert!(
+            QUESTION_BUDGET < crate::relay::cli::antigravity_hook::QUESTION_WAIT,
+            "inside the client's wait"
+        );
+    }
+
+    #[test]
+    fn only_a_sent_question_denies_ask_question() {
+        assert_eq!(antigravity_question_answer(None), json!({}));
+        assert_eq!(
+            antigravity_question_answer(Some("Sent to @triage.")),
+            json!({"decision": "deny", "reason": "Sent to @triage."})
+        );
     }
 }
 

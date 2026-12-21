@@ -333,7 +333,7 @@ pub enum RelayCommands {
         dev: bool,
         #[arg(long, conflicts_with = "dev")]
         profile: Option<String>,
-        #[arg(long, value_parser = ["start", "pre", "post", "stop"])]
+        #[arg(long, value_parser = ["start", "pre", "post", "stop", "question"])]
         event: String,
     },
     /// Antigravity App's managed idle-wake sidecar.

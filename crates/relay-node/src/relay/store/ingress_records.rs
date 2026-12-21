@@ -60,11 +60,7 @@ impl IngressRecords {
     /// Retain conflicting records so a concurrent writer cannot overwrite them.
     pub(super) fn merged(records: [Option<&Self>; 3]) -> Option<Self> {
         let first = records.into_iter().flatten().next()?;
-        if records
-            .into_iter()
-            .flatten()
-            .all(|records| records == first)
-        {
+        if records.into_iter().flatten().all(|records| records == first) {
             return Some(first.clone());
         }
         Some(Self {
@@ -93,8 +89,7 @@ impl IngressRecords {
         let mut events = HashSet::new();
         let mut deliveries = HashSet::new();
         for row in self.acceptances.iter().filter(|row| &row.scope == scope) {
-            if !events.insert(row.event_id.as_str()) || !deliveries.insert(row.delivery_id.as_str())
-            {
+            if !events.insert(row.event_id.as_str()) || !deliveries.insert(row.delivery_id.as_str()) {
                 return Err(());
             }
         }
@@ -112,16 +107,10 @@ impl IngressRecords {
         let Ok(active) = self.scope_state(&record.scope) else {
             return RecordResult::Conflict;
         };
-        if let Some(existing) = self
-            .incarnations
-            .iter()
-            .find(|row| row.scope == record.scope && row.epoch == record.epoch)
-        {
-            return if existing == &record {
-                RecordResult::Recorded
-            } else {
-                RecordResult::Conflict
-            };
+        if let Some(existing) = self.incarnations.iter().find(|row| {
+            row.scope == record.scope && row.epoch == record.epoch
+        }) {
+            return if existing == &record { RecordResult::Recorded } else { RecordResult::Conflict };
         }
         if active.is_some() {
             return RecordResult::Conflict;
@@ -134,16 +123,10 @@ impl IngressRecords {
         let Ok(active) = self.scope_state(&record.scope) else {
             return RecordResult::Conflict;
         };
-        if let Some(existing) = self
-            .retirements
-            .iter()
-            .find(|row| row.scope == record.scope && row.epoch == record.epoch)
-        {
-            return if existing == &record {
-                RecordResult::Recorded
-            } else {
-                RecordResult::Conflict
-            };
+        if let Some(existing) = self.retirements.iter().find(|row| {
+            row.scope == record.scope && row.epoch == record.epoch
+        }) {
+            return if existing == &record { RecordResult::Recorded } else { RecordResult::Conflict };
         }
         if active != Some(record.epoch.as_str()) {
             return RecordResult::Unavailable;
@@ -161,11 +144,7 @@ impl IngressRecords {
                 || (row.scope.workspace_id == record.scope.workspace_id
                     && row.delivery_id == record.delivery_id)
         }) {
-            return if existing == &record {
-                RecordResult::Recorded
-            } else {
-                RecordResult::Conflict
-            };
+            return if existing == &record { RecordResult::Recorded } else { RecordResult::Conflict };
         }
         if active != Some(record.epoch.as_str()) {
             return RecordResult::Unavailable;
@@ -173,20 +152,17 @@ impl IngressRecords {
         self.acceptances.push(record);
         RecordResult::Appended
     }
+
 }
 
 impl StoreHandle {
     /// Record verified intake after checking the latest epoch under the store lock.
     /// A missing journal supplies no authority to accept the event.
-    pub fn record_ingress_acceptance(
-        &self,
-        record: Acceptance,
-    ) -> Result<RecordResult, StoreError> {
+    pub fn record_ingress_acceptance(&self, record: Acceptance) -> Result<RecordResult, StoreError> {
         self.update_latest(|store| {
-            store
-                .ingress_records
-                .as_mut()
-                .map_or(RecordResult::Unavailable, |records| records.accept(record))
+            store.ingress_records.as_mut().map_or(RecordResult::Unavailable, |records| {
+                records.accept(record)
+            })
         })
     }
 }
@@ -206,38 +182,23 @@ mod tests {
         let path = root.path().join("fixture-store.json");
         let (epoch, event) = fixture_records("workspace", "session", "delivery");
         let writer = StoreHandle::open(path.clone(), "fixture");
-        writer
-            .update_latest(|store| {
-                assert_eq!(
-                    store
-                        .ingress_records
-                        .get_or_insert_with(IngressRecords::default)
-                        .issue(epoch),
-                    RecordResult::Appended
-                );
-            })
-            .unwrap();
-        assert_eq!(
-            writer.record_ingress_acceptance(event.clone()).unwrap(),
-            RecordResult::Appended
-        );
+        writer.update_latest(|store| {
+            assert_eq!(
+                store.ingress_records.get_or_insert_with(IngressRecords::default).issue(epoch),
+                RecordResult::Appended
+            );
+        }).unwrap();
+        assert_eq!(writer.record_ingress_acceptance(event.clone()).unwrap(), RecordResult::Appended);
         drop(writer);
 
         let mut legacy: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert!(legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("ingress_records")
-            .is_some());
+        assert!(legacy.as_object_mut().unwrap().remove("ingress_records").is_some());
         std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
 
         let reopened = StoreHandle::open(path, "fixture");
         assert!(reopened.read(|store| store.ingress_records.is_none()));
-        assert_eq!(
-            reopened.record_ingress_acceptance(event).unwrap(),
-            RecordResult::Unavailable
-        );
+        assert_eq!(reopened.record_ingress_acceptance(event).unwrap(), RecordResult::Unavailable);
     }
 
     #[test]
@@ -247,40 +208,25 @@ mod tests {
         let writer = StoreHandle::open(path.clone(), "fixture");
         let (epoch, event) = fixture_records("workspace", "session", "delivery");
         assert_eq!(
-            writer
-                .update_latest(|store| {
-                    store
-                        .ingress_records
-                        .get_or_insert_with(IngressRecords::default)
-                        .issue(epoch.clone())
-                })
-                .unwrap(),
+            writer.update_latest(|store| {
+                store.ingress_records.get_or_insert_with(IngressRecords::default).issue(epoch.clone())
+            }).unwrap(),
             RecordResult::Appended
         );
         let retiring = StoreHandle::open(path.clone(), "fixture");
         assert_eq!(
-            retiring
-                .update_latest(
-                    |store| store.ingress_records.as_mut().unwrap().retire(Retirement {
-                        scope: epoch.scope,
-                        epoch: epoch.epoch,
-                        retired_at: "2026-11-30T23:02:00Z".into(),
-                    })
-                )
-                .unwrap(),
+            retiring.update_latest(|store| store.ingress_records.as_mut().unwrap().retire(Retirement {
+                scope: epoch.scope,
+                epoch: epoch.epoch,
+                retired_at: "2026-11-30T23:02:00Z".into(),
+            })).unwrap(),
             RecordResult::Appended
         );
-        assert_eq!(
-            writer.record_ingress_acceptance(event.clone()).unwrap(),
-            RecordResult::Unavailable
-        );
+        assert_eq!(writer.record_ingress_acceptance(event.clone()).unwrap(), RecordResult::Unavailable);
         drop(writer);
         drop(retiring);
         let reopened = StoreHandle::open(path, "fixture");
-        assert_eq!(
-            reopened.record_ingress_acceptance(event).unwrap(),
-            RecordResult::Unavailable
-        );
+        assert_eq!(reopened.record_ingress_acceptance(event).unwrap(), RecordResult::Unavailable);
     }
 
     #[test]
@@ -299,12 +245,7 @@ mod tests {
             issued_at: "2026-11-30T23:00:00Z".into(),
         };
         assert_eq!(
-            store
-                .update(|store| store
-                    .ingress_records
-                    .get_or_insert_with(IngressRecords::default)
-                    .issue(epoch.clone()))
-                .unwrap(),
+            store.update(|store| store.ingress_records.get_or_insert_with(IngressRecords::default).issue(epoch.clone())).unwrap(),
             RecordResult::Appended
         );
         let event = Acceptance {
@@ -319,68 +260,39 @@ mod tests {
             intent_id: "intent".into(),
             received_at: "2026-11-30T23:01:00Z".into(),
         };
-        store
-            .update(|store| {
-                let records = store.ingress_records.as_mut().unwrap();
-                assert_eq!(records.accept(event.clone()), RecordResult::Appended);
-                assert_eq!(records.accept(event.clone()), RecordResult::Recorded);
-                assert_eq!(
-                    records.accept(Acceptance {
-                        event_id: "another-event".into(),
-                        sender_id: "another-sender".into(),
-                        owner_id: "another-owner".into(),
-                        received_at: "2026-11-30T23:01:01Z".into(),
-                        ..event.clone()
-                    }),
-                    RecordResult::Conflict
-                );
-                assert_eq!(
-                    records.accept(Acceptance {
-                        scope: RuntimeScope {
-                            session_id: "other-session".into(),
-                            ..event.scope.clone()
-                        },
-                        event_id: "another-event".into(),
-                        ..event.clone()
-                    }),
-                    RecordResult::Conflict
-                );
-                assert_eq!(
-                    records.retire(Retirement {
-                        scope,
-                        epoch: epoch.epoch,
-                        retired_at: "2026-11-30T23:02:00Z".into(),
-                    }),
-                    RecordResult::Appended
-                );
-            })
-            .unwrap();
+        store.update(|store| {
+            let records = store.ingress_records.as_mut().unwrap();
+            assert_eq!(records.accept(event.clone()), RecordResult::Appended);
+            assert_eq!(records.accept(event.clone()), RecordResult::Recorded);
+            assert_eq!(records.accept(Acceptance {
+                event_id: "another-event".into(),
+                sender_id: "another-sender".into(),
+                owner_id: "another-owner".into(),
+                received_at: "2026-11-30T23:01:01Z".into(),
+                ..event.clone()
+            }), RecordResult::Conflict);
+            assert_eq!(records.accept(Acceptance {
+                scope: RuntimeScope { session_id: "other-session".into(), ..event.scope.clone() },
+                event_id: "another-event".into(),
+                ..event.clone()
+            }), RecordResult::Conflict);
+            assert_eq!(records.retire(Retirement {
+                scope, epoch: epoch.epoch, retired_at: "2026-11-30T23:02:00Z".into(),
+            }), RecordResult::Appended);
+        }).unwrap();
         drop(store);
         let reopened = StoreHandle::open(path, "fixture");
         let mut reopened = reopened.read(|store| store.ingress_records.clone().unwrap());
         assert_eq!(reopened.accept(event.clone()), RecordResult::Recorded);
-        assert_eq!(
-            reopened.accept(Acceptance {
-                received_at: "2026-11-30T23:03:00Z".into(),
-                ..event.clone()
-            }),
-            RecordResult::Conflict
-        );
-        assert_eq!(
-            reopened.accept(Acceptance {
-                event_id: "another-event".into(),
-                delivery_id: "another-delivery".into(),
-                ..event
-            }),
-            RecordResult::Unavailable
-        );
+        assert_eq!(reopened.accept(Acceptance {
+            received_at: "2026-11-30T23:03:00Z".into(), ..event.clone()
+        }), RecordResult::Conflict);
+        assert_eq!(reopened.accept(Acceptance {
+            event_id: "another-event".into(), delivery_id: "another-delivery".into(), ..event
+        }), RecordResult::Unavailable);
     }
 
-    fn fixture_records(
-        workspace: &str,
-        session: &str,
-        delivery: &str,
-    ) -> (Incarnation, Acceptance) {
+    fn fixture_records(workspace: &str, session: &str, delivery: &str) -> (Incarnation, Acceptance) {
         let scope = RuntimeScope {
             workspace_id: workspace.into(),
             producer_id: "fixture-producer".into(),
@@ -437,57 +349,33 @@ mod tests {
         let (first_epoch, first) = fixture_records("workspace", "first-session", "delivery");
         let (second_epoch, mut second) = fixture_records("workspace", "second-session", "delivery");
         second.event_id = "second-event".into();
-        writer
-            .update(|store| {
-                let records = store
-                    .ingress_records
-                    .get_or_insert_with(IngressRecords::default);
-                assert_eq!(records.issue(first_epoch), RecordResult::Appended);
-                assert_eq!(records.issue(second_epoch), RecordResult::Appended);
-            })
-            .unwrap();
+        writer.update(|store| {
+            let records = store.ingress_records.get_or_insert_with(IngressRecords::default);
+            assert_eq!(records.issue(first_epoch), RecordResult::Appended);
+            assert_eq!(records.issue(second_epoch), RecordResult::Appended);
+        }).unwrap();
 
         let other_writer = StoreHandle::open(path.clone(), "fixture");
-        writer
-            .update(|store| {
-                assert_eq!(
-                    store
-                        .ingress_records
-                        .as_mut()
-                        .unwrap()
-                        .accept(first.clone()),
-                    RecordResult::Appended
-                );
-            })
-            .unwrap();
-        other_writer
-            .update(|store| {
-                assert_eq!(
-                    store
-                        .ingress_records
-                        .as_mut()
-                        .unwrap()
-                        .accept(second.clone()),
-                    RecordResult::Appended
-                );
-            })
-            .unwrap();
+        writer.update(|store| {
+            assert_eq!(store.ingress_records.as_mut().unwrap().accept(first.clone()), RecordResult::Appended);
+        }).unwrap();
+        other_writer.update(|store| {
+            assert_eq!(store.ingress_records.as_mut().unwrap().accept(second.clone()), RecordResult::Appended);
+        }).unwrap();
         drop(writer);
         drop(other_writer);
 
         let reopened = StoreHandle::open(path, "fixture");
-        reopened
-            .update(|store| {
-                let records = store.ingress_records.as_mut().unwrap();
-                assert_eq!(records.acceptances.len(), 2);
-                assert_eq!(records.accept(first), RecordResult::Conflict);
-                assert_eq!(records.accept(second), RecordResult::Conflict);
-                let (independent_epoch, independent) =
-                    fixture_records("workspace", "independent-session", "independent-delivery");
-                assert_eq!(records.issue(independent_epoch), RecordResult::Appended);
-                assert_eq!(records.accept(independent), RecordResult::Appended);
-            })
-            .unwrap();
+        reopened.update(|store| {
+            let records = store.ingress_records.as_mut().unwrap();
+            assert_eq!(records.acceptances.len(), 2);
+            assert_eq!(records.accept(first), RecordResult::Conflict);
+            assert_eq!(records.accept(second), RecordResult::Conflict);
+            let (independent_epoch, independent) =
+                fixture_records("workspace", "independent-session", "independent-delivery");
+            assert_eq!(records.issue(independent_epoch), RecordResult::Appended);
+            assert_eq!(records.accept(independent), RecordResult::Appended);
+        }).unwrap();
     }
 
     #[test]
@@ -497,25 +385,14 @@ mod tests {
         let writer = StoreHandle::open(path.clone(), "fixture");
         let (incarnation, original) = fixture_records("workspace", "session", "delivery");
         assert_eq!(
-            writer
-                .update(|store| {
-                    store
-                        .ingress_records
-                        .get_or_insert_with(IngressRecords::default)
-                        .issue(incarnation)
-                })
-                .unwrap(),
+            writer.update(|store| {
+                store.ingress_records.get_or_insert_with(IngressRecords::default).issue(incarnation)
+            }).unwrap(),
             RecordResult::Appended,
         );
         let other_writer = StoreHandle::open(path.clone(), "fixture");
         assert_eq!(
-            writer
-                .update(|store| store
-                    .ingress_records
-                    .as_mut()
-                    .unwrap()
-                    .accept(original.clone()))
-                .unwrap(),
+            writer.update(|store| store.ingress_records.as_mut().unwrap().accept(original.clone())).unwrap(),
             RecordResult::Appended,
         );
         let conflicting = Acceptance {
@@ -523,31 +400,28 @@ mod tests {
             ..original.clone()
         };
         // Both writers saw the issued epoch before either event was written.
-        other_writer
-            .update(|store| {
-                assert_eq!(
-                    store.ingress_records.as_mut().unwrap().accept(conflicting),
-                    RecordResult::Appended,
-                );
-            })
-            .unwrap();
+        other_writer.update(|store| {
+            assert_eq!(
+                store.ingress_records.as_mut().unwrap().accept(conflicting),
+                RecordResult::Appended,
+            );
+        }).unwrap();
         drop(writer);
         drop(other_writer);
 
         let reopened = StoreHandle::open(path, "fixture");
-        reopened
-            .update(|store| {
-                let records = store.ingress_records.as_mut().unwrap();
-                assert_eq!(records.acceptances.len(), 2);
-                let mut another_event = original.clone();
-                another_event.event_id = "another-event".into();
-                assert_eq!(records.accept(original), RecordResult::Conflict);
-                assert_eq!(records.accept(another_event), RecordResult::Conflict);
-                let (separate_epoch, separate_event) =
-                    fixture_records("other-workspace", "other-session", "other-delivery");
-                assert_eq!(records.issue(separate_epoch), RecordResult::Appended);
-                assert_eq!(records.accept(separate_event), RecordResult::Appended);
-            })
-            .unwrap();
+        reopened.update(|store| {
+            let records = store.ingress_records.as_mut().unwrap();
+            assert_eq!(records.acceptances.len(), 2);
+            let mut another_event = original.clone();
+            another_event.event_id = "another-event".into();
+            assert_eq!(records.accept(original), RecordResult::Conflict);
+            assert_eq!(records.accept(another_event), RecordResult::Conflict);
+            let (separate_epoch, separate_event) =
+                fixture_records("other-workspace", "other-session", "other-delivery");
+            assert_eq!(records.issue(separate_epoch), RecordResult::Appended);
+            assert_eq!(records.accept(separate_event), RecordResult::Appended);
+        }).unwrap();
     }
+
 }

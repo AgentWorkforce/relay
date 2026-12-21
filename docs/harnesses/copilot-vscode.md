@@ -122,6 +122,34 @@ an in-doubt terminal failure rather than permission to resubmit; Relay reports
 that the message was not resent. Restarting the core preserves
 claimed tombstones; fresh, unclaimed offers are reconstructed by the delivery loop.
 
+## Questions
+
+With question escalation on, the `preToolUse` hook hands Copilot's `ask_user`
+to the question inbox before the dialog is shown and answers
+`{"permissionDecision": "deny", "permissionDecisionReason": "<reason>"}`, so
+the chat keeps working; the answer arrives as one line of native input. A
+question that cannot be sent, or not within the hook's budget, answers `{}`
+and Copilot asks as usual.
+
+The Copilot runtime gives `ask_user` one of two argument shapes
+(`askUserVariant`), and both are read:
+
+- `legacy`: `{question, choices?, allowFreeform?}`, `choices` a list of strings.
+- `elicitation`: `{message, requestedSchema: {properties}}`, one form field per
+  property. A string with `enum` (labels in `enumNames`) or `oneOf: [{const,
+  title}]` is one choice; an array with `items.enum` or `items.anyOf` is any
+  number of choices; a boolean is Yes or No; a plain string, number or integer
+  is free text. Every field also takes free text, as Copilot's form does, and a
+  field's `default` is marked on its option. A URL form or a field of another
+  kind is not taken over.
+
+`toolArgs` is read as an object or as its JSON text. The Copilot CLI 1.0.112
+sends the `elicitation` shape; the fixtures
+`crates/relay-node/src/relay/fixtures/questions/copilot-1.0.112-*.json` are its
+live `preToolUse` input, and its live refusal reached the model as
+`Denied by preToolUse hook: <reason>`. Only VS Code's runtime is a verified
+caller of this route, so the CLI's own sessions are not taken over yet.
+
 ## Verification
 
 The live disposable editor proof read a synthetic README and returned

@@ -2404,3 +2404,77 @@ fn codex_hook_payloads_keep_their_shape_across_versions() {
         }
     }
 }
+
+/// Antigravity's `ask_question` (`fixtures/questions/agy-1.6.1-...`, from
+/// agy's own hook reference and tool schema): sent once to the inbox, each
+/// question with its options and Antigravity's write-in; another shape asks
+/// nothing, and Antigravity shows it.
+#[tokio::test]
+async fn an_antigravity_question_goes_to_the_inbox() {
+    let (base, hits) = relaycast(false);
+    let input = question_fixture(include_str!(
+        "../fixtures/questions/agy-1.6.1-pre-tool-use-ask-question.json"
+    ));
+    assert_eq!(
+        input["toolCall"]["name"],
+        crate::relay::antigravity::QUESTION_TOOL
+    );
+    let args = &input["toolCall"]["args"];
+    let asker = registration(
+        "asker-agy",
+        Target::new(
+            SessionKind::Antigravity,
+            input["conversationId"].as_str().unwrap(),
+        ),
+        &base,
+    );
+    let (core, _temp) = core(&base, &asker, true);
+    let reason = core
+        .escalate_antigravity_question(&asker, args, "/work/project")
+        .await
+        .expect("sent");
+    assert!(reason.starts_with("Sent to @triage"), "{reason}");
+    assert_eq!(
+        core.escalate_antigravity_question(&asker, args, "/work/project")
+            .await,
+        Some(reason),
+        "the open question, not a second message"
+    );
+    assert_eq!(dm_count(&hits), 1);
+    let dm = hits
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|hit| hit.starts_with("POST /v1/dm"))
+        .cloned()
+        .unwrap();
+    for part in [
+        "(1/2) Which cache should the service use?",
+        "2. In-memory",
+        "(2/2) Which endpoints should be cached?",
+        "Choose one or more (comma-separated numbers), or answer in free text.",
+    ] {
+        assert!(dm.contains(part), "{part} not in {dm}");
+    }
+    let questions = text::antigravity_questions(args).unwrap();
+    assert!(!questions[0].multi && questions[1].multi);
+    assert!(questions.iter().all(|q| q.free));
+    let answers = text::resolve(&questions, "1; 1,3").unwrap();
+    assert_eq!(answers[1].values, ["GET /items", "GET /orders"]);
+    for bad in [
+        json!({}),
+        json!({"questions": []}),
+        json!({"questions": [{"question": "Which?"}]}),
+        json!({"questions": [{"question": "Which?", "options": [{"label": "A"}]}]}),
+        json!({"questions": [{"question": "", "options": ["A", "B"]}]}),
+        json!({"questions": [{"question": "Which?", "options": ["A", "B"], "is_multi_select": "yes"}]}),
+    ] {
+        assert_eq!(text::antigravity_questions(&bad), None, "{bad}");
+        assert_eq!(
+            core.escalate_antigravity_question(&asker, &bad, "").await,
+            None,
+            "{bad}"
+        );
+    }
+    assert_eq!(dm_count(&hits), 1);
+}

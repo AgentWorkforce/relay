@@ -605,7 +605,7 @@ pub fn hook_answer(
     let table = table.uncached().unwrap_or(table);
     let sid = payload["conversationId"].as_str().filter(|s| is_uuid(s))?;
     let event = payload["relayEvent"].as_str()?;
-    if !matches!(event, "start" | "pre" | "post" | "stop") || !config.enabled() {
+    if !matches!(event, "start" | "pre" | "post" | "stop" | "question") || !config.enabled() {
         return None;
     }
     let hook = table.process(pid).filter(|p| p.uid == uid)?;
@@ -666,7 +666,10 @@ fn take_answer(
     if !still_current() {
         return None;
     }
-    if event == "start" {
+    // The question hook only proves its caller here: the core takes the
+    // question over (`Outbound::antigravity_question`), and no relay
+    // message is handed to it.
+    if event == "start" || event == "question" {
         return Some(json!({}));
     }
     if event == "stop" && payload["terminationReason"].as_str() != Some("NO_TOOL_CALL") {
