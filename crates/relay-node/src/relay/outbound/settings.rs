@@ -24,7 +24,13 @@
 //! A request is all or nothing: tools' settings are changed first and the
 //! store's only once every tool accepted; when a tool refuses, the tools'
 //! settings changed first are put back. One that cannot be put back is
-//! recorded like any other change, and the refusal names it and why.
+//! recorded like any other change, and the refusal names it and why. A
+//! setting whose On widens something (data leaving this computer,
+//! consent, sharing, or who can reach or act in the person's sessions:
+//! `PUT_BACK`) is never put back on, and a folder or entry the batch
+//! removed is never added back: the batch's narrowing, and another
+//! process's since, stays and is named so. Every other setting is put back
+//! as it was.
 
 use super::{payload, Outbound, OutboundError, Purpose, Request};
 use crate::relay::contract::agents::{AgentSettingsChange, SettingsChange};
@@ -130,6 +136,9 @@ fn apply(
     // What the extensions this batch touches keep on disk (the saved folder
     // lists and choices), which `settings.get` shows only in part.
     let saved_before = saved_states(core, changes);
+    // This batch's own writes to the folder files, which a refusal undoes
+    // (and only those: another process may write them meanwhile).
+    let _journal = crate::relay::config_dirs::Journal::start();
     let mut outcome = Ok(());
     for part in [&tools, &store] {
         if outcome.is_ok() && !part.is_empty() {
@@ -141,8 +150,9 @@ fn apply(
     }
     let mut unrestored = None;
     if outcome.is_err() {
-        // Saved state is put back from the record as it was, not rebuilt
-        // from what `settings.get` showed.
+        // Saved state is put back from the record as it is now, undoing
+        // only this batch's own writes and never sharing or re-adding a
+        // folder, not rebuilt from what `settings.get` showed.
         let mut failures = Vec::new();
         for (extension, saved) in &saved_before {
             if extension.saved() != *saved {
@@ -161,7 +171,9 @@ fn apply(
                 .into_iter()
                 .filter(|change| !covered(&change.key))
                 .collect();
-        let restore = restoring(&before, &applied);
+        // Only what still holds what this batch wrote is put back: another
+        // writer's value since is theirs, and stays.
+        let restore = still_written(restoring(&before, &applied), &core.settings(), changes);
         if !restore.is_empty() {
             if let Err(error) = core.set_settings(&restore) {
                 failures.push(error.message);
@@ -461,9 +473,119 @@ fn checked(fields: Map<String, Value>) -> Result<Map<String, Value>, OutboundErr
     }
 }
 
+/// Whether turning a tool setting on (or adding to it) widens something a
+/// refused batch's put-back must not widen again: data leaving this
+/// computer, consent, sharing, or who can reach or act in the person's
+/// sessions. Every setting a change takes that is not the store's (store
+/// settings are written last and never put back) is listed here; a test
+/// fails for one that is not, and an unlisted one counts as widening.
+const PUT_BACK: [(&str, Widens); 25] = [
+    // Sharing and data leaving this computer.
+    ("analytics_enabled", Widens::Yes),
+    (crate::relay::claude_dirs::CLOUD_SETTING, Widens::Yes),
+    ("claude_config_dirs", Widens::Yes),
+    ("claude_config_dir", Widens::Yes),
+    (CODEX_HOMES, Widens::Yes),
+    (CODEX_HOME, Widens::Yes),
+    // Routes into the person's sessions and tools (reach).
+    ("direct_delivery", Widens::Yes),
+    ("direct_delivery_default", Widens::Yes),
+    ("antigravity_direct_delivery", Widens::Yes),
+    ("cursor_direct_delivery", Widens::Yes),
+    ("devin_direct_delivery", Widens::Yes),
+    ("claude_session_hook", Widens::Yes),
+    ("codex_stop_hook", Widens::Yes),
+    ("hermes_agent", Widens::Yes),
+    ("openclaw_gateway", Widens::Yes),
+    ("opencode_plugin", Widens::Yes),
+    ("pi_extension", Widens::Yes),
+    (crate::relay::repositories::SETTING, Widens::Yes),
+    // Who may act as or like the person (access).
+    ("contractor_access", Widens::Yes),
+    ("grok_leader", Widens::Yes),
+    (crate::relay::trusted::SETTING, Widens::Yes),
+    (crate::relay::trusted::MEMBERS_SETTING, Widens::Yes),
+    // Which shared login a spawn naming none starts on; it leaves nothing.
+    ("spawn_account_most_usage_claude", Widens::No),
+    ("spawn_account_most_usage_codex", Widens::No),
+    // How long session history is kept here; it leaves nothing.
+    (
+        crate::relay::contract::agents::history_retention::SETTING,
+        Widens::No,
+    ),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Widens {
+    Yes,
+    No,
+}
+
+fn widens_on_put_back(key: &str) -> bool {
+    PUT_BACK
+        .iter()
+        .find(|(known, _)| *known == key)
+        .is_none_or(|(_, widens)| *widens == Widens::Yes)
+}
+
+/// Whether `value`, as a put-back would write it, turns nothing on: off,
+/// `"off"`, or a folder's choice unshared. A list or anything else may add
+/// entries back, so it is not.
+fn narrow_value(value: &Value) -> bool {
+    matches!(value, Value::Bool(false))
+        || value.as_str() == Some("off")
+        || value.get("shared") == Some(&Value::Bool(false))
+}
+
+/// The part of `restore` whose setting still holds, in `now`, the value
+/// `changes` (this batch) wrote: a setting another writer changed since
+/// keeps that writer's value. Read under the batch's `writing()` lock,
+/// right before the put-back is written. A setting whose written value
+/// cannot be told is left as it is.
+fn still_written(
+    restore: Map<String, Value>,
+    now: &Map<String, Value>,
+    changes: &Map<String, Value>,
+) -> Map<String, Value> {
+    restore
+        .into_iter()
+        .filter(|(key, _)| {
+            let (asked_key, now_key) = match key.as_str() {
+                "direct_delivery" if !changes.contains_key("direct_delivery") => {
+                    ("direct_delivery_default", "direct_delivery")
+                }
+                key => (key, key),
+            };
+            let Some(asked) = changes.get(asked_key) else {
+                return false;
+            };
+            match key.as_str() {
+                "claude_config_dir" | CODEX_HOME => {
+                    let list = match key.as_str() {
+                        CODEX_HOME => CODEX_HOMES,
+                        _ => "claude_config_dirs",
+                    };
+                    let path = asked["path"].as_str().map(str::trim);
+                    now.get(list)
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .find(|folder| folder["path"].as_str() == path)
+                        .is_some_and(|folder| folder["shared"] == asked["shared"])
+                }
+                _ => now.get(now_key) == Some(asked),
+            }
+        })
+        .collect()
+}
+
 /// The change that puts back each applied setting, in the shape a change
 /// takes: the folder list as the added folders' paths, one folder by its
-/// path and sharing, the first-run default as direct delivery itself.
+/// path and sharing, the first-run default as direct delivery itself. A
+/// setting that widens ([`PUT_BACK`]) is put back only when that turns
+/// nothing on, so the batch's own narrowing, and another process's since,
+/// stays and is named as staying changed; every other setting is put back
+/// as it was.
 fn restoring(before: &Map<String, Value>, applied: &[AgentSettingsChange]) -> Map<String, Value> {
     let mut restore = Map::new();
     for change in applied {
@@ -493,6 +615,9 @@ fn restoring(before: &Map<String, Value>, applied: &[AgentSettingsChange]) -> Ma
             _ => before.get(key).map(|value| (key, value.clone())),
         };
         if let Some((key, value)) = entry {
+            if widens_on_put_back(key) && !narrow_value(&value) {
+                continue;
+            }
             restore.insert(key.to_string(), value);
         }
     }
@@ -1564,12 +1689,11 @@ mod tests {
             from: None,
             ..changed[0].clone()
         };
+        // Neither is put back: one would share the home again, the other
+        // could add homes back.
         assert_eq!(
             Value::Object(restoring(&before, &[changed[0].clone(), list])),
-            json!({
-                "codex_home": {"path": "/h/.codex", "shared": true},
-                "codex_homes": ["/opt/codex"],
-            })
+            json!({})
         );
     }
 
@@ -1615,7 +1739,7 @@ mod tests {
                 applied("claude_config_dirs", None),
                 applied(
                     "claude_config_dir",
-                    Some(folder("/h/.claude", "default", true)),
+                    Some(folder("/h/.claude", "default", false)),
                 ),
                 applied("direct_delivery_default", Some(json!(false))),
             ],
@@ -1624,8 +1748,9 @@ mod tests {
             Value::Object(restore.clone()),
             json!({
                 "auto_join_general": false,
-                "claude_config_dirs": ["/opt/claude"],
-                "claude_config_dir": {"path": "/h/.claude", "shared": true},
+                // The list is never put back (it could add folders back);
+                // a folder's choice only to unshared.
+                "claude_config_dir": {"path": "/h/.claude", "shared": false},
                 "direct_delivery": false,
             })
         );
@@ -1832,11 +1957,54 @@ mod tests {
         std::sync::Arc<Core>,
         std::sync::Arc<crate::relay::codex_dirs::CodexHomeSettings>,
     ) {
+        let (homes, _) = codex_homes(temp);
+        (core_with(temp, vec![homes.clone()]), homes)
+    }
+
+    /// The Codex homes kept where the session socket's own check reads
+    /// them, and a second handle on the same file, as another process has.
+    fn codex_homes(
+        temp: &std::path::Path,
+    ) -> (
+        std::sync::Arc<crate::relay::codex_dirs::CodexHomeSettings>,
+        crate::relay::codex_dirs::CodexHomes,
+    ) {
         let env = |_: &str| None;
         let homes = std::sync::Arc::new(crate::relay::codex_dirs::CodexHomeSettings::from_env(
             &env, temp,
         ));
         std::fs::create_dir_all(&homes.default).unwrap();
+        let relay_home = crate::relay::workspace::relay_home(&env, temp);
+        let other = crate::relay::codex_dirs::CodexHomes::from_env(&env, temp, &relay_home);
+        (homes, other)
+    }
+
+    /// The Claude folders kept where the session socket's own check reads
+    /// them, and a second handle on the same file, as another process has.
+    fn claude_folders(
+        temp: &std::path::Path,
+    ) -> (
+        std::sync::Arc<crate::relay::claude_settings::ClaudeSettings>,
+        crate::relay::claude_dirs::ClaudeDirs,
+    ) {
+        let env = |_: &str| None;
+        let relay_home = crate::relay::workspace::relay_home(&env, temp);
+        let dirs = || crate::relay::claude_dirs::ClaudeDirs::from_env(&env, temp, &relay_home);
+        let claude = temp.join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        let settings = std::sync::Arc::new(crate::relay::claude_settings::ClaudeSettings {
+            user_settings: claude.join("settings.json"),
+            managed_settings: temp.join("managed-settings.json"),
+            dirs: dirs(),
+        });
+        (settings, dirs())
+    }
+
+    /// A core with these settings extensions.
+    fn core_with(
+        temp: &std::path::Path,
+        settings: Vec<std::sync::Arc<dyn crate::relay::agents::SettingsExtension>>,
+    ) -> std::sync::Arc<Core> {
         let config = crate::relay::daemon::Config {
             paths: crate::relay::paths::CorePaths::for_socket(temp.join("core.sock")).unwrap(),
             home: temp.into(),
@@ -1849,17 +2017,423 @@ mod tests {
             delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
         };
         let plugins = crate::relay::daemon::Plugins {
-            settings: vec![homes.clone()],
+            settings,
             ..crate::relay::daemon::Plugins::default()
         };
-        (Core::with_plugins(config, plugins).0, homes)
+        Core::with_plugins(config, plugins).0
     }
 
-    /// A refused batch puts the saved homes and choices back as saved: a
-    /// home whose folder is gone (not in `settings.get`) and a home the
-    /// batch unshared and removed come back with their earlier choice.
+    /// The setting that, set in a batch, has another process write the
+    /// folder file (`write`, on its own thread, so not as this batch) and
+    /// then refuses: the batch fails after its own writes and another
+    /// writer's.
+    const OTHER_WRITER: &str = "zz_other_writer";
+
+    struct OtherWriter(std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+    impl OtherWriter {
+        /// The writer as a settings extension.
+        fn extension(
+            write: impl FnOnce() + Send + 'static,
+        ) -> std::sync::Arc<dyn crate::relay::agents::SettingsExtension> {
+            std::sync::Arc::new(OtherWriter(std::sync::Mutex::new(Some(Box::new(write)))))
+        }
+    }
+
+    impl crate::relay::agents::SettingsExtension for OtherWriter {
+        fn get(&self) -> Map<String, Value> {
+            map(json!({OTHER_WRITER: false}))
+        }
+
+        fn set(&self, key: &str, _value: &Value) -> Option<Result<(), String>> {
+            (key == OTHER_WRITER).then(|| {
+                let write = self.0.lock().unwrap().take();
+                if let Some(write) = write {
+                    std::thread::spawn(write).join().unwrap();
+                }
+                Err("This batch fails.".to_string())
+            })
+        }
+    }
+
+    fn display(path: &std::path::Path) -> String {
+        path.display().to_string()
+    }
+
+    /// Another process unshares a home after the batch read the saved
+    /// state: the put-back of the refused batch leaves it unshared. Since
+    /// another writer wrote the file, the home the batch removed stays
+    /// removed (a later removal could not be told apart), and is named as
+    /// staying changed.
     #[tokio::test]
-    async fn a_refused_batch_puts_back_the_saved_codex_homes() {
+    async fn a_refused_batch_keeps_a_codex_home_another_process_unshared() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (homes, other) = codex_homes(&root);
+        let (work, kept) = (root.join("work"), root.join("kept"));
+        for dir in [&work, &kept] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        homes
+            .homes
+            .set_added(&[display(&work), display(&kept)], &root)
+            .unwrap();
+        let default = homes.default.clone();
+        let unshare = work.clone();
+        let core = core_with(
+            &root,
+            vec![
+                homes.clone(),
+                OtherWriter::extension(move || {
+                    other
+                        .set_shared(&display(&unshare), false, &default)
+                        .unwrap();
+                }),
+            ],
+        );
+        let batch = map(json!({"codex_homes": [display(&work)], OTHER_WRITER: true}));
+        let (changed, outcome, unrestored) = apply(&core, &batch, "agent").unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(unrestored, None);
+        let recorded = homes.homes.recorded();
+        assert!(!recorded.choice(&work).shared, "{recorded:?}");
+        assert_eq!(recorded.added, vec![work]);
+        assert!(
+            changed.iter().any(|change| change.key == "codex_homes"),
+            "{changed:?}"
+        );
+    }
+
+    /// The same for a Claude folder.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_a_claude_folder_another_process_unshared() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (claude, other) = claude_folders(&root);
+        let (work, kept) = (root.join("work"), root.join("kept"));
+        for dir in [&work, &kept] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        claude
+            .dirs
+            .set_added(&[display(&work), display(&kept)], &root)
+            .unwrap();
+        let default = root.join(".claude");
+        let unshare = work.clone();
+        let core = core_with(
+            &root,
+            vec![
+                claude.clone(),
+                OtherWriter::extension(move || {
+                    other
+                        .set_shared(&display(&unshare), false, &default)
+                        .unwrap();
+                }),
+            ],
+        );
+        let batch = map(json!({"claude_config_dirs": [display(&work)], OTHER_WRITER: true}));
+        let (_, outcome, unrestored) = apply(&core, &batch, "agent").unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(unrestored, None);
+        let recorded = claude.dirs.recorded();
+        assert!(!recorded.choice(&work).shared, "{recorded:?}");
+        assert_eq!(recorded.added, vec![work]);
+    }
+
+    /// With no other writer, a refused batch that reordered the homes puts
+    /// them back in their earlier order.
+    #[tokio::test]
+    async fn a_refused_batch_puts_back_the_order_of_the_codex_homes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (homes, _) = codex_homes(&root);
+        let [a, b, c] = ["a", "b", "c"].map(|name| root.join(name));
+        for dir in [&a, &b, &c] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        homes
+            .homes
+            .set_added(&[display(&a), display(&b), display(&c)], &root)
+            .unwrap();
+        let core = core_with(&root, vec![homes.clone(), OtherWriter::extension(|| {})]);
+        let batch = map(json!({
+            "codex_homes": [display(&c), display(&b), display(&a)],
+            OTHER_WRITER: true,
+        }));
+        let (changed, outcome, unrestored) = apply(&core, &batch, "agent").unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(unrestored, None);
+        assert_eq!(homes.homes.recorded().added, vec![a, b, c]);
+        assert!(changed.is_empty(), "{changed:?}");
+    }
+
+    /// With no other writer, a refused batch that removed a home and
+    /// reordered the rest leaves the home removed, so not shared, and puts
+    /// the homes still listed back in their earlier order. The removal is
+    /// named as staying changed.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_a_codex_home_it_removed_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (homes, _) = codex_homes(&root);
+        let [a, y, c] = ["a", "y", "c"].map(|name| root.join(name));
+        for dir in [&a, &y, &c] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        homes
+            .homes
+            .set_added(&[display(&a), display(&y), display(&c)], &root)
+            .unwrap();
+        let core = core_with(&root, vec![homes.clone(), OtherWriter::extension(|| {})]);
+        let batch = map(json!({"codex_homes": [display(&c), display(&a)], OTHER_WRITER: true}));
+        let (changed, outcome, unrestored) = apply(&core, &batch, "agent").unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(unrestored, None);
+        assert_eq!(homes.homes.recorded().added, vec![a, c]);
+        let default = homes.default.clone();
+        assert!(!homes.homes.shared(&default).contains(&y));
+        assert!(
+            changed.iter().any(|change| change.key == "codex_homes"),
+            "{changed:?}"
+        );
+    }
+
+    /// The same for a Claude folder.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_a_claude_folder_it_removed_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (claude, _) = claude_folders(&root);
+        let (work, y) = (root.join("work"), root.join("y"));
+        for dir in [&work, &y] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        claude
+            .dirs
+            .set_added(&[display(&work), display(&y)], &root)
+            .unwrap();
+        let core = core_with(&root, vec![claude.clone(), OtherWriter::extension(|| {})]);
+        let batch = map(json!({"claude_config_dirs": [display(&work)], OTHER_WRITER: true}));
+        let (_, outcome, unrestored) = apply(&core, &batch, "agent").unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(unrestored, None);
+        assert_eq!(claude.dirs.recorded().added, vec![work]);
+    }
+
+    /// A home Off before the batch is shared by another process while the
+    /// batch unshares only another home: the put-back leaves it shared, as
+    /// the other process chose, and the batch's own Off stays.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_a_codex_home_another_process_shared() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (homes, other) = codex_homes(&root);
+        let (x, work) = (root.join("x"), root.join("work"));
+        for dir in [&x, &work] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        homes
+            .homes
+            .set_added(&[display(&x), display(&work)], &root)
+            .unwrap();
+        let default = homes.default.clone();
+        homes
+            .homes
+            .set_shared(&display(&x), false, &default)
+            .unwrap();
+        let (share, at) = (display(&x), default.clone());
+        let core = core_with(
+            &root,
+            vec![
+                homes.clone(),
+                OtherWriter::extension(move || other.set_shared(&share, true, &at).unwrap()),
+            ],
+        );
+        let batch = map(json!({
+            "codex_home": {"path": display(&work), "shared": false},
+            OTHER_WRITER: true,
+        }));
+        let (_, outcome, _) = apply(&core, &batch, "agent").unwrap();
+        assert!(outcome.is_err());
+        let recorded = homes.homes.recorded();
+        assert!(recorded.choice(&x).shared, "{recorded:?}");
+        assert!(!recorded.choice(&work).shared, "{recorded:?}");
+    }
+
+    /// The batch unshares a home and another process shares it again while
+    /// the batch runs: the put-back leaves it shared, as the other process
+    /// chose last.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_a_codex_home_another_process_shared_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (homes, other) = codex_homes(&root);
+        let x = root.join("x");
+        std::fs::create_dir(&x).unwrap();
+        homes.homes.set_added(&[display(&x)], &root).unwrap();
+        let default = homes.default.clone();
+        let (share, at) = (display(&x), default.clone());
+        let core = core_with(
+            &root,
+            vec![
+                homes.clone(),
+                OtherWriter::extension(move || other.set_shared(&share, true, &at).unwrap()),
+            ],
+        );
+        let batch = map(json!({
+            "codex_home": {"path": display(&x), "shared": false},
+            OTHER_WRITER: true,
+        }));
+        let (_, outcome, _) = apply(&core, &batch, "agent").unwrap();
+        assert!(outcome.is_err());
+        assert!(homes.homes.shared(&default).contains(&x));
+    }
+
+    /// Another process removes a home after the batch read the saved
+    /// state: the put-back of the refused batch does not add it back.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_a_codex_home_another_process_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (homes, other) = codex_homes(&root);
+        let (work, gone) = (root.join("work"), root.join("gone"));
+        for dir in [&work, &gone] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        homes
+            .homes
+            .set_added(&[display(&work), display(&gone)], &root)
+            .unwrap();
+        let home = root.clone();
+        let one = [display(&work)];
+        let core = core_with(
+            &root,
+            vec![
+                homes.clone(),
+                OtherWriter::extension(move || other.set_added(&one, &home).unwrap()),
+            ],
+        );
+        let batch = map(json!({
+            "codex_home": {"path": display(&work), "shared": false},
+            OTHER_WRITER: true,
+        }));
+        let (_, outcome, _) = apply(&core, &batch, "agent").unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(homes.homes.recorded().added, vec![work]);
+        let default = homes.default.clone();
+        assert!(!homes.homes.shared(&default).contains(&gone));
+    }
+
+    /// The batch removes a home; another process adds it back and removes
+    /// it again: the put-back does not add it back, so it is not shared.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_a_codex_home_another_process_removed_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (homes, other) = codex_homes(&root);
+        let (work, gone) = (root.join("work"), root.join("gone"));
+        for dir in [&work, &gone] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        homes
+            .homes
+            .set_added(&[display(&work), display(&gone)], &root)
+            .unwrap();
+        let home = root.clone();
+        let (both, one) = ([display(&work), display(&gone)], [display(&work)]);
+        let core = core_with(
+            &root,
+            vec![
+                homes.clone(),
+                OtherWriter::extension(move || {
+                    other.set_added(&both, &home).unwrap();
+                    other.set_added(&one, &home).unwrap();
+                }),
+            ],
+        );
+        let batch = map(json!({"codex_homes": [display(&work)], OTHER_WRITER: true}));
+        let (_, outcome, _) = apply(&core, &batch, "agent").unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(homes.homes.recorded().added, vec![work]);
+        let default = homes.default.clone();
+        assert!(!homes.homes.shared(&default).contains(&gone));
+    }
+
+    /// Another process adds a home after the batch read the saved state:
+    /// the put-back of the refused batch keeps it, and the home the batch
+    /// itself unshared stays unshared.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_a_codex_home_another_process_added() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (homes, other) = codex_homes(&root);
+        let (work, new) = (root.join("work"), root.join("new"));
+        for dir in [&work, &new] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        homes.homes.set_added(&[display(&work)], &root).unwrap();
+        let home = root.clone();
+        let both = [display(&work), display(&new)];
+        let core = core_with(
+            &root,
+            vec![
+                homes.clone(),
+                OtherWriter::extension(move || other.set_added(&both, &home).unwrap()),
+            ],
+        );
+        let batch = map(json!({
+            "codex_home": {"path": display(&work), "shared": false},
+            OTHER_WRITER: true,
+        }));
+        let (changed, outcome, _) = apply(&core, &batch, "agent").unwrap();
+        assert!(outcome.is_err());
+        let recorded = homes.homes.recorded();
+        assert_eq!(recorded.added, vec![work.clone(), new]);
+        assert!(!recorded.choice(&work).shared, "{recorded:?}");
+        assert!(
+            changed.iter().any(|change| change.key == "codex_home"),
+            "{changed:?}"
+        );
+    }
+
+    /// The same for a Claude folder.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_a_claude_folder_another_process_added() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (claude, other) = claude_folders(&root);
+        let (work, new) = (root.join("work"), root.join("new"));
+        for dir in [&work, &new] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        claude.dirs.set_added(&[display(&work)], &root).unwrap();
+        let home = root.clone();
+        let both = [display(&work), display(&new)];
+        let core = core_with(
+            &root,
+            vec![
+                claude.clone(),
+                OtherWriter::extension(move || other.set_added(&both, &home).unwrap()),
+            ],
+        );
+        let batch = map(json!({
+            "claude_config_dir": {"path": display(&work), "shared": false},
+            OTHER_WRITER: true,
+        }));
+        let (_, outcome, _) = apply(&core, &batch, "agent").unwrap();
+        assert!(outcome.is_err());
+        let recorded = claude.dirs.recorded();
+        assert_eq!(recorded.added, vec![work.clone(), new]);
+        assert!(!recorded.choice(&work).shared, "{recorded:?}");
+    }
+
+    /// A refused batch never puts back the homes it removed (a home back on
+    /// the list may be shared again): a home whose folder is gone (not in
+    /// `settings.get`) and a home the batch unshared and removed both stay
+    /// removed, the second's Off kept, and both are named as staying
+    /// changed.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_the_saved_codex_homes_it_removed() {
         let temp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temp.path()).unwrap();
         let (core, homes) = core_with_codex_homes(&root);
@@ -1880,8 +2454,330 @@ mod tests {
         let (changed, outcome, unrestored) = apply(&core, &batch, "agent").unwrap();
         assert!(outcome.is_err());
         assert_eq!(unrestored, None);
-        assert_eq!(homes.homes.recorded(), saved);
-        assert!(changed.is_empty(), "{changed:?}");
+        let recorded = homes.homes.recorded();
+        assert_ne!(saved.added, recorded.added);
+        assert!(recorded.added.is_empty(), "{recorded:?}");
+        assert_eq!(
+            recorded.folders,
+            std::collections::BTreeMap::from([(
+                kept.clone(),
+                crate::relay::config_dirs::FolderChoice { shared: false }
+            )])
+        );
+        let keys: Vec<&str> = changed.iter().map(|change| change.key.as_str()).collect();
+        assert!(keys.contains(&"codex_homes"), "{changed:?}");
+    }
+
+    /// Every setting a change takes that a refused batch's put-back can
+    /// write (any not the store's) is classified as widening or not: a new
+    /// one fails here until it is, and counts as widening meanwhile.
+    #[test]
+    fn every_setting_a_put_back_writes_is_classified() {
+        let keys = crate::relay::settings_registry::properties(schemars::schema_for!(
+            crate::relay::contract::agents::SettingsChange
+        ));
+        let unclassified: Vec<&String> = keys
+            .keys()
+            .filter(|key| !store_key(key))
+            .filter(|key| !PUT_BACK.iter().any(|(known, _)| known == key))
+            .collect();
+        assert!(unclassified.is_empty(), "classify: {unclassified:?}");
+        assert!(widens_on_put_back("a_setting_added_later"));
+        assert!(!widens_on_put_back("history_retention_days"));
+    }
+
+    /// A widening setting is put back only to off; another is put back as it
+    /// was, on included.
+    #[test]
+    fn a_put_back_never_turns_a_widening_setting_on() {
+        let before = map(json!({
+            "analytics_enabled": true,
+            "contractor_access": true,
+            "trusted_relay_senders": ["a@x"],
+            "direct_delivery": false,
+            "history_retention_days": 30,
+        }));
+        let change = |key: &str| AgentSettingsChange {
+            at: "t".into(),
+            by: "agent".into(),
+            key: key.into(),
+            from: None,
+            to: String::new(),
+        };
+        let applied: Vec<AgentSettingsChange> = [
+            "analytics_enabled",
+            "contractor_access",
+            "trusted_relay_senders",
+            "direct_delivery",
+            "history_retention_days",
+        ]
+        .map(change)
+        .to_vec();
+        assert_eq!(
+            Value::Object(restoring(&before, &applied)),
+            json!({"direct_delivery": false, "history_retention_days": 30})
+        );
+    }
+
+    /// A tool setting kept by a test extension, so `apply` runs its
+    /// put-back; `other` is the value another process writes during the
+    /// batch, if any.
+    struct Toggle {
+        key: &'static str,
+        value: std::sync::Mutex<bool>,
+        other: Option<bool>,
+    }
+
+    impl crate::relay::agents::SettingsExtension for Toggle {
+        fn get(&self) -> Map<String, Value> {
+            let mut values = Map::new();
+            values.insert(self.key.into(), json!(*self.value.lock().unwrap()));
+            values
+        }
+
+        fn set(&self, key: &str, value: &Value) -> Option<Result<(), String>> {
+            (key == self.key).then(|| {
+                *self.value.lock().unwrap() = value.as_bool().unwrap();
+                Ok(())
+            })
+        }
+    }
+
+    /// The batch turns `key` off and is refused after another process
+    /// (when `other` is given) wrote it: what `key` is afterwards, and the
+    /// refusal's message.
+    fn refused_off(key: &'static str, other: Option<bool>) -> (bool, String) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let toggle = std::sync::Arc::new(Toggle {
+            key,
+            value: std::sync::Mutex::new(true),
+            other,
+        });
+        let writer = toggle.clone();
+        let core = core_with(
+            &root,
+            vec![
+                toggle.clone(),
+                OtherWriter::extension(move || {
+                    if let Some(value) = writer.other {
+                        *writer.value.lock().unwrap() = value;
+                    }
+                }),
+            ],
+        );
+        let mut batch = map(json!({OTHER_WRITER: true}));
+        batch.insert(key.into(), json!(false));
+        let (changed, outcome, unrestored) = apply(&core, &batch, "agent").unwrap();
+        let message = refused(outcome.unwrap_err(), &changed, unrestored).message;
+        let value = *toggle.value.lock().unwrap();
+        (value, message)
+    }
+
+    /// A refused batch that turned analytics off leaves it off, and names it.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_analytics_off() {
+        let (on, message) = refused_off("analytics_enabled", None);
+        assert!(!on);
+        assert!(
+            message.contains("stay changed: analytics_enabled"),
+            "{message}"
+        );
+    }
+
+    /// Another process turns analytics off during the batch: the put-back
+    /// does not turn it on from what it read before.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_analytics_another_process_turned_off() {
+        let (on, _) = refused_off("analytics_enabled", Some(false));
+        assert!(!on);
+    }
+
+    /// The same for settings that widen reach and access.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_reach_and_access_settings_off() {
+        for key in [
+            "contractor_access",
+            "devin_direct_delivery",
+            "trust_workspace_members",
+        ] {
+            let (on, message) = refused_off(key, None);
+            assert!(!on, "{key}");
+            assert!(
+                message.contains(&format!("stay changed: {key}")),
+                "{message}"
+            );
+            assert!(!refused_off(key, Some(false)).0, "{key}");
+        }
+    }
+
+    /// A tool setting of any value, kept by a test extension.
+    struct Kept {
+        key: &'static str,
+        value: std::sync::Mutex<Value>,
+    }
+
+    impl crate::relay::agents::SettingsExtension for Kept {
+        fn get(&self) -> Map<String, Value> {
+            let mut values = Map::new();
+            values.insert(self.key.into(), self.value.lock().unwrap().clone());
+            values
+        }
+
+        fn set(&self, key: &str, value: &Value) -> Option<Result<(), String>> {
+            (key == self.key).then(|| {
+                *self.value.lock().unwrap() = value.clone();
+                Ok(())
+            })
+        }
+    }
+
+    /// `key` starts at `start`; the batch writes `asked` and is refused
+    /// after another process (when `other` is given) wrote it: its value
+    /// afterwards.
+    fn refused_with(key: &'static str, start: Value, asked: Value, other: Option<Value>) -> Value {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let kept = std::sync::Arc::new(Kept {
+            key,
+            value: std::sync::Mutex::new(start),
+        });
+        let writer = kept.clone();
+        let core = core_with(
+            &root,
+            vec![
+                kept.clone(),
+                OtherWriter::extension(move || {
+                    if let Some(value) = other {
+                        *writer.value.lock().unwrap() = value;
+                    }
+                }),
+            ],
+        );
+        let mut batch = map(json!({OTHER_WRITER: true}));
+        batch.insert(key.into(), asked);
+        let (_, outcome, unrestored) = apply(&core, &batch, "agent").unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(unrestored, None);
+        let value = kept.value.lock().unwrap().clone();
+        value
+    }
+
+    /// A setting that widens nothing is put back while it holds what the
+    /// batch wrote, and keeps another process's value written since.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_a_retention_another_process_set() {
+        let key = "history_retention_days";
+        assert_eq!(refused_with(key, json!(30), json!(90), None), json!(30));
+        assert_eq!(
+            refused_with(key, json!(30), json!(90), Some(json!(7))),
+            json!(7)
+        );
+    }
+
+    /// The batch turns a widening setting off when it is off already, and
+    /// another process turns it on while the batch runs: the put-back to
+    /// off from what was read before does not override that On.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_a_widening_setting_another_process_turned_on() {
+        let key = "contractor_access";
+        assert_eq!(
+            refused_with(key, json!(false), json!(false), Some(json!(true))),
+            json!(true)
+        );
+    }
+
+    /// A tool setting not yet classified counts as widening: a refused
+    /// batch's Off stays (fail closed).
+    #[tokio::test]
+    async fn a_refused_batch_keeps_an_unclassified_setting_off() {
+        let (on, message) = refused_off("a_setting_added_later", None);
+        assert!(!on, "{message}");
+    }
+
+    /// A refused batch that turned Claude Code cloud sessions off leaves
+    /// them off (an agent only turns them off; putting them back on would
+    /// share the person's cloud sessions again), and names the setting as
+    /// staying changed.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_claude_cloud_sessions_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (claude, _) = claude_folders(&root);
+        claude.dirs.set_cloud_sessions(true).unwrap();
+        let core = core_with(&root, vec![claude.clone(), OtherWriter::extension(|| {})]);
+        let batch = map(json!({"claude_cloud_sessions": false, OTHER_WRITER: true}));
+        let (changed, outcome, unrestored) = apply(&core, &batch, "agent").unwrap();
+        let error = outcome.unwrap_err();
+        assert_eq!(unrestored, None);
+        assert!(!claude.dirs.cloud_sessions());
+        assert!(
+            changed
+                .iter()
+                .any(|change| change.key == "claude_cloud_sessions"),
+            "{changed:?}"
+        );
+        let refusal = refused(error, &changed, unrestored);
+        assert!(
+            refusal
+                .message
+                .contains("stay changed: claude_cloud_sessions"),
+            "{}",
+            refusal.message
+        );
+    }
+
+    /// Another process turns cloud sessions off while a batch that also
+    /// turned them off runs: the refused batch's put-back does not turn
+    /// them back on from what it read before.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_claude_cloud_sessions_another_process_turned_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (claude, other) = claude_folders(&root);
+        claude.dirs.set_cloud_sessions(true).unwrap();
+        let core = core_with(
+            &root,
+            vec![
+                claude.clone(),
+                OtherWriter::extension(move || other.set_cloud_sessions(false).unwrap()),
+            ],
+        );
+        let batch = map(json!({"claude_cloud_sessions": false, OTHER_WRITER: true}));
+        let (_, outcome, _) = apply(&core, &batch, "agent").unwrap();
+        assert!(outcome.is_err());
+        assert!(!claude.dirs.cloud_sessions());
+    }
+
+    /// Another process reorders the homes while the batch runs: the put-back
+    /// leaves the order as that process wrote it (it can no longer tell
+    /// which order is the batch's), and the batch's removal stays.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_the_order_another_process_wrote() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (homes, other) = codex_homes(&root);
+        let [a, b, c] = ["a", "b", "c"].map(|name| root.join(name));
+        for dir in [&a, &b, &c] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        homes
+            .homes
+            .set_added(&[display(&a), display(&b), display(&c)], &root)
+            .unwrap();
+        let home = root.clone();
+        let reordered = [display(&b), display(&a)];
+        let core = core_with(
+            &root,
+            vec![
+                homes.clone(),
+                OtherWriter::extension(move || other.set_added(&reordered, &home).unwrap()),
+            ],
+        );
+        let batch = map(json!({"codex_homes": [display(&a), display(&b)], OTHER_WRITER: true}));
+        let (_, outcome, _) = apply(&core, &batch, "agent").unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(homes.homes.recorded().added, vec![b, a]);
     }
 
     /// A change only the saved record shows (dropping a home whose folder

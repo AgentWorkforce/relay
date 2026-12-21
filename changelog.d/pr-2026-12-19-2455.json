@@ -1,0 +1,10 @@
+{
+  "number": 2455,
+  "title": "fix(relay-node): preserve Cloud delegation refusal codes",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-19T15:03:23Z",
+  "mergeCommit": "bb46d89ea4524d1e574153322300bca583595518",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

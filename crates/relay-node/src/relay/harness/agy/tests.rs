@@ -32,6 +32,9 @@ fn adapter(home: &Path, table: Arc<dyn ProcessTable>) -> AgyAdapter {
 
 fn intent(target: Option<&str>, process: Option<SpawnedProcess>) -> Intent {
     Intent {
+        orchestrator: None,
+        task_id: None,
+        account: None,
         invocation_id: "inv-1".into(),
         gate_launch: false,
         name: "a1".into(),
@@ -455,6 +458,7 @@ done
             message_id: "first".into(),
             session_id: LAUNCH.into(),
             fork: None,
+            account: None,
         };
         let started = Mutex::new(Vec::new());
         let launched = agy
@@ -695,6 +699,7 @@ done
             message_id: "first".into(),
             session_id: LAUNCH.into(),
             fork: None,
+            account: None,
         };
         let process = Mutex::new(None);
         let error = agy

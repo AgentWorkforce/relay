@@ -145,6 +145,7 @@ fn launch(directory: &Path, full_access: bool) -> Launch {
         message_id: "spawn-inv_o1".into(),
         session_id: SPAWN.into(),
         fork: None,
+        account: None,
     }
 }
 
@@ -688,6 +689,9 @@ fn a_session_the_registry_cannot_prove_ends_its_server() {
 
 fn intent(target: Option<Target>, process: Option<SpawnedProcess>) -> Intent {
     Intent {
+        orchestrator: None,
+        task_id: None,
+        account: None,
         invocation_id: "inv_o1".into(),
         gate_launch: false,
         name: "o1".into(),

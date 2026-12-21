@@ -143,6 +143,9 @@ fn restart_finds_only_its_live_host_and_never_adopts_a_reused_pid() {
     let cli = home.path().join("droid-1.6.0");
     std::fs::write(&cli, "").unwrap();
     let intent = Intent {
+        orchestrator: None,
+        task_id: None,
+        account: None,
         invocation_id: "test-invocation".into(),
         gate_launch: false,
         name: "worker".into(),
@@ -457,6 +460,7 @@ fn host_arguments_pass_build_flag_explicitly_for_dev_and_profile() {
         message_id: "m1".into(),
         session_id: "11111111-2222-4333-8444-555555555555".into(),
         fork: None,
+        account: None,
     };
     let dev_cx = HarnessContext::local(
         &BTreeMap::new(),

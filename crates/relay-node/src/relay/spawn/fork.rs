@@ -398,6 +398,8 @@ mod tests {
 
     fn request(directory: Option<&Path>) -> SpawnRequest {
         SpawnRequest {
+            owner: None,
+            task_id: None,
             invocation_id: "inv_fork".into(),
             harness: codex::ID,
             name: "planner-fork".into(),
@@ -406,6 +408,7 @@ mod tests {
             fork_from: Some("planner".into()),
             approval_profile: None,
             launch_credential: None,
+            account: None,
         }
     }
 

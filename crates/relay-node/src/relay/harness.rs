@@ -280,6 +280,20 @@ pub trait SpawnFacet: Send + Sync {
     fn fork_directory(&self, _target: &Target) -> Option<PathBuf> {
         None
     }
+    /// Every login folder this harness watches, shared or not, for a spawn
+    /// to run under (`Launch::account`); `None` when it has no logins to
+    /// choose between, so a spawn naming one is refused.
+    fn accounts(&self) -> Option<Vec<crate::relay::spawn::account::SpawnAccount>> {
+        None
+    }
+    /// Whether it can start an agent under `account`, a folder
+    /// [`Self::accounts`] lists as shared, even though its default login
+    /// cannot host one (`HarnessAdapter::detect` is not `Installed::Yes`).
+    /// Blocking: it reads the folder. `false` whenever that cannot be
+    /// confirmed, so a spawn is never admitted on a guess.
+    fn spawnable_in(&self, _account: &std::path::Path) -> bool {
+        false
+    }
     /// The session and process of a spawn a restart interrupted, from what
     /// its intent recorded.
     fn find(&self, intent: &Intent) -> Option<(Target, Option<SpawnedProcess>)> {

@@ -582,7 +582,7 @@ impl Core {
 
     /// Reconciles the spawn node in the background, when there is a
     /// runtime to do it on.
-    fn sync_spawn_node_soon(&self) {
+    pub(crate) fn sync_spawn_node_soon(&self) {
         if let (Some(core), Ok(runtime)) = (self.arc(), tokio::runtime::Handle::try_current()) {
             runtime.spawn(async move { core.sync_spawn_node().await });
         }

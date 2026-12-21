@@ -1,15 +1,14 @@
 name: Changelog
 
+# Merged PRs are recorded from the push to main, by collecting every
+# first-parent merge since the last release. The earlier pull_request_target
+# trigger hit startup_failure on every merge, so no PR from #2475 on was
+# recorded until a release collected it.
 on:
   pull_request:
     branches: [main]
-  pull_request_target:
-    types: [closed]
-    branches: [main]
   push:
     branches: [main]
-    paths:
-      - changelog.d/cutover
   workflow_dispatch:
 
 permissions:
@@ -41,9 +40,7 @@ jobs:
     concurrency:
       group: changelog-main
       queue: max
-    if: |
-      (github.event_name == 'pull_request_target' && github.event.pull_request.merged == true) ||
-      ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main')
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -55,7 +52,7 @@ jobs:
           app-id: ${{ secrets.GH_APP_PUSHER_ID }}
           private-key: ${{ secrets.GH_APP_PUSHER_PRIVATE_KEY }}
           permission-contents: write
-      # Only execute code from main, including when the PR came from a fork.
+      # Only execute code from main.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: refs/heads/main
@@ -75,11 +72,7 @@ jobs:
           for attempt in 1 2 3 4 5; do
             git fetch origin main
             git checkout --detach origin/main
-            if [ "$GITHUB_EVENT_NAME" = pull_request_target ]; then
-              node scripts/changelog.mjs record-event
-            else
-              node scripts/changelog.mjs collect "$(git rev-parse HEAD)"
-            fi
+            node scripts/changelog.mjs collect "$(git rev-parse HEAD)"
             node scripts/changelog.mjs render
             git add changelog.d CHANGELOG.md
             if git diff --staged --quiet; then exit 0; fi

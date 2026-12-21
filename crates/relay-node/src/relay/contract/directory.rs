@@ -116,6 +116,11 @@ pub struct HistoryParams {
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct SessionOverviewParams {
     pub session_id: String,
+    /// The session's stored source (the harness: `claude`, `codex`, …).
+    /// With it, a session's events are read from its stored transcript
+    /// rather than waiting for the search index. Absent from older callers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// `messages.history`'s result, in reading order (replies beneath their
@@ -217,4 +222,28 @@ pub struct People {
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
 pub struct LinkParams {
     pub url: String,
+}
+
+#[cfg(test)]
+mod session_overview_params_tests {
+    use super::SessionOverviewParams;
+    use serde_json::json;
+
+    #[test]
+    fn source_is_optional_and_round_trips() {
+        let old: SessionOverviewParams =
+            serde_json::from_value(json!({"session_id": "s"})).unwrap();
+        assert_eq!(old.source, None);
+        assert_eq!(
+            serde_json::to_value(&old).unwrap(),
+            json!({"session_id": "s"})
+        );
+        let named: SessionOverviewParams =
+            serde_json::from_value(json!({"session_id": "s", "source": "claude"})).unwrap();
+        assert_eq!(named.source.as_deref(), Some("claude"));
+        assert_eq!(
+            serde_json::to_value(&named).unwrap(),
+            json!({"session_id": "s", "source": "claude"})
+        );
+    }
 }

@@ -36,6 +36,7 @@
 //! spawned agent and taking it over) and `claim` (recording the node as the
 //! signed-in person's in Agent Relay).
 
+pub mod account;
 mod actions;
 mod claim;
 mod completions;
@@ -53,6 +54,7 @@ mod ledger;
 pub mod lifecycle;
 pub mod node;
 pub mod observe;
+pub mod orchestrator;
 mod reconcile;
 mod recover;
 mod release;
@@ -256,7 +258,7 @@ pub fn from_requester(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::host::CoreHost;
     use super::invoke::{register_error, SpawnError};
     use super::launch::{Launch, LaunchError, TaskHandoff};
@@ -312,6 +314,9 @@ mod tests {
         /// The `RELAY_LAUNCH_CREDENTIAL` each launch's agent would start
         /// with (`launch::agent_environment`): never one.
         credentials: Mutex<Vec<Option<String>>>,
+        /// The Codex homes it watches (`Spawner::accounts`); `None` offers
+        /// no choice of login.
+        accounts: Option<Vec<account::SpawnAccount>>,
     }
 
     /// Answers each agent by name; `Running`/`Idle` for one not set.
@@ -357,6 +362,10 @@ mod tests {
                 proceed.recv().unwrap();
             }
             vec![codex::ID]
+        }
+
+        fn accounts(&self, _harness: HarnessId) -> Option<Vec<account::SpawnAccount>> {
+            self.accounts.clone()
         }
 
         fn launch(
@@ -453,6 +462,7 @@ mod tests {
     mod requester_approvals;
     mod restart_reasons;
     mod session_end;
+    mod spawn_owner;
     mod spawned_binding;
     mod unanswered_register;
 
@@ -626,10 +636,25 @@ mod tests {
 
     fn core_built(
         home: &std::path::Path,
-        spawner: Arc<FakeSpawner>,
+        spawner: Arc<dyn Spawner>,
         cloud: Arc<dyn crate::relay::cloud_session::CloudAccess>,
         relaycast: &str,
         account: Option<Arc<dyn crate::relay::daemon::AccountPlugin>>,
+    ) -> Arc<Core> {
+        let plugins = crate::relay::daemon::Plugins {
+            account,
+            spawner,
+            cloud,
+            ..crate::relay::daemon::Plugins::default()
+        };
+        core_from_plugins(home, relaycast, plugins)
+    }
+
+    /// A core built with `plugins`, signed in to Relaycast at `relaycast`.
+    fn core_from_plugins(
+        home: &std::path::Path,
+        relaycast: &str,
+        plugins: crate::relay::daemon::Plugins,
     ) -> Arc<Core> {
         let config = crate::relay::daemon::Config {
             paths: crate::relay::paths::CorePaths::for_socket(home.join("core.sock")).unwrap(),
@@ -641,12 +666,6 @@ mod tests {
             rediscover_every: Duration::from_secs(3600),
             push_timing: crate::relay::push::PushTiming::default(),
             delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
-        };
-        let plugins = crate::relay::daemon::Plugins {
-            account,
-            spawner,
-            cloud,
-            ..crate::relay::daemon::Plugins::default()
         };
         let (core, _signals) = Core::with_plugins(config, plugins);
         core.store
@@ -708,6 +727,8 @@ mod tests {
 
     fn request(name: &str) -> SpawnRequest {
         SpawnRequest {
+            owner: None,
+            task_id: None,
             invocation_id: format!("inv_{name}"),
             harness: codex::ID,
             name: name.into(),
@@ -716,6 +737,7 @@ mod tests {
             fork_from: None,
             approval_profile: None,
             launch_credential: None,
+            account: None,
         }
     }
 
@@ -1290,6 +1312,449 @@ mod tests {
             .as_str()
             .is_some_and(|error| error.starts_with("spawn_full_access_disabled")));
         assert_eq!(spawner.launched.lock().unwrap().len(), 1);
+    }
+
+    /// Codex homes beside a home folder: the default and `.codex-work`
+    /// shared, `.codex-private` watched but not shared, and `.codex-other`
+    /// a folder the core does not watch.
+    fn codex_homes(home: &std::path::Path) -> Vec<account::SpawnAccount> {
+        for name in [".codex", ".codex-work", ".codex-private", ".codex-other"] {
+            std::fs::create_dir_all(home.join(name)).unwrap();
+        }
+        vec![
+            account::SpawnAccount::new(home.join(".codex"), true, true),
+            account::SpawnAccount::new(home.join(".codex-work"), false, true),
+            account::SpawnAccount::new(home.join(".codex-private"), false, false),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_spawn_without_an_account_launches_under_the_default_login() {
+        let home = tempfile::tempdir().unwrap();
+        let spawner = Arc::new(FakeSpawner {
+            accounts: Some(codex_homes(home.path())),
+            ..FakeSpawner::default()
+        });
+        let core = core(home.path(), spawner.clone());
+        assert_eq!(spawn(&core, "w1").await["output"]["ready"], true);
+        assert_eq!(spawner.launched.lock().unwrap()[0].account, None);
+    }
+
+    #[tokio::test]
+    async fn a_spawn_runs_under_the_shared_login_it_names() {
+        let home = tempfile::tempdir().unwrap();
+        let spawner = Arc::new(FakeSpawner {
+            accounts: Some(codex_homes(home.path())),
+            ..FakeSpawner::default()
+        });
+        let core = core(home.path(), spawner.clone());
+        let (link, sent) = NodeLink::detached(node());
+        let frames = relaycast(link.clone(), sent);
+        let mut chosen = request("w1");
+        // Named another way: the folder as watched is what it runs under.
+        chosen.account = Some(home.path().join(".codex").join("..").join(".codex-work"));
+        let answer = core.clone().answer_spawn(link, chosen).await;
+        assert_eq!(answer["output"]["ready"], true, "{answer}");
+        let _ = frames.await.unwrap();
+        assert_eq!(
+            spawner.launched.lock().unwrap()[0].account,
+            Some(home.path().join(".codex-work"))
+        );
+    }
+
+    /// A host's account chooser: answers `answer` after `delay`, first
+    /// removing `remove` (a login gone between its listing and its check).
+    #[derive(Default)]
+    struct FakeChooser {
+        answer: Option<String>,
+        delay: Duration,
+        remove: Option<std::path::PathBuf>,
+        asked: Mutex<Vec<(HarnessId, Vec<String>)>>,
+    }
+
+    impl account::AccountChooser for FakeChooser {
+        fn choose(
+            &self,
+            harness: HarnessId,
+            accounts: Vec<account::SpawnAccount>,
+        ) -> futures_util::future::BoxFuture<'static, Option<String>> {
+            self.asked.lock().unwrap().push((
+                harness,
+                accounts
+                    .iter()
+                    .map(|account| account.label.clone())
+                    .collect(),
+            ));
+            let (answer, delay, remove) = (self.answer.clone(), self.delay, self.remove.clone());
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                if let Some(folder) = remove {
+                    std::fs::remove_dir_all(folder).unwrap();
+                }
+                answer
+            })
+        }
+    }
+
+    fn core_choosing(
+        home: &std::path::Path,
+        spawner: Arc<FakeSpawner>,
+        chooser: Arc<FakeChooser>,
+    ) -> Arc<Core> {
+        core_from_plugins(
+            home,
+            "http://localhost:9",
+            crate::relay::daemon::Plugins {
+                spawner,
+                spawn_account_chooser: Some(chooser),
+                ..crate::relay::daemon::Plugins::default()
+            },
+        )
+    }
+
+    /// Spawns `request` on `core`; its answer once Relaycast has it.
+    async fn spawn_request(core: &Arc<Core>, request: SpawnRequest) -> Value {
+        let (link, sent) = NodeLink::detached(node());
+        let frames = relaycast(link.clone(), sent);
+        let answer = core.clone().answer_spawn(link, request).await;
+        let _ = frames.await;
+        answer
+    }
+
+    #[tokio::test]
+    async fn a_spawn_naming_no_login_runs_under_the_one_the_host_chose_and_says_so() {
+        let home = tempfile::tempdir().unwrap();
+        let spawner = Arc::new(FakeSpawner {
+            accounts: Some(codex_homes(home.path())),
+            ..FakeSpawner::default()
+        });
+        let chooser = Arc::new(FakeChooser {
+            answer: Some(".codex-work".into()),
+            ..FakeChooser::default()
+        });
+        let core = core_choosing(home.path(), spawner.clone(), chooser.clone());
+        let answer = spawn_request(&core, request("w1")).await;
+        assert_eq!(answer["output"]["ready"], true, "{answer}");
+        assert_eq!(answer["output"]["account"], ".codex-work", "{answer}");
+        // Asked once, with the shared logins only, by their bare names.
+        assert_eq!(
+            chooser.asked.lock().unwrap().as_slice(),
+            [(
+                codex::ID,
+                vec![".codex".to_string(), ".codex-work".to_string()]
+            )]
+        );
+        assert_eq!(
+            spawner.launched.lock().unwrap()[0].account,
+            Some(home.path().join(".codex-work"))
+        );
+        let registration = core
+            .store
+            .read(|store| store.registrations.iter().find(|r| r.name == "w1").cloned())
+            .unwrap();
+        assert_eq!(
+            registration.spawn.as_ref().unwrap().account.as_deref(),
+            Some(".codex-work")
+        );
+        assert_eq!(
+            core.spawned_agent_state(&registration)
+                .unwrap()
+                .account
+                .as_deref(),
+            Some(".codex-work")
+        );
+        assert_eq!(
+            core.session_spawn(&registration)
+                .unwrap()
+                .account
+                .as_deref(),
+            Some(".codex-work")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_host_choosing_the_default_login_runs_it_as_the_default() {
+        let home = tempfile::tempdir().unwrap();
+        let spawner = Arc::new(FakeSpawner {
+            accounts: Some(codex_homes(home.path())),
+            ..FakeSpawner::default()
+        });
+        let chooser = Arc::new(FakeChooser {
+            answer: Some(".codex".into()),
+            ..FakeChooser::default()
+        });
+        let core = core_choosing(home.path(), spawner.clone(), chooser);
+        let answer = spawn_request(&core, request("w1")).await;
+        assert_eq!(answer["output"]["ready"], true, "{answer}");
+        assert_eq!(answer["output"]["account"], ".codex", "{answer}");
+        assert_eq!(spawner.launched.lock().unwrap()[0].account, None);
+    }
+
+    #[tokio::test]
+    async fn a_named_login_wins_and_a_fork_keeps_its_source_without_asking_the_host() {
+        let home = tempfile::tempdir().unwrap();
+        let spawner = Arc::new(FakeSpawner {
+            accounts: Some(codex_homes(home.path())),
+            ..FakeSpawner::default()
+        });
+        let chooser = Arc::new(FakeChooser {
+            answer: Some(".codex-work".into()),
+            ..FakeChooser::default()
+        });
+        let core = core_choosing(home.path(), spawner.clone(), chooser.clone());
+        let mut named = request("w1");
+        named.account = Some(home.path().join(".codex"));
+        let answer = spawn_request(&core, named).await;
+        assert_eq!(answer["output"]["ready"], true, "{answer}");
+        assert_eq!(answer["output"]["account"], ".codex", "{answer}");
+        assert_eq!(
+            spawner.launched.lock().unwrap()[0].account,
+            Some(home.path().join(".codex"))
+        );
+        // A fork (of an agent that is not here) is never offered a login.
+        let mut fork = request("w2");
+        fork.fork_from = Some("nobody".into());
+        let _ = spawn_request(&core, fork).await;
+        assert!(chooser.asked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_late_unknown_or_refused_choice_and_no_single_login_moves_a_spawn_off_the_default() {
+        let home = tempfile::tempdir().unwrap();
+        let homes = codex_homes(home.path());
+        let only_default = vec![homes[0].clone(), homes[2].clone()];
+        for (case, (accounts, chooser)) in [
+            (homes.clone(), FakeChooser::default()),
+            (
+                homes.clone(),
+                FakeChooser {
+                    answer: Some(".codex-other".into()),
+                    ..FakeChooser::default()
+                },
+            ),
+            (
+                homes.clone(),
+                FakeChooser {
+                    answer: Some(".codex-work".into()),
+                    delay: account::CHOOSE_TIMEOUT + Duration::from_secs(1),
+                    ..FakeChooser::default()
+                },
+            ),
+            (
+                homes.clone(),
+                FakeChooser {
+                    answer: Some(".codex-work".into()),
+                    remove: Some(home.path().join(".codex-work")),
+                    ..FakeChooser::default()
+                },
+            ),
+            (
+                only_default,
+                FakeChooser {
+                    answer: Some(".codex".into()),
+                    ..FakeChooser::default()
+                },
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            std::fs::create_dir_all(home.path().join(".codex-work")).unwrap();
+            // The last offers one login only: nothing to choose.
+            let single = case == 4;
+            let spawner = Arc::new(FakeSpawner {
+                accounts: Some(accounts),
+                ..FakeSpawner::default()
+            });
+            let chooser = Arc::new(chooser);
+            let core = core_choosing(home.path(), spawner.clone(), chooser.clone());
+            let answer = spawn_request(&core, request(&format!("w{case}"))).await;
+            assert_eq!(answer["output"]["ready"], true, "{case}: {answer}");
+            assert_eq!(answer["output"].get("account"), None, "{case}: {answer}");
+            assert_eq!(spawner.launched.lock().unwrap()[0].account, None, "{case}");
+            assert_eq!(chooser.asked.lock().unwrap().is_empty(), single, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unwatched_unshared_or_unoffered_login_is_refused_before_anything_starts() {
+        let home = tempfile::tempdir().unwrap();
+        let homes = codex_homes(home.path());
+        for (case, (accounts, folder, reason)) in [
+            (
+                Some(homes.clone()),
+                ".codex-other",
+                "watches on this computer",
+            ),
+            (Some(homes.clone()), ".codex-private", "has not shared"),
+            (
+                Some(homes.clone()),
+                ".codex-missing",
+                "watches on this computer",
+            ),
+            (None, ".codex-work", "has no login to choose"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let spawner = Arc::new(FakeSpawner {
+                accounts,
+                ..FakeSpawner::default()
+            });
+            let core = core(home.path(), spawner.clone());
+            let (link, _sent) = NodeLink::detached(node());
+            let mut chosen = request(&format!("w{case}"));
+            chosen.account = Some(home.path().join(folder));
+            let refused = core.clone().answer_spawn(link, chosen).await;
+            let error = refused["error"].as_str().unwrap_or_default().to_string();
+            assert!(
+                error.starts_with("spawn_account_refused: ") && error.contains(reason),
+                "{folder}: {refused}"
+            );
+            assert!(spawner.launched.lock().unwrap().is_empty(), "{folder}");
+            assert!(
+                core.store.read(|store| store.registrations.is_empty()),
+                "{folder}"
+            );
+        }
+    }
+
+    /// Codex as the core spawns through it, on fixtures: a default home
+    /// `.codex` and a shared `.codex-work`, each with a fixture `auth.json`
+    /// (never a real login), and a managed Codex package in those of
+    /// `usable`. Its runner starts nothing and reaches no app-server.
+    fn codex_spawner(
+        home: &std::path::Path,
+        usable: &[&str],
+    ) -> (
+        Arc<dyn Spawner>,
+        Arc<crate::relay::codex::runner::tests::FakeRunner>,
+    ) {
+        let env = |key: &str| (key == "PATH").then(|| "/usr/bin".to_string());
+        let mut codex = crate::relay::codex::CodexConfig::from_env(&env, home);
+        codex.home = home.join(".codex");
+        codex.sqlite_home = codex.home.clone();
+        codex.executable = Some(home.join("bin/codex"));
+        let package = if cfg!(windows) {
+            "packages/standalone/current/codex.exe"
+        } else {
+            "packages/standalone/current/codex"
+        };
+        for name in [".codex", ".codex-work"] {
+            let folder = home.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("auth.json"), "{}").unwrap();
+            if usable.contains(&name) {
+                let binary = folder.join(package);
+                std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+                std::fs::write(&binary, "").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
+            }
+        }
+        let runner = Arc::new(crate::relay::codex::runner::tests::FakeRunner::default());
+        let adapter = crate::relay::harness::codex::CodexAdapter {
+            codex,
+            table: Arc::new(crate::relay::process::FakeProcesses::default()),
+            uid: 501,
+            runner: runner.clone(),
+            systemd_run: None,
+            homes: crate::relay::codex_dirs::CodexHomes::at(
+                Some(home.join("codex-homes.json")),
+                Vec::new(),
+            ),
+            index: crate::relay::local::CodexHomeIndex::default(),
+        };
+        let registry = crate::relay::harness::Registry::new(vec![Arc::new(adapter)]);
+        (Arc::new(super::launch::RegistrySpawner(registry)), runner)
+    }
+
+    /// The error a Codex spawn named `name`, in `account` (if any), is
+    /// answered with on `core`.
+    async fn codex_spawn_error(
+        core: &Arc<Core>,
+        home: &std::path::Path,
+        name: &str,
+        account: Option<std::path::PathBuf>,
+    ) -> String {
+        let (link, sent) = NodeLink::detached(node());
+        let _frames = relaycast(link.clone(), sent);
+        let mut spawn = request(name);
+        spawn.directory = Some(home.to_path_buf());
+        spawn.account = account;
+        let answer = core.clone().answer_spawn(link, spawn).await;
+        answer["error"].as_str().unwrap_or_default().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_spawn_into_the_only_usable_codex_home_is_admitted() {
+        let home = tempfile::tempdir().unwrap();
+        let (spawner, runner) = codex_spawner(home.path(), &[".codex-work"]);
+        let core = core_built(
+            home.path(),
+            spawner,
+            Arc::new(crate::relay::cloud_session::SignedOut),
+            "http://localhost:9",
+            None,
+        );
+        // The node offers Codex, for the login that can host it.
+        assert_eq!(core.wanted_spawn_node().unwrap().harnesses, [codex::ID]);
+        // Without an account, or in the default login, Codex cannot run.
+        for (name, account) in [("w1", None), ("w2", Some(home.path().join(".codex")))] {
+            let error = codex_spawn_error(&core, home.path(), name, account).await;
+            assert!(
+                error.starts_with("spawn_harness_unavailable: "),
+                "{name}: {error}"
+            );
+        }
+        assert!(runner.runs.lock().unwrap().is_empty());
+        // In `.codex-work`, which can host it, it is admitted and launched
+        // there: its daemon starts in that home, on the account route.
+        let work = home.path().join(".codex-work");
+        let error = codex_spawn_error(&core, home.path(), "w3", Some(work.clone())).await;
+        assert!(
+            error.starts_with("spawn_failed: could not reach Codex's app-server"),
+            "no app-server was scripted: {error}"
+        );
+        assert_eq!(
+            runner.run_homes.lock().unwrap().as_slice(),
+            std::slice::from_ref(&work)
+        );
+        assert_eq!(
+            runner.account_homes.lock().unwrap().as_slice(),
+            [work.clone(), work]
+        );
+    }
+
+    #[tokio::test]
+    async fn no_codex_spawn_is_admitted_when_no_home_has_a_usable_codex() {
+        let home = tempfile::tempdir().unwrap();
+        let (spawner, runner) = codex_spawner(home.path(), &[]);
+        let core = core_built(
+            home.path(),
+            spawner,
+            Arc::new(crate::relay::cloud_session::SignedOut),
+            "http://localhost:9",
+            None,
+        );
+        for (name, account) in [
+            ("w1", None),
+            ("w2", Some(home.path().join(".codex"))),
+            ("w3", Some(home.path().join(".codex-work"))),
+        ] {
+            assert!(core.wanted_spawn_node().is_err(), "nothing is offered");
+            let error = codex_spawn_error(&core, home.path(), name, account).await;
+            assert!(
+                error.starts_with("spawn_harness_unavailable: "),
+                "{name}: {error}"
+            );
+        }
+        assert!(runner.runs.lock().unwrap().is_empty());
+        assert!(core.store.read(|store| store.registrations.is_empty()));
     }
 
     #[tokio::test]
@@ -1973,8 +2438,15 @@ mod tests {
         assert!(named(&core, "w1").spawn.is_some());
     }
 
-    fn interrupted(name: &str, registered: bool, target: Option<Target>) -> intents::Intent {
+    pub(crate) fn interrupted(
+        name: &str,
+        registered: bool,
+        target: Option<Target>,
+    ) -> intents::Intent {
         intents::Intent {
+            orchestrator: None,
+            task_id: None,
+            account: None,
             invocation_id: format!("inv_{name}"),
             gate_launch: false,
             name: name.into(),

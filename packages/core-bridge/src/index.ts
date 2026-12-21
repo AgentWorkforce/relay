@@ -70,6 +70,7 @@ export {
   spawnStatus,
   spawnTargets,
   type SpawnActionOptions,
+  type SpawnControlAccount,
   type SpawnControlAction,
   type SpawnControlInvocation,
   type SpawnControlTarget,

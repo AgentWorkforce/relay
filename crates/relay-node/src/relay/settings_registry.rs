@@ -327,7 +327,7 @@ fn inlined(schema: Value, definitions: &Map<String, Value>) -> Value {
 }
 
 /// A schema's properties, by name.
-fn properties(schema: schemars::Schema) -> Map<String, Value> {
+pub(crate) fn properties(schema: schemars::Schema) -> Map<String, Value> {
     schema
         .as_object()
         .and_then(|object| object.get("properties"))
@@ -441,6 +441,9 @@ mod tests {
             "history_retention_days",
             "question_escalation",
             "show_relay_messages",
+            // Which of the person's shared logins a spawn starts on.
+            "spawn_account_most_usage_claude",
+            "spawn_account_most_usage_codex",
             "spawn_billing_claude",
             "spawn_billing_codex",
             "spawn_max_agents",

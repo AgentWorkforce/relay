@@ -1,0 +1,10 @@
+{
+  "number": 2080,
+  "title": "fix(core): avoid recompiling on Git index changes",
+  "author": "willwashburn",
+  "mergedAt": "2026-12-19T01:36:51Z",
+  "mergeCommit": "09cad632a24f6e5252193661aa814291d9c95853",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

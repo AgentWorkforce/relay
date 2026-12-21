@@ -66,6 +66,45 @@ pub trait CodexRunner: Send + Sync {
     ) -> io::Result<Box<dyn ProxyStream>> {
         self.proxy(executable)
     }
+    /// [`Self::run_in_home`] for a spawn that chose its Codex login
+    /// (`spawn::account`): what it starts never inherits a variable that
+    /// would sign Codex in without that home's own login
+    /// ([`LOGIN_OVERRIDES`]). Fakes inherit `run_in_home`.
+    fn run_in_account(
+        &self,
+        executable: &Path,
+        arguments: &[String],
+        timeout: Duration,
+        home: &Path,
+        sqlite_home: &Path,
+    ) -> RunOutcome {
+        self.run_in_home(executable, arguments, timeout, home, sqlite_home)
+    }
+    /// [`Self::proxy_in_home`] without [`LOGIN_OVERRIDES`], as
+    /// [`Self::run_in_account`].
+    fn proxy_in_account(
+        &self,
+        executable: &Path,
+        home: &Path,
+        sqlite_home: &Path,
+    ) -> io::Result<Box<dyn ProxyStream>> {
+        self.proxy_in_home(executable, home, sqlite_home)
+    }
+}
+
+/// What signs Codex in without its home's `auth.json`: an API key or
+/// access token in the environment (the Codex CLI reads each of these).
+pub const LOGIN_OVERRIDES: &[&str] = &["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"];
+
+fn without_login_overrides(command: &mut Command) {
+    for (name, _) in std::env::vars_os() {
+        if LOGIN_OVERRIDES
+            .iter()
+            .any(|key| name.eq_ignore_ascii_case(key))
+        {
+            command.env_remove(name);
+        }
+    }
 }
 
 /// The real command line.
@@ -266,6 +305,37 @@ impl CodexRunner for SystemRunner {
             .env("CODEX_SQLITE_HOME", sqlite_home);
         self.proxy_command(command)
     }
+
+    fn run_in_account(
+        &self,
+        executable: &Path,
+        arguments: &[String],
+        timeout: Duration,
+        home: &Path,
+        sqlite_home: &Path,
+    ) -> RunOutcome {
+        let mut command = command(executable, arguments);
+        command
+            .env("CODEX_HOME", home)
+            .env("CODEX_SQLITE_HOME", sqlite_home);
+        without_login_overrides(&mut command);
+        crate::platform::process::leave_job(&mut command);
+        self.run_command(command, timeout, None)
+    }
+
+    fn proxy_in_account(
+        &self,
+        executable: &Path,
+        home: &Path,
+        sqlite_home: &Path,
+    ) -> io::Result<Box<dyn ProxyStream>> {
+        let mut command = command(executable, &["app-server".into(), "proxy".into()]);
+        command
+            .env("CODEX_HOME", home)
+            .env("CODEX_SQLITE_HOME", sqlite_home);
+        without_login_overrides(&mut command);
+        self.proxy_command(command)
+    }
 }
 
 impl SystemRunner {
@@ -455,6 +525,10 @@ pub(crate) mod tests {
         pub proxy_homes: Mutex<Vec<PathBuf>>,
         pub proxy_sqlite_homes: Mutex<Vec<PathBuf>>,
         pub streams: Mutex<VecDeque<Box<dyn ProxyStream>>>,
+        /// The homes of runs and proxies started for a chosen login
+        /// (`run_in_account`, `proxy_in_account`), which drop the login
+        /// overrides.
+        pub account_homes: Mutex<Vec<PathBuf>>,
     }
 
     impl FakeRunner {
@@ -516,6 +590,28 @@ pub(crate) mod tests {
                 .unwrap()
                 .push(sqlite_home.to_path_buf());
             self.proxy(executable)
+        }
+
+        fn run_in_account(
+            &self,
+            executable: &Path,
+            arguments: &[String],
+            timeout: Duration,
+            home: &Path,
+            sqlite_home: &Path,
+        ) -> RunOutcome {
+            self.account_homes.lock().unwrap().push(home.to_path_buf());
+            self.run_in_home(executable, arguments, timeout, home, sqlite_home)
+        }
+
+        fn proxy_in_account(
+            &self,
+            executable: &Path,
+            home: &Path,
+            sqlite_home: &Path,
+        ) -> io::Result<Box<dyn ProxyStream>> {
+            self.account_homes.lock().unwrap().push(home.to_path_buf());
+            self.proxy_in_home(executable, home, sqlite_home)
         }
     }
 
