@@ -30,7 +30,7 @@ pub(super) fn for_create(
     name: Option<String>,
 ) -> Result<HostState> {
     let live = saved.filter(|state| !expired_locally(state, crate::relay::state::now_ms()));
-    let state = match live {
+    let mut state = match live {
         Some(state) => state,
         None => HostState {
             session: random_id()?,
@@ -47,6 +47,14 @@ pub(super) fn for_create(
     };
     if state.link.is_none() {
         check_new_room_minutes(minutes)?;
+    }
+    if state.name_rejected && state.link.is_none() && state.host_claim.is_none() {
+        // The site refused the last request's name before creating anything:
+        // this create replaces that request.
+        state.task = task.clone();
+        state.minutes = minutes;
+        state.name = name.clone();
+        state.name_rejected = false;
     }
     ensure!(
         state.task == task && state.minutes == minutes && state.name == name,

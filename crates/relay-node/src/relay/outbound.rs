@@ -659,10 +659,12 @@ impl Outbound {
         uid: u32,
         fields: &Map<String, Value>,
     ) -> Result<Value, OutboundError> {
-        if fields
-            .keys()
-            .any(|key| !matches!(key.as_str(), "link" | "name" | "host_claim" | "seat_token"))
-        {
+        if fields.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "link" | "name" | "host_claim" | "seat_token" | "replace_only"
+            )
+        }) {
             return Err(OutboundError::new(
                 400,
                 "invalid_request",
@@ -735,6 +737,17 @@ impl Outbound {
                 ))
             }
         };
+        let replace_only = match fields.get("replace_only") {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+            Some(Value::Bool(true)) if seat_token.is_some() => true,
+            _ => {
+                return Err(OutboundError::new(
+                    400,
+                    "invalid_request",
+                    "replace_only must be true, and only with a seat_token.",
+                ))
+            }
+        };
         let session = self.identify(pid, uid).await?;
         if !is_supported_kind(session.target.kind) || !session.live {
             return Err(OutboundError::new(
@@ -747,11 +760,38 @@ impl Outbound {
         let lock = self.core.target_locks.get(&session.target.key());
         let _changing = lock.lock().await;
         let mut replacing: Option<ConnectSession> = None;
-        if let Some(mut current) = self.core.connect_for(&session.target) {
+        let current = self.core.connect_for(&session.target);
+        // `replace_only`: a host CLI refreshing the bearer of the seat this
+        // session holds. It never joins anew, so a seat the session left, or
+        // another room it joined since, is left alone.
+        if replace_only
+            && current.as_ref().is_none_or(|current| {
+                current.connect_id != requested_id || current.site() != issuing_site
+            })
+        {
+            return Err(OutboundError::new(
+                409,
+                "connect_not_held",
+                "This session no longer holds that Connect, so its bearer was not adopted.",
+            ));
+        }
+        if let Some(mut current) = current {
+            // A host's create retry rotates its room bearer: the new bearer
+            // is checked first, against the room itself (the old one was
+            // revoked, so it cannot confirm an extension), and a failure
+            // leaves this seat as it is.
+            let rotated = current.connect_id == requested_id
+                && current.site() == issuing_site
+                && current.is_control_room()
+                && seat_token
+                    .as_ref()
+                    .is_some_and(|token| token != &current.token);
             // A host may have extended the room since this session joined:
             // confirm a passed expiry with Cloud before discarding it.
             let mut gone = false;
-            if current.expired() {
+            if rotated {
+                replacing = Some(current.clone());
+            } else if current.expired() {
                 let delivery = self
                     .core
                     .agent_locks
@@ -765,19 +805,11 @@ impl Outbound {
                     }
                 }
             }
-            if gone {
-                // Closed: join the requested Connect below.
+            if gone || replacing.is_some() {
+                // Closed: join the requested Connect below; or rotated: adopt
+                // the new bearer in place of the one it invalidated.
             } else if current.connect_id == requested_id && current.site() == issuing_site {
-                // A host's create retry rotates its room bearer: adopt the
-                // new one in place of the bearer it invalidated.
-                let rotated = current.is_control_room()
-                    && seat_token
-                        .as_ref()
-                        .is_some_and(|token| token != &current.token);
-                if !rotated {
-                    return Ok(repeated_join(current.join_public()));
-                }
-                replacing = Some(current);
+                return Ok(repeated_join(current.join_public()));
             } else {
                 return Err(OutboundError::new(
                     409,
@@ -1002,22 +1034,29 @@ impl Outbound {
                 let status = call(status_with(&token)).await?;
                 let role = status["role"].as_str().unwrap_or_default().to_string();
                 let roster = crate::relay::connect::control::roster(&status);
-                let agent_name = name
-                    .filter(|name| roster.iter().any(|(known, _)| known == name))
-                    .or_else(|| {
+                // The seat is the bearer's: a name must be a participant
+                // with the role the room gives that bearer, and without one
+                // the only participant with that role is it.
+                let agent_name = match name {
+                    Some(name) => roster
+                        .iter()
+                        .any(|(known, r)| *known == name && *r == role)
+                        .then_some(name),
+                    None => {
                         let mut same_role = roster.iter().filter(|(_, r)| *r == role);
                         match (same_role.next(), same_role.next()) {
                             (Some((name, _)), None) => Some(name.clone()),
                             _ => None,
                         }
-                    })
-                    .ok_or_else(|| {
-                        OutboundError::new(
-                            502,
-                            "invalid_join_response",
-                            "Relay Connect did not list this seat in its room.",
-                        )
-                    })?;
+                    }
+                }
+                .ok_or_else(|| {
+                    OutboundError::new(
+                        502,
+                        "invalid_join_response",
+                        "Relay Connect did not list this seat in its room.",
+                    )
+                })?;
                 let seat = ControlRoomSeat {
                     saved_by_default: status["saved"]
                         .as_bool()
@@ -1380,29 +1419,27 @@ impl Outbound {
     /// Only this seat's own session reaches it; status, diagnostics and
     /// other seats never carry it.
     async fn connect_claim(&self, pid: i32, uid: u32) -> Result<Value, OutboundError> {
-        let (_, joined) = self.connect_session(pid, uid).await?;
-        let none = || {
-            OutboundError::new(
-                404,
-                "connect_no_claim",
-                "This seat has no saved-chat claim to show: the room is hosted, this is the host's seat, or the claim expired.",
-            )
-        };
-        let seat = joined.control_seat().ok_or_else(none)?;
-        let claim = seat.claim_secret.as_ref().ok_or_else(none)?;
-        let expired = seat
-            .claim_expires_at
-            .as_deref()
-            .and_then(crate::parse_iso_ms)
-            .is_some_and(|at| at <= chrono::Utc::now().timestamp_millis());
-        if expired {
-            return Err(none());
-        }
+        // The caller's own session, not its room: a claim outlasts a room
+        // that ended or expired, until the claim's own expiry.
+        let session = self.identify(pid, uid).await?;
+        let claim = self
+            .core
+            .connect
+            .lock()
+            .unwrap()
+            .claim_for(&session.target)
+            .ok_or_else(|| {
+                OutboundError::new(
+                    404,
+                    "connect_no_claim",
+                    "This session has no saved-chat claim to show: its room is hosted, it holds the host's seat, or the claim expired.",
+                )
+            })?;
         Ok(json!({
-            "connect_id": joined.connect_id,
-            "claim_secret": claim.expose(),
-            "claim_expires_at": seat.claim_expires_at,
-            "keep_link": seat.keep_link.as_ref().map(Secret::expose),
+            "connect_id": claim.connect_id,
+            "claim_secret": claim.claim_secret.expose(),
+            "claim_expires_at": claim.claim_expires_at,
+            "keep_link": claim.keep_link.as_ref().map(Secret::expose),
             "note": "Private to this seat: pass it only to your own person. It lets them keep the saved chat after signing in.",
         }))
     }
@@ -1660,13 +1697,28 @@ impl Outbound {
             Err(error) if error.status >= 500 => return Err(control_outcome_unknown(error.status)),
             Err(error) => return Err(error),
         };
-        let message_id = sent["message_id"].as_str();
-        let receipts: Vec<Value> = sent["deliveries"]
-            .as_array()
+        // A success must carry a readable receipt: an empty or broken body
+        // says nothing of whether the message was stored, so it is not
+        // reported as sent to nobody. An empty `deliveries` list is valid.
+        let message_id = sent["message_id"].as_str().filter(|id| !id.is_empty());
+        let names: Option<Vec<&str>> = sent["deliveries"].as_array().and_then(|deliveries| {
+            deliveries
+                .iter()
+                .map(|delivery| delivery["to"].as_str())
+                .collect()
+        });
+        let (Some(message_id), Some(names)) = (message_id, names) else {
+            crate::relay::connect::log_connect_failure(
+                "send",
+                &joined.connect_id,
+                "connect_outcome_unknown",
+                "unreadable_receipt",
+            );
+            return Err(control_outcome_unknown(502));
+        };
+        let receipts: Vec<Value> = names
             .into_iter()
-            .flatten()
-            .filter_map(|delivery| delivery["to"].as_str())
-            .map(|name| crate::relay::connect_presence::send_receipt(name, message_id, None))
+            .map(|name| crate::relay::connect_presence::send_receipt(name, Some(message_id), None))
             .collect();
         self.core.wake_connect_inbox(joined);
         let mut result = json!({"sent": receipts});

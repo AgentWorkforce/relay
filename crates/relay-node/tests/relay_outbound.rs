@@ -8017,3 +8017,208 @@ async fn only_the_seat_itself_can_show_its_claim_again() {
     );
     h.stop().await;
 }
+
+/// The saved self-hosted seat of the Codex session, read from the core's file.
+fn saved_room_seat(h: &Harness) -> Value {
+    let path = h.config.app_data_dir.join("connect-sessions.json");
+    let state: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    state["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|session| session["connect_id"] == ROOM)
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+async fn a_rotated_host_bearer_is_checked_before_the_old_seat_expires() {
+    let mut h = Harness::start().await;
+    h.join.room().enabled = true;
+    let adopt = |token: &str| json!({"link": ROOM, "name": "host", "seat_token": token});
+    h.call(IN_CODEX, "POST", "/connect/join", adopt("rc_seat_host_1"))
+        .await
+        .unwrap();
+    let agent_id = saved_room_seat(&h)["agent_id"].clone();
+    // The saved expiry has passed (the room was extended meanwhile), and
+    // the old bearer was rotated away, so it cannot confirm the extension.
+    h.restart_after(|app_data| {
+        let path = app_data.join("connect-sessions.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for session in state["sessions"].as_array_mut().unwrap() {
+            session["expires_at"] = json!("2001-01-01T00:00:00.000Z");
+        }
+        std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+    })
+    .await;
+    h.join.room().revoked.push("rc_seat_host_1".into());
+    // A replacement the room refuses changes nothing.
+    h.join.room().revoked.push("rc_seat_host_bad".into());
+    assert!(h
+        .call(IN_CODEX, "POST", "/connect/join", adopt("rc_seat_host_bad"))
+        .await
+        .is_err());
+    assert_eq!(saved_room_seat(&h)["agent_id"], agent_id);
+    // The new bearer confirms the room is open: the same seat, extended.
+    h.call(IN_CODEX, "POST", "/connect/join", adopt("rc_seat_host_2"))
+        .await
+        .unwrap();
+    let seat = saved_room_seat(&h);
+    assert_eq!(
+        seat["agent_id"], agent_id,
+        "the seat and its ledger are kept"
+    );
+    assert_eq!(seat["expires_at"], "2099-10-01T12:00:00.000Z");
+    assert!(h.injector.injected().is_empty(), "no expiry notice");
+    // A refresh-only handover never joins a session that holds no seat.
+    assert_eq!(
+        code(
+            h.call(
+                IN_CLAUDE,
+                "POST",
+                "/connect/join",
+                json!({"link": ROOM, "seat_token": "rc_seat_host_3", "replace_only": true}),
+            )
+            .await
+        ),
+        (409, "connect_not_held".into())
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_adopted_seat_name_must_carry_the_bearers_role() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    // A host bearer named as the guest is refused, not saved half-host.
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/connect/join",
+                json!({"link": ROOM, "name": "guest", "seat_token": "rc_seat_host_1"}),
+            )
+            .await
+        )
+        .1,
+        "invalid_join_response"
+    );
+    // Without a name, the room's only host is the seat.
+    let joined = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/connect/join",
+            json!({"link": ROOM, "seat_token": "rc_seat_host_1"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (joined["role"].clone(), joined["agent_name"].clone()),
+        (json!("host"), json!("host"))
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_unreadable_send_receipt_is_an_unknown_outcome() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link(), "name": "guest"}),
+    )
+    .await
+    .unwrap();
+    h.join.room().send_body = Some(Value::Null);
+    assert_eq!(
+        code(keyed_room_send(&h, "key-broken", "Hi").await).1,
+        "connect_outcome_unknown"
+    );
+    // It stays unresolved under its key: never sent again.
+    assert_eq!(
+        code(keyed_room_send(&h, "key-broken", "Hi").await).1,
+        "connect_outcome_unknown"
+    );
+    assert_eq!(h.join.control_calls("send").len(), 1);
+    // A readable receipt with nobody to deliver to is still a success.
+    h.join.room().send_body = Some(json!({"message_id": "m-9", "seq": 9, "deliveries": []}));
+    let sent = keyed_room_send(&h, "key-empty", "Anyone?").await.unwrap();
+    assert_eq!(sent["sent"], json!([]));
+    assert!(sent["warning"].as_str().unwrap().contains("Nobody else"));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_claim_outlasts_its_room_until_its_own_expiry() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link(), "name": "guest"}),
+    )
+    .await
+    .unwrap();
+    // The room ends; the seat goes, the claim stays for its own session.
+    h.join.room().gone = Some((410, "connect_ended"));
+    let _ = h
+        .call(IN_CODEX, "GET", "/connect/status", Value::Null)
+        .await;
+    assert!(saved_room_seat(&h).is_null(), "the seat is closed");
+    let claim = h
+        .call(IN_CODEX, "GET", "/connect/claim", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(claim["claim_secret"], "rc_claim_guest");
+    assert_eq!(claim["connect_id"], ROOM);
+    // Another session never sees it.
+    assert_eq!(
+        code(
+            h.call(IN_CLAUDE, "GET", "/connect/claim", Value::Null)
+                .await
+        ),
+        (404, "connect_no_claim".into())
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_expired_claim_is_dropped() {
+    let mut h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link(), "name": "guest"}),
+    )
+    .await
+    .unwrap();
+    h.restart_after(|app_data| {
+        let path = app_data.join("connect-sessions.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for claim in state["claims"].as_object_mut().unwrap().values_mut() {
+            claim["claim_expires_at"] = json!("2001-01-01T00:00:00.000Z");
+        }
+        for session in state["sessions"].as_array_mut().unwrap() {
+            session["transport"]["claim_expires_at"] = json!("2001-01-01T00:00:00.000Z");
+        }
+        std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+    })
+    .await;
+    assert_eq!(
+        code(h.call(IN_CODEX, "GET", "/connect/claim", Value::Null).await),
+        (404, "connect_no_claim".into())
+    );
+    let path = h.config.app_data_dir.join("connect-sessions.json");
+    let state: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert!(state
+        .get("claims")
+        .is_none_or(|claims| claims.as_object().unwrap().is_empty()));
+    h.stop().await;
+}

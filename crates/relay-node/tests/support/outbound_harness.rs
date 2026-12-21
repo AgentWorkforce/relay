@@ -126,6 +126,10 @@ struct FakeControl {
     inbox_hang: Option<Duration>,
     /// Refusals the next sends answer with, in order.
     send_errors: std::collections::VecDeque<OutboundError>,
+    /// A 2xx body the next send answers with in place of a receipt.
+    send_body: Option<Value>,
+    /// Bearers a create retry rotated away: refused like any unknown one.
+    revoked: Vec<String>,
     /// Pending deliveries: (delivery id, message id, sender, text).
     inbox: Vec<(String, String, String, String)>,
     acknowledged: Vec<String>,
@@ -260,7 +264,12 @@ impl FakeControl {
         let Some(bearer) = bearer else {
             return Err(control_error(401, &json!({"error": "unauthorized"})));
         };
-        let role = if bearer.starts_with("rc_seat_host") {
+        let role = if self.revoked.contains(&bearer) {
+            return Err(control_error(
+                403,
+                &json!({"error": "connect_unauthorized"}),
+            ));
+        } else if bearer.starts_with("rc_seat_host") {
             "host"
         } else if bearer == "rc_seat_guest" {
             "guest"
@@ -299,6 +308,7 @@ impl FakeControl {
                 )
             }
             "send" if !self.send_errors.is_empty() => Err(self.send_errors.pop_front().unwrap()),
+            "send" if self.send_body.is_some() => Ok(self.send_body.take().unwrap()),
             "send" => Ok(json!({
                 "message_id": "m-sent", "seq": 7, "sent_at": "2099-01-01T00:00:00.000Z",
                 "deliveries": [{"delivery_id": "d-sent", "to": body["to"].as_str().unwrap_or("host")}]

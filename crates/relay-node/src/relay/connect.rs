@@ -593,6 +593,17 @@ fn site_invitation(
             );
             Some(Err(unreachable()))
         }
+        // A success whose body is not a JSON object (an HTML page, a broken
+        // body) says nothing about which room this is.
+        200..=299 if !answer.body.is_object() => {
+            log_connect_failure(
+                "invitation",
+                connect_id,
+                "connect_unreachable",
+                "unreadable_body",
+            );
+            Some(Err(unreachable()))
+        }
         _ => None,
     }
 }
@@ -1018,6 +1029,36 @@ struct PersistedConnectState {
     join_attempts: HashMap<String, JoinAttempt>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     control_sends: HashMap<String, ControlSend>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    claims: HashMap<String, SavedClaim>,
+}
+
+/// A self-hosted guest seat's saved-chat claim, kept for the session that
+/// joined until the claim's own expiry, which can outlast the room.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct SavedClaim {
+    pub connect_id: String,
+    pub claim_secret: Secret,
+    pub claim_expires_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_link: Option<Secret>,
+}
+
+impl SavedClaim {
+    fn of(session: &ConnectSession) -> Option<SavedClaim> {
+        let seat = session.control_seat()?;
+        let claim_expires_at = seat.claim_expires_at.clone()?;
+        Some(SavedClaim {
+            connect_id: session.connect_id.clone(),
+            claim_secret: seat.claim_secret.clone()?,
+            claim_expires_at,
+            keep_link: seat.keep_link.clone(),
+        })
+    }
+
+    fn live(&self, now_ms: i64) -> bool {
+        crate::parse_iso_ms(&self.claim_expires_at).is_some_and(|at| at > now_ms)
+    }
 }
 
 /// How long a keyed send to a self-hosted room is remembered, as Relaycast
@@ -1219,6 +1260,9 @@ pub struct ConnectState {
     join_attempts: HashMap<String, JoinAttempt>,
     /// Keyed sends to self-hosted rooms, persisted (see [`ControlSend`]).
     control_sends: HashMap<String, ControlSend>,
+    /// Target key to the saved-chat claim its seat received, persisted
+    /// until the claim expires (see [`SavedClaim`]).
+    claims: HashMap<String, SavedClaim>,
     /// Connect inboxes poll quickly, but their presence heartbeat keeps the
     /// ordinary delivery heartbeat cadence.
     last_heartbeat_ms: HashMap<String, i64>,
@@ -1317,6 +1361,8 @@ impl ConnectState {
         let mut outcomes = Vec::new();
         let mut join_attempts = HashMap::new();
         let mut control_sends = HashMap::new();
+        let mut claims = HashMap::new();
+        let mut claims_expired = false;
         if let Some(persisted) = persisted {
             failures = persisted.failures;
             for (ledger, outcome) in persisted.handled {
@@ -1356,6 +1402,13 @@ impl ConnectState {
                 .into_iter()
                 .filter(|(_, send)| send.expires_at_ms > now)
                 .collect();
+            let saved_claims = persisted.claims.len();
+            claims = persisted
+                .claims
+                .into_iter()
+                .filter(|(_, claim)| claim.live(now))
+                .collect::<HashMap<_, _>>();
+            claims_expired = claims.len() != saved_claims;
             for session in persisted.sessions.into_iter().filter(ConnectSession::valid) {
                 crate::relay::request_log::mark_connect_credential(session.token.expose());
                 sessions.insert(session.target.key(), session);
@@ -1377,7 +1430,7 @@ impl ConnectState {
                     behind_turn: false,
                 });
         }
-        ConnectState {
+        let state = ConnectState {
             path,
             sessions,
             handled,
@@ -1387,13 +1440,19 @@ impl ConnectState {
             outcomes,
             join_attempts,
             control_sends,
+            claims,
             last_heartbeat_ms: HashMap::new(),
             inbox_reads: Default::default(),
             live_targets: None,
             expiry_retry_after_ms: HashMap::new(),
             control_not_before_ms: HashMap::new(),
             control_origins: HashMap::new(),
+        };
+        // An expired claim leaves the file too, not only memory.
+        if claims_expired {
+            let _ = state.persist();
         }
+        state
     }
 
     /// Records the sessions a discovery pass found running.
@@ -1438,6 +1497,7 @@ impl ConnectState {
             outcomes: self.outcomes.clone(),
             join_attempts: self.join_attempts.clone(),
             control_sends: self.control_sends.clone(),
+            claims: self.claims.clone(),
         };
         let bytes = serde_json::to_vec(&snapshot)?;
         write_atomic(&self.path, &bytes)
@@ -1494,6 +1554,11 @@ impl ConnectState {
     pub fn insert(&mut self, session: ConnectSession) -> std::io::Result<()> {
         crate::relay::request_log::mark_connect_credential(session.token.expose());
         let key = session.target.key();
+        let now = Utc::now().timestamp_millis();
+        self.claims.retain(|_, claim| claim.live(now));
+        if let Some(claim) = SavedClaim::of(&session).filter(|claim| claim.live(now)) {
+            self.claims.insert(key.clone(), claim);
+        }
         let previous = self.sessions.insert(key.clone(), session);
         let previous_attempt = self.join_attempts.remove(&key);
         if let Err(error) = self.persist() {
@@ -1535,6 +1600,24 @@ impl ConnectState {
             return Err(error);
         }
         Ok(Some(idempotency_key))
+    }
+
+    /// The unexpired saved-chat claim of the seat `target` last joined, if
+    /// any, whether or not its room is still open.
+    pub(crate) fn claim_for(&mut self, target: &Target) -> Option<SavedClaim> {
+        let now = Utc::now().timestamp_millis();
+        let before = self.claims.len();
+        self.claims.retain(|_, claim| claim.live(now));
+        if self.claims.len() != before {
+            let _ = self.persist();
+        }
+        self.claims.get(&target.key()).cloned().or_else(|| {
+            // A seat saved before claims were kept apart.
+            self.sessions
+                .get(&target.key())
+                .and_then(SavedClaim::of)
+                .filter(|claim| claim.live(now))
+        })
     }
 
     /// Starts, or recognises a repeat of, the keyed send `slot`
@@ -3766,8 +3849,13 @@ mod tests {
             )),
             (404, "connect_not_found".into())
         );
-        // A readable hosted invitation keeps the hosted join.
+        // A readable hosted invitation keeps the hosted join; an unreadable
+        // success (HTML, a broken body) does not.
         assert!(site_invitation(url, "x", answer(200, json!({"connect_id": "x"}))).is_none());
+        assert_eq!(
+            failed(site_invitation(url, "x", answer(200, Value::Null))),
+            (503, "connect_unreachable".into())
+        );
     }
 
     #[test]

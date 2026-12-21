@@ -109,6 +109,15 @@ struct HostState {
     api_origin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     share_text: Option<String>,
+    /// A self-hosted room's host bearer was rotated, and the core's seat
+    /// still holds the bearer it replaced: handing the new one over is
+    /// retried by the next host command.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    adopt_pending: bool,
+    /// The room's site refused the requested name before anything was
+    /// created, so a corrected create may change the request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    name_rejected: bool,
 }
 
 /// A bounded protocol code, and whether the failed command was a send.
@@ -772,6 +781,11 @@ trait HostServices {
     fn adopt(&mut self, _link: &str, _name: Option<&str>, _seat_token: &str) -> Result<Value> {
         Err(error("Self-hosted rooms are unavailable here."))
     }
+    /// [`Self::adopt`] only in place of the seat the core already holds for
+    /// that room: never a new join, and never over another room.
+    fn readopt(&mut self, _link: &str, _name: Option<&str>, _seat_token: &str) -> Result<Value> {
+        Err(error("Self-hosted rooms are unavailable here."))
+    }
 }
 struct LiveHost<'a>(&'a Path);
 impl HostServices for LiveHost<'_> {
@@ -797,6 +811,13 @@ impl HostServices for LiveHost<'_> {
     fn adopt(&mut self, link: &str, name: Option<&str>, seat_token: &str) -> Result<Value> {
         join_with(self.0, link, name, Some(("seat_token", seat_token)))
     }
+    fn readopt(&mut self, link: &str, name: Option<&str>, seat_token: &str) -> Result<Value> {
+        let mut body = json!({"link": link, "seat_token": seat_token, "replace_only": true});
+        if let Some(name) = name {
+            body["name"] = json!(name);
+        }
+        socket_call(self.0, "POST", "/connect/join", &serde_json::to_vec(&body)?)
+    }
 }
 fn complete_create(
     path: &Path,
@@ -808,10 +829,12 @@ fn complete_create(
     if self_hosted::is_control_room(state) {
         return self_hosted::complete_create(path, state, services);
     }
-    ensure!(
-        state.name.as_deref().is_none_or(valid_name),
-        SafeError("Use a name of 2–48 lowercase letters, numbers and single hyphens, starting and ending with a letter or number.".into())
-    );
+    if state.link.is_none() && state.name.as_deref().is_some_and(|name| !valid_name(name)) {
+        // Refused before any create: a corrected name may replace it.
+        state.name_rejected = true;
+        save(path, state)?;
+        return Err(SafeError("Use a name of 2–48 lowercase letters, numbers and single hyphens, starting and ending with a letter or number.".into()).into());
+    }
     let mut args = json!({"task":state.task,"expires_in_minutes":state.minutes});
     if let Some(name) = &state.name {
         args["agent_name"] = json!(name);

@@ -127,9 +127,14 @@ fn create_room(path: &Path, state: &mut HostState, services: &mut impl HostServi
         .as_deref()
         .filter(|name| !crate::relay::connect::control::valid_agent_name(name))
     {
-        return Err(error(format!(
+        let message = format!(
             "\"{name}\" cannot be a Relay Connect name on this site: use 2 to 48 lowercase letters, digits or hyphens, starting and ending with a letter or digit. Choose another --name; nothing was created."
-        )));
+        );
+        if state.create_key.is_none() {
+            state.name_rejected = true;
+            save(path, state)?;
+        }
+        return Err(error(message));
     }
     if state.create_key.is_none() {
         // 48 hex characters: base64url, private, at least 32 as Control
@@ -275,6 +280,10 @@ fn with_host_seat(
     path_suffix: &str,
     body: Option<Value>,
 ) -> std::result::Result<Value, OutboundError> {
+    // A handover an earlier command could not finish is retried first.
+    if path_suffix != "end" {
+        let _ = settle_adoption(path, state, services);
+    }
     if room_id(state).is_err() && state.create_key.is_some() {
         // A create whose answer was lost may still have made the room: only
         // its saved key knows. Replay that create (it returns the same room)
@@ -302,16 +311,54 @@ fn with_host_seat(
                 .authenticate(path, state)
                 .map_err(|_| failure.clone())?;
             create_room(path, state, services).map_err(|_| failure)?;
-            // The core's seat used the bearer this rotation replaced.
+            // The core's seat used the bearer this rotation replaced. Ending
+            // the room needs no handover unless the end does not complete
+            // ([`complete_end`] settles it then); any other call hands it
+            // over now, and a failure stays saved as work to retry.
+            state.adopt_pending = true;
+            save(path, state).map_err(|_| unsaved())?;
             if path_suffix != "end" {
-                if let (Ok(id), Some(token)) = (room_id(state), state.room_token.clone()) {
-                    let _ = services.adopt(&id, state.name.as_deref(), token.expose());
-                }
+                let _ = settle_adoption(path, state, services);
             }
             services.control(state, method, &route, false, body)
         }
         result => result,
     }
+}
+
+fn unsaved() -> OutboundError {
+    OutboundError::new(
+        500,
+        "connect_save_failed",
+        "The host state could not be saved; retry the same command.",
+    )
+}
+
+/// Hands a rotated host bearer to the core's seat for this room, if one is
+/// still owed ([`HostState::adopt_pending`]). Only the seat the core holds
+/// for this room is refreshed: a session that left it or joined another
+/// room is left alone, and nothing is owed any more.
+fn settle_adoption(
+    path: &Path,
+    state: &mut HostState,
+    services: &mut impl HostServices,
+) -> Result<()> {
+    if !state.adopt_pending {
+        return Ok(());
+    }
+    let (Ok(id), Some(token)) = (room_id(state), state.room_token.clone()) else {
+        return Ok(());
+    };
+    match services.readopt(&id, state.name.as_deref(), token.expose()) {
+        Ok(_) => {}
+        Err(cause)
+            if cause
+                .downcast_ref::<SocketError>()
+                .is_some_and(|failure| failure.0 == "connect_not_held") => {}
+        Err(cause) => return Err(cause),
+    }
+    state.adopt_pending = false;
+    save(path, state)
 }
 
 pub(super) fn complete_end(
@@ -321,7 +368,9 @@ pub(super) fn complete_end(
     services: &mut impl HostServices,
 ) -> Result<Value> {
     // As for a hosted room, Control's clock decides whether the room is
-    // still open, and a room already over counts as ended.
+    // still open, and a room already over counts as ended. A room that stays
+    // open hands a rotated bearer to the core's seat; if that fails too, the
+    // end's own error is the answer and the handover stays owed.
     match with_host_seat(
         path,
         state,
@@ -336,13 +385,17 @@ pub(super) fn complete_end(
         ),
         Err(failure) if control::terminal(&failure) => {}
         Err(failure) if failure.code == "connect_unread" => {
+            let _ = settle_adoption(path, state, services);
             let message = format!(
                 "connect_unread: {} Run connect end --force to end it anyway; host state was retained.",
                 failure.message
             );
             return Err(error(message));
         }
-        Err(failure) => return Err(room_error(failure, "end")),
+        Err(failure) => {
+            let _ = settle_adoption(path, state, services);
+            return Err(room_error(failure, "end"));
+        }
     }
     fs::remove_file(path)?;
     Ok(json!({"ended": true}))
@@ -377,11 +430,18 @@ pub(super) fn complete_extend(
         })?;
     state.expires_at = Some(expiry.to_owned());
     save(path, state)?;
+    let warning = state.adopt_pending.then_some(
+        "This session still holds the room's previous host credential, so messages to it may not arrive. Run connect extend or connect end again to hand it the new one.",
+    );
     let link = match (&state.link, room_id(state)) {
         (Some(web_link), Ok(id)) => Some(joinable_link(web_link, &id)),
         (link, _) => link.clone(),
     };
-    Ok(json!({"link": link, "expires_at": state.expires_at}))
+    let mut output = json!({"link": link, "expires_at": state.expires_at});
+    if let Some(warning) = warning {
+        output["warning"] = json!(warning);
+    }
+    Ok(output)
 }
 
 /// [`super::discard_if_gone`] for a self-hosted room: its status, read with
@@ -424,6 +484,10 @@ mod tests {
         adopted: Vec<String>,
         adopt_refusals: usize,
         tokens_issued: usize,
+        /// Bearers handed to the core in place of its seat's.
+        readopted: Vec<String>,
+        /// Refusals the next handovers answer with, in order.
+        readopt_errors: VecDeque<&'static str>,
     }
 
     impl FakeSite {
@@ -505,6 +569,14 @@ mod tests {
             if self.adopt_refusals > 0 {
                 self.adopt_refusals -= 1;
                 return Err(SocketError("connect_unauthorized".into(), false, None).into());
+            }
+            Ok(json!({"role": "host", "agent_name": "host"}))
+        }
+        fn readopt(&mut self, link: &str, _: Option<&str>, seat_token: &str) -> Result<Value> {
+            assert_eq!(link, ROOM, "only this room's seat is refreshed");
+            self.readopted.push(seat_token.into());
+            if let Some(code) = self.readopt_errors.pop_front() {
+                return Err(SocketError(code.into(), false, None).into());
             }
             Ok(json!({"role": "host", "agent_name": "host"}))
         }
@@ -654,6 +726,86 @@ mod tests {
             .find(|call| call.1 == "/cloud/connect")
             .unwrap();
         assert_eq!(create.3.as_ref().unwrap()["agent_name"], "qa--review");
+    }
+
+    fn unauthorized() -> std::result::Result<Value, OutboundError> {
+        Err(OutboundError::new(403, "connect_unauthorized", "rotated"))
+    }
+
+    #[test]
+    fn an_unfinished_end_hands_the_core_the_recovered_bearer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.json");
+        let mut site = FakeSite::self_hosted();
+        complete_create(&path, &mut fresh(), &mut site).unwrap();
+        let end = format!("/cloud/connect/{ROOM}/end");
+        site.queue(&end, unauthorized());
+        site.queue(
+            &end,
+            Err(OutboundError::new(409, "connect_unread", "2 unread")),
+        );
+        assert!(complete_end(&path, &mut reload(&path), false, &mut site).is_err());
+        assert_eq!(site.readopted, ["rc_seat_2"]);
+        assert!(!reload(&path).adopt_pending);
+        // A confirmed end after a rotation hands nothing over: the room is over.
+        site.queue(&end, unauthorized());
+        complete_end(&path, &mut reload(&path), true, &mut site).unwrap();
+        assert_eq!(site.readopted, ["rc_seat_2"]);
+    }
+
+    #[test]
+    fn a_failed_handover_is_kept_and_retried_by_the_next_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.json");
+        let mut site = FakeSite::self_hosted();
+        complete_create(&path, &mut fresh(), &mut site).unwrap();
+        let extend = format!("/cloud/connect/{ROOM}/extend");
+        site.queue(&extend, unauthorized());
+        site.readopt_errors.push_back("connect_unreachable");
+        let extended = complete_extend(&path, &mut reload(&path), 30, &mut site).unwrap();
+        assert!(extended["warning"]
+            .as_str()
+            .unwrap()
+            .contains("previous host credential"));
+        assert!(reload(&path).adopt_pending, "the handover is still owed");
+        // The next command retries it first, and it lands.
+        let extended = complete_extend(&path, &mut reload(&path), 30, &mut site).unwrap();
+        assert!(extended.get("warning").is_none());
+        assert_eq!(site.readopted, ["rc_seat_2", "rc_seat_2"]);
+        assert!(!reload(&path).adopt_pending);
+        // A session that no longer holds the room is left alone.
+        site.queue(&extend, unauthorized());
+        site.readopt_errors.push_back("connect_not_held");
+        complete_extend(&path, &mut reload(&path), 30, &mut site).unwrap();
+        assert!(!reload(&path).adopt_pending);
+    }
+
+    #[test]
+    fn a_name_the_site_refused_can_be_corrected_without_ending() {
+        for site_build in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("host.json");
+            let mut site = FakeSite::self_hosted();
+            site.site_build = site_build;
+            let rejected = if site_build { "Host_1" } else { "qa--review" };
+            let mut state =
+                host_state::for_create(None, "Review".into(), 60, Some(rejected.into())).unwrap();
+            save(&path, &state).unwrap();
+            assert!(complete_create(&path, &mut state, &mut site).is_err());
+            assert_eq!(site.mcp_calls, 0);
+            let mut corrected = host_state::for_create(
+                Some(reload(&path)),
+                "Review".into(),
+                60,
+                Some("qa-review".into()),
+            )
+            .unwrap();
+            assert_eq!(corrected.name.as_deref(), Some("qa-review"));
+            assert!(!corrected.name_rejected);
+            if site_build {
+                complete_create(&path, &mut corrected, &mut site).unwrap();
+            }
+        }
     }
 
     #[test]
