@@ -253,6 +253,7 @@ fn record(registration: &Registration, base_key: &str) -> Record {
         via: Via::Session,
         sending: false,
         notified: false,
+        items: Vec::new(),
     }
 }
 
@@ -1303,6 +1304,14 @@ impl crate::relay::cloud_session::CloudAccess for Owner {
     {
         let base = self.0.clone();
         Box::pin(async move {
+            // A Cloud from before the owner inbox took questions.
+            if path.ends_with("/messaging/owner-questions") {
+                return Err(crate::relay::cloud_session::CloudError::Status {
+                    status: 404,
+                    message: None,
+                    code: None,
+                });
+            }
             Ok(if path.ends_with("/messaging/identity/credential") {
                 json!({"identity": {"name": "owner", "agentId": "agent-owner",
                     "token": "at_live_owner", "relaycastUrl": base}})
@@ -2176,4 +2185,313 @@ fn every_question_shape_keeps_the_caps() {
     let copilot = |choices: usize| json!({"question": "Which?", "choices": (0..choices).map(|j| format!("c{j}")).collect::<Vec<_>>()});
     assert!(text::copilot_questions(&copilot(text::MAX_OPTIONS)).is_some());
     assert!(text::copilot_questions(&copilot(text::MAX_OPTIONS + 1)).is_none());
+}
+
+/// A Cloud that serves the owner inbox's question routes: it keeps what was
+/// filed and cancelled, and answers each item's read with the next status
+/// it was given (the last one from then on).
+struct InboxCloud {
+    calls: Mutex<Vec<(String, String, Option<Value>)>>,
+    reads: Mutex<std::collections::VecDeque<Value>>,
+}
+
+impl InboxCloud {
+    fn new(reads: impl IntoIterator<Item = Value>) -> Arc<InboxCloud> {
+        Arc::new(InboxCloud {
+            calls: Mutex::default(),
+            reads: Mutex::new(reads.into_iter().collect()),
+        })
+    }
+    /// The bodies of calls of `kind`: `file` (with a question), `read`
+    /// (a request id alone) or `cancel`.
+    fn calls(&self, kind: &str) -> Vec<Value> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(_, _, body)| body.clone())
+            .filter(|body| kind_of(body) == kind)
+            .collect()
+    }
+    fn paths(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(method, path, _)| format!("{method} {path}"))
+            .collect()
+    }
+}
+
+fn kind_of(body: &Value) -> &'static str {
+    if body.get("question").is_some() {
+        "file"
+    } else if body["cancel"] == true {
+        "cancel"
+    } else {
+        "read"
+    }
+}
+
+impl crate::relay::cloud_session::CloudAccess for InboxCloud {
+    fn account(&self) -> Option<crate::relay::cloud_session::CloudAccount> {
+        Some(crate::relay::cloud_session::CloudAccount {
+            site_url: "https://agentrelay.example".into(),
+            workspace_id: "ws-1".into(),
+            user_id: Some("user-owner".into()),
+        })
+    }
+    fn agent_owner(&self) -> Option<crate::relay::cloud_session::AgentOwner> {
+        None
+    }
+    fn request(
+        &self,
+        method: &'static str,
+        path: String,
+        body: Option<Value>,
+    ) -> futures_util::future::BoxFuture<'_, Result<Value, crate::relay::cloud_session::CloudError>>
+    {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((method.into(), path.clone(), body.clone()));
+        let body = body.unwrap_or_default();
+        let answer = match kind_of(&body) {
+            "file" => {
+                let filed = self.calls("file").len();
+                json!({"data": {"request_id": format!("huq_item{filed:04}"), "status": "pending"}})
+            }
+            "read" => {
+                let mut reads = self.reads.lock().unwrap();
+                if reads.len() > 1 {
+                    reads.pop_front().unwrap()
+                } else {
+                    reads
+                        .front()
+                        .cloned()
+                        .unwrap_or(json!({"status": "pending"}))
+                }
+            }
+            _ => json!({"status": "cancelled"}),
+        };
+        Box::pin(async move { Ok(answer) })
+    }
+}
+
+fn inbox_core(
+    base: &str,
+    asker: &Registration,
+    cloud: &Arc<InboxCloud>,
+    injector: &Arc<Scripted>,
+) -> (Arc<Core>, tempfile::TempDir) {
+    let (core, temp) = core_with(
+        base,
+        asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    // Nobody named: the owner's inbox.
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    (core, temp)
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// With nobody named, a question is filed in the owner's inbox with a
+/// severity and its options as choices, proved by the asking agent's own
+/// token; the tapped choice is typed into the session, and no direct
+/// message is sent.
+#[tokio::test]
+async fn a_question_is_filed_in_the_owners_inbox_and_its_tapped_answer_typed() {
+    let (base, hits) = relaycast(false);
+    let asker = registration(
+        "asker-inbox",
+        Target::new(SessionKind::ClaudeTerminal, "sess-inbox"),
+        &base,
+    );
+    let cloud = InboxCloud::new([
+        json!({"status": "pending"}),
+        json!({"data": {"status": "answered", "answer": "SQLite", "choice_ids": ["o2"], "choice_id": "o2"}}),
+    ]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let escalation = core.escalate_question(&asker, asked(&input())).await;
+    let Escalation::Sent { reference, inbox } = &escalation else {
+        panic!("{escalation:?}");
+    };
+    assert_eq!(inbox, owner_inbox::INBOX);
+    assert!(reason(inbox, reference).contains("Needs your input"));
+    let filed = cloud.calls("file");
+    assert_eq!(filed.len(), 1, "{filed:?}");
+    assert!(cloud
+        .paths()
+        .iter()
+        .all(|path| path == "POST /workspaces/ws-1/messaging/owner-questions"));
+    let body = filed[0].clone();
+    assert_eq!(body["severity"], "blocking");
+    assert_eq!(body["agent_id"], "agent-asker-inbox");
+    assert_eq!(body["agent_token"], "at_live_asker");
+    assert_eq!(body["choices"][0]["id"], "o1");
+    assert_eq!(body["choices"][0]["label"], "Postgres");
+    assert_eq!(body["choices"][1]["label"], "SQLite");
+    assert_eq!(body["source"]["harness"], "Claude Code");
+    assert_eq!(body["source"]["tool"], "AskUserQuestion");
+    assert!(body["idempotency_key"]
+        .as_str()
+        .unwrap()
+        .ends_with(&format!("{reference}-0")));
+    until("the answer", || !injector.typed().is_empty()).await;
+    assert_eq!(
+        injector.typed(),
+        vec![format!("[Answer to question {reference}] 2. SQLite")]
+    );
+    until("the record settled", || {
+        state_of(reference) == Some(State::Answered)
+    })
+    .await;
+    assert!(
+        hits.lock()
+            .unwrap()
+            .iter()
+            .all(|hit| !hit.starts_with("POST /v1/dm")),
+        "no direct message: {:?}",
+        hits.lock().unwrap()
+    );
+    // Asked again once answered: a new item, not the old one replayed.
+    let again = core.escalate_question(&asker, asked(&input())).await;
+    assert!(matches!(&again, Escalation::Sent { reference: other, .. } if other != reference));
+}
+
+/// The same question asked again while it is open is not filed again; a
+/// direct message cannot answer an inbox question.
+#[tokio::test]
+async fn an_open_inbox_question_is_filed_once_and_no_dm_answers_it() {
+    let (base, _hits) = relaycast(false);
+    let asker = registration(
+        "asker-inbox-once",
+        Target::new(SessionKind::ClaudeTerminal, "sess-inbox-once"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "pending"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let first = core.escalate_question(&asker, asked(&input())).await;
+    let second = core.escalate_question(&asker, asked(&input())).await;
+    let (Escalation::Sent { reference: a, .. }, Escalation::Sent { reference: b, .. }) =
+        (&first, &second)
+    else {
+        panic!("{first:?} {second:?}");
+    };
+    assert_eq!(a, b);
+    assert_eq!(cloud.calls("file").len(), 1);
+    let token = Secret::new("at_live_asker");
+    let answer = reply("d-inbox-once", "agent-owner", &format!("answer {a} 1"));
+    let outcome = core
+        .question_reply(&asker, &answer, (base.as_str(), &token))
+        .await;
+    assert!(!matches!(outcome, OwnerReply::Settled(ref detail) if detail.ends_with("answered")));
+    assert_eq!(state_of(a), Some(State::Open));
+    assert!(injector.typed().is_empty());
+}
+
+/// An item that expires or is cancelled in the inbox closes the question:
+/// the session is told to continue without it, once.
+#[tokio::test]
+async fn an_item_closed_in_the_inbox_tells_the_session_to_go_on() {
+    let (base, _hits) = relaycast(false);
+    // A spawned Claude whose process runs: a session that is still there.
+    let asker = spawned_with_process(
+        "asker-inbox-closed",
+        Target::new(SessionKind::ClaudeTerminal, "sess-inbox-closed"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "expired"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            spawner: Arc::new(Running),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    let Escalation::Sent { reference, .. } = core.escalate_question(&asker, asked(&input())).await
+    else {
+        panic!("filed");
+    };
+    until("the session told", || !injector.typed().is_empty()).await;
+    assert_eq!(injector.typed(), vec![text::expired_line(&reference)]);
+    assert_eq!(state_of(&reference), Some(State::Expired));
+    // The item still open is cancelled; the closed one needs nothing.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(injector.typed().len(), 1, "told once");
+}
+
+/// Several questions in one call are filed as one item each, answered
+/// together; a free-text answer is taken where the question takes words.
+#[tokio::test]
+async fn several_questions_are_several_items_answered_together() {
+    let (base, _hits) = relaycast(false);
+    let asker = registration(
+        "asker-inbox-many",
+        Target::new(SessionKind::ClaudeTerminal, "sess-inbox-many"),
+        &base,
+    );
+    let input = json!({"questions": [
+        {"question": "Ship it?", "header": "Ship", "options": [
+            {"label": "Yes", "description": ""}, {"label": "No", "description": ""}],
+         "multiSelect": false},
+        {"question": "Which port?", "header": "Port", "options": [
+            {"label": "8080", "description": ""}, {"label": "9090", "description": ""}],
+         "multiSelect": false}]});
+    let cloud = InboxCloud::new([
+        json!({"status": "answered", "choice_ids": ["yes"], "answer": "Yes"}),
+        json!({"status": "answered", "choice_ids": ["o2"], "answer": "9090"}),
+    ]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let asked = Asked {
+        questions: text::claude_questions(&input),
+        input: &input,
+        cwd: "",
+        via: Via::Session,
+    };
+    let Escalation::Sent { reference, .. } = core.escalate_question(&asker, asked).await else {
+        panic!("filed");
+    };
+    let filed = cloud.calls("file");
+    assert_eq!(filed.len(), 2);
+    let first = filed[0].clone();
+    assert_eq!(first["choices"][0]["id"], "yes");
+    assert!(first["question"]
+        .as_str()
+        .unwrap()
+        .starts_with("(1 of 2) Ship: Ship it?"));
+    until("the answer", || !injector.typed().is_empty()).await;
+    assert_eq!(
+        injector.typed(),
+        vec![format!(
+            "[Answer to question {reference}] Ship: 1. Yes; Port: 2. 9090"
+        )]
+    );
 }

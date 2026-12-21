@@ -1,8 +1,14 @@
 //! Question escalation: a question a session asks its person (Claude's
 //! `AskUserQuestion`, a spawned Codex's `item/tool/requestUserInput`) is
-//! sent over Relaycast to an inbox instead, the owner's person identity
-//! unless `question_escalation_inbox` names another agent, and the session
-//! keeps working. The inbox answers with `answer <ref> <n|text>`; only the
+//! taken over and the session keeps working. With nobody named in
+//! `question_escalation_inbox` it is filed in the owner's Agent Relay inbox
+//! ("Needs your input") with a severity and its options as structured
+//! choices, answered there with a tap (`owner_inbox`, `inbox_transport`).
+//! Where that inbox is not served, or `question_escalation_inbox` names an
+//! agent, it is sent over Relaycast as a direct message instead, to the
+//! owner's person identity or that agent, as follows.
+//!
+//! The direct-message inbox answers with `answer <ref> <n|text>`; only the
 //! inbox, by its immutable agent id, may. The answer reaches the session as
 //! one line of native input. A question not answered within 30 minutes
 //! expires: a session still running whose question a hook refused (Claude
@@ -44,6 +50,7 @@
 //! of the timer and a late reply closes it first (`Record::notified`).
 
 pub mod coverage;
+pub mod owner_inbox;
 pub mod settings;
 pub mod text;
 
@@ -138,6 +145,9 @@ struct Record {
     sending: bool,
     /// The session was told it expired, or never needs to be.
     notified: bool,
+    /// The owner-inbox items it was filed as, one per question, in order;
+    /// empty when it went as a direct message.
+    items: Vec<String>,
 }
 
 impl Record {
@@ -226,6 +236,14 @@ pub fn input_hash(input: &Value) -> String {
 
 /// What a session is told when its question was escalated.
 pub fn reason(inbox: &str, reference: &str) -> String {
+    if inbox == owner_inbox::INBOX {
+        return format!(
+            "Sent to {inbox} (\"Needs your input\") as question {reference}; keep working on what \
+does not depend on it and act on the answer when it arrives in this session. It expires in {} \
+min.",
+            TTL.as_secs() / 60
+        );
+    }
     format!(
         "Sent to @{inbox} over Agent Relay as question {reference}; keep working on what does \
 not depend on it and act on the reply when it arrives as a message. It expires in {} min.",
@@ -629,6 +647,16 @@ impl Core {
         else {
             return Escalation::Failed(format!("@{} is not registered", registration.name));
         };
+        // The owner's inbox first, unless questions go to a named agent;
+        // where it is not served, a direct message as before.
+        if self.store.read(settings::inbox).is_none() {
+            if let Some(escalation) = self
+                .escalate_to_owner_inbox(registration, &asked, &token, &base_key, &input_hash)
+                .await
+            {
+                return escalation;
+            }
+        }
         let (inbox, inbox_id) = match self
             .question_inbox(registration, (&acting.base_url, &token))
             .await
@@ -650,6 +678,7 @@ impl Core {
             via: asked.via,
             sending: false,
             notified: false,
+            items: Vec::new(),
         };
         let (reference, key) = loop {
             match reserve(record.clone()) {
@@ -1269,6 +1298,8 @@ async fn sender_endpoint(delivery: &Delivery, (base, token): (&str, &Secret)) ->
     let agent = sdk_gaps::get_agent(&http, name).await.ok()??;
     (agent["id"].as_str() == Some(id)).then(|| Endpoint::Name(name.to_string()))
 }
+
+mod inbox_transport;
 
 #[cfg(test)]
 pub(crate) mod tests;
