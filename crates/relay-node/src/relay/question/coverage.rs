@@ -104,9 +104,10 @@ runs.",
             "Grok",
             Partial,
             "ask_user_question, through Agent Relay's Claude Code hook, which Grok runs from \
-~/.claude/settings.json for its own tool: proven live in a terminal Grok 1.0.116, which honours \
-the hook's refusal and keeps working. Taking it over for a Grok session on the relay, and \
-typing the answer back, are tested against that payload, not yet proven in a live session.",
+~/.claude/settings.json for its own tool: proven live with Grok 1.0.116 in its terminal and over \
+ACP (grok agent stdio, as Agent Relay runs it), where Grok honours the hook's refusal and \
+keeps working. Taking it over for a Grok session on the relay, and typing the answer back, \
+are tested against that payload, not yet proven in a live session.",
         ),
         SessionKind::Devin => row(
             "Devin",

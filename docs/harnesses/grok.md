@@ -35,6 +35,10 @@ unknown shape or a send that does not finish within 20 s means Grok shows its
 own question as usual.
 
 Coverage (`question/coverage.rs`) reads `partial`. The hook firing, Grok
-honouring the refusal and the turn going on are proven live in a terminal
-Grok. Taking over a relay session's question and typing the answer back are
-tested against the captured payload, not yet in a live session.
+honouring the refusal and the turn going on are proven live with Grok 1.0.116,
+both in its terminal and over ACP (`grok agent stdio`, as Agent Relay runs
+it). Over ACP, the client sees `ask_user_question`'s `tool_call_update` as
+`failed` with the reason as its text, and the hook process carries
+`GROK_SESSION_ID`. Taking over a relay session's question and typing the
+answer back are tested against the captured payload, not yet in a live
+session.
