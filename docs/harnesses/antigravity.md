@@ -20,7 +20,17 @@ keeps working, and the answer arrives as a message. Anything else answers
 client sends the moment it stops waiting (28 s, inside Antigravity's 30 s hook
 timeout). The core sends the question within whatever is left of that, after
 the proof, at most 20 s and keeping 2 s to answer. With under 5 s left it does
-not send it, and the question is asked as usual, never in both places.
+not send it, and the question is asked as usual. One case can reach both: a
+send whose outcome is unknown (a timeout, or a lost response). The question is
+then asked in Antigravity, and if it did reach the inbox, a reply to it is
+refused. This is the same rule every hooked harness follows
+(`relay::question`).
+
+The proof refuses the hook if another conversation held by the same runtime
+has a hook running. It cannot tell the managed hook from a tool call of the
+same conversation that runs the helper exactly as the hook would. Such a call
+can only send a question as that conversation, which the conversation can
+already do through Agent Relay, and its answer goes back to that conversation.
 
 `ask_question`'s arguments are `{questions: [{question, options: [string],
 is_multi_select?}]}`. Antigravity adds a write-in choice itself, so every
