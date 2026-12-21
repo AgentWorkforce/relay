@@ -244,7 +244,9 @@ impl Core {
                     &asker,
                     &source,
                     &item_key(&key, index),
-                    TTL.as_secs() / 60,
+                    // A minute short of the question's own expiry, so an
+                    // answer the inbox took is always read before it closes.
+                    TTL.as_secs() / 60 - 1,
                 );
                 prove(&mut body, registration, token);
                 body

@@ -112,7 +112,15 @@ fn question_text(question: &Question, index: usize, total: usize, asker: &str) -
     if !question.options.is_empty() && !has_choices(question) {
         for (number, option) in question.options.iter().enumerate() {
             text.push_str(&format!("\n{}. {}", number + 1, option.label));
+            if !option.description.is_empty() {
+                text.push_str(&format!(" ({})", option.description));
+            }
         }
+        text.push_str("\n\nAnswer with a number");
+        if question.multi {
+            text.push_str(" or several, separated by commas");
+        }
+        text.push('.');
     }
     text.push_str(&format!("\n\nAsked by {asker}."));
     cut(&text, MAX_QUESTION)
@@ -259,6 +267,37 @@ fn answered(question: &Question, view: &Value) -> Option<Answer> {
     let words = view["answer"].as_str().unwrap_or_default().trim();
     if words.is_empty() {
         return None;
+    }
+    // Options listed in words are answered by their numbers.
+    if !question.options.is_empty() && !has_choices(question) {
+        let numbers: Option<Vec<usize>> = words
+            .split(',')
+            .map(|number| number.trim().parse::<usize>().ok())
+            .collect();
+        if let Some(numbers) = numbers.filter(|numbers| {
+            numbers
+                .iter()
+                .all(|&number| (1..=question.options.len()).contains(&number))
+                && (question.multi || numbers.len() == 1)
+        }) {
+            let mut chosen: Vec<usize> = Vec::new();
+            for number in numbers {
+                if !chosen.contains(&number) {
+                    chosen.push(number);
+                }
+            }
+            let values: Vec<String> = chosen
+                .iter()
+                .map(|&number| question.options[number - 1].label.clone())
+                .collect();
+            let shown = chosen
+                .iter()
+                .zip(&values)
+                .map(|(number, label)| format!("{number}. {label}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Some(Answer { values, shown });
+        }
     }
     // Words that name an option exactly are that option.
     if let Some(index) = question

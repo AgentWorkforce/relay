@@ -2384,6 +2384,7 @@ async fn a_question_is_filed_in_the_owners_inbox_and_its_tapped_answer_typed() {
         .all(|path| path == "POST /workspaces/ws-1/messaging/owner-questions"));
     let body = filed[0].clone();
     assert_eq!(body["severity"], "blocking");
+    assert_eq!(body["expires_in_minutes"], 29, "a minute before the question");
     assert_eq!(body["agent_id"], "agent-asker-inbox");
     assert_eq!(body["agent_token"], "at_live_asker");
     assert_eq!(body["choices"][0]["id"], "o1");
