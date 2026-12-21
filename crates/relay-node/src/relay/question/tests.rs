@@ -2193,6 +2193,12 @@ fn every_question_shape_keeps_the_caps() {
 struct InboxCloud {
     calls: Mutex<Vec<(String, String, Option<Value>)>>,
     reads: Mutex<std::collections::VecDeque<Value>>,
+    /// Filing is refused with this, after `file_delay`.
+    file_error: Option<crate::relay::cloud_session::CloudError>,
+    file_delay: Duration,
+    /// The Relaycast origin the owner's person identity is on, for the
+    /// direct-message fallback.
+    relaycast: String,
 }
 
 impl InboxCloud {
@@ -2200,6 +2206,22 @@ impl InboxCloud {
         Arc::new(InboxCloud {
             calls: Mutex::default(),
             reads: Mutex::new(reads.into_iter().collect()),
+            file_error: None,
+            file_delay: Duration::ZERO,
+            relaycast: String::new(),
+        })
+    }
+    fn refusing(
+        relaycast: &str,
+        error: Option<crate::relay::cloud_session::CloudError>,
+        delay: Duration,
+    ) -> Arc<InboxCloud> {
+        Arc::new(InboxCloud {
+            calls: Mutex::default(),
+            reads: Mutex::default(),
+            file_error: error,
+            file_delay: delay,
+            relaycast: relaycast.into(),
         })
     }
     /// The bodies of calls of `kind`: `file` (with a question), `read`
@@ -2255,7 +2277,26 @@ impl crate::relay::cloud_session::CloudAccess for InboxCloud {
             .lock()
             .unwrap()
             .push((method.into(), path.clone(), body.clone()));
+        if path.ends_with("/messaging/identity/credential") {
+            let base = self.relaycast.clone();
+            return Box::pin(async move {
+                Ok(
+                    json!({"identity": {"name": "owner", "agentId": "agent-owner",
+                    "token": "at_live_owner", "relaycastUrl": base}}),
+                )
+            });
+        }
         let body = body.unwrap_or_default();
+        if kind_of(&body) == "file" && (self.file_error.is_some() || !self.file_delay.is_zero()) {
+            let (error, delay) = (self.file_error.clone(), self.file_delay);
+            return Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                match error {
+                    Some(error) => Err(error),
+                    None => Ok(json!({"data": {"request_id": "huq_late0001"}})),
+                }
+            });
+        }
         let answer = match kind_of(&body) {
             "file" => {
                 let filed = self.calls("file").len();
@@ -2350,10 +2391,11 @@ async fn a_question_is_filed_in_the_owners_inbox_and_its_tapped_answer_typed() {
     assert_eq!(body["choices"][1]["label"], "SQLite");
     assert_eq!(body["source"]["harness"], "Claude Code");
     assert_eq!(body["source"]["tool"], "AskUserQuestion");
-    assert!(body["idempotency_key"]
-        .as_str()
-        .unwrap()
-        .ends_with(&format!("{reference}-0")));
+    let key = body["idempotency_key"].as_str().unwrap();
+    assert!(
+        key.starts_with("question-") && key.ends_with("-0") && key.len() <= 128,
+        "{key}"
+    );
     until("the answer", || !injector.typed().is_empty()).await;
     assert_eq!(
         injector.typed(),
@@ -2493,5 +2535,102 @@ async fn several_questions_are_several_items_answered_together() {
         vec![format!(
             "[Answer to question {reference}] Ship: 1. Yes; Port: 2. 9090"
         )]
+    );
+}
+
+/// An inbox that refuses the question (an expired sign-in, a 403, an older
+/// route shape) or does not answer in time is no reason to lose it: it goes
+/// to the owner as a direct message, as before the inbox took questions.
+#[tokio::test]
+async fn a_refusing_or_slow_inbox_falls_back_to_a_direct_message() {
+    use crate::relay::cloud_session::CloudError;
+    let cases = [
+        ("rejected", Some(CloudError::Rejected), Duration::ZERO),
+        (
+            "forbidden",
+            Some(CloudError::Status {
+                status: 403,
+                message: None,
+                code: None,
+            }),
+            Duration::ZERO,
+        ),
+        (
+            "old-shape",
+            Some(CloudError::Status {
+                status: 422,
+                message: None,
+                code: None,
+            }),
+            Duration::ZERO,
+        ),
+        ("slow", None, Duration::from_secs(9)),
+    ];
+    for (case, error, delay) in cases {
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(ACCEPT));
+        let (base, hits) = relaycast_with(mode, &[("owner", "agent-owner")]);
+        let asker = registration(
+            &format!("asker-fallback-{case}"),
+            Target::new(SessionKind::ClaudeTerminal, format!("sess-fallback-{case}")),
+            &base,
+        );
+        let cloud = InboxCloud::refusing(&base, error, delay);
+        let injector = Scripted::new([]);
+        let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+        let escalation = core.escalate_question(&asker, asked(&input())).await;
+        assert!(
+            matches!(&escalation, Escalation::Sent { inbox, .. } if inbox == "owner"),
+            "{case}: {escalation:?}"
+        );
+        let dms = hits
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|hit| hit.starts_with("POST /v1/dm"))
+            .count();
+        assert_eq!(dms, 1, "{case}");
+        if case == "slow" {
+            // The late item is cancelled once it is filed.
+            until("the late item cancelled", || {
+                !cloud.calls("cancel").is_empty()
+            })
+            .await;
+            assert_eq!(cloud.calls("cancel")[0]["request_id"], "huq_late0001");
+        }
+    }
+}
+
+/// A spawned Codex's request whose item closes in the inbox is answered
+/// with no answers at once, not left waiting for the question's expiry.
+#[tokio::test]
+async fn a_codex_request_is_released_when_its_item_closes() {
+    let (base, _hits) = relaycast(false);
+    let asker = registration(
+        "asker-inbox-codex",
+        Target::new(SessionKind::Codex, "thread-inbox-codex"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "cancelled"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let input = input();
+    let asked = Asked {
+        questions: text::claude_questions(&input),
+        input: &input,
+        cwd: "",
+        via: Via::Codex {
+            request: "req-inbox-codex".into(),
+        },
+    };
+    let Escalation::Sent { reference, .. } = core.escalate_question(&asker, asked).await else {
+        panic!("filed");
+    };
+    until("the record closed", || {
+        state_of(&reference) == Some(State::Expired)
+    })
+    .await;
+    assert!(
+        injector.typed().is_empty(),
+        "a Codex request is answered, not typed"
     );
 }

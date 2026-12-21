@@ -16,47 +16,60 @@ use super::*;
 use crate::relay::cloud_session::CloudError;
 use crate::relay::store::SessionKind;
 
-/// What filing one item did.
+/// What filing one item did: its id, or why it was not filed (refused, not
+/// served, or an outcome not known).
 enum Filed {
     Item(String),
-    /// The route is not served here, or nobody is signed in: the question
-    /// goes as a direct message.
-    NotServed,
-    /// Refused, or failed: why. `unknown` when it may still have been filed.
-    Failed {
-        why: String,
-        unknown: bool,
-    },
+    Not(String),
 }
 
 fn filed(answer: Result<Value, CloudError>) -> Filed {
     match answer {
         Ok(answer) => match owner_inbox::request_id(&answer) {
             Some(id) => Filed::Item(id),
-            None => Filed::Failed {
-                why: "the inbox answered without a request id".into(),
-                unknown: true,
-            },
+            None => Filed::Not("the inbox answered without a request id".into()),
         },
-        Err(CloudError::SignedOut | CloudError::GateOnly { .. }) => Filed::NotServed,
-        Err(CloudError::Status {
-            status: 404 | 405 | 501,
-            ..
-        }) => Filed::NotServed,
-        Err(error @ CloudError::Unreachable) => Filed::Failed {
-            why: error.to_string(),
-            unknown: true,
-        },
-        Err(error @ CloudError::Status { status, .. }) if status >= 500 || status == 408 => {
-            Filed::Failed {
-                why: error.to_string(),
-                unknown: true,
-            }
-        }
-        Err(error) => Filed::Failed {
-            why: error.to_string(),
-            unknown: false,
-        },
+        Err(error) => Filed::Not(error.to_string()),
+    }
+}
+
+/// The ids of the items that were filed.
+fn filed_ids(outcomes: &[Filed]) -> Vec<String> {
+    outcomes
+        .iter()
+        .filter_map(|outcome| match outcome {
+            Filed::Item(id) => Some(id.clone()),
+            Filed::Not(_) => None,
+        })
+        .collect()
+}
+
+/// The longest filing a question's items may take: well inside the hook's
+/// own limit (`ROUTE_LIMIT`), so a slow inbox still leaves time to send the
+/// question as a direct message instead.
+const FILE_LIMIT: Duration = Duration::from_secs(8);
+
+/// The idempotency key of item `index`: the record's key hashed, so a long
+/// session id never makes two items share a key.
+fn item_key(key: &str, index: usize) -> String {
+    let digest = Sha256::digest(key.as_bytes());
+    let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    format!("question-{hex}-{index}")
+}
+
+/// Cancels `items`, best effort: an item left open in the inbox only
+/// expires there.
+async fn cancel(
+    cloud: &dyn crate::relay::cloud_session::CloudAccess,
+    path: &str,
+    (agent_id, token): (&str, &Secret),
+    items: &[String],
+) {
+    for item in items {
+        let mut body = owner_inbox::cancel_body(item);
+        body["agent_id"] = json!(agent_id);
+        body["agent_token"] = json!(token.expose());
+        let _ = cloud.request("POST", path.to_string(), Some(body)).await;
     }
 }
 
@@ -143,6 +156,11 @@ impl Core {
         base_key: &str,
         input_hash: &str,
     ) -> Option<Escalation> {
+        // A gate-only install's agents hold no token the site can check: the
+        // agent's token goes nowhere but where delegation would send it.
+        if self.delegation_unavailable().is_some() {
+            return None;
+        }
         let account = self.plugins.cloud.account()?;
         let record = Record {
             target: registration.target.clone(),
@@ -185,53 +203,77 @@ impl Core {
         let asker = format!("@{} on {}", registration.name, self.config.host_name);
         let path = owner_inbox::route(&account.workspace_id);
         let total = asked.questions.len();
-        let mut items = Vec::with_capacity(total);
-        for (index, question) in asked.questions.iter().enumerate() {
-            let mut body = owner_inbox::ask_body(
-                question,
-                (index, total),
-                &asker,
-                &source,
-                &format!("{key}-{index}"),
-                TTL.as_secs() / 60,
-            );
-            prove(&mut body, registration, token);
-            let answer = self
-                .plugins
-                .cloud
-                .request("POST", path.clone(), Some(body))
+        let bodies: Vec<Value> = asked
+            .questions
+            .iter()
+            .enumerate()
+            .map(|(index, question)| {
+                let mut body = owner_inbox::ask_body(
+                    question,
+                    (index, total),
+                    &asker,
+                    &source,
+                    &item_key(&key, index),
+                    TTL.as_secs() / 60,
+                );
+                prove(&mut body, registration, token);
+                body
+            })
+            .collect();
+        // Filed together, apart from this call: one past `FILE_LIMIT` is left
+        // to finish, and every item it filed is cancelled then.
+        let (sent, outcome) = tokio::sync::oneshot::channel::<Vec<Filed>>();
+        {
+            let cloud = self.plugins.cloud.clone();
+            let (path, agent_id, token) =
+                (path.clone(), registration.agent_id.clone(), token.clone());
+            tokio::spawn(async move {
+                let answers = futures_util::future::join_all(
+                    bodies
+                        .into_iter()
+                        .map(|body| cloud.request("POST", path.clone(), Some(body))),
+                )
                 .await;
-            match filed(answer) {
-                Filed::Item(id) => items.push(id),
-                Filed::NotServed if items.is_empty() => {
-                    release(&reference);
-                    return None;
+                let outcomes: Vec<Filed> = answers.into_iter().map(filed).collect();
+                if let Err(outcomes) = sent.send(outcomes) {
+                    let ids = filed_ids(&outcomes);
+                    cancel(cloud.as_ref(), &path, (&agent_id, &token), &ids).await;
                 }
-                Filed::NotServed => {
-                    self.cancel_items(registration, token, &account.workspace_id, &items)
-                        .await;
-                    release(&reference);
-                    return None;
-                }
-                Filed::Failed { why, unknown } => {
-                    if unknown {
-                        // It may have been filed: kept unsent, so asking again
-                        // files it under the same keys, which the inbox
-                        // replays.
-                        return Some(Escalation::Failed(format!(
-                            "the question may not have reached {}: {why}",
-                            owner_inbox::INBOX
-                        )));
-                    }
-                    self.cancel_items(registration, token, &account.workspace_id, &items)
-                        .await;
-                    release(&reference);
-                    return Some(Escalation::Failed(format!(
-                        "the question was not filed in {}: {why}",
-                        owner_inbox::INBOX
-                    )));
-                }
+            });
+        }
+        let outcomes = match tokio::time::timeout(FILE_LIMIT, outcome).await {
+            Ok(Ok(outcomes)) => outcomes,
+            _ => {
+                release(&reference);
+                crate::relay::diagnostics::write(format_args!(
+                    "question from @{} not filed in the owner's inbox within {FILE_LIMIT:?}; \
+sent as a direct message",
+                    registration.name
+                ));
+                return None;
             }
+        };
+        let items = filed_ids(&outcomes);
+        if items.len() != outcomes.len() {
+            let why = outcomes
+                .iter()
+                .find_map(|outcome| match outcome {
+                    Filed::Not(why) => Some(why.clone()),
+                    Filed::Item(_) => None,
+                })
+                .unwrap_or_default();
+            let cloud = self.plugins.cloud.clone();
+            let (agent_id, token) = (registration.agent_id.clone(), token.clone());
+            tokio::spawn(async move {
+                cancel(cloud.as_ref(), &path, (&agent_id, &token), &items).await;
+            });
+            release(&reference);
+            crate::relay::diagnostics::write(format_args!(
+                "question from @{} not filed in the owner's inbox ({why}); sent as a direct \
+message",
+                registration.name
+            ));
+            return None;
         }
         if let Some(record) = records().get_mut(&reference) {
             record.items = items;
@@ -264,8 +306,7 @@ impl Core {
         })
     }
 
-    /// Cancels `items`, best effort: an item left open in the inbox only
-    /// expires there.
+    /// Cancels `items` of `registration`'s question, best effort.
     async fn cancel_items(
         &self,
         registration: &Registration,
@@ -273,16 +314,13 @@ impl Core {
         workspace: &str,
         items: &[String],
     ) {
-        let path = owner_inbox::route(workspace);
-        for item in items {
-            let mut body = owner_inbox::cancel_body(item);
-            prove(&mut body, registration, token);
-            let _ = self
-                .plugins
-                .cloud
-                .request("POST", path.clone(), Some(body))
-                .await;
-        }
+        cancel(
+            self.plugins.cloud.as_ref(),
+            &owner_inbox::route(workspace),
+            (&registration.agent_id, token),
+            items,
+        )
+        .await;
     }
 
     /// Reads `reference`'s items until they are all answered, one closes,
@@ -299,8 +337,12 @@ impl Core {
             None => return,
         };
         let mut answers: Vec<Option<Answer>> = vec![None; items.len()];
+        // Reads that failed in a row: each doubles the wait, up to 16 times
+        // `POLL`, so a refusing or unreachable inbox is not read every few
+        // seconds for the question's whole life.
+        let mut failing: u32 = 0;
         loop {
-            tokio::time::sleep(owner_inbox::POLL).await;
+            tokio::time::sleep(owner_inbox::POLL * 2u32.pow(failing.min(4))).await;
             match state_of(reference) {
                 Some(State::Open) => {}
                 // Closed here (expired): the owner no longer needs to answer.
@@ -320,9 +362,11 @@ impl Core {
                 prove(&mut body, registration, token);
                 let path = owner_inbox::route(workspace);
                 let Ok(view) = self.plugins.cloud.request("POST", path, Some(body)).await else {
-                    // Unreachable for now: looked at again next time.
+                    // Unreachable or refused for now: looked at again later.
+                    failing = failing.saturating_add(1);
                     continue;
                 };
+                failing = 0;
                 match owner_inbox::status(&questions[index], &view) {
                     Status::Pending => {}
                     Status::Answered(answer) => answers[index] = Some(answer),
@@ -344,8 +388,7 @@ impl Core {
                     .collect();
                 self.cancel_items(registration, token, workspace, &open)
                     .await;
-                close_now(reference);
-                self.expire_question(reference).await;
+                self.close_inbox_question(reference).await;
                 return;
             }
             if answers.iter().all(Option::is_some) {
@@ -355,6 +398,20 @@ impl Core {
                     Delivered::Later => continue,
                 }
             }
+        }
+    }
+
+    /// Closes `reference` before its expiry, as its expiry would: a running
+    /// session is told to continue without it, and a spawned Codex's request
+    /// is answered with no answers now rather than at the request's deadline.
+    async fn close_inbox_question(&self, reference: &str) {
+        let via = records()
+            .get(reference)
+            .map(|record| (record.target.clone(), record.via.clone()));
+        close_now(reference);
+        self.expire_question(reference).await;
+        if let Some((target, Via::Codex { request })) = via {
+            let _ = drive::answer_question(&target.id, &request, json!({ "answers": {} }));
         }
     }
 
@@ -412,7 +469,8 @@ impl Core {
                         crate::relay::diagnostics::write(format_args!(
                             "the answer to question {reference} was not delivered: {why}"
                         ));
-                        closed(reference);
+                        // Closed as at its expiry: the session is told to go on.
+                        self.close_inbox_question(reference).await;
                         Delivered::Done
                     }
                     InjectOutcome::InDoubt(_)
@@ -444,43 +502,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unserved_routes_and_signed_out_fall_back_to_a_direct_message() {
-        let status = |status| CloudError::Status {
-            status,
-            message: None,
-            code: None,
-        };
-        for error in [
-            CloudError::SignedOut,
-            CloudError::GateOnly {
-                relaygate_url: None,
-            },
-            status(404),
-            status(405),
-            status(501),
-        ] {
-            assert!(matches!(filed(Err(error)), Filed::NotServed));
-        }
-        assert!(matches!(
-            filed(Err(status(503))),
-            Filed::Failed { unknown: true, .. }
-        ));
-        assert!(matches!(
-            filed(Err(CloudError::Unreachable)),
-            Filed::Failed { unknown: true, .. }
-        ));
-        assert!(matches!(
-            filed(Err(status(403))),
-            Filed::Failed { unknown: false, .. }
-        ));
+    fn only_an_answer_with_a_request_id_is_a_filed_item() {
         assert!(matches!(
             filed(Ok(json!({"data": {"request_id": "huq_12345678"}}))),
             Filed::Item(id) if id == "huq_12345678"
         ));
-        assert!(matches!(
-            filed(Ok(json!({}))),
-            Filed::Failed { unknown: true, .. }
-        ));
+        assert!(matches!(filed(Ok(json!({}))), Filed::Not(_)));
+        for error in [
+            CloudError::SignedOut,
+            CloudError::Rejected,
+            CloudError::Unreachable,
+            CloudError::Status {
+                status: 403,
+                message: None,
+                code: None,
+            },
+        ] {
+            assert!(matches!(filed(Err(error)), Filed::Not(_)));
+        }
+    }
+
+    #[test]
+    fn item_keys_differ_by_item_and_stay_short() {
+        let long = format!("question-{}-0123456789abcdef-q0011aabb", "s".repeat(300));
+        let (first, second) = (item_key(&long, 0), item_key(&long, 1));
+        assert_ne!(first, second);
+        assert!(first.len() <= 128 && first.is_ascii(), "{first}");
+        assert_eq!(first, item_key(&long, 0), "stable");
     }
 
     #[test]

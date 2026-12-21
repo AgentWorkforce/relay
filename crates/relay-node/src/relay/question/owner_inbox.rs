@@ -208,13 +208,13 @@ pub fn request_id(answer: &Value) -> Option<String> {
 pub fn status(question: &Question, answer: &Value) -> Status {
     let view = view(answer);
     match view["status"].as_str().unwrap_or_default() {
-        "pending" => Status::Pending,
         "answered" => match answered(question, view) {
             Some(answer) => Status::Answered(answer),
             None => Status::Closed("it was answered with nothing the question takes".into()),
         },
-        "" => Status::Pending,
-        other => Status::Closed(format!("it is {other}")),
+        closed @ ("expired" | "cancelled") => Status::Closed(format!("it is {closed}")),
+        // Any other status (one a newer inbox may add) is still open.
+        _ => Status::Pending,
     }
 }
 
