@@ -2274,8 +2274,11 @@ impl Core {
             .unwrap_or(true);
         // While Cloud is unreachable, ask again only after a pause, so a
         // locally expired credential cannot hold up every poll for the whole
-        // grace period with a lookup that times out.
-        if !past_grace
+        // grace period with a lookup that times out. A self-hosted seat
+        // whose bearer was refused while its room is open (below) waits out
+        // the pause past the grace period too, instead of asking every pass
+        // until its new bearer arrives.
+        if (!past_grace || session.is_control_room())
             && self
                 .connect
                 .lock()
@@ -2286,15 +2289,37 @@ impl Core {
         }
         let answer = if session.is_control_room() {
             // A self-hosted room reports its current expiry in its status.
-            self.control_call(
-                &session,
-                "GET",
-                "status",
-                None,
-                control::CONTROL_POLL_TIMEOUT,
-            )
-            .await
-            .map(|status| status["expires_at"].as_str().map(str::to_string))
+            let answer = self
+                .control_call(
+                    &session,
+                    "GET",
+                    "status",
+                    None,
+                    control::CONTROL_POLL_TIMEOUT,
+                )
+                .await
+                .map(|status| status["expires_at"].as_str().map(str::to_string));
+            // A refused bearer says nothing about the room: a host's create
+            // retry rotates it, and the seat waits for the new bearer
+            // (`connect_join` with a `seat_token`) to confirm or refuse the
+            // room. Only the public invitation can say the room is over.
+            if matches!(&answer, Err(error) if error.code == "connect_unauthorized") {
+                match self.connect_availability(&session).await {
+                    Ok(ConnectAvailability::Gone { code, .. }) => {
+                        return ExpiryCheck::Gone(code);
+                    }
+                    Ok(ConnectAvailability::Active) => {
+                        self.connect.lock().unwrap().record_expiry_check(
+                            &session.agent_id,
+                            Some(Utc::now().timestamp_millis() + CONNECT_EXPIRY_RETRY_MS),
+                        );
+                        return ExpiryCheck::Open(Box::new(session));
+                    }
+                    // Unknown: as for an unreachable room, below.
+                    Err(_) => {}
+                }
+            }
+            answer
         } else {
             let client = self.plugins.connect_cloud.clone();
             let connect_id = session.connect_id.clone();
