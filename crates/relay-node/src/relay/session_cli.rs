@@ -89,6 +89,17 @@ pub enum SessionCommand {
     ConnectSend {
         to: Option<String>,
     },
+    /// `ask-owner-question`: `POST /owner/questions`, as the calling session.
+    AskOwnerQuestion {
+        severity: String,
+        idempotency_key: String,
+        connect: bool,
+    },
+    /// `get-owner-question <request-id>`: read one of the session's questions.
+    GetOwnerQuestion {
+        request_id: String,
+        connect: bool,
+    },
     /// `subscribe-channel <channel> [--remove]`: `POST` (or, with
     /// `remove`, `DELETE`) `/channels/subscribe`, joining or leaving one
     /// channel as the calling session.
@@ -122,7 +133,7 @@ impl SessionRequest {
 
 /// The subcommands Codex's sandbox rules allow (`SandboxRules`), each only
 /// on this core's own session socket.
-pub const ALLOWED_SUBCOMMANDS: [&str; 9] = [
+pub const ALLOWED_SUBCOMMANDS: &[&str] = &[
     "send",
     "agents",
     "end",
@@ -131,6 +142,8 @@ pub const ALLOWED_SUBCOMMANDS: [&str; 9] = [
     "read",
     "fetch-attachment",
     "connect-send",
+    "ask-owner-question",
+    "get-owner-question",
     "subscribe-channel",
 ];
 
@@ -178,6 +191,27 @@ fn valid_channel(value: &str) -> bool {
     plain_word(value.strip_prefix('#').unwrap_or(value))
 }
 
+pub(super) fn owner_question_key(value: &str) -> bool {
+    !value.is_empty()
+        && value.encode_utf16().count() <= 128
+        && value == value.trim()
+        && !value.chars().any(char::is_control)
+}
+
+pub(super) fn owner_question_id(value: &str) -> bool {
+    value.strip_prefix("huq_").is_some_and(|id| {
+        (8..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
+}
+
+fn owner_questions_route(connect: bool) -> &'static str {
+    if connect {
+        "/connect/owner/questions"
+    } else {
+        "/owner/questions"
+    }
+}
+
 impl SessionCommand {
     /// The subcommand's name.
     pub fn name(&self) -> &'static str {
@@ -193,6 +227,8 @@ impl SessionCommand {
             SessionCommand::SentDeliveries { .. } => "sent-deliveries",
             SessionCommand::FetchAttachment { .. } => "fetch-attachment",
             SessionCommand::ConnectSend { .. } => "connect-send",
+            SessionCommand::AskOwnerQuestion { .. } => "ask-owner-question",
+            SessionCommand::GetOwnerQuestion { .. } => "get-owner-question",
             SessionCommand::SubscribeChannel { .. } | SessionCommand::CreateChannel { .. } => {
                 "subscribe-channel"
             }
@@ -203,7 +239,9 @@ impl SessionCommand {
     pub fn sends_body(&self) -> bool {
         matches!(
             self,
-            SessionCommand::Send { .. } | SessionCommand::ConnectSend { .. }
+            SessionCommand::Send { .. }
+                | SessionCommand::ConnectSend { .. }
+                | SessionCommand::AskOwnerQuestion { .. }
         )
     }
 
@@ -303,6 +341,43 @@ impl SessionCommand {
                     "--to takes one participant name, with no spaces or URL characters.",
                 )),
             },
+            SessionCommand::AskOwnerQuestion {
+                severity,
+                idempotency_key,
+                connect,
+            } => {
+                if !matches!(severity.as_str(), "urgent" | "blocking") {
+                    return Err(refuse("Use --severity urgent or --severity blocking."));
+                }
+                if !owner_question_key(idempotency_key) {
+                    return Err(refuse(
+                        "Use a stable --idempotency-key of 1–128 UTF-16 code units.",
+                    ));
+                }
+                Ok(SessionRequest {
+                    method: "POST",
+                    path: format!(
+                        "{}?severity={severity}&idempotency_key={}",
+                        owner_questions_route(*connect),
+                        query_encode(idempotency_key)
+                    ),
+                })
+            }
+            SessionCommand::GetOwnerQuestion {
+                request_id,
+                connect,
+            } => {
+                if !owner_question_id(request_id) {
+                    return Err(refuse("Use the request ID returned by ask-owner-question."));
+                }
+                Ok(SessionRequest {
+                    method: "GET",
+                    path: format!(
+                        "{}?request_id={request_id}",
+                        owner_questions_route(*connect)
+                    ),
+                })
+            }
             SessionCommand::SubscribeChannel { channel, remove } => {
                 if !valid_channel(channel) {
                     return Err(refuse("Name one channel, with no spaces."));
@@ -450,6 +525,27 @@ impl SessionCommand {
                 Some(name) => vec!["--to", name.as_str()],
                 None => Vec::new(),
             },
+            SessionCommand::AskOwnerQuestion {
+                severity,
+                idempotency_key,
+                connect,
+            } => {
+                let mut args = vec!["--severity", severity, "--idempotency-key", idempotency_key];
+                if *connect {
+                    args.push("--connect");
+                }
+                args
+            }
+            SessionCommand::GetOwnerQuestion {
+                request_id,
+                connect,
+            } => {
+                let mut args = vec![request_id.as_str()];
+                if *connect {
+                    args.push("--connect");
+                }
+                args
+            }
             SessionCommand::SubscribeChannel { channel, remove } => {
                 let mut parts = vec![channel.as_str()];
                 if *remove {

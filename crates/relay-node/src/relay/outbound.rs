@@ -68,6 +68,7 @@ mod http;
 mod mobile_handoff;
 mod mobile_handoff_permission;
 mod mobile_handoff_result;
+mod owner_question;
 mod question;
 mod send_files;
 pub(crate) mod send_trace;
@@ -254,6 +255,20 @@ impl OutboundError {
             message: message.into(),
             retry_after_secs: None,
         }
+    }
+
+    pub(super) fn owner_question_rate_limit(scope: &str, retry_after_secs: Option<u64>) -> Self {
+        let wait = match retry_after_secs {
+            Some(seconds) => format!("Wait {seconds} seconds before trying again."),
+            None => "Report the rate limit before trying again.".to_owned(),
+        };
+        let mut error = Self::new(
+            429,
+            "rate_limited",
+            format!("{scope} owner questions are rate-limited (HTTP 429). {wait}"),
+        );
+        error.retry_after_secs = retry_after_secs;
+        error
     }
 
     fn not_this_user() -> OutboundError {
@@ -509,6 +524,12 @@ impl Outbound {
                 self.consume_message(pid, uid, &Value::Object(fields)).await
             }
             ("POST", "/send") => self.send_route(pid, uid, request).await,
+            ("POST" | "GET", "/owner/questions") => {
+                self.owner_question(pid, uid, request, false).await
+            }
+            ("POST" | "GET", "/connect/owner/questions") => {
+                self.owner_question(pid, uid, request, true).await
+            }
             ("POST", "/delegation/withdraw") => {
                 self.withdraw_delegation_route(pid, uid, &request.query)
                     .await
@@ -833,7 +854,7 @@ impl Outbound {
                 // Closed: join the requested Connect below; or rotated: adopt
                 // the new bearer in place of the one it invalidated.
             } else if current.connect_id == requested_id && current.site() == issuing_site {
-                return Ok(repeated_join(current.join_public()));
+                return Ok(repeated_join(self.connect_join_result(&session, &current)));
             } else {
                 return Err(OutboundError::new(
                     409,
@@ -973,7 +994,7 @@ impl Outbound {
                 "This Connect has expired.",
             ));
         }
-        let result = adopted.join_public();
+        let result = self.connect_join_result(&session, &adopted);
         self.core
             .connect
             .lock()
@@ -1238,6 +1259,27 @@ impl Outbound {
             });
         }
         Ok(result)
+    }
+
+    fn connect_join_result(&self, caller: &DiscoveredSession, room: &ConnectSession) -> Value {
+        let mut result = room.join_public();
+        if let Some(socket) = self
+            .core
+            .plugins
+            .relay_send
+            .as_ref()
+            .and_then(|relay| relay.serving.get())
+        {
+            let probe = fetch::probe_executable();
+            if let Some(rule) =
+                crate::relay::hosted_mcp::socket_owner_rule(&socket, probe.as_deref(), true)
+            {
+                result["owner_question_instructions"] = json!(
+                    crate::relay::hosted_mcp::with_socket_shell_guidance(rule, caller.target.kind)
+                );
+            }
+        }
+        result
     }
 
     async fn connect_session(

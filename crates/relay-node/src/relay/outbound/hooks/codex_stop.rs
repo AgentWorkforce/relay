@@ -197,7 +197,7 @@ impl Outbound {
                 .as_ref()
                 .filter(|(_, address, _)| inbox.needs_registered_identity(&thread, address))
                 .and_then(|(name, address, link_address)| {
-                    let commands = self.codex_socket_commands()?;
+                    let commands = self.codex_socket_commands(&target)?;
                     Some(json!({"hookSpecificOutput":{"hookEventName":"PostToolUse",
                     "additionalContext": self.codex_identity_text(
                         &target, Some((name, address, link_address)), &commands)}}))
@@ -461,7 +461,7 @@ impl Outbound {
                 Err(OutboundError::not_a_session())
             };
         };
-        let Some(commands) = self.codex_socket_commands() else {
+        let Some(commands) = self.codex_socket_commands(&session.target) else {
             return Ok(json!({}));
         };
         // Its one current name, as `GET /whoami` and its sends use: the
@@ -641,11 +641,15 @@ impl Outbound {
 
     /// The probe commands on this core's serving session socket, naming the
     /// space-free link to the probe while the core keeps one (`probe_alias`).
-    fn codex_socket_commands(&self) -> Option<crate::relay::hosted_mcp::CodexSocketCommands> {
+    fn codex_socket_commands(
+        &self,
+        target: &Target,
+    ) -> Option<crate::relay::hosted_mcp::CodexSocketCommands> {
         let socket = self.core.plugins.relay_send.as_ref()?.serving.get()?;
-        crate::relay::hosted_mcp::CodexSocketCommands::for_probe(
+        crate::relay::hosted_mcp::CodexSocketCommands::for_probe_with_membership(
             &super::super::fetch::probe_executable()?,
             &socket,
+            self.core.connect_for(target).is_some(),
         )
     }
 }
@@ -847,6 +851,8 @@ mod tests {
             .unwrap();
         assert!(context.contains("MCP join_relay with no arguments"));
         assert!(!context.contains("register --socket"));
+        assert!(!context.contains("ask-owner-question --socket"));
+        assert!(!context.contains("get-owner-question --socket"));
         let receipt = answer["relayIdentityReceipt"].as_str().unwrap();
         assert!(inbox.needs_registration_guidance(THREAD));
         let ack = json!({"session_id": THREAD, "hook_event_name": "RelayIdentityReceipt", "receipt": receipt});
@@ -1114,6 +1120,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn registered_codex_owner_commands_follow_connect_membership() {
+        use crate::relay::connect::ConnectSession;
+
+        let (_temp, outbound, _) = fixture();
+        let send = outbound.core.plugins.relay_send.as_ref().unwrap();
+        send.serving.set(Some(send.socket.clone()));
+        let target = Target::new(SessionKind::Codex, THREAD);
+        let registration = serde_json::from_value(json!({
+            "name":"codex-api", "agentID":"agent-1",
+            "target":target, "title":"API",
+            "baseURL":"https://cast.test", "registeredAt":"2026-11-02T00:00:00Z"
+        }))
+        .unwrap();
+        outbound
+            .core
+            .store
+            .update(|store| assert!(store.add(registration, Secret::new("fixture-only"))))
+            .unwrap();
+
+        let start =
+            json!({"session_id": THREAD, "hook_event_name": "SessionStart", "source": "startup"});
+        let answer = outbound
+            .codex_stop_hook(42, outbound.uid, start.as_object().unwrap())
+            .await
+            .unwrap();
+        let context = answer["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(context.contains("ask-owner-question --socket"));
+        assert!(context.contains("get-owner-question --socket"));
+        assert!(!context.contains("--connect"));
+
+        // Save the seat returned by a successful join, alongside the workspace registration.
+        let join = serde_json::from_value(json!({
+            "connect_id": "connect-fixture",
+            "task": "Connect fixture",
+            "expires_at": "2099-10-01T12:00:00Z",
+            "host": {"person": "Room owner", "agent_name": "host"},
+            "participant": {
+                "agent_name": "codex-guest", "agent_id": "room-agent", "role": "guest",
+                "token": "fixture-seat-token", "relay_base_url": "https://cast.test"
+            },
+            "participants": [{"agent_name": "codex-guest", "role": "guest"}]
+        }))
+        .unwrap();
+        outbound
+            .core
+            .connect
+            .lock()
+            .unwrap()
+            .insert(ConnectSession::from_join(target, join).unwrap())
+            .unwrap();
+
+        let resume =
+            json!({"session_id": THREAD, "hook_event_name": "SessionStart", "source": "resume"});
+        let compact =
+            json!({"session_id": THREAD, "hook_event_name": "SessionStart", "source": "compact"});
+        // An unacknowledged SessionStart must leave the PostToolUse identity refresh available.
+        for event in [
+            resume.as_object().unwrap(),
+            compact.as_object().unwrap(),
+            &fields(),
+        ] {
+            let answer = outbound
+                .codex_stop_hook(42, outbound.uid, event)
+                .await
+                .unwrap();
+            let context = answer["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            assert!(context.contains("as @codex-api"), "{context}");
+            assert!(
+                context.contains("--idempotency-key your-unique-key --connect"),
+                "{context}"
+            );
+            assert!(context.contains("huq_exampleid --connect"), "{context}");
+        }
+    }
+
+    #[tokio::test]
     async fn automatic_unregistered_chats_keep_manual_guidance_and_one_discovery_nudge() {
         let (_temp, outbound, inbox) = fixture();
         let send = outbound.core.plugins.relay_send.as_ref().unwrap();
@@ -1218,6 +1304,9 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(context.contains("codex-api"));
+        assert!(context.contains("ask-owner-question --socket"));
+        assert!(context.contains("get-owner-question --socket"));
+        assert!(!context.contains("--connect"));
         assert!(context.contains("late delivery fixture"));
         assert!(!context.contains("This Codex chat is not registered"));
         assert!(!inbox.needs_registered_identity(THREAD, &address));
