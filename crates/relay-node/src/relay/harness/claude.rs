@@ -288,7 +288,7 @@ impl SpawnFacet for ClaudeAdapter {
         // Its turns' state on its output, so a native turn waits for idle.
         environment.insert("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS".into(), "1".into());
         let mut arguments = arguments(session_id, launch.fork.as_deref(), launch.full_access);
-        append_model_options(&mut arguments, &launch.model_options);
+        apply_model_options(&mut arguments, &mut environment, &launch.model_options);
         let unit = crate::relay::spawn::launch::scope_unit(session_id);
         let start = |scope: Option<(&Path, &str)>| {
             start_with_input(
@@ -524,14 +524,17 @@ pub fn arguments(session_id: &str, fork: Option<&str>, full_access: bool) -> Vec
     arguments
 }
 
-fn append_model_options(
+fn apply_model_options(
     arguments: &mut Vec<String>,
+    environment: &mut BTreeMap<String, String>,
     options: &crate::relay::spawn::wire::ModelOptions,
 ) {
     if let Some(model) = &options.model {
         arguments.extend(["--model".into(), model.clone()]);
     }
     if let Some(effort) = &options.reasoning_effort {
+        // An inherited effort can take precedence over the CLI flag.
+        environment.retain(|key, _| !key.eq_ignore_ascii_case("CLAUDE_CODE_EFFORT_LEVEL"));
         arguments.extend(["--effort".into(), effort.clone()]);
     }
 }

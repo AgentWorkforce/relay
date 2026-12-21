@@ -713,11 +713,16 @@ impl ModelOptions {
         let mut options = Self::default();
         if let Some(value) = input.get("model") {
             let model = value.as_str().unwrap_or_default();
+            let (id, punctuation): (&str, &[u8]) = if harness.name() == "claude" {
+                (model.strip_suffix("[1m]").unwrap_or(model), b"._-:@/")
+            } else {
+                (model, b"._-")
+            };
             if model.len() > 128
-                || !model.starts_with(|c: char| c.is_ascii_alphanumeric())
-                || !model
+                || !id.starts_with(|c: char| c.is_ascii_alphanumeric())
+                || !id
                     .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                    .all(|c| c.is_ascii_alphanumeric() || punctuation.contains(&c))
             {
                 return Err("spawn_invalid_input: invalid model identifier");
             }
@@ -1569,6 +1574,9 @@ mod tests {
         };
         for (action, model, effort) in [
             ("spawn:claude", "fable", "high"),
+            ("spawn:claude", "opus[1m]", "high"),
+            ("spawn:claude", "us.anthropic.claude-v1:0", "max"),
+            ("spawn:claude", "claude-sonnet@20250514", "high"),
             ("spawn:codex", "gpt-6.3-astra", "ultra"),
         ] {
             let Ok(Invoke::Spawn(request)) = parse(action, json!(model), effort) else {
@@ -1583,12 +1591,15 @@ mod tests {
         for model in [
             json!("--help"),
             json!("a b"),
+            json!("opus[2m]"),
+            json!("opus[1m]extra"),
             json!(""),
             json!(true),
             Value::Null,
         ] {
             assert!(parse("spawn:claude", model, "high").is_err());
         }
+        assert!(parse("spawn:codex", json!("opus[1m]"), "high").is_err());
         assert!(parse("spawn:claude", json!("fable"), "ultra").is_err());
         assert!(parse("spawn:grok", json!("fable"), "high").is_err());
     }

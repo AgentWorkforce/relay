@@ -119,16 +119,24 @@ fn a_fork_resumes_the_source_transcript_into_its_own_named_session() {
 fn spawn_model_options_are_separate_claude_arguments() {
     let mut args = arguments("s1", None, false);
     let base = args.clone();
-    append_model_options(&mut args, &Default::default());
+    let key = "CLAUDE_CODE_EFFORT_LEVEL";
+    let mut environment = BTreeMap::from([(key.to_owned(), "low".to_owned())]);
+    apply_model_options(&mut args, &mut environment, &Default::default());
+    assert_eq!(environment[key], "low");
     assert_eq!(args, base);
-    append_model_options(
+    apply_model_options(
         &mut args,
+        &mut environment,
         &crate::relay::spawn::wire::ModelOptions {
             model: Some("fable".into()),
             reasoning_effort: Some("high".into()),
         },
     );
-    assert_eq!(&args[base.len()..], ["--model", "fable", "--effort", "high"]);
+    assert!(!environment.contains_key(key));
+    assert_eq!(
+        &args[base.len()..],
+        ["--model", "fable", "--effort", "high"]
+    );
 }
 
 #[test]
