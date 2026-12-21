@@ -1027,6 +1027,12 @@ fn run_inner(command: Command) -> Result<()> {
             // accepts are refused here, and a hosted room's stricter rule
             // (no double hyphen) is applied once its protocol is chosen.
             ensure!(name.as_deref().is_none_or(any_room_name), SafeError("Use a name of 2–48 lowercase letters, numbers or hyphens, starting and ending with a letter or number.".into()));
+            // The public build's rooms are all hosted: their rule applies
+            // before any state is saved.
+            ensure!(
+                crate::relay::links::is_site_build() || name.as_deref().is_none_or(valid_name),
+                SafeError("Use a name of 2–48 lowercase letters, numbers and single hyphens, starting and ending with a letter or number.".into())
+            );
         }
         Command::Join { name, .. } => ensure!(
             name.as_deref().is_none_or(any_room_name),
@@ -2038,5 +2044,17 @@ mod tests {
         .unwrap_err()
         .to_string()
         .contains("2–48"));
+        // The public build creates only hosted rooms: their rule is applied
+        // before any state is saved.
+        if !crate::relay::links::is_site_build() {
+            assert!(run_inner(Command::Create {
+                task: "test".into(),
+                expires_in_minutes: 60,
+                name: Some("qa--review".into())
+            })
+            .unwrap_err()
+            .to_string()
+            .contains("single hyphens"));
+        }
     }
 }

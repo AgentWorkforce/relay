@@ -1091,11 +1091,22 @@ pub(crate) enum ControlSendStart {
     Conflict,
 }
 
-/// The record slot of `key` for seat `agent_id`.
-pub(crate) fn control_send_slot(agent_id: &str, key: &str) -> String {
+/// The record slot of `key` for a seat: its site, room and name, which stay
+/// the same when the seat is left and adopted again (each adoption gets a
+/// new agent id). Two seats of one room never share a slot.
+pub(crate) fn control_send_slot(session: &ConnectSession, key: &str) -> String {
     format!(
         "{:x}",
-        Sha256::digest(serde_json::to_vec(&("control-send:v1", agent_id, key)).unwrap_or_default())
+        Sha256::digest(
+            serde_json::to_vec(&(
+                "control-send:v2",
+                session.site(),
+                &session.connect_id,
+                &session.agent_name,
+                key,
+            ))
+            .unwrap_or_default()
+        )
     )
 }
 

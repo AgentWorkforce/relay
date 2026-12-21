@@ -114,7 +114,7 @@ function errorDetails(error) {
     ],
     connect_join_timeout: ['Relay Connect join timed out; retry the same join safely.', 8],
     connect_outcome_unknown: [
-      'The message may have arrived: Relay Connect did not confirm the send. Check with the recipient before sending it again; resending can deliver it twice.',
+      'The message may have arrived: Relay Connect did not confirm the send. Check with the recipient before sending it again; this command sends without a reusable key, so any resend can deliver it twice.',
       9,
     ],
     connect_no_claim: [

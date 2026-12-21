@@ -1597,8 +1597,9 @@ impl Outbound {
             ));
         }
         // Control's send takes no idempotency key: a caller's key is kept
-        // here instead, so repeating it never sends the message twice.
-        let slot = key.map(|key| control_send_slot(&joined.agent_id, key));
+        // here instead, so repeating it within the record's 24 hours never
+        // sends the message twice.
+        let slot = key.map(|key| control_send_slot(joined, key));
         if let Some(slot) = &slot {
             let start = self
                 .core
@@ -3293,7 +3294,7 @@ fn control_outcome_unknown(status: u16) -> OutboundError {
     OutboundError::new(
         status,
         "connect_outcome_unknown",
-        "The message may already have been delivered, and this self-hosted room cannot confirm it. Repeating the same Idempotency-Key will not send it again; check with the other participant before sending it as a new message.",
+        "The message may already have been delivered, and this self-hosted room cannot confirm it. Within 24 hours, repeating the same Idempotency-Key will not send it again; after that the key is forgotten and a repeat can send it twice, so do not retry it then. Check with the other participant before sending it as a new message.",
     )
 }
 

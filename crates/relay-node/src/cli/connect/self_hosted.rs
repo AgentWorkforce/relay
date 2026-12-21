@@ -289,7 +289,11 @@ fn with_host_seat(
         // its saved key knows. Replay that create (it returns the same room)
         // before acting on it, and never take the missing link as proof the
         // room is gone, which would drop the only key that can recover it.
-        create_room(path, state, services).map_err(|cause| {
+        // The replay uses the host sign-in, which may have lapsed since.
+        services
+            .authenticate(path, state)
+            .and_then(|()| create_room(path, state, services))
+            .map_err(|cause| {
             OutboundError::new(
                 503,
                 "connect_create_unconfirmed",
@@ -488,6 +492,9 @@ mod tests {
         readopted: Vec<String>,
         /// Refusals the next handovers answer with, in order.
         readopt_errors: VecDeque<&'static str>,
+        /// Host sign-ins refreshed, and whether the next one fails.
+        sign_ins: usize,
+        sign_in_fails: bool,
     }
 
     impl FakeSite {
@@ -511,6 +518,10 @@ mod tests {
 
     impl HostServices for FakeSite {
         fn authenticate(&mut self, _: &Path, _: &mut HostState) -> Result<()> {
+            self.sign_ins += 1;
+            if std::mem::take(&mut self.sign_in_fails) {
+                return Err(error("sign-in expired"));
+            }
             Ok(())
         }
         fn call(&mut self, _: &HostState, _: &str, _: Value) -> Result<Value> {
@@ -793,6 +804,13 @@ mod tests {
             save(&path, &state).unwrap();
             assert!(complete_create(&path, &mut state, &mut site).is_err());
             assert_eq!(site.mcp_calls, 0);
+            // Without a name at all, too.
+            assert!(
+                host_state::for_create(Some(reload(&path)), "Review".into(), 60, None)
+                    .unwrap()
+                    .name
+                    .is_none()
+            );
             let mut corrected = host_state::for_create(
                 Some(reload(&path)),
                 "Review".into(),
@@ -806,6 +824,39 @@ mod tests {
                 complete_create(&path, &mut corrected, &mut site).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_lost_create_is_recovered_with_a_fresh_host_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.json");
+        let mut site = FakeSite::self_hosted();
+        site.queue(
+            "/cloud/connect",
+            Err(OutboundError::new(504, "connect_timeout", "timed out")),
+        );
+        assert!(complete_create(&path, &mut fresh(), &mut site).is_err());
+        let key = reload(&path).create_key.unwrap().expose().to_owned();
+        let creates = |site: &FakeSite| {
+            site.routes()
+                .iter()
+                .filter(|r| *r == "/cloud/connect")
+                .count()
+        };
+        // The sign-in cannot be refreshed: no replay, and the key is kept.
+        site.sign_in_fails = true;
+        let refused = complete_end(&path, &mut reload(&path), false, &mut site)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("connect_create_unconfirmed"), "{refused}");
+        assert_eq!(creates(&site), 1);
+        assert_eq!(reload(&path).create_key.unwrap().expose(), key);
+        // Refreshed, the replay recovers the room, which is then ended.
+        let before = site.sign_ins;
+        complete_end(&path, &mut reload(&path), false, &mut site).unwrap();
+        assert_eq!(site.sign_ins, before + 1);
+        assert_eq!(creates(&site), 2);
+        assert!(!path.exists());
     }
 
     #[test]

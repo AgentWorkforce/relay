@@ -8222,3 +8222,49 @@ async fn an_expired_claim_is_dropped() {
         .is_none_or(|claims| claims.as_object().unwrap().is_empty()));
     h.stop().await;
 }
+
+#[tokio::test]
+async fn an_unresolved_send_key_outlives_leaving_and_adopting_the_seat_again() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    let adopt = json!({"link": ROOM, "name": "host", "seat_token": "rc_seat_host_1"});
+    let send = || async {
+        h.outbound
+            .handle(
+                IN_CODEX,
+                h.me,
+                &Request {
+                    method: "POST".into(),
+                    path: "/connect/send".into(),
+                    query: vec![("to".into(), "guest".into())],
+                    headers: HashMap::from([("idempotency-key".into(), "key-1".into())]),
+                    body: b"Ship it?".to_vec(),
+                },
+            )
+            .await
+    };
+    h.call(IN_CODEX, "POST", "/connect/join", adopt.clone())
+        .await
+        .unwrap();
+    let first_id = saved_room_seat(&h)["agent_id"].clone();
+    h.join
+        .room()
+        .send_errors
+        .push_back(OutboundError::new(502, "connect_upstream", "bad gateway"));
+    assert_eq!(code(send().await).1, "connect_outcome_unknown");
+    // The host leaves its local seat and adopts it again: a new agent id,
+    // the same seat name.
+    h.call(IN_CODEX, "POST", "/connect/leave", json!({}))
+        .await
+        .unwrap();
+    let joined = h
+        .call(IN_CODEX, "POST", "/connect/join", adopt)
+        .await
+        .unwrap();
+    assert_eq!(joined["agent_name"], "host");
+    assert_ne!(saved_room_seat(&h)["agent_id"], first_id);
+    // The same key is still unresolved: it is not sent again.
+    assert_eq!(code(send().await).1, "connect_outcome_unknown");
+    assert_eq!(h.join.control_calls("send").len(), 1);
+    h.stop().await;
+}

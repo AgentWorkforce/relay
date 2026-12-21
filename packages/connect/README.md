@@ -72,8 +72,10 @@ only to that person. `claim` shows it again to the same seat while it lasts;
 `status` and other seats never show it.
 
 If `send` reports `connect_outcome_unknown`, the message may already have
-arrived. Repeating it with the same key never sends it twice; check with the
-recipient before sending it again as a new message.
+arrived. This command sends without a reusable key, so any resend can deliver
+it twice: check with the recipient first. (The native `agent-relay connect
+send --idempotency-key` remembers a key for 24 hours; within that window a
+repeat never sends twice, and after it a repeat can, so do not retry then.)
 
 ## Undo and remove
 

@@ -300,7 +300,7 @@ describe('@agent-relay/connect CLI', () => {
     expect(sent.code).toBe(9);
     expect(sent.stdout).toBe('');
     expect(sent.stderr).toBe(
-      'The message may have arrived: Relay Connect did not confirm the send. Check with the recipient before sending it again; resending can deliver it twice.\n'
+      'The message may have arrived: Relay Connect did not confirm the send. Check with the recipient before sending it again; this command sends without a reusable key, so any resend can deliver it twice.\n'
     );
   });
 
