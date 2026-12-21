@@ -36,19 +36,19 @@ pub const KINDS: [SessionKind; 17] = [
 ];
 
 /// One kind's row: its name as people know it, its state and why.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Row {
     pub label: &'static str,
     pub state: QuestionCoverageState,
-    pub reason: std::borrow::Cow<'static, str>,
+    pub reason: &'static str,
 }
 
 /// The row for `kind`. A new kind does not compile until it has one.
 pub fn row(kind: SessionKind) -> Row {
-    let row = |label, state, reason: &'static str| Row {
+    let row = |label, state, reason| Row {
         label,
         state,
-        reason: reason.into(),
+        reason,
     };
     match kind {
         SessionKind::ClaudeTerminal => row(
@@ -90,19 +90,18 @@ live session.",
 ask_question tool calls.",
         ),
         SessionKind::OpenCode => row(
-            "OpenCode sessions Agent Relay serves",
-            Partial,
-            "Questions OpenCode's question tool asks in a person's session on a server Agent \
-Relay runs, read from that server: the question shows in OpenCode's dialog and in the inbox, \
-and the first answer wins. Agents Agent Relay spawns keep the question tool off, as no one \
-watches them. Such a server may have no window a person watches, so a question that cannot \
-be sent stays there unseen. Not yet proven in a live session.",
+            "OpenCode",
+            Covered,
+            "OpenCode's question tool, on a server Agent Relay runs: read from the server, sent \
+to the inbox, and the inbox's answer is the tool's result. An agent Agent Relay spawned waits \
+for it, and gets no answer and goes on when it cannot be sent, is turned off or expires; in a \
+person's session the question also stays in OpenCode's dialog and the first answer wins.",
         ),
         SessionKind::OpenCodeOpen => row(
-            "OpenCode in a terminal",
-            NotCovered,
-            "Agent Relay reaches it through its OpenCode plugin, whose socket answers delivery \
-only, not OpenCode's questions.",
+            "OpenCode",
+            Covered,
+            "OpenCode's question tool, in an OpenCode run in a terminal, through Agent Relay's \
+OpenCode plugin (opencode_plugin), before OpenCode shows its dialog. Not on Windows.",
         ),
         SessionKind::Grok | SessionKind::GrokOpen => row(
             "Grok",
@@ -117,36 +116,24 @@ Grok runs it for that tool and honours its refusal is not yet proven, so Grok as
 are off until turned on; not where Devin's config holds a PreToolUse value that is not a list. \
 Its argument names are read from the Devin CLI itself; not yet proven in a live session.",
         ),
-        // Relay-owned Droid sessions run only once Agent Relay's managed
-        // Droid messaging is available: until then, its own reason.
-        SessionKind::Droid => match crate::relay::harness::droid::unavailable_reason() {
-            Some(reason) => Row {
-                label: "Droid",
-                state: NotCovered,
-                reason: reason.into(),
-            },
-            None => row(
-                "Droid",
-                NotCovered,
-                "Not yet: Agent Relay answers droid.ask_user as unsupported, so Droid asks as \
-usual.",
-            ),
-        },
+        SessionKind::Droid => row(
+            "Droid",
+            NotCovered,
+            "Not yet: Agent Relay answers droid.ask_user as unsupported, so Droid asks as usual.",
+        ),
         SessionKind::Pi => row(
             "Pi",
-            Partial,
-            "Pi has no built-in ask tool: the question tool of Pi's example extension, through \
-Agent Relay's Pi extension (pi_extension). Not on Windows, and not where only a profile build \
-runs (profile builds do not install the extension); an older build that rewrites the \
-extension drops it until a newer build starts. Not yet proven in a live session.",
+            Covered,
+            "Pi has no ask tool of its own: through Agent Relay's Pi extension (pi_extension), \
+the ask_user_question of @juicesharp/rpiv-ask-user-question, the ask_user of pi-ask-user and \
+the question tool of Pi's own example, or the extension's own ask_user_question where none is \
+loaded. Not on Windows.",
         ),
         SessionKind::Omp => row(
             "Oh My Pi",
-            Partial,
-            "omp's ask tool, through Agent Relay's Oh My Pi extension (pi_extension). Not on \
-Windows, and not where only a profile build runs (profile builds do not install the \
-extension); an older build that rewrites the extension drops it until a newer build starts. \
-Not yet proven in a live session.",
+            Covered,
+            "omp's ask tool, and the Pi question tools above when omp loads them, through Agent \
+Relay's Oh My Pi extension (pi_extension). Not on Windows.",
         ),
         SessionKind::MuseOpen => row(
             "Muse",
@@ -176,7 +163,7 @@ pub fn value() -> Value {
             let row = row(*kind);
             let entry = QuestionCoverage {
                 state: row.state,
-                reason: row.reason.into_owned(),
+                reason: row.reason.to_string(),
             };
             (
                 kind.as_str().to_string(),
@@ -256,12 +243,11 @@ mod tests {
             let row = row(*kind);
             assert!(!row.label.is_empty() && !row.reason.is_empty());
             // Text a person reads: no stray continuation or line break.
-            for text in [row.label, &row.reason] {
+            for text in [row.label, row.reason] {
                 assert!(
-                    !text.contains('\\') && !text.contains('\n'),
+                    !text.contains('\\') && !text.contains('\n') && !text.contains("  "),
                     "{kind:?}: {text}"
                 );
-                assert!(!text.contains("  "), "{kind:?}: {text}");
             }
         }
         let value = value();
@@ -274,23 +260,20 @@ mod tests {
         }
     }
 
-    /// Droid's row is not covered, with the reason Agent Relay's managed
-    /// Droid messaging is unavailable, for as long as it is.
-    #[test]
-    fn droid_follows_its_availability() {
-        let droid = row(SessionKind::Droid);
-        assert_eq!(droid.state, NotCovered);
-        if let Some(reason) = crate::relay::harness::droid::unavailable_reason() {
-            assert_eq!(droid.reason, reason);
-        }
-    }
-
     /// The states the apps switch on are stable codes.
     #[test]
     fn states_are_stable_codes() {
         let value = value();
         let state = |kind: SessionKind| value[kind.as_str()]["state"].clone();
         assert_eq!(state(SessionKind::ClaudeTerminal), "covered");
+        for kind in [
+            SessionKind::OpenCode,
+            SessionKind::OpenCodeOpen,
+            SessionKind::Pi,
+            SessionKind::Omp,
+        ] {
+            assert_eq!(state(kind), "covered", "{kind:?}");
+        }
         assert_eq!(state(SessionKind::Codex), "partial");
         assert_eq!(state(SessionKind::ClaudeCloud), "not_covered");
         for kind in [
@@ -312,11 +295,12 @@ mod tests {
     #[test]
     fn the_status_text_is_written_from_the_table() {
         let text = status_text();
-        assert!(text.starts_with("Available for Claude Code."), "{text}");
         assert!(
-            text.contains(
-                "Partly available for Codex, Copilot, OpenCode sessions Agent Relay serves, Devin, Pi, Oh My Pi."
-            ),
+            text.starts_with("Available for Claude Code, OpenCode, Pi, Oh My Pi."),
+            "{text}"
+        );
+        assert!(
+            text.contains("Partly available for Codex, Copilot, Devin."),
             "{text}"
         );
         assert!(
