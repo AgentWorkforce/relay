@@ -1,8 +1,14 @@
 //! Question escalation: a question a session asks its person (Claude's
 //! `AskUserQuestion`, a spawned Codex's `item/tool/requestUserInput`) is
-//! sent over Relaycast to an inbox instead, the owner's person identity
-//! unless `question_escalation_inbox` names another agent, and the session
-//! keeps working. The inbox answers with `answer <ref> <n|text>`; only the
+//! taken over and the session keeps working. With nobody named in
+//! `question_escalation_inbox` it is filed in the owner's Agent Relay inbox
+//! ("Needs your input") with a severity and its options as structured
+//! choices, answered there with a tap (`owner_inbox`, `inbox_transport`).
+//! Where that inbox is not served, or `question_escalation_inbox` names an
+//! agent, it is sent over Relaycast as a direct message instead, to the
+//! owner's person identity or that agent, as follows.
+//!
+//! The direct-message inbox answers with `answer <ref> <n|text>`; only the
 //! inbox, by its immutable agent id, may. The answer reaches the session as
 //! one line of native input. A question not answered within 30 minutes
 //! expires: a session still running whose question a hook refused (Claude
@@ -44,6 +50,7 @@
 //! of the timer and a late reply closes it first (`Record::notified`).
 
 pub mod coverage;
+pub mod owner_inbox;
 pub mod settings;
 pub mod text;
 
@@ -138,6 +145,9 @@ struct Record {
     sending: bool,
     /// The session was told it expired, or never needs to be.
     notified: bool,
+    /// The owner-inbox items it was filed as, one per question, in order;
+    /// empty when it went as a direct message.
+    items: Vec<String>,
 }
 
 impl Record {
@@ -226,6 +236,14 @@ pub fn input_hash(input: &Value) -> String {
 
 /// What a session is told when its question was escalated.
 pub fn reason(inbox: &str, reference: &str) -> String {
+    if inbox == owner_inbox::INBOX {
+        return format!(
+            "Sent to {inbox} (\"Needs your input\") as question {reference}; keep working on what \
+does not depend on it and act on the answer when it arrives in this session. It expires in {} \
+min.",
+            TTL.as_secs() / 60
+        );
+    }
     format!(
         "Sent to @{inbox} over Agent Relay as question {reference}; keep working on what does \
 not depend on it and act on the reply when it arrives as a message. It expires in {} min.",
@@ -629,6 +647,16 @@ impl Core {
         else {
             return Escalation::Failed(format!("@{} is not registered", registration.name));
         };
+        // The owner's inbox first, unless questions go to a named agent;
+        // where it is not served, a direct message as before.
+        if self.store.read(settings::inbox).is_none() {
+            if let Some(escalation) = self
+                .escalate_to_owner_inbox(registration, &asked, &token, &base_key, &input_hash)
+                .await
+            {
+                return escalation;
+            }
+        }
         let (inbox, inbox_id) = match self
             .question_inbox(registration, (&acting.base_url, &token))
             .await
@@ -650,6 +678,7 @@ impl Core {
             via: asked.via,
             sending: false,
             notified: false,
+            items: Vec::new(),
         };
         let (reference, key) = loop {
             match reserve(record.clone()) {
@@ -709,6 +738,32 @@ impl Core {
         Escalation::Sent { reference, inbox }
     }
 
+    /// A client to look an agent up by name where the asking agent sends.
+    /// Hosted Relaycast reads agents only with the workspace key, so the
+    /// connected workspace's key is used when the asking agent was
+    /// registered with it; otherwise (a gate-only install keeps none) the
+    /// agent's own credential.
+    fn lookup_http(
+        &self,
+        registration: &Registration,
+        (acting_base, acting_token): (&str, &Secret),
+    ) -> Result<crate::relay::diagnostic_http::HttpClient, String> {
+        let key = self
+            .workspace()
+            .filter(|workspace| {
+                !workspace.is_gate_only()
+                    && workspace.base_url == acting_base
+                    && registration.base_url == acting_base
+                    && registration
+                        .workspace_key
+                        .as_ref()
+                        .is_some_and(|key| *key == workspace.key)
+            })
+            .map(|workspace| workspace.key);
+        sdk_gaps::http(acting_base, key.as_ref().unwrap_or(acting_token))
+            .map_err(|error| format!("the workspace is unreachable: {error}"))
+    }
+
     /// The inbox's name and immutable id: the owner's person identity, or
     /// the agent `question_escalation_inbox` names, in the asking agent's
     /// workspace. `acting` is the base and token the question is sent with.
@@ -729,8 +784,7 @@ impl Core {
             // credential, so the name must find the owner's identity in the
             // asking agent's workspace: one origin holds many workspaces,
             // and another may have an agent of that name.
-            let http = sdk_gaps::http(acting_base, acting_token)
-                .map_err(|error| format!("the workspace is unreachable: {error}"))?;
+            let http = self.lookup_http(registration, (acting_base, acting_token))?;
             let found = sdk_gaps::get_agent(&http, &owner.name)
                 .await
                 .map_err(|error| format!("@{} could not be looked up: {error}", owner.name))?;
@@ -760,10 +814,8 @@ impl Core {
                 "the asking agent is in a different workspace from the question inbox".into(),
             );
         }
-        // Found as the question is sent: by name, with the asking agent's own
-        // credential.
-        let http = sdk_gaps::http(acting_base, acting_token)
-            .map_err(|error| format!("the workspace is unreachable: {error}"))?;
+        // Found by name in the workspace the question is sent in.
+        let http = self.lookup_http(registration, (acting_base, acting_token))?;
         let agent = sdk_gaps::get_agent(&http, &name)
             .await
             .map_err(|error| format!("@{name} could not be looked up: {error}"))?
@@ -1269,6 +1321,8 @@ async fn sender_endpoint(delivery: &Delivery, (base, token): (&str, &Secret)) ->
     let agent = sdk_gaps::get_agent(&http, name).await.ok()??;
     (agent["id"].as_str() == Some(id)).then(|| Endpoint::Name(name.to_string()))
 }
+
+mod inbox_transport;
 
 #[cfg(test)]
 pub(crate) mod tests;
