@@ -73,7 +73,7 @@ fn route_questions(fields: &Map<String, Value>) -> Vec<text::Question> {
     text::hook_questions(&fields["tool_input"])
 }
 
-/// Grok's ask-the-user tool, as its hooks name it (Grok 1.0.77).
+/// Grok's ask-the-user tool, as its hooks name it (Grok 1.0.77 to 1.0.116).
 const GROK_QUESTION_TOOL: &str = "ask_user_question";
 
 /// The registration of the session that sent `fields`: it must be its
@@ -246,6 +246,56 @@ mod tests {
             out["hookSpecificOutput"]["permissionDecisionReason"],
             "Sent to @triage as q1."
         );
+    }
+
+    /// Grok 1.0.116's own payload, captured live
+    /// (`fixtures/questions/grok-1.0.116-...`): it still names the tool
+    /// `ask_user_question` for a hook matching `AskUserQuestion`, from a
+    /// Grok session of either kind; two questions are read whole, the first
+    /// multi-select by Grok's `multi_select`, neither with a header; an
+    /// input Grok did not cut is read, one it cut asks nothing.
+    #[test]
+    fn grok_1_0_116_asks_in_its_own_captured_shape() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../fixtures/questions/grok-1.0.116-pre-tool-use-ask-user-question.json"
+        ))
+        .unwrap();
+        let fields = fixture["input"].as_object().unwrap().clone();
+        assert_eq!(fields["toolInputTruncated"], false);
+        let session = fields["session_id"].as_str().unwrap();
+        let found = |target: &Target| {
+            Some(crate::relay::question::tests::registration(
+                "asker",
+                target.clone(),
+                "https://cast.test",
+            ))
+        };
+        for kind in [SessionKind::Grok, SessionKind::GrokOpen] {
+            let target = Target::new(kind, session);
+            assert!(
+                question_registration(&fields, &target, found).is_ok(),
+                "{kind:?}"
+            );
+        }
+        let questions = route_questions(&fields);
+        assert_eq!(questions.len(), 2);
+        assert_eq!(questions[0].text, "Which features should I add?");
+        assert!(questions[0].multi && questions[0].free);
+        assert_eq!(
+            questions[0]
+                .options
+                .iter()
+                .map(|choice| choice.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Auth", "Search", "Billing"]
+        );
+        assert_eq!(questions[0].options[2].description, "Stripe billing");
+        assert!(questions[0].header.is_empty());
+        assert!(!questions[1].multi);
+        assert_eq!(questions[1].options[1].label, "Beacon");
+        let mut cut = fields.clone();
+        cut.insert("toolInputTruncated".into(), json!(true));
+        assert!(route_questions(&cut).is_empty());
     }
 
     /// The hook's questions are read strictly: options may be labelled

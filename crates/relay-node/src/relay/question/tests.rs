@@ -2177,3 +2177,64 @@ fn every_question_shape_keeps_the_caps() {
     assert!(text::copilot_questions(&copilot(text::MAX_OPTIONS)).is_some());
     assert!(text::copilot_questions(&copilot(text::MAX_OPTIONS + 1)).is_none());
 }
+
+/// A spawned Grok's question, in the shape Grok 1.0.116's hook hands it
+/// over (`fixtures/questions/grok-1.0.116-...`): it goes to the inbox once
+/// with its two questions and their options, and the inbox's answer, the
+/// multi-select one with two choices, is typed into the Grok session as
+/// one line naming each choice.
+#[tokio::test]
+async fn a_grok_question_from_its_hook_is_answered_in_the_session() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../fixtures/questions/grok-1.0.116-pre-tool-use-ask-user-question.json"
+    ))
+    .unwrap();
+    let input = fixture["input"]["tool_input"].clone();
+    let (base, hits) = relaycast(false);
+    let asker = registration(
+        "asker-grok",
+        Target::new(
+            SessionKind::Grok,
+            fixture["input"]["session_id"].as_str().unwrap(),
+        ),
+        &base,
+    );
+    let injector = Scripted::new([]);
+    let (core, _temp) = scripted_core(&base, &asker, &injector);
+    let escalation = core.escalate_question(&asker, hook_asked(&input)).await;
+    let Escalation::Sent { reference, inbox } = escalation else {
+        panic!("{escalation:?}");
+    };
+    assert_eq!(inbox, "triage");
+    assert_eq!(dm_count(&hits), 1);
+    let sent = hits
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|hit| hit.starts_with("POST /v1/dm"))
+        .cloned()
+        .unwrap();
+    for text in ["Which features should I add?", "Billing", "Beacon"] {
+        assert!(sent.contains(text), "{text}: {sent}");
+    }
+    assert!(sent.contains("Choose one or more"), "{sent}");
+    let token = Secret::new("at_live_asker");
+    let answer = reply(
+        "d-grok",
+        "agent-triage",
+        &format!("answer {reference} 1,3; Atlas"),
+    );
+    let OwnerReply::Settled(_) = core
+        .question_reply(&asker, &answer, (base.as_str(), &token))
+        .await
+    else {
+        panic!("settled");
+    };
+    let typed = injector.typed();
+    assert_eq!(typed.len(), 1, "{typed:?}");
+    for choice in ["Auth", "Billing", "Atlas"] {
+        assert!(typed[0].contains(choice), "{choice}: {}", typed[0]);
+    }
+    assert!(!typed[0].contains("Search"), "{}", typed[0]);
+    assert_eq!(state_of(&reference), Some(State::Answered));
+}

@@ -102,9 +102,11 @@ runs.",
         ),
         SessionKind::Grok | SessionKind::GrokOpen => row(
             "Grok",
-            NotCovered,
-            "Not yet: Agent Relay's Claude Code hook may reach Grok's ask_user_question, but that \
-Grok runs it for that tool and honours its refusal is not yet proven, so Grok asks as usual.",
+            Partial,
+            "ask_user_question, through Agent Relay's Claude Code hook, which Grok runs from \
+~/.claude/settings.json for its own tool: proven live in a terminal Grok 1.0.116, which honours \
+the hook's refusal and keeps working. Taking it over for a Grok session on the relay, and \
+typing the answer back, are tested against that payload, not yet proven in a live session.",
         ),
         SessionKind::Devin => row(
             "Devin",
@@ -116,7 +118,9 @@ Its argument names are read from the Devin CLI itself; not yet proven in a live 
         SessionKind::Droid => row(
             "Droid",
             NotCovered,
-            "Not yet: Agent Relay answers droid.ask_user as unsupported, so Droid asks as usual.",
+            "Not yet: Agent Relay starts no Droid sessions until inherited MCP server startup can \
+be isolated, and does not take over terminal Droid sessions, so Droid asks with its own AskUser \
+as usual.",
         ),
         SessionKind::Pi => row(
             "Pi",
@@ -275,7 +279,7 @@ mod tests {
         let text = status_text();
         assert!(text.starts_with("Available for Claude Code."), "{text}");
         assert!(
-            text.contains("Partly available for Codex, Copilot, Devin."),
+            text.contains("Partly available for Codex, Copilot, Grok, Devin."),
             "{text}"
         );
         assert!(
