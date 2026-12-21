@@ -2384,7 +2384,10 @@ async fn a_question_is_filed_in_the_owners_inbox_and_its_tapped_answer_typed() {
         .all(|path| path == "POST /workspaces/ws-1/messaging/owner-questions"));
     let body = filed[0].clone();
     assert_eq!(body["severity"], "blocking");
-    assert_eq!(body["expires_in_minutes"], 29, "a minute before the question");
+    assert_eq!(
+        body["expires_in_minutes"], 29,
+        "a minute before the question"
+    );
     assert_eq!(body["agent_id"], "agent-asker-inbox");
     assert_eq!(body["agent_token"], "at_live_asker");
     assert_eq!(body["choices"][0]["id"], "o1");
@@ -2652,17 +2655,26 @@ async fn the_same_ask_after_a_fallback_follows_it_to_the_direct_message() {
         Target::new(SessionKind::ClaudeTerminal, "sess-fell-back"),
         &base,
     );
-    let cloud = InboxCloud::refusing(&base, Some(CloudError::Rejected), Duration::ZERO);
+    let cloud = InboxCloud::refusing(
+        &base,
+        Some(CloudError::Rejected),
+        Duration::from_millis(100),
+    );
     let injector = Scripted::new([]);
     let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
-    let first = core.escalate_question(&asker, asked(&input())).await;
-    let second = core.escalate_question(&asker, asked(&input())).await;
+    // Asked twice at once: the second waits on the first's filing, which
+    // the inbox refuses after a moment.
+    let input = input();
+    let (first, second) = tokio::join!(
+        core.escalate_question(&asker, asked(&input)),
+        core.escalate_question(&asker, asked(&input)),
+    );
     let (Escalation::Sent { reference: a, .. }, Escalation::Sent { reference: b, .. }) =
         (&first, &second)
     else {
         panic!("{first:?} {second:?}");
     };
-    assert_eq!(a, b, "the open direct message");
+    assert_eq!(a, b, "the one direct message");
     assert_eq!(cloud.calls("file").len(), 1, "tried in the inbox once");
     let dms = hits
         .lock()

@@ -215,7 +215,15 @@ impl Core {
                 Some(Reserved::Open { reference, inbox }) => {
                     return Some(Escalation::Sent { reference, inbox })
                 }
-                Some(Reserved::InFlight) => tokio::time::sleep(IN_FLIGHT_POLL).await,
+                Some(Reserved::InFlight) => {
+                    tokio::time::sleep(IN_FLIGHT_POLL).await;
+                    // The attempt waited on fell back: so does this ask.
+                    if fell_back()
+                        .contains_key(&(base_key.to_string(), registration.agent_id.clone()))
+                    {
+                        return None;
+                    }
+                }
                 None => {
                     return Some(Escalation::Failed(
                         "no question reference could be made".into(),
