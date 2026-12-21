@@ -431,10 +431,10 @@ fn is_supported_kind(kind: SessionKind) -> bool {
 
 fn connect_gone_error(code: &str, message: String) -> OutboundError {
     OutboundError::new(
-        if code == "connect_not_found" {
-            404
-        } else {
-            410
+        match code {
+            "connect_not_found" => 404,
+            "connect_removed" => 403,
+            _ => 410,
         },
         code,
         message,
@@ -660,12 +660,12 @@ impl Outbound {
     ) -> Result<Value, OutboundError> {
         if fields
             .keys()
-            .any(|key| !matches!(key.as_str(), "link" | "name" | "host_claim"))
+            .any(|key| !matches!(key.as_str(), "link" | "name" | "host_claim" | "seat_token"))
         {
             return Err(OutboundError::new(
                 400,
                 "invalid_request",
-                "Use link, optional name and optional host_claim.",
+                "Use link, optional name, and optional host_claim or seat_token.",
             ));
         }
         let link = fields
@@ -711,6 +711,23 @@ impl Outbound {
                 ))
             }
         };
+        // A self-hosted room's host bearer that `connect create` already
+        // received: the core adopts that seat without joining.
+        let seat_token = match fields.get("seat_token") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value))
+                if !value.is_empty() && value.len() <= 512 && claim.is_none() =>
+            {
+                Some(Secret::new(value.clone()))
+            }
+            _ => {
+                return Err(OutboundError::new(
+                    400,
+                    "invalid_seat_token",
+                    "seat_token must be a non-empty string, without host_claim.",
+                ))
+            }
+        };
         let session = self.identify(pid, uid).await?;
         if !is_supported_kind(session.target.kind) || !session.live {
             return Err(OutboundError::new(
@@ -722,6 +739,7 @@ impl Outbound {
         self.admit(&session.target.key())?;
         let lock = self.core.target_locks.get(&session.target.key());
         let _changing = lock.lock().await;
+        let mut replacing: Option<ConnectSession> = None;
         if let Some(mut current) = self.core.connect_for(&session.target) {
             // A host may have extended the room since this session joined:
             // confirm a passed expiry with Cloud before discarding it.
@@ -743,7 +761,16 @@ impl Outbound {
             if gone {
                 // Closed: join the requested Connect below.
             } else if current.connect_id == requested_id && current.site() == issuing_site {
-                return Ok(current.join_public());
+                // A host's create retry rotates its room bearer: adopt the
+                // new one in place of the bearer it invalidated.
+                let rotated = current.is_control_room()
+                    && seat_token
+                        .as_ref()
+                        .is_some_and(|token| token != &current.token);
+                if !rotated {
+                    return Ok(current.join_public());
+                }
+                replacing = Some(current);
             } else {
                 return Err(OutboundError::new(
                     409,
@@ -753,6 +780,40 @@ impl Outbound {
             }
         }
         let joiner = self.core.plugins.connect_cloud.clone();
+        // A room whose invitation advertises control-room-v1 is a
+        // self-hosted Control room; any other keeps the hosted path below.
+        let invitation = {
+            let joiner = joiner.clone();
+            let id = requested_id.clone();
+            tokio::task::spawn_blocking(move || joiner.invitation(issuing_site, &id))
+                .await
+                .map_err(|_| crate::relay::connect::connect_internal_error("join", &requested_id))?
+        };
+        match invitation {
+            Some(Err(error)) => return Err(error),
+            Some(Ok(invitation)) => {
+                return self
+                    .connect_join_control(
+                        &session,
+                        issuing_site,
+                        &requested_id,
+                        name,
+                        claim,
+                        seat_token,
+                        invitation,
+                        replacing,
+                    )
+                    .await;
+            }
+            None if seat_token.is_some() => {
+                return Err(OutboundError::new(
+                    400,
+                    "seat_token_unsupported",
+                    "Only a self-hosted Relay Connect room accepts a seat token.",
+                ))
+            }
+            None => {}
+        }
         let cloud_site =
             (issuing_site != crate::relay::links::built_in_site_url()).then_some(issuing_site);
         let request_hash =
@@ -858,6 +919,242 @@ impl Outbound {
         Ok(result)
     }
 
+    /// Joins, or adopts a host seat of, a self-hosted Control room
+    /// (`control-room-v1`). A guest joins through the invitation's public
+    /// join URL with a private idempotency key persisted before the call, so
+    /// a retry after a lost answer recovers the same seat (Control rotates
+    /// its bearer) instead of taking a second one. A host hands over the
+    /// bearer `connect create` received; it is confirmed with the room's
+    /// status instead of joining.
+    #[allow(clippy::too_many_arguments)]
+    async fn connect_join_control(
+        &self,
+        session: &DiscoveredSession,
+        site: &'static str,
+        connect_id: &str,
+        name: Option<String>,
+        claim: Option<String>,
+        seat_token: Option<Secret>,
+        invitation: crate::relay::connect::control::ControlInvitation,
+        replacing: Option<ConnectSession>,
+    ) -> Result<Value, OutboundError> {
+        use crate::relay::connect::control::{
+            ControlJoin, ControlRequest, ControlRoomSeat, CONTROL_TIMEOUT,
+        };
+        if claim.is_some() {
+            return Err(OutboundError::new(
+                400,
+                "invalid_host_claim",
+                "A self-hosted Relay Connect room has no host claim; connect create hands its host the seat.",
+            ));
+        }
+        let client = self.core.plugins.connect_cloud.clone();
+        let call = |request: ControlRequest| {
+            let client = client.clone();
+            async move {
+                tokio::task::spawn_blocking(move || client.control(request))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(crate::relay::connect::connect_internal_error(
+                            "join", connect_id,
+                        ))
+                    })
+            }
+        };
+        let status_with = |token: &Secret| ControlRequest {
+            method: "GET",
+            url: crate::relay::connect::control::control_url(
+                &invitation.api_origin,
+                connect_id,
+                "status",
+            ),
+            bearer: Some(token.clone()),
+            body: None,
+            timeout: CONTROL_TIMEOUT,
+        };
+        let mut adopted = match seat_token {
+            Some(token) => {
+                let status = call(status_with(&token)).await?;
+                let role = status["role"].as_str().unwrap_or_default().to_string();
+                let roster = crate::relay::connect::control::roster(&status);
+                let agent_name = name
+                    .filter(|name| roster.iter().any(|(known, _)| known == name))
+                    .or_else(|| {
+                        let mut same_role = roster.iter().filter(|(_, r)| *r == role);
+                        match (same_role.next(), same_role.next()) {
+                            (Some((name, _)), None) => Some(name.clone()),
+                            _ => None,
+                        }
+                    })
+                    .ok_or_else(|| {
+                        OutboundError::new(
+                            502,
+                            "invalid_join_response",
+                            "Relay Connect did not list this seat in its room.",
+                        )
+                    })?;
+                let seat = ControlRoomSeat {
+                    saved_by_default: status["saved"]
+                        .as_bool()
+                        .unwrap_or(invitation.saved_by_default),
+                    ..ControlRoomSeat::default()
+                };
+                ConnectSession::from_control(
+                    session.target.clone(),
+                    site,
+                    connect_id,
+                    &invitation,
+                    token,
+                    seat,
+                    (role, agent_name),
+                    invitation.expires_at.clone(),
+                    Some(&status),
+                )?
+            }
+            None => {
+                let cloud_site = (site != crate::relay::links::built_in_site_url()).then_some(site);
+                let request_hash =
+                    join_request_hash_at(cloud_site, connect_id, name.as_deref(), None);
+                // `probe-v1-<uuid>`: 45 base64url characters, private to this
+                // core's 0600 state, as Control requires (at least 32).
+                let idempotency_key = self
+                    .core
+                    .connect
+                    .lock()
+                    .unwrap()
+                    .begin_join_attempt(&session.target, &request_hash)
+                    .map_err(|_| {
+                        OutboundError::new(
+                            500,
+                            "connect_save_failed",
+                            "This Connect join attempt could not be saved locally.",
+                        )
+                    })?
+                    .ok_or_else(|| {
+                        OutboundError::new(
+                            409,
+                            "connect_join_pending",
+                            "A previous join has an unknown outcome. Retry with the same link and name.",
+                        )
+                    })?;
+                let mut body = json!({"idempotency_key": idempotency_key});
+                if let Some(name) = &name {
+                    body["agent_name"] = json!(name);
+                }
+                let answer = call(ControlRequest {
+                    method: "POST",
+                    url: invitation.join_url.clone(),
+                    bearer: None,
+                    body: Some(body),
+                    timeout: crate::relay::connect::CONNECT_JOIN_TIMEOUT,
+                })
+                .await;
+                let answer = match answer {
+                    Ok(answer) => answer,
+                    Err(error) => {
+                        crate::relay::connect::log_connect_failure(
+                            "join",
+                            connect_id,
+                            &error.code,
+                            &format!("http_{}", error.status),
+                        );
+                        // Only a definite refusal frees the key; an unknown
+                        // outcome keeps it, so the retry recovers the seat.
+                        if error.status < 500 && error.status != 429 {
+                            self.core
+                                .connect
+                                .lock()
+                                .unwrap()
+                                .clear_join_attempt(&session.target, &idempotency_key);
+                        }
+                        return Err(match error.code.as_str() {
+                            "connect_timeout" => OutboundError::new(
+                                504,
+                                "connect_join_timeout",
+                                "Relay Connect join timed out. Retry the same join; it is safe to retry.",
+                            ),
+                            "connect_unreachable" => OutboundError::new(
+                                503,
+                                "connect_unreachable",
+                                "Relay Connect could not be reached. Retry the same join; it is safe to retry.",
+                            ),
+                            _ => error,
+                        });
+                    }
+                };
+                let joined = ControlJoin::parse(&answer)?;
+                if joined.connect_id != connect_id {
+                    return Err(OutboundError::new(
+                        502,
+                        "invalid_join_response",
+                        "Relay Connect returned a different Connect.",
+                    ));
+                }
+                crate::relay::request_log::mark_connect_credential(joined.token.expose());
+                // The roster is best effort: the join already holds the seat.
+                let status = call(status_with(&joined.token)).await.ok();
+                ConnectSession::from_control(
+                    session.target.clone(),
+                    site,
+                    connect_id,
+                    &invitation,
+                    joined.token,
+                    joined.seat,
+                    (joined.role, joined.agent_name),
+                    joined.expires_at,
+                    status.as_ref(),
+                )?
+            }
+        };
+        if adopted.expired() {
+            return Err(OutboundError::new(
+                410,
+                "connect_expired",
+                "This Connect has expired.",
+            ));
+        }
+        // A rotated bearer is the same seat: keep its delivery ledger.
+        let delivery_lock = replacing.as_ref().map(|previous| {
+            adopted.agent_id = previous.agent_id.clone();
+            if let (Some(previous), crate::relay::connect::ConnectTransport::ControlRoom(seat)) =
+                (previous.control_seat(), &mut adopted.transport)
+            {
+                if seat.claim_secret.is_none() {
+                    seat.claim_secret = previous.claim_secret.clone();
+                    seat.claim_expires_at = previous.claim_expires_at.clone();
+                    seat.keep_link = previous.keep_link.clone();
+                }
+            }
+            self.core
+                .agent_locks
+                .get(&format!("connect:{}", previous.agent_id))
+        });
+        let _delivery = match &delivery_lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        let result = adopted.join_public();
+        self.core
+            .connect
+            .lock()
+            .unwrap()
+            .insert(adopted)
+            .map_err(|_| {
+                OutboundError::new(
+                    500,
+                    "connect_save_failed",
+                    "This Connect could not be saved locally.",
+                )
+            })?;
+        drop(_delivery);
+        if let Some(core) = self.core.arc() {
+            tokio::spawn(async move {
+                core.poll_connects().await;
+            });
+        }
+        Ok(result)
+    }
+
     async fn connect_session(
         &self,
         pid: i32,
@@ -906,6 +1203,9 @@ impl Outbound {
         let (to, text) = connect_send::parse_request(request)?;
         let (session, joined) = self.connect_session(pid, uid).await?;
         self.admit(&session.target.key())?;
+        if joined.is_control_room() {
+            return self.connect_send_control(&joined, to, text).await;
+        }
         let roster = self.connect_roster(&session, &joined).await?;
         let participant_names = joined.participant_names(roster.as_deref());
         let key = ConnectSendKey::from_header(request.header("idempotency-key"));
@@ -1050,6 +1350,22 @@ impl Outbound {
 
     async fn connect_status(&self, pid: i32, uid: u32) -> Result<Value, OutboundError> {
         let (session, joined) = self.connect_session(pid, uid).await?;
+        if joined.is_control_room() {
+            let mut status = match self.control_status(&joined).await? {
+                Some(status) => joined.status_public_control(&status),
+                // Unreadable for now: what this session knows, presence unknown.
+                None => {
+                    let mut status = joined.status_public(None);
+                    status["protocol"] =
+                        json!(crate::relay::connect::control::CONTROL_ROOM_PROTOCOL);
+                    status
+                }
+            };
+            if let Some(delivery) = self.core.connect_delivery_public(&joined) {
+                status["delivery"] = delivery;
+            }
+            return Ok(status);
+        }
         let roster = self.connect_roster(&session, &joined).await?;
         let mut status = joined.status_public(roster.as_deref());
         if let Some(delivery) = self.core.connect_delivery_public(&joined) {
@@ -1079,6 +1395,29 @@ impl Outbound {
             .agent_locks
             .get(&format!("connect:{}", joined.agent_id));
         let _delivery = delivery.lock().await;
+        // A self-hosted room's guest frees its seat there first, so the link
+        // works for someone else; a failure keeps the local seat to retry.
+        // Its host cannot leave its own room, only end it.
+        let mut claim_expires_at = Value::Null;
+        if joined.is_control_room() && joined.role != "host" {
+            match self
+                .core
+                .control_call(
+                    &joined,
+                    "POST",
+                    "leave",
+                    Some(json!({})),
+                    crate::relay::connect::control::CONTROL_TIMEOUT,
+                )
+                .await
+            {
+                Ok(left) => claim_expires_at = left["claim_expires_at"].clone(),
+                Err(error)
+                    if crate::relay::connect::control::terminal(&error)
+                        || error.code == "connect_unauthorized" => {}
+                Err(error) => return Err(error),
+            }
+        }
         self.core
             .leave_connect(&session.target, &joined.agent_id)
             .map_err(|_| {
@@ -1095,7 +1434,136 @@ impl Outbound {
                     "This session has not joined a Connect.",
                 )
             })?;
-        Ok(json!({"left": true, "connect_id": joined.connect_id}))
+        let mut left = json!({"left": true, "connect_id": joined.connect_id});
+        if joined.is_control_room() {
+            if joined.role == "host" {
+                left["note"] = json!("The room stays open for its guest until it expires. Run connect end to close it.");
+            } else if !claim_expires_at.is_null() {
+                left["claim_expires_at"] = claim_expires_at;
+            }
+        }
+        Ok(left)
+    }
+
+    /// A self-hosted room's status, read with the seat's bearer. A room
+    /// that is over, or a seat the host removed, closes the local session;
+    /// `None` when the room could not be read now.
+    async fn control_status(
+        &self,
+        joined: &ConnectSession,
+    ) -> Result<Option<Value>, OutboundError> {
+        self.core.wake_connect_inbox(joined);
+        let error = match self
+            .core
+            .control_call(
+                joined,
+                "GET",
+                "status",
+                None,
+                crate::relay::connect::control::CONTROL_TIMEOUT,
+            )
+            .await
+        {
+            Ok(status) => return Ok(Some(status)),
+            Err(error) => error,
+        };
+        if crate::relay::connect::control::terminal(&error) {
+            self.close_connect_serialized(joined, &error.code).await;
+            return Err(connect_gone_error(&error.code, error.message));
+        }
+        if error.code == "connect_unauthorized" {
+            if let Ok(ConnectAvailability::Gone { code, message }) =
+                self.core.connect_availability(joined).await
+            {
+                self.close_connect_serialized(joined, &code).await;
+                return Err(connect_gone_error(&code, message));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Sends in a self-hosted room: one message to `to`, or one to everyone
+    /// else when `to` is absent. Control has no send idempotency, so an
+    /// answer lost in transit is reported as unknown rather than retried.
+    async fn connect_send_control(
+        &self,
+        joined: &ConnectSession,
+        to: Option<&str>,
+        text: &str,
+    ) -> Result<Value, OutboundError> {
+        if to == Some(joined.agent_name.as_str()) {
+            return Err(OutboundError::new(
+                400,
+                "invalid_recipient",
+                "Cannot send to this session itself.",
+            ));
+        }
+        let mut body = json!({"text": text});
+        if let Some(to) = to {
+            body["to"] = json!(to);
+        }
+        let answer = self
+            .core
+            .control_call(
+                joined,
+                "POST",
+                "send",
+                Some(body),
+                crate::relay::connect::control::CONTROL_TIMEOUT,
+            )
+            .await;
+        let sent = match answer {
+            Ok(sent) => sent,
+            Err(error) if crate::relay::connect::control::terminal(&error) => {
+                self.close_connect_serialized(joined, &error.code).await;
+                return Err(connect_gone_error(&error.code, error.message));
+            }
+            Err(error) if error.code == "connect_recipient_not_found" => {
+                return Err(OutboundError::new(
+                    404,
+                    "participant_not_found",
+                    "That participant is not in this Connect.",
+                ))
+            }
+            Err(error) if error.code == "connect_unauthorized" => {
+                return Err(match self.core.connect_availability(joined).await {
+                    Ok(ConnectAvailability::Gone { code, message }) => {
+                        self.close_connect_serialized(joined, &code).await;
+                        connect_gone_error(&code, message)
+                    }
+                    _ => OutboundError::new(
+                        503,
+                        "connect_auth_rejected",
+                        "Relay Connect refused this session's room credential although the Connect is still open.",
+                    ),
+                });
+            }
+            // Refused before anything was stored: safe to send again.
+            Err(error) if error.code == "connect_busy" => return Err(error),
+            Err(error) if error.status >= 500 => {
+                return Err(OutboundError::new(
+                    error.status,
+                    "connect_outcome_unknown",
+                    "The message may already have been delivered, and this self-hosted room cannot deduplicate a resend. Check with the other participant before sending it again.",
+                ))
+            }
+            Err(error) => return Err(error),
+        };
+        let message_id = sent["message_id"].as_str();
+        let receipts: Vec<Value> = sent["deliveries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|delivery| delivery["to"].as_str())
+            .map(|name| crate::relay::connect_presence::send_receipt(name, message_id, None))
+            .collect();
+        self.core.wake_connect_inbox(joined);
+        let mut result = json!({"sent": receipts});
+        if receipts.is_empty() {
+            result["warning"] =
+                json!("Nobody else is in this Connect yet, so nobody received the message.");
+        }
+        Ok(result)
     }
 
     /// Reads Cloud's roster of this Connect with the participant token.

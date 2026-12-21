@@ -124,8 +124,18 @@ fn scrub_text_with(
                 || crate::relay::harness::diagnostics::credential_in_word(
                     &lower,
                     &[
-                        "rk_", "at_", "ar_", "sk_", "sh_wk_", "sh_at_", "sh_lt_", "rg_", "rgn_",
+                        "rk_",
+                        "at_",
+                        "ar_",
+                        "sk_",
+                        "sh_wk_",
+                        "sh_at_",
+                        "sh_lt_",
+                        "rg_",
+                        "rgn_",
                         "eyj",
+                        "rc_seat_",
+                        "rc_claim_",
                     ],
                 );
             *bearer = lower.trim() == "bearer";
@@ -158,6 +168,9 @@ fn scrub(value: &Value, secret: &str, depth: usize) -> Value {
                         "api_key",
                         "apikey",
                         "key_hash",
+                        // A Relay Connect join or create key recovers its
+                        // room bearer when replayed.
+                        "idempotency",
                     ]
                     .iter()
                     .any(|word| lower.contains(word))
@@ -180,6 +193,9 @@ fn scrub(value: &Value, secret: &str, depth: usize) -> Value {
                                 // sign-in names: it is what lets that session
                                 // approve the code, so it is not kept in full.
                                 | "web_session_id"
+                                // A self-hosted Connect guest's claim link
+                                // carries its claim secret.
+                                | "keep_link"
                         );
                     (
                         key.clone(),
@@ -417,6 +433,28 @@ mod tests {
     }
     /// A gate-only desktop's relay-node credential is scrubbed wherever a
     /// service echoes it, as relaygate's `rg_` tokens are.
+    #[test]
+    fn self_hosted_connect_secrets_never_reach_the_request_log() {
+        let logged = body(
+            &json!({"idempotency_key": "probe-v1-key", "agent_name": "guest",
+                "token": "rc_seat_field", "claim_secret": "rc_claim_field",
+                "keep_link": "https://relay.example/#/connect/x/keep/rc_claim_link",
+                "error": "seat rc_seat_echoed (rc_claim_echoed) refused"}),
+            "",
+        );
+        for secret in [
+            "probe-v1-key",
+            "rc_seat_field",
+            "rc_claim_field",
+            "rc_claim_link",
+            "rc_seat_echoed",
+            "rc_claim_echoed",
+        ] {
+            assert!(!logged.contains(secret), "{logged}");
+        }
+        assert!(logged.contains("guest"), "{logged}");
+    }
+
     #[test]
     fn a_relay_node_credential_is_redacted_like_a_gate_token() {
         let text = scrub_text(

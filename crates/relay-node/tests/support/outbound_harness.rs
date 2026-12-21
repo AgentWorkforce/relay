@@ -3,6 +3,9 @@ use agent_relay_node::relay::connect::{
     ConnectAvailability, ConnectHost, ConnectJoinClient, JoinResponse, JoinedParticipant,
     Participant,
 };
+use agent_relay_node::relay::connect::control::{
+    control_error, ControlInvitation, ControlRequest,
+};
 use agent_relay_node::relay::connect_presence::RosterEntry;
 use agent_relay_node::relay::daemon::{self, BoundSocket, Config, Core, Plugins};
 use agent_relay_node::relay::delivery::DeliveryTiming;
@@ -99,6 +102,31 @@ struct FakeJoin {
     calls: Mutex<Vec<JoinCall>>,
     /// Cloud's current expiry for the Connect, as its roster reports it.
     expiry: Mutex<Result<Option<String>, OutboundError>>,
+    /// A self-hosted Control room (`control-room-v1`), when enabled.
+    control: Mutex<FakeControl>,
+}
+
+/// The id of the fake self-hosted room.
+const ROOM: &str = "4b1e9c6a-5f0d-4c1e-9a7b-2d3c4e5f6a7b";
+
+/// One recorded room call: method, URL, bearer and body.
+type ControlCall = (String, String, Option<String>, Option<Value>);
+
+/// A self-hosted Control room in memory: its invitation advertises
+/// `control-room-v1`, and its HTTP API answers by route.
+#[derive(Default)]
+struct FakeControl {
+    enabled: bool,
+    /// The room is over: (status, code) for the invitation and every call.
+    gone: Option<(u16, &'static str)>,
+    /// Refusals the next joins answer with, in order.
+    join_errors: std::collections::VecDeque<OutboundError>,
+    /// Refusal of every inbox read.
+    inbox_error: Option<OutboundError>,
+    /// Pending deliveries: (delivery id, message id, sender, text).
+    inbox: Vec<(String, String, String, String)>,
+    acknowledged: Vec<String>,
+    calls: Vec<ControlCall>,
 }
 
 /// One participant of Cloud's roster.
@@ -126,7 +154,22 @@ impl FakeJoin {
             read_sites: Mutex::default(),
             calls: Mutex::default(),
             expiry: Mutex::new(Ok(None)),
+            control: Mutex::default(),
         }
+    }
+
+    fn room(&self) -> std::sync::MutexGuard<'_, FakeControl> {
+        self.control.lock().unwrap()
+    }
+
+    /// The room calls whose URL ends with `/operation`.
+    fn control_calls(&self, operation: &str) -> Vec<ControlCall> {
+        self.room()
+            .calls
+            .iter()
+            .filter(|call| call.1.ends_with(&format!("/{operation}")))
+            .cloned()
+            .collect()
     }
 
     fn set_expiry(&self, expiry: Result<Option<String>, OutboundError>) {
@@ -171,7 +214,117 @@ impl FakeJoin {
     }
 }
 
+impl FakeControl {
+    fn answer(&mut self, request: &ControlRequest) -> Result<Value, OutboundError> {
+        let bearer = request.bearer.as_ref().map(|token| token.expose().to_string());
+        self.calls.push((
+            request.method.into(),
+            request.url.clone(),
+            bearer.clone(),
+            request.body.clone(),
+        ));
+        if let Some((status, code)) = self.gone {
+            return Err(control_error(status, &json!({"error": code})));
+        }
+        let operation = request.url.rsplit('/').next().unwrap_or_default();
+        let body = request.body.clone().unwrap_or(Value::Null);
+        if operation == "join" {
+            assert!(bearer.is_none(), "a public join carries no credential");
+            if let Some(error) = self.join_errors.pop_front() {
+                return Err(error);
+            }
+            let key = body["idempotency_key"].as_str().unwrap_or_default();
+            assert!(
+                key.len() >= 32
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                "Control requires a 32+ character base64url key: {key}"
+            );
+            return Ok(json!({
+                "connect_id": ROOM, "role": "guest",
+                "agent_name": body["agent_name"].as_str().unwrap_or("guest"),
+                "token": "rc_seat_guest", "claim_secret": "rc_claim_guest",
+                "claim_expires_at": "2099-11-01T00:00:00.000Z",
+                "expires_at": "2099-10-01T12:00:00.000Z", "saved_by_default": true,
+                "replay": false, "poll_required": true,
+                "keep_link": format!("https://agentrelay.com/#/connect/{ROOM}/keep/rc_claim_guest"),
+            }));
+        }
+        let Some(bearer) = bearer else {
+            return Err(control_error(401, &json!({"error": "unauthorized"})));
+        };
+        let role = if bearer.starts_with("rc_seat_host") {
+            "host"
+        } else if bearer == "rc_seat_guest" {
+            "guest"
+        } else {
+            return Err(control_error(403, &json!({"error": "connect_unauthorized"})));
+        };
+        match operation {
+            "status" => Ok(json!({
+                "connect_id": ROOM, "state": "active", "task": "Review the release",
+                "expires_at": "2099-10-01T12:00:00.000Z", "role": role, "saved": true,
+                "participants": [
+                    {"name": "host", "role": "host", "side": "host", "joined_at": "2099-01-01T00:00:00.000Z"},
+                    {"name": "guest", "role": "guest", "side": "guest", "joined_at": "2099-01-01T00:00:00.000Z"}
+                ]
+            })),
+            "inbox" => {
+                if let Some(error) = &self.inbox_error {
+                    return Err(error.clone());
+                }
+                let acknowledged: Vec<String> = body["acknowledge"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|id| id.as_str().map(str::to_string))
+                    .collect();
+                self.inbox.retain(|item| !acknowledged.contains(&item.0));
+                self.acknowledged.extend(acknowledged);
+                Ok(json!({"messages": self.inbox.iter().map(|(delivery, message, sender, text)| json!({
+                    "delivery_id": delivery, "message_id": message, "seq": 1, "text": text,
+                    "sender": sender, "created_at": "2099-01-01T00:00:00.000Z"
+                })).collect::<Vec<_>>()}))
+            }
+            "send" => Ok(json!({
+                "message_id": "m-sent", "seq": 7, "sent_at": "2099-01-01T00:00:00.000Z",
+                "deliveries": [{"delivery_id": "d-sent", "to": body["to"].as_str().unwrap_or("host")}]
+            })),
+            "leave" => Ok(json!({"connect_id": ROOM, "left": true, "replay": false,
+                "claim_expires_at": "2099-11-01T00:00:00.000Z"})),
+            _ => panic!("unexpected room call {operation}"),
+        }
+    }
+}
+
 impl ConnectJoinClient for FakeJoin {
+    fn invitation(
+        &self,
+        _site: &str,
+        connect_id: &str,
+    ) -> Option<Result<ControlInvitation, OutboundError>> {
+        let control = self.room();
+        if !control.enabled || connect_id != ROOM {
+            return None;
+        }
+        if let Some((status, code)) = control.gone {
+            return Some(Err(control_error(status, &json!({"error": code}))));
+        }
+        Some(Ok(ControlInvitation {
+            join_url: format!("https://api.agentrelay.com/cloud/connect/{ROOM}/join"),
+            api_origin: "https://api.agentrelay.com".into(),
+            task: "Review the release".into(),
+            expires_at: "2099-10-01T12:00:00.000Z".into(),
+            host_name: Some("Alice".into()),
+            saved_by_default: true,
+        }))
+    }
+
+    fn control(&self, request: ControlRequest) -> Result<Value, OutboundError> {
+        self.room().answer(&request)
+    }
+
     fn join(
         &self,
         link: &str,
