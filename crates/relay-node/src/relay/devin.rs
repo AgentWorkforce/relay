@@ -1019,6 +1019,17 @@ impl DevinSettings {
             ));
             return false;
         };
+        // Another build's question hook (another Agent Relay on this
+        // computer) is replaced, so one question hook runs.
+        groups.retain(|group| {
+            group["matcher"] != QUESTION_MATCHER
+                || !group["hooks"].as_array().is_some_and(|hooks| {
+                    !hooks.is_empty()
+                        && hooks
+                            .iter()
+                            .all(|hook| hook["command"].as_str().is_some_and(|c| self.is_ours(c)))
+                })
+        });
         groups.push(self.question_entry());
         true
     }
@@ -1774,6 +1785,21 @@ mod tests {
             read(),
             serde_json::json!({"devin": {"org_id": "org-1"},
                 "hooks": {QUESTION_EVENT: [settings.question_entry()]}})
+        );
+        // Another build's question hook is replaced, not joined.
+        let other = DevinSettings::new(
+            &config,
+            DevinSettings::command_for(Path::new("/opt/other/agent-relay-probe")),
+        );
+        other.reclaim();
+        assert_eq!(
+            read()["hooks"][QUESTION_EVENT],
+            serde_json::json!([other.question_entry()])
+        );
+        settings.reclaim();
+        assert_eq!(
+            read()["hooks"][QUESTION_EVENT],
+            serde_json::json!([settings.question_entry()])
         );
         // Where Devin never ran, nothing is written.
         let elsewhere = tempfile::tempdir().unwrap();
