@@ -566,6 +566,16 @@ pub trait Injector: Send + Sync + 'static {
         crate::relay::opencode_existing::ReplyOutcome::Unavailable
     }
 
+    /// Dismisses a managed OpenCode session's pending question once,
+    /// through its own server (`opencode_existing::reject_question`).
+    fn opencode_reject(
+        &self,
+        _registration: &Registration,
+        _request_id: &str,
+    ) -> crate::relay::opencode_existing::ReplyOutcome {
+        crate::relay::opencode_existing::ReplyOutcome::Unavailable
+    }
+
     /// The last `max` bytes of a terminal Claude Code session's transcript,
     /// for the inbox check (`claude::inbox`). `None` for any other session,
     /// or a transcript that is missing or unreadable.

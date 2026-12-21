@@ -9,7 +9,7 @@ const id = '12345678-1234-4234-8234-123456789abc';
 const hash = text => createHash('sha256').update(text).digest('hex');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-async function fixture(t, { autoJoin = false, harness = 'pi', questionLimitMs } = {}) {
+async function fixture(t, { autoJoin = false, harness = 'pi', questionLimitMs, loaded = [] } = {}) {
   const root = fs.mkdtempSync(join(tmpdir(), 'relay-pi-test-'));
   const runtime = join(root, 'runtime');
   const source = fs.readFileSync(new URL('./agent-relay.mjs', import.meta.url), 'utf8')
@@ -30,9 +30,11 @@ async function fixture(t, { autoJoin = false, harness = 'pi', questionLimitMs } 
     sessionManager: { getSessionFile: () => join(root, 'session.jsonl'),
       getSessionId: () => sessionId, getBranch: () => branch } };
   let title = 'Old title';
+  const registered = [];
   const pi = { getSessionName: () => title, setSessionName: value => { title = value; }, on: (name, fn) => handlers.set(name, fn), sendUserMessage: (text, options) => {
     sent.push({ text, options }); idle = false;
-  } };
+  }, getAllTools: () => [...loaded, ...registered.map(tool => tool.name)].map(name => ({ name })),
+  registerTool: tool => registered.push(tool) };
   (await import(path)).default(pi);
   t.after(() => { handlers.get('session_shutdown')(); fs.rmSync(root, { recursive: true, force: true }); });
   handlers.get('session_start')({}, ctx);
@@ -43,7 +45,7 @@ async function fixture(t, { autoJoin = false, harness = 'pi', questionLimitMs } 
     fs.writeFileSync(path, JSON.stringify({ version, sessionId: id, messageId, sequence,
       text, state: 'pending' }), { mode: 0o600 });
   }
-  return { root, dir, file, ctx, branch, sent, handlers, enqueue, pi, runtime, notices,
+  return { root, dir, file, ctx, branch, sent, handlers, enqueue, pi, runtime, notices, registered,
     switchTo: value => { sessionId = value; },
     setIdle: value => { idle = value; }, record: () => JSON.parse(fs.readFileSync(file)) };
 }
@@ -415,4 +417,63 @@ test('a second ask on the same core is written, not refused, even when its answe
     { block: true, reason: 'Sent to @triage as q1.' });
   assert.equal(first.length, 2);
   assert.equal(second.length, before, 'the next core is not asked');
+});
+
+test('every captured Pi question tool and omp\'s ask is handed over from either harness', async t => {
+  for (const harness of ['pi', 'omp']) {
+    for (const name of ['pi-1.2.0-tool-call-question.json', 'pi-1.2.0-tool-call-ask-user-question-rpiv.json',
+      'pi-1.2.0-tool-call-ask-user.json', 'omp-18.12.6-tool-call-ask.json']) {
+      const f = await fixture(t, { harness });
+      const seen = await core(t, f.root, 'relay-socket', escalated);
+      const event = questionEvent(name);
+      assert.deepEqual(await f.handlers.get('tool_call')(event, f.ctx),
+        { block: true, reason: 'Sent to @triage as q1.' }, `${harness} ${name}`);
+      assert.equal(seen.length, 1);
+      assert.equal(seen[0].tool_name, event.toolName);
+      assert.deepEqual(seen[0].tool_input, event.input);
+    }
+  }
+});
+
+test('a profile build is asked after Agent Relay and Agent Relay Dev, in name order', async t => {
+  const f = await fixture(t);
+  const order = [];
+  const passOn = name => res => { order.push(name); unknownSession(res); };
+  await core(t, f.root, 'relay-socket.zeta', res => { order.push('zeta'); escalated(res); });
+  await core(t, f.root, 'relay-socket.alpha', passOn('alpha'));
+  await core(t, f.root, 'relay-socket.dev', passOn('dev'));
+  await core(t, f.root, 'relay-socket', passOn('production'));
+  // Not a pointer: never read.
+  fs.writeFileSync(join(f.root, 'relay-socket.Bad Name'), '/nowhere.sock\n');
+  assert.deepEqual(await f.handlers.get('tool_call')(questionEvent('pi-1.2.0-tool-call-question.json'), f.ctx),
+    { block: true, reason: 'Sent to @triage as q1.' });
+  assert.deepEqual(order, ['production', 'dev', 'alpha', 'zeta']);
+});
+
+test('Pi with no question extension gets an ask tool of its own; omp and a Pi with one do not', async t => {
+  const bare = await fixture(t);
+  assert.deepEqual(bare.registered.map(tool => tool.name), ['ask_user_question']);
+  // Started again (a reload or a switch), it is not offered twice.
+  bare.handlers.get('session_start')({}, bare.ctx);
+  assert.equal(bare.registered.length, 1);
+  for (const loaded of [['question'], ['ask_user'], ['ask_user_question']]) {
+    assert.deepEqual((await fixture(t, { loaded })).registered, [], loaded[0]);
+  }
+  assert.deepEqual((await fixture(t, { harness: 'omp' })).registered, []);
+  // Its calls are handed over like any other's...
+  const seen = await core(t, bare.root, 'relay-socket', escalated);
+  const input = { questions: [{ question: 'Which?', header: 'Pick', options: [{ label: 'A' }, { label: 'B' }] }] };
+  assert.deepEqual(await bare.handlers.get('tool_call')({ type: 'tool_call', toolName: 'ask_user_question',
+    toolCallId: 'c1', input }, bare.ctx), { block: true, reason: 'Sent to @triage as q1.' });
+  assert.equal(seen[0].tool_name, 'ask_user_question');
+  // ...and with no core to take one, it asks in Pi's own dialogs.
+  const tool = bare.registered[0];
+  const asked = [];
+  const ui = { select: async (title, options) => { asked.push([title, options]); return 'B'; },
+    input: async title => { asked.push([title]); return 'typed'; } };
+  const answered = await tool.execute('c2', input, undefined, undefined, { hasUI: true, ui });
+  assert.equal(answered.content[0].text, 'Which? B');
+  assert.deepEqual(asked, [['Which?', ['A', 'B', 'Type something']]]);
+  const headless = await tool.execute('c3', input, undefined, undefined, { hasUI: false });
+  assert.match(headless.content[0].text, /No one can be asked here/);
 });

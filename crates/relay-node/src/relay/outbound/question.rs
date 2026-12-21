@@ -27,7 +27,13 @@ impl Outbound {
     ) -> Result<Value, OutboundError> {
         let arrived = std::time::Instant::now();
         let fields = payload(request, Purpose::Json)?;
-        let session = self.identify(pid, uid).await?;
+        let session = match self.identify(pid, uid).await {
+            Ok(session) => session,
+            Err(error) => match self.opencode_plugin_caller(pid, uid, &fields).await {
+                Some(session) => session,
+                None => return Err(error),
+            },
+        };
         self.admit(&session.target.key())?;
         let cwd = fields["cwd"]
             .as_str()
@@ -87,6 +93,33 @@ impl Outbound {
     }
 }
 
+impl Outbound {
+    /// Agent Relay's OpenCode plugin asks from inside the OpenCode process
+    /// itself, which may hold several sessions, so its own pid names none
+    /// of them alone. The session the request names is taken only when the
+    /// caller is that OpenCode process (never a shell or tool under it) and
+    /// its plugin record holds that session: a child process cannot speak
+    /// as its OpenCode, and the plugin speaks only for its own sessions.
+    async fn opencode_plugin_caller(
+        &self,
+        pid: i32,
+        uid: u32,
+        fields: &Map<String, Value>,
+    ) -> Option<crate::relay::sessions::DiscoveredSession> {
+        if uid != self.uid
+            || fields.get("tool_name").and_then(Value::as_str) != Some(OPENCODE_QUESTION_TOOL)
+        {
+            return None;
+        }
+        let session = fields.get("session_id")?.as_str()?.to_string();
+        let sessions = self.core.plugins.sessions.clone();
+        tokio::task::spawn_blocking(move || sessions.opencode_plugin_caller(pid, &session))
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
 /// The least time a send is given; less is not tried.
 const MIN_SEND: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -126,16 +159,33 @@ fn route_questions(fields: &Map<String, Value>, kind: SessionKind) -> Vec<text::
     }
     match kind {
         SessionKind::Pi | SessionKind::Omp => text::pi_questions(&fields["tool_input"]),
+        SessionKind::OpenCodeOpen => {
+            text::opencode_questions(&fields["tool_input"]).unwrap_or_default()
+        }
         _ => text::hook_questions(&fields["tool_input"]),
     }
 }
+
+/// OpenCode's ask-the-user tool, as its plugin hook `tool.execute.before`
+/// names it (OpenCode 1.18).
+const OPENCODE_QUESTION_TOOL: &str = "question";
+
+/// The ask-the-user tools Agent Relay's Pi and omp extension hands over:
+/// omp's built-in `ask`; Pi has none, so the tools of the question
+/// extensions people install (`@juicesharp/rpiv-ask-user-question`'s
+/// `ask_user_question`, `pi-ask-user`'s `ask_user`), the `question` tool of
+/// Pi's own example, and the extension's own `ask_user_question` where no
+/// other is loaded. omp loads Pi extensions too, so either takes any.
+pub(crate) const PI_QUESTION_TOOLS: [&str; 4] =
+    ["ask", "ask_user_question", "ask_user", "question"];
 
 /// Grok's ask-the-user tool, as its hooks name it (Grok 1.0.77).
 const GROK_QUESTION_TOOL: &str = "ask_user_question";
 
 /// The registration of the session that sent `fields`: it must be its
 /// harness's own ask-the-user tool (Claude Code's `AskUserQuestion`,
-/// Devin's and Grok's `ask_user_question`), from the caller's own session.
+/// Devin's and Grok's `ask_user_question`, OpenCode's `question`, one of
+/// `PI_QUESTION_TOOLS` for Pi and omp), from the caller's own session.
 fn question_registration(
     fields: &Map<String, Value>,
     target: &crate::relay::store::Target,
@@ -151,17 +201,25 @@ fn question_registration(
         // matches `AskUserQuestion` to its own `ask_user_question`, which
         // is the name it gives the hook.
         SessionKind::Grok | SessionKind::GrokOpen => GROK_QUESTION_TOOL,
-        // omp's built-in ask; Pi has none, and its shipped example's is
-        // `question`. Agent Relay's extension hands either over.
-        SessionKind::Pi => "question",
-        SessionKind::Omp => "ask",
+        SessionKind::OpenCodeOpen => OPENCODE_QUESTION_TOOL,
         _ => "AskUserQuestion",
     };
-    if fields.get("tool_name").and_then(Value::as_str) != Some(tool) {
+    let named = fields.get("tool_name").and_then(Value::as_str);
+    let own = match target.kind {
+        SessionKind::Pi | SessionKind::Omp => {
+            named.is_some_and(|named| PI_QUESTION_TOOLS.contains(&named))
+        }
+        _ => named == Some(tool),
+    };
+    if !own {
+        let expected = match target.kind {
+            SessionKind::Pi | SessionKind::Omp => PI_QUESTION_TOOLS.join(", "),
+            _ => tool.to_string(),
+        };
         return Err(OutboundError::new(
             400,
             "question_invalid",
-            format!("tool_name must be {tool}"),
+            format!("tool_name must be {expected}"),
         ));
     }
     let unknown = || {
@@ -180,6 +238,7 @@ fn question_registration(
             | SessionKind::GrokOpen
             | SessionKind::Pi
             | SessionKind::Omp
+            | SessionKind::OpenCodeOpen
     );
     let same = fields
         .get("session_id")
@@ -358,11 +417,15 @@ mod tests {
         };
         let session = "12345678-1234-4234-8234-123456789abc";
         for (kind, name, other) in [
-            (SessionKind::Pi, "pi-1.2.0-tool-call-question.json", "ask"),
+            (
+                SessionKind::Pi,
+                "pi-1.2.0-tool-call-question.json",
+                "AskUserQuestion",
+            ),
             (
                 SessionKind::Omp,
                 "omp-18.12.6-tool-call-ask.json",
-                "question",
+                "ask_question",
             ),
         ] {
             let event = read(name)["event"].clone();
@@ -456,6 +519,133 @@ mod tests {
             None
         );
         assert_eq!(send_limit(&fields(Some(500)), Duration::ZERO), None);
+    }
+
+    fn fixture(name: &str) -> Value {
+        serde_json::from_str(
+            &std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("src/relay/fixtures/questions")
+                    .join(name),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// Every Pi and omp question tool, as the real CLI hands it to an
+    /// extension's `tool_call` handler (captured from Pi 1.2.0 and omp
+    /// 18.12.6), is read with its options, choice mode and own-words answer
+    /// kept, from either harness's session.
+    #[test]
+    fn every_captured_pi_and_omp_question_tool_is_read() {
+        let session = "12345678-1234-4234-8234-123456789abc";
+        for (name, multi, labels) in [
+            (
+                "pi-1.2.0-tool-call-question.json",
+                false,
+                ["Vitest", "Jest"],
+            ),
+            (
+                "pi-1.2.0-tool-call-ask-user-question-rpiv.json",
+                false,
+                ["Vitest", "Jest"],
+            ),
+            (
+                "pi-1.2.0-tool-call-ask-user.json",
+                false,
+                ["Vitest", "Jest"],
+            ),
+            ("omp-18.12.6-tool-call-ask.json", false, ["Vitest", "Jest"]),
+        ] {
+            let event = fixture(name)["event"].clone();
+            assert_eq!(event["type"], "tool_call", "{name}");
+            let fields = json!({"session_id": session, "tool_name": event["toolName"],
+                "tool_input": event["input"]})
+            .as_object()
+            .unwrap()
+            .clone();
+            for kind in [SessionKind::Pi, SessionKind::Omp] {
+                let target = Target::new(kind, session);
+                let found = |target: &Target| {
+                    Some(crate::relay::question::tests::registration(
+                        "asker",
+                        target.clone(),
+                        "https://cast.test",
+                    ))
+                };
+                assert!(
+                    question_registration(&fields, &target, found).is_ok(),
+                    "{name}"
+                );
+                let questions = route_questions(&fields, kind);
+                assert_eq!(questions.len(), 1, "{name}");
+                assert_eq!(questions[0].text, "Which test framework should we use?");
+                let read: Vec<&str> = questions[0]
+                    .options
+                    .iter()
+                    .map(|o| o.label.as_str())
+                    .collect();
+                assert_eq!(read, labels, "{name}");
+                assert_eq!(questions[0].multi, multi, "{name}");
+                assert!(questions[0].free, "{name}");
+            }
+        }
+        // pi-ask-user's own switches.
+        let fields = |input: Value| json!({"tool_input": input}).as_object().unwrap().clone();
+        let strict = fields(json!({"question": "Which?", "allowMultiple": true,
+            "allowFreeform": false, "options": [{"title": "A"}, {"title": "B"}]}));
+        let read = route_questions(&strict, SessionKind::Pi);
+        assert!(read[0].multi && !read[0].free);
+        assert_eq!(read[0].options[1].label, "B");
+    }
+
+    /// OpenCode's question tool, as a real OpenCode 1.18.31 hands it to a
+    /// plugin's `tool.execute.before` hook, from an OpenCode session in a
+    /// terminal: read as its server's questions are; another tool name, or
+    /// another session's id, is refused.
+    #[test]
+    fn opencode_in_a_terminal_asks_with_its_own_question_tool() {
+        let captured = fixture("opencode-1.18.31-tool-execute-before-question.json");
+        let session = captured["input"]["sessionID"].as_str().unwrap();
+        let fields = json!({"hook_event_name": "PreToolUse", "session_id": session,
+            "tool_name": captured["input"]["tool"], "tool_input": captured["output"]["args"],
+            "cwd": "/work"})
+        .as_object()
+        .unwrap()
+        .clone();
+        let target = Target::new(SessionKind::OpenCodeOpen, session);
+        let found = |target: &Target| {
+            Some(crate::relay::question::tests::registration(
+                "asker",
+                target.clone(),
+                "https://cast.test",
+            ))
+        };
+        assert!(question_registration(&fields, &target, found).is_ok());
+        let questions = route_questions(&fields, SessionKind::OpenCodeOpen);
+        assert_eq!(questions.len(), 1);
+        assert_eq!(questions[0].header, "Framework");
+        assert_eq!(questions[0].options.len(), 2);
+        assert!(questions[0].free && !questions[0].multi);
+        let mut claude_tool = fields.clone();
+        claude_tool.insert("tool_name".into(), json!("AskUserQuestion"));
+        assert_eq!(
+            question_registration(&claude_tool, &target, found)
+                .unwrap_err()
+                .status,
+            400
+        );
+        let other = Target::new(SessionKind::OpenCodeOpen, "ses_someoneelse1");
+        assert_eq!(
+            question_registration(&fields, &other, found)
+                .unwrap_err()
+                .status,
+            404
+        );
+        // A spawned or managed OpenCode is read from its server, not here.
+        let managed = Target::new(SessionKind::OpenCode, session);
+        assert!(question_registration(&fields, &managed, found).is_err());
     }
 
     #[test]

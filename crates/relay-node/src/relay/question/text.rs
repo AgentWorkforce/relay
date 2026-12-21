@@ -64,9 +64,13 @@ pub fn hook_questions(input: &Value) -> Vec<Question> {
 }
 
 /// The questions Pi's and omp's extension hands over: omp's `ask`
-/// (`{questions: [{id, question, header?, options, multi?}]}`) or the
-/// `question` tool of Pi's example extension, which asks one at the top
-/// level (`{question, options}`). Read as strictly as `hook_questions`.
+/// (`{questions: [{id, question, header?, options, multi?}]}`),
+/// `@juicesharp/rpiv-ask-user-question`'s `ask_user_question` (Claude's
+/// shape), `pi-ask-user`'s `ask_user` (one question at the top level or
+/// several in `questions`, options `{title, description}`, `allowMultiple`,
+/// `allowFreeform`), or the `question` tool of Pi's example extension, which
+/// asks one at the top level (`{question, options}`). Read as strictly as
+/// `hook_questions`.
 pub fn pi_questions(input: &Value) -> Vec<Question> {
     match input["questions"].as_array() {
         Some(asked) => read_questions(asked, true),
@@ -87,9 +91,11 @@ fn read_questions(asked: &[Value], omp: bool) -> Vec<Question> {
             && question.get("options").is_none_or(|options| {
                 options.as_array().is_some_and(|options| {
                     options.len() <= MAX_OPTIONS
-                        && options
-                            .iter()
-                            .all(|option| option.is_string() || option["label"].is_string())
+                        && options.iter().all(|option| {
+                            option.is_string()
+                                || option["label"].is_string()
+                                || (omp && option["title"].is_string())
+                        })
                 })
             })
     });
@@ -114,7 +120,10 @@ fn read_questions(asked: &[Value], omp: bool) -> Vec<Question> {
                         description: String::new(),
                     },
                     None => Choice {
-                        label: string(&option["label"]),
+                        label: match option["label"].as_str() {
+                            Some(_) => string(&option["label"]),
+                            None => string(&option["title"]),
+                        },
                         description: string(&option["description"]),
                     },
                 })
@@ -122,8 +131,11 @@ fn read_questions(asked: &[Value], omp: bool) -> Vec<Question> {
                 .collect(),
             multi: question["multiSelect"] == true
                 || question["multi_select"] == true
-                || (omp && question["multi"] == true),
-            free: true,
+                || (omp && (question["multi"] == true || question["allowMultiple"] == true)),
+            // `pi-ask-user` may turn its own-words answer off; an open
+            // question always takes one.
+            free: !(omp && question["allowFreeform"] == false)
+                || question["options"].as_array().is_none_or(Vec::is_empty),
         })
         .collect()
 }

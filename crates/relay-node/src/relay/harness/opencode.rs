@@ -21,7 +21,8 @@
 //! unfinished.
 //!
 //! Nobody answers a spawned agent's prompts, so its session's permission
-//! rules never ask (`permission_rules`). OpenCode loads the person's own
+//! rules never ask (`permission_rules`); its questions go to the question
+//! inbox instead, or are dismissed. OpenCode loads the person's own
 //! configuration, MCP servers included, as Codex and Claude do.
 
 mod detect;
@@ -101,7 +102,10 @@ const CONFINED: [&str; 7] = [
 /// the person's configuration, so these decide. None asks: with full access
 /// everything is allowed; without, what `CONFINED` names is and the rest is
 /// refused, environment files included as OpenCode's own defaults guard
-/// them. Its question tool waits for the person, so it is never offered.
+/// them. Its question tool is allowed: Agent Relay reads each question from
+/// the server and hands it to the question inbox, whose answer is the
+/// tool's result, and dismisses one it cannot hand over, so a question
+/// never waits on a dialog nobody watches (`question::poll_opencode_questions`).
 pub fn permission_rules(full_access: bool) -> Value {
     let rule = |permission: &str, pattern: &str, action: &str| json!({"permission": permission, "pattern": pattern, "action": action});
     let mut rules = if full_access {
@@ -120,7 +124,7 @@ pub fn permission_rules(full_access: bool) -> Value {
         ]);
         rules
     };
-    rules.push(rule("question", "*", "deny"));
+    rules.push(rule("question", "*", "allow"));
     Value::Array(rules)
 }
 

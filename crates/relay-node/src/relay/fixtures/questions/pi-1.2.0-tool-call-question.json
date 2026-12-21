@@ -1,15 +1,32 @@
 {
-  "_source": "Pi 1.2.0 (@earendil-works/pi-coding-agent): the tool_call event {type, toolName, toolCallId, input} and the {block, reason} return, reason reaching the model as the tool's error (docs/extensions.md, the installed package's own docs, and its _beforeToolCall). Pi has no built-in ask tool; this is the `question` tool of Pi's shipped example extension, examples/extensions/question.ts: {question, options: [{label, description?}]}. Values are synthetic.",
+  "_source": "Captured 2026-12-21 from a real Pi 1.2.0 (@earendil-works/pi-coding-agent, pi -p, isolated PI_CODING_AGENT_DIR) running Pi's own example extension examples/extensions/question.ts (Pi has no built-in ask tool): the tool_call event an extension's pi.on('tool_call') handler is given. A tool_call handler's {block: true, reason} refused the tool, and the reason reached the model as the tool's error (the model went on). The tool's arguments are what a deterministic loopback model (the only stand-in) gave; the event envelope and the tool's own schema are the CLI's.",
   "event": {
     "type": "tool_call",
     "toolName": "question",
-    "toolCallId": "call_question_1",
+    "toolCallId": "call_1797881557183",
     "input": {
-      "question": "Which test runner should I set up?",
+      "question": "Which test framework should we use?",
       "options": [
-        {"label": "Vitest", "description": "Fast"},
-        {"label": "Jest"}
+        {
+          "label": "Vitest",
+          "description": "Fast, ESM native"
+        },
+        {
+          "label": "Jest",
+          "description": "Mature"
+        }
       ]
     }
-  }
+  },
+  "tools_loaded": [
+    "read",
+    "bash",
+    "powershell",
+    "edit",
+    "write",
+    "grep",
+    "find",
+    "ls",
+    "question"
+  ]
 }

@@ -1,23 +1,50 @@
 {
-  "_source": "Oh My Pi (can1357/oh-my-pi) tag v18.12.6: the tool_call event {type, toolName, toolCallId, input} (packages/coding-agent/src/extensibility/extensions/types.ts:1331-1339) for the built-in ask tool, whose arguments are {questions: [{id, question, header?, options: [{label, description?, preview?}], multi?, recommended?}]} (packages/coding-agent/src/tools/ask.ts:60-83). A handler returns {block, reason}, the reason going to the model as the tool's error (shared-events.ts:331-335); one past extensionHandlers.toolCallTimeoutMs (30 s by default) blocks the tool. Values are synthetic.",
+  "_source": "Captured 2026-12-21 from a real Oh My Pi 18.12.6 TUI (in a pseudo-terminal, isolated HOME, OMP_SKIP_SETUP=1): its built-in ask tool, offered only with a UI. A tool_call handler's {block: true, reason} refused the tool, and the reason reached the model as the tool's error (the model went on). The tool's arguments are what a deterministic loopback model (the only stand-in) gave; the event envelope and the tool's own schema are the CLI's.",
   "event": {
     "type": "tool_call",
     "toolName": "ask",
-    "toolCallId": "call_ask_1",
+    "toolCallId": "call_1797881756774",
     "input": {
       "questions": [
         {
-          "id": "db",
-          "question": "Which database should the service use?",
-          "header": "Database",
+          "id": "framework",
+          "question": "Which test framework should we use?",
+          "header": "Framework",
           "options": [
-            {"label": "Postgres", "description": "Shared server"},
-            {"label": "SQLite", "description": "One file", "preview": "db.sqlite"}
+            {
+              "label": "Vitest",
+              "description": "Fast, ESM native"
+            },
+            {
+              "label": "Jest",
+              "description": "Mature"
+            }
           ],
           "multi": false,
           "recommended": 0
         }
       ]
     }
-  }
+  },
+  "tools_loaded": [
+    "read",
+    "bash",
+    "edit",
+    "ast_edit",
+    "ask",
+    "debug",
+    "eval",
+    "glob",
+    "grep",
+    "task",
+    "wait",
+    "todo",
+    "web_search",
+    "write",
+    "goal",
+    "init_experiment",
+    "run_experiment",
+    "log_experiment",
+    "update_notes"
+  ]
 }

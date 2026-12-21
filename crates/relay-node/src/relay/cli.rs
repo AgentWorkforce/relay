@@ -1197,11 +1197,21 @@ mod tests {
         let not_a_socket = temp.path().join("plain-file.sock");
         std::fs::write(&not_a_socket, b"").unwrap();
         for socket in [&missing, &not_a_socket] {
-            let (answer, receipt) = codex_hook_answer(&input, Some(socket), &Build::Production, SESSION_START_TIMEOUT);
+            let (answer, receipt) = codex_hook_answer(
+                &input,
+                Some(socket),
+                &Build::Production,
+                SESSION_START_TIMEOUT,
+            );
             assert_eq!(answer, json!({}), "{}", socket.display());
             assert!(receipt.is_none());
         }
-        let (answer, _) = codex_hook_answer(b"not json", Some(&missing), &Build::Production, SESSION_START_TIMEOUT);
+        let (answer, _) = codex_hook_answer(
+            b"not json",
+            Some(&missing),
+            &Build::Production,
+            SESSION_START_TIMEOUT,
+        );
         assert_eq!(answer, json!({}));
     }
 

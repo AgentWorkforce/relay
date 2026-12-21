@@ -397,6 +397,14 @@ pub trait SessionDirectory: Send + Sync + 'static {
         None
     }
 
+    /// The OpenCode session `session_id`, when `pid` is itself an OpenCode
+    /// process of this user's running Agent Relay's plugin (not a process
+    /// under one) whose plugin record holds that session: the plugin asking
+    /// for a session of its own process. May block.
+    fn opencode_plugin_caller(&self, _pid: i32, _session_id: &str) -> Option<DiscoveredSession> {
+        None
+    }
+
     /// Whether this Cursor hook's process ancestry proves the exact
     /// conversation supplied by its payload. Editor hooks need not have
     /// the conversation environment variable that ordinary tools carry.

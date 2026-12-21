@@ -283,6 +283,8 @@ fn the_executable_is_found_where_opencode_installs_it() {
 
 #[test]
 fn spawned_sessions_never_ask_and_off_keeps_them_to_reading_and_editing() {
+    // No permission asks; the question tool is allowed, as Agent Relay
+    // hands its questions to the inbox or dismisses them.
     let actions = |rules: &Value| -> Vec<(String, String, String)> {
         rules
             .as_array()
@@ -302,7 +304,7 @@ fn spawned_sessions_never_ask_and_off_keeps_them_to_reading_and_editing() {
         assert!(rules.iter().all(|rule| rule.2 != "ask"));
         assert_eq!(
             rules.last().unwrap(),
-            &("question".into(), "*".into(), "deny".into())
+            &("question".into(), "*".into(), "allow".into())
         );
     }
     let allowed = |permission: &str| {

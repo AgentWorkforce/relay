@@ -857,7 +857,10 @@ mod tests {
         for build_specific in ["--dev", "--profile", ".sock", "agent-relay-probe", "__"] {
             assert!(!source.contains(build_specific), "{build_specific}");
         }
-        assert!(source.contains("'relay-socket', 'relay-socket.dev'"));
+        // Agent Relay, then Agent Relay Dev, then any profile build.
+        assert!(
+            source.contains("name === 'relay-socket' ? 0 : name === 'relay-socket.dev' ? 1 : 2")
+        );
         // Each build's own configuration, as its core makes it: Agent Relay
         // and Agent Relay Dev (an app data folder ending `.dev`).
         let build = |data: &str| {

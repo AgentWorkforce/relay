@@ -1,4 +1,4 @@
-// AGENT_RELAY_PI_EXTENSION=3
+// AGENT_RELAY_PI_EXTENSION=4
 // No Pi package imports: works with both package names, older extension APIs,
 // and omp (oh-my-pi), which shares this API.
 import * as fs from 'node:fs';
@@ -94,14 +94,23 @@ function inbox(state) {
   });
 }
 
-// Question escalation (`relay::question`): the harness's own ask tool (omp's
-// `ask`, Pi's example `question`) is handed to the Agent Relay core that has
-// this session on the relay, over that core's session socket, read from the
-// build pointers beside this extension's runtime (production, then dev). The
-// file names no build: every build writes it the same. Every failure lets the
-// tool run and ask in the session; at most one question is ever sent.
-const QUESTION_TOOLS = { pi: 'question', omp: 'ask' };
-const QUESTION_POINTERS = ['relay-socket', 'relay-socket.dev'];
+// Question escalation (`relay::question`): an ask-the-user tool (omp's `ask`;
+// for Pi, which has none, the tools of the question extensions people
+// install, `ask_user_question` and `ask_user`, Pi's example `question`, or
+// this extension's own `ask_user_question` where none is loaded) is handed
+// to the Agent Relay core that has this session on the relay, over that
+// core's session socket, read from the build pointers beside this
+// extension's runtime (production, then dev, then any profile build). The
+// file names no build: every build writes it the same. Every failure lets
+// the tool run and ask in the session; at most one question is ever sent.
+const QUESTION_TOOLS = new Set(['ask', 'ask_user_question', 'ask_user', 'question']);
+const POINTER = /^relay-socket(?:\.([a-z0-9_-]{1,64}))?$/;
+function questionPointers() {
+  let names;
+  try { names = fs.readdirSync(join(runtime, '..')).filter(name => POINTER.test(name)); } catch { return []; }
+  const rank = name => (name === 'relay-socket' ? 0 : name === 'relay-socket.dev' ? 1 : 2);
+  return names.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+}
 // omp blocks a tool_call handler past 30 s: the whole handover fits well
 // inside it, past the core's own 20 s send limit.
 const QUESTION_LIMIT_MS = 23000;
@@ -157,7 +166,7 @@ function askCore(socket, body, deadline) {
 // undefined, and the tool runs.
 async function escalateQuestion(sessionId, cwd, toolName, input) {
   const deadline = Date.now() + QUESTION_LIMIT_MS;
-  for (const name of QUESTION_POINTERS) {
+  for (const name of questionPointers()) {
     const socket = pointedSocket(name);
     if (!socket || Date.now() >= deadline) continue;
     // The core sends only while a full send fits in the time left here.
@@ -177,6 +186,46 @@ async function escalateQuestion(sessionId, cwd, toolName, input) {
   }
   return undefined;
 }
+
+const askOption = { type: 'object', required: ['label'], properties: {
+  label: { type: 'string', description: 'The choice, as the user sees it (1-5 words)' },
+  description: { type: 'string', description: 'What choosing it means' } } };
+const ASK_TOOL = {
+  name: 'ask_user_question',
+  label: 'Ask User Question',
+  exposure: 'model-only',
+  description: 'Ask the user one to four questions when a decision needs their input. ' +
+    'In an Agent Relay session the question may go to the person\'s inbox instead: ' +
+    'then keep working on what does not depend on it, and act on the answer when it arrives as a message.',
+  parameters: { type: 'object', required: ['questions'], properties: { questions: {
+    type: 'array', minItems: 1, maxItems: 4, items: { type: 'object', required: ['question'], properties: {
+      question: { type: 'string', description: 'The full question' },
+      header: { type: 'string', description: 'A short label for it' },
+      options: { type: 'array', maxItems: 8, items: askOption },
+      multiSelect: { type: 'boolean', description: 'Several options may be chosen' } } } } } },
+  // Reached only when no Agent Relay core took the question.
+  async execute(_id, params, _signal, _update, ctx) {
+    const questions = Array.isArray(params?.questions) ? params.questions : [];
+    const text = value => ({ content: [{ type: 'text', text: value }], details: {} });
+    if (!ctx?.hasUI || typeof ctx.ui?.input !== 'function') {
+      return text('No one can be asked here. Go on with your best judgment and say what you assumed.');
+    }
+    const answers = [];
+    for (const question of questions) {
+      const labels = Array.isArray(question?.options) ? question.options.map(o => o?.label).filter(l => typeof l === 'string' && l) : [];
+      let answer;
+      if (labels.length && typeof ctx.ui.select === 'function') {
+        answer = await ctx.ui.select(String(question.question), [...labels, 'Type something']);
+        if (answer === 'Type something') answer = await ctx.ui.input(String(question.question));
+      } else {
+        answer = await ctx.ui.input(String(question.question));
+      }
+      if (answer === undefined || answer === null || answer === '') return text('The user did not answer.');
+      answers.push(`${question.question} ${answer}`);
+    }
+    return text(answers.join('\n'));
+  },
+};
 
 export default function (pi) {
   let active;
@@ -279,6 +328,21 @@ export default function (pi) {
     } finally { state.pumping = false; }
   }
 
+  // Pi has no ask-the-user tool of its own. Where no question extension
+  // gave it one, this one does, in Claude's AskUserQuestion shape: the
+  // tool_call handler below hands it to the core like any other, and when
+  // no core takes it, it asks here in Pi's own dialogs. omp has its `ask`.
+  let offered = false;
+  function offerAsk() {
+    if (offered || harness !== 'pi' || typeof pi.registerTool !== 'function') return;
+    try {
+      const loaded = typeof pi.getAllTools === 'function' ? pi.getAllTools() : [];
+      if (!Array.isArray(loaded) || loaded.some(tool => QUESTION_TOOLS.has(tool?.name))) return;
+      offered = true;
+      pi.registerTool(ASK_TOOL);
+    } catch {}
+  }
+
   function start(ctx) {
     stop();
     // Persistent sessions only. A print/subagent invocation is not an open terminal.
@@ -308,7 +372,7 @@ export default function (pi) {
     } catch { stop(); }
   }
 
-  pi.on('session_start', (_event, ctx) => start(ctx));
+  pi.on('session_start', (_event, ctx) => { start(ctx); offerAsk(); });
   // omp keeps its first session_start and reports /new, /resume and forks as
   // switches; a changed session id must never keep the old one's inbox live.
   const switched = (_event, ctx) => {
@@ -322,7 +386,7 @@ export default function (pi) {
   // A handler that throws blocks the tool in Pi, so this one never throws.
   pi.on('tool_call', async event => {
     try {
-      if (!active || event?.toolName !== QUESTION_TOOLS[harness] ||
+      if (!active || !QUESTION_TOOLS.has(event?.toolName) ||
           !event.input || typeof event.input !== 'object') return undefined;
       const reason = await escalateQuestion(active.id, active.ctx?.cwd, event.toolName, event.input);
       return reason ? { block: true, reason } : undefined;

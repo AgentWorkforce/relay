@@ -2505,6 +2505,22 @@ impl Injector for LocalInjector {
         };
         injector.reply_question(&binding, request_id, answers)
     }
+
+    fn opencode_reject(
+        &self,
+        registration: &crate::relay::store::Registration,
+        request_id: &str,
+    ) -> opencode_existing::ReplyOutcome {
+        let binding = (registration.target.kind == SessionKind::OpenCode)
+            .then(|| self.managed.as_ref()?.binding(&registration.target))
+            .flatten();
+        let (Some(ManagedBinding::OpenCode(binding)), Some(injector)) =
+            (binding, self.opencode.as_ref())
+        else {
+            return opencode_existing::ReplyOutcome::Unavailable;
+        };
+        injector.reject_question(&binding, request_id)
+    }
 }
 
 mod connect_codex;
@@ -7729,6 +7745,95 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
         // A reloaded window is another extension host.
         world.table.insert(700, host(701));
         assert!(!injector.can_reply(&target));
+    }
+
+    /// Agent Relay's OpenCode plugin asks from the OpenCode process itself:
+    /// the session it names is taken only when that process's plugin record
+    /// holds it, whichever of its sessions it is. A shell under OpenCode
+    /// cannot speak as its OpenCode, a server Agent Relay runs is reached by
+    /// its own route, and nothing is named with the route off.
+    #[test]
+    fn the_opencode_plugin_speaks_for_the_sessions_its_own_process_holds() {
+        use std::os::unix::fs::PermissionsExt;
+        let world = world();
+        let uid = crate::relay::peer::current_uid();
+        let runtime = tempfile::tempdir_in("/tmp").unwrap();
+        let mut config = world.sessions.config.clone();
+        config.uid = uid;
+        config.opencode_open = true;
+        config.opencode.runtime = runtime.path().join("rt");
+        std::fs::create_dir_all(&config.opencode.runtime).unwrap();
+        std::fs::set_permissions(
+            &config.opencode.runtime,
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let (held, other) = ("ses_held0000000000", "ses_other000000000");
+        let socket = config.opencode.runtime.join("600.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let record = config.opencode.runtime.join("600.json");
+        std::fs::write(
+            &record,
+            serde_json::json!({"version": 1, "pid": 600, "socket": socket, "directory": "/w",
+                "sessions": [{"id": held, "title": "Held", "directory": "/w", "updated": 2},
+                             {"id": other, "title": "Other", "directory": "/w", "updated": 1}]})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let opencode = FakeProcess {
+            parent: 1,
+            uid,
+            start: 600,
+            executable: Some(PathBuf::from("/opt/opencode/bin/opencode")),
+            ..FakeProcess::default()
+        };
+        world.table.insert(600, opencode.clone());
+        world.table.insert(
+            610,
+            FakeProcess {
+                parent: 600,
+                uid,
+                start: 610,
+                ..FakeProcess::default()
+            },
+        );
+        let sessions = LocalSessions::new(config.clone(), world.table.clone());
+        let named = |sessions: &LocalSessions, pid: i32, id: &str| {
+            sessions
+                .opencode_plugin_caller(pid, id)
+                .map(|row| row.target)
+        };
+        // Two sessions: the process alone names neither...
+        assert!(matches!(
+            sessions.caller_target(600),
+            Err(CallerMiss::Unattributed)
+        ));
+        // ...and the plugin speaks for either, but nothing else.
+        for id in [held, other] {
+            assert_eq!(
+                named(&sessions, 600, id),
+                Some(Target::new(SessionKind::OpenCodeOpen, id))
+            );
+        }
+        assert_eq!(named(&sessions, 600, "ses_notheld00000000"), None);
+        assert_eq!(named(&sessions, 600, "not-a-session"), None);
+        // A shell under that OpenCode is not its plugin.
+        assert_eq!(named(&sessions, 610, held), None);
+        // A server Agent Relay runs is reached by its own route.
+        let mut served = opencode.clone();
+        served
+            .environment
+            .insert(crate::relay::opencode_serve::MARKER.into(), "marker".into());
+        world.table.insert(600, served);
+        assert_eq!(named(&sessions, 600, held), None);
+        world.table.insert(600, opencode);
+        assert!(named(&sessions, 600, held).is_some());
+        // The route off names nobody.
+        let mut off = config.clone();
+        off.opencode_open = false;
+        let off = LocalSessions::new(off, world.table.clone());
+        assert_eq!(named(&off, 600, held), None);
     }
 
     #[test]

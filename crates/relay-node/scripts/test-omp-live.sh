@@ -7,6 +7,8 @@ trap 'rm -rf "$OMP_TEST_ROOT"' EXIT
 
 # The extension's own tests under Bun, the runtime Pi and Oh My Pi run it in.
 bun test "$REPO_ROOT/src/relay/pi/extension.test.mjs"
+# The OpenCode plugin's question handover under Bun, the runtime OpenCode runs it in.
+bun test "$REPO_ROOT/src/relay/opencode/plugin.test.mjs"
 
 package='@oh-my-pi/pi-coding-agent@18.12.6'
 (cd "$OMP_TEST_ROOT" && bun init -y >/dev/null && bun add --exact "$package")

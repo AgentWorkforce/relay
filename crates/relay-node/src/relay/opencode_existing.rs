@@ -1115,12 +1115,36 @@ impl OpenCodeInjector {
         request_id: &str,
         answers: &Value,
     ) -> ReplyOutcome {
+        if !answers.is_array() {
+            return ReplyOutcome::Unavailable;
+        }
+        let Ok(body) = serde_json::to_vec(&json!({"answers": answers})) else {
+            return ReplyOutcome::Unavailable;
+        };
+        self.settle_question(binding, request_id, "reply", Some(&body))
+    }
+
+    /// Dismisses the bound session's question `request_id` once, as a
+    /// person closing OpenCode's dialog does: `POST /question/{id}/reject`.
+    /// OpenCode's tool then fails, and the session goes on without it.
+    pub fn reject_question(&self, binding: &Binding, request_id: &str) -> ReplyOutcome {
+        self.settle_question(binding, request_id, "reject", None)
+    }
+
+    /// `POST /question/{id}/{action}`, once, while that question of the
+    /// bound session is still pending.
+    fn settle_question(
+        &self,
+        binding: &Binding,
+        request_id: &str,
+        action: &str,
+        body: Option<&[u8]>,
+    ) -> ReplyOutcome {
         if binding.endpoint.starts_with("unix:")
             || !printable(request_id, 256)
             || !request_id
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            || !answers.is_array()
         {
             return ReplyOutcome::Unavailable;
         }
@@ -1137,15 +1161,12 @@ impl OpenCodeInjector {
         {
             return ReplyOutcome::NoLongerPending;
         }
-        let Ok(body) = serde_json::to_vec(&json!({"answers": answers})) else {
-            return ReplyOutcome::Unavailable;
-        };
         let response = self.http.request(
             "POST",
-            &format!("{base}/question/{request_id}/reply"),
+            &format!("{base}/question/{request_id}/{action}"),
             &auth,
             &binding.directory,
-            Some(&body),
+            body,
             Duration::from_secs(10),
         );
         match response {
@@ -2512,7 +2533,12 @@ mod tests {
             "fixtures/questions/opencode-1.18.31-question-list.json"
         ))
         .unwrap();
-        serde_json::to_vec(&fixture["list"]).unwrap()
+        // The captured list, its first question put in the bound session.
+        let mut list = fixture["list"].clone();
+        list[0]["id"] = json!("que_exact");
+        list[0]["sessionID"] = json!("ses_exact");
+        list[1]["id"] = json!("que_other_session");
+        serde_json::to_vec(&list).unwrap()
     }
 
     /// The bound session's pending questions, from a server the binding

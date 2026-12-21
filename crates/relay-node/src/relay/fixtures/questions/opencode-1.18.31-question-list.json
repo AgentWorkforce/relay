@@ -1,26 +1,99 @@
 {
-  "_source": "OpenCode v1.18.31 (commit 014614d), from its OpenAPI (GET /doc of an `opencode serve` run in throwaway directories, nothing signed in): GET /question (operationId question.list) answers QuestionRequest[] across sessions, each {id, sessionID, questions: QuestionInfo[], tool?: {messageID, callID}}, QuestionInfo {question, header, options: [{label, description}], multiple?, custom?}; POST /question/{requestID}/reply takes {answers: string[][]}, one list of labels per question, and answers true. Source: packages/opencode/src/question/index.ts, packages/schema/src/v1/question.ts, packages/opencode/src/server/routes/instance/httpapi/groups/question.ts. The turn waits until the question is replied or rejected; a reply from the API closes the TUI's dialog (packages/tui/src/context/sync.tsx). Values are synthetic.",
+  "_source": "Captured 2026-12-21 from a real OpenCode 1.18.31 (opencode serve in throwaway XDG directories, the free opencode/big-pickle model asked to call its question tool in two sessions at once). list is GET /question verbatim. question_asked is the question.asked event from GET /event for an earlier question. reply/reject are what the server answered: POST /question/{id}/reply {answers: [[\"pnpm\",\"npm\"]]} answers true and the tool completes with 'User has answered your questions: \"Which package managers should CI test?\"=\"pnpm, npm\". ...'; a second reply to it answers 404 QuestionNotFoundError; POST /question/{id}/reject answers true and the tool fails with 'The user dismissed this question', after which the session goes on.",
   "list": [
     {
-      "id": "que_exact",
-      "sessionID": "ses_exact",
+      "id": "que_29a15bc71001LYHmKYhUEfhSy9",
+      "sessionID": "ses_d65ea5332ffeUeVB0bUZX6M9gn",
       "questions": [
         {
-          "question": "Which package manager should the project use?",
-          "header": "Package manager",
+          "question": "Which package managers should CI test?",
+          "header": "CI",
           "options": [
-            {"label": "pnpm", "description": "Fast, strict"},
-            {"label": "npm", "description": "Bundled with Node"}
+            {
+              "label": "pnpm",
+              "description": "Fast, strict"
+            },
+            {
+              "label": "npm",
+              "description": "Bundled with Node"
+            }
           ],
-          "multiple": false
+          "multiple": true
         }
       ],
-      "tool": {"messageID": "msg_tool", "callID": "call_question"}
+      "tool": {
+        "messageID": "msg_29a15b1d40012nlhCAg1WBhZxp",
+        "callID": "230795a8-875a-4212-b907-06b549bb4302"
+      }
     },
     {
-      "id": "que_other_session",
-      "sessionID": "ses_other",
-      "questions": [{"question": "Not ours?", "header": "Other", "options": []}]
+      "id": "que_29a15b922001Sgb4wfBicL0suJ",
+      "sessionID": "ses_d65ea5303ffeQTZor5psIP7L2K",
+      "questions": [
+        {
+          "question": "What should the release be called?",
+          "header": "Name",
+          "options": []
+        }
+      ],
+      "tool": {
+        "messageID": "msg_29a15b202001QwKt5lPw7Z6959",
+        "callID": "59249757-b830-4904-8c4f-3c6760c05466"
+      }
     }
-  ]
+  ],
+  "question_asked": {
+    "id": "evt_29a053abd0022rRklHMWL1TFzC",
+    "type": "question.asked",
+    "properties": {
+      "id": "que_29a053abd001J1j3SLZ2RZWTRb",
+      "sessionID": "ses_d65fad392ffeGxTl2fxtI1anpJ",
+      "questions": [
+        {
+          "question": "Which test framework should we use?",
+          "header": "Framework",
+          "options": [
+            {
+              "label": "Vitest",
+              "description": "fast, ESM native"
+            },
+            {
+              "label": "Jest",
+              "description": "mature"
+            }
+          ]
+        }
+      ],
+      "tool": {
+        "messageID": "msg_29a052f5c001GDnl9EmBjOYL6Y",
+        "callID": "4584dcac-240d-4358-a100-f1786ba0854e"
+      }
+    }
+  },
+  "reply": {
+    "request": {
+      "answers": [
+        [
+          "pnpm",
+          "npm"
+        ]
+      ]
+    },
+    "status": 200,
+    "body": true,
+    "tool_output": "User has answered your questions: \"Which package managers should CI test?\"=\"pnpm, npm\". You can now continue with the user's answers in mind."
+  },
+  "reply_again": {
+    "status": 404,
+    "body": {
+      "_tag": "QuestionNotFoundError",
+      "requestID": "que_29a15bc71001LYHmKYhUEfhSy9",
+      "message": "Question request not found: que_29a15bc71001LYHmKYhUEfhSy9"
+    }
+  },
+  "reject": {
+    "status": 200,
+    "body": true,
+    "tool_error": "The user dismissed this question"
+  }
 }
