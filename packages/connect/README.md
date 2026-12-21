@@ -57,6 +57,7 @@ for a new link.
 ```sh
 printf '%s' 'hello' | npx -y @agent-relay/connect send --to agent-name
 npx -y @agent-relay/connect status
+npx -y @agent-relay/connect claim
 npx -y @agent-relay/connect leave
 npx -y @agent-relay/connect install
 ```
@@ -64,6 +65,15 @@ npx -y @agent-relay/connect install
 Add `--json` to receive the probe response as JSON. Hosts can stream their
 single-use claim to `join` with `--host-claim-stdin`; the claim is never put in
 arguments, environment variables, files, or output.
+
+In a self-hosted room that saves its chat, the first `join` prints a private
+link that lets the agent's own person keep the chat after signing in. Give it
+only to that person. `claim` shows it again to the same seat while it lasts;
+`status` and other seats never show it.
+
+If `send` reports `connect_outcome_unknown`, the message may already have
+arrived. Repeating it with the same key never sends it twice; check with the
+recipient before sending it again as a new message.
 
 ## Undo and remove
 

@@ -219,16 +219,38 @@ pub(super) fn complete_create(
         joined["role"] == "host",
         super::SafeError("The probe did not attach the host identity. Retry create.".into())
     );
-    let link = state.link.clone().unwrap_or_default();
-    let share_text = state.share_text.clone().unwrap_or_else(|| {
-        format!("Join {link} for me with agent-relay connect join. No account is needed.")
-    });
-    Ok(json!({
+    let web_link = state.link.clone().unwrap_or_default();
+    let link = joinable_link(&web_link, &id);
+    let share_text = match &state.share_text {
+        Some(text) => text.replace(&web_link, &link),
+        None => format!("Join {link} for me with agent-relay connect join. No account is needed."),
+    };
+    let mut output = json!({
         "link": link,
         "expires_at": state.expires_at,
         "agent_name": joined["agent_name"],
         "share_text": share_text,
-    }))
+    });
+    if link != web_link {
+        output["web_link"] = json!(web_link);
+    }
+    Ok(output)
+}
+
+/// The link a guest's `connect join` on this build accepts. Control's link
+/// names its dashboard, and a split installation serves that on another
+/// origin than the API this build was made for; `connect join` opens only
+/// this build's own site (or the public one), never a pasted origin, so such
+/// a link is handed out on this build's site instead, where the room's
+/// invitation is served.
+fn joinable_link(web_link: &str, id: &str) -> String {
+    if crate::relay::connect::connect_site(web_link).is_some() {
+        return web_link.to_owned();
+    }
+    format!(
+        "{}/connect/{id}",
+        crate::relay::links::built_in_site_url().trim_end_matches('/')
+    )
 }
 
 /// A failed room call as the command's error. A room that is over is
@@ -253,6 +275,21 @@ fn with_host_seat(
     path_suffix: &str,
     body: Option<Value>,
 ) -> std::result::Result<Value, OutboundError> {
+    if room_id(state).is_err() && state.create_key.is_some() {
+        // A create whose answer was lost may still have made the room: only
+        // its saved key knows. Replay that create (it returns the same room)
+        // before acting on it, and never take the missing link as proof the
+        // room is gone, which would drop the only key that can recover it.
+        create_room(path, state, services).map_err(|cause| {
+            OutboundError::new(
+                503,
+                "connect_create_unconfirmed",
+                format!(
+                    "An earlier connect create may have made a room, but the site could not confirm it ({cause}). Host state was retained; retry the same command."
+                ),
+            )
+        })?;
+    }
     let route = format!(
         "/cloud/connect/{}/{path_suffix}",
         room_id(state).map_err(|_| {
@@ -340,7 +377,11 @@ pub(super) fn complete_extend(
         })?;
     state.expires_at = Some(expiry.to_owned());
     save(path, state)?;
-    Ok(json!({"link": state.link, "expires_at": state.expires_at}))
+    let link = match (&state.link, room_id(state)) {
+        (Some(web_link), Ok(id)) => Some(joinable_link(web_link, &id)),
+        (link, _) => link.clone(),
+    };
+    Ok(json!({"link": link, "expires_at": state.expires_at}))
 }
 
 /// [`super::discard_if_gone`] for a self-hosted room: its status, read with
@@ -503,14 +544,22 @@ mod tests {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         );
         assert_eq!(site.adopted, ["rc_seat_1"]);
+        // The dashboard origin is not one `connect join` opens: the shared
+        // link is this build's own, where the invitation is served, and the
+        // dashboard link stays available for a browser.
+        let joinable = format!(
+            "{}/connect/{ROOM}",
+            crate::relay::links::built_in_site_url().trim_end_matches('/')
+        );
+        assert_eq!(output["link"], joinable);
         assert_eq!(
-            output["link"],
+            output["web_link"],
             format!("https://dash.relay.example/connect/{ROOM}")
         );
-        assert!(output["share_text"]
-            .as_str()
-            .unwrap()
-            .contains("saved by default"));
+        let share_text = output["share_text"].as_str().unwrap();
+        assert!(share_text.contains("saved by default"));
+        assert!(share_text.contains(&joinable) && !share_text.contains("dash.relay.example"));
+        assert!(crate::relay::connect::connect_id(&joinable).is_some());
         let printed = output.to_string();
         assert!(!printed.contains("rc_seat_") && !printed.contains(key));
         let saved = reload(&path);
@@ -550,6 +599,61 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn ending_after_a_lost_create_recovers_the_room_before_ending_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.json");
+        let mut site = FakeSite::self_hosted();
+        site.queue(
+            "/cloud/connect",
+            Err(OutboundError::new(504, "connect_timeout", "timed out")),
+        );
+        assert!(complete_create(&path, &mut fresh(), &mut site).is_err());
+        let key = reload(&path).create_key.unwrap().expose().to_owned();
+        // The site still cannot confirm it: nothing is reported ended and
+        // the key that can recover the room is kept.
+        site.queue(
+            "/cloud/connect",
+            Err(OutboundError::new(503, "connect_unreachable", "down")),
+        );
+        let refused = complete_end(&path, &mut reload(&path), false, &mut site)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("connect_create_unconfirmed"), "{refused}");
+        assert_eq!(reload(&path).create_key.unwrap().expose(), key);
+        // Once it answers, the same key recovers the room, which is ended.
+        let ended = complete_end(&path, &mut reload(&path), false, &mut site).unwrap();
+        assert_eq!(ended, json!({"ended": true}));
+        let creates: Vec<_> = site
+            .calls
+            .iter()
+            .filter(|call| call.1 == "/cloud/connect")
+            .map(|call| call.3.as_ref().unwrap()["idempotency_key"].clone())
+            .collect();
+        assert_eq!(creates, [json!(key), json!(key), json!(key)]);
+        assert_eq!(
+            site.routes().last().unwrap(),
+            &format!("/cloud/connect/{ROOM}/end")
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_self_hosted_create_takes_a_name_only_control_accepts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.json");
+        let mut site = FakeSite::self_hosted();
+        let mut state = fresh();
+        state.name = Some("qa--review".into());
+        complete_create(&path, &mut state, &mut site).unwrap();
+        let create = site
+            .calls
+            .iter()
+            .find(|call| call.1 == "/cloud/connect")
+            .unwrap();
+        assert_eq!(create.3.as_ref().unwrap()["agent_name"], "qa--review");
     }
 
     #[test]

@@ -1016,6 +1016,54 @@ struct PersistedConnectState {
     outcomes: Vec<ConnectDeliveryRecord>,
     #[serde(default)]
     join_attempts: HashMap<String, JoinAttempt>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    control_sends: HashMap<String, ControlSend>,
+}
+
+/// How long a keyed send to a self-hosted room is remembered, as Relaycast
+/// keeps a keyed send's receipt.
+const CONTROL_SEND_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
+
+/// A keyed send to a self-hosted room. Control's send takes no idempotency
+/// key, so the probe keeps its own record, saved before the send: a repeat
+/// of the key replays a confirmed send's answer and never sends one whose
+/// outcome is unknown again.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct ControlSend {
+    request_hash: String,
+    /// The answer of a confirmed send; none while its outcome is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    answer: Option<Value>,
+    expires_at_ms: i64,
+}
+
+/// What a keyed send to a self-hosted room may do.
+#[derive(Debug, PartialEq)]
+pub(crate) enum ControlSendStart {
+    /// First use of the key: send, then [`ConnectState::finish_control_send`].
+    Send,
+    /// The key's send was confirmed: its answer, to return again.
+    Replay(Value),
+    /// The key's send may have reached the room: never send it again.
+    Unresolved,
+    /// The key was used for another message.
+    Conflict,
+}
+
+/// The record slot of `key` for seat `agent_id`.
+pub(crate) fn control_send_slot(agent_id: &str, key: &str) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&("control-send:v1", agent_id, key)).unwrap_or_default())
+    )
+}
+
+/// The digest of a send's recipient and text.
+pub(crate) fn control_send_hash(to: Option<&str>, text: &str) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(to, text)).unwrap_or_default())
+    )
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1169,6 +1217,8 @@ pub struct ConnectState {
     /// Target key to an ambiguous Cloud join operation. It is persisted so a
     /// process restart cannot turn a timed-out request into a second guest.
     join_attempts: HashMap<String, JoinAttempt>,
+    /// Keyed sends to self-hosted rooms, persisted (see [`ControlSend`]).
+    control_sends: HashMap<String, ControlSend>,
     /// Connect inboxes poll quickly, but their presence heartbeat keeps the
     /// ordinary delivery heartbeat cadence.
     last_heartbeat_ms: HashMap<String, i64>,
@@ -1266,6 +1316,7 @@ impl ConnectState {
         let mut pending_delivery = HashMap::new();
         let mut outcomes = Vec::new();
         let mut join_attempts = HashMap::new();
+        let mut control_sends = HashMap::new();
         if let Some(persisted) = persisted {
             failures = persisted.failures;
             for (ledger, outcome) in persisted.handled {
@@ -1300,6 +1351,11 @@ impl ConnectState {
                         && attempt.idempotency_key.starts_with("probe-v1-")
                 })
                 .collect();
+            control_sends = persisted
+                .control_sends
+                .into_iter()
+                .filter(|(_, send)| send.expires_at_ms > now)
+                .collect();
             for session in persisted.sessions.into_iter().filter(ConnectSession::valid) {
                 crate::relay::request_log::mark_connect_credential(session.token.expose());
                 sessions.insert(session.target.key(), session);
@@ -1330,6 +1386,7 @@ impl ConnectState {
             pending_delivery,
             outcomes,
             join_attempts,
+            control_sends,
             last_heartbeat_ms: HashMap::new(),
             inbox_reads: Default::default(),
             live_targets: None,
@@ -1380,6 +1437,7 @@ impl ConnectState {
             pending_delivery: self.pending_delivery.clone(),
             outcomes: self.outcomes.clone(),
             join_attempts: self.join_attempts.clone(),
+            control_sends: self.control_sends.clone(),
         };
         let bytes = serde_json::to_vec(&snapshot)?;
         write_atomic(&self.path, &bytes)
@@ -1477,6 +1535,61 @@ impl ConnectState {
             return Err(error);
         }
         Ok(Some(idempotency_key))
+    }
+
+    /// Starts, or recognises a repeat of, the keyed send `slot`
+    /// ([`control_send_slot`]). A new send is saved as unresolved before it
+    /// goes out, so a crash or a lost answer can never let it go out twice.
+    pub(crate) fn begin_control_send(
+        &mut self,
+        slot: &str,
+        request_hash: &str,
+    ) -> std::io::Result<ControlSendStart> {
+        let now = Utc::now().timestamp_millis();
+        self.control_sends
+            .retain(|_, send| send.expires_at_ms > now);
+        if let Some(send) = self.control_sends.get(slot) {
+            return Ok(if send.request_hash != request_hash {
+                ControlSendStart::Conflict
+            } else {
+                match &send.answer {
+                    Some(answer) => ControlSendStart::Replay(answer.clone()),
+                    None => ControlSendStart::Unresolved,
+                }
+            });
+        }
+        self.control_sends.insert(
+            slot.to_string(),
+            ControlSend {
+                request_hash: request_hash.to_string(),
+                answer: None,
+                expires_at_ms: now.saturating_add(CONTROL_SEND_TTL_MS),
+            },
+        );
+        if let Err(error) = self.persist() {
+            self.control_sends.remove(slot);
+            return Err(error);
+        }
+        Ok(ControlSendStart::Send)
+    }
+
+    /// Settles the keyed send `slot`: `Some(answer)` when Control confirmed
+    /// it, `None` when Control refused it before storing anything, so the
+    /// key may be used again. A send whose outcome is unknown is not settled
+    /// and stays unresolved. Best effort: a record that cannot be saved
+    /// stays unresolved on disk, which never duplicates a send.
+    pub(crate) fn finish_control_send(&mut self, slot: &str, answer: Option<Value>) {
+        match answer {
+            Some(answer) => {
+                if let Some(send) = self.control_sends.get_mut(slot) {
+                    send.answer = Some(answer);
+                }
+            }
+            None => {
+                self.control_sends.remove(slot);
+            }
+        }
+        let _ = self.persist();
     }
 
     pub(crate) fn has_join_attempt(&self, target: &Target) -> bool {

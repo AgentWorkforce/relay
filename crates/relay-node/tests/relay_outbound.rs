@@ -7859,3 +7859,161 @@ async fn a_hung_self_hosted_installation_does_not_delay_another_rooms_delivery()
     h.join.room().inbox_hang = None;
     h.stop().await;
 }
+
+/// A keyed send to the fake self-hosted room, from the guest's session.
+async fn keyed_room_send(h: &Harness, key: &str, text: &str) -> Result<Value, OutboundError> {
+    h.outbound
+        .handle(
+            IN_CODEX,
+            h.me,
+            &Request {
+                method: "POST".into(),
+                path: "/connect/send".into(),
+                query: vec![("to".into(), "host".into())],
+                headers: HashMap::from([("idempotency-key".into(), key.into())]),
+                body: text.as_bytes().to_vec(),
+            },
+        )
+        .await
+}
+
+#[tokio::test]
+async fn a_repeated_send_key_never_sends_twice_to_a_self_hosted_room() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link(), "name": "guest"}),
+    )
+    .await
+    .unwrap();
+    // A confirmed send: its repeat returns the same receipt without sending.
+    let first = keyed_room_send(&h, "key-confirmed", "Hello").await.unwrap();
+    let again = keyed_room_send(&h, "key-confirmed", "Hello").await.unwrap();
+    assert_eq!(first, again);
+    assert_eq!(h.join.control_calls("send").len(), 1);
+    // The same key for another message is refused.
+    assert_eq!(
+        code(keyed_room_send(&h, "key-confirmed", "Other").await),
+        (409, "idempotency_key_reused".into())
+    );
+    // A send whose outcome is unknown is never sent again under its key.
+    h.join
+        .room()
+        .send_errors
+        .push_back(OutboundError::new(502, "connect_upstream", "bad gateway"));
+    assert_eq!(
+        code(keyed_room_send(&h, "key-unknown", "Hello?").await).1,
+        "connect_outcome_unknown"
+    );
+    assert_eq!(
+        code(keyed_room_send(&h, "key-unknown", "Hello?").await).1,
+        "connect_outcome_unknown"
+    );
+    assert_eq!(h.join.control_calls("send").len(), 2);
+    // One refused before anything was stored frees its key.
+    h.join
+        .room()
+        .send_errors
+        .push_back(OutboundError::new(503, "connect_busy", "busy"));
+    assert_eq!(
+        code(keyed_room_send(&h, "key-busy", "Later").await).1,
+        "connect_busy"
+    );
+    keyed_room_send(&h, "key-busy", "Later").await.unwrap();
+    assert_eq!(h.join.control_calls("send").len(), 4);
+    // The record survives a restart.
+    let mut h = h;
+    h.restart_after(|_| {}).await;
+    keyed_room_send(&h, "key-unknown", "Hello?")
+        .await
+        .unwrap_err();
+    keyed_room_send(&h, "key-confirmed", "Hello").await.unwrap();
+    assert_eq!(h.join.control_calls("send").len(), 4);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn connect_names_follow_the_rooms_own_rule() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    // A self-hosted room takes a double hyphen.
+    let joined = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/connect/join",
+            json!({"link": room_link(), "name": "qa--review"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(joined["agent_name"], "qa--review");
+    // A hosted room keeps its stricter rule, and is never asked.
+    assert_eq!(
+        code(
+            h.call(
+                IN_CLAUDE,
+                "POST",
+                "/connect/join",
+                json!({"link": "connect-1", "name": "qa--review"}),
+            )
+            .await
+        ),
+        (400, "invalid_name".into())
+    );
+    assert_eq!(h.join.calls(), 0);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn only_the_seat_itself_can_show_its_claim_again() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link(), "name": "guest"}),
+    )
+    .await
+    .unwrap();
+    let claim = h
+        .call(IN_CODEX, "GET", "/connect/claim", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(claim["claim_secret"], "rc_claim_guest");
+    assert!(claim["keep_link"].as_str().unwrap().contains("/keep/"));
+    let status = h
+        .call(IN_CODEX, "GET", "/connect/status", Value::Null)
+        .await
+        .unwrap();
+    assert!(!status.to_string().contains("rc_claim_"), "{status}");
+    // Another session has no seat, so no claim.
+    assert_eq!(
+        code(
+            h.call(IN_CLAUDE, "GET", "/connect/claim", Value::Null)
+                .await
+        )
+        .0,
+        404
+    );
+    // A hosted seat has none either.
+    h.call(
+        IN_CLAUDE,
+        "POST",
+        "/connect/join",
+        json!({"link": "connect-1"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code(
+            h.call(IN_CLAUDE, "GET", "/connect/claim", Value::Null)
+                .await
+        ),
+        (404, "connect_no_claim".into())
+    );
+    h.stop().await;
+}

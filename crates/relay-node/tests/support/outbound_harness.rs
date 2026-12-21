@@ -124,6 +124,8 @@ struct FakeControl {
     /// How long every inbox read hangs before it answers: an installation
     /// that stalls.
     inbox_hang: Option<Duration>,
+    /// Refusals the next sends answer with, in order.
+    send_errors: std::collections::VecDeque<OutboundError>,
     /// Pending deliveries: (delivery id, message id, sender, text).
     inbox: Vec<(String, String, String, String)>,
     acknowledged: Vec<String>,
@@ -296,6 +298,7 @@ impl FakeControl {
                 })).collect::<Vec<_>>()}),
                 )
             }
+            "send" if !self.send_errors.is_empty() => Err(self.send_errors.pop_front().unwrap()),
             "send" => Ok(json!({
                 "message_id": "m-sent", "seq": 7, "sent_at": "2099-01-01T00:00:00.000Z",
                 "deliveries": [{"delivery_id": "d-sent", "to": body["to"].as_str().unwrap_or("host")}]

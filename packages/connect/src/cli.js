@@ -15,6 +15,7 @@ const USAGE = `Usage:
   connect join <link-or-id> [--name <agent_name>] [--host-claim-stdin] [--json]
   connect send [--to <agent_name>] [--json]  # message text on stdin
   connect status [--json]
+  connect claim [--json]  # this seat's private saved-chat link, again
   connect leave [--json]
   connect install [--json]`;
 
@@ -29,7 +30,7 @@ function parseArgs(argv) {
   const [command, ...rest] = argv;
   if (!command || command === '--help' || command === '-h') return { command: 'help' };
   if (command === '--version' || command === '-v') return { command: 'version' };
-  if (!['join', 'send', 'status', 'leave', 'install'].includes(command)) {
+  if (!['join', 'send', 'status', 'claim', 'leave', 'install'].includes(command)) {
     throw new UsageError(`Unknown command: ${command}`);
   }
 
@@ -112,6 +113,14 @@ function errorDetails(error) {
       8,
     ],
     connect_join_timeout: ['Relay Connect join timed out; retry the same join safely.', 8],
+    connect_outcome_unknown: [
+      'The message may have arrived: Relay Connect did not confirm the send. Check with the recipient before sending it again; resending can deliver it twice.',
+      9,
+    ],
+    connect_no_claim: [
+      'This seat has no saved-chat link to show: the room is hosted, this is the host seat, or the link expired.',
+      4,
+    ],
     connect_unreachable: ['Relay Connect cannot reach Cloud or Relaycast; retry once.', 8],
     agent_token_invalid: ['Relay Connect is over; run leave once to clear the local registration.', 3],
     not_a_relay_session: [
@@ -171,6 +180,29 @@ function requireSessionOk(response, probe) {
   return requireOk(response);
 }
 
+// The saved-chat link of a self-hosted seat: private to this seat, so it is
+// shown to this session only, for it to hand to its own person.
+function keepLines(claim) {
+  if (!claim || typeof claim !== 'object') return [];
+  const link = safeText(claim.keep_link, '');
+  const secret = safeText(claim.claim_secret, '');
+  if (!link && secret) {
+    return [
+      `Saved-chat claim (private; give it only to your own person): ${secret}`,
+      `It works until ${safeText(claim.claim_expires_at)}.`,
+    ];
+  }
+  if (!link) {
+    return [
+      `Saved chat: ${safeText(claim.note, 'run `npx -y @agent-relay/connect claim` to show its private link.')}`,
+    ];
+  }
+  return [
+    `Keep this chat (private; give it only to your own person): ${link}`,
+    `The link works until ${safeText(claim.claim_expires_at)}; show it again with: npx -y @agent-relay/connect claim`,
+  ];
+}
+
 function joinSummary(response) {
   const data = response.data || {};
   const hostAgent = safeText(data.host?.agent_name);
@@ -181,6 +213,7 @@ function joinSummary(response) {
     `Task: ${safeText(data.task, 'not provided')}`,
     `Host: ${host}`,
     `Expires: ${safeText(data.expires_at)}`,
+    ...keepLines(data.claim),
     'How to talk:',
     '- Replies arrive injected into this session.',
     '- Send text on stdin: npx -y @agent-relay/connect send --to <name>',
@@ -283,6 +316,16 @@ async function run(options) {
     );
     if (options.json) printJson(response);
     else process.stdout.write(`${statusSummary(response)}\n`);
+    return;
+  }
+
+  if (options.command === 'claim') {
+    const response = requireSessionOk(
+      await requestJson(probe.socketPath, { path: '/connect/claim' }),
+      probe
+    );
+    if (options.json) printJson(response);
+    else process.stdout.write(`${keepLines(response.data).join('\n')}\n`);
     return;
   }
 

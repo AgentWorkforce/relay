@@ -79,14 +79,15 @@ pub(super) fn outcome_hint(code: &str, key: Option<&str>) -> Option<String> {
             "Some recipients already accepted the message. Check the socket response before resending.".into(),
         ),
         (_, Some(key)) if ambiguous => Some(format!(
-            "The delivery outcome is unknown. Repeat the exact send with --idempotency-key {key} within 24 hours to reconcile it without duplication."
+            "The delivery outcome is unknown. Repeat the exact send with --idempotency-key {key} within 24 hours: it never sends the message twice, and returns the earlier send's receipt or says its outcome is still unknown."
         )),
         (_, None) if ambiguous => {
             Some("A message may already have been delivered; check before resending.".into())
         }
-        // A self-hosted room cannot deduplicate a resend, whatever its key.
+        // A self-hosted room cannot confirm the send, and the probe will
+        // not repeat it under the same key: only a new send resends it.
         ("connect_outcome_unknown", _) => Some(
-            "The message may already have been delivered, and this self-hosted room cannot deduplicate a resend. Check with the other participant before sending it again.".into(),
+            "The message may already have been delivered; this self-hosted room cannot confirm it. Repeating it with the same key will not send it again. Check with the other participant, and send it as a new message only if it did not arrive (resending can duplicate it).".into(),
         ),
         _ => None,
     }
@@ -101,7 +102,7 @@ mod tests {
         let key = format!("{KEY_PREFIX}{}", "a".repeat(48));
         let interrupted = outcome_hint("connect_unreachable", Some(&key)).unwrap();
         assert!(interrupted.contains(&format!("--idempotency-key {key}")));
-        assert!(interrupted.contains("without duplication"));
+        assert!(interrupted.contains("never sends the message twice"));
         assert!(interrupted.contains("within 24 hours"));
         let partial = outcome_hint("connect_partial_delivery", Some(&key)).unwrap();
         assert!(partial.contains("Some recipients already accepted"));
@@ -109,7 +110,7 @@ mod tests {
         assert!(partial.contains(&format!("--idempotency-key {key}")));
         assert!(outcome_hint("connect_auth_rejected", Some(&key)).is_none());
         let unknown = outcome_hint("connect_outcome_unknown", Some(&key)).unwrap();
-        assert!(unknown.contains("cannot deduplicate"));
+        assert!(unknown.contains("cannot confirm") && unknown.contains("can duplicate"));
         assert!(!unknown.contains("--idempotency-key"));
 
         assert!(valid_key(&key));

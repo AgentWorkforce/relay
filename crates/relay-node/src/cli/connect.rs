@@ -56,6 +56,8 @@ pub enum Command {
         idempotency_key: Option<String>,
     },
     Status,
+    /// Show this seat's private saved-chat claim again (self-hosted rooms).
+    Claim,
     Leave,
     /// Close the hosted room for everyone. Only its host can do this.
     End {
@@ -185,6 +187,12 @@ fn expired_locally(state: &HostState, now_ms: i64) -> bool {
         .and_then(parse_iso_ms)
         .is_some_and(|expiry| expiry <= now_ms)
 }
+/// A name some Relay Connect room accepts: a self-hosted room's rule, which
+/// is [`valid_name`]'s without its ban on double hyphens.
+fn any_room_name(name: &str) -> bool {
+    crate::relay::connect::control::valid_agent_name(name)
+}
+
 fn valid_name(name: &str) -> bool {
     crate::relay::agents::normalize_name(name).as_deref() == Some(name)
 }
@@ -800,6 +808,10 @@ fn complete_create(
     if self_hosted::is_control_room(state) {
         return self_hosted::complete_create(path, state, services);
     }
+    ensure!(
+        state.name.as_deref().is_none_or(valid_name),
+        SafeError("Use a name of 2–48 lowercase letters, numbers and single hyphens, starting and ending with a letter or number.".into())
+    );
     let mut args = json!({"task":state.task,"expires_in_minutes":state.minutes});
     if let Some(name) = &state.name {
         args["agent_name"] = json!(name);
@@ -988,10 +1000,13 @@ fn run_inner(command: Command) -> Result<()> {
                 !task.trim().is_empty() && task.len() <= 16_000,
                 SafeError("The task must contain 1–16000 bytes.".into())
             );
-            ensure!(name.as_deref().is_none_or(valid_name), SafeError("Use a name of 2–48 lowercase letters, numbers or hyphens, starting and ending with a letter or number.".into()));
+            // The room's protocol is not known yet: only names no room
+            // accepts are refused here, and a hosted room's stricter rule
+            // (no double hyphen) is applied once its protocol is chosen.
+            ensure!(name.as_deref().is_none_or(any_room_name), SafeError("Use a name of 2–48 lowercase letters, numbers or hyphens, starting and ending with a letter or number.".into()));
         }
         Command::Join { name, .. } => ensure!(
-            name.as_deref().is_none_or(valid_name),
+            name.as_deref().is_none_or(any_room_name),
             SafeError("Use a valid 2–48 character agent name.".into())
         ),
         _ => {}
@@ -1010,6 +1025,7 @@ fn run_inner(command: Command) -> Result<()> {
     let result = match command {
         Command::Join { link, name } => join(&socket, &link, name.as_deref(), None)?,
         Command::Status => socket_call(&socket, "GET", "/connect/status", &[])?,
+        Command::Claim => socket_call(&socket, "GET", "/connect/claim", &[])?,
         Command::Leave => socket_call(&socket, "POST", "/connect/leave", &[])?,
         Command::Send {
             to,
@@ -1986,6 +2002,11 @@ mod tests {
             assert!(!valid_name(name));
         }
         assert!(valid_name("host-2"));
+        // A self-hosted room takes double hyphens; a hosted one does not.
+        assert!(any_room_name("qa--review") && !valid_name("qa--review"));
+        for name in ["a", "-host", "host-", "Host", "a b", "éé"] {
+            assert!(!any_room_name(name));
+        }
         assert!(run_inner(Command::Create {
             task: "test".into(),
             expires_in_minutes: 60,

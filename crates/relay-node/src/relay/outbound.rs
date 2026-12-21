@@ -498,6 +498,7 @@ impl Outbound {
             }
             ("POST", "/connect/send") => self.connect_send(pid, uid, request).await,
             ("GET", "/connect/status") => self.connect_status(pid, uid).await,
+            ("GET", "/connect/claim") => self.connect_claim(pid, uid).await,
             ("POST", "/connect/leave") => self.connect_leave(pid, uid).await,
             ("GET", "/whoami") => self.whoami(pid, uid).await,
             ("GET", "/agents") => self.agents(pid, uid, &request.query).await,
@@ -683,14 +684,20 @@ impl Outbound {
         })?;
         let name = match fields.get("name") {
             None | Some(Value::Null) => None,
+            // The loosest rule a room has (a self-hosted room's); a hosted
+            // room's stricter one is applied below once the invitation says
+            // which this is.
             Some(Value::String(value)) => {
-                Some(crate::relay::agents::normalize_name(value).ok_or_else(|| {
-                    OutboundError::new(
+                let lowered = value.trim().to_lowercase();
+                let name = lowered.strip_prefix('@').unwrap_or(&lowered);
+                if !crate::relay::connect::control::valid_agent_name(name) {
+                    return Err(OutboundError::new(
                         400,
                         "invalid_name",
-                        "Use 2–48 lowercase letters, digits and single dashes.",
-                    )
-                })?)
+                        "Use 2–48 lowercase letters, digits and dashes, starting and ending with a letter or digit.",
+                    ));
+                }
+                Some(name.to_owned())
             }
             _ => {
                 return Err(OutboundError::new(
@@ -812,7 +819,18 @@ impl Outbound {
                     "Only a self-hosted Relay Connect room accepts a seat token.",
                 ))
             }
-            None => {}
+            None => {
+                if name
+                    .as_deref()
+                    .is_some_and(|name| crate::relay::agents::normalize_name(name).is_none())
+                {
+                    return Err(OutboundError::new(
+                        400,
+                        "invalid_name",
+                        "Use 2–48 lowercase letters, digits and single dashes.",
+                    ));
+                }
+            }
         }
         let cloud_site =
             (issuing_site != crate::relay::links::built_in_site_url()).then_some(issuing_site);
@@ -1211,7 +1229,9 @@ impl Outbound {
         let (session, joined) = self.connect_session(pid, uid).await?;
         self.admit(&session.target.key())?;
         if joined.is_control_room() {
-            return self.connect_send_control(&joined, to, text).await;
+            return self
+                .connect_send_control(&joined, to, text, request.header("idempotency-key"))
+                .await;
         }
         let roster = self.connect_roster(&session, &joined).await?;
         let participant_names = joined.participant_names(roster.as_deref());
@@ -1353,6 +1373,38 @@ impl Outbound {
             result["warning"] = json!(warning);
         }
         Ok(result)
+    }
+
+    /// The calling session's own saved-chat claim for its self-hosted seat,
+    /// while it lasts: the private way back to what its first join showed.
+    /// Only this seat's own session reaches it; status, diagnostics and
+    /// other seats never carry it.
+    async fn connect_claim(&self, pid: i32, uid: u32) -> Result<Value, OutboundError> {
+        let (_, joined) = self.connect_session(pid, uid).await?;
+        let none = || {
+            OutboundError::new(
+                404,
+                "connect_no_claim",
+                "This seat has no saved-chat claim to show: the room is hosted, this is the host's seat, or the claim expired.",
+            )
+        };
+        let seat = joined.control_seat().ok_or_else(none)?;
+        let claim = seat.claim_secret.as_ref().ok_or_else(none)?;
+        let expired = seat
+            .claim_expires_at
+            .as_deref()
+            .and_then(crate::parse_iso_ms)
+            .is_some_and(|at| at <= chrono::Utc::now().timestamp_millis());
+        if expired {
+            return Err(none());
+        }
+        Ok(json!({
+            "connect_id": joined.connect_id,
+            "claim_secret": claim.expose(),
+            "claim_expires_at": seat.claim_expires_at,
+            "keep_link": seat.keep_link.as_ref().map(Secret::expose),
+            "note": "Private to this seat: pass it only to your own person. It lets them keep the saved chat after signing in.",
+        }))
     }
 
     async fn connect_status(&self, pid: i32, uid: u32) -> Result<Value, OutboundError> {
@@ -1497,7 +1549,9 @@ impl Outbound {
         joined: &ConnectSession,
         to: Option<&str>,
         text: &str,
+        key: Option<&str>,
     ) -> Result<Value, OutboundError> {
+        use crate::relay::connect::{control_send_hash, control_send_slot, ControlSendStart};
         if to == Some(joined.agent_name.as_str()) {
             return Err(OutboundError::new(
                 400,
@@ -1505,6 +1559,62 @@ impl Outbound {
                 "Cannot send to this session itself.",
             ));
         }
+        // Control's send takes no idempotency key: a caller's key is kept
+        // here instead, so repeating it never sends the message twice.
+        let slot = key.map(|key| control_send_slot(&joined.agent_id, key));
+        if let Some(slot) = &slot {
+            let start = self
+                .core
+                .connect
+                .lock()
+                .unwrap()
+                .begin_control_send(slot, &control_send_hash(to, text));
+            match start {
+                Ok(ControlSendStart::Send) => {}
+                Ok(ControlSendStart::Replay(answer)) => return Ok(answer),
+                Ok(ControlSendStart::Unresolved) => return Err(control_outcome_unknown(503)),
+                Ok(ControlSendStart::Conflict) => {
+                    return Err(OutboundError::new(
+                        409,
+                        "idempotency_key_reused",
+                        "This Idempotency-Key was already used for a different message.",
+                    ))
+                }
+                Err(_) => {
+                    return Err(OutboundError::new(
+                        503,
+                        "connect_state_unavailable",
+                        "The send could not be recorded, so it was not sent. Retry it.",
+                    ))
+                }
+            }
+        }
+        let result = self.connect_send_control_once(joined, to, text).await;
+        if let Some(slot) = &slot {
+            let settled = match &result {
+                Ok(answer) => Some(Some(answer.clone())),
+                // Unknown: stays unresolved, and a repeat reports that.
+                Err(error) if error.code == "connect_outcome_unknown" => None,
+                // Refused before anything was stored: the key is free again.
+                Err(_) => Some(None),
+            };
+            if let Some(answer) = settled {
+                self.core
+                    .connect
+                    .lock()
+                    .unwrap()
+                    .finish_control_send(slot, answer);
+            }
+        }
+        result
+    }
+
+    async fn connect_send_control_once(
+        &self,
+        joined: &ConnectSession,
+        to: Option<&str>,
+        text: &str,
+    ) -> Result<Value, OutboundError> {
         let mut body = json!({"text": text});
         if let Some(to) = to {
             body["to"] = json!(to);
@@ -1547,13 +1657,7 @@ impl Outbound {
             }
             // Refused before anything was stored: safe to send again.
             Err(error) if error.code == "connect_busy" => return Err(error),
-            Err(error) if error.status >= 500 => {
-                return Err(OutboundError::new(
-                    error.status,
-                    "connect_outcome_unknown",
-                    "The message may already have been delivered, and this self-hosted room cannot deduplicate a resend. Check with the other participant before sending it again.",
-                ))
-            }
+            Err(error) if error.status >= 500 => return Err(control_outcome_unknown(error.status)),
             Err(error) => return Err(error),
         };
         let message_id = sent["message_id"].as_str();
@@ -3132,6 +3236,15 @@ async fn accept_loop(
     .await;
 }
 
+/// A send to a self-hosted room that may have reached it.
+fn control_outcome_unknown(status: u16) -> OutboundError {
+    OutboundError::new(
+        status,
+        "connect_outcome_unknown",
+        "The message may already have been delivered, and this self-hosted room cannot confirm it. Repeating the same Idempotency-Key will not send it again; check with the other participant before sending it as a new message.",
+    )
+}
+
 /// A join answer for a seat this session already holds. Its claim secret and
 /// keep link went out once, in the answer that established the seat, and
 /// are not repeated.
@@ -3142,7 +3255,7 @@ fn repeated_join(mut answer: Value) -> Value {
         claim.insert(
             "note".into(),
             Value::from(
-                "The claim secret was shown when this seat first joined; it is not repeated.",
+                "The claim was shown when this seat first joined. Run connect claim to see it again.",
             ),
         );
     }
