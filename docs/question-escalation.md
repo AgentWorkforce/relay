@@ -34,9 +34,12 @@ as `question_escalation_coverage`.
    that expires first has its open items cancelled.
 
 2. **A direct message**, otherwise: to the agent named in
-   `question_escalation_inbox`, or the owner's person identity where the
-   inbox is not served (an older Cloud or Control answers `404`, or nobody is
-   signed in). The answer is a reply `answer <ref> <n|text>`.
+   `question_escalation_inbox`, or to the owner's person identity whenever
+   the inbox does not take the question: nobody is signed in, the install is
+   gate-only, the site refuses it (an older Cloud or Control, an expired
+   sign-in, any 4xx), or filing takes longer than 8 seconds. Items filed by
+   a failed or late attempt are cancelled. The answer is a reply
+   `answer <ref> <n|text>`.
 
 A question that cannot be taken over either way is asked in the session as
 it would be with escalation off.
