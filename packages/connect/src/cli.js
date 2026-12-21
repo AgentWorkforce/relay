@@ -320,10 +320,7 @@ async function run(options) {
   }
 
   if (options.command === 'claim') {
-    const response = requireSessionOk(
-      await requestJson(probe.socketPath, { path: '/connect/claim' }),
-      probe
-    );
+    const response = requireSessionOk(await requestJson(probe.socketPath, { path: '/connect/claim' }), probe);
     if (options.json) printJson(response);
     else process.stdout.write(`${keepLines(response.data).join('\n')}\n`);
     return;
