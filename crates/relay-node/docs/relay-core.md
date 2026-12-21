@@ -674,8 +674,14 @@ question). A read returns `status` (`pending`, `answered`, `expired` or
 `cancelled`), `answer`, `choice_ids`, the first of them as `choice_id`, and
 `other` for words typed beside or in place of a choice. A session with the
 hosted MCP tools passes the choices itself, Yes and No included, with
-`inbox_version: 1`. Hook-captured harness questions file through the same
-Cloud route with the same choice ids.
+`inbox_version: 1`.
+
+This route serves explicit owner-inbox requests only. A question a harness
+hook captures on its own (for example Claude Code's `AskUserQuestion` or
+Copilot's `ask_user`) still goes to the owner as a direct
+message with numbered options (`question::Core::escalate_question`, and
+`escalate_copilot_question` for Copilot), answered in words: it has no
+request ID to read and no structured choice ids.
 
 Agents on the session socket use `ask-owner-question` and
 `get-owner-question`. `ask-owner-question` takes `--severity`,
