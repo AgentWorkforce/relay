@@ -47,7 +47,34 @@ fn filed_ids(outcomes: &[Filed]) -> Vec<String> {
 /// The longest filing a question's items may take: well inside the hook's
 /// own limit (`ROUTE_LIMIT`), so a slow inbox still leaves time to send the
 /// question as a direct message instead.
+#[cfg(not(test))]
 const FILE_LIMIT: Duration = Duration::from_secs(8);
+#[cfg(test)]
+const FILE_LIMIT: Duration = Duration::from_millis(300);
+
+/// How long a question that fell back to a direct message keeps its same
+/// asks from trying the inbox: a caller that waited on the failed attempt
+/// sends the same direct message (one record) instead of filing a second
+/// item beside it.
+const FELL_BACK_FOR: Duration = Duration::from_secs(20);
+
+/// Questions that fell back to a direct message: by base key and agent id.
+fn fell_back() -> MutexGuard<'static, HashMap<(String, String), Instant>> {
+    static FELL: OnceLock<Mutex<HashMap<(String, String), Instant>>> = OnceLock::new();
+    let mut fell = FELL
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    fell.retain(|_, at| at.elapsed() < FELL_BACK_FOR);
+    fell
+}
+
+/// Releases `reference`, which the inbox did not take, so the question goes
+/// as a direct message; its same asks follow it there for a while.
+fn fall_back(reference: &str, base_key: &str, agent_id: &str) {
+    fell_back().insert((base_key.to_string(), agent_id.to_string()), Instant::now());
+    release(reference);
+}
 
 /// The idempotency key of item `index`: the record's key hashed, so a long
 /// session id never makes two items share a key.
@@ -162,6 +189,9 @@ impl Core {
             return None;
         }
         let account = self.plugins.cloud.account()?;
+        if fell_back().contains_key(&(base_key.to_string(), registration.agent_id.clone())) {
+            return None;
+        }
         let record = Record {
             target: registration.target.clone(),
             agent_id: registration.agent_id.clone(),
@@ -241,10 +271,24 @@ impl Core {
                 }
             });
         }
-        let outcomes = match tokio::time::timeout(FILE_LIMIT, outcome).await {
+        let mut outcome = outcome;
+        let outcomes = match tokio::time::timeout(FILE_LIMIT, &mut outcome).await {
             Ok(Ok(outcomes)) => outcomes,
             _ => {
-                release(&reference);
+                // Closed first: what the filing sends from now on is refused
+                // and cancelled there; what it sent just before is read here
+                // and cancelled too.
+                outcome.close();
+                if let Ok(late) = outcome.try_recv() {
+                    let ids = filed_ids(&late);
+                    let cloud = self.plugins.cloud.clone();
+                    let (path, agent_id, token) =
+                        (path.clone(), registration.agent_id.clone(), token.clone());
+                    tokio::spawn(async move {
+                        cancel(cloud.as_ref(), &path, (&agent_id, &token), &ids).await;
+                    });
+                }
+                fall_back(&reference, base_key, &registration.agent_id);
                 crate::relay::diagnostics::write(format_args!(
                     "question from @{} not filed in the owner's inbox within {FILE_LIMIT:?}; \
 sent as a direct message",
@@ -267,7 +311,7 @@ sent as a direct message",
             tokio::spawn(async move {
                 cancel(cloud.as_ref(), &path, (&agent_id, &token), &items).await;
             });
-            release(&reference);
+            fall_back(&reference, base_key, &registration.agent_id);
             crate::relay::diagnostics::write(format_args!(
                 "question from @{} not filed in the owner's inbox ({why}); sent as a direct \
 message",

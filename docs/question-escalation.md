@@ -61,5 +61,7 @@ POST /cloud/api/v1/workspaces/{workspace}/messaging/owner-questions
    choice_ids, choice_id, …}
 ```
 
-Filing is idempotent by key: a question asked again while its outcome is
-unknown is filed again under the same keys, and the site replays the item.
+Each item is filed under its own idempotency key, so a retried request
+replays the same item. A question the inbox did not take is not retried
+there: it goes as a direct message, and the same question asked again within
+20 seconds follows it.

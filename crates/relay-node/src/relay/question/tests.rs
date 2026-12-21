@@ -2564,7 +2564,7 @@ async fn a_refusing_or_slow_inbox_falls_back_to_a_direct_message() {
             }),
             Duration::ZERO,
         ),
-        ("slow", None, Duration::from_secs(9)),
+        ("slow", None, Duration::from_millis(600)),
     ];
     for (case, error, delay) in cases {
         let mode = Arc::new(std::sync::atomic::AtomicU8::new(ACCEPT));
@@ -2605,32 +2605,69 @@ async fn a_refusing_or_slow_inbox_falls_back_to_a_direct_message() {
 #[tokio::test]
 async fn a_codex_request_is_released_when_its_item_closes() {
     let (base, _hits) = relaycast(false);
+    let thread = "thread-inbox-codex";
     let asker = registration(
         "asker-inbox-codex",
-        Target::new(SessionKind::Codex, "thread-inbox-codex"),
+        Target::new(SessionKind::Codex, thread),
         &base,
     );
     let cloud = InboxCloud::new([json!({"status": "cancelled"})]);
     let injector = Scripted::new([]);
     let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
-    let input = input();
-    let asked = Asked {
-        questions: text::claude_questions(&input),
-        input: &input,
-        cwd: "",
-        via: Via::Codex {
-            request: "req-inbox-codex".into(),
-        },
-    };
-    let Escalation::Sent { reference, .. } = core.escalate_question(&asker, asked).await else {
-        panic!("filed");
-    };
-    until("the record closed", || {
-        state_of(&reference) == Some(State::Expired)
+    let notice = drive::open_request(
+        thread,
+        json!({"id": 9, "method": "item/tool/requestUserInput", "params": {
+            "threadId": thread, "turnId": "t", "itemId": "i",
+            "questions": [{"id": "db", "header": "Database", "question": "Which?",
+                "options": [{"label": "Postgres", "description": ""},
+                            {"label": "SQLite", "description": ""}]}],
+        }}),
+    );
+    assert!(core.escalate_codex_question(&asker, &notice).await);
+    assert_eq!(cloud.calls("file").len(), 1, "filed in the inbox");
+    until("the request answered", || {
+        drive::recorded_answer(&notice.reference).is_some()
     })
     .await;
+    assert_eq!(
+        drive::recorded_answer(&notice.reference),
+        Some(json!({"answers": {}}))
+    );
     assert!(
         injector.typed().is_empty(),
         "a Codex request is answered, not typed"
     );
+}
+
+/// A question that just fell back to a direct message is not filed in the
+/// inbox by its same ask a moment later: one record, one direct message.
+#[tokio::test]
+async fn the_same_ask_after_a_fallback_follows_it_to_the_direct_message() {
+    use crate::relay::cloud_session::CloudError;
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(ACCEPT));
+    let (base, hits) = relaycast_with(mode, &[("owner", "agent-owner")]);
+    let asker = registration(
+        "asker-fell-back",
+        Target::new(SessionKind::ClaudeTerminal, "sess-fell-back"),
+        &base,
+    );
+    let cloud = InboxCloud::refusing(&base, Some(CloudError::Rejected), Duration::ZERO);
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let first = core.escalate_question(&asker, asked(&input())).await;
+    let second = core.escalate_question(&asker, asked(&input())).await;
+    let (Escalation::Sent { reference: a, .. }, Escalation::Sent { reference: b, .. }) =
+        (&first, &second)
+    else {
+        panic!("{first:?} {second:?}");
+    };
+    assert_eq!(a, b, "the open direct message");
+    assert_eq!(cloud.calls("file").len(), 1, "tried in the inbox once");
+    let dms = hits
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|hit| hit.starts_with("POST /v1/dm"))
+        .count();
+    assert_eq!(dms, 1);
 }
