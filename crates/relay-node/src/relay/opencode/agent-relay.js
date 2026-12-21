@@ -142,18 +142,33 @@ function tagV2(event) {
 
 // The probe's flags for an ask_owner_question tool call. Each value rides
 // in one `--flag=value` argument, so none can be read as another flag.
+const CHOICE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
 function ownerQuestionArgs(input) {
   const args = ["--severity", String(input.severity ?? ""), `--idempotency-key=${input.idempotency_key ?? ""}`];
   if (input.yes_no === true) args.push("--yes-no");
-  const choices = Array.isArray(input.choices) ? input.choices : [];
-  for (const choice of choices) args.push(`--choice=${choice?.id ?? ""}=${choice?.label ?? ""}`);
+  if (input.choices !== undefined && !Array.isArray(input.choices)) throw new Error("choices must be a list of {id, label, description?}.");
+  const choices = input.choices ?? [];
   for (const choice of choices) {
-    if (typeof choice?.description === "string" && choice.description) {
-      args.push(`--describe=${choice.id ?? ""}=${choice.description}`);
+    // An id with "=" or any other character would be split differently by the probe.
+    if (typeof choice?.id !== "string" || !CHOICE_ID.test(choice.id) || typeof choice.label !== "string") {
+      throw new Error("Each choice needs an id of 1-64 letters, digits, _ or - and a label.");
     }
+    args.push(`--choice=${choice.id}=${choice.label}`);
+  }
+  for (const choice of choices) {
+    if (choice.description !== undefined && typeof choice.description !== "string") {
+      throw new Error("A choice description must be text.");
+    }
+    if (choice.description) args.push(`--describe=${choice.id}=${choice.description}`);
   }
   if (input.multi_select === true) args.push("--multi-select");
   if (input.allow_other === true) args.push("--allow-other");
+  if (input.expires_in_minutes !== undefined) {
+    const minutes = Number(input.expires_in_minutes);
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) throw new Error("expires_in_minutes must be 1-1440.");
+    args.push(`--expires-in-minutes=${minutes}`);
+  }
   return args;
 }
 
@@ -210,9 +225,15 @@ function ownerTools() {
         },
         multi_select: { type: "boolean", description: "Let the owner pick several choices." },
         allow_other: { type: "boolean", description: "Let the owner answer in words instead." },
+        expires_in_minutes: {
+          type: "integer",
+          minimum: 1,
+          maximum: 1440,
+          description: "How long the question waits (60 when omitted). Ask again with a new key once it expires.",
+        },
       },
       required: ["question", "severity", "idempotency_key"],
-      execute: (input, context) => run("ask-owner-question", ownerQuestionArgs(input), context.sessionID, input.question),
+      execute: async (input, context) => run("ask-owner-question", ownerQuestionArgs(input), context.sessionID, input.question),
     },
     {
       name: "get_owner_question",
@@ -244,6 +265,7 @@ async function ownerToolsV1() {
     const zod = (schema) => {
       if (schema.enum) return z.enum(schema.enum);
       if (schema.type === "boolean") return z.boolean();
+      if (schema.type === "integer") return z.number().int().min(schema.minimum).max(schema.maximum);
       if (schema.type === "array") return z.array(zod(schema.items)).min(schema.minItems).max(schema.maxItems);
       if (schema.type === "object") {
         return z.object(Object.fromEntries(Object.entries(schema.properties).map(([key, field]) => [

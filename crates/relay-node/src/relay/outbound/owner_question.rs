@@ -24,7 +24,7 @@ const MAX_QUESTION: usize = 4_000;
 const MAX_LABEL: usize = 200;
 const MAX_DESCRIPTION: usize = 500;
 /// The fields a structured ask takes; any other is refused.
-const ASK_FIELDS: [&str; 7] = [
+const ASK_FIELDS: [&str; 8] = [
     "question",
     "severity",
     "idempotency_key",
@@ -32,7 +32,11 @@ const ASK_FIELDS: [&str; 7] = [
     "yes_no",
     "multi_select",
     "allow_other",
+    "expires_in_minutes",
 ];
+/// The longest a question waits for its answer (the inbox's version-1 cap);
+/// without `expires_in_minutes` it waits 60 minutes.
+pub(crate) const MAX_EXPIRES_IN_MINUTES: u64 = 1_440;
 
 /// Cloud's route for the owner's questions in `workspace`, under the
 /// signed-in Desktop's `/cloud/api/v1`: it files a question, and reads one by
@@ -60,6 +64,15 @@ pub(crate) fn yes_no_choices() -> Value {
 
 fn text_field(value: &str, max: usize) -> bool {
     !value.trim().is_empty() && value.encode_utf16().count() <= max && !value.contains('\0')
+}
+
+/// A choice's label or description, as the inbox takes it: no control
+/// character other than a tab or line break.
+fn choice_text(value: &str, max: usize) -> bool {
+    text_field(value, max)
+        && !value
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
 }
 
 fn input(request: &Request) -> Result<Value, OutboundError> {
@@ -114,7 +127,7 @@ pub(crate) fn ask_object(value: &Value) -> Result<Value, OutboundError> {
         .find(|key| !ASK_FIELDS.contains(&key.as_str()))
     {
         return Err(invalid(&format!(
-            "Remove {field:?}: an owner question takes question, severity, idempotency_key, choices, yes_no, multi_select and allow_other."
+            "Remove {field:?}: an owner question takes question, severity, idempotency_key, choices, yes_no, multi_select, allow_other and expires_in_minutes."
         )));
     }
     let severity = value["severity"].as_str().unwrap_or_default();
@@ -144,7 +157,27 @@ pub(crate) fn ask_object(value: &Value) -> Result<Value, OutboundError> {
         (_, true) => return Err(invalid("Use yes_no or choices, not both.")),
         (choices, false) => Some(checked_choices(choices)?),
     };
-    let mut body = json!({"question": question, "severity": severity, "idempotency_key": key});
+    // Version 1 of the inbox: structured choices, a 60-minute default
+    // lifetime and a 1440-minute cap.
+    let mut body = json!({
+        "question": question,
+        "severity": severity,
+        "idempotency_key": key,
+        "inbox_version": 1,
+    });
+    match &value["expires_in_minutes"] {
+        Value::Null => {}
+        minutes => match minutes.as_u64() {
+            Some(minutes @ 1..=MAX_EXPIRES_IN_MINUTES) => {
+                body["expires_in_minutes"] = json!(minutes)
+            }
+            _ => {
+                return Err(invalid(
+                    "Set expires_in_minutes to a whole number of minutes from 1 to 1440.",
+                ))
+            }
+        },
+    }
     match choices {
         Some(choices) => {
             body["choices"] = choices;
@@ -194,7 +227,7 @@ fn checked_choices(choices: &Value) -> Result<Value, OutboundError> {
         let label = choice["label"]
             .as_str()
             .map(str::trim)
-            .filter(|label| text_field(label, MAX_LABEL));
+            .filter(|label| choice_text(label, MAX_LABEL));
         let (Some(id), Some(label)) = (id, label) else {
             return Err(refused());
         };
@@ -206,7 +239,7 @@ fn checked_choices(choices: &Value) -> Result<Value, OutboundError> {
         match &choice["description"] {
             Value::Null => {}
             Value::String(text) if text.trim().is_empty() => {}
-            Value::String(text) if text_field(text, MAX_DESCRIPTION) => {
+            Value::String(text) if choice_text(text.trim(), MAX_DESCRIPTION) => {
                 checked["description"] = json!(text.trim());
             }
             _ => return Err(refused()),
@@ -219,7 +252,8 @@ fn checked_choices(choices: &Value) -> Result<Value, OutboundError> {
 /// Calls through Copilot's authenticated question hook use the tool's name
 /// followed by a JSON object in the built-in ask_user's question field.
 pub(super) fn copilot_input(question: &str) -> Option<Result<Value, OutboundError>> {
-    let (tool, args) = question.split_once(' ')?;
+    let question = question.trim_start();
+    let (tool, args) = question.split_at(question.find(char::is_whitespace)?);
     if !matches!(tool, "ask_owner_question" | "get_owner_question") {
         return None;
     }
@@ -277,6 +311,7 @@ fn response(value: Value, expected_id: Option<&str>) -> Result<Value, OutboundEr
         "answer": question["answer"],
         "choice_id": choice_ids.first(),
         "choice_ids": choice_ids,
+        "other": question["other"].as_str(),
         "expires_at": question["expires_at"],
     }))
 }
@@ -389,12 +424,15 @@ impl Outbound {
         let account = cloud
             .account()
             .ok_or_else(|| cloud_error(CloudError::SignedOut))?;
+        // Stores from the first build kept no key on the registration: its
+        // key is then the current one when the origin matches (`key_for`).
+        let key = self.core.key_for(&registration);
         let matches_workspace = self.core.store.read(|store| {
             store.cloud.as_ref().is_some_and(|workspace| {
                 workspace.account_workspace_id.as_deref() == Some(account.workspace_id.as_str())
                     && workspace.base_url == registration.base_url
                     && !workspace.key.expose().is_empty()
-                    && registration.workspace_key.as_ref() == Some(&workspace.key)
+                    && key.as_ref() == Some(&workspace.key)
                     && registration.gate.is_none()
             }) && store
                 .agent_owners
@@ -462,6 +500,7 @@ mod tests {
                 "question": "Ship the release?",
                 "severity": "blocking",
                 "idempotency_key": "release-1",
+                "inbox_version": 1,
                 "choices": [{"id": "yes", "label": "Yes"}, {"id": "no", "label": "No"}],
             })
         );
@@ -526,6 +565,8 @@ mod tests {
             json!([choice(1), {"id": "b", "label": "x".repeat(201)}]),
             json!([choice(1), {"id": "b", "label": "x", "description": "x".repeat(501)}]),
             json!([choice(1), {"id": "b", "label": "x", "owner": "other"}]),
+            json!([choice(1), {"id": "b", "label": "x\u{7}y"}]),
+            json!([choice(1), {"id": "b", "label": "x", "description": "a\u{1b}[31m"}]),
             json!([choice(1), "b"]),
             json!("o1,o2"),
         ] {
@@ -533,6 +574,26 @@ mod tests {
         }
         assert!(ask(json!({"multi_select": true})).is_err());
         assert!(ask(json!({"allow_other": true})).is_err());
+        // A line break in a description is fine.
+        assert!(ask(
+            json!({"choices": [choice(1), {"id": "b", "label": "x", "description": "a\nb"}]})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn a_question_waits_up_to_a_day() {
+        assert!(ask(json!({})).unwrap().get("expires_in_minutes").is_none());
+        assert_eq!(
+            ask(json!({"expires_in_minutes": 1440})).unwrap()["expires_in_minutes"],
+            1440
+        );
+        for minutes in [json!(0), json!(1441), json!(1.5), json!("60"), json!(-1)] {
+            assert!(
+                ask(json!({"expires_in_minutes": minutes})).is_err(),
+                "{minutes}"
+            );
+        }
     }
 
     #[test]
@@ -591,7 +652,8 @@ mod tests {
             answered,
             json!({
                 "request_id": "huq_abcdefgh", "status": "answered", "severity": "blocking",
-                "answer": "Yes", "choice_id": "yes", "choice_ids": ["yes"], "expires_at": null,
+                "answer": "Yes", "choice_id": "yes", "choice_ids": ["yes"], "other": null,
+                "expires_at": null,
             })
         );
         // A lone choice_id is read as the one chosen id.
@@ -655,5 +717,12 @@ mod tests {
             json!({"request_id": "huq_abcdefgh"})
         );
         assert!(copilot_input("Which branch?").is_none());
+        // Any whitespace after the tool's name, never Copilot's own dialog.
+        let spaced = copilot_input(
+            "  ask_owner_question\n{\"question\":\"Ship?\",\"severity\":\"urgent\",\"idempotency_key\":\"k\"}",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(spaced["severity"], "urgent");
     }
 }

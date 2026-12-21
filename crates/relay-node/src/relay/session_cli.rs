@@ -151,6 +151,9 @@ pub struct OwnerOptions {
     pub choices: Vec<OwnerChoice>,
     pub multi_select: bool,
     pub allow_other: bool,
+    /// How long the question waits for its answer (1–1440 minutes; 60
+    /// when unset).
+    pub expires_in_minutes: Option<u64>,
 }
 
 impl OwnerOptions {
@@ -178,6 +181,9 @@ impl OwnerOptions {
         }
         if self.allow_other {
             object["allow_other"] = json!(true);
+        }
+        if let Some(minutes) = self.expires_in_minutes {
+            object["expires_in_minutes"] = json!(minutes);
         }
     }
 }
@@ -530,6 +536,9 @@ impl SessionCommand {
         }
         if options.allow_other {
             args.push("--allow-other".into());
+        }
+        if let Some(minutes) = options.expires_in_minutes {
+            args.extend(["--expires-in-minutes".into(), minutes.to_string()]);
         }
         if *connect {
             args.push("--connect".into());

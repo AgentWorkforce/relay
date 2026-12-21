@@ -274,6 +274,10 @@ pub enum RelayCommands {
         /// Let the owner answer in words instead of a choice.
         #[arg(long)]
         allow_other: bool,
+        /// How long the question waits for its answer, 1–1440 minutes
+        /// (60 when omitted). Ask again with a new key once it expires.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=1440))]
+        expires_in_minutes: Option<u64>,
         /// Ask through the Relay Connect room the calling session joined.
         #[arg(long)]
         connect: bool,
@@ -597,6 +601,7 @@ fn owner_options(
         choices,
         multi_select,
         allow_other,
+        expires_in_minutes: None,
     }
 }
 
@@ -726,6 +731,7 @@ pub fn session_command(
             describe,
             multi_select,
             allow_other,
+            expires_in_minutes,
             connect,
             body,
         } => (
@@ -734,7 +740,10 @@ pub fn session_command(
                 severity: severity.clone(),
                 idempotency_key: idempotency_key.clone(),
                 connect: *connect,
-                options: owner_options(*yes_no, choice, describe, *multi_select, *allow_other),
+                options: crate::relay::session_cli::OwnerOptions {
+                    expires_in_minutes: *expires_in_minutes,
+                    ..owner_options(*yes_no, choice, describe, *multi_select, *allow_other)
+                },
             },
             body.as_deref(),
         ),

@@ -649,7 +649,7 @@ impl Outbound {
         crate::relay::hosted_mcp::CodexSocketCommands::for_probe_with_membership(
             &super::super::fetch::probe_executable()?,
             &socket,
-            self.core.connect_for(target).is_some(),
+            self.core.owner_questions_via_connect(target),
         )
     }
 }

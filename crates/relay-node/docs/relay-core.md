@@ -666,16 +666,22 @@ description?}` (ids of 1–64 letters, digits, `_` or `-`, labels up to 200 and
 descriptions up to 500 UTF-16 code units), with `multi_select` to allow
 several and `allow_other` to allow an answer in words. The core expands
 `yes_no` before it sends the question (`outbound::owner_question::ask_object`)
-and refuses any other field, so Cloud never sees `yes_no`. A read returns
-`status` (`pending`, `answered`, `expired` or `cancelled`), `answer`,
-`choice_ids` and the first of them as `choice_id`. Hook-captured harness
-questions file through the same Cloud route with the same choice ids
-(`question::owner_inbox`).
+and refuses any other field, so Cloud never sees `yes_no`. Every question goes
+as inbox version 1 (`inbox_version: 1`): it waits 60 minutes for its answer
+unless it sets `expires_in_minutes` (1–1440), and once it reads `expired` the
+agent asks again with a new idempotency key (the same key replays the expired
+question). A read returns `status` (`pending`, `answered`, `expired` or
+`cancelled`), `answer`, `choice_ids`, the first of them as `choice_id`, and
+`other` for words typed beside or in place of a choice. A session with the
+hosted MCP tools passes the choices itself, Yes and No included, with
+`inbox_version: 1`. Hook-captured harness questions file through the same
+Cloud route with the same choice ids.
 
 Agents on the session socket use `ask-owner-question` and
 `get-owner-question`. `ask-owner-question` takes `--severity`,
 `--idempotency-key`, `--yes-no`, `--choice ID=LABEL` (repeated),
-`--describe ID=TEXT`, `--multi-select` and `--allow-other`, and sends the
+`--describe ID=TEXT`, `--multi-select`, `--allow-other` and
+`--expires-in-minutes N`, and sends the
 question and its options as one JSON object to `POST /owner/questions`; that
 route also takes the plain form, the question's text with `severity` and
 `idempotency_key` in the query. They keep the returned request ID and reuse

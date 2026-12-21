@@ -119,6 +119,19 @@ test(
       schema: {
         string: () => field({ type: 'string' }),
         boolean: () => field({ type: 'boolean' }),
+        number: () => {
+          const number = field({ type: 'number' });
+          number.int = () => {
+            const int = field({ type: 'integer' });
+            int.min = (min) => {
+              const ranged = field({ type: 'integer', minimum: min });
+              ranged.max = (max) => field({ type: 'integer', minimum: min, maximum: max });
+              return ranged;
+            };
+            return int;
+          };
+          return number;
+        },
         enum: (values) => field({ enum: values }),
         array: (items) => field({ type: 'array', items }),
         object: (properties) => field({ type: 'object', properties }),
@@ -172,6 +185,7 @@ test(
         ],
         multi_select: true,
         allow_other: true,
+        expires_in_minutes: 240,
       };
       assert.deepEqual(JSON.parse(await call(names[0], structured, session)).args.slice(3), [
         '--severity',
@@ -182,7 +196,16 @@ test(
         '--describe=main=--the default',
         '--multi-select',
         '--allow-other',
+        '--expires-in-minutes=240',
       ]);
+      for (const choices of [
+        'main,next',
+        [{ id: 'a=b', label: 'A' }, { id: 'c', label: 'C' }],
+        [{ id: 7, label: 'Seven' }, { id: 'c', label: 'C' }],
+      ]) {
+        await assert.rejects(async () => call(names[0], { ...ask, choices }, session), /choice/);
+      }
+      await assert.rejects(async () => call(names[0], { ...ask, expires_in_minutes: 2000 }, session), /1-1440/);
       assert.deepEqual(
         JSON.parse(await call(names[0], { ...ask, yes_no: true }, session)).args.slice(-1),
         ['--yes-no']
@@ -203,6 +226,7 @@ test(
       assert.equal(args.yes_no.isOptional, true);
       assert.deepEqual(args.severity.enum, ['blocking', 'urgent', 'normal']);
       assert.equal(args.choices.maxItems, 10);
+      assert.equal(args.expires_in_minutes.maximum, 1440);
       assert.equal(args.choices.items.properties.description.isOptional, true);
       await checkTransport((name, args, context) => v1.tool[name].execute(args, context));
     } finally {

@@ -107,8 +107,9 @@ impl ReportBack {
                     idempotency key and severity \"blocking\" when dependent work has stopped, \
                     \"urgent\" when the answer is time-sensitive, or \"normal\". Set yes_no for a yes/no \
                     question; for other fixed answers give 2–10 choices, with multi_select or \
-                    allow_other when they apply. Never ask your owner a question in your chat output. \
-                    Reuse the key on retry. Keep the returned ID and use get_owner_question to check \
+                    allow_other when they apply, and expires_in_minutes to wait longer than 60 \
+                    minutes. Never ask your owner a question in your chat output. Reuse the key on \
+                    retry, and use a new key to ask again once it reads expired. Keep the returned ID and use get_owner_question to check \
                     the answer; its choice_ids name the chosen answers. If either tool is missing \
                     or returns an error, immediately report the blocker and the missing tool or error to \
                     whoever assigned the work."

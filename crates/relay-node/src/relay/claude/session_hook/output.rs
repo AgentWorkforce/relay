@@ -40,6 +40,8 @@ pub enum StatusRead {
         /// Desktop syncs to Cloud. Same as `address` unless renamed.
         link_address: String,
         mcp: McpAccess,
+        /// It joined a hosted Relay Connect room, so asks its owner through
+        /// that room's seat (`owner_questions_via_connect`).
         connect_joined: bool,
     },
     Again,
@@ -103,7 +105,7 @@ pub fn read_status(http_status: u16, body: &[u8]) -> StatusRead {
                 // registered one.
                 link_address: session["link_address"].as_str().unwrap_or(address).into(),
                 mcp: McpAccess::parse(session["mcp"].as_str()),
-                connect_joined: session["connect_joined"] == true,
+                connect_joined: session["owner_questions_via_connect"] == true,
             };
         }
         // Only when the core says this session will join: automatic

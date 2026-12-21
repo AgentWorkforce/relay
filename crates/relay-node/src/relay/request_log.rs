@@ -521,7 +521,6 @@ mod tests {
                 .find(|entry| entry.id == capture.id)
                 .unwrap();
             assert_eq!(entry.status, Some(502));
-            assert!(!entry.endpoint.ends_with("/owner-questions"));
             assert_eq!(entry.request, "[redacted]");
             assert_eq!(entry.response, "[redacted]");
         }

@@ -87,7 +87,7 @@ async fn copilot_owner_questions_ride_the_verified_native_question_hook() {
     assert_eq!(
         calls,
         vec![
-            json!({"agent_id":copilot.id,"agent_token":copilot.token,"question":"Which scope?","severity":"urgent","idempotency_key":"scope"}),
+            json!({"agent_id":copilot.id,"agent_token":copilot.token,"question":"Which scope?","severity":"urgent","idempotency_key":"scope","inbox_version":1}),
             json!({"agent_id":copilot.id,"agent_token":copilot.token,"request_id":"huq_copilot1"}),
         ]
     );
@@ -182,6 +182,31 @@ async fn socket_owner_questions_use_the_calling_registration_and_private_cloud_i
         .unwrap();
     assert_eq!(result["choice_ids"], json!(["yes"]));
     assert_eq!(result["choice_id"], "yes");
+    // A registration saved by the first build kept no workspace key: it acts
+    // with the current one when its origin matches, and can still ask.
+    h.core
+        .store
+        .update(|store| {
+            for registration in &mut store.registrations {
+                registration.workspace_key = None;
+            }
+        })
+        .unwrap();
+    cloud.answer(
+        "POST",
+        cloud_path,
+        Ok(json!({"request_id": "huq_native03", "status": "pending", "severity": "urgent"})),
+    );
+    let legacy = h
+        .call_text(
+            IN_CODEX,
+            "POST",
+            "/owner/questions?severity=urgent&idempotency_key=legacy",
+            "Still there?",
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy["request_id"], "huq_native03");
     assert_eq!(
         code(
             h.call_text(
@@ -219,7 +244,7 @@ async fn socket_owner_questions_use_the_calling_registration_and_private_cloud_i
                 Some(json!({
                     "agent_id": agent.id, "agent_token": agent.token,
                     "question": "Which branch should I use?", "severity": "blocking",
-                    "idempotency_key": "branch-choice"
+                    "idempotency_key": "branch-choice", "inbox_version": 1
                 }))
             ),
             (
@@ -235,7 +260,17 @@ async fn socket_owner_questions_use_the_calling_registration_and_private_cloud_i
                 Some(json!({
                     "agent_id": agent.id, "agent_token": agent.token,
                     "question": "Ship it?", "severity": "normal", "idempotency_key": "ship",
+                    "inbox_version": 1,
                     "choices": [{"id": "yes", "label": "Yes"}, {"id": "no", "label": "No"}]
+                }))
+            ),
+            (
+                "POST".into(),
+                cloud_path.into(),
+                Some(json!({
+                    "agent_id": agent.id, "agent_token": agent.token,
+                    "question": "Still there?", "severity": "urgent", "idempotency_key": "legacy",
+                    "inbox_version": 1
                 }))
             ),
         ]
@@ -382,7 +417,7 @@ async fn connect_owner_questions_use_only_the_joined_room_seat() {
                 token.clone(),
                 json!({
                     "question": "Which change should I review?", "severity": "urgent",
-                    "idempotency_key": "review-blocker"
+                    "idempotency_key": "review-blocker", "inbox_version": 1
                 })
             ),
             (
@@ -7826,6 +7861,22 @@ async fn a_self_hosted_room_is_joined_over_its_own_contract_and_delivers_once() 
     // The claim secret is shown to this seat; the bearer never is.
     assert_eq!(joined["claim"]["claim_secret"], "rc_claim_guest");
     assert!(!joined.to_string().contains("rc_seat_"));
+    // A self-hosted room has no owner inbox route: its join names none, and
+    // its seat bearer never goes to Cloud's room route.
+    assert!(joined.get("owner_question_instructions").is_none());
+    assert_eq!(
+        code(
+            h.call_text(
+                IN_CODEX,
+                "POST",
+                "/connect/owner/questions?severity=blocking&idempotency_key=room",
+                "Which branch?",
+            )
+            .await
+        ),
+        (501, "owner_inbox_unavailable".into())
+    );
+    assert!(h.join.owner_questions.lock().unwrap().is_empty());
     let join = h.join.control_calls("join").pop().unwrap();
     assert_eq!(
         join.1,

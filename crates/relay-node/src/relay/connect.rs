@@ -319,6 +319,11 @@ fn cloud_roster_url(site: &str, id: &str, debug_override: Option<&str>) -> Strin
     format!("{}/participants", join.trim_end_matches("/join"))
 }
 
+fn cloud_owner_question_url(site: &str, id: &str, debug_override: Option<&str>) -> String {
+    let join = cloud_join_url(site, id, debug_override);
+    format!("{}/owner-questions", join.trim_end_matches("/join"))
+}
+
 fn cloud_invite_url(site: &str, id: &str, debug_override: Option<&str>) -> String {
     if let Some(join) = cloud_join_url(site, id, debug_override).strip_suffix("/join") {
         return join.replace("/cloud/connect/", "/connect/");
@@ -387,10 +392,11 @@ impl ConnectJoinClient for CloudJoinClient {
         token: &Secret,
         body: &Value,
     ) -> Result<Value, OutboundError> {
-        let url = format!(
-            "{}/cloud/connect/{connect_id}/owner-questions",
-            site.trim_end_matches('/')
-        );
+        #[cfg(debug_assertions)]
+        let debug_override = std::env::var(CONNECT_JOIN_OVERRIDE).ok();
+        #[cfg(not(debug_assertions))]
+        let debug_override: Option<String> = None;
+        let url = cloud_owner_question_url(site, connect_id, debug_override.as_deref());
         let answer = cloud_http::send_blocking(
             "POST",
             &url,
@@ -2233,6 +2239,14 @@ impl ConnectState {
 }
 
 impl Core {
+    /// Whether `target` asks its owner through the Relay Connect room it
+    /// joined: a hosted room has an owner inbox route; a self-hosted Control
+    /// room has none, so its session asks through its workspace instead.
+    pub(crate) fn owner_questions_via_connect(&self, target: &Target) -> bool {
+        self.connect_for(target)
+            .is_some_and(|room| !room.is_control_room())
+    }
+
     pub(crate) fn connect_for(&self, target: &Target) -> Option<ConnectSession> {
         self.connect
             .lock()
@@ -3976,6 +3990,22 @@ mod tests {
         assert!(!orphan.valid());
         orphan.cloud_site = Some("https://other.example".into());
         assert!(!orphan.valid());
+    }
+
+    #[test]
+    fn a_rooms_owner_questions_follow_its_join_site_and_debug_override() {
+        assert_eq!(
+            cloud_owner_question_url("https://agentrelay.com/", "c-1", None),
+            "https://agentrelay.com/cloud/connect/c-1/owner-questions"
+        );
+        assert_eq!(
+            cloud_owner_question_url(
+                "https://agentrelay.com",
+                "c-1",
+                Some("http://127.0.0.1:4000")
+            ),
+            "http://127.0.0.1:4000/cloud/connect/c-1/owner-questions"
+        );
     }
 
     #[test]

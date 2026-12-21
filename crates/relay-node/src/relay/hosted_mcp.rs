@@ -430,6 +430,14 @@ macro_rules! raise_blockers {
 
 /// How an agent with the hosted MCP's tools gets its owner's decision, with
 /// `$tools` saying when it has them (a macro so both forms share the words).
+/// How long a question waits, and what to do once it has expired.
+macro_rules! expiry_rule {
+    () => {
+        "A question waits 60 minutes for its answer unless you set expires_in_minutes (up \
+         to 1440); once it reads expired, ask again with a new idempotency key."
+    };
+}
+
 /// The priorities, and the structured answers a question with fixed answers
 /// carries, in the words every owner rule shares.
 macro_rules! severity_and_options {
@@ -450,10 +458,13 @@ macro_rules! owner_rule {
             $tools,
             "use ask_owner_question for a question. ",
             severity_and_options!(),
-            " A yes/no question takes yes_no: true; other fixed answers take 2–10 choices \
-             [{id, label, description?}], with multi_select or allow_other when they apply. If \
-             the tool takes no structured options, say so in the question and tell whoever \
-             assigned the work. Use request_owner_approval for one exact action and set severity \
+            " Give a question with fixed answers its choices, with inbox_version 1: for yes or no \
+             pass choices [{\"id\":\"yes\",\"label\":\"Yes\"},{\"id\":\"no\",\"label\":\"No\"}], \
+             otherwise 2–10 of {id, label, description?}, with multi_select or allow_other when \
+             they apply. If the tool takes no choices, say so in the question and tell whoever \
+             assigned the work. ",
+            expiry_rule!(),
+            " Use request_owner_approval for one exact action and set severity \
              \"blocking\" when work waits on the approval. Keep the request ID and check it \
              with get_owner_question or get_owner_approval_request; a question's choice_ids name \
              the chosen answers. Send the request only through the inbox. If the \
@@ -487,17 +498,20 @@ pub(crate) fn socket_owner_rule(
     };
     let options = if probe.is_some() {
         "--yes-no offers Yes and No; for other fixed answers give --choice ID=LABEL for each \
-         of 2–10 (with --describe ID=TEXT, --multi-select or --allow-other when they apply)"
+         of 2–10 (with --describe ID=TEXT, --multi-select or --allow-other when they apply, \
+         and --expires-in-minutes N to wait longer than 60 minutes)"
     } else {
         "\"yes_no\": true offers Yes and No; for other fixed answers send \"choices\": 2–10 \
          of {\"id\", \"label\", \"description\"?} in place of it (with \"multi_select\" or \
-         \"allow_other\" when they apply)"
+         \"allow_other\" when they apply, and \"expires_in_minutes\" to wait longer than 60 \
+         minutes)"
     };
     Some(format!(
         "{} Use ask_owner_question through this session's socket. {} Run {ask} with your \
          question and a unique key: {options}, and leave them out only for an open question. Reuse \
          the same key if retrying. Keep the request ID for get_owner_question and run {get} \
-         with that ID in place of huq_exampleid; its choice_ids name the chosen answers. Send \
+         with that ID in place of huq_exampleid; its choice_ids name the chosen answers. Once \
+         it reads expired, ask again with a new key. Send \
          the request only through the inbox. If the request cannot be sent, report the error \
          to whoever assigned the work.{connect_backoff}",
         raise_blockers!(),
