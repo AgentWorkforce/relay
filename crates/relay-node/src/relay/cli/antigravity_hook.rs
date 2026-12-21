@@ -33,6 +33,15 @@ pub fn antigravity_hook(development: bool, profile: Option<&str>, event: &str) -
         return Ok(());
     };
     if event == crate::relay::antigravity::QUESTION_FLAG {
+        // The core bounds the proof and the question by this, the moment
+        // this hook stops waiting, so a question it sends always reaches
+        // the hook before Antigravity gives up on it.
+        value["relayQuestionDeadlineMs"] = json!(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis()
+                + QUESTION_WAIT.as_millis()
+        );
         let answer = serde_json::to_vec(&value)
             .ok()
             .and_then(|body| {

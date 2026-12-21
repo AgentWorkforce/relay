@@ -16,9 +16,11 @@ args}`) to the core, which takes the question over when question escalation is
 on and the conversation is on the relay. The hook then answers
 `{"decision": "deny", "reason": "<reason>"}` and exits 0, so the conversation
 keeps working, and the answer arrives as a message. Anything else answers
-`{}`, which agy reads as allow, and Antigravity shows its own dialog. A proof
-that took more than about 5 s leaves no time to send the question inside
-Antigravity's 30 s hook timeout, so the question is asked as usual.
+`{}`, which agy reads as allow, and Antigravity shows its own dialog. The hook
+client sends the moment it stops waiting (28 s, inside Antigravity's 30 s hook
+timeout). The core sends the question within whatever is left of that, after
+the proof, at most 20 s and keeping 2 s to answer. With under 5 s left it does
+not send it, and the question is asked as usual, never in both places.
 
 `ask_question`'s arguments are `{questions: [{question, options: [string],
 is_multi_select?}]}`. Antigravity adds a write-in choice itself, so every

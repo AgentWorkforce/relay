@@ -2071,6 +2071,33 @@ fn hook_asked(input: &Value) -> Asked<'_> {
     }
 }
 
+/// A spawner whose agents' processes are all running, or none.
+struct HostRunning(bool);
+
+impl crate::relay::spawn::launch::Spawner for HostRunning {
+    fn available(&self) -> Vec<crate::relay::harness::HarnessId> {
+        Vec::new()
+    }
+    fn launch(
+        &self,
+        _: &crate::relay::spawn::launch::Launch,
+        _: crate::relay::spawn::launch::Started,
+    ) -> Result<crate::relay::spawn::launch::Launched, crate::relay::spawn::launch::LaunchError>
+    {
+        Err(crate::relay::spawn::launch::LaunchError::Unavailable(
+            "test".into(),
+        ))
+    }
+    fn alive(
+        &self,
+        _: &Target,
+        process: Option<&crate::relay::spawn::launch::SpawnedProcess>,
+    ) -> bool {
+        self.0 && process.is_some()
+    }
+    fn stop(&self, _: &Target, _: Option<&crate::relay::spawn::launch::SpawnedProcess>) {}
+}
+
 /// The Devin hooks' setting, turned off since the hook was installed.
 struct DevinHooksOff;
 
@@ -2109,8 +2136,9 @@ async fn a_question_whose_answer_cannot_reach_the_session_is_asked_as_usual() {
         core.escalate_question(&devin, hook_asked(&input)).await,
         Escalation::Off
     );
-    // A Devin this computer spawned is answered through its ACP host, so
-    // its question goes to the inbox with the delivery hooks off.
+    // A Devin this computer spawned is answered through its ACP host: with
+    // the delivery hooks off its question goes to the inbox only while the
+    // spawner finds that host running, never for a spawn record alone.
     let mut spawned = registration(
         "asker-devin-spawned",
         Target::new(SessionKind::Devin, "real-spawned"),
@@ -2118,24 +2146,37 @@ async fn a_question_whose_answer_cannot_reach_the_session_is_asked_as_usual() {
     );
     spawned.spawn = Some(
         serde_json::from_value(json!({"nodeID": "node", "nodeName": "desk",
-            "invocationID": "inv", "harness": "devin"}))
+            "invocationID": "inv", "harness": "devin",
+            "process": {"pid": 4242, "start": 7}}))
         .unwrap(),
     );
-    let (spawned_core, _spawned_temp) = core_with(
-        &base,
-        &spawned,
-        true,
-        crate::relay::daemon::Plugins {
-            settings: vec![Arc::new(DevinHooksOff)],
-            ..crate::relay::daemon::Plugins::default()
-        },
-    );
-    assert!(matches!(
-        spawned_core
-            .escalate_question(&spawned, hook_asked(&input))
-            .await,
-        Escalation::Sent { .. }
-    ));
+    let mut no_process = spawned.clone();
+    no_process.spawn.as_mut().unwrap().process = None;
+    for (asker, running, sent) in [
+        (&spawned, true, true),
+        (&spawned, false, false),
+        (&no_process, true, false),
+    ] {
+        let (spawned_core, _spawned_temp) = core_with(
+            &base,
+            asker,
+            true,
+            crate::relay::daemon::Plugins {
+                settings: vec![Arc::new(DevinHooksOff)],
+                spawner: Arc::new(HostRunning(running)),
+                ..crate::relay::daemon::Plugins::default()
+            },
+        );
+        let escalation = spawned_core
+            .escalate_question(asker, hook_asked(&input))
+            .await;
+        assert_eq!(
+            matches!(escalation, Escalation::Sent { .. }),
+            sent,
+            "running {running}, process {:?}: {escalation:?}",
+            asker.spawn.as_ref().unwrap().process
+        );
+    }
     assert_eq!(dm_count(&hits), 1);
     hits.lock().unwrap().clear();
     let grok = registration(
@@ -2430,12 +2471,12 @@ async fn an_antigravity_question_goes_to_the_inbox() {
     );
     let (core, _temp) = core(&base, &asker, true);
     let reason = core
-        .escalate_antigravity_question(&asker, args, "/work/project")
+        .escalate_antigravity_question_within(&asker, args, "/work/project", ROUTE_LIMIT)
         .await
         .expect("sent");
     assert!(reason.starts_with("Sent to @triage"), "{reason}");
     assert_eq!(
-        core.escalate_antigravity_question(&asker, args, "/work/project")
+        core.escalate_antigravity_question_within(&asker, args, "/work/project", ROUTE_LIMIT)
             .await,
         Some(reason),
         "the open question, not a second message"
@@ -2471,7 +2512,8 @@ async fn an_antigravity_question_goes_to_the_inbox() {
     ] {
         assert_eq!(text::antigravity_questions(&bad), None, "{bad}");
         assert_eq!(
-            core.escalate_antigravity_question(&asker, &bad, "").await,
+            core.escalate_antigravity_question_within(&asker, &bad, "", ROUTE_LIMIT)
+                .await,
             None,
             "{bad}"
         );
