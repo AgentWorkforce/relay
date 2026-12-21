@@ -102,10 +102,6 @@ impl Binding {
     pub fn pid(&self) -> i32 {
         self.registry.pid
     }
-
-    pub fn session_id(&self) -> &str {
-        &self.registry.session_id
-    }
 }
 
 pub fn bindings(config: &PiConfig, table: &dyn ProcessTable, uid: u32) -> Vec<Binding> {
