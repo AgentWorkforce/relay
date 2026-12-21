@@ -81,8 +81,9 @@ so no Cursor hook can take it over.",
             "Copilot",
             Partial,
             "ask_user, in both its question and form shapes, through Agent Relay's Copilot hooks \
-(VS Code on macOS and Windows). Its hook payload and refusal are checked live in the Copilot \
-CLI 1.0.112, whose sessions Agent Relay does not yet take; not yet proven end to end in VS Code.",
+(VS Code and the GitHub Copilot app on macOS and Windows). Its hook payload and refusal are \
+checked live in the Copilot CLI 1.0.112, whose sessions Agent Relay does not yet take; not yet \
+proven end to end in VS Code or the Copilot app.",
         ),
         SessionKind::Antigravity => row(
             "Antigravity",

@@ -656,6 +656,13 @@ const QUESTION_MATCHER: &str = "^ask_user_question$";
 /// How long Devin waits for the question hook, in seconds: past the hook
 /// client's own wait (`cli::QUESTION_HOOK_WAIT`).
 pub const QUESTION_TIMEOUT_SECS: u64 = 30;
+/// The question hook's own flag on `devin-hook`. A build from before the
+/// question hook stood apart from delivery counts any plain `devin-hook`
+/// command as its delivery hooks being on; it does not know this command,
+/// so after a rollback it neither reads delivery on nor takes questions
+/// over, and the older helper rejects the flag, which Devin does not block
+/// on.
+pub const QUESTION_FLAG: &str = "--question";
 
 /// Devin's answer for the question hook from `POST /claude/question`'s
 /// answer: a block with the reason once the question went to the inbox,
@@ -1039,7 +1046,7 @@ impl DevinSettings {
     fn question_entry(&self) -> serde_json::Value {
         serde_json::json!({
             "matcher": QUESTION_MATCHER,
-            "hooks": [{"type": "command", "command": self.command,
+            "hooks": [{"type": "command", "command": format!("{} {QUESTION_FLAG}", self.command),
                 "timeout": QUESTION_TIMEOUT_SECS}],
         })
     }
@@ -1786,6 +1793,18 @@ mod tests {
             serde_json::json!({"devin": {"org_id": "org-1"},
                 "hooks": {QUESTION_EVENT: [settings.question_entry()]}})
         );
+        // An earlier build's question hook, a plain `devin-hook` group, is
+        // replaced by this one.
+        let mut earlier = read();
+        earlier["hooks"][QUESTION_EVENT] = serde_json::json!([{"matcher": QUESTION_MATCHER,
+            "hooks": [{"type": "command", "command": settings.command, "timeout": 30}]}]);
+        std::fs::write(config.config_file(), earlier.to_string()).unwrap();
+        assert!(settings.missing_question_hook());
+        settings.reclaim();
+        assert_eq!(
+            read()["hooks"][QUESTION_EVENT],
+            serde_json::json!([settings.question_entry()])
+        );
         // Another build's question hook is replaced, not joined.
         let other = DevinSettings::new(
             &config,
@@ -2104,6 +2123,17 @@ mod tests {
             "'/Applications/Agent Relay Dev.app/Contents/Helpers/Agent Relay Dev Helper' devin-hook --dev"
         ));
         assert!(!settings.is_ours("/opt/probe devin-hook --dev"));
+        // The question hook's own command is ours; a build from before it
+        // (which matched `devin-hook` alone) does not count it as delivery.
+        let question = settings.question_entry()["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(question.ends_with(" devin-hook --question"), "{question}");
+        assert!(settings.is_ours(&question));
+        assert!(!hook_command::is_ours_running(&question, HOOK_SUBCOMMAND));
+        assert!(!settings.is_ours("echo devin-hook --question"));
+        assert!(!settings.is_ours("/opt/relay/agent-relay-probe devin-hook--question"));
         assert!(!settings.is_ours("/opt/relay/agent-relay-probe devin-hook --dev --dev"));
     }
 

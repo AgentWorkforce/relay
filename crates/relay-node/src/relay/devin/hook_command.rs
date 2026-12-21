@@ -2,8 +2,17 @@
 use super::HOOK_SUBCOMMAND;
 use std::path::Path;
 
+/// Agent Relay's Devin hook: a delivery hook, or the question hook, which
+/// ends in `QUESTION_FLAG` so that a build from before it does not count it
+/// as delivery (`DevinSettings::question_entry`).
 pub(super) fn is_ours(command: &str) -> bool {
-    is_ours_running(command, HOOK_SUBCOMMAND)
+    let body = command.trim();
+    let body = body
+        .strip_suffix(super::QUESTION_FLAG)
+        .filter(|rest| rest.ends_with(' '))
+        .map(str::trim_end)
+        .unwrap_or(body);
+    is_ours_running(body, HOOK_SUBCOMMAND)
 }
 
 /// Whether `command` runs `subcommand` of one of our executables. Shared by

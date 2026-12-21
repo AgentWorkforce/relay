@@ -6,8 +6,11 @@ escalation before Devin shows it, and blocks the tool with
 
 The question hook is one `PreToolUse` group in `~/.config/devin/config.json`
 (`$XDG_CONFIG_HOME/devin`), matched to `^ask_user_question$` with a 30 s
-timeout. It is separate from the delivery hooks that `devin_direct_delivery`
-turns on:
+timeout. Its command is `<helper> devin-hook --question`. A build from before
+this change does not recognise that form, so after a rollback it neither reads
+delivery as on nor takes questions over, and the older helper's rejection of
+the flag lets Devin ask as usual. It is separate from the delivery hooks that
+`devin_direct_delivery` turns on:
 
 - It goes in wherever Devin has run: at startup, and when the delivery hooks
   are turned on or off. Turning `devin_direct_delivery` off removes only the

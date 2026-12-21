@@ -147,8 +147,10 @@ The Copilot runtime gives `ask_user` one of two argument shapes
 sends the `elicitation` shape; the fixtures
 `crates/relay-node/src/relay/fixtures/questions/copilot-1.0.112-*.json` are its
 live `preToolUse` input, and its live refusal reached the model as
-`Denied by preToolUse hook: <reason>`. Only VS Code's runtime is a verified
-caller of this route, so the CLI's own sessions are not taken over yet.
+`Denied by preToolUse hook: <reason>`. The route accepts only the hosts this
+page covers, VS Code's Copilot runtime and the GitHub Copilot desktop app on
+macOS and Windows, so the standalone CLI's own sessions are not taken over yet.
+No live end-to-end question has been recorded for either host yet.
 
 ## Verification
 
