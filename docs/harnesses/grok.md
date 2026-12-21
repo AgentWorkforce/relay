@@ -42,8 +42,17 @@ own question as usual.
 Coverage (`question/coverage.rs`) reads `partial`. The hook firing, Grok
 honouring the refusal and the turn going on are proven live with Grok 1.0.116,
 both in its terminal and over ACP (`grok agent stdio`, as Agent Relay runs
-it). Over ACP, the client sees `ask_user_question`'s `tool_call_update` as
-`failed` with the reason as its text, and the hook process carries
-`GROK_SESSION_ID`. `POST /claude/question` is tested with both captured
-payloads, from a managed and an already-open Grok session. The answer's way
-back is not yet proven for an answer in a live session.
+it). The ACP fixture is a transcript of that run, and a test reads it:
+
+- The hook process carries `GROK_SESSION_ID`.
+- Its deny is exactly what Agent Relay's question hook prints.
+- Grok's own `hook_execution` notification shows the deny blocking the call.
+  It also shows Agent Relay's installed `claude-question-hook` from
+  `~/.claude/settings.json` running for the same call.
+- The client sees `ask_user_question`'s `tool_call_update` as `failed`, with
+  the reason as its text.
+- The turn ends with `stopReason: end_turn` after the model reads the reason.
+
+`POST /claude/question` is tested with both captured payloads, from a managed
+and an already-open Grok session. The answer's way back is not yet proven for
+an answer in a live session.

@@ -418,6 +418,74 @@ mod tests {
         }
     }
 
+    /// Grok 1.0.116 over ACP, as Agent Relay runs it, from a live transcript
+    /// (`fixtures/questions/grok-1.0.116-acp-...`): the hook process names
+    /// the session by `GROK_SESSION_ID`; the deny it printed is exactly what
+    /// Agent Relay's question hook prints for a sent question; Grok ran
+    /// Agent Relay's own installed hook for the call too, blocked the tool
+    /// with the reason, reported it to the client as a failed tool call, and
+    /// ended the turn normally after the model read the reason.
+    #[test]
+    fn grok_1_0_116_over_acp_honours_the_deny_and_ends_its_turn() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../fixtures/questions/grok-1.0.116-acp-pre-tool-use-ask-user-question.json"
+        ))
+        .unwrap();
+        let session = fixture["input"]["session_id"].as_str().unwrap();
+        assert_eq!(fixture["hook_environment"]["GROK_SESSION_ID"], session);
+        assert_eq!(fixture["input"]["tool_name"], GROK_QUESTION_TOOL);
+        let reason = crate::relay::question::reason("triage", "q0123abcd");
+        let printed = crate::relay::claude::session_hook::question_hook_output(
+            200,
+            json!({"ok": true, "data": {"escalated": true, "ref": "q0123abcd",
+                "inbox": "triage", "reason": reason}})
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(fixture["hook_output"], printed);
+        let frames = fixture["acp"].as_array().unwrap();
+        assert_eq!(frames[0]["result"]["sessionId"], session);
+        let update = |kind: &str| {
+            frames
+                .iter()
+                .position(|frame| frame["params"]["update"]["sessionUpdate"] == kind)
+                .unwrap_or_else(|| panic!("no {kind}"))
+        };
+        let (called, ran, failed) = (
+            update("tool_call"),
+            update("hook_execution"),
+            update("tool_call_update"),
+        );
+        assert_eq!(
+            frames[called]["params"]["update"]["title"],
+            GROK_QUESTION_TOOL
+        );
+        let runs = frames[ran]["params"]["update"]["runs"].as_array().unwrap();
+        assert!(runs.iter().any(|run| run["status"]["blocked"] == true
+            && run["status"]["error"] == format!("denied: {reason}")));
+        assert!(runs.iter().any(|run| run["name"]
+            .as_str()
+            .unwrap()
+            .starts_with("global/settings:")
+            && run["status"]["status"] == "success"));
+        let failure = &frames[failed]["params"]["update"];
+        assert_eq!(failure["status"], "failed");
+        assert_eq!(
+            failure["content"][0]["content"]["text"],
+            format!("Hook denied: {reason}")
+        );
+        let ended = frames.len() - 1;
+        assert!(called < ran && ran < failed && failed < ended);
+        assert_eq!(frames[ended]["id"], 3);
+        assert_eq!(frames[ended]["result"]["stopReason"], "end_turn");
+        let said: String = frames[failed..]
+            .iter()
+            .filter(|frame| frame["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+            .filter_map(|frame| frame["params"]["update"]["content"]["text"].as_str())
+            .collect();
+        assert!(said.contains(&reason), "{said}");
+    }
+
     /// The hook's questions are read strictly: options may be labelled
     /// objects or plain labels; any other shape asks nothing, so the route
     /// refuses it and the harness shows its question.
