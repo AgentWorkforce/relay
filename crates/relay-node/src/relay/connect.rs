@@ -3981,7 +3981,13 @@ mod tests {
     #[test]
     fn a_site_builds_unreadable_invitation_is_retryable_not_a_hosted_join() {
         let url = "https://relay.example/connect/x.json";
-        let answer = |status: u16, body: Value| Ok(cloud_http::Answer { status, body });
+        let answer = |status: u16, body: Value| {
+            Ok(cloud_http::Answer {
+                status,
+                body,
+                retry_after_secs: None,
+            })
+        };
         let failed = |result: Option<Result<ControlInvitation, OutboundError>>| {
             let error = result.unwrap().unwrap_err();
             (error.status, error.code)

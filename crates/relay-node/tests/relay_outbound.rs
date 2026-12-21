@@ -157,6 +157,43 @@ async fn socket_owner_questions_use_the_calling_registration_and_private_cloud_i
         .unwrap();
     assert_eq!(result["answer"], "Use main.");
     assert!(result.get("agent_token").is_none());
+    // The structured form: a yes/no question goes as Yes and No choices,
+    // and its read gives the chosen ids.
+    cloud.answer(
+        "POST",
+        cloud_path,
+        Ok(json!({
+            "request_id": "huq_native02",
+            "status": "answered",
+            "severity": "normal",
+            "answer": "Yes",
+            "choice_ids": ["yes"],
+            "choice_id": "yes"
+        })),
+    );
+    let result = h
+        .call_text(
+            IN_CODEX,
+            "POST",
+            "/owner/questions",
+            r#"{"question":"Ship it?","severity":"normal","idempotency_key":"ship","yes_no":true}"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["choice_ids"], json!(["yes"]));
+    assert_eq!(result["choice_id"], "yes");
+    assert_eq!(
+        code(
+            h.call_text(
+                IN_CODEX,
+                "POST",
+                "/owner/questions",
+                r#"{"question":"Ship it?","severity":"normal","idempotency_key":"ship","agent_id":"other"}"#,
+            )
+            .await
+        ),
+        (400, "invalid_owner_question".into())
+    );
     h.core
         .store
         .update(|store| store.cloud.as_mut().unwrap().key = Secret::new("other-workspace-key"))
@@ -190,6 +227,15 @@ async fn socket_owner_questions_use_the_calling_registration_and_private_cloud_i
                 cloud_path.into(),
                 Some(json!({
                     "agent_id": agent.id, "agent_token": agent.token, "request_id": "huq_native01"
+                }))
+            ),
+            (
+                "POST".into(),
+                cloud_path.into(),
+                Some(json!({
+                    "agent_id": agent.id, "agent_token": agent.token,
+                    "question": "Ship it?", "severity": "normal", "idempotency_key": "ship",
+                    "choices": [{"id": "yes", "label": "Yes"}, {"id": "no", "label": "No"}]
                 }))
             ),
         ]
@@ -370,7 +416,9 @@ async fn connect_routes_join_send_report_presence_and_leave_without_an_account()
         .unwrap();
     let instructions = instructions.as_str().unwrap();
     assert!(instructions.contains("Raise blockers immediately"));
-    assert!(instructions.contains("severity \"urgent\" or \"blocking\""));
+    assert!(instructions.contains("\"urgent\" when the answer is time-sensitive, or \"normal\""));
+    assert!(instructions.contains("--yes-no"));
+    assert!(instructions.contains("Never ask your owner a question in your chat output."));
     assert!(instructions.contains("--connect"));
     assert_eq!(
         joined,

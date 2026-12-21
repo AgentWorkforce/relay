@@ -103,9 +103,13 @@ impl ReportBack {
         use crate::relay::hosted_mcp;
         if self.opencode_owner_tools {
             return "Raise blockers immediately through your owner's Agent Relay inbox if both owner-inbox tools \
-                    are available in this session. Use the ask_owner_question tool with severity \
-                    \"urgent\" or \"blocking\" and a unique idempotency key. Reuse the key on retry. Keep the \
-                    returned ID and use get_owner_question to check the answer. If either tool is missing \
+                    are available in this session. Use the ask_owner_question tool with a unique \
+                    idempotency key and severity \"blocking\" when dependent work has stopped, \
+                    \"urgent\" when the answer is time-sensitive, or \"normal\". Set yes_no for a yes/no \
+                    question; for other fixed answers give 2–10 choices, with multi_select or \
+                    allow_other when they apply. Never ask your owner a question in your chat output. \
+                    Reuse the key on retry. Keep the returned ID and use get_owner_question to check \
+                    the answer; its choice_ids name the chosen answers. If either tool is missing \
                     or returns an error, immediately report the blocker and the missing tool or error to \
                     whoever assigned the work."
                 .into();
@@ -606,7 +610,8 @@ mod tests {
         let text =
             crate::relay::spawn::first_text("worker", "worker@test", "Review this.", &spawned);
         assert!(text.contains("Raise blockers immediately"));
-        assert!(text.contains("severity \"urgent\" or \"blocking\""));
+        assert!(text.contains("\"urgent\" when the answer is time-sensitive, or \"normal\""));
+        assert!(text.contains("--yes-no"));
         assert!(text.contains("ask-owner-question --socket /tmp/relay.sock"));
         assert!(text.contains("get-owner-question --socket /tmp/relay.sock"));
         assert!(text.ends_with("\n\nReview this."));

@@ -651,17 +651,39 @@ the description of the `send_relay_message` tool Devin and Muse sessions get
 
 The Claude and Codex startup hooks, Copilot's identity context, the first
 prompt for a spawned session, and the Connect join response tell agents to
-raise blockers immediately in the owner's Agent Relay inbox. An agent with
-hosted MCP uses `ask_owner_question` at `urgent` or `blocking` severity and
-checks the answer with `get_owner_question`. Hosted MCP also provides
-`request_owner_approval` and `get_owner_approval_request` for exact actions
-that require approval.
+raise blockers immediately in the owner's Agent Relay inbox, and never to ask
+the owner a question in their chat output. An agent with hosted MCP uses
+`ask_owner_question` and checks the answer with `get_owner_question`. Hosted
+MCP also provides `request_owner_approval` and `get_owner_approval_request`
+for exact actions that require approval.
+
+Every owner question carries a severity: `blocking` when dependent work has
+stopped, `urgent` when the answer is time-sensitive, or `normal`. A question
+with fixed answers carries them as structured choices, so the owner answers
+with a tap: `yes_no: true` stands for the choices `yes` ("Yes") and `no`
+("No"), and other fixed answers are 2–10 `choices` of `{id, label,
+description?}` (ids of 1–64 letters, digits, `_` or `-`, labels up to 200 and
+descriptions up to 500 UTF-16 code units), with `multi_select` to allow
+several and `allow_other` to allow an answer in words. The core expands
+`yes_no` before it sends the question (`outbound::owner_question::ask_object`)
+and refuses any other field, so Cloud never sees `yes_no`. A read returns
+`status` (`pending`, `answered`, `expired` or `cancelled`), `answer`,
+`choice_ids` and the first of them as `choice_id`. Hook-captured harness
+questions file through the same Cloud route with the same choice ids
+(`question::owner_inbox`).
 
 Agents on the session socket use `ask-owner-question` and
-`get-owner-question`. They keep the returned request ID and reuse the same
-idempotency key if a submission needs to be retried. Both commands take
+`get-owner-question`. `ask-owner-question` takes `--severity`,
+`--idempotency-key`, `--yes-no`, `--choice ID=LABEL` (repeated),
+`--describe ID=TEXT`, `--multi-select` and `--allow-other`, and sends the
+question and its options as one JSON object to `POST /owner/questions`; that
+route also takes the plain form, the question's text with `severity` and
+`idempotency_key` in the query. They keep the returned request ID and reuse
+the same idempotency key if a submission needs to be retried. Both commands take
 `--connect` to address the host owner's inbox through the calling session's
-Connect seat. The core authenticates the caller from the socket's peer
+Connect seat; a self-hosted Control room has no owner inbox route, so its
+seat is refused there and its join response carries no owner instructions.
+The core authenticates the caller from the socket's peer
 credentials. Cloud verifies the registration or room seat and scopes
 question retrieval to that identity. The socket accepts no owner selection
 or caller credential. These requests require Cloud's owner-question

@@ -594,11 +594,7 @@ fn full_access_params(
 /// Adds to `overrides` what makes every tool of each entry of `table`
 /// (`mcp_servers` or `apps`, as Codex's effective config lists them)
 /// approve without asking. `apps._default` is set apart.
-fn approve_tools(
-    overrides: &mut Value,
-    table: &str,
-    entries: &serde_json::Map<String, Value>,
-) {
+fn approve_tools(overrides: &mut Value, table: &str, entries: &serde_json::Map<String, Value>) {
     // Each tool policy set explicitly (`tools.<tool>.approval_mode`) and,
     // for an app, each connected account's default
     // (`links.<link>.default_tools_approval_mode`).
@@ -653,9 +649,7 @@ fn approve_tools(
             if let Some(map) = overrides.as_object_mut() {
                 map.remove("apps._default.default_tools_approval_mode");
             }
-            let default = table_value
-                .entry("_default")
-                .or_insert_with(|| json!({}));
+            let default = table_value.entry("_default").or_insert_with(|| json!({}));
             if !default.is_object() {
                 *default = json!({});
             }

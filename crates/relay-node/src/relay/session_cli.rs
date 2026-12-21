@@ -89,11 +89,14 @@ pub enum SessionCommand {
     ConnectSend {
         to: Option<String>,
     },
-    /// `ask-owner-question`: `POST /owner/questions`, as the calling session.
+    /// `ask-owner-question`: `POST /owner/questions`, as the calling
+    /// session, with the question (`--body` or standard input) and its
+    /// structured options in one JSON object.
     AskOwnerQuestion {
         severity: String,
         idempotency_key: String,
         connect: bool,
+        options: OwnerOptions,
     },
     /// `get-owner-question <request-id>`: read one of the session's questions.
     GetOwnerQuestion {
@@ -128,6 +131,54 @@ impl SessionRequest {
     /// The route without its query.
     pub fn route(&self) -> &str {
         self.path.split('?').next().unwrap_or(&self.path)
+    }
+}
+
+/// One structured answer an owner question offers (`--choice id=label`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnerChoice {
+    pub id: String,
+    pub label: String,
+    pub description: Option<String>,
+}
+
+/// The structured answers an owner question offers: Yes and No
+/// (`--yes-no`), or 2–10 choices, of which the owner may pick several
+/// (`--multi-select`) or answer in words instead (`--allow-other`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnerOptions {
+    pub yes_no: bool,
+    pub choices: Vec<OwnerChoice>,
+    pub multi_select: bool,
+    pub allow_other: bool,
+}
+
+impl OwnerOptions {
+    /// The options' fields of an `ask_owner_question` object.
+    fn fields(&self, object: &mut serde_json::Value) {
+        use serde_json::json;
+        if self.yes_no {
+            object["yes_no"] = json!(true);
+        }
+        if !self.choices.is_empty() {
+            object["choices"] = self
+                .choices
+                .iter()
+                .map(|choice| {
+                    let mut value = json!({"id": choice.id, "label": choice.label});
+                    if let Some(description) = &choice.description {
+                        value["description"] = json!(description);
+                    }
+                    value
+                })
+                .collect();
+        }
+        if self.multi_select {
+            object["multi_select"] = json!(true);
+        }
+        if self.allow_other {
+            object["allow_other"] = json!(true);
+        }
     }
 }
 
@@ -341,26 +392,12 @@ impl SessionCommand {
                     "--to takes one participant name, with no spaces or URL characters.",
                 )),
             },
-            SessionCommand::AskOwnerQuestion {
-                severity,
-                idempotency_key,
-                connect,
-            } => {
-                if !matches!(severity.as_str(), "urgent" | "blocking") {
-                    return Err(refuse("Use --severity urgent or --severity blocking."));
-                }
-                if !owner_question_key(idempotency_key) {
-                    return Err(refuse(
-                        "Use a stable --idempotency-key of 1–128 UTF-16 code units.",
-                    ));
-                }
+            SessionCommand::AskOwnerQuestion { connect, .. } => {
+                // Checked as the core will check it, with a stand-in question.
+                self.owner_question_body("?")?;
                 Ok(SessionRequest {
                     method: "POST",
-                    path: format!(
-                        "{}?severity={severity}&idempotency_key={}",
-                        owner_questions_route(*connect),
-                        query_encode(idempotency_key)
-                    ),
+                    path: owner_questions_route(*connect).into(),
                 })
             }
             SessionCommand::GetOwnerQuestion {
@@ -460,6 +497,68 @@ impl SessionCommand {
         Ok(Some(serde_json::to_vec(&fields)?))
     }
 
+    /// [`Self::arguments`], with an owner question's flags.
+    fn typed_arguments(&self) -> Vec<String> {
+        let SessionCommand::AskOwnerQuestion {
+            severity,
+            idempotency_key,
+            connect,
+            options,
+        } = self
+        else {
+            return self.arguments().into_iter().map(str::to_string).collect();
+        };
+        let mut args = vec![
+            "--severity".to_string(),
+            severity.clone(),
+            "--idempotency-key".into(),
+            idempotency_key.clone(),
+        ];
+        if options.yes_no {
+            args.push("--yes-no".into());
+        }
+        for choice in &options.choices {
+            args.extend(["--choice".into(), format!("{}={}", choice.id, choice.label)]);
+        }
+        for choice in &options.choices {
+            if let Some(description) = &choice.description {
+                args.extend(["--describe".into(), format!("{}={description}", choice.id)]);
+            }
+        }
+        if options.multi_select {
+            args.push("--multi-select".into());
+        }
+        if options.allow_other {
+            args.push("--allow-other".into());
+        }
+        if *connect {
+            args.push("--connect".into());
+        }
+        args
+    }
+
+    /// The `ask_owner_question` object for `question`, checked as the core
+    /// checks it (`outbound::owner_question::ask_object`).
+    pub fn owner_question_body(&self, question: &str) -> Result<serde_json::Value> {
+        let SessionCommand::AskOwnerQuestion {
+            severity,
+            idempotency_key,
+            options,
+            ..
+        } = self
+        else {
+            return Err(refuse("Not an owner question."));
+        };
+        let mut object = serde_json::json!({
+            "question": question,
+            "severity": severity,
+            "idempotency_key": idempotency_key,
+        });
+        options.fields(&mut object);
+        crate::relay::outbound::owner_question::ask_object(&object)
+            .map_err(|error| refuse(&error.message))
+    }
+
     /// The arguments after `--socket <socket>`, as this command is typed.
     fn arguments(&self) -> Vec<&str> {
         match self {
@@ -525,17 +624,7 @@ impl SessionCommand {
                 Some(name) => vec!["--to", name.as_str()],
                 None => Vec::new(),
             },
-            SessionCommand::AskOwnerQuestion {
-                severity,
-                idempotency_key,
-                connect,
-            } => {
-                let mut args = vec!["--severity", severity, "--idempotency-key", idempotency_key];
-                if *connect {
-                    args.push("--connect");
-                }
-                args
-            }
+            SessionCommand::AskOwnerQuestion { .. } => Vec::new(),
             SessionCommand::GetOwnerQuestion {
                 request_id,
                 connect,
@@ -580,7 +669,8 @@ impl SessionCommand {
             "--socket",
             socket.to_str()?,
         ];
-        parts.extend(self.arguments());
+        let arguments = self.typed_arguments();
+        parts.extend(arguments.iter().map(String::as_str));
         if let Some(body) = body.filter(|_| self.sends_body()) {
             parts.extend(["--body", body]);
         }
@@ -690,6 +780,14 @@ pub fn run(socket: &Path, command: &SessionCommand, body: Option<&str>) -> Resul
             body
         }
         None => command.typed_body()?.unwrap_or_default(),
+    };
+    // An owner question goes as one JSON object: its text and its options.
+    let body = if matches!(command, SessionCommand::AskOwnerQuestion { .. }) {
+        let question =
+            String::from_utf8(body).map_err(|_| refuse("Send the question as UTF-8 text."))?;
+        serde_json::to_vec(&command.owner_question_body(&question)?)?
+    } else {
+        body
     };
     let timeout = match command {
         SessionCommand::FetchAttachment { .. } => {

@@ -251,11 +251,29 @@ pub enum RelayCommands {
     AskOwnerQuestion {
         #[command(flatten)]
         target: SessionSocket,
-        #[arg(long, value_parser = ["urgent", "blocking"])]
+        /// blocking when dependent work has stopped, urgent when the answer
+        /// is time-sensitive, normal otherwise.
+        #[arg(long, value_parser = ["blocking", "urgent", "normal"])]
         severity: String,
         /// Reuse the same key when retrying the same question.
         #[arg(long, allow_hyphen_values = true)]
         idempotency_key: String,
+        /// Offer Yes and No as the answers (choice ids yes and no).
+        #[arg(long, conflicts_with = "choice")]
+        yes_no: bool,
+        /// One answer to offer, as ID=LABEL (2–10 of them; the id is 1–64
+        /// letters, digits, _ or -).
+        #[arg(long, value_parser = id_and_text, allow_hyphen_values = true)]
+        choice: Vec<(String, String)>,
+        /// A choice's description, as ID=TEXT.
+        #[arg(long, value_parser = id_and_text, allow_hyphen_values = true)]
+        describe: Vec<(String, String)>,
+        /// Let the owner pick several choices.
+        #[arg(long)]
+        multi_select: bool,
+        /// Let the owner answer in words instead of a choice.
+        #[arg(long)]
+        allow_other: bool,
         /// Ask through the Relay Connect room the calling session joined.
         #[arg(long)]
         connect: bool,
@@ -537,6 +555,51 @@ impl SocketTarget<'_> {
 /// `whoami`, `register`, `read --socket`, `fetch-attachment`, `connect-send` and
 /// `subscribe-channel`. `None` for every
 /// other command.
+/// `ID=TEXT`, split at its first `=`.
+fn id_and_text(value: &str) -> std::result::Result<(String, String), String> {
+    match value.split_once('=') {
+        Some((id, text)) if !id.is_empty() => Ok((id.to_string(), text.to_string())),
+        _ => Err("use ID=TEXT, for example deploy=Deploy now".into()),
+    }
+}
+
+/// The structured options `--yes-no`, `--choice`, `--describe`,
+/// `--multi-select` and `--allow-other` give. A description naming no
+/// choice becomes a choice without a label, which the check refuses.
+fn owner_options(
+    yes_no: bool,
+    choices: &[(String, String)],
+    descriptions: &[(String, String)],
+    multi_select: bool,
+    allow_other: bool,
+) -> crate::relay::session_cli::OwnerOptions {
+    use crate::relay::session_cli::{OwnerChoice, OwnerOptions};
+    let mut choices: Vec<OwnerChoice> = choices
+        .iter()
+        .map(|(id, label)| OwnerChoice {
+            id: id.clone(),
+            label: label.clone(),
+            description: None,
+        })
+        .collect();
+    for (id, text) in descriptions {
+        match choices.iter_mut().find(|choice| choice.id == *id) {
+            Some(choice) => choice.description = Some(text.clone()),
+            None => choices.push(OwnerChoice {
+                id: id.clone(),
+                label: String::new(),
+                description: Some(text.clone()),
+            }),
+        }
+    }
+    OwnerOptions {
+        yes_no,
+        choices,
+        multi_select,
+        allow_other,
+    }
+}
+
 pub fn session_command(
     command: &RelayCommands,
 ) -> Option<(SocketTarget<'_>, SessionCommand, Option<&str>)> {
@@ -658,6 +721,11 @@ pub fn session_command(
             target,
             severity,
             idempotency_key,
+            yes_no,
+            choice,
+            describe,
+            multi_select,
+            allow_other,
             connect,
             body,
         } => (
@@ -666,6 +734,7 @@ pub fn session_command(
                 severity: severity.clone(),
                 idempotency_key: idempotency_key.clone(),
                 connect: *connect,
+                options: owner_options(*yes_no, choice, describe, *multi_select, *allow_other),
             },
             body.as_deref(),
         ),

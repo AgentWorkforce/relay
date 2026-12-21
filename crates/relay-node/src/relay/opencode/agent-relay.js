@@ -140,6 +140,23 @@ function tagV2(event) {
   if (typeof id === "string" && SESSION.test(id)) event.env.AGENT_RELAY_OPENCODE_SESSION = id;
 }
 
+// The probe's flags for an ask_owner_question tool call. Each value rides
+// in one `--flag=value` argument, so none can be read as another flag.
+function ownerQuestionArgs(input) {
+  const args = ["--severity", String(input.severity ?? ""), `--idempotency-key=${input.idempotency_key ?? ""}`];
+  if (input.yes_no === true) args.push("--yes-no");
+  const choices = Array.isArray(input.choices) ? input.choices : [];
+  for (const choice of choices) args.push(`--choice=${choice?.id ?? ""}=${choice?.label ?? ""}`);
+  for (const choice of choices) {
+    if (typeof choice?.description === "string" && choice.description) {
+      args.push(`--describe=${choice.id ?? ""}=${choice.description}`);
+    }
+  }
+  if (input.multi_select === true) args.push("--multi-select");
+  if (input.allow_other === true) args.push("--allow-other");
+  return args;
+}
+
 function ownerTools() {
   const probe = process.env.AGENT_RELAY_OPENCODE_OWNER_PROBE ?? "";
   const socket = process.env.AGENT_RELAY_OPENCODE_OWNER_SOCKET ?? "";
@@ -169,20 +186,39 @@ function ownerTools() {
   return [
     {
       name: "ask_owner_question",
-      description: "Raise a blocker immediately in the owner's Agent Relay inbox.",
+      description: "Raise a blocker immediately in the owner's Agent Relay inbox. Set yes_no for a yes/no question, or give 2-10 choices for other fixed answers.",
       properties: {
         question: { type: "string" },
-        severity: { type: "string", enum: ["urgent", "blocking"] },
+        severity: {
+          type: "string",
+          enum: ["blocking", "urgent", "normal"],
+          description: "blocking when dependent work has stopped, urgent when time-sensitive, else normal.",
+        },
         idempotency_key: { type: "string", description: "Reuse the key when retrying this question." },
+        yes_no: { type: "boolean", description: "Offer Yes and No (choice ids yes and no)." },
+        choices: {
+          type: "array",
+          minItems: 2,
+          maxItems: 10,
+          description: "Fixed answers to offer, in place of yes_no.",
+          items: {
+            type: "object",
+            properties: { id: { type: "string" }, label: { type: "string" }, description: { type: "string" } },
+            required: ["id", "label"],
+            additionalProperties: false,
+          },
+        },
+        multi_select: { type: "boolean", description: "Let the owner pick several choices." },
+        allow_other: { type: "boolean", description: "Let the owner answer in words instead." },
       },
-      execute: (input, context) => run("ask-owner-question", [
-        "--severity", input.severity, `--idempotency-key=${input.idempotency_key}`,
-      ], context.sessionID, input.question),
+      required: ["question", "severity", "idempotency_key"],
+      execute: (input, context) => run("ask-owner-question", ownerQuestionArgs(input), context.sessionID, input.question),
     },
     {
       name: "get_owner_question",
-      description: "Check an owner question raised by this OpenCode session.",
+      description: "Check an owner question raised by this OpenCode session; choice_ids name the chosen answers.",
       properties: { request_id: { type: "string" } },
+      required: ["request_id"],
       execute: (input, context) => run("get-owner-question", [input.request_id], context.sessionID),
     },
   ];
@@ -204,14 +240,27 @@ async function ownerToolsV1() {
     const entry = path.resolve(sdk, relative);
     if (!entry.startsWith(sdk + path.sep)) return {};
     const { tool } = await import(pathToFileURL(entry).href);
-    return Object.fromEntries(tools.map(({ name, description, properties, execute }) => [
+    const z = tool.schema;
+    const zod = (schema) => {
+      if (schema.enum) return z.enum(schema.enum);
+      if (schema.type === "boolean") return z.boolean();
+      if (schema.type === "array") return z.array(zod(schema.items)).min(schema.minItems).max(schema.maxItems);
+      if (schema.type === "object") {
+        return z.object(Object.fromEntries(Object.entries(schema.properties).map(([key, field]) => [
+          key,
+          schema.required.includes(key) ? zod(field) : zod(field).optional(),
+        ])));
+      }
+      return z.string();
+    };
+    return Object.fromEntries(tools.map(({ name, description, properties, required, execute }) => [
       name,
       tool({
         description,
-        args: Object.fromEntries(Object.entries(properties).map(([key, schema]) => [
-          key,
-          schema.enum ? tool.schema.enum(schema.enum) : tool.schema.string(),
-        ])),
+        args: Object.fromEntries(Object.entries(properties).map(([key, schema]) => {
+          const field = zod(schema);
+          return [key, required.includes(key) ? field : field.optional()];
+        })),
         execute,
       }),
     ]));
@@ -616,11 +665,11 @@ async function setupV2(context) {
     let registration;
     try {
       if (tools.length) registration = await context.tool.transform((editor) => {
-        for (const { name, description, properties, execute } of tools) {
+        for (const { name, description, properties, required, execute } of tools) {
           editor.add({
             name,
             description,
-            input: { type: "object", properties, required: Object.keys(properties), additionalProperties: false },
+            input: { type: "object", properties, required, additionalProperties: false },
             execute: async (input, call) => ({ content: await execute(input, call) }),
           });
         }

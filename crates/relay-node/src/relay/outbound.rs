@@ -68,7 +68,7 @@ mod http;
 mod mobile_handoff;
 mod mobile_handoff_permission;
 mod mobile_handoff_result;
-mod owner_question;
+pub(crate) mod owner_question;
 mod question;
 mod send_files;
 pub(crate) mod send_trace;
@@ -1263,6 +1263,11 @@ impl Outbound {
 
     fn connect_join_result(&self, caller: &DiscoveredSession, room: &ConnectSession) -> Value {
         let mut result = room.join_public();
+        // A self-hosted Control room's seat bearer is Control's alone: it
+        // never goes to Cloud's room owner-question route.
+        if room.is_control_room() {
+            return result;
+        }
         if let Some(socket) = self
             .core
             .plugins

@@ -1042,7 +1042,9 @@ mod tests {
             let (_temp, outbound, _) = fixture();
             let (context, (name, address, link)) =
                 session_start_context(&outbound, Some("none"), source).await;
-            let commands = outbound.codex_socket_commands().unwrap();
+            let commands = outbound
+                .codex_socket_commands(&Target::new(SessionKind::Codex, THREAD))
+                .unwrap();
             let preamble = codex_socket_only_preamble(
                 (name.as_str(), address.as_str(), link.as_str()),
                 &commands,
@@ -1080,7 +1082,9 @@ mod tests {
             "startup",
         )
         .await;
-        let commands = outbound.codex_socket_commands().unwrap();
+        let commands = outbound
+            .codex_socket_commands(&Target::new(SessionKind::Codex, THREAD))
+            .unwrap();
         assert_eq!(
             context,
             crate::relay::hosted_mcp::codex_preamble(
@@ -1192,7 +1196,7 @@ mod tests {
                 .unwrap();
             assert!(context.contains("as @codex-api"), "{context}");
             assert!(
-                context.contains("--idempotency-key your-unique-key --connect"),
+                context.contains("--idempotency-key your-unique-key --yes-no --connect"),
                 "{context}"
             );
             assert!(context.contains("huq_exampleid --connect"), "{context}");

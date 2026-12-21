@@ -109,8 +109,20 @@ test(
     fs.writeFileSync(
       path.join(sdk, 'tool.mjs'),
       `
+    const field = (shape) => ({
+      ...shape,
+      optional() { return field({ ...shape, isOptional: true }); },
+      min(n) { return field({ ...shape, minItems: n }); },
+      max(n) { return field({ ...shape, maxItems: n }); },
+    });
     export const tool = Object.assign((definition) => definition, {
-      schema: { string: () => ({ type: 'string' }), enum: (values) => ({ enum: values }) },
+      schema: {
+        string: () => field({ type: 'string' }),
+        boolean: () => field({ type: 'boolean' }),
+        enum: (values) => field({ enum: values }),
+        array: (items) => field({ type: 'array', items }),
+        object: (properties) => field({ type: 'object', properties }),
+      },
     });
   `
     );
@@ -151,6 +163,30 @@ test(
         session: session.sessionID,
         body: question,
       });
+      const structured = {
+        ...ask,
+        severity: 'normal',
+        choices: [
+          { id: 'main', label: 'Use main', description: '--the default' },
+          { id: 'next', label: 'Use =next' },
+        ],
+        multi_select: true,
+        allow_other: true,
+      };
+      assert.deepEqual(JSON.parse(await call(names[0], structured, session)).args.slice(3), [
+        '--severity',
+        'normal',
+        '--idempotency-key=-retry',
+        '--choice=main=Use main',
+        '--choice=next=Use =next',
+        '--describe=main=--the default',
+        '--multi-select',
+        '--allow-other',
+      ]);
+      assert.deepEqual(
+        JSON.parse(await call(names[0], { ...ask, yes_no: true }, session)).args.slice(-1),
+        ['--yes-no']
+      );
       assert.deepEqual(JSON.parse(await call(names[1], read, session)), {
         args: ['get-owner-question', '--socket', socket, requestID],
         session: session.sessionID,
@@ -162,6 +198,12 @@ test(
     const v1 = await plugin.server({});
     try {
       assert.deepEqual(Object.keys(v1.tool).sort(), names);
+      const args = v1.tool.ask_owner_question.args;
+      assert.equal(args.question.isOptional, undefined);
+      assert.equal(args.yes_no.isOptional, true);
+      assert.deepEqual(args.severity.enum, ['blocking', 'urgent', 'normal']);
+      assert.equal(args.choices.maxItems, 10);
+      assert.equal(args.choices.items.properties.description.isOptional, true);
       await checkTransport((name, args, context) => v1.tool[name].execute(args, context));
     } finally {
       await v1.dispose();
@@ -179,6 +221,7 @@ test(
     });
     try {
       assert.deepEqual([...v2.keys()].sort(), names);
+      assert.deepEqual(v2.get('ask_owner_question').input.required, ['question', 'severity', 'idempotency_key']);
       await checkTransport(
         async (name, args, context) => (await v2.get(name).execute(args, context)).content
       );

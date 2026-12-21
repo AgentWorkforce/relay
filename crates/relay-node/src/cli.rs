@@ -260,6 +260,23 @@ mod socket_request_tests {
                 severity: "blocking".into(),
                 idempotency_key: key.into(),
                 connect: true,
+                options: crate::relay::session_cli::OwnerOptions {
+                    choices: vec![
+                        crate::relay::session_cli::OwnerChoice {
+                            id: "ship".into(),
+                            label: "Ship=now".into(),
+                            description: Some("--after-CI".into()),
+                        },
+                        crate::relay::session_cli::OwnerChoice {
+                            id: "hold".into(),
+                            label: "Hold".into(),
+                            description: None,
+                        },
+                    ],
+                    multi_select: true,
+                    allow_other: true,
+                    ..Default::default()
+                },
             };
             let line = question
                 .command_line(Path::new("/probe"), Path::new("/s/relay.sock"), None)

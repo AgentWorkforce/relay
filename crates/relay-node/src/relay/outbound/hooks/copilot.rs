@@ -234,9 +234,11 @@ impl Outbound {
         let copilot_owner_rule = concat!(
             "Raise blockers immediately through your owner's Agent Relay inbox. ",
             "Use Copilot's ask_user tool with its question field set to ",
-            "`ask_owner_question {\"question\":\"your blocker\",\"severity\":\"blocking\",\"idempotency_key\":\"your-unique-key\"}`. ",
-            "Use severity \"urgent\" or \"blocking\" and reuse your key on retry. Read the result in the tool response. ",
-            "Keep the returned ID and check it with ask_user using `get_owner_question {\"request_id\":\"your request ID\"}`. ",
+            "`ask_owner_question {\"question\":\"your blocker\",\"severity\":\"blocking\",\"idempotency_key\":\"your-unique-key\",\"yes_no\":true}`. ",
+            "Set severity \"blocking\" when dependent work has stopped, \"urgent\" when the answer is time-sensitive, or \"normal\". ",
+            "Keep \"yes_no\":true for a yes/no question; for other fixed answers send \"choices\" (2–10 of {\"id\",\"label\",\"description\"?}) in its place, with \"multi_select\" or \"allow_other\" when they apply; leave both out only for an open question. ",
+            "Never ask your owner a question in your chat output. Reuse your key on retry. Read the result in the tool response. ",
+            "Keep the returned ID and check it with ask_user using `get_owner_question {\"request_id\":\"your request ID\"}`; its choice_ids name the chosen answers. ",
             "If the inbox is unavailable, report the error to whoever assigned the work."
         );
         let owner_rule = match access {
