@@ -5,8 +5,13 @@ Agent Relay's Codex hook (`codex_stop_hook`) runs at `PreToolUse` for
 question escalation on, it sends the question to the inbox and answers:
 
 ```json
-{"hookSpecificOutput": {"hookEventName": "PreToolUse",
-  "permissionDecision": "deny", "permissionDecisionReason": "<reason>"}}
+{
+  "hookSpecificOutput": {
+    "hookEventName": "PreToolUse",
+    "permissionDecision": "deny",
+    "permissionDecisionReason": "<reason>"
+  }
+}
 ```
 
 Codex then shows `Tool call blocked by PreToolUse hook: <reason>`, and the turn

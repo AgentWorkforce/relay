@@ -137,7 +137,7 @@ The Copilot runtime gives `ask_user` one of two argument shapes
 - `legacy`: `{question, choices?, allowFreeform?}`, `choices` a list of strings.
 - `elicitation`: `{message, requestedSchema: {properties}}`, one form field per
   property. A string with `enum` (labels in `enumNames`) or `oneOf: [{const,
-  title}]` is one choice; an array with `items.enum` or `items.anyOf` is any
+title}]` is one choice; an array with `items.enum` or `items.anyOf` is any
   number of choices; a boolean is Yes or No; a plain string, number or integer
   is free text. Every field also takes free text, as Copilot's form does, and a
   field's `default` is marked on its option. A URL form or a field of another
