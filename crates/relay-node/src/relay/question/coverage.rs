@@ -105,9 +105,12 @@ OpenCode plugin (opencode_plugin), before OpenCode shows its dialog. Not on Wind
         ),
         SessionKind::Grok | SessionKind::GrokOpen => row(
             "Grok",
-            NotCovered,
-            "Not yet: Agent Relay's Claude Code hook may reach Grok's ask_user_question, but that \
-Grok runs it for that tool and honours its refusal is not yet proven, so Grok asks as usual.",
+            Partial,
+            "ask_user_question, through Agent Relay's Claude Code hook, which Grok runs from \
+~/.claude/settings.json for its own tool: proven live with Grok 1.0.116 in its terminal and over \
+ACP (grok agent stdio, as Agent Relay runs it), where Grok honours the hook's refusal and \
+keeps working. The route is tested with those payloads. The answer goes back as a new prompt \
+through Agent Relay's usual delivery to Grok, not yet proven for an answer in a live session.",
         ),
         SessionKind::Devin => row(
             "Devin",
@@ -119,7 +122,9 @@ Its argument names are read from the Devin CLI itself; not yet proven in a live 
         SessionKind::Droid => row(
             "Droid",
             NotCovered,
-            "Not yet: Agent Relay answers droid.ask_user as unsupported, so Droid asks as usual.",
+            "Not yet: Agent Relay starts no Droid sessions until inherited MCP server startup can \
+be isolated, and does not take over terminal Droid sessions, so Droid asks with its own AskUser \
+as usual.",
         ),
         SessionKind::Pi => row(
             "Pi",
@@ -300,7 +305,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("Partly available for Codex, Copilot, Devin."),
+            text.contains("Partly available for Codex, Copilot, Grok, Devin."),
             "{text}"
         );
         assert!(
