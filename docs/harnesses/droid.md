@@ -18,10 +18,20 @@ Droid 1.38.1 asks with its `AskUser` tool. A JSON-RPC client receives it as a
 `AskUserRequestParamsSchema` (`@factory/droid-sdk` 0.12.0):
 
 ```json
-{"toolCallId": "…", "blocking": true, "questions": [
-  {"index": 1, "topic": "Features", "question": "Which features should I add?",
-   "options": ["Auth", "Search"], "optionDescriptions": ["…", "…"],
-   "multiSelect": true}]}
+{
+  "toolCallId": "…",
+  "blocking": true,
+  "questions": [
+    {
+      "index": 1,
+      "topic": "Features",
+      "question": "Which features should I add?",
+      "options": ["Auth", "Search"],
+      "optionDescriptions": ["…", "…"],
+      "multiSelect": true
+    }
+  ]
+}
 ```
 
 It is answered with an `AskUserResultSchema` result,
