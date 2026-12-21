@@ -81,6 +81,7 @@ fn a_failed_initial_file_create_never_deletes_another_launch_handoff() {
     let dir = runtime(&adapter.config);
     crate::relay::paths::socket_directory(&dir).unwrap();
     let launch = Launch {
+        model_options: Default::default(),
         harness: ID,
         name: "worker".into(),
         text: "new task".into(),
@@ -182,6 +183,7 @@ fn unverified_mcp_isolation_refuses_before_any_host_or_provider_side_effect() {
         matches!(adapter.detect(), Installed::Unusable(reason) if reason == STARTUP_ISOLATION_GUIDANCE)
     );
     let launch = Launch {
+        model_options: Default::default(),
         harness: ID,
         name: "worker".into(),
         text: "owned synthetic task".into(),

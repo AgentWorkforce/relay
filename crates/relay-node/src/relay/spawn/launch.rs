@@ -35,6 +35,7 @@ pub const SPAWN_LOGS: &str = "spawned-agents";
 /// One agent to start.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Launch {
+    pub model_options: super::wire::ModelOptions,
     pub harness: HarnessId,
     pub name: String,
     /// The first message, as the agent reads it.
@@ -1343,6 +1344,7 @@ mod tests {
 
         fn launch(harness: crate::relay::harness::HarnessId, directory: &Path) -> Launch {
             Launch {
+                model_options: Default::default(),
                 harness,
                 name: "w1".into(),
                 text: "hi".into(),

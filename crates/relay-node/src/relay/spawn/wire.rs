@@ -61,6 +61,8 @@ pub const APPROVAL_PROFILE_CAPABILITY: &str = "relay:spawn-approval-profile:v1";
 /// describe an omitted profile only for nodes that advertise this; older
 /// nodes keep their earlier default. It grants no approval authority.
 pub const APPROVAL_DEFAULT_CAPABILITY: &str = "relay:spawn-approval-default:v1";
+/// Claude and Codex accept model and reasoning_effort on this node.
+pub const MODEL_OPTIONS_CAPABILITY: &str = "relay:spawn-model-options:v1";
 /// This node reads a spawn's `account`: the config folder (Claude's
 /// `CLAUDE_CONFIG_DIR`, Codex's `CODEX_HOME`) whose login the agent runs
 /// under, one of the folders its `spawn:<harness>` capability lists in
@@ -422,6 +424,7 @@ impl Advertisement {
                 json!({"name": ERROR_DETAILS_CAPABILITY, "kind": ERROR_DETAILS_KIND}),
                 json!({"name": APPROVAL_PROFILE_CAPABILITY, "kind": "capacity"}),
                 json!({"name": APPROVAL_DEFAULT_CAPABILITY, "kind": "capacity"}),
+                json!({"name": MODEL_OPTIONS_CAPABILITY, "kind": "capacity"}),
                 json!({"name": ACCOUNT_CAPABILITY, "kind": "capacity"}),
                 json!({"name": super::orchestrator::OWNER_CAPABILITY, "kind": "capacity"}),
             ])
@@ -698,9 +701,48 @@ pub enum Invoke {
     },
 }
 
+/// Explicit per-agent overrides. A missing field keeps the harness default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelOptions {
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+}
+
+impl ModelOptions {
+    fn parse(input: &Value, harness: HarnessId) -> Result<Self, &'static str> {
+        let mut options = Self::default();
+        if let Some(value) = input.get("model") {
+            let model = value.as_str().unwrap_or_default();
+            if model.len() > 128
+                || !model.starts_with(|c: char| c.is_ascii_alphanumeric())
+                || !model
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            {
+                return Err("spawn_invalid_input: invalid model identifier");
+            }
+            options.model = Some(model.to_owned());
+        }
+        if let Some(value) = input.get("reasoning_effort") {
+            let effort = value.as_str().unwrap_or_default();
+            match effort {
+                "low" | "medium" | "high" | "xhigh" | "max" => {}
+                "ultra" | "persistent" if harness.name() == "codex" => {}
+                _ => return Err("spawn_invalid_input: unsupported reasoning_effort"),
+            }
+            options.reasoning_effort = Some(effort.to_owned());
+        }
+        if options != Self::default() && !matches!(harness.name(), "claude" | "codex") {
+            return Err("spawn_invalid_input: model and reasoning_effort require claude or codex");
+        }
+        Ok(options)
+    }
+}
+
 /// What Cloud asks to start: `spawn_relay_agent`'s input, passed through.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpawnRequest {
+    pub model_options: ModelOptions,
     pub invocation_id: String,
     pub harness: HarnessId,
     pub name: String,
@@ -794,6 +836,10 @@ pub fn invoke(frame: &Value) -> Option<Result<Invoke, (String, String)>> {
     if cli.is_some_and(|cli| cli != harness.name()) {
         return fail("spawn_invalid_input: cli does not match the spawn action");
     }
+    let model_options = match ModelOptions::parse(input, harness) {
+        Ok(options) => options,
+        Err(reason) => return fail(reason),
+    };
     let Some(name) = valid_name(input["name"].as_str()) else {
         return fail("spawn_invalid_input: invalid agent name");
     };
@@ -870,6 +916,7 @@ pub fn invoke(frame: &Value) -> Option<Result<Invoke, (String, String)>> {
     let owner = super::orchestrator::claimed_owner(input);
     let task_id = super::orchestrator::task_id(input);
     Some(Ok(Invoke::Spawn(SpawnRequest {
+        model_options,
         invocation_id,
         harness,
         name,
@@ -1034,6 +1081,7 @@ mod tests {
                 "relay:spawn-error-details-v1",
                 "relay:spawn-approval-profile:v1",
                 "relay:spawn-approval-default:v1",
+                "relay:spawn-model-options:v1",
                 "relay:spawn-account:v1",
                 "relay:spawn-owner:v1",
                 "relay:spawn-fork:v1"
@@ -1508,6 +1556,41 @@ mod tests {
             };
             assert_eq!(request.approval_profile, expected);
         }
+    }
+
+    #[test]
+    fn model_options_are_checked_before_launch() {
+        let parse = |action: &str, model: Value, effort: &str| {
+            invoke(&json!({
+                "type": "action.invoke", "invocation_id": "inv_1", "action": action,
+                "input": {"name": "w1", "task": "go", "model": model, "reasoning_effort": effort}
+            }))
+            .unwrap()
+        };
+        for (action, model, effort) in [
+            ("spawn:claude", "fable", "high"),
+            ("spawn:codex", "gpt-6.3-astra", "ultra"),
+        ] {
+            let Ok(Invoke::Spawn(request)) = parse(action, json!(model), effort) else {
+                panic!("expected spawn")
+            };
+            assert_eq!(request.model_options.model.as_deref(), Some(model));
+            assert_eq!(
+                request.model_options.reasoning_effort.as_deref(),
+                Some(effort)
+            );
+        }
+        for model in [
+            json!("--help"),
+            json!("a b"),
+            json!(""),
+            json!(true),
+            Value::Null,
+        ] {
+            assert!(parse("spawn:claude", model, "high").is_err());
+        }
+        assert!(parse("spawn:claude", json!("fable"), "ultra").is_err());
+        assert!(parse("spawn:grok", json!("fable"), "high").is_err());
     }
 
     #[test]

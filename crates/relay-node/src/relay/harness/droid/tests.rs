@@ -452,6 +452,7 @@ fn transport_distinguishes_no_submission_from_a_lost_acknowledgement() {
 fn host_arguments_pass_build_flag_explicitly_for_dev_and_profile() {
     let home = tempfile::tempdir().unwrap();
     let launch = Launch {
+        model_options: Default::default(),
         harness: ID,
         name: "worker".into(),
         text: "hello".into(),
