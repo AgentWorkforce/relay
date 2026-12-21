@@ -1026,19 +1026,22 @@ impl DevinSettings {
             ));
             return false;
         };
-        // Another build's question hook (another Agent Relay on this
-        // computer) is replaced, so one question hook runs.
-        groups.retain(|group| {
-            group["matcher"] != QUESTION_MATCHER
-                || !group["hooks"].as_array().is_some_and(|hooks| {
-                    !hooks.is_empty()
-                        && hooks
-                            .iter()
-                            .all(|hook| hook["command"].as_str().is_some_and(|c| self.is_ours(c)))
-                })
-        });
         groups.push(self.question_entry());
         true
+    }
+
+    /// Whether `group` is an Agent Relay question hook, this build's or
+    /// another's (another Agent Relay on this computer, or an earlier
+    /// build's plain `devin-hook` group): one runs, and another build's is
+    /// never touched (`SettingsExtension::reclaim`).
+    fn is_a_question_hook(&self, group: &serde_json::Value) -> bool {
+        group["matcher"] == QUESTION_MATCHER
+            && group["hooks"].as_array().is_some_and(|hooks| {
+                !hooks.is_empty()
+                    && hooks
+                        .iter()
+                        .all(|hook| hook["command"].as_str().is_some_and(|c| self.is_ours(c)))
+            })
     }
 
     /// The group the question hook is: `ask_user_question` alone, with a
@@ -1051,10 +1054,12 @@ impl DevinSettings {
         })
     }
 
-    /// Whether the question hook is not in `config.json` where it could
-    /// go: no `hooks`, or a `hooks` object whose PreToolUse is absent,
-    /// `null`, one group or a list without it. Brought up to date by
-    /// [`Self::reclaim`], whether or not the delivery hooks are on.
+    /// Whether no Agent Relay question hook is in `config.json` where one
+    /// could go: no `hooks`, or a `hooks` object whose PreToolUse is absent,
+    /// `null`, one group or a list without one (`is_a_question_hook`: any
+    /// build's counts, so two builds never take turns rewriting it). Brought
+    /// up to date by [`Self::reclaim`], whether or not the delivery hooks are
+    /// on.
     fn missing_question_hook(&self) -> bool {
         self.read_object().ok().is_some_and(|object| {
             let hooks = match object.get("hooks") {
@@ -1064,7 +1069,9 @@ impl DevinSettings {
             };
             match hooks.get(QUESTION_EVENT) {
                 None | Some(serde_json::Value::Null | serde_json::Value::Object(_)) => true,
-                Some(serde_json::Value::Array(groups)) => !groups.contains(&self.question_entry()),
+                Some(serde_json::Value::Array(groups)) => {
+                    !groups.iter().any(|group| self.is_a_question_hook(group))
+                }
                 Some(_) => false,
             }
         })
@@ -1793,29 +1800,32 @@ mod tests {
             serde_json::json!({"devin": {"org_id": "org-1"},
                 "hooks": {QUESTION_EVENT: [settings.question_entry()]}})
         );
-        // An earlier build's question hook, a plain `devin-hook` group, is
-        // replaced by this one.
-        let mut earlier = read();
-        earlier["hooks"][QUESTION_EVENT] = serde_json::json!([{"matcher": QUESTION_MATCHER,
-            "hooks": [{"type": "command", "command": settings.command, "timeout": 30}]}]);
-        std::fs::write(config.config_file(), earlier.to_string()).unwrap();
-        assert!(settings.missing_question_hook());
-        settings.reclaim();
-        assert_eq!(
-            read()["hooks"][QUESTION_EVENT],
-            serde_json::json!([settings.question_entry()])
-        );
-        // Another build's question hook is replaced, not joined.
+        // Another build's question hook, current or an earlier build's
+        // plain `devin-hook` group, counts: reclaim neither joins nor
+        // replaces it, so two builds never take turns rewriting the file.
         let other = DevinSettings::new(
             &config,
             DevinSettings::command_for(Path::new("/opt/other/agent-relay-probe")),
         );
-        other.reclaim();
-        assert_eq!(
-            read()["hooks"][QUESTION_EVENT],
-            serde_json::json!([other.question_entry()])
-        );
-        settings.reclaim();
+        let plain = serde_json::json!({"matcher": QUESTION_MATCHER,
+            "hooks": [{"type": "command", "command": other.command, "timeout": 30}]});
+        for theirs in [other.question_entry(), plain] {
+            let mut file = read();
+            file["hooks"][QUESTION_EVENT] = serde_json::json!([theirs]);
+            std::fs::write(config.config_file(), file.to_string()).unwrap();
+            let before = std::fs::read(config.config_file()).unwrap();
+            assert!(!settings.missing_question_hook());
+            assert!(!other.missing_question_hook());
+            settings.reclaim();
+            other.reclaim();
+            assert_eq!(std::fs::read(config.config_file()).unwrap(), before);
+        }
+        // Turning the delivery hooks on or off is this build's own act: it
+        // replaces every Agent Relay hook with its own, as it always has.
+        settings
+            .set(SETTING, &serde_json::json!(false))
+            .unwrap()
+            .unwrap();
         assert_eq!(
             read()["hooks"][QUESTION_EVENT],
             serde_json::json!([settings.question_entry()])
