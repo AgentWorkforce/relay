@@ -117,6 +117,12 @@ struct FakeControl {
     enabled: bool,
     /// The room is over: (status, code) for the invitation and every call.
     gone: Option<(u16, &'static str)>,
+    /// The public pages read, by URL. Control serves the invitation only at
+    /// `<site>/connect/<id>.json`; its extensionless page is a 404.
+    page_reads: Vec<String>,
+    /// Only the JSON invitation reports the room over, as (status, code):
+    /// a bearer the room refuses learns nothing else.
+    invitation_gone: Option<(u16, &'static str)>,
     /// Refusals the next joins answer with, in order.
     join_errors: std::collections::VecDeque<OutboundError>,
     /// Refusal of every inbox read.
@@ -214,6 +220,15 @@ impl FakeJoin {
             .iter()
             .map(|call| call.3.clone())
             .collect()
+    }
+
+    /// How many times the public page at a URL ending in `suffix` was read.
+    fn page_reads(&self, suffix: &str) -> usize {
+        self.room()
+            .page_reads
+            .iter()
+            .filter(|url| url.ends_with(suffix))
+            .count()
     }
 
     fn set_availability(&self, availability: ConnectAvailability) {
@@ -386,9 +401,50 @@ impl ConnectJoinClient for FakeJoin {
         self.response.lock().unwrap().clone()
     }
 
-    fn availability(&self, site: &str, _: &str) -> Result<ConnectAvailability, OutboundError> {
+    fn availability(
+        &self,
+        site: &str,
+        connect_id: &str,
+    ) -> Result<ConnectAvailability, OutboundError> {
         self.read_sites.lock().unwrap().push(site.into());
+        let mut control = self.room();
+        if control.enabled && connect_id == ROOM {
+            // Control has no extensionless page: like Cloud's client, a 404
+            // reads as a Connect that is not there.
+            control
+                .page_reads
+                .push(format!("{}/connect/{connect_id}", site.trim_end_matches('/')));
+            return Ok(ConnectAvailability::Gone {
+                code: "connect_not_found".into(),
+                message: "This Connect was not found.".into(),
+            });
+        }
+        drop(control);
         self.availability.lock().unwrap().clone()
+    }
+
+    fn control_availability(
+        &self,
+        site: &str,
+        connect_id: &str,
+    ) -> Result<ConnectAvailability, OutboundError> {
+        let mut control = self.room();
+        if !control.enabled || connect_id != ROOM {
+            drop(control);
+            return self.availability(site, connect_id);
+        }
+        self.read_sites.lock().unwrap().push(site.into());
+        control.page_reads.push(format!(
+            "{}/connect/{connect_id}.json",
+            site.trim_end_matches('/')
+        ));
+        Ok(match control.invitation_gone.or(control.gone) {
+            Some((_, code)) => ConnectAvailability::Gone {
+                code: code.into(),
+                message: control_error(410, &json!({"error": code})).message,
+            },
+            None => ConnectAvailability::Active,
+        })
     }
 
     fn expiry(&self, site: &str, _: &str, _: &Secret) -> Result<Option<String>, OutboundError> {
