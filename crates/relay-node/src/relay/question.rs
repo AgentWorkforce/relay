@@ -911,6 +911,7 @@ impl Core {
         cwd: &str,
         limit: Duration,
     ) -> Option<String> {
+        let args = &text::copilot_args(args)?;
         let questions = text::copilot_questions(args)?;
         let asked = Asked {
             questions,
@@ -1217,13 +1218,18 @@ session at its next turn.",
 
 impl Core {
     /// Whether an answer typed into `registration`'s session can reach it:
-    /// a Devin session only while Agent Relay's Devin hooks are on (they
-    /// carry it in), an already-open Grok session only while Grok lists it.
+    /// a Devin session while Agent Relay's Devin delivery hooks are on (they
+    /// carry it in) or when this computer spawned it (its ACP host does), an
+    /// already-open Grok session only while Grok lists it.
     /// Every other session takes its answer as it takes any message.
     async fn answer_reaches(&self, registration: &Registration) -> bool {
         match registration.target.kind {
+            // Devin's delivery hooks drain the answer; a Devin this
+            // computer spawned is answered through its ACP host instead.
             crate::relay::store::SessionKind::Devin => {
-                self.settings().get(crate::relay::devin::SETTING) != Some(&Value::Bool(false))
+                registration.spawn.is_some()
+                    || self.settings().get(crate::relay::devin::SETTING)
+                        != Some(&Value::Bool(false))
             }
             crate::relay::store::SessionKind::GrokOpen => {
                 let (sessions, target) =

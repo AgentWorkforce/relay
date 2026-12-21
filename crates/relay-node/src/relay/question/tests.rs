@@ -2084,7 +2084,8 @@ impl crate::relay::agents::SettingsExtension for DevinHooksOff {
 }
 
 /// A question whose answer could never reach its session is not sent: a
-/// Devin session whose hooks were turned off, an already-open Grok session
+/// Devin session whose delivery hooks were turned off (and that Agent Relay
+/// did not spawn), an already-open Grok session
 /// Grok no longer lists. It is asked in the session as usual.
 #[tokio::test]
 async fn a_question_whose_answer_cannot_reach_the_session_is_asked_as_usual() {
@@ -2108,6 +2109,35 @@ async fn a_question_whose_answer_cannot_reach_the_session_is_asked_as_usual() {
         core.escalate_question(&devin, hook_asked(&input)).await,
         Escalation::Off
     );
+    // A Devin this computer spawned is answered through its ACP host, so
+    // its question goes to the inbox with the delivery hooks off.
+    let mut spawned = registration(
+        "asker-devin-spawned",
+        Target::new(SessionKind::Devin, "real-spawned"),
+        &base,
+    );
+    spawned.spawn = Some(
+        serde_json::from_value(json!({"nodeID": "node", "nodeName": "desk",
+            "invocationID": "inv", "harness": "devin"}))
+        .unwrap(),
+    );
+    let (spawned_core, _spawned_temp) = core_with(
+        &base,
+        &spawned,
+        true,
+        crate::relay::daemon::Plugins {
+            settings: vec![Arc::new(DevinHooksOff)],
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    assert!(matches!(
+        spawned_core
+            .escalate_question(&spawned, hook_asked(&input))
+            .await,
+        Escalation::Sent { .. }
+    ));
+    assert_eq!(dm_count(&hits), 1);
+    hits.lock().unwrap().clear();
     let grok = registration(
         "asker-grok-gone",
         Target::new(
@@ -2176,4 +2206,201 @@ fn every_question_shape_keeps_the_caps() {
     let copilot = |choices: usize| json!({"question": "Which?", "choices": (0..choices).map(|j| format!("c{j}")).collect::<Vec<_>>()});
     assert!(text::copilot_questions(&copilot(text::MAX_OPTIONS)).is_some());
     assert!(text::copilot_questions(&copilot(text::MAX_OPTIONS + 1)).is_none());
+}
+
+/// A question fixture's `input`.
+fn question_fixture(text: &str) -> Value {
+    serde_json::from_str::<Value>(text).unwrap()["input"].clone()
+}
+
+/// The Copilot CLI 1.0.112's `ask_user` (`fixtures/questions/copilot-1.0.112-
+/// ...`), captured live: its `elicitation` form, sent to the inbox as one
+/// choice that also takes the sender's own words.
+#[tokio::test]
+async fn a_copilot_cli_form_question_goes_to_the_inbox() {
+    let (base, hits) = relaycast(false);
+    let input = question_fixture(include_str!(
+        "../fixtures/questions/copilot-1.0.112-pre-tool-use-ask-user.json"
+    ));
+    let args = &input["toolArgs"];
+    let asker = registration(
+        "asker-copilot-cli",
+        Target::new(SessionKind::Copilot, input["sessionId"].as_str().unwrap()),
+        &base,
+    );
+    let (core, _temp) = core(&base, &asker, true);
+    let reason = core
+        .escalate_copilot_question(&asker, args, "/work/project")
+        .await
+        .expect("sent");
+    assert!(reason.starts_with("Sent to @triage"), "{reason}");
+    assert_eq!(dm_count(&hits), 1);
+    let dm = hits
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|hit| hit.starts_with("POST /v1/dm"))
+        .cloned()
+        .unwrap();
+    for part in [
+        "Colour: Which colour should the button be?",
+        "1. Red",
+        "2. Blue",
+        "Choose a number, or answer in free text.",
+    ] {
+        assert!(dm.contains(part), "{part} not in {dm}");
+    }
+    // The same arguments as a JSON string, as GitHub's hook reference
+    // shows `toolArgs`: the open question, not a second message.
+    let again = core
+        .escalate_copilot_question(&asker, &json!(args.to_string()), "/work/project")
+        .await;
+    assert_eq!(again, Some(reason));
+    assert_eq!(dm_count(&hits), 1);
+    let questions = text::copilot_questions(args).unwrap();
+    let answers = text::resolve(&questions, "2").unwrap();
+    assert_eq!(answers[0].values, vec!["Blue".to_string()]);
+}
+
+/// Every field kind the Copilot CLI's `ask_user` form has, from the live
+/// four-field capture, and the shapes it never asks, which Copilot keeps.
+#[test]
+fn copilot_form_fields_become_questions() {
+    let input = question_fixture(include_str!(
+        "../fixtures/questions/copilot-1.0.112-pre-tool-use-ask-user-form.json"
+    ));
+    let questions = text::copilot_questions(&input["toolArgs"]).unwrap();
+    let by_id = |id: &str| questions.iter().find(|q| q.id == id).unwrap().clone();
+    assert_eq!(questions.len(), 4);
+    assert!(questions[0]
+        .text
+        .starts_with("Please provide these project settings.\n"));
+    assert!(questions.iter().all(|q| q.free));
+    let labels = |q: &Question| {
+        q.options
+            .iter()
+            .map(|c| c.label.clone())
+            .collect::<Vec<_>>()
+    };
+    let platforms = by_id("platforms");
+    assert!(platforms.multi);
+    assert_eq!(platforms.header, "Platforms");
+    assert_eq!(labels(&platforms), ["macOS", "Linux", "Windows"]);
+    let cache = by_id("cache");
+    assert!(!cache.multi);
+    assert_eq!(
+        cache.options,
+        vec![choice("Yes", "default"), choice("No", "")]
+    );
+    let name = by_id("name");
+    assert!(name.options.is_empty());
+    assert_eq!(name.header, "Project name");
+    let env = by_id("env");
+    assert_eq!(labels(&env), ["Development", "Staging", "Production"]);
+    assert_eq!(env.options[1].description, "default");
+    // One answer per field, in the order the message lists them.
+    let order: Vec<String> = questions.iter().map(|q| q.id.clone()).collect();
+    let answer: Vec<&str> = order
+        .iter()
+        .map(|id| match id.as_str() {
+            "platforms" => "1,2",
+            "cache" => "2",
+            "name" => "relay-hooks",
+            _ => "3",
+        })
+        .collect();
+    let answers = text::resolve(&questions, &answer.join("; ")).unwrap();
+    let line = text::answer_line("q0000abcd", &questions, &answers);
+    for part in [
+        "Platforms: 1. macOS, 2. Linux",
+        "Enable caching: 2. No",
+        "Project name: relay-hooks",
+        "Environment: 3. Production",
+    ] {
+        assert!(line.contains(part), "{part} not in {line}");
+    }
+
+    let field = |field: Value| json!({"message": "Which?", "requestedSchema": {"properties": {"f": field}}});
+    let one = text::copilot_questions(&field(json!({"type": "integer", "title": "Port"}))).unwrap();
+    assert_eq!(
+        (one[0].header.as_str(), one[0].text.as_str()),
+        ("Port", "Which?")
+    );
+    let described = text::copilot_questions(&field(
+        json!({"type": "string", "description": "Lower case", "oneOf": [{"const": "a", "title": "A"}]}),
+    ))
+    .unwrap();
+    assert_eq!(described[0].text, "Which? (Lower case)");
+    assert_eq!(described[0].options, vec![choice("A", "")]);
+    let many = |n: usize| {
+        let values: Vec<String> = (0..n).map(|i| format!("v{i}")).collect();
+        field(json!({"type": "string", "enum": values}))
+    };
+    assert!(text::copilot_questions(&many(text::MAX_OPTIONS)).is_some());
+    for bad in [
+        many(text::MAX_OPTIONS + 1),
+        field(json!({"type": "object"})),
+        field(json!({"title": "No type"})),
+        field(json!({"type": "string", "enum": [1, 2]})),
+        field(json!({"type": "string", "oneOf": [{"title": "No const"}]})),
+        field(json!({"type": "array", "items": {"type": "string"}})),
+        json!({"message": "Which?", "requestedSchema": {"properties": {}}}),
+        json!({"message": "", "requestedSchema": {"properties": {"f": {"type": "string"}}}}),
+        json!({"message": "Which?", "mode": "url", "url": "https://example.com",
+            "requestedSchema": {"properties": {"f": {"type": "string"}}}}),
+        json!({"message": "Which?", "requestedSchema": {"properties":
+            (0..=text::MAX_QUESTIONS).map(|i| (format!("f{i}"), json!({"type": "string"})))
+                .collect::<serde_json::Map<String, Value>>()}}),
+    ] {
+        assert_eq!(text::copilot_questions(&bad), None, "{bad}");
+    }
+    for bad in [json!("not json"), json!("[1]"), json!(7), Value::Null] {
+        assert_eq!(text::copilot_args(&bad), None, "{bad}");
+    }
+    let args = json!({"message": "Which?"});
+    assert_eq!(
+        text::copilot_args(&json!(args.to_string())),
+        Some(args.clone())
+    );
+    assert_eq!(text::copilot_args(&args), Some(args));
+}
+
+/// Codex 0.154 (from its source), 0.170 and 0.179 (captured live) hand
+/// `request_user_input` to the PreToolUse hook in one shape; each is read
+/// whole, each question taking an answer in the user's own words.
+#[test]
+fn codex_hook_payloads_keep_their_shape_across_versions() {
+    for (version, text) in [
+        (
+            "0.154",
+            include_str!("../fixtures/questions/codex-0.154-pre-tool-use-request-user-input.json"),
+        ),
+        (
+            "0.170",
+            include_str!("../fixtures/questions/codex-0.170-pre-tool-use-request-user-input.json"),
+        ),
+        (
+            "0.179",
+            include_str!("../fixtures/questions/codex-0.179-pre-tool-use-request-user-input.json"),
+        ),
+    ] {
+        let input = question_fixture(text);
+        for key in ["session_id", "turn_id", "cwd"] {
+            assert!(input[key].is_string(), "{version}: {key}");
+        }
+        assert_eq!(input["hook_event_name"], "PreToolUse", "{version}");
+        assert_eq!(input["tool_name"], "request_user_input", "{version}");
+        let asked = input["tool_input"]["questions"].as_array().unwrap();
+        let questions = text::codex_tool_questions(&input["tool_input"]).unwrap();
+        assert_eq!(questions.len(), asked.len(), "{version}");
+        for (question, raw) in questions.iter().zip(asked) {
+            assert_eq!(question.id, raw["id"].as_str().unwrap(), "{version}");
+            assert_eq!(question.text, raw["question"].as_str().unwrap());
+            assert_eq!(
+                question.options.len(),
+                raw["options"].as_array().unwrap().len()
+            );
+            assert!(question.free && !question.multi, "{version}");
+        }
+    }
 }

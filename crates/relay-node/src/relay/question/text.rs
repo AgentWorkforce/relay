@@ -183,10 +183,31 @@ pub fn codex_tool_questions(input: &Value) -> Option<Vec<Question>> {
     )
 }
 
-/// The question in Copilot's `ask_user` arguments: `{question, choices?,
-/// allowFreeform?}`, `choices` a list of strings (the Copilot runtime 1.0.94
-/// checks both). `None` for any other shape, so Copilot shows it.
+/// Copilot's `toolArgs` as an object: GitHub's hook reference shows it as
+/// the arguments' JSON text, and the CLI 1.0.112 sends the object itself.
+/// Read as one value either way, so the same question hashes the same.
+pub fn copilot_args(args: &Value) -> Option<Value> {
+    match args {
+        Value::String(text) => serde_json::from_str::<Value>(text)
+            .ok()
+            .filter(Value::is_object),
+        Value::Object(_) => Some(args.clone()),
+        _ => None,
+    }
+}
+
+/// The questions in Copilot's `ask_user` arguments, in either of the two
+/// shapes its runtime gives the tool (`askUserVariant`):
+/// - `legacy` (`{question, choices?, allowFreeform?}`, `choices` a list of
+///   strings), as Copilot runtime 1.0.94 and VS Code's agent host ask;
+/// - `elicitation` (`{message, requestedSchema: {properties}}`), as the
+///   Copilot CLI 1.0.112 asks (`copilot_form_questions`).
+///
+/// `None` for any other shape, so Copilot shows it.
 pub fn copilot_questions(args: &Value) -> Option<Vec<Question>> {
+    if args.get("requestedSchema").is_some() || args.get("message").is_some() {
+        return copilot_form_questions(args);
+    }
     let text = args["question"]
         .as_str()
         .map(str::trim)
@@ -220,6 +241,151 @@ pub fn copilot_questions(args: &Value) -> Option<Vec<Question>> {
         options,
         multi: false,
     }])
+}
+
+/// The form of Copilot's `elicitation` `ask_user`: `message` and one field
+/// per `requestedSchema.properties` entry, in their order. Each field is one
+/// question; every kind the tool's own schema allows takes an answer in the
+/// user's own words:
+/// - `string` with `enum` (labels in `enumNames`) or `oneOf: [{const,
+///   title}]`: one choice;
+/// - `array` with `items.enum` or `items.anyOf: [{const, title}]`: any
+///   number of choices;
+/// - `boolean`: Yes or No;
+/// - `string`, `number` or `integer` without suggestions: free text.
+///
+/// A field's `default` is marked on its option. A one-field form asks its
+/// `message`; in a longer one each field asks its own description (or
+/// title) and the first is led by the `message`. `None` for a URL form,
+/// a field of another kind, or more than `MAX_QUESTIONS` fields or
+/// `MAX_OPTIONS` options.
+pub fn copilot_form_questions(args: &Value) -> Option<Vec<Question>> {
+    let message = args["message"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())?;
+    if args
+        .get("mode")
+        .is_some_and(|mode| mode.as_str() != Some("form"))
+    {
+        return None;
+    }
+    let fields = args["requestedSchema"]["properties"].as_object()?;
+    if fields.is_empty() || fields.len() > MAX_QUESTIONS {
+        return None;
+    }
+    let several = fields.len() > 1;
+    fields
+        .iter()
+        .enumerate()
+        .map(|(index, (key, field))| {
+            let (options, multi) = form_options(field)?;
+            let title = string(&field["title"]);
+            let description = string(&field["description"]);
+            let header = if title.is_empty() && several {
+                key.trim().to_string()
+            } else {
+                title.clone()
+            };
+            let own = [description.as_str(), title.as_str(), key.trim()]
+                .into_iter()
+                .find(|text| !text.is_empty())
+                .unwrap_or_default();
+            let text = match (several, index) {
+                (false, _) if description.is_empty() => message.to_string(),
+                (false, _) => format!("{message} ({description})"),
+                (true, 0) => format!("{message}\n{own}"),
+                (true, _) => own.to_string(),
+            };
+            Some(Question {
+                id: key.clone(),
+                header,
+                text,
+                options,
+                multi,
+                free: true,
+            })
+        })
+        .collect()
+}
+
+/// One form field's options and whether several may be chosen; `None` for a
+/// kind the `ask_user` schema does not have.
+fn form_options(field: &Value) -> Option<(Vec<Choice>, bool)> {
+    let defaults: Vec<&str> = match &field["default"] {
+        Value::String(value) => vec![value.as_str()],
+        Value::Array(values) => values.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    let choice = |value: &str, label: Option<&str>| {
+        let label = label
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .unwrap_or(value);
+        Choice {
+            label: label.trim().to_string(),
+            description: if defaults.contains(&value) {
+                "default".into()
+            } else {
+                String::new()
+            },
+        }
+    };
+    // `enum` with optional `enumNames`, or `oneOf`/`anyOf` of `{const, title}`.
+    let suggested = |holder: &Value, labelled: &str| -> Option<Option<Vec<Choice>>> {
+        if let Some(values) = holder.get("enum") {
+            let values = values.as_array()?;
+            let names = holder["enumNames"]
+                .as_array()
+                .filter(|names| names.len() == values.len());
+            return Some(Some(
+                values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, value)| {
+                        let label = names.and_then(|names| names[i].as_str());
+                        value.as_str().map(|value| choice(value, label))
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+            ));
+        }
+        if let Some(values) = holder.get(labelled) {
+            return Some(Some(
+                values
+                    .as_array()?
+                    .iter()
+                    .map(|value| {
+                        let value_text = value["const"].as_str()?;
+                        Some(choice(value_text, value["title"].as_str()))
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+            ));
+        }
+        Some(None)
+    };
+    let (options, multi) = match field["type"].as_str()? {
+        "string" => (suggested(field, "oneOf")?.unwrap_or_default(), false),
+        "array" => (suggested(&field["items"], "anyOf")??, true),
+        "boolean" => {
+            let default = field["default"].as_bool();
+            let answer = |label: &str, value: bool| Choice {
+                label: label.into(),
+                description: if default == Some(value) {
+                    "default".into()
+                } else {
+                    String::new()
+                },
+            };
+            (vec![answer("Yes", true), answer("No", false)], false)
+        }
+        "number" | "integer" => (Vec::new(), false),
+        _ => return None,
+    };
+    let options: Vec<Choice> = options
+        .into_iter()
+        .filter(|choice| !choice.label.is_empty())
+        .collect();
+    (options.len() <= MAX_OPTIONS).then_some((options, multi))
 }
 
 /// Who asked, for the message's first lines.

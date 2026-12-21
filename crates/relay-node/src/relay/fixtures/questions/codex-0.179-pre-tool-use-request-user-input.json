@@ -1,0 +1,48 @@
+{
+  "_source": "Codex CLI 0.179.0 on Linux x64 (2026-12-21), two questions asked in Plan mode. Captured live: the PreToolUse hook's stdin, read by a command hook in hooks.json matched to ^request_user_input$ in a trusted CODEX_HOME, whose deny answer {hookSpecificOutput: {hookEventName: PreToolUse, permissionDecision: deny, permissionDecisionReason}} Codex honoured ('Tool call blocked by PreToolUse hook: <reason>', and the turn went on). Same shape as codex-0.154-pre-tool-use-request-user-input.json. Only cwd and the transcript path's home are replaced.",
+  "input": {
+    "session_id": "01a29a08-a0c6-7be0-89cb-c9ed4c415cdc",
+    "turn_id": "01a29a08-d70a-7930-b23f-e49bcd67e221",
+    "transcript_path": "/home/user/.codex/sessions/2026/12/21/rollout-2026-12-21T11-16-26-01a29a08-a0c6-7be0-89cb-c9ed4c415cdc.jsonl",
+    "cwd": "/work/project",
+    "hook_event_name": "PreToolUse",
+    "model": "gpt-6.2-sol",
+    "permission_mode": "default",
+    "tool_name": "request_user_input",
+    "tool_input": {
+      "questions": [
+        {
+          "id": "colour",
+          "header": "Colour",
+          "question": "Which colour should the button be?",
+          "options": [
+            {
+              "label": "Red",
+              "description": "Make the button red."
+            },
+            {
+              "label": "Blue",
+              "description": "Make the button blue."
+            }
+          ]
+        },
+        {
+          "id": "size",
+          "header": "Size",
+          "question": "How big should it be?",
+          "options": [
+            {
+              "label": "Small",
+              "description": "Use a small button."
+            },
+            {
+              "label": "Large",
+              "description": "Use a large button."
+            }
+          ]
+        }
+      ]
+    },
+    "tool_use_id": "exec-e1dec8ce-620d-46f2-bed4-61f3f2ec9447"
+  }
+}

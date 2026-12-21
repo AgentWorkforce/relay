@@ -891,7 +891,7 @@ impl DevinSettings {
     }
 
     /// Every command Devin runs at a hook boundary that is this build's,
-    /// across all events.
+    /// across all events, the question hook's included.
     fn our_commands<'a>(
         &self,
         hooks: &'a serde_json::Map<String, serde_json::Value>,
@@ -905,6 +905,9 @@ impl DevinSettings {
             .collect()
     }
 
+    /// Whether this build's delivery hooks are in: a command of ours at one
+    /// of `HOOK_EVENTS`. The question hook alone is not delivery, so it
+    /// never reads the setting on.
     fn hook_enabled(&self) -> bool {
         self.read_object()
             .ok()
@@ -912,7 +915,14 @@ impl DevinSettings {
                 object
                     .get("hooks")
                     .and_then(serde_json::Value::as_object)
-                    .map(|hooks| !self.our_commands(hooks).is_empty())
+                    .map(|hooks| {
+                        let delivery: serde_json::Map<String, serde_json::Value> = hooks
+                            .iter()
+                            .filter(|(event, _)| HOOK_EVENTS.contains(&event.as_str()))
+                            .map(|(event, groups)| (event.clone(), groups.clone()))
+                            .collect();
+                        !self.our_commands(&delivery).is_empty()
+                    })
             })
             .unwrap_or(false)
     }
@@ -990,16 +1000,22 @@ impl DevinSettings {
     }
 
     /// Adds the question hook to `hooks`, after the person's own PreToolUse
-    /// groups. Best-effort: a PreToolUse value that is not a list is left
-    /// as it is, the other hooks still go in, and Devin asks its questions
-    /// itself. Whether it was added.
+    /// groups. A PreToolUse value that is one group (an object) or `null`
+    /// is merged: the person's group is kept as the list's first. Any other
+    /// value is left as it is, the other hooks still go in, and Devin asks
+    /// its questions itself. Whether it was added.
     fn add_question_hook(&self, hooks: &mut serde_json::Map<String, serde_json::Value>) -> bool {
         let groups = hooks
             .entry(QUESTION_EVENT)
             .or_insert_with(|| serde_json::json!([]));
+        match groups {
+            serde_json::Value::Null => *groups = serde_json::json!([]),
+            serde_json::Value::Object(_) => *groups = serde_json::json!([groups.take()]),
+            _ => {}
+        }
         let Some(groups) = groups.as_array_mut() else {
             crate::relay::diagnostics::write(format_args!(
-                "relay: Devin's {QUESTION_EVENT} hooks are not a list; its questions stay in Devin"
+                "relay: Devin's {QUESTION_EVENT} hooks are not a list or a group; its questions stay in Devin"
             ));
             return false;
         };
@@ -1017,26 +1033,31 @@ impl DevinSettings {
         })
     }
 
-    /// Whether the hooks are in but the question hook is not: an install
-    /// from before it, brought up to date by [`Self::reclaim`].
+    /// Whether the question hook is not in `config.json` where it could
+    /// go: no `hooks`, or a `hooks` object whose PreToolUse is absent,
+    /// `null`, one group or a list without it. Brought up to date by
+    /// [`Self::reclaim`], whether or not the delivery hooks are on.
     fn missing_question_hook(&self) -> bool {
         self.read_object().ok().is_some_and(|object| {
-            let Some(hooks) = object.get("hooks").and_then(serde_json::Value::as_object) else {
-                return false;
+            let hooks = match object.get("hooks") {
+                None => return true,
+                Some(serde_json::Value::Object(hooks)) => hooks,
+                Some(_) => return false,
             };
-            !self.our_commands(hooks).is_empty()
-                && hooks
-                    .get(QUESTION_EVENT)
-                    .is_none_or(serde_json::Value::is_array)
-                && !hooks
-                    .get(QUESTION_EVENT)
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|groups| groups.contains(&self.question_entry()))
+            match hooks.get(QUESTION_EVENT) {
+                None | Some(serde_json::Value::Null | serde_json::Value::Object(_)) => true,
+                Some(serde_json::Value::Array(groups)) => !groups.contains(&self.question_entry()),
+                Some(_) => false,
+            }
         })
     }
 
     /// Applies `enable` to `config.json`, atomically through a backup so an
     /// interrupted write never leaves the file torn.
+    ///
+    /// The question hook stays when the delivery hooks are turned off: it
+    /// only asks, and a question whose answer could not reach its session
+    /// is asked in Devin as usual (`Core::answer_reaches`).
     fn edit(&self, enable: bool) -> Result<(), String> {
         let _held = self
             .lock
@@ -1046,6 +1067,12 @@ impl DevinSettings {
         self.take_out(&mut object);
         if enable {
             self.install_into(&mut object)?;
+        } else if let Some(hooks) = object
+            .entry("hooks")
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+        {
+            self.add_question_hook(hooks);
         }
         self.write_object(&object)
     }
@@ -1059,8 +1086,9 @@ impl DevinSettings {
             .unwrap_or_else(|poison| poison.into_inner());
         let mut object = self.read_object()?;
         let Some(hooks) = object
-            .get_mut("hooks")
-            .and_then(serde_json::Value::as_object_mut)
+            .entry("hooks")
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
         else {
             return Ok(());
         };
@@ -1096,9 +1124,10 @@ impl DevinSettings {
     }
 }
 
-/// Never turned on by default: where Devin has run and the hooks are off,
-/// the apps offer them in Sessions (`devin_direct_delivery` false), and
-/// hooks already in place stay as they are.
+/// Never turned on by default: where Devin has run and the delivery hooks
+/// are off, the apps offer them in Sessions (`devin_direct_delivery`
+/// false), and hooks already in place stay as they are. The question hook
+/// is not delivery and is not this setting (`DevinSettings::reclaim`).
 impl crate::relay::agents::SettingsExtension for DevinSettings {
     fn get(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut settings = serde_json::Map::new();
@@ -1132,9 +1161,12 @@ impl crate::relay::agents::SettingsExtension for DevinSettings {
         Some(self.edit(enabled))
     }
 
-    /// Hooks installed before the question hook gain it: the rest are put
-    /// back as they were, the person's own entries untouched. Hooks turned
-    /// off stay off.
+    /// The question hook goes in wherever Devin has run, with the delivery
+    /// hooks on or off: Agent Relay hands a question over only from a
+    /// session on the relay whose answer can reach it (delivery hooks on,
+    /// or a Devin it spawned, answered through its ACP host). The rest are
+    /// put back as they were, the person's own entries untouched. Delivery
+    /// hooks turned off stay off.
     fn reclaim(&self) {
         if self.installed()
             && platform::unsupported(DEVIN).is_none()
@@ -1673,19 +1705,87 @@ mod tests {
         for event in HOOK_EVENTS {
             assert_eq!(upgraded["hooks"][event], written["hooks"][event], "{event}");
         }
-        // Off: the person's own hook stays, and reclaim does not add ours back.
+        // Off: the delivery hooks go and the setting reads off, but the
+        // question hook stays beside the person's own, and reclaim keeps
+        // exactly one.
         settings
             .set(SETTING, &serde_json::json!(false))
             .unwrap()
             .unwrap();
-        assert_eq!(read()["hooks"][QUESTION_EVENT], serde_json::json!([theirs]));
+        let off = serde_json::json!([theirs, settings.question_entry()]);
+        assert_eq!(read()["hooks"][QUESTION_EVENT], off);
+        for event in HOOK_EVENTS {
+            assert!(read()["hooks"].get(event).is_none(), "{event}");
+        }
+        assert_eq!(settings.get()[SETTING], serde_json::Value::Bool(false));
         settings.reclaim();
-        assert_eq!(read()["hooks"][QUESTION_EVENT], serde_json::json!([theirs]));
+        assert_eq!(read()["hooks"][QUESTION_EVENT], off);
+        assert_eq!(settings.get()[SETTING], serde_json::Value::Bool(false));
+    }
+
+    /// Where Devin has run and its delivery hooks were never turned on,
+    /// reclaim puts the question hook alone in its config: the setting still
+    /// reads off, and the person's other settings stay.
+    #[test]
+    fn the_question_hook_goes_in_without_the_delivery_hooks() {
+        use crate::relay::agents::SettingsExtension;
+        let config_at = config;
+        let temp = tempfile::tempdir().unwrap();
+        let config = config(temp.path());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let settings = settings(&config);
+        let read = || -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(config.config_file()).unwrap()).unwrap()
+        };
+        // No config at all.
+        assert!(settings.missing_question_hook());
+        settings.reclaim();
+        assert_eq!(
+            read(),
+            serde_json::json!({"hooks": {QUESTION_EVENT: [settings.question_entry()]}})
+        );
+        assert_eq!(settings.get()[SETTING], serde_json::Value::Bool(false));
+        assert!(!settings.missing_question_hook());
+        settings.reclaim();
+        assert_eq!(read()["hooks"][QUESTION_EVENT].as_array().unwrap().len(), 1);
+        // A config with the person's own settings and no hooks.
+        std::fs::write(
+            config.config_file(),
+            serde_json::json!({"devin": {"org_id": "org-1"}}).to_string(),
+        )
+        .unwrap();
+        settings.reclaim();
+        assert_eq!(read()["devin"]["org_id"], "org-1");
+        assert_eq!(
+            read()["hooks"][QUESTION_EVENT],
+            serde_json::json!([settings.question_entry()])
+        );
+        // Turned on, then off: back to the question hook alone.
+        settings
+            .set(SETTING, &serde_json::json!(true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(settings.get()[SETTING], serde_json::Value::Bool(true));
+        settings
+            .set(SETTING, &serde_json::json!(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            read(),
+            serde_json::json!({"devin": {"org_id": "org-1"},
+                "hooks": {QUESTION_EVENT: [settings.question_entry()]}})
+        );
+        // Where Devin never ran, nothing is written.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let never = config_at(elsewhere.path());
+        self::settings(&never).reclaim();
+        assert!(!never.config_file().exists());
     }
 
     /// Reclaim adds the question hook in place: the person's own hooks and
-    /// this build's keep their order. A PreToolUse value that is not a list
-    /// keeps direct delivery working without the question hook.
+    /// this build's keep their order. A PreToolUse value that is one group
+    /// is merged into a list that keeps it first; any other value that is
+    /// not a list keeps direct delivery working without the question hook.
     #[test]
     fn the_question_hook_is_best_effort_and_keeps_the_order() {
         use crate::relay::agents::SettingsExtension;
@@ -1711,22 +1811,49 @@ mod tests {
             after["hooks"][QUESTION_EVENT],
             serde_json::json!([settings.question_entry()])
         );
-        // Not a list: the hooks still turn on, without the question hook.
+        let read = || -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(config.config_file()).unwrap()).unwrap()
+        };
+        // One group, or null: merged, the person's group kept first.
+        let group = serde_json::json!({"matcher": "exec", "hooks": [{"type": "command",
+            "command": "./scripts/check.sh"}]});
+        for (value, merged) in [
+            (
+                group.clone(),
+                serde_json::json!([group, settings.question_entry()]),
+            ),
+            (
+                serde_json::Value::Null,
+                serde_json::json!([settings.question_entry()]),
+            ),
+        ] {
+            std::fs::write(
+                config.config_file(),
+                serde_json::json!({"hooks": {"PreToolUse": value}}).to_string(),
+            )
+            .unwrap();
+            assert!(settings.missing_question_hook());
+            settings.reclaim();
+            assert_eq!(read()["hooks"]["PreToolUse"], merged);
+            settings
+                .set(SETTING, &serde_json::json!(true))
+                .unwrap()
+                .unwrap();
+            assert_eq!(read()["hooks"]["PreToolUse"], merged, "one question hook");
+            assert_eq!(settings.get()[SETTING], serde_json::Value::Bool(true));
+        }
+        // Neither a list nor a group: the hooks still turn on, without the
+        // question hook.
         std::fs::write(
             config.config_file(),
-            serde_json::json!({"hooks": {"PreToolUse": {"odd": true}}}).to_string(),
+            serde_json::json!({"hooks": {"PreToolUse": "odd"}}).to_string(),
         )
         .unwrap();
         settings
             .set(SETTING, &serde_json::json!(true))
             .unwrap()
             .unwrap();
-        let written: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(config.config_file()).unwrap()).unwrap();
-        assert_eq!(
-            written["hooks"]["PreToolUse"],
-            serde_json::json!({"odd": true})
-        );
+        assert_eq!(read()["hooks"]["PreToolUse"], "odd");
         assert_eq!(settings.get()[SETTING], serde_json::Value::Bool(true));
         assert!(
             !settings.missing_question_hook(),
@@ -1820,16 +1947,27 @@ mod tests {
             .to_string()
             .contains("echo hi"));
         assert_eq!(written["theme_mode"], "dark");
-        // Off removes ours everywhere, keeps the user's, and a second off
-        // is a no-op.
+        // Off keeps the user's hooks, and a second off is a no-op.
         settings
             .set(SETTING, &serde_json::json!(false))
             .unwrap()
             .unwrap();
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(config.config_file()).unwrap()).unwrap();
-        let ours = written["hooks"].to_string();
-        assert!(!ours.contains("agent-relay-probe"));
+        // Off removes our delivery hooks everywhere; the question hook alone
+        // stays.
+        for event in HOOK_EVENTS {
+            assert!(
+                !written["hooks"][event]
+                    .to_string()
+                    .contains("agent-relay-probe"),
+                "{event}"
+            );
+        }
+        assert_eq!(
+            written["hooks"][QUESTION_EVENT],
+            serde_json::json!([settings.question_entry()])
+        );
         assert!(written["hooks"]["UserPromptSubmit"]
             .to_string()
             .contains("echo hi"));
@@ -1883,7 +2021,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(settings.get()[SETTING], false);
-        assert!(!settings.read_object().unwrap().contains_key("hooks"));
+        assert_eq!(
+            settings.read_object().unwrap()["hooks"],
+            serde_json::json!({QUESTION_EVENT: [settings.question_entry()]}),
+            "off keeps the question hook alone"
+        );
     }
 
     #[test]
@@ -1982,7 +2124,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(settings.get()[SETTING], false);
-        assert!(!settings.read_object().unwrap().contains_key("hooks"));
+        assert_eq!(
+            settings.read_object().unwrap()["hooks"],
+            serde_json::json!({QUESTION_EVENT: [settings.question_entry()]}),
+            "off keeps the question hook alone"
+        );
     }
 
     /// A symlink whose target is a `pipe:[N]` name, like `/proc/pid/fd`
