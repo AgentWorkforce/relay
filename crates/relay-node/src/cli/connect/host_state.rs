@@ -42,6 +42,7 @@ pub(super) fn for_create(
             link: None,
             expires_at: None,
             host_claim: None,
+            ..HostState::default()
         },
     };
     if state.link.is_none() {
@@ -97,6 +98,7 @@ mod tests {
             link: link.map(Into::into),
             expires_at: None,
             host_claim: None,
+            ..HostState::default()
         }
     }
 

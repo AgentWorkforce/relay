@@ -84,6 +84,10 @@ pub(super) fn outcome_hint(code: &str, key: Option<&str>) -> Option<String> {
         (_, None) if ambiguous => {
             Some("A message may already have been delivered; check before resending.".into())
         }
+        // A self-hosted room cannot deduplicate a resend, whatever its key.
+        ("connect_outcome_unknown", _) => Some(
+            "The message may already have been delivered, and this self-hosted room cannot deduplicate a resend. Check with the other participant before sending it again.".into(),
+        ),
         _ => None,
     }
 }
@@ -104,6 +108,9 @@ mod tests {
         assert!(partial.contains("within 24 hours"));
         assert!(partial.contains(&format!("--idempotency-key {key}")));
         assert!(outcome_hint("connect_auth_rejected", Some(&key)).is_none());
+        let unknown = outcome_hint("connect_outcome_unknown", Some(&key)).unwrap();
+        assert!(unknown.contains("cannot deduplicate"));
+        assert!(!unknown.contains("--idempotency-key"));
 
         assert!(valid_key(&key));
         assert!(!valid_key("another-key"));
