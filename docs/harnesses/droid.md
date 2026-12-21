@@ -7,8 +7,9 @@ Question escalation does not reach Droid yet. Coverage
 
 - **Managed Droid is off.** `harness::droid::unavailable_reason` refuses every
   launch until inherited MCP server startup can be isolated, so Agent Relay
-  starts no Droid session whose `droid.ask_user` it could answer. The host
-  still answers `droid.ask_user` with JSON-RPC error `-32601`.
+  starts no Droid session whose `droid.ask_user` it could answer. Were the
+  host enabled as it is, it would refuse `droid.ask_user` with JSON-RPC error
+  `-32601`.
 - **Terminal Droid is not adopted.** Agent Relay never takes over a Droid
   session it did not start, so a terminal Droid's question has no relay
   session to escalate for.

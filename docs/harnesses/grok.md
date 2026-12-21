@@ -13,20 +13,25 @@ The hook hands Grok's payload to `POST /claude/question`. Grok sends
 camelCase keys with Claude's snake_case aliases (`session_id`, `tool_name`,
 `tool_input`), and `tool_name` is `ask_user_question`. The route accepts that
 tool name only from a Grok session, managed (`grok`) or already open
-(`grok-open`). The caller is identified by `GROK_SESSION_ID` under a verified
-Grok leader. When escalation is on and the question is sent, the hook answers
+(`grok-open`). The caller is identified by `GROK_SESSION_ID`, proven against
+the Grok Agent Relay started or the verified leader of an open session
+(`local/grok_caller.rs`). When escalation is on and the question is sent, the hook answers
 `hookSpecificOutput.permissionDecision: "deny"` with the reason. Grok shows
 `ask_user_question blocked by …: <reason>`, gives the model the reason as the
-tool result, and the turn continues. The inbox's answer is typed into the
-session as one line, as for Claude Code.
+tool result, and the turn continues. The inbox's answer goes back as one line
+through Agent Relay's usual message delivery to Grok, an ACP `session/prompt`,
+so it arrives as a new user turn.
 
-Grok 1.0.116 (captured live, `fixtures/questions/grok-1.0.116-pre-tool-use-ask-user-question.json`):
+Grok 1.0.116, captured live in its terminal
+(`fixtures/questions/grok-1.0.116-pre-tool-use-ask-user-question.json`) and over
+ACP (`fixtures/questions/grok-1.0.116-acp-pre-tool-use-ask-user-question.json`):
 
 - `toolInput.questions[]` holds `question` and `options: [{label, description}]`.
   Multi-select is spelt `multi_select`. No `header` arrived, though the model
   was asked for one.
-- `toolInputTruncated` is always present. When Grok cut the input
-  (`true`), the route asks nothing and Grok shows the question.
+- `toolInputTruncated` was present, as Grok's hooks guide says it always is.
+  When Grok cut the input (`true`), the route asks nothing and Grok shows the
+  question.
 - A matcher of `ask_user_question` in `.grok/hooks/*.json` did not fire in
   the same run.
 
@@ -39,6 +44,6 @@ honouring the refusal and the turn going on are proven live with Grok 1.0.116,
 both in its terminal and over ACP (`grok agent stdio`, as Agent Relay runs
 it). Over ACP, the client sees `ask_user_question`'s `tool_call_update` as
 `failed` with the reason as its text, and the hook process carries
-`GROK_SESSION_ID`. Taking over a relay session's question and typing the
-answer back are tested against the captured payload, not yet in a live
-session.
+`GROK_SESSION_ID`. `POST /claude/question` is tested with both captured
+payloads, from a managed and an already-open Grok session. The answer's way
+back is not yet proven for an answer in a live session.

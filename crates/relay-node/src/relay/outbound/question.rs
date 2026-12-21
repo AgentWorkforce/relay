@@ -298,6 +298,126 @@ mod tests {
         assert!(route_questions(&cut).is_empty());
     }
 
+    /// Answers `caller` for the pid of the hook process of a Grok session,
+    /// as Agent Relay's caller proof does for a hook under Grok with
+    /// `GROK_SESSION_ID`, and lists that session.
+    struct GrokCaller {
+        pid: i32,
+        session: crate::relay::sessions::DiscoveredSession,
+    }
+
+    impl crate::relay::sessions::SessionDirectory for GrokCaller {
+        fn sessions(&self) -> Vec<crate::relay::sessions::DiscoveredSession> {
+            vec![self.session.clone()]
+        }
+        fn caller(
+            &self,
+            pid: i32,
+        ) -> Result<crate::relay::sessions::DiscoveredSession, crate::relay::sessions::CallerMiss>
+        {
+            if pid == self.pid {
+                Ok(self.session.clone())
+            } else {
+                Err(crate::relay::sessions::CallerMiss::NotASession)
+            }
+        }
+    }
+
+    struct NoDirect;
+
+    impl crate::relay::setup::DirectDelivery for NoDirect {
+        fn delivers_directly(&self) -> bool {
+            false
+        }
+        fn managed_value(&self) -> Option<String> {
+            None
+        }
+        fn user_choice(&self) -> Option<String> {
+            None
+        }
+        fn set_direct_delivery(&self, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// `POST /claude/question` with Grok 1.0.116's own payloads, captured
+    /// live from its terminal and over ACP (`fixtures/questions/grok-1.0.116-*`),
+    /// from the hook process of an already-open and a managed Grok session:
+    /// the route sends the question to the inbox and its answer is the deny
+    /// Grok honours. Another process's call, or a cut input, sends nothing.
+    #[tokio::test]
+    async fn grok_1_0_116_questions_go_through_the_route() {
+        use crate::relay::question::tests::{core_with, dm_count, registration, relaycast};
+        const HOOK: i32 = 4242;
+        for (fixture, kind) in [
+            (
+                include_str!(
+                    "../fixtures/questions/grok-1.0.116-pre-tool-use-ask-user-question.json"
+                ),
+                SessionKind::GrokOpen,
+            ),
+            (
+                include_str!(
+                    "../fixtures/questions/grok-1.0.116-acp-pre-tool-use-ask-user-question.json"
+                ),
+                SessionKind::Grok,
+            ),
+        ] {
+            let fixture: Value = serde_json::from_str(fixture).unwrap();
+            let input = &fixture["input"];
+            let target = Target::new(kind, input["session_id"].as_str().unwrap());
+            let (base, hits) = relaycast(false);
+            let asker = registration(&format!("asker-{}", kind.as_str()), target.clone(), &base);
+            let session = crate::relay::sessions::DiscoveredSession {
+                target,
+                title: "Grok".into(),
+                directory: input["cwd"].as_str().map(str::to_string),
+                updated_at_ms: None,
+                host: None,
+                live: true,
+                holder: None,
+            };
+            let (core, _temp) = core_with(
+                &base,
+                &asker,
+                true,
+                crate::relay::daemon::Plugins {
+                    sessions: std::sync::Arc::new(GrokCaller { pid: HOOK, session }),
+                    ..crate::relay::daemon::Plugins::default()
+                },
+            );
+            let outbound = Outbound::new(core, std::sync::Arc::new(NoDirect));
+            let post = |body: &Value| super::super::Request {
+                method: "POST".into(),
+                path: "/claude/question".into(),
+                query: vec![],
+                headers: Default::default(),
+                body: serde_json::to_vec(body).unwrap(),
+            };
+            let uid = crate::relay::peer::current_uid();
+            let mut cut = input.clone();
+            cut["toolInputTruncated"] = json!(true);
+            let refused = outbound.handle(HOOK, uid, &post(&cut)).await.unwrap_err();
+            assert_eq!(refused.status, 400, "{kind:?}");
+            let stranger = outbound.handle(HOOK + 1, uid, &post(input)).await;
+            assert!(stranger.is_err(), "{kind:?}");
+            assert_eq!(dm_count(&hits), 0, "{kind:?}");
+            let sent = outbound.handle(HOOK, uid, &post(input)).await.unwrap();
+            assert_eq!(sent["escalated"], true, "{kind:?}: {sent}");
+            assert_eq!(sent["inbox"], "triage");
+            assert_eq!(dm_count(&hits), 1, "{kind:?}");
+            let out = crate::relay::claude::session_hook::question_hook_output(
+                200,
+                json!({"ok": true, "data": sent}).to_string().as_bytes(),
+            );
+            assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny");
+            assert_eq!(
+                out["hookSpecificOutput"]["permissionDecisionReason"],
+                sent["reason"]
+            );
+        }
+    }
+
     /// The hook's questions are read strictly: options may be labelled
     /// objects or plain labels; any other shape asks nothing, so the route
     /// refuses it and the harness shows its question.

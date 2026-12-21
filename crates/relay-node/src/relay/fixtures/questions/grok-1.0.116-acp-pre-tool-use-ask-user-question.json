@@ -1,0 +1,55 @@
+{
+  "_source": "Grok 1.0.116 (grok-native d45bc0d81417) over ACP, as Agent Relay runs it: `grok agent stdio` driven by a minimal ACP client (initialize, session/new, session/prompt), captured live on 2026-12-21. This is the stdin of a PreToolUse command hook in <project>/.claude/settings.json with matcher \"AskUserQuestion\", which Grok ran for its own ask_user_question. The hook process's environment carried GROK_SESSION_ID equal to session_id. The hook answered hookSpecificOutput.permissionDecision \"deny\", and the ACP client then received tool_call ask_user_question (_meta x.ai/tool kind \"ask_user\"), tool_call_update status \"failed\" with text \"Hook denied: <reason>\", an agent message quoting the reason, and session/prompt's result stopReason \"end_turn\". Only the home-directory paths are replaced.",
+  "input": {
+    "hookEventName": "pre_tool_use",
+    "sessionId": "01a29a1a-aa30-7993-9140-513636206cfd",
+    "cwd": "/home/user/project",
+    "workspaceRoot": "/home/user/project",
+    "timestamp": "2026-12-21T19:36:22.669476651+00:00",
+    "transcriptPath": "/home/user/.grok/sessions/%2Fhome%2Fuser%2Fproject/01a29a1a-aa30-7993-9140-513636206cfd/updates.jsonl",
+    "permissionMode": "bypassPermissions",
+    "toolName": "ask_user_question",
+    "toolUseId": "call-e003f09b-083c-4246-a6f3-c345668bc3cc-0",
+    "toolInput": {
+      "questions": [
+        {
+          "question": "Which database should I use?",
+          "options": [
+            {
+              "label": "Postgres (Relational)",
+              "description": "Relational database"
+            },
+            {
+              "label": "SQLite (Embedded)",
+              "description": "Embedded database"
+            }
+          ]
+        }
+      ]
+    },
+    "toolInputTruncated": false,
+    "hook_event_name": "PreToolUse",
+    "session_id": "01a29a1a-aa30-7993-9140-513636206cfd",
+    "transcript_path": "/home/user/.grok/sessions/%2Fhome%2Fuser%2Fproject/01a29a1a-aa30-7993-9140-513636206cfd/updates.jsonl",
+    "permission_mode": "bypassPermissions",
+    "tool_name": "ask_user_question",
+    "tool_input": {
+      "questions": [
+        {
+          "question": "Which database should I use?",
+          "options": [
+            {
+              "label": "Postgres (Relational)",
+              "description": "Relational database"
+            },
+            {
+              "label": "SQLite (Embedded)",
+              "description": "Embedded database"
+            }
+          ]
+        }
+      ]
+    },
+    "tool_use_id": "call-e003f09b-083c-4246-a6f3-c345668bc3cc-0"
+  }
+}

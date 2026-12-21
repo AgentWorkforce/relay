@@ -500,7 +500,7 @@ fn core(base: &str, asker: &Registration, on: bool) -> (Arc<Core>, tempfile::Tem
 }
 
 /// `core`, built with `plugins`.
-fn core_with(
+pub(crate) fn core_with(
     base: &str,
     asker: &Registration,
     on: bool,
@@ -1642,7 +1642,7 @@ fn codex_request_for(thread: &str, id: u64) -> Value {
 
 /// How many questions were sent: DMs by idempotency key, since the SDK
 /// retries a server error under the same key.
-fn dm_count(hits: &Arc<Mutex<Vec<String>>>) -> usize {
+pub(crate) fn dm_count(hits: &Arc<Mutex<Vec<String>>>) -> usize {
     hits.lock()
         .unwrap()
         .iter()
@@ -2181,10 +2181,10 @@ fn every_question_shape_keeps_the_caps() {
 /// A spawned Grok's question, in the shape Grok 1.0.116's hook hands it
 /// over (`fixtures/questions/grok-1.0.116-...`): it goes to the inbox once
 /// with its two questions and their options, and the inbox's answer, the
-/// multi-select one with two choices, is typed into the Grok session as
-/// one line naming each choice.
+/// multi-select one with two choices, is handed to the session's message
+/// delivery (a stand-in here) as one line naming each choice.
 #[tokio::test]
-async fn a_grok_question_from_its_hook_is_answered_in_the_session() {
+async fn a_grok_question_reaches_the_inbox_and_its_answer_is_handed_on_as_one_line() {
     let fixture: Value = serde_json::from_str(include_str!(
         "../fixtures/questions/grok-1.0.116-pre-tool-use-ask-user-question.json"
     ))
