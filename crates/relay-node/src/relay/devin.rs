@@ -660,9 +660,14 @@ pub const QUESTION_TIMEOUT_SECS: u64 = 30;
 /// question hook stood apart from delivery counts any plain `devin-hook`
 /// command as its delivery hooks being on; it does not know this command,
 /// so after a rollback it neither reads delivery on nor takes questions
-/// over, and the older helper rejects the flag, which Devin does not block
-/// on.
+/// over.
 pub const QUESTION_FLAG: &str = "--question";
+/// Ends the question hook's command. An older helper rejects
+/// `QUESTION_FLAG` with exit code 2, which Devin reads as "block the tool";
+/// this turns any failure into 1, which Devin only logs, so after a
+/// rollback Devin asks its questions itself. This build's question hook
+/// always exits 0 (it blocks through its output).
+pub const QUESTION_GUARD: &str = "|| exit 1";
 
 /// Devin's answer for the question hook from `POST /claude/question`'s
 /// answer: a block with the reason once the question went to the inbox,
@@ -1056,7 +1061,7 @@ impl DevinSettings {
     fn question_entry(&self) -> serde_json::Value {
         serde_json::json!({
             "matcher": QUESTION_MATCHER,
-            "hooks": [{"type": "command", "command": format!("{} {QUESTION_FLAG}", self.command),
+            "hooks": [{"type": "command", "command": format!("{} {QUESTION_FLAG} {QUESTION_GUARD}", self.command),
                 "timeout": QUESTION_TIMEOUT_SECS}],
         })
     }
@@ -1077,7 +1082,13 @@ impl DevinSettings {
             match hooks.get(QUESTION_EVENT) {
                 None | Some(serde_json::Value::Null | serde_json::Value::Object(_)) => true,
                 Some(serde_json::Value::Array(groups)) => {
-                    !groups.iter().any(|group| self.is_a_question_hook(group))
+                    // None, or copies a profile build used to add on each
+                    // refresh: brought back to one.
+                    groups
+                        .iter()
+                        .filter(|group| self.is_a_question_hook(group))
+                        .count()
+                        != 1
                 }
                 Some(_) => false,
             }
@@ -1131,7 +1142,20 @@ impl DevinSettings {
         else {
             return Ok(());
         };
-        if !self.add_question_hook(hooks) {
+        // Copies beyond the first come out; one goes in when none is left.
+        let mut kept = false;
+        if let Some(groups) = hooks
+            .get_mut(QUESTION_EVENT)
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            groups.retain(|group| {
+                if !self.is_a_question_hook(group) {
+                    return true;
+                }
+                !std::mem::replace(&mut kept, true)
+            });
+        }
+        if !kept && !self.add_question_hook(hooks) {
             return Ok(());
         }
         self.write_object(&object)
@@ -1776,6 +1800,89 @@ mod tests {
         assert_eq!(settings.get()[SETTING], serde_json::Value::Bool(false));
     }
 
+    /// A profile build (`Agent Relay Alpha Helper`) finds its own question
+    /// hook: reclaim run again and again keeps exactly one, and a config a
+    /// build used to fill with copies is brought back to one, the person's
+    /// own groups kept.
+    #[test]
+    fn a_profile_build_keeps_one_question_hook() {
+        use crate::relay::agents::SettingsExtension;
+        let temp = tempfile::tempdir().unwrap();
+        let config = config(temp.path());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let settings = DevinSettings::new(
+            &config,
+            "'/Applications/Agent Relay Alpha.app/Contents/Helpers/Agent Relay Alpha Helper' devin-hook"
+                .into(),
+        );
+        let read = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(config.config_file()).unwrap()).unwrap()
+        };
+        for _ in 0..5 {
+            settings.reclaim();
+        }
+        assert_eq!(
+            read()["hooks"][QUESTION_EVENT],
+            serde_json::json!([settings.question_entry()])
+        );
+        let theirs = serde_json::json!({"matcher": "Bash", "hooks": [{"type": "command", "command": "echo hi"}]});
+        let mut piled = read();
+        piled["hooks"][QUESTION_EVENT] = serde_json::json!([
+            settings.question_entry(),
+            theirs,
+            settings.question_entry(),
+            settings.question_entry()
+        ]);
+        std::fs::write(config.config_file(), piled.to_string()).unwrap();
+        assert!(settings.missing_question_hook(), "copies are fixed");
+        settings.reclaim();
+        assert_eq!(
+            read()["hooks"][QUESTION_EVENT],
+            serde_json::json!([settings.question_entry(), theirs])
+        );
+        assert!(!settings.missing_question_hook());
+    }
+
+    /// The question hook's command ends in a guard that turns an older
+    /// helper's exit 2 (Devin's "block") into 1 (only logged), and stays
+    /// ours, so a later build still finds and replaces it.
+    #[test]
+    fn the_question_hook_cannot_block_devin_after_a_rollback() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = config(temp.path());
+        let settings = settings(&config);
+        let entry = settings.question_entry();
+        let command = entry["hooks"][0]["command"].as_str().unwrap();
+        assert_eq!(
+            command,
+            format!("/opt/relay/agent-relay-probe devin-hook {QUESTION_FLAG} {QUESTION_GUARD}")
+        );
+        assert!(settings.is_ours(command));
+        assert!(settings.is_a_question_hook(&entry));
+        // The unguarded form an earlier build of this change wrote is ours too.
+        assert!(settings.is_ours(&format!(
+            "/opt/relay/agent-relay-probe devin-hook {QUESTION_FLAG}"
+        )));
+        // A guard alone does not make a foreign command ours.
+        assert!(!settings.is_ours("echo devin-hook || exit 1"));
+        #[cfg(unix)]
+        {
+            // As Devin runs it, through a shell: a helper that exits 2 ends 1.
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("sh -c 'exit 2' {QUESTION_GUARD}"))
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(1));
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("true {QUESTION_GUARD}"))
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(0));
+        }
+    }
+
     /// Where Devin has run and its delivery hooks were never turned on,
     /// reclaim puts the question hook alone in its config: the setting still
     /// reads off, and the person's other settings stay.
@@ -2189,7 +2296,10 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        assert!(question.ends_with(" devin-hook --question"), "{question}");
+        assert!(
+            question.ends_with(" devin-hook --question || exit 1"),
+            "{question}"
+        );
         assert!(settings.is_ours(&question));
         assert!(!hook_command::is_ours_running(&question, HOOK_SUBCOMMAND));
         assert!(!settings.is_ours("echo devin-hook --question"));

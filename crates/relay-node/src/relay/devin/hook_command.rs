@@ -8,6 +8,10 @@ use std::path::Path;
 pub(super) fn is_ours(command: &str) -> bool {
     let body = command.trim();
     let body = body
+        .strip_suffix(super::QUESTION_GUARD)
+        .map(str::trim_end)
+        .unwrap_or(body);
+    let body = body
         .strip_suffix(super::QUESTION_FLAG)
         .filter(|rest| rest.ends_with(' '))
         .map(str::trim_end)
@@ -17,8 +21,10 @@ pub(super) fn is_ours(command: &str) -> bool {
 
 /// Whether `command` runs `subcommand` of one of our executables. Shared by
 /// managed hook files (Devin's `config.json`, Cursor's `hooks.json`).
-/// Recognizes legacy `--dev` commands and `Agent Relay Dev Helper` so cleanup
-/// and upgrades still replace or remove pre-upgrade entries.
+/// Recognizes legacy `--dev` commands and every profile build's helper
+/// (`Agent Relay Dev Helper`, `Agent Relay Alpha Helper`) so cleanup and
+/// upgrades still replace or remove pre-upgrade entries, and a profile build
+/// finds its own.
 pub(crate) fn is_ours_running(command: &str, subcommand: &str) -> bool {
     let body = command.trim();
     let body = body
@@ -48,6 +54,9 @@ pub(crate) fn is_ours_running(command: &str, subcommand: &str) -> bool {
         .and_then(|name| name.to_str())
         .is_some_and(|name| {
             name.starts_with("agent-relay")
-                || matches!(name, "Agent Relay Helper" | "Agent Relay Dev Helper")
+                // `Agent Relay Helper`, and a profile build's
+                // (`Agent Relay Dev Helper`, `Agent Relay Alpha Helper`).
+                || name == "Agent Relay Helper"
+                || (name.starts_with("Agent Relay ") && name.ends_with(" Helper"))
         })
 }

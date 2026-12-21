@@ -269,7 +269,7 @@ pub fn copilot_questions(args: &Value) -> Option<Vec<Question>> {
 }
 
 /// The form of Copilot's `elicitation` `ask_user`: `message` and one field
-/// per `requestedSchema.properties` entry, in their order. Each field is one
+/// per `requestedSchema.properties` entry, by name. Each field is one
 /// question; every kind the tool's own schema allows takes an answer in the
 /// user's own words:
 /// - `string` with `enum` (labels in `enumNames`) or `oneOf: [{const,

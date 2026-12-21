@@ -6,10 +6,14 @@ escalation before Devin shows it, and blocks the tool with
 
 The question hook is one `PreToolUse` group in `~/.config/devin/config.json`
 (`$XDG_CONFIG_HOME/devin`), matched to `^ask_user_question$` with a 30 s
-timeout. Its command is `<helper> devin-hook --question`. A build from before
-this change does not recognise that form, so after a rollback it neither reads
-delivery as on nor takes questions over, and the older helper's rejection of
-the flag lets Devin ask as usual. It is separate from the delivery hooks that
+timeout. Its command is `<helper> devin-hook --question || exit 1`. A build
+from before this change does not recognise that form, so after a rollback it
+neither reads delivery as on nor takes questions over. The older helper
+rejects `--question` with exit code 2, which Devin treats as "block the tool";
+the `|| exit 1` turns that into 1, which Devin only logs, so Devin asks as
+usual. This build's question hook always exits 0. A profile build (`Agent
+Relay Alpha Helper` and so on) recognises its own hook, and startup brings
+any copies back to one. It is separate from the delivery hooks that
 `devin_direct_delivery` turns on:
 
 - It goes in wherever Devin has run: at startup, and when the delivery hooks
@@ -34,3 +38,8 @@ The arguments, `{questions: [{question, header, options, multi_select}]}`, are
 read from the Devin CLI (`fixtures/questions/devin-3000.12.57-*.json`). This
 has not been proven in a live, signed-in Devin session yet, so the coverage
 row stays partial.
+
+To remove the question hook, delete the `PreToolUse` group whose matcher is
+`^ask_user_question$` and whose command runs `devin-hook --question` from
+`~/.config/devin/config.json`. Agent Relay adds it back at its next start
+while it runs on this computer; with Agent Relay uninstalled it stays out.
