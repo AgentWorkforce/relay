@@ -200,16 +200,24 @@ test(
       ]);
       for (const choices of [
         'main,next',
-        [{ id: 'a=b', label: 'A' }, { id: 'c', label: 'C' }],
-        [{ id: 7, label: 'Seven' }, { id: 'c', label: 'C' }],
+        [
+          { id: 'a=b', label: 'A' },
+          { id: 'c', label: 'C' },
+        ],
+        [
+          { id: 7, label: 'Seven' },
+          { id: 'c', label: 'C' },
+        ],
       ]) {
         await assert.rejects(async () => call(names[0], { ...ask, choices }, session), /choice/);
       }
-      await assert.rejects(async () => call(names[0], { ...ask, expires_in_minutes: 2000 }, session), /1-1440/);
-      assert.deepEqual(
-        JSON.parse(await call(names[0], { ...ask, yes_no: true }, session)).args.slice(-1),
-        ['--yes-no']
+      await assert.rejects(
+        async () => call(names[0], { ...ask, expires_in_minutes: 2000 }, session),
+        /1-1440/
       );
+      assert.deepEqual(JSON.parse(await call(names[0], { ...ask, yes_no: true }, session)).args.slice(-1), [
+        '--yes-no',
+      ]);
       assert.deepEqual(JSON.parse(await call(names[1], read, session)), {
         args: ['get-owner-question', '--socket', socket, requestID],
         session: session.sessionID,
@@ -245,7 +253,11 @@ test(
     });
     try {
       assert.deepEqual([...v2.keys()].sort(), names);
-      assert.deepEqual(v2.get('ask_owner_question').input.required, ['question', 'severity', 'idempotency_key']);
+      assert.deepEqual(v2.get('ask_owner_question').input.required, [
+        'question',
+        'severity',
+        'idempotency_key',
+      ]);
       await checkTransport(
         async (name, args, context) => (await v2.get(name).execute(args, context)).content
       );
