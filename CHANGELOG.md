@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- feat(relay-node): host and join self-hosted Relay Connect rooms (#2512, khaliqgant, 2026-12-21)
 - feat(relay-node): keep a Cloud answer&#39;s Retry-After (#2513, miyaontherelay, 2026-12-21)
 - feat(relay-node): accept an optional source on SessionOverviewParams (#2511, miyaontherelay, 2026-12-21)
 
