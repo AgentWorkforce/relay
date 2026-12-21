@@ -991,11 +991,7 @@ impl Core {
         // A requester another prompt just found and saved, though the
         // caller's copy predates it.
         let mut current = registration.clone();
-        if let Some(spawn) = current
-            .spawn
-            .as_mut()
-            .filter(|spawn| spawn.requester.is_none())
-        {
+        if let Some(spawn) = current.spawn.as_mut().filter(|spawn| spawn.requester.is_none()) {
             let saved = self.store.read(|store| {
                 store
                     .registrations
@@ -1059,9 +1055,7 @@ impl Core {
             if lookup.none_recorded {
                 return Some(current);
             }
-            lookup
-                .waiting
-                .retain(|_, first| first.elapsed() < PLAN_KEPT);
+            lookup.waiting.retain(|_, first| first.elapsed() < PLAN_KEPT);
             lookup.waiting.entry(reference.to_string()).or_insert(now);
             if lookup
                 .last

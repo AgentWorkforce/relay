@@ -645,7 +645,8 @@ async fn with_the_budget_spent_only_an_unheld_session_waits() {
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         core.store
             .update(|s| {
-                s.auto_activation_events = Some(vec![
+                s.auto_activation_events =
+                    Some(vec![
                         now;
                         crate::relay::agents::AUTO_ACTIVATE_MAX_PER_WINDOW
                     ])
