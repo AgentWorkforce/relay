@@ -12,6 +12,7 @@ pub const SESSION_ROUTES: &[(&str, &str)] = &[
     ("POST", "/connect/join"),
     ("POST", "/connect/send"),
     ("GET", "/connect/status"),
+    ("GET", "/connect/claim"),
     ("POST", "/connect/leave"),
     ("GET", "/whoami"),
     ("GET", "/agents"),
