@@ -393,8 +393,17 @@ message",
         // `POLL`, so a refusing or unreachable inbox is not read every few
         // seconds for the question's whole life.
         let mut failing: u32 = 0;
+        let mut token = token.clone();
         loop {
             tokio::time::sleep(owner_inbox::POLL * 2u32.pow(failing.min(4))).await;
+            // The agent's current token: a relaygate token is renewed while
+            // the question is open, and the old one may be refused.
+            if let Some((current, renewed)) = self.agent_credential(&registration.name) {
+                if current.agent_id == registration.agent_id {
+                    token = renewed;
+                }
+            }
+            let token = &token;
             match state_of(reference) {
                 Some(State::Open) => {}
                 // Closed here (expired): the owner no longer needs to answer.

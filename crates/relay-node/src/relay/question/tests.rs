@@ -442,9 +442,22 @@ fn relaycast_with(
                             .map(|v| v.trim().to_string())
                     })
                     .unwrap_or_default();
+                // Agent lookups note the credential they were made with.
+                let auth = if line.starts_with("GET /v1/agents/") {
+                    head.lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .starts_with("authorization:")
+                                .then(|| l["authorization:".len()..].trim().to_string())
+                        })
+                        .map(|value| format!(" auth={value}"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 seen.lock()
                     .unwrap()
-                    .push(format!("{line} key={key} {body}"));
+                    .push(format!("{line} key={key} {body}{auth}"));
                 let mode = mode.load(std::sync::atomic::Ordering::SeqCst);
                 if mode == HANG && line.starts_with("POST /v1/dm") {
                     std::thread::sleep(Duration::from_secs(5));
@@ -1406,6 +1419,41 @@ async fn a_gate_agent_asks_the_named_inbox() {
         .cloned()
         .collect();
     assert_eq!(lookups.len(), 1, "{lookups:?}");
+    // Without a workspace key, with the agent's own credential.
+    assert!(
+        lookups[0].ends_with("auth=Bearer at_live_asker"),
+        "{lookups:?}"
+    );
+}
+
+/// Hosted Relaycast reads agents only with the workspace key: the named
+/// inbox is looked up with it, never with the asking agent's token.
+#[tokio::test]
+async fn the_named_inbox_is_looked_up_with_the_workspace_key() {
+    let (base, hits) = relaycast(false);
+    let asker = registration(
+        "asker-keyed",
+        Target::new(SessionKind::ClaudeTerminal, "sess-keyed"),
+        &base,
+    );
+    let (core, _temp) = core(&base, &asker, true);
+    let escalation = core.escalate_question(&asker, asked(&input())).await;
+    assert!(
+        matches!(&escalation, Escalation::Sent { inbox, .. } if inbox == "triage"),
+        "{escalation:?}"
+    );
+    let lookups: Vec<String> = hits
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|hit| hit.starts_with("GET /v1/agents/triage"))
+        .cloned()
+        .collect();
+    assert_eq!(lookups.len(), 1, "{lookups:?}");
+    assert!(
+        lookups[0].ends_with("auth=Bearer rk_live_test"),
+        "{lookups:?}"
+    );
 }
 
 /// Escalation is on unless turned off: a store that never set it sends the

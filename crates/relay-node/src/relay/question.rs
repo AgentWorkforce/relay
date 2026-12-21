@@ -741,6 +741,31 @@ impl Core {
     /// The inbox's name and immutable id: the owner's person identity, or
     /// the agent `question_escalation_inbox` names, in the asking agent's
     /// workspace. `acting` is the base and token the question is sent with.
+    /// A client to look an agent up by name where the asking agent sends.
+    /// Hosted Relaycast reads agents only with the workspace key, so the
+    /// asking agent's own workspace key is used when it has one; otherwise
+    /// (a gate-only install keeps none) its own credential.
+    fn lookup_http(
+        &self,
+        registration: &Registration,
+        (acting_base, acting_token): (&str, &Secret),
+    ) -> Result<crate::relay::diagnostic_http::HttpClient, String> {
+        let key = self
+            .workspace()
+            .filter(|workspace| {
+                !workspace.is_gate_only()
+                    && workspace.base_url == acting_base
+                    && registration.base_url == acting_base
+                    && registration
+                        .workspace_key
+                        .as_ref()
+                        .is_none_or(|key| *key == workspace.key)
+            })
+            .map(|workspace| workspace.key);
+        sdk_gaps::http(acting_base, key.as_ref().unwrap_or(acting_token))
+            .map_err(|error| format!("the workspace is unreachable: {error}"))
+    }
+
     async fn question_inbox(
         &self,
         registration: &Registration,
@@ -758,8 +783,7 @@ impl Core {
             // credential, so the name must find the owner's identity in the
             // asking agent's workspace: one origin holds many workspaces,
             // and another may have an agent of that name.
-            let http = sdk_gaps::http(acting_base, acting_token)
-                .map_err(|error| format!("the workspace is unreachable: {error}"))?;
+            let http = self.lookup_http(registration, (acting_base, acting_token))?;
             let found = sdk_gaps::get_agent(&http, &owner.name)
                 .await
                 .map_err(|error| format!("@{} could not be looked up: {error}", owner.name))?;
@@ -789,10 +813,8 @@ impl Core {
                 "the asking agent is in a different workspace from the question inbox".into(),
             );
         }
-        // Found as the question is sent: by name, with the asking agent's own
-        // credential.
-        let http = sdk_gaps::http(acting_base, acting_token)
-            .map_err(|error| format!("the workspace is unreachable: {error}"))?;
+        // Found by name in the workspace the question is sent in.
+        let http = self.lookup_http(registration, (acting_base, acting_token))?;
         let agent = sdk_gaps::get_agent(&http, &name)
             .await
             .map_err(|error| format!("@{name} could not be looked up: {error}"))?
