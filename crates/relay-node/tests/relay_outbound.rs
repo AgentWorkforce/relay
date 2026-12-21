@@ -8042,6 +8042,25 @@ async fn a_rotated_host_bearer_is_checked_before_the_old_seat_expires() {
     let agent_id = saved_room_seat(&h)["agent_id"].clone();
     // The saved expiry has passed (the room was extended meanwhile), and
     // the old bearer was rotated away, so it cannot confirm the extension.
+    // Both hold before the node starts again, so its first poll already
+    // meets the refused bearer.
+    h.join.room().revoked.push("rc_seat_host_1".into());
+    // A replacement the room refuses changes nothing.
+    h.join.room().revoked.push("rc_seat_host_bad".into());
+    // The join already read status, inbox and the invitation with this
+    // bearer: only reads after the restart count.
+    let refused = |h: &Harness, operation: &str| {
+        h.join
+            .control_calls(operation)
+            .iter()
+            .filter(|call| call.2.as_deref() == Some("rc_seat_host_1"))
+            .count()
+    };
+    let (statuses, inboxes, invitations) = (
+        refused(&h, "status"),
+        refused(&h, "inbox"),
+        h.join.page_reads(&format!("/connect/{ROOM}.json")),
+    );
     h.restart_after(|app_data| {
         let path = app_data.join("connect-sessions.json");
         let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -8051,9 +8070,24 @@ async fn a_rotated_host_bearer_is_checked_before_the_old_seat_expires() {
         std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
     })
     .await;
-    h.join.room().revoked.push("rc_seat_host_1".into());
-    // A replacement the room refuses changes nothing.
-    h.join.room().revoked.push("rc_seat_host_bad".into());
+    // The restarted node's poll meets the refused bearer, asks the room's
+    // JSON invitation (open) and, keeping the seat, reads its inbox: the
+    // expiry check is over.
+    eventually("a status read with the refused bearer", || {
+        refused(&h, "status") > statuses
+    })
+    .await;
+    eventually("the expiry check to finish", || {
+        refused(&h, "inbox") > inboxes
+    })
+    .await;
+    assert!(h.join.page_reads(&format!("/connect/{ROOM}.json")) > invitations);
+    assert_eq!(h.join.page_reads(&format!("/connect/{ROOM}")), 0);
+    assert_eq!(
+        saved_room_seat(&h)["agent_id"],
+        agent_id,
+        "a refused bearer is not an expired room"
+    );
     assert!(h
         .call(IN_CODEX, "POST", "/connect/join", adopt("rc_seat_host_bad"))
         .await
@@ -8309,5 +8343,49 @@ async fn an_expiry_poll_during_a_bearer_rotation_keeps_the_seat() {
     assert_eq!(seat["token"], "rc_seat_host_2");
     assert!(h.injector.injected().is_empty(), "no expiry notice");
     h.join.room().status_hang = None;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_expired_seat_with_a_refused_bearer_closes_only_when_its_room_is_over() {
+    let mut h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": ROOM, "name": "host", "seat_token": "rc_seat_host_1"}),
+    )
+    .await
+    .unwrap();
+    let agent_id = saved_room_seat(&h)["agent_id"].clone();
+    let expire = |app_data: &std::path::Path| {
+        let path = app_data.join("connect-sessions.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for session in state["sessions"].as_array_mut().unwrap() {
+            session["expires_at"] = json!("2001-01-01T00:00:00.000Z");
+        }
+        std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+    };
+    let invitation = format!("/connect/{ROOM}.json");
+    // The bearer is refused and the saved expiry long past. Control has no
+    // extensionless invitation page (it 404s), but the JSON invitation says
+    // the room is open: the seat stays.
+    h.join.room().revoked.push("rc_seat_host_1".into());
+    let inboxes = h.join.control_calls("inbox").len();
+    h.restart_after(expire).await;
+    eventually("the expiry check to keep the seat", || {
+        h.join.control_calls("inbox").len() > inboxes
+    })
+    .await;
+    assert_eq!(saved_room_seat(&h)["agent_id"], agent_id);
+    assert!(h.join.page_reads(&invitation) > 0);
+    assert_eq!(h.join.page_reads(&format!("/connect/{ROOM}")), 0);
+    // Once the JSON invitation reports the room ended (the refused bearer
+    // still learns nothing from the API), the seat closes.
+    h.join.room().invitation_gone = Some((410, "connect_ended"));
+    h.restart_after(expire).await;
+    eventually("the ended seat to close", || saved_room_seat(&h).is_null()).await;
+    assert_eq!(h.join.page_reads(&format!("/connect/{ROOM}")), 0);
     h.stop().await;
 }

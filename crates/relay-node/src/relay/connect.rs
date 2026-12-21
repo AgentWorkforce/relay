@@ -128,6 +128,18 @@ pub trait ConnectJoinClient: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Whether a self-hosted (`control-room-v1`) room is still open, read
+    /// from its public invitation at `<site>/connect/<id>.json`, the one
+    /// route Control serves it on. Clients without that route answer as
+    /// [`Self::availability`] does.
+    fn control_availability(
+        &self,
+        site: &str,
+        connect_id: &str,
+    ) -> Result<ConnectAvailability, OutboundError> {
+        self.availability(site, connect_id)
+    }
+
     /// The room's public invitation when it advertises `control-room-v1`
     /// (self-hosted Control): `Some(Ok)` for an open room, `Some(Err)` for
     /// one that is over or unusable. `None` keeps the hosted Relaycast path,
@@ -504,6 +516,18 @@ impl ConnectJoinClient for CloudJoinClient {
         read_cloud_expiry(&url, connect_id, token)
     }
 
+    fn control_availability(
+        &self,
+        site: &str,
+        connect_id: &str,
+    ) -> Result<ConnectAvailability, OutboundError> {
+        #[cfg(debug_assertions)]
+        let debug_override = std::env::var(CONNECT_JOIN_OVERRIDE).ok();
+        #[cfg(not(debug_assertions))]
+        let debug_override: Option<String> = None;
+        control_room_availability(site, connect_id, debug_override.as_deref())
+    }
+
     fn invitation(
         &self,
         site: &str,
@@ -605,6 +629,96 @@ fn site_invitation(
             Some(Err(unreachable()))
         }
         _ => None,
+    }
+}
+
+/// Whether the self-hosted room `connect_id` on `site` is still open, read
+/// from its JSON invitation (`<site>/connect/<id>.json`). A room that
+/// ended, expired or was never there is [`ConnectAvailability::Gone`]; an
+/// open, readable invitation is `Active`; anything else (unreachable, a
+/// server error, a page that is not the invitation) is an error, so the
+/// caller keeps what it knows.
+fn control_room_availability(
+    site: &str,
+    connect_id: &str,
+    debug_override: Option<&str>,
+) -> Result<ConnectAvailability, OutboundError> {
+    let url = format!(
+        "{}.json",
+        cloud_invite_url(site, connect_id, debug_override)
+    );
+    let unknown = || {
+        OutboundError::new(
+            503,
+            "connect_unreachable",
+            "Relay Connect could not be reached to check whether this Connect is still open. Retry once.",
+        )
+    };
+    let answer = cloud_http::send_blocking_with_headers(
+        "GET",
+        &url,
+        None,
+        &[],
+        None,
+        Duration::from_secs(12),
+    )
+    .map_err(|error| {
+        log_connect_failure(
+            "availability",
+            connect_id,
+            "connect_unreachable",
+            error.cause(),
+        );
+        if error == cloud_http::RawError::AccessBlocked {
+            access_blocked_error(&url)
+        } else {
+            unknown()
+        }
+    })?;
+    let gone = |code: &str| ConnectAvailability::Gone {
+        message: control::control_error(410, &json!({"error": code})).message,
+        code: code.to_string(),
+    };
+    // Control writes its error code as a bare string; an older or proxied
+    // answer may nest it.
+    let code = answer.body["error"]
+        .as_str()
+        .or(answer.body["error"]["code"].as_str());
+    match answer.status {
+        200..=299 => {
+            let state = answer.body["state"].as_str().unwrap_or_default();
+            if matches!(state, "ended" | "expired") {
+                return Ok(gone(&format!("connect_{state}")));
+            }
+            match control::parse_invitation(connect_id, answer.status, &answer.body) {
+                Some(Ok(_)) => Ok(ConnectAvailability::Active),
+                _ => {
+                    log_connect_failure(
+                        "availability",
+                        connect_id,
+                        "connect_unreachable",
+                        "unreadable_invitation",
+                    );
+                    Err(unknown())
+                }
+            }
+        }
+        410 => Ok(gone(match code {
+            Some("connect_expired") => "connect_expired",
+            _ => "connect_ended",
+        })),
+        // Only Control's own answer that the room does not exist: a bare 404
+        // (a route that is not there) says nothing.
+        404 if code == Some("connect_not_found") => Ok(gone("connect_not_found")),
+        status => {
+            log_connect_failure(
+                "availability",
+                connect_id,
+                "connect_unreachable",
+                &format!("http_{status}"),
+            );
+            Err(unknown())
+        }
     }
 }
 
@@ -2229,6 +2343,8 @@ impl Core {
     /// Checks the public invite without an account credential. Relaycast
     /// deletes a Connect workspace by invalidating its participant tokens,
     /// so its 401 alone cannot distinguish an ended Connect from a bad token.
+    /// A self-hosted room's invitation is its JSON one, the only one Control
+    /// serves.
     pub(crate) async fn connect_availability(
         &self,
         session: &ConnectSession,
@@ -2237,9 +2353,16 @@ impl Core {
         let connect_id = session.connect_id.clone();
         let id = connect_id.clone();
         let site = session.site().to_owned();
-        tokio::task::spawn_blocking(move || client.availability(&site, &id))
-            .await
-            .unwrap_or_else(|_| Err(connect_internal_error("availability", &connect_id)))
+        let control_room = session.is_control_room();
+        tokio::task::spawn_blocking(move || {
+            if control_room {
+                client.control_availability(&site, &id)
+            } else {
+                client.availability(&site, &id)
+            }
+        })
+        .await
+        .unwrap_or_else(|_| Err(connect_internal_error("availability", &connect_id)))
     }
 
     /// Whether a joined Connect whose saved expiry has passed is really over.
@@ -2274,8 +2397,11 @@ impl Core {
             .unwrap_or(true);
         // While Cloud is unreachable, ask again only after a pause, so a
         // locally expired credential cannot hold up every poll for the whole
-        // grace period with a lookup that times out.
-        if !past_grace
+        // grace period with a lookup that times out. A self-hosted seat
+        // whose bearer was refused while its room is open (below) waits out
+        // the pause past the grace period too, instead of asking every pass
+        // until its new bearer arrives.
+        if (!past_grace || session.is_control_room())
             && self
                 .connect
                 .lock()
@@ -2286,15 +2412,37 @@ impl Core {
         }
         let answer = if session.is_control_room() {
             // A self-hosted room reports its current expiry in its status.
-            self.control_call(
-                &session,
-                "GET",
-                "status",
-                None,
-                control::CONTROL_POLL_TIMEOUT,
-            )
-            .await
-            .map(|status| status["expires_at"].as_str().map(str::to_string))
+            let answer = self
+                .control_call(
+                    &session,
+                    "GET",
+                    "status",
+                    None,
+                    control::CONTROL_POLL_TIMEOUT,
+                )
+                .await
+                .map(|status| status["expires_at"].as_str().map(str::to_string));
+            // A refused bearer says nothing about the room: a host's create
+            // retry rotates it, and the seat waits for the new bearer
+            // (`connect_join` with a `seat_token`) to confirm or refuse the
+            // room. Only the public invitation can say the room is over.
+            if matches!(&answer, Err(error) if error.code == "connect_unauthorized") {
+                match self.connect_availability(&session).await {
+                    Ok(ConnectAvailability::Gone { code, .. }) => {
+                        return ExpiryCheck::Gone(code);
+                    }
+                    Ok(ConnectAvailability::Active) => {
+                        self.connect.lock().unwrap().record_expiry_check(
+                            &session.agent_id,
+                            Some(Utc::now().timestamp_millis() + CONNECT_EXPIRY_RETRY_MS),
+                        );
+                        return ExpiryCheck::Open(Box::new(session));
+                    }
+                    // Unknown: as for an unreachable room, below.
+                    Err(_) => {}
+                }
+            }
+            answer
         } else {
             let client = self.plugins.connect_cloud.clone();
             let connect_id = session.connect_id.clone();
@@ -3491,6 +3639,100 @@ mod tests {
         );
         assert_ne!(public, first);
         assert!(!public.contains("do-not-leak-this-claim"));
+    }
+
+    /// A loopback site answering one GET by path from `routes` (a bare 404
+    /// page for any other path); returns its origin and the path asked.
+    fn site_by_path(
+        routes: Vec<(String, u16, String)>,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let path = line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_string();
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                    break;
+                }
+            }
+            let (status, body) = routes
+                .iter()
+                .find(|(route, _, _)| *route == path)
+                .map(|(_, status, body)| (*status, body.clone()))
+                .unwrap_or((404, "<html>Not Found</html>".into()));
+            write!(
+                stream,
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            path
+        });
+        (origin, server)
+    }
+
+    #[test]
+    fn a_self_hosted_rooms_state_is_read_from_its_json_invitation() {
+        let id = "4b1e9c6a-5f0d-4c1e-9a7b-2d3c4e5f6a7b";
+        let page = format!("/connect/{id}");
+        let invitation = format!("/connect/{id}.json");
+        let ask = |routes: Vec<(String, u16, String)>| {
+            let (origin, server) = site_by_path(routes);
+            let answer = control_room_availability(&origin, id, None);
+            (answer, server.join().unwrap())
+        };
+        let open = json!({
+            "connect_id": id, "protocol": "control-room-v1", "state": "active",
+            "task": "Review", "expires_at": "2099-01-01T00:00:00.000Z",
+            "join_url": format!("https://api.relay.example/cloud/connect/{id}/join"),
+        })
+        .to_string();
+        // The page without the suffix is not a route Control serves (404),
+        // but the JSON invitation says the room is open, and is what is asked.
+        let (answer, asked) = ask(vec![
+            (page.clone(), 404, "<html>Not Found</html>".into()),
+            (invitation.clone(), 200, open),
+        ]);
+        assert_eq!(answer.unwrap(), ConnectAvailability::Active);
+        assert_eq!(asked, invitation);
+        // A room that ended: 410, or an invitation that says so.
+        let ended = json!({"error": "connect_ended", "protocol": "control-room-v1"}).to_string();
+        let (answer, asked) = ask(vec![(invitation.clone(), 410, ended)]);
+        assert!(
+            matches!(answer.unwrap(), ConnectAvailability::Gone { code, .. } if code == "connect_ended")
+        );
+        assert_eq!(asked, invitation);
+        let expired = json!({"connect_id": id, "protocol": "control-room-v1", "state": "expired"})
+            .to_string();
+        let (answer, _) = ask(vec![(invitation.clone(), 200, expired)]);
+        assert!(
+            matches!(answer.unwrap(), ConnectAvailability::Gone { code, .. } if code == "connect_expired")
+        );
+        let missing = json!({"error": "connect_not_found"}).to_string();
+        let (answer, _) = ask(vec![(invitation.clone(), 404, missing)]);
+        assert!(
+            matches!(answer.unwrap(), ConnectAvailability::Gone { code, .. } if code == "connect_not_found")
+        );
+        // A page that is not the invitation (HTML 200), a bare 404 or a
+        // server error says nothing: unknown.
+        for (status, body) in [
+            (200, "<html>Hello</html>"),
+            (404, "<html>Not Found</html>"),
+            (502, ""),
+        ] {
+            let (answer, _) = ask(vec![(invitation.clone(), status, body.into())]);
+            assert_eq!(answer.unwrap_err().code, "connect_unreachable", "{status}");
+        }
     }
 
     #[test]
