@@ -1,0 +1,347 @@
+{
+  "version": "18.25.0",
+  "startedAt": "2026-12-21T06:02:37Z",
+  "source": "c9f1fb329ff2b8b579556f585bddd4e44f787467",
+  "pullRequests": [
+    {
+      "number": 2080,
+      "title": "fix(core): avoid recompiling on Git index changes",
+      "author": "willwashburn",
+      "mergedAt": "2026-12-19T01:36:51Z",
+      "mergeCommit": "09cad632a24f6e5252193661aa814291d9c95853",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2427,
+      "title": "fix(cli): check cloud worker startup before reporting a daemon PID",
+      "author": "DivyamTalwar",
+      "mergedAt": "2026-12-18T10:09:19Z",
+      "mergeCommit": "32b00ea6852f98d029489b8046514edfb51771b1",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2428,
+      "title": "fix(cli): reject partial and unsafe integers in workflow options",
+      "author": "DivyamTalwar",
+      "mergedAt": "2026-12-18T16:53:54Z",
+      "mergeCommit": "aadd09705c578f92103635e86821448265230506",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2429,
+      "title": "fix(cli): keep the skill download timeout active through the response body",
+      "author": "DivyamTalwar",
+      "mergedAt": "2026-12-18T10:09:08Z",
+      "mergeCommit": "f56d6b063f8dfb0748f63bd24005edf56f3e49d0",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2430,
+      "title": "fix(cli): validate changed sync entries before printing patches",
+      "author": "DivyamTalwar",
+      "mergedAt": "2026-12-18T14:41:45Z",
+      "mergeCommit": "3342731834fe9c422c265cc83110af8ad41e2e3a",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2431,
+      "title": "fix(cloud): preserve escaped quotes in workflow paths and PR text",
+      "author": "DivyamTalwar",
+      "mergedAt": "2026-12-18T10:09:00Z",
+      "mergeCommit": "baf8e7051aa41950b92deeeed0c7ffb81fafee70",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2432,
+      "title": "fix(sdk): bound observer backfill reads through the JSON body",
+      "author": "DivyamTalwar",
+      "mergedAt": "2026-12-18T14:41:39Z",
+      "mergeCommit": "9b2e301ed1faeea9ce4077777afdf9af3554ad20",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2433,
+      "title": "fix(sdk): count Unicode code points for action string limits",
+      "author": "DivyamTalwar",
+      "mergedAt": "2026-12-18T10:08:45Z",
+      "mergeCommit": "d8bc90ff089491c3bea1b4c893e58486d5ba0ece",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2434,
+      "title": "fix(session): order mixed-precision replay timestamps chronologically",
+      "author": "DivyamTalwar",
+      "mergedAt": "2026-12-18T10:08:38Z",
+      "mergeCommit": "6e35b4319ff3310937f4ca30db13ddabaaa98e56",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2435,
+      "title": "fix(sdk): defer forwarding late event sources until reconnect",
+      "author": "DivyamTalwar",
+      "mergedAt": "2026-12-18T10:08:52Z",
+      "mergeCommit": "4b30d2785c6841a0c62349a98d712dac92a59f57",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2443,
+      "title": "fix(relay-node): keep older Orca Codex chats visible and restore Windows queue delivery",
+      "author": "AgentRelayBot",
+      "mergedAt": "2026-12-19T01:36:05Z",
+      "mergeCommit": "b98f7a15fac51e86e3eb173dcd87d2d5c7f48531",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2455,
+      "title": "fix(relay-node): preserve Cloud delegation refusal codes",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-19T15:03:23Z",
+      "mergeCommit": "bb46d89ea4524d1e574153322300bca583595518",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2475,
+      "title": "fix(relay-node): keep Codex SessionStart hook within its limit and name hook failures (cs#30)",
+      "author": "agent-relay-code[bot]",
+      "mergedAt": "2026-12-20T13:12:08Z",
+      "mergeCommit": "66307fa0e93b9229d6dff78bde556d7ec7b0eecc",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2480,
+      "title": "feat(cli): run share and connect through the installed Desktop helper",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-19T19:48:51Z",
+      "mergeCommit": "69ed57075ebb42bb07be88d85fab79716ba1e6e8",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2483,
+      "title": "fix(cli): follow-ups to connection selection and local writes",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-18T08:25:08Z",
+      "mergeCommit": "606a247eefe5e8f0e42186b6526c9cd0b15c4828",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2484,
+      "title": "fix(cli): wake Windows Antigravity chats through agentapi.bat",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-18T15:02:20Z",
+      "mergeCommit": "9e998122c38f379b1bd2b24d1a4a36336c83d464",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2485,
+      "title": "feat(core): watch several Codex homes (groundwork) and trust Codex in them on Linux",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-18T23:29:44Z",
+      "mergeCommit": "f060be8b2acd485c237257bc94445a12aa92fe33",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2486,
+      "title": "feat(core): deliver to Codex threads in any shared Codex home",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-19T12:02:52Z",
+      "mergeCommit": "adce481c06415eaf1554819134a231d8dc57a8f4",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2487,
+      "title": "feat(core): install Relay's Codex hook in every shared Codex home",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-19T17:10:02Z",
+      "mergeCommit": "c2bb973b79a61741ffcfe54a7b5c059dd11298ee",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2488,
+      "title": "feat(core): discover Codex sessions in every shared Codex home",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-19T16:36:57Z",
+      "mergeCommit": "bbff5ef566e2f8766ae13e0ea2921701dee152e7",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2491,
+      "title": "fix(relay-node): keep folders unshared when a failed settings batch rolls back",
+      "author": "replicas-connector[bot]",
+      "mergedAt": "2026-12-20T06:18:05Z",
+      "mergeCommit": "862dd054f79eef72b1d8a5dec8c39332ff13292b",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2492,
+      "title": "feat(relay-node): discover and wake native Orca Codex chats on macOS",
+      "author": "replicas-connector[bot]",
+      "mergedAt": "2026-12-20T08:46:22Z",
+      "mergeCommit": "65430c4e84508a9f8aec0f53285293a7ad9bbce4",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2493,
+      "title": "feat(core): choose the Claude or Codex account for a spawn",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-20T00:43:28Z",
+      "mergeCommit": "91bd2ac556e5dbc460decefa2dfbfb55bad400a0",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2497,
+      "title": "fix(relay-node): stop store writes racing the compact flag in router tests",
+      "author": "replicas-connector[bot]",
+      "mergedAt": "2026-12-20T10:34:40Z",
+      "mergeCommit": "3de49deab4c2792224e2fb72f84da782f6d9db6d",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2498,
+      "title": "fix(core): offer and admit spawns for a usable alternate Codex home",
+      "author": "replicas-connector[bot]",
+      "mergedAt": "2026-12-20T18:42:45Z",
+      "mergeCommit": "caf5252a1431ca8acd8534db32aab2c8338816a9",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2499,
+      "title": "feat(relay-node): stamp spawn owner and task_id on spawns for the task tree",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-20T12:34:20Z",
+      "mergeCommit": "7ec66a38c359eabeb7d4c272f4103b408126fb7b",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2501,
+      "title": "fix(relay-node): keep unregistered Codex threads off the relay and off a lead's name",
+      "author": "replicas-connector[bot]",
+      "mergedAt": "2026-12-20T14:04:09Z",
+      "mergeCommit": "63984fc6c610f750845b4e7c4d284335673d4af8",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2503,
+      "title": "docs: let reviewed PRs merge without hold labels",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-20T17:12:47Z",
+      "mergeCommit": "6e50dd228858ce976dfa2641aace70ea43b42ac9",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2504,
+      "title": "fix(relay-node): name gated merges, not every merge to main, in relayed approval limits",
+      "author": "replicas-connector[bot]",
+      "mergedAt": "2026-12-20T20:22:50Z",
+      "mergeCommit": "4d04c72066ca0bd72fbfc45d3034947e61d97e51",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2505,
+      "title": "feat(relay-node): discover and wake native Orca Codex chats on Windows",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-20T21:37:30Z",
+      "mergeCommit": "09bcc6ad26c21fb9edd6661ce1dd93dcb74c56de",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2506,
+      "title": "fix(core-bridge): send spawn.invoke task_id to match relay-node's contract",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-20T21:38:41Z",
+      "mergeCommit": "1297ccf7df4dd6cf9bc9066384737b6d03e06f5c",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2507,
+      "title": "feat(core): let the host pick the login for a spawn that names none",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-20T21:21:38Z",
+      "mergeCommit": "e11978d7bb43880011bb78654b30c3d0a0632ac2",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2508,
+      "title": "ci: record changelog on push to main and run Node tests on every main push",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-20T23:47:06Z",
+      "mergeCommit": "f4e151972a6f249b3a1230f4d3d351866b49026c",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2510,
+      "title": "feat(relay-node): show who spawned each agent, and its task, on its agents.list row",
+      "author": "miyaontherelay",
+      "mergedAt": "2026-12-20T21:37:50Z",
+      "mergeCommit": "bb978bc6a63d164a86300b628e765b99edc33e71",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    }
+  ]
+}
