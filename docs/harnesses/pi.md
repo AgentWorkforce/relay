@@ -11,12 +11,12 @@ harness's dialog. Not on Windows, where the extension is not installed.
 Pi has no ask tool of its own; question tools come from extensions. The
 extension hands over, from either harness:
 
-| Tool | From | Arguments |
-| --- | --- | --- |
-| `ask` | omp, built in | `{questions: [{id, question, header?, options: [{label, description?}], multi?, recommended?}]}` |
+| Tool                | From                                                      | Arguments                                                                                                      |
+| ------------------- | --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `ask`               | omp, built in                                             | `{questions: [{id, question, header?, options: [{label, description?}], multi?, recommended?}]}`               |
 | `ask_user_question` | `@juicesharp/rpiv-ask-user-question` (the most installed) | Claude's `AskUserQuestion`: `{questions: [{question, header, options: [{label, description}], multiSelect?}]}` |
-| `ask_user` | `pi-ask-user` | `{question?, questions?, options?: [{title, description?}], allowMultiple?, allowFreeform?, context?}` |
-| `question` | Pi's own example extension | `{question, options: [{label, description?}]}` |
+| `ask_user`          | `pi-ask-user`                                             | `{question?, questions?, options?: [{title, description?}], allowMultiple?, allowFreeform?, context?}`         |
+| `question`          | Pi's own example extension                                | `{question, options: [{label, description?}]}`                                                                 |
 
 A Pi session with none of them loaded gets the extension's own
 `ask_user_question` (Claude's shape). When no core takes its question, it asks

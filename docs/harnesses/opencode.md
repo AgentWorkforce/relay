@@ -58,7 +58,7 @@ Captured from a real OpenCode 1.18.31 (`crates/relay-node/src/relay/fixtures/que
   `reject` (ends the turn) and the no-answer reply did.
 - `opencode-1.18.31-tool-execute-before-question.json`: the plugin hook's
   `input` (`{tool, sessionID, callID}`) and `output.args` (`{questions:
-  [{question, header, options: [{label, description}], multiple?,
-  custom?}]}`).
+[{question, header, options: [{label, description}], multiple?,
+custom?}]}`).
 
 The live runs are in [the evidence note](../evidence/question-escalation-opencode-pi.md).
