@@ -1,5 +1,5 @@
 {
-  "_source": "Captured 2026-12-21 from a real OpenCode 1.18.31 (opencode serve in throwaway XDG directories, the free opencode/big-pickle model asked to call its question tool in two sessions at once). list is GET /question verbatim. question_asked is the question.asked event from GET /event for an earlier question. reply/reject are what the server answered: POST /question/{id}/reply {answers: [[\"pnpm\",\"npm\"]]} answers true and the tool completes with 'User has answered your questions: \"Which package managers should CI test?\"=\"pnpm, npm\". ...'; a second reply to it answers 404 QuestionNotFoundError; POST /question/{id}/reject answers true and the tool fails with 'The user dismissed this question', after which the session goes on.",
+  "_source": "Captured 2026-12-21 from a real OpenCode 1.18.31 (opencode serve in throwaway XDG directories, the free opencode/big-pickle model asked to call its question tool in two sessions at once). list is GET /question verbatim. question_asked is the question.asked event from GET /event for an earlier question. reply/reject are what the server answered: POST /question/{id}/reply {answers: [[\"pnpm\",\"npm\"]]} answers true and the tool completes with 'User has answered your questions: \"Which package managers should CI test?\"=\"pnpm, npm\". ...'; a second reply to it answers 404 QuestionNotFoundError; POST /question/{id}/reject answers true and the tool fails with 'The user dismissed this question', which ends the turn: the model is not called again. A reply in free text is taken even for a question with custom: false, and the turn goes on: no_answer is that reply and the tool's output, after which the model answered 'GOT User has answered your questions: ...'.",
   "list": [
     {
       "id": "que_29a15bc71001LYHmKYhUEfhSy9",
@@ -94,6 +94,19 @@
   "reject": {
     "status": 200,
     "body": true,
-    "tool_error": "The user dismissed this question"
+    "tool_error": "The user dismissed this question",
+    "ends_turn": true
+  },
+  "no_answer": {
+    "request": {
+      "answers": [
+        [
+          "No answer: no one could be asked. Go on with your best judgment and say what you assumed."
+        ]
+      ]
+    },
+    "status": 200,
+    "body": true,
+    "tool_output": "User has answered your questions: \"Which database?\"=\"No answer: no one could be asked. Go on with your best judgment and say what you assumed.\". You can now continue with the user's answers in mind."
   }
 }

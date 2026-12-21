@@ -2201,8 +2201,6 @@ struct OpenCodeServer {
     outcome: Mutex<crate::relay::opencode_existing::ReplyOutcome>,
     /// How long each read of the pending questions takes.
     slow: Mutex<Duration>,
-    /// The questions it was told to dismiss.
-    rejected: Mutex<Vec<String>>,
 }
 
 impl OpenCodeServer {
@@ -2212,7 +2210,6 @@ impl OpenCodeServer {
             replies: Mutex::default(),
             outcome: Mutex::new(crate::relay::opencode_existing::ReplyOutcome::Taken),
             slow: Mutex::new(Duration::ZERO),
-            rejected: Mutex::default(),
         })
     }
     fn ask(&self, pending: Option<Vec<Value>>) {
@@ -2253,14 +2250,33 @@ impl crate::relay::inject::Injector for OpenCodeServer {
             .push((request.to_string(), answers.clone()));
         *self.outcome.lock().unwrap()
     }
-    fn opencode_reject(
-        &self,
-        _: &Registration,
-        request: &str,
-    ) -> crate::relay::opencode_existing::ReplyOutcome {
-        self.rejected.lock().unwrap().push(request.to_string());
-        crate::relay::opencode_existing::ReplyOutcome::Taken
-    }
+}
+
+/// The no-answer reply is the one a real OpenCode 1.18.31 took, with its
+/// turn going on (`fixtures/questions/opencode-1.18.31-question-list.json`).
+#[test]
+fn the_no_answer_reply_is_the_captured_one() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../fixtures/questions/opencode-1.18.31-question-list.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        fixture["no_answer"]["request"]["answers"],
+        json!([[text::NO_ANSWER]])
+    );
+    assert_eq!(fixture["reject"]["ends_turn"], true);
+}
+
+/// The questions `server` was answered with `text::NO_ANSWER`.
+fn no_answers(server: &OpenCodeServer) -> Vec<String> {
+    server
+        .replies
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, answers)| *answers == json!([[text::NO_ANSWER]]))
+        .map(|(request, _)| request.clone())
+        .collect()
 }
 
 /// `registration` as an agent Agent Relay spawned.
@@ -2750,12 +2766,12 @@ async fn slow_opencode_sessions_are_read_at_the_same_time() {
 }
 
 /// A spawned OpenCode agent's question, which nobody watches in a dialog,
-/// goes to the inbox, and the inbox's answer is the tool's result; nothing
-/// is dismissed. With escalation off it is dismissed through OpenCode's own
-/// API at once, so the agent goes on; a person's managed session keeps its
+/// goes to the inbox, and the inbox's answer is the tool's result. With
+/// escalation off it is answered with no answer at once through OpenCode's
+/// own API, so the agent goes on; a person's managed session keeps its
 /// question in its dialog.
 #[tokio::test]
-async fn a_spawned_opencode_question_goes_to_the_inbox_or_is_dismissed() {
+async fn a_spawned_opencode_question_goes_to_the_inbox_or_gets_no_answer() {
     let (base, hits) = relaycast(false);
     let session = "ses_oc_spawned";
     let asker = spawned(registration(
@@ -2768,11 +2784,11 @@ async fn a_spawned_opencode_question_goes_to_the_inbox_or_is_dismissed() {
     server.ask(Some(vec![opencode_request(session, "que_sp_1")]));
     core.poll_opencode_questions().await;
     assert_eq!(dm_count(&hits), 1);
-    assert!(server.rejected.lock().unwrap().is_empty());
-    // Still open: offered once, and not dismissed while it waits.
+    assert!(no_answers(&server).is_empty());
+    // Still open: offered once, and left alone while it waits.
     core.poll_opencode_questions().await;
     assert_eq!(dm_count(&hits), 1);
-    assert!(server.rejected.lock().unwrap().is_empty());
+    assert!(no_answers(&server).is_empty());
     let reference = reference_for(session);
     let token = Secret::new("at_live_asker");
     let answer = reply("d-sp", "agent-triage", &format!("answer {reference} 2"));
@@ -2786,12 +2802,12 @@ async fn a_spawned_opencode_question_goes_to_the_inbox_or_is_dismissed() {
         server.replies.lock().unwrap().as_slice(),
         [("que_sp_1".to_string(), json!([["npm"]]))]
     );
-    // OpenCode took it and no longer lists it: nothing is dismissed.
+    // OpenCode took it and no longer lists it: nothing more is sent.
     server.ask(Some(Vec::new()));
     core.poll_opencode_questions().await;
-    assert!(server.rejected.lock().unwrap().is_empty());
+    assert!(no_answers(&server).is_empty());
 
-    // Off: a spawned agent's question is dismissed, a person's is not.
+    // Off: a spawned agent's question gets no answer, a person's nothing.
     let (off_base, off_hits) = relaycast(false);
     let person = registration(
         "asker-oc-person",
@@ -2822,13 +2838,14 @@ async fn a_spawned_opencode_question_goes_to_the_inbox_or_is_dismissed() {
     ]));
     core.poll_opencode_questions().await;
     assert_eq!(dm_count(&off_hits), 0);
-    assert_eq!(server.rejected.lock().unwrap().as_slice(), ["que_agent"]);
+    assert_eq!(no_answers(&server), ["que_agent"]);
 }
 
 /// A spawned OpenCode agent's question that cannot reach the inbox, or
-/// that expired there, is dismissed rather than left waiting for ever.
+/// that expired there, is answered with no answer rather than left waiting
+/// for ever.
 #[tokio::test]
-async fn a_spawned_opencode_question_not_with_the_inbox_is_dismissed() {
+async fn a_spawned_opencode_question_not_with_the_inbox_gets_no_answer() {
     // The inbox refuses the send.
     let (base, _hits) = relaycast(true);
     let session = "ses_oc_refused";
@@ -2841,12 +2858,9 @@ async fn a_spawned_opencode_question_not_with_the_inbox_is_dismissed() {
     let (core, _temp) = opencode_core(&base, &asker, &server);
     server.ask(Some(vec![opencode_request(session, "que_sp_refused")]));
     core.poll_opencode_questions().await;
-    assert_eq!(
-        server.rejected.lock().unwrap().as_slice(),
-        ["que_sp_refused"]
-    );
+    assert_eq!(no_answers(&server), ["que_sp_refused"]);
 
-    // Sent, then expired before any answer: the next pass dismisses it.
+    // Sent, then expired before any answer: the next pass answers it.
     let (base, hits) = relaycast(false);
     let session = "ses_oc_expiring";
     let asker = spawned(registration(
@@ -2859,15 +2873,12 @@ async fn a_spawned_opencode_question_not_with_the_inbox_is_dismissed() {
     server.ask(Some(vec![opencode_request(session, "que_sp_expiring")]));
     core.poll_opencode_questions().await;
     assert_eq!(dm_count(&hits), 1);
-    assert!(server.rejected.lock().unwrap().is_empty());
+    assert!(no_answers(&server).is_empty());
     let reference = reference_for(session);
     expire_now(&reference);
     core.expire_question(&reference).await;
     assert_eq!(state_of(&reference), Some(State::Expired));
     core.poll_opencode_questions().await;
-    assert_eq!(
-        server.rejected.lock().unwrap().as_slice(),
-        ["que_sp_expiring"]
-    );
+    assert_eq!(no_answers(&server), ["que_sp_expiring"]);
     assert_eq!(dm_count(&hits), 1, "never offered again");
 }

@@ -304,6 +304,12 @@ pub fn opencode_questions(request: &Value) -> Option<Vec<Question>> {
         .collect()
 }
 
+/// The answer a spawned OpenCode agent's question gets when no one can be
+/// asked (`Core::poll_opencode_questions`): its tool completes with it, and
+/// the agent goes on.
+pub const NO_ANSWER: &str =
+    "No answer: no one could be asked. Go on with your best judgment and say what you assumed.";
+
 /// Who asked, for the message's first lines.
 pub struct Asker<'a> {
     pub reference: &'a str,

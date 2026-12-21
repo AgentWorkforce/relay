@@ -2505,22 +2505,6 @@ impl Injector for LocalInjector {
         };
         injector.reply_question(&binding, request_id, answers)
     }
-
-    fn opencode_reject(
-        &self,
-        registration: &crate::relay::store::Registration,
-        request_id: &str,
-    ) -> opencode_existing::ReplyOutcome {
-        let binding = (registration.target.kind == SessionKind::OpenCode)
-            .then(|| self.managed.as_ref()?.binding(&registration.target))
-            .flatten();
-        let (Some(ManagedBinding::OpenCode(binding)), Some(injector)) =
-            (binding, self.opencode.as_ref())
-        else {
-            return opencode_existing::ReplyOutcome::Unavailable;
-        };
-        injector.reject_question(&binding, request_id)
-    }
 }
 
 mod connect_codex;

@@ -1153,7 +1153,7 @@ impl Core {
         }
         // With escalation off a person's session asks in its own dialog; a
         // spawned agent's question, which nobody watches, is still read so
-        // it is dismissed.
+        // it is answered with no answer.
         let on = self.store.read(settings::on);
         let sessions: Vec<Registration> = sessions
             .into_iter()
@@ -1169,21 +1169,34 @@ impl Core {
             .await;
     }
 
-    /// Dismisses a spawned OpenCode agent's question `id`, which no one
-    /// would ever answer in its dialog: OpenCode's tool fails, and the agent
-    /// goes on without it, as it did when its question tool was refused.
-    async fn dismiss_opencode_question(&self, registration: &Registration, id: &str, why: &str) {
-        let (injector, held, request) = (
+    /// Answers a spawned OpenCode agent's question `request`, which no one
+    /// would ever answer in its dialog, with `text::NO_ANSWER` for each of
+    /// its questions: OpenCode's tool completes and the agent goes on with
+    /// its own judgment. (A rejection through OpenCode's API would end the
+    /// agent's turn instead.)
+    async fn answer_opencode_unasked(
+        &self,
+        registration: &Registration,
+        request: &Value,
+        why: &str,
+    ) {
+        let Some(id) = request["id"].as_str().map(str::to_string) else {
+            return;
+        };
+        let asked = request["questions"].as_array().map_or(1, Vec::len).max(1);
+        let answers = Value::Array(vec![json!([text::NO_ANSWER]); asked]);
+        let (injector, held, request_id) = (
             self.plugins.injector.clone(),
             registration.clone(),
-            id.to_string(),
+            id.clone(),
         );
-        let outcome =
-            tokio::task::spawn_blocking(move || injector.opencode_reject(&held, &request))
-                .await
-                .unwrap_or(crate::relay::opencode_existing::ReplyOutcome::Unknown);
+        let outcome = tokio::task::spawn_blocking(move || {
+            injector.opencode_reply(&held, &request_id, &answers)
+        })
+        .await
+        .unwrap_or(crate::relay::opencode_existing::ReplyOutcome::Unknown);
         crate::relay::diagnostics::write(format_args!(
-            "question {id} from spawned @{} dismissed ({why}): {outcome:?}",
+            "question {id} from spawned @{} answered with no answer ({why}): {outcome:?}",
             registration.name
         ));
     }
@@ -1191,7 +1204,7 @@ impl Core {
     /// One managed OpenCode session's pass of `poll_opencode_questions`. A
     /// spawned agent's question that is not with the inbox (escalation
     /// `on` is false, it cannot be read or sent, or it expired or was
-    /// answered and is still pending) is dismissed.
+    /// answered and is still pending) is answered with no answer.
     async fn poll_opencode_session(&self, registration: &Registration, on: bool) {
         let spawned = registration.spawn.is_some();
         let registration = registration.clone();
@@ -1219,8 +1232,12 @@ impl Core {
             }
             if !on {
                 if spawned {
-                    self.dismiss_opencode_question(&registration, id, "question escalation is off")
-                        .await;
+                    self.answer_opencode_unasked(
+                        &registration,
+                        request,
+                        "question escalation is off",
+                    )
+                    .await;
                 }
                 continue;
             }
@@ -1230,14 +1247,18 @@ impl Core {
                 // the inbox (expired, or offered before a restart, which
                 // forgot it) would wait for ever.
                 if spawned && !opencode_with_inbox(&registration.target, id) {
-                    self.dismiss_opencode_question(&registration, id, "no longer with the inbox")
-                        .await;
+                    self.answer_opencode_unasked(
+                        &registration,
+                        request,
+                        "no longer with the inbox",
+                    )
+                    .await;
                 }
                 continue;
             }
             let Some(questions) = text::opencode_questions(request) else {
                 if spawned {
-                    self.dismiss_opencode_question(&registration, id, "it could not be read")
+                    self.answer_opencode_unasked(&registration, request, "it could not be read")
                         .await;
                 }
                 continue;
@@ -1267,12 +1288,12 @@ impl Core {
                     // Kept unsent when it may have gone out: a late answer
                     // is refused, so the question is dismissed either way.
                     if spawned {
-                        self.dismiss_opencode_question(&registration, id, "it was not sent")
+                        self.answer_opencode_unasked(&registration, request, "it was not sent")
                             .await;
                     }
                 }
                 Escalation::Off if spawned => {
-                    self.dismiss_opencode_question(&registration, id, "it was not sent")
+                    self.answer_opencode_unasked(&registration, request, "it was not sent")
                         .await;
                 }
                 Escalation::Sent { .. } | Escalation::Off => {}
