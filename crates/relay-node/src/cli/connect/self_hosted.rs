@@ -168,6 +168,16 @@ fn create_room(path: &Path, state: &mut HostState, services: &mut impl HostServi
         .as_str()
         .filter(|expiry| parse_iso_ms(expiry).is_some())
         .ok_or_else(|| error("The site returned no room expiry."))?;
+    // A new bearer in place of a saved one is a rotation: the core's seat
+    // still holds the one it replaced, so the handover it is owed is saved
+    // in the same write as the bearer (cleared once handed over).
+    if state
+        .room_token
+        .as_ref()
+        .is_some_and(|saved| saved.expose() != token)
+    {
+        state.adopt_pending = true;
+    }
     state.link = Some(link.to_owned());
     state.room_token = Some(Secret::new(token));
     state.expires_at = Some(expires_at.to_owned());
@@ -220,6 +230,11 @@ pub(super) fn complete_create(
         }
         result => result?,
     };
+    if state.adopt_pending {
+        // The core now holds the current bearer.
+        state.adopt_pending = false;
+        save(path, state)?;
+    }
     anyhow::ensure!(
         joined["role"] == "host",
         super::SafeError("The probe did not attach the host identity. Retry create.".into())
@@ -314,13 +329,12 @@ fn with_host_seat(
             services
                 .authenticate(path, state)
                 .map_err(|_| failure.clone())?;
+            // The rotated bearer is saved with the handover it owes the
+            // core's seat ([`create_room`]). Ending the room needs no
+            // handover unless the end does not complete ([`complete_end`]
+            // settles it then); any other call hands it over now, and a
+            // failure stays saved as work to retry.
             create_room(path, state, services).map_err(|_| failure)?;
-            // The core's seat used the bearer this rotation replaced. Ending
-            // the room needs no handover unless the end does not complete
-            // ([`complete_end`] settles it then); any other call hands it
-            // over now, and a failure stays saved as work to retry.
-            state.adopt_pending = true;
-            save(path, state).map_err(|_| unsaved())?;
             if path_suffix != "end" {
                 let _ = settle_adoption(path, state, services);
             }
@@ -328,14 +342,6 @@ fn with_host_seat(
         }
         result => result,
     }
-}
-
-fn unsaved() -> OutboundError {
-    OutboundError::new(
-        500,
-        "connect_save_failed",
-        "The host state could not be saved; retry the same command.",
-    )
 }
 
 /// Hands a rotated host bearer to the core's seat for this room, if one is
@@ -762,6 +768,25 @@ mod tests {
         site.queue(&end, unauthorized());
         complete_end(&path, &mut reload(&path), true, &mut site).unwrap();
         assert_eq!(site.readopted, ["rc_seat_2"]);
+    }
+
+    #[test]
+    fn a_rotated_bearer_is_saved_with_the_handover_it_owes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.json");
+        let mut site = FakeSite::self_hosted();
+        complete_create(&path, &mut fresh(), &mut site).unwrap();
+        assert!(!reload(&path).adopt_pending);
+        // The rotation's one save holds both: a command that stops right
+        // after it (a later save failing, a crash) still owes the handover.
+        create_room(&path, &mut reload(&path), &mut site).unwrap();
+        let saved = reload(&path);
+        assert_eq!(saved.room_token.unwrap().expose(), "rc_seat_2");
+        assert!(saved.adopt_pending);
+        // The next command hands it over and clears it.
+        complete_extend(&path, &mut reload(&path), 30, &mut site).unwrap();
+        assert_eq!(site.readopted, ["rc_seat_2"]);
+        assert!(!reload(&path).adopt_pending);
     }
 
     #[test]

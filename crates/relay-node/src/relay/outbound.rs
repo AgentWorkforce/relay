@@ -760,6 +760,7 @@ impl Outbound {
         let lock = self.core.target_locks.get(&session.target.key());
         let _changing = lock.lock().await;
         let mut replacing: Option<ConnectSession> = None;
+        let mut rotation_guard = None;
         let current = self.core.connect_for(&session.target);
         // `replace_only`: a host CLI refreshing the bearer of the seat this
         // session holds. It never joins anew, so a seat the session left, or
@@ -790,7 +791,30 @@ impl Outbound {
             // confirm a passed expiry with Cloud before discarding it.
             let mut gone = false;
             if rotated {
-                replacing = Some(current.clone());
+                // The seat's delivery lock is held from here until the
+                // replacement is saved, so the background poll cannot expire
+                // and close the old seat (deleting its ledger, sending a
+                // notice) while the new bearer is checked. Lock order: the
+                // target lock (`_changing`, above), then this agent lock;
+                // the poll takes only the agent lock.
+                rotation_guard = Some(
+                    self.core
+                        .agent_locks
+                        .get(&format!("connect:{}", current.agent_id))
+                        .lock_owned()
+                        .await,
+                );
+                // The seat as it is under the lock.
+                match self.core.connect_for(&session.target) {
+                    Some(locked) if locked.agent_id == current.agent_id => replacing = Some(locked),
+                    _ => {
+                        return Err(OutboundError::new(
+                            409,
+                            "connect_changed",
+                            "This session's Connect changed meanwhile. Retry the same command.",
+                        ))
+                    }
+                }
             } else if current.expired() {
                 let delivery = self
                     .core
@@ -841,6 +865,7 @@ impl Outbound {
                         seat_token,
                         invitation,
                         replacing,
+                        rotation_guard,
                     )
                     .await;
             }
@@ -994,6 +1019,7 @@ impl Outbound {
         seat_token: Option<Secret>,
         invitation: crate::relay::connect::control::ControlInvitation,
         replacing: Option<ConnectSession>,
+        rotation_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<Value, OutboundError> {
         use crate::relay::connect::control::{
             ControlJoin, ControlRequest, ControlRoomSeat, CONTROL_TIMEOUT,
@@ -1177,8 +1203,10 @@ impl Outbound {
                 "This Connect has expired.",
             ));
         }
-        // A rotated bearer is the same seat: keep its delivery ledger.
-        let delivery_lock = replacing.as_ref().map(|previous| {
+        // A rotated bearer is the same seat: keep its delivery ledger. Its
+        // caller ([`Self::connect_join`]) holds the seat's delivery lock
+        // from before the new bearer was checked through this save.
+        if let Some(previous) = replacing.as_ref() {
             adopted.agent_id = previous.agent_id.clone();
             if let (Some(previous), crate::relay::connect::ConnectTransport::ControlRoom(seat)) =
                 (previous.control_seat(), &mut adopted.transport)
@@ -1189,14 +1217,7 @@ impl Outbound {
                     seat.keep_link = previous.keep_link.clone();
                 }
             }
-            self.core
-                .agent_locks
-                .get(&format!("connect:{}", previous.agent_id))
-        });
-        let _delivery = match &delivery_lock {
-            Some(lock) => Some(lock.lock().await),
-            None => None,
-        };
+        }
         let result = adopted.join_public();
         self.core
             .connect
@@ -1210,7 +1231,7 @@ impl Outbound {
                     "This Connect could not be saved locally.",
                 )
             })?;
-        drop(_delivery);
+        drop(rotation_guard);
         if let Some(core) = self.core.arc() {
             tokio::spawn(async move {
                 core.poll_connects().await;

@@ -8268,3 +8268,46 @@ async fn an_unresolved_send_key_outlives_leaving_and_adopting_the_seat_again() {
     assert_eq!(h.join.control_calls("send").len(), 1);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn an_expiry_poll_during_a_bearer_rotation_keeps_the_seat() {
+    let mut h = Harness::start().await;
+    h.join.room().enabled = true;
+    let adopt = |token: &str| json!({"link": ROOM, "name": "host", "seat_token": token});
+    h.call(IN_CODEX, "POST", "/connect/join", adopt("rc_seat_host_1"))
+        .await
+        .unwrap();
+    let agent_id = saved_room_seat(&h)["agent_id"].clone();
+    // The saved expiry passes while the rotation is being checked, and the
+    // old bearer can no longer confirm the room is open.
+    let soon = (chrono::Utc::now() + chrono::Duration::seconds(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    h.restart_after(|app_data| {
+        let path = app_data.join("connect-sessions.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for session in state["sessions"].as_array_mut().unwrap() {
+            session["expires_at"] = json!(soon);
+        }
+        std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+    })
+    .await;
+    {
+        let mut room = h.join.room();
+        room.status_expired_for = Some("rc_seat_host_1".into());
+        // Checking the new bearer is slow: background polls run meanwhile.
+        room.status_hang = Some(("rc_seat_host_2".into(), Duration::from_secs(4)));
+    }
+    h.call(IN_CODEX, "POST", "/connect/join", adopt("rc_seat_host_2"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let seat = saved_room_seat(&h);
+    assert_eq!(
+        seat["agent_id"], agent_id,
+        "the seat and its ledger are kept"
+    );
+    assert_eq!(seat["token"], "rc_seat_host_2");
+    assert!(h.injector.injected().is_empty(), "no expiry notice");
+    h.join.room().status_hang = None;
+    h.stop().await;
+}

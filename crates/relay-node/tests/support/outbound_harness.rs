@@ -130,6 +130,10 @@ struct FakeControl {
     send_body: Option<Value>,
     /// Bearers a create retry rotated away: refused like any unknown one.
     revoked: Vec<String>,
+    /// A bearer whose status reads stall, and for how long.
+    status_hang: Option<(String, Duration)>,
+    /// A bearer whose status reports the room over (its expiry passed).
+    status_expired_for: Option<String>,
     /// Pending deliveries: (delivery id, message id, sender, text).
     inbox: Vec<(String, String, String, String)>,
     acknowledged: Vec<String>,
@@ -282,7 +286,12 @@ impl FakeControl {
         match operation {
             "status" => Ok(json!({
                 "connect_id": ROOM, "state": "active", "task": "Review the release",
-                "expires_at": "2099-10-01T12:00:00.000Z", "role": role, "saved": true,
+                "expires_at": if self.status_expired_for.as_deref() == Some(bearer.as_str()) {
+                    "2001-01-01T00:00:00.000Z"
+                } else {
+                    "2099-10-01T12:00:00.000Z"
+                },
+                "role": role, "saved": true,
                 "participants": [
                     {"name": "host", "role": "host", "side": "host", "joined_at": "2099-01-01T00:00:00.000Z"},
                     {"name": "guest", "role": "guest", "side": "guest", "joined_at": "2099-01-01T00:00:00.000Z"}
@@ -347,6 +356,16 @@ impl ConnectJoinClient for FakeJoin {
         let hang = self.room().inbox_hang;
         if let Some(hang) = hang.filter(|_| request.url.ends_with("/inbox")) {
             std::thread::sleep(hang);
+        }
+        let status_hang = self.room().status_hang.clone();
+        if let Some((bearer, hang)) = status_hang {
+            let matches = request
+                .bearer
+                .as_ref()
+                .is_some_and(|token| token.expose() == bearer);
+            if matches && request.url.ends_with("/status") {
+                std::thread::sleep(hang);
+            }
         }
         self.room().answer(&request)
     }

@@ -1567,9 +1567,11 @@ impl ConnectState {
         let key = session.target.key();
         let now = Utc::now().timestamp_millis();
         self.claims.retain(|_, claim| claim.live(now));
-        if let Some(claim) = SavedClaim::of(&session).filter(|claim| claim.live(now)) {
-            self.claims.insert(key.clone(), claim);
-        }
+        // The new seat's claim replaces the target's saved one only once
+        // the whole change is saved.
+        let replaced_claim = SavedClaim::of(&session)
+            .filter(|claim| claim.live(now))
+            .map(|claim| self.claims.insert(key.clone(), claim));
         let previous = self.sessions.insert(key.clone(), session);
         let previous_attempt = self.join_attempts.remove(&key);
         if let Err(error) = self.persist() {
@@ -1577,6 +1579,15 @@ impl ConnectState {
                 Some(previous) => self.sessions.insert(key.clone(), previous),
                 None => self.sessions.remove(&key),
             };
+            match replaced_claim {
+                Some(Some(claim)) => {
+                    self.claims.insert(key.clone(), claim);
+                }
+                Some(None) => {
+                    self.claims.remove(&key);
+                }
+                None => {}
+            }
             if let Some(previous_attempt) = previous_attempt {
                 self.join_attempts.insert(key, previous_attempt);
             }
@@ -2427,12 +2438,14 @@ impl Core {
                 .agent_locks
                 .get(&format!("connect:{}", session.agent_id));
             let _polling = lock.lock().await;
-            if self
+            // The seat as it is now: a rotation done while this pass waited
+            // keeps the agent id but holds a new bearer.
+            let Some(session) = self
                 .connect_for(&session.target)
-                .is_none_or(|current| current.agent_id != session.agent_id)
-            {
+                .filter(|current| current.agent_id == session.agent_id)
+            else {
                 return;
-            }
+            };
             let session = match self.confirm_connect_expiry(&session).await {
                 ExpiryCheck::Open(session) => *session,
                 ExpiryCheck::Gone(code) => {
@@ -3867,6 +3880,62 @@ mod tests {
             failed(site_invitation(url, "x", answer(200, Value::Null))),
             (503, "connect_unreachable".into())
         );
+    }
+
+    #[test]
+    fn a_seat_that_cannot_be_saved_keeps_the_previous_claim() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = ConnectState::load(temp.path().join("app/connect-sessions.json"));
+        let target = Target::new(
+            SessionKind::ClaudeTerminal,
+            "727cce8d-8074-4ea3-94a0-dea144bf8747",
+        );
+        let seat_in = |room: &str, claim: &str| {
+            let invitation = ControlInvitation {
+                join_url: format!("https://api.agentrelay.com/cloud/connect/{room}/join"),
+                api_origin: "https://api.agentrelay.com".into(),
+                task: "Support".into(),
+                expires_at: "2099-10-01T12:00:00.000Z".into(),
+                host_name: None,
+                saved_by_default: true,
+            };
+            ConnectSession::from_control(
+                target.clone(),
+                PUBLIC_CONNECT_SITE,
+                room,
+                &invitation,
+                Secret::new("rc_seat_private"),
+                ControlRoomSeat {
+                    claim_secret: Some(Secret::new(claim)),
+                    claim_expires_at: Some("2099-11-01T00:00:00.000Z".into()),
+                    keep_link: None,
+                    saved_by_default: true,
+                },
+                ("guest".into(), "guest".into()),
+                invitation.expires_at.clone(),
+                None,
+            )
+            .unwrap()
+        };
+        state
+            .insert(seat_in(
+                "4b1e9c6a-5f0d-4c1e-9a7b-2d3c4e5f6a7b",
+                "rc_claim_a",
+            ))
+            .unwrap();
+        // The store cannot be written: a regular file where its folder goes.
+        let blocker = temp.path().join("blocked");
+        fs::write(&blocker, b"").unwrap();
+        state.path = blocker.join("connect-sessions.json");
+        assert!(state
+            .insert(seat_in(
+                "5c2f0d7b-6a1e-4d2f-8b8c-3e4d5f6a7b8c",
+                "rc_claim_b"
+            ))
+            .is_err());
+        let kept = state.claim_for(&target).unwrap();
+        assert_eq!(kept.claim_secret.expose(), "rc_claim_a");
+        assert_eq!(kept.connect_id, "4b1e9c6a-5f0d-4c1e-9a7b-2d3c4e5f6a7b");
     }
 
     #[test]
