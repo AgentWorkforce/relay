@@ -463,11 +463,21 @@ mod tests {
         let runs = frames[ran]["params"]["update"]["runs"].as_array().unwrap();
         assert!(runs.iter().any(|run| run["status"]["blocked"] == true
             && run["status"]["error"] == format!("denied: {reason}")));
-        assert!(runs.iter().any(|run| run["name"]
+        // Entry [1] of the global settings' PreToolUse list, as it stood in
+        // the run, is Agent Relay's installed question hook; Grok ran it.
+        let installed = &fixture["global_claude_settings_pre_tool_use"][1];
+        assert_eq!(installed["matcher"], "AskUserQuestion");
+        assert!(installed["hooks"][0]["command"]
             .as_str()
             .unwrap()
-            .starts_with("global/settings:")
-            && run["status"]["status"] == "success"));
+            .contains(&format!(
+                " {} ",
+                crate::relay::claude::session_hook::QUESTION_SUBCOMMAND
+            )));
+        assert!(runs.iter().any(
+            |run| run["name"] == "global/settings:pre_tool_use[1].hooks[0]"
+                && run["status"]["status"] == "success"
+        ));
         let failure = &frames[failed]["params"]["update"];
         assert_eq!(failure["status"], "failed");
         assert_eq!(

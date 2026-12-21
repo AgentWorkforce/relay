@@ -1,5 +1,5 @@
 {
- "_source": "Grok 1.0.116 (grok-native d45bc0d81417) over ACP, as Agent Relay runs it: `grok agent stdio` driven by a minimal ACP client (initialize, session/new, session/prompt asking it to call ask_user_question once), captured live on 2026-12-21. `input` is the stdin of a capture hook (PreToolUse, matcher \"AskUserQuestion\", in <project>/.claude/settings.json) that Grok ran for its own ask_user_question. `hook_environment` is that hook process's GROK_SESSION_ID and GROK_HOOK_EVENT. `hook_output` is what it printed: a deny with the exact reason Agent Relay's core gives for question q0123abcd sent to @triage. `acp` is, in order, every frame Grok sent the client from session/new on of these kinds: the session/new result; session/update agent_message_chunk, tool_call and tool_call_update; Grok's pre_tool_use hook notifications (hook_run_started, hook_execution, hook_annotation); _x.ai/session/prompt_complete; and the session/prompt result. Other notifications (models, MCP status, usage, the stop hooks) are left out. Grok sent the client no request. hook_execution also shows global/settings:pre_tool_use[1], which is Agent Relay's own installed claude-question-hook from ~/.claude/settings.json, running for the same call; this scratch session was not on the relay, so it let the call through. Only home-directory paths are replaced and token-usage _meta is dropped.",
+ "_source": "Grok 1.0.116 (grok-native d45bc0d81417) over ACP, as Agent Relay runs it: `grok agent stdio` driven by a minimal ACP client (initialize, session/new, session/prompt asking it to call ask_user_question once), captured live on 2026-12-21. `input` is the stdin of a capture hook (PreToolUse, matcher \"AskUserQuestion\", in <project>/.claude/settings.json) that Grok ran for its own ask_user_question. `hook_environment` is that hook process's GROK_SESSION_ID and GROK_HOOK_EVENT. `hook_output` is what it printed: a deny with the exact reason Agent Relay's core gives for question q0123abcd sent to @triage. `acp` is, in order, every frame Grok sent the client from session/new on of these kinds: the session/new result; session/update agent_message_chunk, tool_call and tool_call_update; Grok's pre_tool_use hook notifications (hook_run_started, hook_execution, hook_annotation); _x.ai/session/prompt_complete; and the session/prompt result. Other notifications (models, MCP status, usage, the stop hooks) are left out. Grok sent the client no request. `global_claude_settings_pre_tool_use` is the PreToolUse list of ~/.claude/settings.json as it stood during the run (paths replaced): its entry [1] is Agent Relay's installed claude-question-hook (matcher \"AskUserQuestion\"), and hook_execution shows global/settings:pre_tool_use[1] running for the same call; this scratch session was not on the relay, so it let the call through. Only home-directory paths are replaced and token-usage _meta is dropped.",
  "input": {
   "hookEventName": "pre_tool_use",
   "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
@@ -958,6 +958,28 @@
    "result": {
     "stopReason": "end_turn"
    }
+  }
+ ],
+ "global_claude_settings_pre_tool_use": [
+  {
+   "matcher": "^(mcp__agent-relay-alpha__[A-Za-z0-9_-]+|mcp__agent-relay-sessions__[A-Za-z0-9_-]+|mcp__plugin_[^_]([^_]|_[^_])*_agent-relay-sessions__[A-Za-z0-9_-]+|mcp__claude_ai_[Aa][Gg][Ee][Nn][Tt][_-]?[Rr][Ee][Ll][Aa][Yy](-([^_]|_[^_])+|_[^_]([^_]|_[^_])*)?__[A-Za-z0-9_-]+)$",
+   "hooks": [
+    {
+     "type": "command",
+     "command": "/home/user/.local/bin/agent-relay-probe claude-attestation-hook --server agent-relay-alpha --socket /run/user/1000/agent-relay-alpha/relay.sock",
+     "timeout": 5
+    }
+   ]
+  },
+  {
+   "matcher": "AskUserQuestion",
+   "hooks": [
+    {
+     "type": "command",
+     "command": "/home/user/.local/lib/agent-relay-alpha/2026.12.2-beta.8/usr/lib/agent-relay/agent-relay-probe claude-question-hook --profile=alpha --socket /run/user/1000/agent-relay-alpha/relay.sock",
+     "timeout": 30
+    }
+   ]
   }
  ]
 }

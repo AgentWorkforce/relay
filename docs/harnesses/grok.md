@@ -47,8 +47,10 @@ it). The ACP fixture is a transcript of that run, and a test reads it:
 - The hook process carries `GROK_SESSION_ID`.
 - Its deny is exactly what Agent Relay's question hook prints.
 - Grok's own `hook_execution` notification shows the deny blocking the call.
-  It also shows Agent Relay's installed `claude-question-hook` from
-  `~/.claude/settings.json` running for the same call.
+  It also shows `global/settings:pre_tool_use[1]` running for the same call.
+  The fixture carries that settings file's `PreToolUse` list as it stood, so
+  the test can check that entry is Agent Relay's installed
+  `claude-question-hook`.
 - The client sees `ask_user_question`'s `tool_call_update` as `failed`, with
   the reason as its text.
 - The turn ends with `stopReason: end_turn` after the model reads the reason.
