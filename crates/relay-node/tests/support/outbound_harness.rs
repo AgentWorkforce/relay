@@ -1,10 +1,8 @@
 // The relay-send socket harness `relay_outbound` includes.
+use agent_relay_node::relay::connect::control::{control_error, ControlInvitation, ControlRequest};
 use agent_relay_node::relay::connect::{
     ConnectAvailability, ConnectHost, ConnectJoinClient, JoinResponse, JoinedParticipant,
     Participant,
-};
-use agent_relay_node::relay::connect::control::{
-    control_error, ControlInvitation, ControlRequest,
 };
 use agent_relay_node::relay::connect_presence::RosterEntry;
 use agent_relay_node::relay::daemon::{self, BoundSocket, Config, Core, Plugins};
@@ -123,6 +121,9 @@ struct FakeControl {
     join_errors: std::collections::VecDeque<OutboundError>,
     /// Refusal of every inbox read.
     inbox_error: Option<OutboundError>,
+    /// How long every inbox read hangs before it answers: an installation
+    /// that stalls.
+    inbox_hang: Option<Duration>,
     /// Pending deliveries: (delivery id, message id, sender, text).
     inbox: Vec<(String, String, String, String)>,
     acknowledged: Vec<String>,
@@ -216,7 +217,10 @@ impl FakeJoin {
 
 impl FakeControl {
     fn answer(&mut self, request: &ControlRequest) -> Result<Value, OutboundError> {
-        let bearer = request.bearer.as_ref().map(|token| token.expose().to_string());
+        let bearer = request
+            .bearer
+            .as_ref()
+            .map(|token| token.expose().to_string());
         self.calls.push((
             request.method.into(),
             request.url.clone(),
@@ -259,7 +263,10 @@ impl FakeControl {
         } else if bearer == "rc_seat_guest" {
             "guest"
         } else {
-            return Err(control_error(403, &json!({"error": "connect_unauthorized"})));
+            return Err(control_error(
+                403,
+                &json!({"error": "connect_unauthorized"}),
+            ));
         };
         match operation {
             "status" => Ok(json!({
@@ -282,10 +289,12 @@ impl FakeControl {
                     .collect();
                 self.inbox.retain(|item| !acknowledged.contains(&item.0));
                 self.acknowledged.extend(acknowledged);
-                Ok(json!({"messages": self.inbox.iter().map(|(delivery, message, sender, text)| json!({
+                Ok(
+                    json!({"messages": self.inbox.iter().map(|(delivery, message, sender, text)| json!({
                     "delivery_id": delivery, "message_id": message, "seq": 1, "text": text,
                     "sender": sender, "created_at": "2099-01-01T00:00:00.000Z"
-                })).collect::<Vec<_>>()}))
+                })).collect::<Vec<_>>()}),
+                )
             }
             "send" => Ok(json!({
                 "message_id": "m-sent", "seq": 7, "sent_at": "2099-01-01T00:00:00.000Z",
@@ -322,6 +331,10 @@ impl ConnectJoinClient for FakeJoin {
     }
 
     fn control(&self, request: ControlRequest) -> Result<Value, OutboundError> {
+        let hang = self.room().inbox_hang;
+        if let Some(hang) = hang.filter(|_| request.url.ends_with("/inbox")) {
+            std::thread::sleep(hang);
+        }
         self.room().answer(&request)
     }
 

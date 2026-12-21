@@ -7434,6 +7434,24 @@ async fn a_self_hosted_room_is_joined_over_its_own_contract_and_delivers_once() 
         "the API origin comes from the invitation"
     );
     assert_eq!(join.3.as_ref().unwrap()["agent_name"], "guest");
+    // Joining again answers from the seat already held, without repeating
+    // its claim secret.
+    let again = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/connect/join",
+            json!({"link": room_link(), "name": "guest"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.join.control_calls("join").len(), 1);
+    assert!(!again.to_string().contains("rc_claim_"), "{again}");
+    assert!(again["claim"]["claim_expires_at"].is_string());
+    assert!(again["claim"]["note"]
+        .as_str()
+        .unwrap()
+        .contains("shown when this seat first joined"));
 
     // A message waiting in the room reaches the session exactly once, and
     // only then is it acknowledged.
@@ -7771,5 +7789,73 @@ async fn a_refused_self_hosted_message_is_acknowledged_once_and_never_reinjected
         status["delivery"].to_string().contains("refused"),
         "{status}"
     );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_self_hosted_join_with_a_name_control_refuses_is_not_sent() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/connect/join",
+                json!({"link": room_link(), "name": "Guest Agent"}),
+            )
+            .await
+        ),
+        (400, "invalid_name".into())
+    );
+    assert!(
+        h.join.control_calls("join").is_empty(),
+        "Control never sees it"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_hung_self_hosted_installation_does_not_delay_another_rooms_delivery() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link(), "name": "guest"}),
+    )
+    .await
+    .unwrap();
+    // Every read of the self-hosted room now stalls for seconds.
+    h.join.room().inbox_hang = Some(Duration::from_secs(3));
+    eventually("a stalled self-hosted read", || {
+        !h.join.control_calls("inbox").is_empty()
+    })
+    .await;
+    h.call(
+        IN_CLAUDE,
+        "POST",
+        "/connect/join",
+        json!({"link": "connect-1"}),
+    )
+    .await
+    .unwrap();
+    let started = tokio::time::Instant::now();
+    let (delivery, _) = h
+        .connect_fake
+        .send_dm("connect-host", "connect-guest", "Not held up.");
+    eventually("the hosted delivery", || {
+        h.connect_fake
+            .delivery_state(&delivery)
+            .is_some_and(|delivery| delivery.state == "acked")
+    })
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_millis(2_000),
+        "the hosted room waited {:?} behind the stalled installation",
+        started.elapsed()
+    );
+    h.join.room().inbox_hang = None;
     h.stop().await;
 }

@@ -768,7 +768,7 @@ impl Outbound {
                         .as_ref()
                         .is_some_and(|token| token != &current.token);
                 if !rotated {
-                    return Ok(current.join_public());
+                    return Ok(repeated_join(current.join_public()));
                 }
                 replacing = Some(current);
             } else {
@@ -926,6 +926,13 @@ impl Outbound {
     /// its bearer) instead of taking a second one. A host hands over the
     /// bearer `connect create` received; it is confirmed with the room's
     /// status instead of joining.
+    ///
+    /// A guest join sends the attempt key `ConnectState::begin_join_attempt`
+    /// keeps for 15 minutes, so a retry inside that window gets the same seat
+    /// back. A retry after it, when the first answer was lost, sends a new
+    /// key: Control then sees the orphaned seat and answers 409
+    /// (`connect_guest_seat_taken` or `connect_name_taken`). That is left as
+    /// is; the person asks the host for a new link.
     #[allow(clippy::too_many_arguments)]
     async fn connect_join_control(
         &self,
@@ -3123,6 +3130,23 @@ async fn accept_loop(
         while connections.join_next().await.is_some() {}
     })
     .await;
+}
+
+/// A join answer for a seat this session already holds. Its claim secret and
+/// keep link went out once, in the answer that established the seat, and
+/// are not repeated.
+fn repeated_join(mut answer: Value) -> Value {
+    if let Some(claim) = answer.get_mut("claim").and_then(Value::as_object_mut) {
+        claim.remove("claim_secret");
+        claim.remove("keep_link");
+        claim.insert(
+            "note".into(),
+            Value::from(
+                "The claim secret was shown when this seat first joined; it is not repeated.",
+            ),
+        );
+    }
+    answer
 }
 
 #[cfg(test)]

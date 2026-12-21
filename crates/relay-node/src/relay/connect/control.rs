@@ -31,6 +31,21 @@ pub const CONTROL_ROOM_PROTOCOL: &str = "control-room-v1";
 /// One room call that does not wait for messages.
 pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// A call the background sweep makes (an inbox read that does not wait, an
+/// acknowledgement flush, an expiry check): short, so a slow installation is
+/// noticed and backed off quickly.
+/// Control's participant-name rule: `^[a-z0-9][a-z0-9-]{0,46}[a-z0-9]$`.
+pub(crate) fn valid_agent_name(name: &str) -> bool {
+    let edge = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let bytes = name.as_bytes();
+    (2..=48).contains(&bytes.len())
+        && edge(bytes[0])
+        && edge(bytes[bytes.len() - 1])
+        && bytes.iter().all(|&c| edge(c) || c == b'-')
+}
+
+pub(crate) const CONTROL_POLL_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// What a ControlRoom session keeps besides its room bearer (the session's
 /// `token`) and API origin (its `base_url`).
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -366,6 +381,27 @@ mod tests {
     use super::*;
 
     const ID: &str = "4b1e9c6a-5f0d-4c1e-9a7b-2d3c4e5f6a7b";
+
+    #[test]
+    fn agent_names_follow_controls_rule() {
+        let longest = format!("a{}b", "-".repeat(46));
+        for name in ["ab", "host", "guest-2", "a--b", longest.as_str()] {
+            assert!(valid_agent_name(name), "{name}");
+        }
+        let too_long = format!("a{}b", "c".repeat(47));
+        for name in [
+            "a",
+            "",
+            "-ab",
+            "ab-",
+            "Host",
+            "a_b",
+            "a b",
+            too_long.as_str(),
+        ] {
+            assert!(!valid_agent_name(name), "{name}");
+        }
+    }
 
     fn invitation(join_url: &str) -> Value {
         json!({

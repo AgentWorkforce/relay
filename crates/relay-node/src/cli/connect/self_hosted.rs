@@ -95,14 +95,25 @@ pub(super) fn decide_protocol(
             state.protocol = Some(CONTROL_ROOM_PROTOCOL.into());
         }
         Ok(_) => state.protocol = Some(RELAYCAST.into()),
-        // A refused sign-in or a busy or unreachable site says nothing about
-        // which rooms it serves.
-        Err(failure) if failure.status >= 500 || matches!(failure.status, 401 | 403 | 429) => {
+        // A busy or unreachable site says nothing about which rooms it
+        // serves: retry later.
+        Err(failure) if failure.status >= 500 || failure.status == 429 => {
             return Err(error(format!(
                 "{}: Could not check which Relay Connect rooms this site serves. Retry the same command; nothing was created.",
                 failure.code
             )))
         }
+        // The site refused this sign-in. Retrying with it cannot help, so it
+        // is dropped: the next connect create signs in again, once.
+        Err(failure) if matches!(failure.status, 401 | 403) => {
+            state.auth = None;
+            save(path, state)?;
+            return Err(error(format!(
+                "{}: This site refused the host sign-in. Run the same connect create again to sign in again; nothing was created.",
+                failure.code
+            )));
+        }
+        // No capability route (404, 405, …): a Cloud with the hosted contract.
         Err(_) => state.protocol = Some(RELAYCAST.into()),
     }
     save(path, state)
@@ -111,6 +122,15 @@ pub(super) fn decide_protocol(
 /// Creates the room (or recovers it with the saved key) and records its
 /// link, expiry and host bearer.
 fn create_room(path: &Path, state: &mut HostState, services: &mut impl HostServices) -> Result<()> {
+    if let Some(name) = state
+        .name
+        .as_deref()
+        .filter(|name| !crate::relay::connect::control::valid_agent_name(name))
+    {
+        return Err(error(format!(
+            "\"{name}\" cannot be a Relay Connect name on this site: use 2 to 48 lowercase letters, digits or hyphens, starting and ending with a letter or digit. Choose another --name; nothing was created."
+        )));
+    }
     if state.create_key.is_none() {
         // 48 hex characters: base64url, private, at least 32 as Control
         // requires. Saved before the request, so a lost answer is recovered
@@ -533,6 +553,21 @@ mod tests {
     }
 
     #[test]
+    fn a_name_control_would_refuse_fails_before_any_room_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.json");
+        let mut site = FakeSite::self_hosted();
+        let mut state = fresh();
+        state.name = Some("Host_1".into());
+        let message = complete_create(&path, &mut state, &mut site)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("Choose another --name"), "{message}");
+        assert!(!site.routes().iter().any(|route| route == "/cloud/connect"));
+        assert!(state.create_key.is_none(), "nothing to recover");
+    }
+
+    #[test]
     fn a_rotated_host_bearer_is_recovered_once_with_the_saved_key() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("host.json");
@@ -559,17 +594,40 @@ mod tests {
         decide_protocol(&path, &mut state, &mut public).unwrap();
         assert_eq!(state.protocol.as_deref(), Some(RELAYCAST));
         assert!(public.calls.is_empty());
-        // An unreachable site, or a refused sign-in, decides nothing.
+        // An unreachable or busy site decides nothing.
         for failure in [
             OutboundError::new(503, "connect_unreachable", "down"),
-            OutboundError::new(401, "unauthorized", "expired"),
+            OutboundError::new(429, "connect_rate_limited", "busy"),
         ] {
             let mut down = FakeSite::self_hosted();
             down.capabilities = Some(Err(failure));
             let mut state = fresh();
-            assert!(decide_protocol(&path, &mut state, &mut down).is_err());
+            let refused = decide_protocol(&path, &mut state, &mut down).unwrap_err();
+            assert!(refused.to_string().contains("Retry the same command"));
             assert!(state.protocol.is_none());
         }
+        // A refused sign-in decides nothing and is dropped, so the next
+        // create signs in again instead of repeating the refusal.
+        let mut refused = FakeSite::self_hosted();
+        refused.capabilities = Some(Err(OutboundError::new(401, "unauthorized", "expired")));
+        let mut state = fresh();
+        state.auth = Some(
+            serde_json::from_value(
+                json!({"siteURL": "https://relay.example", "accessToken": "at_old"}),
+            )
+            .unwrap(),
+        );
+        let message = decide_protocol(&path, &mut state, &mut refused)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("sign in again"), "{message}");
+        assert!(state.protocol.is_none() && state.auth.is_none());
+        // A Cloud without the capability route keeps the hosted MCP create.
+        let mut hosted = FakeSite::self_hosted();
+        hosted.capabilities = Some(Err(OutboundError::new(405, "method_not_allowed", "no")));
+        let mut state = fresh();
+        decide_protocol(&path, &mut state, &mut hosted).unwrap();
+        assert_eq!(state.protocol.as_deref(), Some(RELAYCAST));
     }
 
     #[test]

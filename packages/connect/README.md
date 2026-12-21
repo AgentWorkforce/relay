@@ -30,6 +30,13 @@ send, status, or leave, the CLI tells the user to update Agent Relay rather than
 same request. A live Linux headless probe cannot be replaced by this CLI while
 it is running; update the running service separately.
 
+A join whose answer was lost (a timeout, or a server error) is safe to retry
+for 15 minutes: the retry reuses the first attempt's key and gets the same
+seat. On a self-hosted Relay Connect site, a retry after those 15 minutes is a
+new attempt, and the site may refuse it with `connect_guest_seat_taken`
+because the first, unanswered join already holds the guest seat; ask the host
+for a new link.
+
 - Linux x64 and arm64 use the relocatable tarball under
   `~/.local/lib/agent-relay/current`, a symlink at
   `~/.local/bin/agent-relay-probe`, and a detached headless process. No `sudo`

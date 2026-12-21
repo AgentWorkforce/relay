@@ -39,6 +39,11 @@ use reply_hint::connect_reply_line;
 
 pub const CONNECT_STORE_FILE: &str = "connect-sessions.json";
 pub(crate) const CONNECT_JOIN_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long a join attempt's idempotency key is kept for a retry. A retry
+/// after this, when the first answer was lost, sends a new key; a
+/// self-hosted room then answers 409 (`connect_guest_seat_taken`) because the
+/// orphaned first join holds the seat. That is accepted: the person asks the
+/// host for a new link.
 const CONNECT_JOIN_ATTEMPT_TTL_MS: i64 = 15 * 60 * 1_000;
 const CONNECT_OUTCOMES_KEPT: usize = 64;
 const CONNECT_HANDOFF_TTL_MS: i64 = 60 * 60 * 1_000;
@@ -337,8 +342,10 @@ fn join_at(
         mapped
     })?;
     if !answer.ok() {
+        // Self-hosted Control writes its code as a bare string.
         let code = answer.body["error"]["code"]
             .as_str()
+            .or(answer.body["error"].as_str())
             .unwrap_or("connect_join_failed");
         return Err(OutboundError::new(
             answer.status,
@@ -516,8 +523,6 @@ impl ConnectJoinClient for CloudJoinClient {
             "{}.json",
             cloud_invite_url(site, connect_id, debug_override.as_deref())
         );
-        // An unreadable invitation leaves the hosted path, which reports its
-        // own failure; only an explicit control-room-v1 answer switches.
         let answer = cloud_http::send_blocking_with_headers(
             "GET",
             &url,
@@ -525,13 +530,70 @@ impl ConnectJoinClient for CloudJoinClient {
             &[],
             None,
             Duration::from_secs(12),
-        )
-        .ok()?;
-        control::parse_invitation(connect_id, answer.status, &answer.body)
+        );
+        site_invitation(&url, connect_id, answer)
     }
 
     fn control(&self, request: ControlRequest) -> Result<Value, OutboundError> {
         control::send_control(request)
+    }
+}
+
+/// Reads a site build's invitation answer. Only an explicit
+/// control-room-v1 answer switches to the self-hosted contract, but an
+/// invitation that could not be read is not a hosted room either: falling
+/// back to the hosted join would reach Control's join without its
+/// idempotency key and fail for good (`connect_invalid_request`). So an
+/// unreachable site or a server error is a retryable 503, and a 404 means
+/// the room does not exist. Any other answer keeps the hosted path.
+fn site_invitation(
+    url: &str,
+    connect_id: &str,
+    answer: Result<cloud_http::Answer, cloud_http::RawError>,
+) -> Option<Result<ControlInvitation, OutboundError>> {
+    let unreachable = || {
+        OutboundError::new(
+            503,
+            "connect_unreachable",
+            "Relay Connect could not be reached to read this invitation. Retry the same join; it is safe to retry.",
+        )
+    };
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(error) => {
+            log_connect_failure(
+                "invitation",
+                connect_id,
+                "connect_unreachable",
+                error.cause(),
+            );
+            return Some(Err(if error == cloud_http::RawError::AccessBlocked {
+                access_blocked_error(url)
+            } else {
+                unreachable()
+            }));
+        }
+    };
+    if let Some(found) = control::parse_invitation(connect_id, answer.status, &answer.body) {
+        return Some(found);
+    }
+    match answer.status {
+        404 => Some(Err(OutboundError::new(
+            404,
+            "connect_not_found",
+            "This Connect was not found.",
+        ))),
+        429 => Some(Err(control::control_error(429, &answer.body))),
+        status if status >= 500 => {
+            log_connect_failure(
+                "invitation",
+                connect_id,
+                "connect_unreachable",
+                &format!("http_{status}"),
+            );
+            Some(Err(unreachable()))
+        }
+        _ => None,
     }
 }
 
@@ -1122,9 +1184,76 @@ pub struct ConnectState {
     /// Agent id to the earliest time a self-hosted room's inbox may be read
     /// again, when Control asked for a pause (`retry_after_ms`, 429).
     control_not_before_ms: HashMap<String, i64>,
+    /// Self-hosted API origin to its backoff and whether a pass over its
+    /// sessions is running. In memory only.
+    control_origins: HashMap<String, OriginGate>,
+}
+
+/// The first pause after a self-hosted installation failed, doubled per
+/// further failure up to [`ORIGIN_BACKOFF_MAX_MS`].
+const ORIGIN_BACKOFF_MIN_MS: i64 = 2_000;
+const ORIGIN_BACKOFF_MAX_MS: i64 = 60_000;
+
+#[derive(Debug, Default)]
+struct OriginGate {
+    failures: u32,
+    until_ms: i64,
+    in_flight: bool,
+}
+
+/// Marks an origin's pass finished when its task ends, however it ends.
+struct OriginPass<'a>(&'a Core, &'a str);
+
+impl Drop for OriginPass<'_> {
+    fn drop(&mut self) {
+        if let Some(gate) = self
+            .0
+            .connect
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .control_origins
+            .get_mut(self.1)
+        {
+            gate.in_flight = false;
+        }
+    }
 }
 
 impl ConnectState {
+    /// Whether a failed self-hosted origin is still backing off at `now_ms`.
+    fn origin_gated(&self, origin: &str, now_ms: i64) -> bool {
+        self.control_origins
+            .get(origin)
+            .is_some_and(|gate| gate.until_ms > now_ms)
+    }
+
+    /// Starts a pass over `origin`'s sessions unless one is running or the
+    /// origin is backing off.
+    fn start_origin_pass(&mut self, origin: &str, now_ms: i64) -> bool {
+        let gate = self.control_origins.entry(origin.to_string()).or_default();
+        if gate.in_flight || gate.until_ms > now_ms {
+            return false;
+        }
+        gate.in_flight = true;
+        true
+    }
+
+    /// Records a call to `origin`: a failure backs it off exponentially,
+    /// any answer clears the backoff.
+    fn record_origin_result(&mut self, origin: &str, failed: bool, now_ms: i64) {
+        let gate = self.control_origins.entry(origin.to_string()).or_default();
+        if failed {
+            gate.failures = gate.failures.saturating_add(1);
+            let pause = ORIGIN_BACKOFF_MIN_MS
+                .saturating_mul(1_i64 << (gate.failures - 1).min(10))
+                .min(ORIGIN_BACKOFF_MAX_MS);
+            gate.until_ms = now_ms.saturating_add(pause);
+        } else {
+            gate.failures = 0;
+            gate.until_ms = 0;
+        }
+    }
+
     pub fn load(path: PathBuf) -> ConnectState {
         let persisted = fs::read(&path)
             .ok()
@@ -1206,6 +1335,7 @@ impl ConnectState {
             live_targets: None,
             expiry_retry_after_ms: HashMap::new(),
             control_not_before_ms: HashMap::new(),
+            control_origins: HashMap::new(),
         }
     }
 
@@ -1938,9 +2068,15 @@ impl Core {
         }
         let answer = if session.is_control_room() {
             // A self-hosted room reports its current expiry in its status.
-            self.control_call(&session, "GET", "status", None, control::CONTROL_TIMEOUT)
-                .await
-                .map(|status| status["expires_at"].as_str().map(str::to_string))
+            self.control_call(
+                &session,
+                "GET",
+                "status",
+                None,
+                control::CONTROL_POLL_TIMEOUT,
+            )
+            .await
+            .map(|status| status["expires_at"].as_str().map(str::to_string))
         } else {
             let client = self.plugins.connect_cloud.clone();
             let connect_id = session.connect_id.clone();
@@ -2021,7 +2157,57 @@ impl Core {
             .values()
             .cloned()
             .collect();
+        // Self-hosted rooms are read over their own installation's HTTP API,
+        // and an installation that hangs must not hold anything else. Each
+        // API origin's sessions run in their own task, apart from this sweep,
+        // with at most one task per origin at a time, and an origin that
+        // failed is skipped until its backoff expires. Hosted (Relaycast)
+        // rooms keep this sweep as before.
+        let mut origins: HashMap<String, Vec<ConnectSession>> = HashMap::new();
+        let mut hosted = Vec::new();
         for session in sessions {
+            if session.is_control_room() {
+                origins
+                    .entry(session.base_url.clone())
+                    .or_default()
+                    .push(session);
+            } else {
+                hosted.push(session);
+            }
+        }
+        for (origin, group) in origins {
+            let started = self
+                .connect
+                .lock()
+                .unwrap()
+                .start_origin_pass(&origin, Utc::now().timestamp_millis());
+            if !started {
+                continue;
+            }
+            let core = Arc::clone(self);
+            tokio::spawn(async move {
+                let _pass = OriginPass(&core, &origin);
+                for session in group {
+                    let gated = core
+                        .connect
+                        .lock()
+                        .unwrap()
+                        .origin_gated(&origin, Utc::now().timestamp_millis());
+                    if gated {
+                        break;
+                    }
+                    core.poll_connect_session(session).await;
+                }
+            });
+        }
+        for session in hosted {
+            self.poll_connect_session(session).await;
+        }
+    }
+
+    /// One read, inject and settle pass over one Connect credential.
+    async fn poll_connect_session(self: &Arc<Self>, session: ConnectSession) {
+        {
             let workspace = self.relaycast_workspace_id_scope(
                 &session.base_url,
                 &session.connect_id,
@@ -2038,13 +2224,13 @@ impl Core {
                 .connect_for(&session.target)
                 .is_none_or(|current| current.agent_id != session.agent_id)
             {
-                continue;
+                return;
             }
             let session = match self.confirm_connect_expiry(&session).await {
                 ExpiryCheck::Open(session) => *session,
                 ExpiryCheck::Gone(code) => {
                     self.close_connect(&session, &code);
-                    continue;
+                    return;
                 }
             };
             // Every request with this credential refreshes its Relaycast
@@ -2056,13 +2242,13 @@ impl Core {
                     .lock()
                     .unwrap()
                     .forget_heartbeat(&session.agent_id);
-                continue;
+                return;
             }
             let deliveries = if session.is_control_room() {
                 // A self-hosted room has no Relaycast presence to heartbeat:
                 // its messages are read and acknowledged over its HTTP API.
                 match self.read_control_inbox(&session).await {
-                    None => continue,
+                    None => return,
                     Some(Ok(items)) => items,
                     Some(Err(error)) => {
                         if terminal_connect_error(&error) {
@@ -2074,7 +2260,7 @@ impl Core {
                                 self.close_connect(&session, &code);
                             }
                         }
-                        continue;
+                        return;
                     }
                 }
             } else {
@@ -2104,21 +2290,21 @@ impl Core {
                             }
                         ) {
                             self.close_connect(&session, "connect_ended");
-                            continue;
+                            return;
                         }
                         if error.is_auth_rejection() {
                             if let Ok(ConnectAvailability::Gone { code, .. }) =
                                 self.connect_availability(&session).await
                             {
                                 self.close_connect(&session, &code);
-                                continue;
+                                return;
                             }
                         }
                     }
                 }
                 // An idle or failing inbox is read less and less often.
                 let Some(result) = self.read_connect_inbox(&session, &workspace).await else {
-                    continue;
+                    return;
                 };
                 let deliveries = match result {
                     Ok(items) => items,
@@ -2126,7 +2312,7 @@ impl Core {
                         status: 404 | 410, ..
                     }) => {
                         self.close_connect(&session, "connect_ended");
-                        continue;
+                        return;
                     }
                     Err(error) => {
                         if error.is_auth_rejection() {
@@ -2136,7 +2322,7 @@ impl Core {
                                 self.close_connect(&session, &code);
                             }
                         }
-                        continue;
+                        return;
                     }
                 };
                 deliveries
@@ -2595,7 +2781,7 @@ impl Core {
                     "POST",
                     "inbox",
                     Some(body),
-                    control::CONTROL_TIMEOUT,
+                    control::CONTROL_POLL_TIMEOUT,
                 )
                 .await
             {
@@ -2636,6 +2822,16 @@ impl Core {
         let answer = tokio::task::spawn_blocking(move || client.control(request))
             .await
             .unwrap_or_else(|_| Err(connect_internal_error(operation, &session.connect_id)));
+        // An installation that did not answer, or failed, is backed off by
+        // the sweep; any answer from it clears that.
+        let unreachable = matches!(&answer, Err(error) if error.status >= 500
+            && error.code != "connect_busy"
+            && error.code != "connect_internal_error");
+        self.connect.lock().unwrap().record_origin_result(
+            &session.base_url,
+            unreachable,
+            Utc::now().timestamp_millis(),
+        );
         if let Err(error) = &answer {
             if error.status >= 500 || error.status == 429 {
                 log_connect_failure(
@@ -2687,7 +2883,7 @@ impl Core {
                 "POST",
                 "inbox",
                 Some(control::inbox_body(0, &[])),
-                control::CONTROL_TIMEOUT,
+                control::CONTROL_POLL_TIMEOUT,
             )
             .await
             .map(|body| control::parse_inbox(&body));
@@ -3427,6 +3623,63 @@ mod tests {
         assert!(!orphan.valid());
         orphan.cloud_site = Some("https://other.example".into());
         assert!(!orphan.valid());
+    }
+
+    #[test]
+    fn a_site_builds_unreadable_invitation_is_retryable_not_a_hosted_join() {
+        let url = "https://relay.example/connect/x.json";
+        let answer = |status: u16, body: Value| Ok(cloud_http::Answer { status, body });
+        let failed = |result: Option<Result<ControlInvitation, OutboundError>>| {
+            let error = result.unwrap().unwrap_err();
+            (error.status, error.code)
+        };
+        assert_eq!(
+            failed(site_invitation(
+                url,
+                "x",
+                Err(cloud_http::RawError::TimedOut)
+            )),
+            (503, "connect_unreachable".into())
+        );
+        assert_eq!(
+            failed(site_invitation(url, "x", answer(502, Value::Null))),
+            (503, "connect_unreachable".into())
+        );
+        assert_eq!(
+            failed(site_invitation(
+                url,
+                "x",
+                answer(404, json!({"error": "connect_not_found"}))
+            )),
+            (404, "connect_not_found".into())
+        );
+        // A readable hosted invitation keeps the hosted join.
+        assert!(site_invitation(url, "x", answer(200, json!({"connect_id": "x"}))).is_none());
+    }
+
+    #[test]
+    fn a_failing_self_hosted_origin_backs_off_exponentially_and_recovers() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = ConnectState::load(temp.path().join("c.json"));
+        let origin = "https://api.relay.example";
+        assert!(state.start_origin_pass(origin, 0));
+        assert!(!state.start_origin_pass(origin, 0), "one pass at a time");
+        state.control_origins.get_mut(origin).unwrap().in_flight = false;
+        let mut pauses = Vec::new();
+        for _ in 0..7 {
+            state.record_origin_result(origin, true, 0);
+            pauses.push(state.control_origins[origin].until_ms);
+        }
+        assert_eq!(
+            pauses,
+            [2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]
+        );
+        assert!(state.origin_gated(origin, 59_999));
+        assert!(!state.start_origin_pass(origin, 59_999));
+        assert!(!state.origin_gated("https://other.example", 0));
+        state.record_origin_result(origin, false, 1);
+        assert!(!state.origin_gated(origin, 1));
+        assert!(state.start_origin_pass(origin, 1));
     }
 
     #[test]
