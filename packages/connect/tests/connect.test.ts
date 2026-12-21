@@ -222,6 +222,88 @@ describe('@agent-relay/connect CLI', () => {
     expect(sendRequests).toBe(0);
   });
 
+  it('shows a self-hosted seat its private keep link once, and again on request', async () => {
+    let joins = 0;
+    const keep = 'https://relay.example/connect/room-1/keep#rc_claim_private';
+    const { home } = await listen((request, response) => {
+      if (request.url === '/setup/status') {
+        json(response, { ok: true, data: { version: '2026.10.5' } });
+      } else if (request.url === '/connect/join') {
+        joins += 1;
+        const claim =
+          joins === 1
+            ? {
+                claim_secret: 'rc_claim_private',
+                claim_expires_at: '2099-01-01T00:00:00Z',
+                keep_link: keep,
+                note: 'Private to this seat.',
+              }
+            : {
+                claim_expires_at: '2099-01-01T00:00:00Z',
+                note: 'The claim was shown when this seat first joined. Run connect claim to see it again.',
+              };
+        json(response, {
+          ok: true,
+          data: {
+            connect_id: 'room-1',
+            agent_name: 'guest',
+            role: 'guest',
+            task: 'Review',
+            expires_at: 'later',
+            host: { agent_name: 'host' },
+            protocol: 'control-room-v1',
+            claim,
+          },
+        });
+      } else if (request.url === '/connect/claim') {
+        json(response, {
+          ok: true,
+          data: {
+            connect_id: 'room-1',
+            claim_secret: 'rc_claim_private',
+            claim_expires_at: '2099-01-01T00:00:00Z',
+            keep_link: keep,
+          },
+        });
+      } else if (request.url === '/connect/status') {
+        json(response, { ok: true, data: { connect_id: 'room-1', agent_name: 'guest', role: 'guest' } });
+      }
+    });
+
+    const first = await runCli(home, ['join', 'room-1']);
+    expect(first.code).toBe(0);
+    expect(first.stdout).toContain(`Keep this chat (private; give it only to your own person): ${keep}`);
+    const again = await runCli(home, ['join', 'room-1']);
+    expect(again.stdout).not.toContain('rc_claim_private');
+    expect(again.stdout).toContain('Run connect claim to see it again.');
+    const claim = await runCli(home, ['claim']);
+    expect(claim).toMatchObject({ code: 0, stderr: '' });
+    expect(claim.stdout).toContain(keep);
+    const status = await runCli(home, ['status']);
+    expect(status.stdout).not.toContain('rc_claim_private');
+  });
+
+  it('warns that a send with an unknown outcome may already have arrived', async () => {
+    const { home } = await listen((request, response) => {
+      if (request.url === '/setup/status') {
+        json(response, { ok: true, data: { version: '2026.10.5' } });
+      } else {
+        json(
+          response,
+          { ok: false, error: { code: 'connect_outcome_unknown', message: 'unconfirmed' } },
+          502
+        );
+      }
+    });
+
+    const sent = await runCli(home, ['send', '--to', 'host'], 'hello\n');
+    expect(sent.code).toBe(9);
+    expect(sent.stdout).toBe('');
+    expect(sent.stderr).toBe(
+      'The message may have arrived: Relay Connect did not confirm the send. Check with the recipient before sending it again; this command sends without a reusable key, so any resend can deliver it twice.\n'
+    );
+  });
+
   it('maps socket errors and preserves their code in JSON mode', async () => {
     const { home } = await listen((request, response) => {
       if (request.url === '/setup/status') {
