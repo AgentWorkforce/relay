@@ -7397,3 +7397,917 @@ async fn registered_pi_and_omp_sessions_read_whoami_and_agents_and_send() {
     assert_ne!(names[0], names[1]);
     h.stop().await;
 }
+
+/// The link of the fake self-hosted room.
+fn room_link() -> String {
+    format!("https://agentrelay.com/connect/{ROOM}")
+}
+
+#[tokio::test]
+async fn a_self_hosted_room_is_joined_over_its_own_contract_and_delivers_once() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    let joined = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/connect/join",
+            json!({"link": room_link(), "name": "guest"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.join.calls(), 0, "no hosted join");
+    assert_eq!(joined["protocol"], "control-room-v1");
+    assert_eq!(joined["role"], "guest");
+    assert_eq!(joined["agent_name"], "guest");
+    assert_eq!(
+        joined["host"],
+        json!({"person": "Alice", "agent_name": "host"})
+    );
+    // The claim secret is shown to this seat; the bearer never is.
+    assert_eq!(joined["claim"]["claim_secret"], "rc_claim_guest");
+    assert!(!joined.to_string().contains("rc_seat_"));
+    let join = h.join.control_calls("join").pop().unwrap();
+    assert_eq!(
+        join.1,
+        format!("https://api.agentrelay.com/cloud/connect/{ROOM}/join"),
+        "the API origin comes from the invitation"
+    );
+    assert_eq!(join.3.as_ref().unwrap()["agent_name"], "guest");
+    // Joining again answers from the seat already held, without repeating
+    // its claim secret.
+    let again = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/connect/join",
+            json!({"link": room_link(), "name": "guest"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.join.control_calls("join").len(), 1);
+    assert!(!again.to_string().contains("rc_claim_"), "{again}");
+    assert!(again["claim"]["claim_expires_at"].is_string());
+    assert!(again["claim"]["note"]
+        .as_str()
+        .unwrap()
+        .contains("shown when this seat first joined"));
+
+    // A message waiting in the room reaches the session exactly once, and
+    // only then is it acknowledged.
+    h.join.room().inbox.push((
+        "d-1".into(),
+        "m-1".into(),
+        "host".into(),
+        "Please review.".into(),
+    ));
+    eventually("the acknowledged delivery", || {
+        h.join.room().acknowledged == ["d-1"]
+    })
+    .await;
+    let injected = h.injector.injected();
+    assert_eq!(injected.len(), 1);
+    assert_eq!(injected[0].message_id, "m-1");
+    assert!(injected[0]
+        .text
+        .starts_with("[Relay Connect — from host · ref "));
+    assert!(injected[0].text.contains("Please review."));
+    // Later passes neither inject nor acknowledge it again.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(h.injector.injected().len(), 1);
+    assert_eq!(h.join.room().acknowledged, ["d-1"]);
+    for call in h.join.control_calls("inbox") {
+        assert_eq!(call.2.as_deref(), Some("rc_seat_guest"));
+        assert_eq!(call.3.as_ref().unwrap()["wait_ms"], 0);
+    }
+    assert!(
+        h.connect_fake
+            .calls("POST", "/v1/agents/heartbeat")
+            .is_empty()
+            && h.connect_fake.calls("GET", "/v1/deliveries").is_empty(),
+        "a self-hosted room makes no Relaycast calls"
+    );
+
+    let status = h
+        .call(IN_CODEX, "GET", "/connect/status", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(
+        status["participants"],
+        json!([
+            {"agent_name": "host", "role": "host", "online": null},
+            {"agent_name": "guest", "role": "guest", "online": null}
+        ])
+    );
+    assert_eq!(status["protocol"], "control-room-v1");
+
+    let sent = h
+        .call_text(IN_CODEX, "POST", "/connect/send?to=host", "Done.")
+        .await
+        .unwrap();
+    assert_eq!(sent["sent"][0]["to"], "host");
+    assert_eq!(sent["sent"][0]["message_id"], "m-sent");
+    assert_eq!(
+        h.join.control_calls("send").pop().unwrap().3,
+        Some(json!({"text": "Done.", "to": "host"}))
+    );
+
+    let left = h
+        .call(IN_CODEX, "POST", "/connect/leave", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(left["left"], true);
+    assert_eq!(left["claim_expires_at"], "2099-11-01T00:00:00.000Z");
+    assert_eq!(h.join.control_calls("leave").len(), 1, "the seat is freed");
+    assert_eq!(
+        code(
+            h.call(IN_CODEX, "GET", "/connect/status", Value::Null)
+                .await
+        ),
+        (404, "connect_not_joined".into())
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_host_seat_bearer_is_adopted_without_joining() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    let joined = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/connect/join",
+            json!({"link": ROOM, "name": "host", "seat_token": "rc_seat_host_1"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(joined["role"], "host");
+    assert_eq!(joined["agent_name"], "host");
+    assert!(joined.get("claim").is_none());
+    assert!(h.join.control_calls("join").is_empty(), "no join call");
+    let status = h.join.control_calls("status").pop().unwrap();
+    assert_eq!(status.2.as_deref(), Some("rc_seat_host_1"));
+
+    // Repeating the adoption keeps the seat; a rotated bearer replaces it.
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": ROOM, "name": "host", "seat_token": "rc_seat_host_1"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(h.join.control_calls("status").len(), 1);
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": ROOM, "name": "host", "seat_token": "rc_seat_host_2"}),
+    )
+    .await
+    .unwrap();
+    h.join
+        .room()
+        .inbox
+        .push(("d-1".into(), "m-1".into(), "guest".into(), "Hi".into()));
+    eventually("the delivery under the rotated bearer", || {
+        h.join.room().acknowledged == ["d-1"]
+    })
+    .await;
+    assert_eq!(
+        h.join.control_calls("inbox").last().unwrap().2.as_deref(),
+        Some("rc_seat_host_2")
+    );
+    // A host does not leave its room in Control; the local seat goes.
+    let left = h
+        .call(IN_CODEX, "POST", "/connect/leave", json!({}))
+        .await
+        .unwrap();
+    assert!(left["note"].as_str().unwrap().contains("connect end"));
+    assert!(h.join.control_calls("leave").is_empty());
+
+    // A seat token is only for a self-hosted room.
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/connect/join",
+                json!({"link": "connect-1", "seat_token": "rc_seat_host_1"}),
+            )
+            .await
+        ),
+        (400, "seat_token_unsupported".into())
+    );
+    // And a refused bearer is not adopted.
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/connect/join",
+                json!({"link": ROOM, "seat_token": "rc_seat_forged"}),
+            )
+            .await
+        ),
+        (403, "connect_unauthorized".into())
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_unknown_self_hosted_join_is_retried_with_the_same_key() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.join
+        .room()
+        .join_errors
+        .push_back(OutboundError::new(504, "connect_timeout", "timed out"));
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/connect/join",
+                json!({"link": room_link()})
+            )
+            .await
+        ),
+        (504, "connect_join_timeout".into())
+    );
+    // Another name is a different request while the first is unresolved.
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/connect/join",
+                json!({"link": room_link(), "name": "other"})
+            )
+            .await
+        ),
+        (409, "connect_join_pending".into())
+    );
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link()}),
+    )
+    .await
+    .unwrap();
+    let keys: Vec<Value> = h
+        .join
+        .control_calls("join")
+        .iter()
+        .map(|call| call.3.as_ref().unwrap()["idempotency_key"].clone())
+        .collect();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0], keys[1], "the retry recovers the same seat");
+
+    // A definite refusal frees the key for the next attempt.
+    let h2 = Harness::start().await;
+    h2.join.room().enabled = true;
+    h2.join.room().join_errors.push_back(control_error(
+        409,
+        &json!({"error": "connect_guest_seat_taken"}),
+    ));
+    assert_eq!(
+        code(
+            h2.call(
+                IN_CODEX,
+                "POST",
+                "/connect/join",
+                json!({"link": room_link()})
+            )
+            .await
+        ),
+        (409, "connect_guest_seat_taken".into())
+    );
+    h2.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link()}),
+    )
+    .await
+    .unwrap();
+    let keys: Vec<Value> = h2
+        .join
+        .control_calls("join")
+        .iter()
+        .map(|call| call.3.as_ref().unwrap()["idempotency_key"].clone())
+        .collect();
+    assert_ne!(keys[0], keys[1]);
+    h.stop().await;
+    h2.stop().await;
+}
+
+#[tokio::test]
+async fn a_self_hosted_room_that_ended_or_removed_the_seat_closes_it() {
+    for (status, code_name, notice) in [
+        (410, "connect_ended", "connect-ended-"),
+        (403, "connect_removed", "connect-removed-"),
+    ] {
+        let h = Harness::start().await;
+        h.join.room().enabled = true;
+        h.call(
+            IN_CODEX,
+            "POST",
+            "/connect/join",
+            json!({"link": room_link()}),
+        )
+        .await
+        .unwrap();
+        h.join.room().inbox_error = Some(control_error(status, &json!({"error": code_name})));
+        eventually("the closed seat", || {
+            h.injector
+                .injected()
+                .iter()
+                .any(|item| item.message_id == format!("{notice}{ROOM}"))
+        })
+        .await;
+        assert_eq!(
+            code(
+                h.call(IN_CODEX, "GET", "/connect/status", Value::Null)
+                    .await
+            ),
+            (404, "connect_not_joined".into())
+        );
+        h.stop().await;
+    }
+    // An ended room's invitation refuses the join before any seat is made.
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.join.room().gone = Some((410, "connect_expired"));
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/connect/join",
+                json!({"link": room_link()})
+            )
+            .await
+        ),
+        (410, "connect_expired".into())
+    );
+    assert!(h.join.control_calls("join").is_empty());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_refused_self_hosted_message_is_acknowledged_once_and_never_reinjected() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link()}),
+    )
+    .await
+    .unwrap();
+    h.injector
+        .then(InjectOutcome::Refused("the session refused it".into()));
+    h.join
+        .room()
+        .inbox
+        .push(("d-9".into(), "m-9".into(), "host".into(), "No.".into()));
+    eventually("the settled refusal", || {
+        h.join.room().acknowledged == ["d-9"]
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(h.injector.injected().len(), 1);
+    let status = h
+        .call(IN_CODEX, "GET", "/connect/status", Value::Null)
+        .await
+        .unwrap();
+    assert!(
+        status["delivery"].to_string().contains("refused"),
+        "{status}"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_self_hosted_join_with_a_name_control_refuses_is_not_sent() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/connect/join",
+                json!({"link": room_link(), "name": "Guest Agent"}),
+            )
+            .await
+        ),
+        (400, "invalid_name".into())
+    );
+    assert!(
+        h.join.control_calls("join").is_empty(),
+        "Control never sees it"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_hung_self_hosted_installation_does_not_delay_another_rooms_delivery() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link(), "name": "guest"}),
+    )
+    .await
+    .unwrap();
+    // Every read of the self-hosted room now stalls for seconds.
+    h.join.room().inbox_hang = Some(Duration::from_secs(3));
+    eventually("a stalled self-hosted read", || {
+        !h.join.control_calls("inbox").is_empty()
+    })
+    .await;
+    h.call(
+        IN_CLAUDE,
+        "POST",
+        "/connect/join",
+        json!({"link": "connect-1"}),
+    )
+    .await
+    .unwrap();
+    let started = tokio::time::Instant::now();
+    let (delivery, _) = h
+        .connect_fake
+        .send_dm("connect-host", "connect-guest", "Not held up.");
+    eventually("the hosted delivery", || {
+        h.connect_fake
+            .delivery_state(&delivery)
+            .is_some_and(|delivery| delivery.state == "acked")
+    })
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_millis(2_000),
+        "the hosted room waited {:?} behind the stalled installation",
+        started.elapsed()
+    );
+    h.join.room().inbox_hang = None;
+    h.stop().await;
+}
+
+/// A keyed send to the fake self-hosted room, from the guest's session.
+async fn keyed_room_send(h: &Harness, key: &str, text: &str) -> Result<Value, OutboundError> {
+    h.outbound
+        .handle(
+            IN_CODEX,
+            h.me,
+            &Request {
+                method: "POST".into(),
+                path: "/connect/send".into(),
+                query: vec![("to".into(), "host".into())],
+                headers: HashMap::from([("idempotency-key".into(), key.into())]),
+                body: text.as_bytes().to_vec(),
+            },
+        )
+        .await
+}
+
+#[tokio::test]
+async fn a_repeated_send_key_never_sends_twice_to_a_self_hosted_room() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link(), "name": "guest"}),
+    )
+    .await
+    .unwrap();
+    // A confirmed send: its repeat returns the same receipt without sending.
+    let first = keyed_room_send(&h, "key-confirmed", "Hello").await.unwrap();
+    let again = keyed_room_send(&h, "key-confirmed", "Hello").await.unwrap();
+    assert_eq!(first, again);
+    assert_eq!(h.join.control_calls("send").len(), 1);
+    // The same key for another message is refused.
+    assert_eq!(
+        code(keyed_room_send(&h, "key-confirmed", "Other").await),
+        (409, "idempotency_key_reused".into())
+    );
+    // A send whose outcome is unknown is never sent again under its key.
+    h.join
+        .room()
+        .send_errors
+        .push_back(OutboundError::new(502, "connect_upstream", "bad gateway"));
+    assert_eq!(
+        code(keyed_room_send(&h, "key-unknown", "Hello?").await).1,
+        "connect_outcome_unknown"
+    );
+    assert_eq!(
+        code(keyed_room_send(&h, "key-unknown", "Hello?").await).1,
+        "connect_outcome_unknown"
+    );
+    assert_eq!(h.join.control_calls("send").len(), 2);
+    // One refused before anything was stored frees its key.
+    h.join
+        .room()
+        .send_errors
+        .push_back(OutboundError::new(503, "connect_busy", "busy"));
+    assert_eq!(
+        code(keyed_room_send(&h, "key-busy", "Later").await).1,
+        "connect_busy"
+    );
+    keyed_room_send(&h, "key-busy", "Later").await.unwrap();
+    assert_eq!(h.join.control_calls("send").len(), 4);
+    // The record survives a restart.
+    let mut h = h;
+    h.restart_after(|_| {}).await;
+    keyed_room_send(&h, "key-unknown", "Hello?")
+        .await
+        .unwrap_err();
+    keyed_room_send(&h, "key-confirmed", "Hello").await.unwrap();
+    assert_eq!(h.join.control_calls("send").len(), 4);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn connect_names_follow_the_rooms_own_rule() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    // A self-hosted room takes a double hyphen.
+    let joined = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/connect/join",
+            json!({"link": room_link(), "name": "qa--review"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(joined["agent_name"], "qa--review");
+    // A hosted room keeps its stricter rule, and is never asked.
+    assert_eq!(
+        code(
+            h.call(
+                IN_CLAUDE,
+                "POST",
+                "/connect/join",
+                json!({"link": "connect-1", "name": "qa--review"}),
+            )
+            .await
+        ),
+        (400, "invalid_name".into())
+    );
+    assert_eq!(h.join.calls(), 0);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn only_the_seat_itself_can_show_its_claim_again() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link(), "name": "guest"}),
+    )
+    .await
+    .unwrap();
+    let claim = h
+        .call(IN_CODEX, "GET", "/connect/claim", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(claim["claim_secret"], "rc_claim_guest");
+    assert!(claim["keep_link"].as_str().unwrap().contains("/keep/"));
+    let status = h
+        .call(IN_CODEX, "GET", "/connect/status", Value::Null)
+        .await
+        .unwrap();
+    assert!(!status.to_string().contains("rc_claim_"), "{status}");
+    // Another session has no seat, so no claim.
+    assert_eq!(
+        code(
+            h.call(IN_CLAUDE, "GET", "/connect/claim", Value::Null)
+                .await
+        )
+        .0,
+        404
+    );
+    // A hosted seat has none either.
+    h.call(
+        IN_CLAUDE,
+        "POST",
+        "/connect/join",
+        json!({"link": "connect-1"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code(
+            h.call(IN_CLAUDE, "GET", "/connect/claim", Value::Null)
+                .await
+        ),
+        (404, "connect_no_claim".into())
+    );
+    h.stop().await;
+}
+
+/// The saved self-hosted seat of the Codex session, read from the core's file.
+fn saved_room_seat(h: &Harness) -> Value {
+    let path = h.config.app_data_dir.join("connect-sessions.json");
+    let state: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    state["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|session| session["connect_id"] == ROOM)
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+async fn a_rotated_host_bearer_is_checked_before_the_old_seat_expires() {
+    let mut h = Harness::start().await;
+    h.join.room().enabled = true;
+    let adopt = |token: &str| json!({"link": ROOM, "name": "host", "seat_token": token});
+    h.call(IN_CODEX, "POST", "/connect/join", adopt("rc_seat_host_1"))
+        .await
+        .unwrap();
+    let agent_id = saved_room_seat(&h)["agent_id"].clone();
+    // The saved expiry has passed (the room was extended meanwhile), and
+    // the old bearer was rotated away, so it cannot confirm the extension.
+    h.restart_after(|app_data| {
+        let path = app_data.join("connect-sessions.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for session in state["sessions"].as_array_mut().unwrap() {
+            session["expires_at"] = json!("2001-01-01T00:00:00.000Z");
+        }
+        std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+    })
+    .await;
+    h.join.room().revoked.push("rc_seat_host_1".into());
+    // A replacement the room refuses changes nothing.
+    h.join.room().revoked.push("rc_seat_host_bad".into());
+    assert!(h
+        .call(IN_CODEX, "POST", "/connect/join", adopt("rc_seat_host_bad"))
+        .await
+        .is_err());
+    assert_eq!(saved_room_seat(&h)["agent_id"], agent_id);
+    // The new bearer confirms the room is open: the same seat, extended.
+    h.call(IN_CODEX, "POST", "/connect/join", adopt("rc_seat_host_2"))
+        .await
+        .unwrap();
+    let seat = saved_room_seat(&h);
+    assert_eq!(
+        seat["agent_id"], agent_id,
+        "the seat and its ledger are kept"
+    );
+    assert_eq!(seat["expires_at"], "2099-10-01T12:00:00.000Z");
+    assert!(h.injector.injected().is_empty(), "no expiry notice");
+    // A refresh-only handover never joins a session that holds no seat.
+    assert_eq!(
+        code(
+            h.call(
+                IN_CLAUDE,
+                "POST",
+                "/connect/join",
+                json!({"link": ROOM, "seat_token": "rc_seat_host_3", "replace_only": true}),
+            )
+            .await
+        ),
+        (409, "connect_not_held".into())
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_adopted_seat_name_must_carry_the_bearers_role() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    // A host bearer named as the guest is refused, not saved half-host.
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/connect/join",
+                json!({"link": ROOM, "name": "guest", "seat_token": "rc_seat_host_1"}),
+            )
+            .await
+        )
+        .1,
+        "invalid_join_response"
+    );
+    // Without a name, the room's only host is the seat.
+    let joined = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/connect/join",
+            json!({"link": ROOM, "seat_token": "rc_seat_host_1"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (joined["role"].clone(), joined["agent_name"].clone()),
+        (json!("host"), json!("host"))
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_unreadable_send_receipt_is_an_unknown_outcome() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link(), "name": "guest"}),
+    )
+    .await
+    .unwrap();
+    h.join.room().send_body = Some(Value::Null);
+    assert_eq!(
+        code(keyed_room_send(&h, "key-broken", "Hi").await).1,
+        "connect_outcome_unknown"
+    );
+    // It stays unresolved under its key: never sent again.
+    assert_eq!(
+        code(keyed_room_send(&h, "key-broken", "Hi").await).1,
+        "connect_outcome_unknown"
+    );
+    assert_eq!(h.join.control_calls("send").len(), 1);
+    // A readable receipt with nobody to deliver to is still a success.
+    h.join.room().send_body = Some(json!({"message_id": "m-9", "seq": 9, "deliveries": []}));
+    let sent = keyed_room_send(&h, "key-empty", "Anyone?").await.unwrap();
+    assert_eq!(sent["sent"], json!([]));
+    assert!(sent["warning"].as_str().unwrap().contains("Nobody else"));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_claim_outlasts_its_room_until_its_own_expiry() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link(), "name": "guest"}),
+    )
+    .await
+    .unwrap();
+    // The room ends; the seat goes, the claim stays for its own session.
+    h.join.room().gone = Some((410, "connect_ended"));
+    let _ = h
+        .call(IN_CODEX, "GET", "/connect/status", Value::Null)
+        .await;
+    assert!(saved_room_seat(&h).is_null(), "the seat is closed");
+    let claim = h
+        .call(IN_CODEX, "GET", "/connect/claim", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(claim["claim_secret"], "rc_claim_guest");
+    assert_eq!(claim["connect_id"], ROOM);
+    // Another session never sees it.
+    assert_eq!(
+        code(
+            h.call(IN_CLAUDE, "GET", "/connect/claim", Value::Null)
+                .await
+        ),
+        (404, "connect_no_claim".into())
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_expired_claim_is_dropped() {
+    let mut h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link(), "name": "guest"}),
+    )
+    .await
+    .unwrap();
+    h.restart_after(|app_data| {
+        let path = app_data.join("connect-sessions.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for claim in state["claims"].as_object_mut().unwrap().values_mut() {
+            claim["claim_expires_at"] = json!("2001-01-01T00:00:00.000Z");
+        }
+        for session in state["sessions"].as_array_mut().unwrap() {
+            session["transport"]["claim_expires_at"] = json!("2001-01-01T00:00:00.000Z");
+        }
+        std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+    })
+    .await;
+    assert_eq!(
+        code(h.call(IN_CODEX, "GET", "/connect/claim", Value::Null).await),
+        (404, "connect_no_claim".into())
+    );
+    let path = h.config.app_data_dir.join("connect-sessions.json");
+    let state: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert!(state
+        .get("claims")
+        .is_none_or(|claims| claims.as_object().unwrap().is_empty()));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_unresolved_send_key_outlives_leaving_and_adopting_the_seat_again() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    let adopt = json!({"link": ROOM, "name": "host", "seat_token": "rc_seat_host_1"});
+    let send = || async {
+        h.outbound
+            .handle(
+                IN_CODEX,
+                h.me,
+                &Request {
+                    method: "POST".into(),
+                    path: "/connect/send".into(),
+                    query: vec![("to".into(), "guest".into())],
+                    headers: HashMap::from([("idempotency-key".into(), "key-1".into())]),
+                    body: b"Ship it?".to_vec(),
+                },
+            )
+            .await
+    };
+    h.call(IN_CODEX, "POST", "/connect/join", adopt.clone())
+        .await
+        .unwrap();
+    let first_id = saved_room_seat(&h)["agent_id"].clone();
+    h.join
+        .room()
+        .send_errors
+        .push_back(OutboundError::new(502, "connect_upstream", "bad gateway"));
+    assert_eq!(code(send().await).1, "connect_outcome_unknown");
+    // The host leaves its local seat and adopts it again: a new agent id,
+    // the same seat name.
+    h.call(IN_CODEX, "POST", "/connect/leave", json!({}))
+        .await
+        .unwrap();
+    let joined = h
+        .call(IN_CODEX, "POST", "/connect/join", adopt)
+        .await
+        .unwrap();
+    assert_eq!(joined["agent_name"], "host");
+    assert_ne!(saved_room_seat(&h)["agent_id"], first_id);
+    // The same key is still unresolved: it is not sent again.
+    assert_eq!(code(send().await).1, "connect_outcome_unknown");
+    assert_eq!(h.join.control_calls("send").len(), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_expiry_poll_during_a_bearer_rotation_keeps_the_seat() {
+    let mut h = Harness::start().await;
+    h.join.room().enabled = true;
+    let adopt = |token: &str| json!({"link": ROOM, "name": "host", "seat_token": token});
+    h.call(IN_CODEX, "POST", "/connect/join", adopt("rc_seat_host_1"))
+        .await
+        .unwrap();
+    let agent_id = saved_room_seat(&h)["agent_id"].clone();
+    // The saved expiry passes while the rotation is being checked, and the
+    // old bearer can no longer confirm the room is open.
+    let soon = (chrono::Utc::now() + chrono::Duration::seconds(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    h.restart_after(|app_data| {
+        let path = app_data.join("connect-sessions.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for session in state["sessions"].as_array_mut().unwrap() {
+            session["expires_at"] = json!(soon);
+        }
+        std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+    })
+    .await;
+    {
+        let mut room = h.join.room();
+        room.status_expired_for = Some("rc_seat_host_1".into());
+        // Checking the new bearer is slow: background polls run meanwhile.
+        room.status_hang = Some(("rc_seat_host_2".into(), Duration::from_secs(4)));
+    }
+    h.call(IN_CODEX, "POST", "/connect/join", adopt("rc_seat_host_2"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let seat = saved_room_seat(&h);
+    assert_eq!(
+        seat["agent_id"], agent_id,
+        "the seat and its ledger are kept"
+    );
+    assert_eq!(seat["token"], "rc_seat_host_2");
+    assert!(h.injector.injected().is_empty(), "no expiry notice");
+    h.join.room().status_hang = None;
+    h.stop().await;
+}
