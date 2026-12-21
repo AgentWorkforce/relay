@@ -829,6 +829,13 @@ fn prune_drained(drained: &Path) {
 /// The store key and `settings.get`/`settings.set` name.
 pub const SETTING: &str = "devin_direct_delivery";
 
+/// How long a change to Devin's `config.json` waits for another Agent
+/// Relay's (`DevinSettings::config_lock`).
+#[cfg(not(test))]
+const CONFIG_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(test)]
+const CONFIG_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Devin's product name, as its harness descriptor gives it.
 const DEVIN: &str = crate::relay::harness::devin::DESCRIPTOR.label;
 
@@ -1088,6 +1095,7 @@ impl DevinSettings {
             .lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let _file = self.config_lock()?;
         let mut object = self.read_object()?;
         self.take_out(&mut object);
         if enable {
@@ -1109,6 +1117,12 @@ impl DevinSettings {
             .lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let _file = self.config_lock()?;
+        // Read again under the lock: another Agent Relay may have put its
+        // question hook in, or turned its hooks on, since the check.
+        if !self.missing_question_hook() {
+            return Ok(());
+        }
         let mut object = self.read_object()?;
         let Some(hooks) = object
             .entry("hooks")
@@ -1121,6 +1135,20 @@ impl DevinSettings {
             return Ok(());
         }
         self.write_object(&object)
+    }
+
+    /// The lock every Agent Relay on this computer holds across its whole
+    /// read, change and write of Devin's `config.json`, so one build's write
+    /// never replaces another's with a stale copy.
+    fn config_lock(&self) -> Result<std::fs::File, String> {
+        crate::platform::fs::lock_exclusive_bounded(
+            &self
+                .config
+                .home
+                .join(".agentworkforce/desktop/.devin-config.lock"),
+            CONFIG_LOCK_WAIT,
+        )
+        .map_err(|_| "~/.config/devin/config.json is being changed; try again".to_string())
     }
 
     /// Writes `object` to `config.json`, atomically through a backup so an
@@ -1820,6 +1848,28 @@ mod tests {
             other.reclaim();
             assert_eq!(std::fs::read(config.config_file()).unwrap(), before);
         }
+        // Another Agent Relay holding the config lock holds this one's
+        // write back, and the next reclaim, once it is free, still finds one
+        // question hook.
+        let mut file = read();
+        file["hooks"]
+            .as_object_mut()
+            .unwrap()
+            .remove(QUESTION_EVENT);
+        std::fs::write(config.config_file(), file.to_string()).unwrap();
+        {
+            let _other = other.config_lock().unwrap();
+            assert!(settings.add_question_hook_to_file().is_err());
+            assert!(settings.missing_question_hook());
+            other.add_question_hook_to_file().unwrap_err();
+        }
+        other.add_question_hook_to_file().unwrap();
+        settings.add_question_hook_to_file().unwrap();
+        assert_eq!(
+            read()["hooks"][QUESTION_EVENT],
+            serde_json::json!([other.question_entry()]),
+            "the second write re-read the file under the lock"
+        );
         // Turning the delivery hooks on or off is this build's own act: it
         // replaces every Agent Relay hook with its own, as it always has.
         settings
