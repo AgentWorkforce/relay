@@ -135,7 +135,9 @@ fn parts(question: &Question, index: usize, total: usize, asker: &str) -> Parts 
             .options
             .iter()
             .enumerate()
-            .map(|(number, option)| format!("\n{}. {}", number + 1, cut(&option.label, MAX_LABEL)))
+            // Whole: options listed in words may differ only at their ends,
+            // and one whose labels do not all fit goes as a direct message.
+            .map(|(number, option)| format!("\n{}. {}", number + 1, option.label))
             .collect()
     } else {
         Vec::new()
@@ -532,6 +534,35 @@ mod tests {
         assert!(text.starts_with("(2 of 2) Deploy: www"));
         assert!(text.contains("\n11. option 11"), "{text}");
         assert!(text.ends_with("Asked by @a on mac."));
+    }
+
+    #[test]
+    fn options_listed_in_words_keep_their_whole_labels() {
+        // 11 options that differ only after their 210th character.
+        let mut long = question(&[], false, false);
+        long.options = (1..=11)
+            .map(|n| Choice {
+                label: format!("{} end {n}", "l".repeat(210)),
+                description: String::new(),
+            })
+            .collect();
+        assert!(fits(&long, 0, 1, "@a"));
+        let body = ask_body(&long, (0, 1), "@a", &source(), "k", 29);
+        let text = body["question"].as_str().unwrap();
+        for n in 1..=11 {
+            assert!(
+                text.contains(&format!(" end {n}\n")) || text.contains(&format!(" end {n}\n\n")),
+                "{n}"
+            );
+        }
+        // Whole labels that cannot all fit go as a direct message.
+        long.options = (1..=11)
+            .map(|n| Choice {
+                label: format!("{} end {n}", "l".repeat(400)),
+                description: String::new(),
+            })
+            .collect();
+        assert!(!fits(&long, 0, 1, "@a"));
     }
 
     #[test]

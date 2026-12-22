@@ -37,12 +37,16 @@ fn filed(answer: &Result<Value, CloudError>) -> Filed {
 
 /// Whether a filing that failed may still have filed its item: its answer
 /// was lost on the way back (unreachable, or the server failed after
-/// taking it), not refused.
+/// taking it), or came back as a success without a readable id; not
+/// refused.
 fn maybe_filed(answer: &Result<Value, CloudError>) -> bool {
-    matches!(
-        answer,
-        Err(CloudError::Unreachable) | Err(CloudError::Status { status: 500.., .. })
-    )
+    match answer {
+        Ok(answer) => owner_inbox::request_id(answer).is_none(),
+        Err(error) => matches!(
+            error,
+            CloudError::Unreachable | CloudError::Status { status: 500.., .. }
+        ),
+    }
 }
 
 /// The ids of the items that were filed.
@@ -212,21 +216,22 @@ async fn file_items(
     let mut outcomes: Vec<Option<Filed>> = vec![None; total];
     let mut lost: Vec<usize> = Vec::new();
     let mut abandoned = false;
-    // Abandons: cancels `ids` and refiles the lost ones to cancel theirs.
+    // Abandons, apart from the filings still answering: cancels `ids` at
+    // once, then refiles each lost one and cancels its item as its id comes
+    // back, so a slow refile never keeps a known item answerable.
     let let_go = |ids: Vec<String>, refile: Vec<usize>| {
         let (cloud, path, agent_id, token) =
             (cloud.clone(), path.clone(), agent_id.clone(), token.clone());
         let bodies: Vec<Value> = refile.iter().map(|&index| bodies[index].clone()).collect();
-        async move {
-            let mut ids = ids;
+        tokio::spawn(async move {
+            cancel(cloud.as_ref(), &path, (&agent_id, &token), &ids).await;
             for body in bodies {
                 let answer = cloud.request("POST", path.clone(), Some(body)).await;
                 if let Filed::Item(id) = filed(&answer) {
-                    ids.push(id);
+                    cancel(cloud.as_ref(), &path, (&agent_id, &token), &[id]).await;
                 }
             }
-            cancel(cloud.as_ref(), &path, (&agent_id, &token), &ids).await;
-        }
+        })
     };
     loop {
         tokio::select! {
@@ -239,7 +244,7 @@ async fn file_items(
                         Filed::Not(_) if maybe_filed(&answer) => (Vec::new(), vec![index]),
                         Filed::Not(_) => (Vec::new(), Vec::new()),
                     };
-                    let_go(ids, refile).await;
+                    let_go(ids, refile);
                 } else if maybe_filed(&answer) {
                     lost.push(index);
                 }
@@ -250,7 +255,7 @@ async fn file_items(
             () = sent.closed(), if !abandoned => {
                 abandoned = true;
                 let ids = filed_ids(&outcomes.iter().flatten().cloned().collect::<Vec<_>>());
-                let_go(ids, std::mem::take(&mut lost)).await;
+                let_go(ids, std::mem::take(&mut lost));
             }
         }
     }
@@ -260,11 +265,11 @@ async fn file_items(
     let outcomes: Vec<Filed> = outcomes.into_iter().flatten().collect();
     let ids = filed_ids(&outcomes);
     if sent.send(outcomes).is_err() {
-        let_go(ids, lost).await;
+        let_go(ids, lost);
         return;
     }
     if (&mut kept).await.is_err() {
-        let_go(ids, lost).await;
+        let_go(ids, lost);
     }
 }
 
@@ -765,6 +770,11 @@ mod tests {
             code: None,
         });
         assert!(maybe_filed(&failed));
+        // A success without a readable id may have filed its item too.
+        assert!(maybe_filed(&Ok(json!({"data": {"status": "pending"}}))));
+        assert!(!maybe_filed(&Ok(
+            json!({"data": {"request_id": "huq_12345678"}})
+        )));
     }
 
     #[test]

@@ -4266,3 +4266,45 @@ async fn a_closed_item_tells_the_session_before_the_rest_are_cancelled() {
     until("the session told", || !injector.typed().is_empty()).await;
     assert_eq!(injector.typed(), vec![text::expired_line(&reference)]);
 }
+
+/// When a lost item is refiled to learn its id, the items already known are
+/// cancelled first: a slow refile never leaves them answerable beside the
+/// direct message.
+#[tokio::test]
+async fn known_items_are_cancelled_before_a_lost_one_is_refiled() {
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(ACCEPT));
+    let (base, _hits) = relaycast_with(mode, &[("owner", "agent-owner")]);
+    let asker = registration(
+        "asker-lost-slow",
+        Target::new(SessionKind::ClaudeTerminal, "sess-lost-slow"),
+        &base,
+    );
+    // The first item's filing is slow and its answer lost; so is its refile.
+    let cloud = Arc::new(InboxCloud {
+        relaycast: base.clone(),
+        lose: 1.into(),
+        slow: Some(("-0".into(), Duration::from_millis(250))),
+        ..InboxCloud::default()
+    });
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let input = two_questions();
+    let escalation = core.escalate_question(&asker, asked_two(&input)).await;
+    assert!(
+        matches!(&escalation, Escalation::Sent { inbox, .. } if inbox == "owner"),
+        "{escalation:?}"
+    );
+    until("the known item cancelled", || {
+        !cancelled_ids(&cloud).is_empty()
+    })
+    .await;
+    assert_eq!(
+        cancelled_ids(&cloud),
+        ["huq_item0002".to_string()].into_iter().collect(),
+        "the known item goes first, while the lost one is still refiling"
+    );
+    until("the refiled item cancelled too", || {
+        cancelled_ids(&cloud).len() == 2
+    })
+    .await;
+}
