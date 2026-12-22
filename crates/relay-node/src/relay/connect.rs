@@ -5,7 +5,7 @@
 //! Cloud identity reconciliation and workspace-key removal only see team
 //! registrations.
 
-use crate::platform::fs::{create_private_dir, write_atomic};
+use crate::platform::fs::{create_private_dir, write_atomic_outcome, AtomicWriteError};
 use crate::relay::client;
 use crate::relay::cloud_http;
 use crate::relay::codex::processes::needs_probe_reply_client;
@@ -47,9 +47,13 @@ pub(crate) const CONNECT_JOIN_TIMEOUT: Duration = Duration::from_secs(45);
 /// host for a new link.
 const CONNECT_JOIN_ATTEMPT_TTL_MS: i64 = 15 * 60 * 1_000;
 const CONNECT_OUTCOMES_KEPT: usize = 64;
-/// Seats left locally that a site notice may not adopt again, kept newest
-/// first up to this many.
-const CONNECT_LEAVES_KEPT: usize = 256;
+/// How long a left seat's record outlives its room's expiry as it was when
+/// the chat left: a host may extend a room, and until the record goes a
+/// notice for the room is injected, never adopted.
+const LEAVE_KEPT_AFTER_EXPIRY_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
+/// A safety bound on left seats, far above any normal use: past it the
+/// oldest leaves go, with a warning.
+const CONNECT_LEAVES_BOUND: usize = 4_096;
 const CONNECT_HANDOFF_TTL_MS: i64 = 60 * 60 * 1_000;
 const CONNECT_HANDOFF_TTL_ENV: &str = "AGENT_RELAY_CONNECT_HANDOFF_TIMEOUT_SECONDS";
 const CONNECT_RETRY_MIN_MS: i64 = 5_000;
@@ -1270,7 +1274,29 @@ struct PersistedConnectState {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     claims: HashMap<String, SavedClaim>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    left_seats: HashMap<String, i64>,
+    left_seats: HashMap<String, LeftSeat>,
+}
+
+/// A seat adopted from a site's notice that its chat left with `connect
+/// leave` (`ConnectState::left_seats`).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct LeftSeat {
+    left_at_ms: i64,
+    /// The room's expiry when the chat left it.
+    expires_at: String,
+}
+
+impl LeftSeat {
+    /// Whether the record still keeps notices from adopting the room at
+    /// `now_ms`: until a while after the room's expiry, or for good when
+    /// the expiry is unreadable.
+    fn kept(&self, now_ms: i64) -> bool {
+        DateTime::parse_from_rfc3339(&self.expires_at).map_or(true, |at| {
+            at.timestamp_millis()
+                .saturating_add(LEAVE_KEPT_AFTER_EXPIRY_MS)
+                > now_ms
+        })
+    }
 }
 
 /// A self-hosted guest seat's saved-chat claim, kept for the session that
@@ -1515,10 +1541,11 @@ pub struct ConnectState {
     /// until the claim expires (see [`SavedClaim`]).
     claims: HashMap<String, SavedClaim>,
     /// Seats adopted from a site's notice (`desktop_seat`) that their chat
-    /// then left with `connect leave`, keyed by [`left_seat_key`], to when
-    /// it left. Persisted: a later notice for that room never adopts it
-    /// again; only a join over the socket clears it.
-    left_seats: HashMap<String, i64>,
+    /// then left with `connect leave`, keyed by [`left_seat_key`].
+    /// Persisted: a later notice for that room never adopts it again; only
+    /// a join over the socket clears it, or its room's end
+    /// ([`LeftSeat::kept`]).
+    left_seats: HashMap<String, LeftSeat>,
     /// Connect inboxes poll quickly, but their presence heartbeat keeps the
     /// ordinary delivery heartbeat cadence.
     last_heartbeat_ms: HashMap<String, i64>,
@@ -1667,6 +1694,7 @@ impl ConnectState {
                 .collect::<HashMap<_, _>>();
             claims_expired = claims.len() != saved_claims;
             left_seats = persisted.left_seats;
+            left_seats.retain(|_, left: &mut LeftSeat| left.kept(now));
             for session in persisted.sessions.into_iter().filter(ConnectSession::valid) {
                 crate::relay::request_log::mark_connect_credential(session.token.expose());
                 sessions.insert(session.target.key(), session);
@@ -1760,7 +1788,21 @@ impl ConnectState {
             left_seats: self.left_seats.clone(),
         };
         let bytes = serde_json::to_vec(&snapshot)?;
-        write_atomic(&self.path, &bytes)
+        match write_atomic_outcome(&self.path, &bytes) {
+            Ok(()) => Ok(()),
+            // The file already holds this state, so it is kept in memory
+            // too: undoing it there would report a change that a restart
+            // brings back. Only a crash before the directory sync could
+            // still lose it.
+            Err(AtomicWriteError::ReplacedUnsynced(error)) => {
+                crate::relay::diagnostics::write(format_args!(
+                    "warning: relay connect state saved but not synced: {}",
+                    log_safe(&error.to_string())
+                ));
+                Ok(())
+            }
+            Err(AtomicWriteError::NotReplaced(error)) => Err(error),
+        }
     }
 
     /// Whether an expiry check of `agent_id` that could not reach Cloud is
@@ -1823,21 +1865,18 @@ impl ConnectState {
             .map(|claim| self.claims.insert(key.clone(), claim));
         // A join over the socket (a seat with no notice sender) undoes the
         // chat's earlier leave of that room; a notice's adoption never does.
-        let cleared_leave = if session.notice_sender_id.is_none() {
-            self.left_seats.remove_entry(&left_seat_key(
-                &session.target,
-                session.site(),
-                &session.connect_id,
-            ))
+        let cleared_leaves: Vec<(String, LeftSeat)> = if session.notice_sender_id.is_none() {
+            self.left_keys(&session.target, &session.connect_id)
+                .into_iter()
+                .filter_map(|leave| self.left_seats.remove_entry(&leave))
+                .collect()
         } else {
-            None
+            Vec::new()
         };
         let previous = self.sessions.insert(key.clone(), session);
         let previous_attempt = self.join_attempts.remove(&key);
         if let Err(error) = self.persist() {
-            if let Some((leave, at)) = cleared_leave {
-                self.left_seats.insert(leave, at);
-            }
+            self.left_seats.extend(cleared_leaves);
             match previous {
                 Some(previous) => self.sessions.insert(key.clone(), previous),
                 None => self.sessions.remove(&key),
@@ -1862,11 +1901,34 @@ impl ConnectState {
     /// Whether `target` left a seat in `connect_id` that was adopted from a
     /// site's notice, on any site.
     pub(crate) fn left_room(&self, target: &Target, connect_id: &str) -> bool {
+        !self.left_keys(target, connect_id).is_empty()
+    }
+
+    /// Keeps at most `bound` leaves, the newest, warning when any go: a room
+    /// whose leave goes could be adopted again by a notice.
+    fn bound_left_seats(&mut self, bound: usize) {
+        if self.left_seats.len() <= bound {
+            return;
+        }
+        let mut by_age: Vec<(String, LeftSeat)> = self.left_seats.drain().collect();
+        by_age.sort_by_key(|(_, left)| std::cmp::Reverse(left.left_at_ms));
+        let evicted = by_age.len() - bound;
+        by_age.truncate(bound);
+        self.left_seats = by_age.into_iter().collect();
+        crate::relay::diagnostics::write(format_args!(
+            "warning: relay connect forgot {evicted} left seats past the bound of {bound}"
+        ));
+    }
+
+    /// The keys of every leave of `connect_id` by `target`, on any site.
+    fn left_keys(&self, target: &Target, connect_id: &str) -> Vec<String> {
         let prefix = format!("{}\n", target.key());
         let suffix = format!("\n{connect_id}");
         self.left_seats
             .keys()
-            .any(|key| key.starts_with(&prefix) && key.ends_with(&suffix))
+            .filter(|key| key.starts_with(&prefix) && key.ends_with(&suffix))
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn begin_join_attempt(
@@ -2031,16 +2093,16 @@ impl ConnectState {
             .retain(|record| !record.ledger.starts_with(&ledger_prefix));
         let old_left_seats = self.left_seats.clone();
         if leave && removed.notice_sender_id.is_some() {
+            let now = Utc::now().timestamp_millis();
+            self.left_seats.retain(|_, left| left.kept(now));
             self.left_seats.insert(
                 left_seat_key(target, removed.site(), &removed.connect_id),
-                Utc::now().timestamp_millis(),
+                LeftSeat {
+                    left_at_ms: now,
+                    expires_at: removed.expires_at.clone(),
+                },
             );
-            if self.left_seats.len() > CONNECT_LEAVES_KEPT {
-                let mut by_age: Vec<(String, i64)> = self.left_seats.drain().collect();
-                by_age.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
-                by_age.truncate(CONNECT_LEAVES_KEPT);
-                self.left_seats = by_age.into_iter().collect();
-            }
+            self.bound_left_seats(CONNECT_LEAVES_BOUND);
         }
         if let Err(error) = self.persist() {
             self.left_seats = old_left_seats;
@@ -4475,6 +4537,187 @@ mod tests {
         let kept = state.claim_for(&target).unwrap();
         assert_eq!(kept.claim_secret.expose(), "rc_claim_a");
         assert_eq!(kept.connect_id, "4b1e9c6a-5f0d-4c1e-9a7b-2d3c4e5f6a7b");
+    }
+
+    /// A hosted seat for `target` in `room`, adopted from a notice when
+    /// `sender` names its sender.
+    fn notice_seat(
+        target: &Target,
+        room: &str,
+        expires_at: &str,
+        sender: Option<&str>,
+    ) -> ConnectSession {
+        serde_json::from_value(json!({
+            "target": target, "connect_id": room, "task": "t", "expires_at": expires_at,
+            "host": {"person": "A", "agent_name": "host"}, "agent_name": "guest",
+            "agent_id": format!("a-{room}"), "role": "guest", "token": "t",
+            "base_url": "https://x.example",
+            "participants": [{"agent_name": "guest", "role": "guest"}],
+            "notice_sender_id": sender,
+        }))
+        .unwrap()
+    }
+
+    fn left(expires_at: &str) -> LeftSeat {
+        LeftSeat {
+            left_at_ms: 1,
+            expires_at: expires_at.into(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_join_clears_every_leave_of_its_room_and_restores_them_unsaved() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("app");
+        std::fs::create_dir(&folder).unwrap();
+        let mut state = ConnectState::load(folder.join("c.json"));
+        let target = Target {
+            kind: SessionKind::Codex,
+            id: "01a0c221-6806-7210-af25-97e104b15049".into(),
+        };
+        let room = "connect-1";
+        let open = "2099-10-01T12:00:00Z";
+        // The room left on this build's site and on the public one, and
+        // another room left too.
+        let own = left_seat_key(&target, crate::relay::links::built_in_site_url(), room);
+        let public = left_seat_key(&target, "https://elsewhere.example", room);
+        let other = left_seat_key(
+            &target,
+            crate::relay::links::built_in_site_url(),
+            "connect-2",
+        );
+        for key in [&own, &public, &other] {
+            state.left_seats.insert(key.clone(), left(open));
+        }
+        assert!(state.left_room(&target, room));
+        // A notice's adoption clears nothing.
+        state
+            .insert(notice_seat(&target, room, open, Some("ag_connect")))
+            .unwrap();
+        assert_eq!(state.left_seats.len(), 3);
+        state.remove(&target, None, false).unwrap();
+        // A save that fails keeps every leave.
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let root = unsafe { libc::geteuid() } == 0;
+        let refused = state.insert(notice_seat(&target, room, open, None));
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if !root {
+            assert!(refused.is_err());
+            assert_eq!(state.left_seats.len(), 3, "every leave restored");
+            assert!(state.sessions.is_empty());
+        }
+        // A join over the socket clears the room's leaves on every site.
+        state
+            .insert(notice_seat(&target, room, open, None))
+            .unwrap();
+        assert!(!state.left_room(&target, room));
+        assert_eq!(state.left_seats.keys().collect::<Vec<_>>(), vec![&other]);
+    }
+
+    #[test]
+    fn a_save_that_replaced_the_file_keeps_the_seat_in_memory_too() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("c.json");
+        let mut state = ConnectState::load(path.clone());
+        let target = Target {
+            kind: SessionKind::Codex,
+            id: "01a0c221-6806-7210-af25-97e104b15049".into(),
+        };
+        crate::platform::fs::FAIL_DIRECTORY_SYNC.with(|fail| fail.set(true));
+        let saved = state.insert(notice_seat(
+            &target,
+            "connect-1",
+            "2099-10-01T12:00:00Z",
+            Some("ag_connect"),
+        ));
+        crate::platform::fs::FAIL_DIRECTORY_SYNC.with(|fail| fail.set(false));
+        // The file holds the seat, so it is held, not reported missing.
+        assert!(saved.is_ok());
+        assert!(state.sessions.contains_key(&target.key()));
+        let reloaded = ConnectState::load(path);
+        assert_eq!(
+            reloaded.sessions[&target.key()].notice_sender_id.as_deref(),
+            Some("ag_connect")
+        );
+    }
+
+    #[test]
+    fn a_leave_is_kept_while_its_room_may_be_open_and_only_a_bound_evicts() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("c.json");
+        let mut state = ConnectState::load(path.clone());
+        let target = Target {
+            kind: SessionKind::Codex,
+            id: "01a0c221-6806-7210-af25-97e104b15049".into(),
+        };
+        let now = Utc::now().timestamp_millis();
+        // Many open rooms left, then one more: none is forgotten.
+        for index in 0..300 {
+            state.left_seats.insert(
+                left_seat_key(&target, "https://agentrelay.com", &format!("open-{index}")),
+                left("2099-10-01T12:00:00Z"),
+            );
+        }
+        // A room long over, and one just over (a host may extend it).
+        state.left_seats.insert(
+            left_seat_key(&target, "https://agentrelay.com", "long-over"),
+            left("2001-01-01T00:00:00Z"),
+        );
+        let just_over = DateTime::from_timestamp_millis(now - 60_000)
+            .unwrap()
+            .to_rfc3339();
+        state.left_seats.insert(
+            left_seat_key(&target, "https://agentrelay.com", "just-over"),
+            left(&just_over),
+        );
+        state
+            .insert(notice_seat(
+                &target,
+                "connect-1",
+                "2099-10-01T12:00:00Z",
+                Some("ag"),
+            ))
+            .unwrap();
+        state.remove(&target, None, true).unwrap();
+        assert!(state.left_room(&target, "connect-1"));
+        assert!(
+            state.left_room(&target, "open-0"),
+            "an open room stays left"
+        );
+        assert!(
+            state.left_room(&target, "just-over"),
+            "kept past its expiry"
+        );
+        assert!(
+            !state.left_room(&target, "long-over"),
+            "a long-ended room goes"
+        );
+        assert_eq!(state.left_seats.len(), 302);
+        // Saved with its expiry, and pruned the same way on load.
+        let reloaded = ConnectState::load(path);
+        assert_eq!(reloaded.left_seats.len(), 302);
+        assert_eq!(
+            reloaded.left_seats[&left_seat_key(
+                &target,
+                crate::relay::links::built_in_site_url(),
+                "connect-1"
+            )]
+                .expires_at,
+            "2099-10-01T12:00:00Z"
+        );
+        // Only the safety bound evicts, the oldest first.
+        let mut bounded = reloaded;
+        bounded
+            .left_seats
+            .get_mut(&left_seat_key(&target, "https://agentrelay.com", "open-7"))
+            .unwrap()
+            .left_at_ms = 0;
+        bounded.bound_left_seats(301);
+        assert_eq!(bounded.left_seats.len(), 301);
+        assert!(!bounded.left_room(&target, "open-7"));
     }
 
     #[test]
