@@ -1,7 +1,7 @@
 use super::*;
 use crate::relay::process::{FakeProcess, FakeProcesses, OpenedFile, ProcessTable};
 use rusqlite::Connection;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::path::PathBuf;
 
 const SID_A: &str = "7f657d11-b145-477f-a76b-28408ec8cbb1";
@@ -494,6 +494,226 @@ fn long_sibling_turn_does_not_hide_its_command_witness() {
         child,
     )
     .is_none());
+}
+
+/// A desktop runtime whose tool process 102 is `arguments` in a terminal,
+/// started `STARTED` seconds into the day the transcript rows are dated.
+const STARTED: u32 = 100;
+
+fn at(second: u32) -> String {
+    format!("2026-12-22T00:{:02}:{:02}Z", second / 60, second % 60)
+}
+
+fn runtime_running(
+    home: &Path,
+    held: &[&str],
+    arguments: &[&str],
+) -> (AntigravityConfig, FakeProcesses) {
+    let (config, mut table, ls_pid) = setup_fake_antigravity(home, held);
+    table.clock = Some(crate::relay::process::StartClock::Micros);
+    let day = chrono::DateTime::parse_from_rfc3339(&at(0)).unwrap();
+    table.insert(
+        102,
+        FakeProcess {
+            parent: ls_pid,
+            uid: 501,
+            start: (day.timestamp() as u64 + u64::from(STARTED)) * 1_000_000 + 400_000,
+            executable: Some(PathBuf::from("/usr/local/bin/tool")),
+            arguments: arguments.iter().map(|word| word.to_string()).collect(),
+            has_terminal: true,
+            ..Default::default()
+        },
+    );
+    (config, table)
+}
+
+fn write_rows(config: &AntigravityConfig, sid: &str, rows: &[Value]) {
+    let logs = config.brain().join(sid).join(".system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    std::fs::write(logs.join("transcript_full.jsonl"), text).unwrap();
+}
+
+fn prompt(second: u32) -> Value {
+    json!({"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":at(second)})
+}
+
+/// The model response at `step`, begun at `second`, that runs `commands`.
+fn response(step: i64, second: u32, commands: &[&str]) -> Value {
+    let calls: Vec<Value> = commands
+        .iter()
+        .map(|command| json!({"name":"run_command","args":{"CommandLine":command}}))
+        .collect();
+    json!({"step_index":step,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE",
+        "created_at":at(second),"tool_calls":calls})
+}
+
+fn result(step: i64, second: u32, status: &str, outcome: &str) -> Value {
+    json!({"step_index":step,"source":"MODEL","type":"GENERIC","status":status,"created_at":at(second),
+        "content":format!("Created At: {0}\nCompleted At: {0}\n{outcome}\n", at(second))})
+}
+
+fn named(config: &AntigravityConfig, table: &FakeProcesses) -> Option<String> {
+    caller::identify_on(
+        proof::Platform::MacOs,
+        config,
+        table,
+        501,
+        102,
+        table.process(101).unwrap(),
+        table.process(102),
+    )
+}
+
+const WHOAMI: &[&str] = &["agent-relay-probe", "whoami", "--json"];
+
+#[test]
+fn a_command_that_replaced_its_shell_names_the_chat_that_started_it() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, table) = runtime_running(home.path(), &[SID_A, SID_B], WHOAMI);
+    for command in [
+        "agent-relay-probe whoami --json",
+        "sleep 60; agent-relay-probe whoami --json 2>&1",
+    ] {
+        write_rows(&config, SID_A, &[prompt(90), response(1, 95, &[command])]);
+        // The sibling's own command went to the background before this one
+        // started and still runs, and another has exited.
+        write_rows(
+            &config,
+            SID_B,
+            &[
+                prompt(50),
+                response(1, 60, &["sleep 600"]),
+                result(2, 62, "RUNNING", "Tool is running as a background task"),
+                response(3, 97, &["agent-relay-probe whoami --json"]),
+                result(4, 98, "DONE", "Command exited with code 0."),
+            ],
+        );
+        assert_eq!(named(&config, &table).as_deref(), Some(SID_A), "{command}");
+    }
+}
+
+#[test]
+fn a_replaced_shell_is_nobodys_when_another_chat_may_have_started_it() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, table) = runtime_running(home.path(), &[SID_A, SID_B], WHOAMI);
+    let command = "agent-relay-probe whoami --json";
+    write_rows(&config, SID_A, &[prompt(90), response(1, 95, &[command])]);
+
+    // The sibling ran `exec agent-relay-probe whoami --json` to pass as this
+    // chat. Whatever it recorded, it had a command to start then.
+    for sibling in ["exec $0", "ls", command] {
+        write_rows(&config, SID_B, &[prompt(90), response(1, 96, &[sibling])]);
+        assert_eq!(named(&config, &table), None, "{sibling}");
+    }
+    // Only the sibling had one: its process is not this chat's either.
+    write_rows(
+        &config,
+        SID_A,
+        &[
+            prompt(10),
+            response(1, 20, &[command]),
+            result(2, 21, "DONE", "Command exited with code 0."),
+            response(3, 30, &[]),
+        ],
+    );
+    write_rows(&config, SID_B, &[prompt(90), response(1, 96, &["exec $0"])]);
+    assert_eq!(named(&config, &table), None);
+}
+
+#[test]
+fn a_replaced_shell_counts_chats_whose_database_is_closed() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, table) = runtime_running(home.path(), &[SID_A], WHOAMI);
+    let command = "agent-relay-probe whoami --json";
+    write_rows(&config, SID_A, &[prompt(90), response(1, 95, &[command])]);
+    assert_eq!(named(&config, &table).as_deref(), Some(SID_A));
+
+    write_rows(&config, SID_B, &[prompt(90), response(1, 95, &["exec $0"])]);
+    assert_eq!(named(&config, &table), None);
+
+    // The only chat that can have started it is not one the runtime holds.
+    write_rows(&config, SID_A, &[prompt(90), response(1, 95, &[])]);
+    write_rows(&config, SID_B, &[prompt(90), response(1, 95, &[command])]);
+    assert_eq!(named(&config, &table), None);
+
+    // A sibling whose transcript cannot be read may have.
+    write_rows(&config, SID_A, &[prompt(90), response(1, 95, &[command])]);
+    write_rows(
+        &config,
+        SID_B,
+        &[json!("not a row"), json!({"type":"PLANNER_RESPONSE"})],
+    );
+    assert_eq!(named(&config, &table), None);
+}
+
+#[test]
+fn a_replaced_shell_needs_a_terminal_and_times() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, mut table) = runtime_running(home.path(), &[SID_A], WHOAMI);
+    let command = "agent-relay-probe whoami --json";
+    write_rows(&config, SID_A, &[prompt(90), response(1, 95, &[command])]);
+    assert_eq!(named(&config, &table).as_deref(), Some(SID_A));
+
+    // A hook or MCP server the runtime started has no terminal.
+    let tool = table.process_record(102).unwrap();
+    let mut hook = tool.clone();
+    hook.has_terminal = false;
+    table.insert(102, hook);
+    assert_eq!(named(&config, &table), None);
+    table.insert(102, tool);
+
+    let mut undated = response(1, 95, &[command]);
+    undated.as_object_mut().unwrap().remove("created_at");
+    write_rows(&config, SID_A, &[prompt(90), undated]);
+    assert_eq!(named(&config, &table), None);
+
+    write_rows(&config, SID_A, &[prompt(90), response(1, 110, &[command])]);
+    assert_eq!(named(&config, &table), None, "recorded after it started");
+
+    write_rows(&config, SID_A, &[prompt(90), response(1, 95, &[command])]);
+    table.clock = None;
+    if !cfg!(target_os = "linux") {
+        assert_eq!(named(&config, &table), None, "no start time");
+    }
+}
+
+#[test]
+fn a_shell_showing_another_chats_command_must_have_started_with_it() {
+    let home = tempfile::tempdir().unwrap();
+    let command = "agent-relay-probe whoami --json; echo done";
+    let (config, table) =
+        runtime_running(home.path(), &[SID_A, SID_B], &["/bin/zsh", "-c", command]);
+    // A hook rewrote the sibling's command, or its shell replaced itself, to
+    // show what this chat recorded a minute earlier.
+    write_rows(&config, SID_B, &[prompt(90), response(1, 96, &["ls"])]);
+    write_rows(
+        &config,
+        SID_A,
+        &[
+            prompt(10),
+            response(1, 20, &[command]),
+            result(2, 21, "DONE", "Command exited with code 0."),
+            response(3, 30, &["sleep 600"]),
+        ],
+    );
+    assert_eq!(named(&config, &table), None);
+
+    // Two chats that ran the same command at different times are told apart,
+    // and a new message does not take a running command from its chat.
+    write_rows(
+        &config,
+        SID_B,
+        &[
+            prompt(90),
+            response(1, 96, &[command]),
+            result(2, 99, "RUNNING", "Tool is running as a background task"),
+            response(3, 106, &[]),
+            prompt(105),
+            response(5, 120, &[]),
+        ],
+    );
+    assert_eq!(named(&config, &table).as_deref(), Some(SID_B));
 }
 
 #[test]

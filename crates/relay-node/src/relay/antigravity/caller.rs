@@ -8,12 +8,23 @@
 //! `ANTIGRAVITY_CONVERSATION_ID` and Apple-signed `/usr/bin/curl` / `/bin/zsh`
 //! work on macOS without needing readable process environments.
 //!
+//! A shell that ends in a simple command may replace itself with it (`exec`),
+//! which takes the shell's command line away. The arguments that remain prove
+//! nothing alone: any chat's shell can `exec` a program with the arguments
+//! another chat recorded. What `exec` cannot change is when the kernel started
+//! the process. Antigravity dates each model response, and starts a response's
+//! commands before the next one, so the process belongs to a chat that had a
+//! command to start at that moment. A caller is named only when exactly one
+//! chat did, and that command ends in the program now running: the chat that
+//! really started it always counts, so it can hide behind no other.
+//!
 //! On Windows the tool command runs inside the shell that would be its
 //! witness and can rewrite what that shell shows: under `cmd` it can `set` the
 //! `_AGY_CMD` variable its command came in, and under PowerShell it can rewrite
 //! its own command line in memory. So on Windows a caller is identified only
 //! while `language_server` holds a single conversation.
 use super::{proof, AntigravityConfig, Host};
+use crate::relay::claude::clear::start_epoch_ms;
 use crate::relay::process::{ProcessInfo, ProcessTable};
 use crate::relay::store::is_uuid;
 use serde_json::Value;
@@ -24,6 +35,9 @@ const TAIL_BYTES: u64 = 256 * 1024;
 const SCAN_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_TRANSCRIPT_ROW_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CALLER_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+/// How far a process's start may lie outside the times its transcript gives.
+/// Both those and Linux's boot time are in whole seconds.
+const LAUNCH_SLACK_MS: i64 = 2_000;
 
 /// Identify which held Antigravity conversation started the tool process `pid`
 /// under the trusted `language_server` `host` (with `direct_child` being the
@@ -68,27 +82,119 @@ pub(super) fn identify_on(
         return None;
     }
     let child = direct_child?;
-    let command = shell_command(table, child.pid)?;
-    let mut matches = Vec::new();
-    let mut uncertain = false;
-    let mut scan_budget = MAX_CALLER_SCAN_BYTES;
-    for sid in &held {
-        match active_turn_command_matches(config, kind, sid, &command, &mut scan_budget) {
-            Some(true) => matches.push(sid.clone()),
-            Some(false) => {}
-            None => uncertain = true,
+    let started = start_epoch_ms(table.start_clock(), &child);
+    let chosen = match shell_command(table, child.pid) {
+        Some(script) => chat_of_shell(config, kind, &held, &script, started)?,
+        None => {
+            let open = proof::held(config, table, host.pid, uid);
+            let sid = chat_of_replaced_shell(config, table, kind, open, child.pid, started?)?;
+            held.contains(&sid).then_some(sid)?
         }
-    }
-    if uncertain || matches.len() != 1 {
-        return None;
-    }
-    let chosen = matches.into_iter().next()?;
+    };
     let still_same = table.process(host.pid) == Some(host)
         && table.process(child.pid) == Some(child)
         && proof::attributable(config, table, host.pid, uid)
             .iter()
             .any(|sid| sid == &chosen);
     still_same.then_some(chosen)
+}
+
+/// The one chat of `held` that recorded exactly `script`, the command line of
+/// a shell the runtime started at `started`, when that is known.
+fn chat_of_shell(
+    config: &AntigravityConfig,
+    host: Host,
+    held: &[String],
+    script: &str,
+    started: Option<i64>,
+) -> Option<String> {
+    let mut matches = Vec::new();
+    let mut uncertain = false;
+    let mut scan_budget = MAX_CALLER_SCAN_BYTES;
+    for sid in held {
+        let running = Running::Shell(script);
+        match launches(config, host, sid, &running, started, &mut scan_budget) {
+            Some(found) if found.matched => matches.push(sid.clone()),
+            Some(_) => {}
+            None => uncertain = true,
+        }
+    }
+    if uncertain || matches.len() != 1 {
+        return None;
+    }
+    matches.pop()
+}
+
+/// The one chat that can have started `pid`, a tool process whose shell
+/// replaced itself with its last command. `None` when several chats, or a
+/// chat whose transcript cannot be read, may have started it.
+fn chat_of_replaced_shell(
+    config: &AntigravityConfig,
+    table: &dyn ProcessTable,
+    host: Host,
+    open: Vec<String>,
+    pid: i32,
+    started: i64,
+) -> Option<String> {
+    // `run_command` gives its shell a terminal. Hooks and MCP servers, which
+    // the runtime also starts itself and no transcript records, have pipes.
+    if !table.has_terminal(pid) {
+        return None;
+    }
+    let arguments = table.arguments(pid);
+    if arguments.is_empty() {
+        return None;
+    }
+    let running = Running::Program(&arguments);
+    let mut scan_budget = MAX_CALLER_SCAN_BYTES;
+    let mut only: Option<(String, bool)> = None;
+    for sid in chats_since(config, host, open, started)? {
+        let found = launches(
+            config,
+            host,
+            &sid,
+            &running,
+            Some(started),
+            &mut scan_budget,
+        )?;
+        if found.possible && only.replace((sid, found.matched)).is_some() {
+            return None;
+        }
+    }
+    only.filter(|(_, matched)| *matched).map(|(sid, _)| sid)
+}
+
+/// Every chat that may have started a process at `started`: those `open` in
+/// the runtime, and any whose transcript was written since, as a chat's
+/// database can be closed for a moment while its command runs.
+fn chats_since(
+    config: &AntigravityConfig,
+    host: Host,
+    open: Vec<String>,
+    started: i64,
+) -> Option<Vec<String>> {
+    let mut chats = open;
+    for entry in std::fs::read_dir(config.brain_of(host)).ok()? {
+        let name = entry.ok()?.file_name();
+        let Some(sid) = name.to_str().filter(|name| is_uuid(name)) else {
+            continue;
+        };
+        let written = match transcript_file(config, host, sid) {
+            TranscriptFile::Absent => continue,
+            TranscriptFile::Unreadable => return None,
+            TranscriptFile::Readable(path) => std::fs::metadata(path).ok()?.modified().ok()?,
+        };
+        let written = written
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|age| i64::try_from(age.as_millis()).ok())?;
+        if written >= started.saturating_sub(LAUNCH_SLACK_MS) {
+            chats.push(sid.to_owned());
+        }
+    }
+    chats.sort();
+    chats.dedup();
+    Some(chats)
 }
 
 fn shell_command(table: &dyn ProcessTable, pid: i32) -> Option<String> {
@@ -146,20 +252,188 @@ pub(super) fn transcript_path(config: &AntigravityConfig, sid: &str) -> Option<P
     }
 }
 
-/// Scan backward through the last explicit user turn without a fixed tail window. A
-/// sibling may produce much more than 256 KiB of tool output before the next call; a
-/// missing turn boundary in a short tail is not evidence that its command did
-/// not match. Keep only one bounded row in memory and a shared byte budget
-/// across all candidate chats. An incomplete scan is unknown, never a miss.
-fn active_turn_command_matches(
+/// What runs in a tool process the runtime started.
+enum Running<'a> {
+    /// A shell, with the script it was given.
+    Shell(&'a str),
+    /// The program a shell replaced itself with, by its arguments.
+    Program(&'a [String]),
+}
+
+impl Running<'_> {
+    fn came_from(&self, recorded: &str) -> bool {
+        match self {
+            Running::Shell(script) => recorded == *script,
+            Running::Program(arguments) => {
+                last_command(recorded).is_some_and(|words| words == *arguments)
+            }
+        }
+    }
+}
+
+/// The words of the last simple command in `script`, without its variable
+/// assignments and redirections: the arguments a shell that replaces itself
+/// with that command gives it. Expansions are left as written, so a command
+/// that has any equals no process's arguments.
+fn last_command(script: &str) -> Option<Vec<String>> {
+    let mut start = 0;
+    let (mut single, mut double, mut escaped) = (false, false, false);
+    let mut previous = ' ';
+    let script = script.trim_end_matches(|c: char| c.is_whitespace() || c == ';');
+    for (at, ch) in script.char_indices() {
+        if escaped {
+            escaped = false;
+            previous = ' ';
+            continue;
+        }
+        match ch {
+            '\\' if !single => escaped = true,
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            ';' | '\n' | '|' if !single && !double => start = at + 1,
+            // Not the `&` of `2>&1` or `&>file`.
+            '&' if !single
+                && !double
+                && !matches!(previous, '>' | '<')
+                && !script[at + 1..].starts_with('>') =>
+            {
+                start = at + 1
+            }
+            _ => {}
+        }
+        previous = ch;
+    }
+    let mut words = shell_words::split(&script[start..]).ok()?.into_iter();
+    let mut command = Vec::new();
+    while let Some(word) = words.next() {
+        let target = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
+        if target.starts_with(['<', '>']) {
+            // `> file` names its target in the next word, `>file` in this one.
+            if target.ends_with(['<', '>', '&']) {
+                words.next()?;
+            }
+            continue;
+        }
+        let assigns = word.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty()
+                && !name.starts_with(|c: char| c.is_ascii_digit())
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        if !(command.is_empty() && assigns) {
+            command.push(word);
+        }
+    }
+    (!command.is_empty()).then_some(command)
+}
+
+/// What a chat's transcript says about one tool process.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Launches {
+    /// The chat had a command to start when the process started.
+    possible: bool,
+    /// Such a command is what the process runs.
+    matched: bool,
+}
+
+/// Reads a transcript's rows newest first, for the commands that can have
+/// started one process.
+struct LaunchScan<'a> {
+    running: &'a Running<'a>,
+    started: Option<i64>,
+    /// When the model response after the row being read began: by then the
+    /// commands of the response before it had started. None at the newest.
+    next_response: Option<i64>,
+    /// Steps read since that response whose command has exited.
+    exited: Vec<i64>,
+    /// A response without a time was read, so times cannot bound the scan.
+    untimed: bool,
+    found: Launches,
+}
+
+impl LaunchScan<'_> {
+    /// Reads one row. True once no older row can matter, None when the row
+    /// leaves that unknown.
+    fn row(&mut self, line: &[u8]) -> Option<bool> {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            return Some(false);
+        }
+        let row: Value = serde_json::from_slice(line).ok()?;
+        match row["type"].as_str() {
+            // A message keeps the time it was typed, which can be before the
+            // response it waited for, so its time bounds nothing. A command
+            // left running by an earlier turn is still that chat's.
+            Some("USER_INPUT") if row["source"].as_str() == Some("USER_EXPLICIT") => {
+                Some(self.started.is_none() || self.untimed)
+            }
+            Some("PLANNER_RESPONSE") => self.response(&row),
+            _ => {
+                let exited = row["content"].as_str().is_some_and(|content| {
+                    content
+                        .lines()
+                        .nth(2)
+                        .is_some_and(|line| line.starts_with("Command exited with code "))
+                });
+                if exited && row["status"].as_str() == Some("DONE") {
+                    self.exited.extend(row["step_index"].as_i64());
+                }
+                Some(false)
+            }
+        }
+    }
+
+    fn response(&mut self, row: &Value) -> Option<bool> {
+        let began = row["created_at"]
+            .as_str()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .map(|at| at.timestamp_millis());
+        if began.is_none() {
+            if matches!(self.running, Running::Program(_)) {
+                return None;
+            }
+            self.untimed = true;
+        }
+        let in_time = self.started.is_none_or(|started| {
+            began.is_none_or(|began| began - LAUNCH_SLACK_MS <= started)
+                && self
+                    .next_response
+                    .is_none_or(|next| started <= next + LAUNCH_SLACK_MS)
+        });
+        let step = row["step_index"].as_i64();
+        for (index, call) in (1..).zip(row["tool_calls"].as_array().into_iter().flatten()) {
+            // The process runs now, so a command that exited is not it.
+            let exited = step.is_some_and(|step| self.exited.contains(&(step + index)));
+            if !in_time || exited || call["name"].as_str() != Some("run_command") {
+                continue;
+            }
+            self.found.possible = true;
+            self.found.matched |= call["args"]["CommandLine"]
+                .as_str()
+                .is_some_and(|recorded| self.running.came_from(recorded));
+        }
+        self.exited.clear();
+        self.next_response = began;
+        Some(matches!((began, self.started), (Some(began), Some(started))
+            if began < started - LAUNCH_SLACK_MS))
+    }
+}
+
+/// Which commands of `sid` can have started the process that is `running`,
+/// started at `started` when that is known. Scan backward without a fixed
+/// tail window: a sibling may produce much more than 256 KiB of tool output
+/// before the next call, and a short tail is not evidence that its command
+/// did not match. Keep only one bounded row in memory and a shared byte
+/// budget across all candidate chats. An incomplete scan is unknown, never a
+/// miss.
+fn launches(
     config: &AntigravityConfig,
     host: Host,
     sid: &str,
-    command: &str,
+    running: &Running,
+    started: Option<i64>,
     scan_budget: &mut u64,
-) -> Option<bool> {
+) -> Option<Launches> {
     let path = match transcript_file(config, host, sid) {
-        TranscriptFile::Absent => return Some(false),
+        TranscriptFile::Absent => return Some(Launches::default()),
         TranscriptFile::Unreadable => return None,
         TranscriptFile::Readable(path) => path,
     };
@@ -170,7 +444,14 @@ fn active_turn_command_matches(
     // preceding chunk.
     let mut fragments: Vec<Vec<u8>> = Vec::new();
     let mut fragment_bytes = 0usize;
-    let mut matched = false;
+    let mut scan = LaunchScan {
+        running,
+        started,
+        next_response: None,
+        exited: Vec::new(),
+        untimed: false,
+        found: Launches::default(),
+    };
     while position > 0 {
         let count = position.min(SCAN_CHUNK_BYTES as u64).min(*scan_budget) as usize;
         if count == 0 {
@@ -185,8 +466,8 @@ fn active_turn_command_matches(
         while let Some(newline) = bytes[..end].iter().rposition(|byte| *byte == b'\n') {
             let prefix = &bytes[newline + 1..end];
             let complete = complete_row(prefix, &mut fragments, &mut fragment_bytes)?;
-            if witness_line(complete.as_ref(), command, &mut matched)? {
-                return Some(matched);
+            if scan.row(complete.as_ref())? {
+                return Some(scan.found);
             }
             end = newline;
         }
@@ -197,8 +478,8 @@ fn active_turn_command_matches(
         fragments.push(bytes[..end].to_vec());
     }
     let complete = complete_row(&[], &mut fragments, &mut fragment_bytes)?;
-    witness_line(complete.as_ref(), command, &mut matched)?;
-    Some(matched)
+    scan.row(complete.as_ref())?;
+    Some(scan.found)
 }
 
 fn complete_row<'a>(
@@ -220,27 +501,6 @@ fn complete_row<'a>(
     }
     *fragment_bytes = 0;
     Some(std::borrow::Cow::Owned(row))
-}
-
-/// Returns true at the current turn's boundary.
-fn witness_line(line: &[u8], command: &str, matched: &mut bool) -> Option<bool> {
-    if line.iter().all(u8::is_ascii_whitespace) {
-        return Some(false);
-    }
-    let row: Value = serde_json::from_slice(line).ok()?;
-    if row["source"].as_str() == Some("USER_EXPLICIT") && row["type"].as_str() == Some("USER_INPUT")
-    {
-        return Some(true);
-    }
-    if row["type"].as_str() == Some("PLANNER_RESPONSE") {
-        if let Some(calls) = row["tool_calls"].as_array() {
-            *matched |= calls.iter().any(|call| {
-                call["name"].as_str() == Some("run_command")
-                    && call["args"]["CommandLine"].as_str() == Some(command)
-            });
-        }
-    }
-    Some(false)
 }
 
 /// Parse the tail rows of `sid`'s transcript for the in-flight hook check.
@@ -476,9 +736,32 @@ mod scan_tests {
         )
         .unwrap();
         let mut budget = 512 * 1024;
-        assert!(
-            active_turn_command_matches(&config, Host::Desktop, sid, "whoami", &mut budget)
-                .is_none()
-        );
+        let running = Running::Shell("whoami");
+        assert!(launches(&config, Host::Desktop, sid, &running, None, &mut budget).is_none());
+    }
+
+    #[test]
+    fn last_command_is_what_a_shell_replaces_itself_with() {
+        let words = |script: &str| last_command(script).map(|words| words.join("|"));
+        for (script, expected) in [
+            ("probe whoami --json", "probe|whoami|--json"),
+            ("sleep 60; probe whoami", "probe|whoami"),
+            ("cd /tmp && probe whoami 2>&1", "probe|whoami"),
+            ("true\nprobe whoami;\n", "probe|whoami"),
+            ("FOO=1 BAR='a b' probe whoami", "probe|whoami"),
+            (
+                "probe send --body 'a; b && c'",
+                "probe|send|--body|a; b && c",
+            ),
+            ("probe send --key=value", "probe|send|--key=value"),
+            ("probe whoami > /tmp/out 2>/dev/null", "probe|whoami"),
+            ("probe whoami &>/tmp/out", "probe|whoami"),
+            ("probe send --body \"$TEXT\"", "probe|send|--body|$TEXT"),
+        ] {
+            assert_eq!(words(script).as_deref(), Some(expected), "{script}");
+        }
+        for script in ["", " ; ", "FOO=1", "probe 'unclosed", "probe >"] {
+            assert_eq!(words(script), None, "{script}");
+        }
     }
 }
