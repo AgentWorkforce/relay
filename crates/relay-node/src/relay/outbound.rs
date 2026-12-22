@@ -888,6 +888,7 @@ impl Outbound {
                         invitation,
                         replacing,
                         rotation_guard,
+                        None,
                     )
                     .await;
             }
@@ -1006,6 +1007,9 @@ impl Core {
     /// key: Control then sees the orphaned seat and answers 409
     /// (`connect_guest_seat_taken` or `connect_name_taken`). That is left as
     /// is; the person asks the host for a new link.
+    ///
+    /// `notice_sender`: the seat is adopted from a site's Relay Connect
+    /// notice (`connect::desktop_seat`), whose sender is saved with it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn connect_join_control(
         &self,
@@ -1018,6 +1022,7 @@ impl Core {
         invitation: crate::relay::connect::control::ControlInvitation,
         replacing: Option<ConnectSession>,
         rotation_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+        notice_sender: Option<String>,
     ) -> Result<Value, OutboundError> {
         use crate::relay::connect::control::{
             ControlJoin, ControlRequest, ControlRoomSeat, CONTROL_TIMEOUT,
@@ -1214,6 +1219,11 @@ impl Core {
                     seat.keep_link = previous.keep_link.clone();
                 }
             }
+        }
+        // A seat adopted from a site's notice is saved with its notice
+        // sender in this one write (`connect::desktop_seat`).
+        if notice_sender.is_some() {
+            adopted.notice_sender_id = notice_sender;
         }
         let result = adopted.join_public();
         self.save_connect_seat(adopted, rotation_guard)?;

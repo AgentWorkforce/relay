@@ -466,9 +466,9 @@ impl Core {
     /// answered itself (`connect::desktop_seat`): from the room's verified
     /// notice sender, it woke the chat's room inbox or adopted a seat the
     /// app granted, so the room's own messages reach the
-    /// chat with their text. Such a notice is acknowledged and recorded as
-    /// skipped, never injected. Any other message, or a notice the core
-    /// could not answer, goes on to be injected as before.
+    /// chat with their text. Such a notice is marked handled, acknowledged
+    /// and recorded as skipped, never injected. Any other message, or a
+    /// notice the core could not answer, goes on to be injected as before.
     pub(super) async fn took_connect_notice(
         self: &Arc<Self>,
         registration: &Registration,
@@ -482,9 +482,22 @@ impl Core {
         let Some(detail) = taken.taken_detail() else {
             return false;
         };
+        // The notice is settled for good before it is acknowledged: a lost
+        // acknowledgement brings it back to the handled check in `handle`,
+        // which acknowledges it again, never to adoption. A record that
+        // cannot be saved leaves it unacknowledged for the next pass.
+        if self
+            .store
+            .remember(|store| store.record_injected(&delivery.id))
+            .is_err()
+        {
+            return true;
+        }
         let _ = self
             .relaycast_ack(workspace, base, token, &delivery.id)
             .await;
+        // A notice the person approved is settled like any approved message.
+        self.claude_delivery.finish(&delivery.id);
         self.record(
             registration,
             delivery,

@@ -21,6 +21,22 @@
 //! Anything else (another sender, a chat that holds another room, no grant,
 //! a grant that does not check out, no answer in time) leaves the notice to
 //! be injected as before, and the chat reads the room with `connect_inbox`.
+//!
+//! Consent: a notice is a direct message like any other, so the chat's
+//! delivery consent (Claude Code's Ask first and known senders, an
+//! organization's hold) decides it first. Only a notice that consent lets
+//! through, at once or once the person approves it, adopts or wakes a room;
+//! a held notice waits and a dismissed one adopts nothing. The room's own
+//! messages then follow the rule of a room the chat joined over the socket:
+//! Connect deliveries are not put to that consent, because the chat chose
+//! the room (here by creating or joining it through the MCP tools).
+//!
+//! A chat that leaves an adopted seat with `connect leave` keeps it left: the
+//! leave is saved with the seat's removal, and a later notice for that room
+//! is injected, never adopted, until the chat joins it over the socket. A
+//! notice the core answered is marked handled before it is acknowledged, so
+//! one Relaycast offers again after a lost acknowledgement is only
+//! acknowledged.
 
 use super::control::valid_agent_name;
 use super::{connect_id, connect_site, log_connect_failure, ConnectSession, JoinResponse};
@@ -256,8 +272,16 @@ impl Core {
             tokio::spawn(async move { core.poll_connects().await });
             return SeatNotice::Woken;
         }
-        if self.connect.lock().unwrap().has_join_attempt(target) {
-            return SeatNotice::Declined("join_pending".into());
+        {
+            let state = self.connect.lock().unwrap();
+            if state.has_join_attempt(target) {
+                return SeatNotice::Declined("join_pending".into());
+            }
+            // The chat left this room: only a join over the socket brings
+            // it back.
+            if state.left_room(target, room) {
+                return SeatNotice::Declined("left_locally".into());
+            }
         }
         let notice = self.store.read(|store| ConnectNotice {
             chat: target.clone(),
@@ -336,18 +360,10 @@ impl Core {
                     invitation,
                     None,
                     None,
+                    Some(sender_id.to_owned()),
                 )
                 .await
                 .map_err(|error| error.code)?;
-                let seat = self
-                    .connect_for(target)
-                    .filter(|seat| seat.connect_id == room)
-                    .ok_or("connect_changed")?;
-                self.connect
-                    .lock()
-                    .unwrap()
-                    .set_notice_sender(target, &seat.agent_id, sender_id)
-                    .map_err(|_| "connect_save_failed")?;
             }
             (ConnectSeatGrant::Hosted { join, .. }, None) => {
                 crate::relay::request_log::mark_connect_credential(join.participant.token.expose());

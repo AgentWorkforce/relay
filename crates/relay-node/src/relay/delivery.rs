@@ -1619,14 +1619,6 @@ impl Core {
         {
             return;
         }
-        // A Relay Connect notice for a room this chat holds through the MCP
-        // tools: its seat is adopted, and the room's messages follow.
-        if self
-            .took_connect_notice(registration, delivery, (&workspace, base, token))
-            .await
-        {
-            return;
-        }
         match self.claude_delivery.decide(registration, delivery) {
             ClaudeConsent::Deliver => {}
             ClaudeConsent::Hold => {
@@ -1703,6 +1695,16 @@ impl Core {
                 }
                 return;
             }
+        }
+        // A Relay Connect notice for a room this chat holds through the MCP
+        // tools: its seat is adopted, and the room's messages follow. Only a
+        // notice the chat's delivery consent lets through (above) can adopt
+        // or wake a room; a held or dismissed one never does.
+        if self
+            .took_connect_notice(registration, delivery, (&workspace, base, token))
+            .await
+        {
+            return;
         }
         // Direct messages go in in the order they were sent: one sent after
         // a message still waiting for its retry would otherwise take the

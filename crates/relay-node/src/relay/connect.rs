@@ -47,6 +47,9 @@ pub(crate) const CONNECT_JOIN_TIMEOUT: Duration = Duration::from_secs(45);
 /// host for a new link.
 const CONNECT_JOIN_ATTEMPT_TTL_MS: i64 = 15 * 60 * 1_000;
 const CONNECT_OUTCOMES_KEPT: usize = 64;
+/// Seats left locally that a site notice may not adopt again, kept newest
+/// first up to this many.
+const CONNECT_LEAVES_KEPT: usize = 256;
 const CONNECT_HANDOFF_TTL_MS: i64 = 60 * 60 * 1_000;
 const CONNECT_HANDOFF_TTL_ENV: &str = "AGENT_RELAY_CONNECT_HANDOFF_TIMEOUT_SECONDS";
 const CONNECT_RETRY_MIN_MS: i64 = 5_000;
@@ -797,6 +800,11 @@ fn control_room_availability(
     }
 }
 
+/// The key of a left seat: its chat, issuing site and room.
+fn left_seat_key(target: &Target, site: &str, connect_id: &str) -> String {
+    format!("{}\n{site}\n{connect_id}", target.key())
+}
+
 /// A join on this build's own site.
 #[cfg(test)]
 pub(crate) fn join_request_hash(
@@ -944,6 +952,13 @@ impl ConnectSession {
             ));
         }
         let adopted = Self::from_join(target, join)?.issued_by(site);
+        if !adopted.valid() {
+            return Err(OutboundError::new(
+                502,
+                "invalid_join_response",
+                "Relay Connect returned an incomplete join response.",
+            ));
+        }
         if adopted.expired() {
             return Err(OutboundError::new(
                 410,
@@ -1254,6 +1269,8 @@ struct PersistedConnectState {
     control_sends: HashMap<String, ControlSend>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     claims: HashMap<String, SavedClaim>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    left_seats: HashMap<String, i64>,
 }
 
 /// A self-hosted guest seat's saved-chat claim, kept for the session that
@@ -1497,6 +1514,11 @@ pub struct ConnectState {
     /// Target key to the saved-chat claim its seat received, persisted
     /// until the claim expires (see [`SavedClaim`]).
     claims: HashMap<String, SavedClaim>,
+    /// Seats adopted from a site's notice (`desktop_seat`) that their chat
+    /// then left with `connect leave`, keyed by [`left_seat_key`], to when
+    /// it left. Persisted: a later notice for that room never adopts it
+    /// again; only a join over the socket clears it.
+    left_seats: HashMap<String, i64>,
     /// Connect inboxes poll quickly, but their presence heartbeat keeps the
     /// ordinary delivery heartbeat cadence.
     last_heartbeat_ms: HashMap<String, i64>,
@@ -1596,6 +1618,7 @@ impl ConnectState {
         let mut join_attempts = HashMap::new();
         let mut control_sends = HashMap::new();
         let mut claims = HashMap::new();
+        let mut left_seats = HashMap::new();
         let mut claims_expired = false;
         if let Some(persisted) = persisted {
             failures = persisted.failures;
@@ -1643,6 +1666,7 @@ impl ConnectState {
                 .filter(|(_, claim)| claim.live(now))
                 .collect::<HashMap<_, _>>();
             claims_expired = claims.len() != saved_claims;
+            left_seats = persisted.left_seats;
             for session in persisted.sessions.into_iter().filter(ConnectSession::valid) {
                 crate::relay::request_log::mark_connect_credential(session.token.expose());
                 sessions.insert(session.target.key(), session);
@@ -1675,6 +1699,7 @@ impl ConnectState {
             join_attempts,
             control_sends,
             claims,
+            left_seats,
             last_heartbeat_ms: HashMap::new(),
             inbox_reads: Default::default(),
             live_targets: None,
@@ -1732,6 +1757,7 @@ impl ConnectState {
             join_attempts: self.join_attempts.clone(),
             control_sends: self.control_sends.clone(),
             claims: self.claims.clone(),
+            left_seats: self.left_seats.clone(),
         };
         let bytes = serde_json::to_vec(&snapshot)?;
         write_atomic(&self.path, &bytes)
@@ -1795,9 +1821,23 @@ impl ConnectState {
         let replaced_claim = SavedClaim::of(&session)
             .filter(|claim| claim.live(now))
             .map(|claim| self.claims.insert(key.clone(), claim));
+        // A join over the socket (a seat with no notice sender) undoes the
+        // chat's earlier leave of that room; a notice's adoption never does.
+        let cleared_leave = if session.notice_sender_id.is_none() {
+            self.left_seats.remove_entry(&left_seat_key(
+                &session.target,
+                session.site(),
+                &session.connect_id,
+            ))
+        } else {
+            None
+        };
         let previous = self.sessions.insert(key.clone(), session);
         let previous_attempt = self.join_attempts.remove(&key);
         if let Err(error) = self.persist() {
+            if let Some((leave, at)) = cleared_leave {
+                self.left_seats.insert(leave, at);
+            }
             match previous {
                 Some(previous) => self.sessions.insert(key.clone(), previous),
                 None => self.sessions.remove(&key),
@@ -1819,30 +1859,14 @@ impl ConnectState {
         Ok(())
     }
 
-    /// Records the Relay Connect notice sender of `target`'s seat
-    /// `agent_id` (`ConnectSession::notice_sender_id`) and saves it.
-    pub(crate) fn set_notice_sender(
-        &mut self,
-        target: &Target,
-        agent_id: &str,
-        sender_id: &str,
-    ) -> std::io::Result<()> {
-        let key = target.key();
-        let Some(session) = self
-            .sessions
-            .get_mut(&key)
-            .filter(|session| session.agent_id == agent_id)
-        else {
-            return Err(std::io::Error::other("the seat changed"));
-        };
-        let previous = session.notice_sender_id.replace(sender_id.to_owned());
-        let saved = self.persist();
-        if saved.is_err() {
-            if let Some(session) = self.sessions.get_mut(&key) {
-                session.notice_sender_id = previous;
-            }
-        }
-        saved
+    /// Whether `target` left a seat in `connect_id` that was adopted from a
+    /// site's notice, on any site.
+    pub(crate) fn left_room(&self, target: &Target, connect_id: &str) -> bool {
+        let prefix = format!("{}\n", target.key());
+        let suffix = format!("\n{connect_id}");
+        self.left_seats
+            .keys()
+            .any(|key| key.starts_with(&prefix) && key.ends_with(&suffix))
     }
 
     pub(crate) fn begin_join_attempt(
@@ -1969,10 +1993,14 @@ impl ConnectState {
         }
     }
 
+    /// Removes `target`'s seat (only `agent_id`'s, when given) with its
+    /// delivery ledger. `leave`: the chat left it with `connect leave`, so a
+    /// seat adopted from a notice is recorded as left in the same write.
     fn remove(
         &mut self,
         target: &Target,
         agent_id: Option<&str>,
+        leave: bool,
     ) -> std::io::Result<Option<ConnectSession>> {
         let key = target.key();
         if agent_id.is_some_and(|agent_id| {
@@ -2001,7 +2029,21 @@ impl ConnectState {
             .retain(|ledger, _| !ledger.starts_with(&ledger_prefix));
         self.outcomes
             .retain(|record| !record.ledger.starts_with(&ledger_prefix));
+        let old_left_seats = self.left_seats.clone();
+        if leave && removed.notice_sender_id.is_some() {
+            self.left_seats.insert(
+                left_seat_key(target, removed.site(), &removed.connect_id),
+                Utc::now().timestamp_millis(),
+            );
+            if self.left_seats.len() > CONNECT_LEAVES_KEPT {
+                let mut by_age: Vec<(String, i64)> = self.left_seats.drain().collect();
+                by_age.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
+                by_age.truncate(CONNECT_LEAVES_KEPT);
+                self.left_seats = by_age.into_iter().collect();
+            }
+        }
         if let Err(error) = self.persist() {
+            self.left_seats = old_left_seats;
             self.sessions.insert(key, removed);
             self.handled = old_handled;
             self.failures = old_failures;
@@ -2467,7 +2509,7 @@ impl Core {
             let mut state = self.connect.lock().unwrap();
             let pending = state.cancellable_pending_for(agent_id);
             let removed = state
-                .remove(target, Some(agent_id))
+                .remove(target, Some(agent_id), false)
                 .ok()
                 .flatten()
                 .is_some();
@@ -2489,7 +2531,7 @@ impl Core {
         let (removed, pending) = {
             let mut state = self.connect.lock().unwrap();
             let pending = state.cancellable_pending_for(agent_id);
-            let removed = state.remove(target, Some(agent_id))?;
+            let removed = state.remove(target, Some(agent_id), true)?;
             (removed, pending)
         };
         if removed.is_some() {
