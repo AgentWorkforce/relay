@@ -68,7 +68,8 @@ Code hook does not run.",
             Partial,
             "Questions Codex 0.135 or later asks with request_user_input (Plan mode), in a \
 terminal Codex and in sessions Agent Relay starts, through Agent Relay's Codex hook \
-(codex_stop_hook). An older Codex asks in its dialog. Not verified yet in the Codex app.",
+(codex_stop_hook); its payload and refusal checked live in Codex 0.170 and 0.179. An older \
+Codex asks in its dialog. Not verified yet in the Codex app.",
         ),
         SessionKind::CursorCli => row(
             "Cursor CLI",
@@ -79,15 +80,17 @@ so no Cursor hook can take it over.",
         SessionKind::Copilot => row(
             "Copilot",
             Partial,
-            "ask_user, through Agent Relay's Copilot hooks (VS Code on macOS). Its argument names \
-are from Copilot's user-input handler, not yet checked against the hook's own payload or in a \
-live session.",
+            "ask_user, in both its question and form shapes, through Agent Relay's Copilot hooks \
+(VS Code and the GitHub Copilot app on macOS and Windows). Its hook payload and refusal are \
+checked live in the Copilot CLI 1.0.112, whose sessions Agent Relay does not yet take; not yet \
+proven end to end in VS Code or the Copilot app.",
         ),
         SessionKind::Antigravity => row(
             "Antigravity",
-            NotCovered,
-            "Not yet: Agent Relay's Antigravity hooks deliver messages but do not take over \
-ask_question tool calls.",
+            Partial,
+            "ask_question, through Agent Relay's Antigravity hooks (antigravity_direct_delivery), \
+in the agy CLI. Its hook contract and arguments are read from agy 1.6.1 itself; not yet proven \
+in a live session, and the desktop app may not run tool hooks.",
         ),
         SessionKind::OpenCode => row(
             "OpenCode",
@@ -112,9 +115,10 @@ through Agent Relay's usual delivery to Grok, not yet proven for an answer in a 
         SessionKind::Devin => row(
             "Devin",
             Partial,
-            "ask_user_question, through Agent Relay's Devin hooks (devin_direct_delivery), which \
-are off until turned on; not where Devin's config holds a PreToolUse value that is not a list. \
-Its argument names are read from the Devin CLI itself; not yet proven in a live session.",
+            "ask_user_question, through Agent Relay's Devin question hook, which goes in wherever \
+Devin has run: in sessions Agent Relay starts, and in others while its Devin hooks \
+(devin_direct_delivery) are on. Its argument names are read from the Devin CLI itself; not yet \
+proven in a live session.",
         ),
         SessionKind::Droid => row(
             "Droid",
@@ -280,7 +284,7 @@ mod tests {
         let text = status_text();
         assert!(text.starts_with("Available for Claude Code."), "{text}");
         assert!(
-            text.contains("Partly available for Codex, Copilot, Grok, Devin."),
+            text.contains("Partly available for Codex, Copilot, Grok, Devin, Antigravity."),
             "{text}"
         );
         assert!(
