@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- feat(relay-node): support per-agent model and reasoning effort for MCP spawns (#2518, khaliqgant, 2026-12-22)
 - feat(relay-node): escalate OpenCode, Pi and Oh My Pi questions to the owner&#39;s inbox (#2520, miyaontherelay, 2026-12-22)
 - feat(relay-node): raise blockers in the owner inbox with severity and structured options across session types (#2444, khaliqgant, 2026-12-22)
 - feat(relay-node): take over Copilot form questions, Antigravity ask&#95;question and Devin questions without direct delivery (#2517, khaliqgant, 2026-12-22)
