@@ -1,4 +1,6 @@
-# Antigravity questions
+# Antigravity
+
+## Questions
 
 With `antigravity_direct_delivery` on, Agent Relay's managed `"agent-relay"`
 entry in `~/.gemini/config/hooks.json` holds, beside its lifecycle hooks, one
@@ -36,7 +38,7 @@ already do through Agent Relay, and its answer goes back to that conversation.
 is_multi_select?}]}`. Antigravity adds a write-in choice itself, so every
 question also takes free text.
 
-## Evidence and limits
+### Evidence and limits
 
 The contract (event names, the grouped `PreToolUse` shape, the stdin fields,
 `{"decision": "deny"}` and the tool's schema) is read from the hooks reference
@@ -48,3 +50,40 @@ so the coverage row stays partial. Since agy 1.6.0, subagents have no
 `ask_question` tool. A public forum report says the desktop app and the IDE do
 not run tool hooks, so treat them as not covered until a live run says
 otherwise.
+
+## Which chat a command belongs to
+
+One `language_server` runs the commands of every open chat, so a call to the
+session socket is attributed by what the runtime recorded, never by what the
+command says about itself (`relay::antigravity::caller`). On macOS and Linux:
+
+- While the tool shell runs, its `-c` script must equal a `CommandLine` that
+  exactly one chat recorded, in a model response that could have started it.
+- A shell may replace itself with its last command, as `zsh -c 'agent-relay-node
+whoami'` does. The arguments left are not proof, since any chat's shell can
+  `exec` the same ones. The process keeps its kernel start time, though, and a
+  response's commands start before the next response begins. The caller is
+  named only when one chat alone had anything to start at that moment and its
+  command ends in the program now running. A `run_command` that has not
+  exited, a workflow and any tool step that has not ended count. The process
+  must also have a terminal, which hooks and MCP servers normally do not.
+
+Anything less certain is refused with `not_a_relay_session`: for a replaced shell,
+two chats with something to start at the same moment, a transcript that cannot be read
+or has no times, or a last command with shell expansions (`"$HOME"`, `~`,
+globs). Following the call with another command (`...; rc=$?; echo $rc`) keeps
+the shell, and with it the exact script. MCP calls do not depend on any of
+this.
+
+### Limits
+
+These need a claim signed by Antigravity's runtime to close:
+
+- A shell can show a script its chat never recorded, through a `PreToolUse`
+  hook that rewrites `CommandLine` or by `exec zsh -c '<script>'`. It passes as
+  another chat's if that chat recorded exactly that script in a response that
+  had begun, and whose next response had not, when the shell started. Refusing
+  every such overlap would refuse chats that work side by side.
+- A hook or MCP server is in no transcript. One written to deceive can open a
+  terminal for itself and `exec` with the arguments of a command another chat
+  is starting at that moment.
