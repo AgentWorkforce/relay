@@ -102,7 +102,11 @@ pub fn run(
         .ok_or_else(|| anyhow!("Devin ACP did not create a session; check Devin sign-in"))?
         .to_string();
     if let Some(effort) = &options.reasoning_effort {
-        set_effort(&rx, &mut input, &created["result"], &session, effort)?;
+        if let Err(error) = set_effort(&rx, &mut input, &created["result"], &session, effort) {
+            // Never forward provider text from the detached host's log.
+            let _ = std::fs::File::create_new(runtime.join(format!("{launch_id}.effort-refused")));
+            return Err(error);
+        }
     }
     let table = SystemProcesses::default();
     let host = table

@@ -272,6 +272,11 @@ pub(crate) fn await_ended<F: SpawnFacet + ?Sized>(
 /// Starting agents headless and watching them: the per-harness half of the
 /// spawn module's `Spawner` and `Observe`. Every method may block.
 pub trait SpawnFacet: Send + Sync {
+    /// Some older installs can select a model but have no effort control.
+    fn supports_effort(&self) -> bool {
+        true
+    }
+
     /// Whether `target`, a session a spawn saved, is one this harness
     /// started: alive, stop and observe are asked of the facet that owns it.
     fn owns(&self, target: &Target) -> bool;
