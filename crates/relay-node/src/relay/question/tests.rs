@@ -2566,9 +2566,17 @@ struct InboxCloud {
     /// The Relaycast origin the owner's person identity is on, for the
     /// direct-message fallback.
     relaycast: String,
+    /// Another account signed in (`ws-2`, a new sign-in generation).
+    switched: std::sync::atomic::AtomicBool,
+    /// A filing made again under a key ending with this waits for a permit.
+    refile_gate: Option<(String, Arc<tokio::sync::Semaphore>)>,
 }
 
 impl InboxCloud {
+    fn switch_account(&self) {
+        self.switched
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     fn new(reads: impl IntoIterator<Item = Value>) -> Arc<InboxCloud> {
         Arc::new(InboxCloud {
             reads: Mutex::new(reads.into_iter().collect()),
@@ -2620,10 +2628,41 @@ fn kind_of(body: &Value) -> &'static str {
 
 impl crate::relay::cloud_session::CloudAccess for InboxCloud {
     fn account(&self) -> Option<crate::relay::cloud_session::CloudAccount> {
+        let switched = self.switched.load(std::sync::atomic::Ordering::SeqCst);
         Some(crate::relay::cloud_session::CloudAccount {
             site_url: "https://agentrelay.example".into(),
-            workspace_id: "ws-1".into(),
-            user_id: Some("user-owner".into()),
+            workspace_id: if switched { "ws-2" } else { "ws-1" }.into(),
+            user_id: Some(if switched { "user-other" } else { "user-owner" }.into()),
+        })
+    }
+    fn identity_sync_generation(&self) -> u64 {
+        u64::from(self.switched.load(std::sync::atomic::Ordering::SeqCst))
+    }
+    /// As the real session does: refused unless the account and sign-in
+    /// it is bound to are still the ones signed in; then `request`.
+    fn request_for_account<'a>(
+        &'a self,
+        account: &'a crate::relay::cloud_session::CloudAccount,
+        generation: u64,
+        method: &'static str,
+        path: String,
+        body: Value,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<crate::relay::cloud_http::Answer, crate::relay::cloud_session::CloudError>,
+    > {
+        Box::pin(async move {
+            if self.account().as_ref() != Some(account)
+                || self.identity_sync_generation() != generation
+            {
+                return Err(crate::relay::cloud_session::CloudError::Rejected);
+            }
+            let body = self.request(method, path, Some(body)).await?;
+            Ok(crate::relay::cloud_http::Answer {
+                status: 200,
+                body,
+                retry_after_secs: None,
+            })
         })
     }
     fn agent_owner(&self) -> Option<crate::relay::cloud_session::AgentOwner> {
@@ -2665,11 +2704,17 @@ impl crate::relay::cloud_session::CloudAccess for InboxCloud {
                 .as_str()
                 .unwrap_or_default()
                 .to_string();
-            let id = {
+            let (id, again) = {
                 let mut keys = self.keys.lock().unwrap();
+                let again = keys.contains_key(&key);
                 let next = format!("huq_item{:04}", keys.len() + 1);
-                keys.entry(key.clone()).or_insert(next).clone()
+                (keys.entry(key.clone()).or_insert(next).clone(), again)
             };
+            let gate = self
+                .refile_gate
+                .as_ref()
+                .filter(|(suffix, _)| again && key.ends_with(suffix.as_str()))
+                .map(|(_, gate)| gate.clone());
             let answer = json!({"data": {"request_id": id, "status": "pending"}});
             let lost = self
                 .lose
@@ -2687,6 +2732,9 @@ impl crate::relay::cloud_session::CloudAccess for InboxCloud {
                 .unwrap_or_default();
             return Box::pin(async move {
                 tokio::time::sleep(delay).await;
+                if let Some(gate) = gate {
+                    let _ = gate.acquire().await;
+                }
                 if lost {
                     return Err(crate::relay::cloud_session::CloudError::Unreachable);
                 }
@@ -4281,11 +4329,14 @@ async fn known_items_are_cancelled_before_a_lost_one_is_refiled() {
         Target::new(SessionKind::ClaudeTerminal, "sess-lost-slow"),
         &base,
     );
-    // The first item's filing is slow and its answer lost; so is its refile.
+    // The first item's filing is slow and its answer lost; its refile waits
+    // until the test lets it go, so the order is checked, not the timing.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let cloud = Arc::new(InboxCloud {
         relaycast: base.clone(),
         lose: 1.into(),
-        slow: Some(("-0".into(), Duration::from_millis(250))),
+        slow: Some(("-0".into(), Duration::from_millis(100))),
+        refile_gate: Some(("-0".into(), gate.clone())),
         ..InboxCloud::default()
     });
     let injector = Scripted::new([]);
@@ -4305,8 +4356,172 @@ async fn known_items_are_cancelled_before_a_lost_one_is_refiled() {
         ["huq_item0002".to_string()].into_iter().collect(),
         "the known item goes first, while the lost one is still refiling"
     );
+    gate.add_permits(1);
     until("the refiled item cancelled too", || {
         cancelled_ids(&cloud).len() == 2
+    })
+    .await;
+}
+
+/// An item whose filing answer was lost, and whose first refile is lost
+/// too, is found by a later try and cancelled; each lost item is recovered
+/// on its own, without waiting for another item's cancel.
+#[tokio::test]
+async fn a_lost_item_is_found_by_a_later_try_and_recovered_on_its_own() {
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(ACCEPT));
+    let (base, _hits) = relaycast_with(mode, &[("owner", "agent-owner")]);
+    let asker = registration(
+        "asker-lost-twice",
+        Target::new(SessionKind::ClaudeTerminal, "sess-lost-twice"),
+        &base,
+    );
+    // Both filings lose their answer, and so does the first refile; a cancel
+    // takes far longer than the whole recovery.
+    let cloud = Arc::new(InboxCloud {
+        relaycast: base.clone(),
+        lose: 3.into(),
+        cancel_delay: Duration::from_secs(5),
+        ..InboxCloud::default()
+    });
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let input = two_questions();
+    let escalation = core.escalate_question(&asker, asked_two(&input)).await;
+    assert!(
+        matches!(&escalation, Escalation::Sent { inbox, .. } if inbox == "owner"),
+        "{escalation:?}"
+    );
+    // Both items are found and their cancels sent, each as soon as its own
+    // recovery finds it: no cancel answers within the test.
+    until("both items found and cancelled", || {
+        cancelled_ids(&cloud).len() == 2
+    })
+    .await;
+    assert!(
+        cloud.calls("file").len() >= 5,
+        "{:?}",
+        cloud.calls("file").len()
+    );
+}
+
+/// After another account signs in, nothing more is sent for a question's
+/// items under its bearer, and the question closes as at its expiry.
+#[tokio::test]
+async fn an_account_switch_closes_the_question_and_sends_nothing_more() {
+    let (base, _hits) = relaycast(false);
+    let asker = spawned_with_process(
+        "asker-switch",
+        Target::new(SessionKind::ClaudeTerminal, "sess-switch"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "pending"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            spawner: Arc::new(Running),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    let input = two_questions();
+    let Escalation::Sent { reference, .. } =
+        core.escalate_question(&asker, asked_two(&input)).await
+    else {
+        panic!("filed");
+    };
+    until("an item read", || !cloud.calls("read").is_empty()).await;
+    cloud.switch_account();
+    let sent = cloud.calls.lock().unwrap().len();
+    until("the session told", || !injector.typed().is_empty()).await;
+    assert_eq!(injector.typed(), vec![text::expired_line(&reference)]);
+    tokio::time::sleep(owner_inbox::POLL * 5).await;
+    assert_eq!(
+        cloud.calls.lock().unwrap().len(),
+        sent,
+        "no read or cancel goes out under the other account"
+    );
+    // Its items stay on disk, to be cancelled once that account is back;
+    // under the other account, nothing is cancelled.
+    let dir = core.config.app_data_dir.clone();
+    assert!(super::inbox_transport::open_items::read(&dir).contains_key(&reference));
+    assert_eq!(core.cancel_left_inbox_items().await, 1);
+    assert_eq!(cloud.calls.lock().unwrap().len(), sent);
+}
+
+/// A filed question's items are kept on disk while it is open and dropped
+/// once it closes; at start, a core cancels the items an earlier run left
+/// open for a question it does not have.
+#[tokio::test]
+async fn items_left_open_by_an_earlier_run_are_cancelled_at_start() {
+    use super::inbox_transport::open_items;
+    let (base, _hits) = relaycast(false);
+    let asker = spawned_with_process(
+        "asker-restart",
+        Target::new(SessionKind::ClaudeTerminal, "sess-restart"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "pending"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            spawner: Arc::new(Running),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    let dir = core.config.app_data_dir.clone();
+    let input = two_questions();
+    let Escalation::Sent { reference, .. } =
+        core.escalate_question(&asker, asked_two(&input)).await
+    else {
+        panic!("filed");
+    };
+    let kept = open_items::read(&dir);
+    assert_eq!(kept[&reference].items, ["huq_item0001", "huq_item0002"]);
+    assert_eq!(kept[&reference].agent_id, asker.agent_id);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.join(open_items::FILE))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "owner-only");
+    }
+    // An open question this run has is left alone at start.
+    core.cancel_left_inbox_items().await;
+    assert!(cloud.calls("cancel").is_empty());
+
+    // One an earlier run filed, which this run does not have, is cancelled.
+    let mut left = kept[&reference].clone();
+    left.items = vec!["huq_left0001".into()];
+    open_items::remember(&dir, "qdeadbeef", left);
+    core.cancel_left_inbox_items().await;
+    assert_eq!(
+        cancelled_ids(&cloud),
+        ["huq_left0001".to_string()].into_iter().collect()
+    );
+    assert!(!open_items::read(&dir).contains_key("qdeadbeef"));
+
+    // Closing the question drops its entry.
+    expire_now(&reference);
+    core.expire_question(&reference).await;
+    until("its entry dropped", || {
+        !open_items::read(&dir).contains_key(&reference)
     })
     .await;
 }

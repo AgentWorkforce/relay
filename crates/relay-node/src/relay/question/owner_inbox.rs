@@ -112,6 +112,11 @@ fn chars(text: &str) -> usize {
 /// choices, and how to answer with who asks.
 struct Parts {
     number: String,
+    /// The header and its ": ", when it says something the text does not.
+    lead: String,
+    /// The question's text.
+    text: String,
+    /// `lead` and `text` together.
     words: String,
     labels: Vec<String>,
     tail: String,
@@ -123,12 +128,12 @@ fn parts(question: &Question, index: usize, total: usize, asker: &str) -> Parts 
     } else {
         String::new()
     };
-    let mut words = String::new();
+    let mut lead = String::new();
     if !question.header.is_empty() && question.header != question.text {
-        words.push_str(&question.header);
-        words.push_str(": ");
+        lead.push_str(&question.header);
+        lead.push_str(": ");
     }
-    words.push_str(&question.text);
+    let words = format!("{lead}{}", question.text);
     let listed = !question.options.is_empty() && !has_choices(question);
     let labels = if listed {
         question
@@ -153,10 +158,31 @@ fn parts(question: &Question, index: usize, total: usize, asker: &str) -> Parts 
     tail.push_str(&format!("\n\nAsked by {asker}."));
     Parts {
         number,
+        lead,
+        text: question.text.clone(),
         words,
         labels,
         tail,
     }
+}
+
+/// A question's own words in at most `room` characters: whole when they
+/// fit; otherwise the header is cut before the text, and never takes more
+/// than half the room the text needs, so a long header cannot crowd the
+/// question itself out.
+fn words_within(parts: &Parts, room: usize) -> String {
+    if chars(&parts.words) <= room {
+        return parts.words.clone();
+    }
+    let room = room.max(1);
+    let text_room = chars(&parts.text).min(room.saturating_sub(chars(&parts.lead).min(room / 2)));
+    let lead_room = room - text_room;
+    let lead = if lead_room == 0 {
+        String::new()
+    } else {
+        cut(&parts.lead, lead_room)
+    };
+    format!("{lead}{}", cut(&parts.text, text_room.max(1)))
 }
 
 /// What a text-listed question needs before its own words: its number,
@@ -180,11 +206,17 @@ pub fn fits(question: &Question, index: usize, total: usize, asker: &str) -> boo
 fn question_text(question: &Question, index: usize, total: usize, asker: &str) -> String {
     let parts = parts(question, index, total, asker);
     if parts.labels.is_empty() {
-        let text = format!("{}{}{}", parts.number, parts.words, parts.tail);
+        let room = MAX_QUESTION.saturating_sub(chars(&parts.number) + chars(&parts.tail));
+        let text = format!(
+            "{}{}{}",
+            parts.number,
+            words_within(&parts, room),
+            parts.tail
+        );
         return cut(&text, MAX_QUESTION);
     }
     let needed = required(&parts);
-    let words = cut(&parts.words, MAX_QUESTION.saturating_sub(needed).max(1));
+    let words = words_within(&parts, MAX_QUESTION.saturating_sub(needed).max(1));
     let left = MAX_QUESTION.saturating_sub(needed + chars(&words));
     let described = question
         .options
@@ -563,6 +595,35 @@ mod tests {
             })
             .collect();
         assert!(!fits(&long, 0, 1, "@a"));
+    }
+
+    #[test]
+    fn a_long_header_never_crowds_the_question_out() {
+        // An open question, and one listing 11 options in words, each with
+        // a header longer than the inbox takes.
+        let mut open = question(&[], false, true);
+        open.header = "h".repeat(5_000);
+        open.text = "Which region should the canary run in?".into();
+        let mut listed = open.clone();
+        listed.options = (1..=11)
+            .map(|n| Choice {
+                label: format!("option {n}"),
+                description: String::new(),
+            })
+            .collect();
+        for asked in [&open, &listed] {
+            assert!(fits(asked, 0, 1, "@a"));
+            let body = ask_body(asked, (0, 1), "@a", &source(), "k", 29);
+            let text = body["question"].as_str().unwrap();
+            assert!(text.chars().count() <= MAX_QUESTION);
+            assert!(
+                text.contains("Which region should the canary run in?"),
+                "{}",
+                &text[text.len() - 300..]
+            );
+            assert!(text.starts_with("hhh"));
+            assert!(text.ends_with("Asked by @a."));
+        }
     }
 
     #[test]
