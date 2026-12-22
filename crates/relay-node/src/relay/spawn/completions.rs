@@ -316,6 +316,7 @@ impl Core {
         let key = registration.workspace_key.as_ref().ok_or_else(invalid)?;
         let harness = HarnessId::from_name(&spawn.harness).ok_or_else(invalid)?;
         let request = SpawnRequest {
+            model_options: Default::default(),
             owner: None,
             task_id: None,
             invocation_id: spawn.invocation_id.clone(),

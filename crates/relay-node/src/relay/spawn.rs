@@ -727,6 +727,7 @@ pub(crate) mod tests {
 
     fn request(name: &str) -> SpawnRequest {
         SpawnRequest {
+            model_options: Default::default(),
             owner: None,
             task_id: None,
             invocation_id: format!("inv_{name}"),

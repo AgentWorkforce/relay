@@ -183,6 +183,7 @@ impl World {
 
 fn launch(directory: &Path, full_access: bool) -> Launch {
     Launch {
+        model_options: Default::default(),
         harness: ID,
         name: "g1".into(),
         text: "fix the build".into(),

@@ -523,6 +523,8 @@ impl SpawnFacet for CodexAdapter {
                 &launch.message_id,
                 START_TIMEOUT,
                 app_server::StartOptions {
+                    model: launch.model_options.model.as_deref(),
+                    reasoning_effort: launch.model_options.reasoning_effort.as_deref(),
                     created: Some(&|thread| {
                         // Bound before anything else learns of it, so every
                         // later read and delivery finds it in its own home.

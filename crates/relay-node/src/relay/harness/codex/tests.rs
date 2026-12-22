@@ -68,6 +68,7 @@ fn a_fork_reads_an_unarchived_thread_of_any_source() {
 
 fn launch(home: &Path) -> Launch {
     Launch {
+        model_options: Default::default(),
         harness: ID,
         name: "w1".into(),
         text: "hi".into(),

@@ -157,6 +157,7 @@ impl Core {
             error.text()
         ));
         let request = super::SpawnRequest {
+            model_options: Default::default(),
             owner: None,
             task_id: None,
             invocation_id: in_flight.intent.invocation_id.clone(),
