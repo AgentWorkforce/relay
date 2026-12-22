@@ -102,6 +102,7 @@ fn a_spawned_agy_is_its_discovered_conversation_and_answers_a_second_turn() {
         ready_timeout: READY_TIMEOUT,
     };
     let launch = Launch {
+        model_options: Default::default(),
         harness: ID,
         name: "agy-live".into(),
         text: "Reply with exactly: HI. Do not use any tools.".into(),

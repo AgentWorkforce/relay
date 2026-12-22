@@ -450,6 +450,7 @@ done
         agy.executable = Some(executable);
         agy.antigravity = Some(AntigravityConfig::from_env(&|_| None, &root));
         let launch = Launch {
+            model_options: Default::default(),
             harness: ID,
             name: "a1".into(),
             text: text.into(),
@@ -691,6 +692,7 @@ done
         let mut agy = adapter(&root, table.clone());
         agy.executable = Some(executable);
         let launch = Launch {
+            model_options: Default::default(),
             harness: ID,
             name: "a1".into(),
             text: "the task".into(),
