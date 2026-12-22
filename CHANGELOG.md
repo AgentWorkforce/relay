@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- fix(relay-node): recognize Codex guardian review threads (#2527, kvdb, 2026-12-22)
 - fix(relay-node): identify an Antigravity chat whose shell execs the relay CLI (#2530, khaliqgant, 2026-12-22)
 - fix(relay-node): attribute Antigravity callers across long sibling turns (#2524, khaliqgant, 2026-12-22)
 - fix(relay-node): owner-inbox follow-ups: restart, account switch and #2521 review (#2523, miyaontherelay, 2026-12-22)
