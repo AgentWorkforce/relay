@@ -319,6 +319,10 @@ pub enum RelayCommands {
         /// Read Agent Relay Dev's inbox instead of Agent Relay's.
         #[arg(long)]
         dev: bool,
+        /// The question hook: hands `ask_user_question` over, and nothing
+        /// else.
+        #[arg(long)]
+        question: bool,
     },
     /// Copilot's native lifecycle hook, installed by Agent Relay setup.
     CopilotHook {
@@ -333,7 +337,7 @@ pub enum RelayCommands {
         dev: bool,
         #[arg(long, conflicts_with = "dev")]
         profile: Option<String>,
-        #[arg(long, value_parser = ["start", "pre", "post", "stop"])]
+        #[arg(long, value_parser = ["start", "pre", "post", "stop", "question"])]
         event: String,
     },
     /// Antigravity App's managed idle-wake sidecar.
@@ -763,7 +767,7 @@ pub fn run(command: RelayCommands) -> Result<()> {
             socket,
             profile,
         } => relay::cli::codex_stop_hook(socket.as_deref(), &codex_hook_build(dev, profile)?),
-        RelayCommands::DevinHook { dev } => relay::cli::devin_hook(dev),
+        RelayCommands::DevinHook { dev, question } => relay::cli::devin_hook(dev, question),
         RelayCommands::CopilotHook { dev, event } => relay::cli::copilot_hook(dev, &event),
         RelayCommands::AntigravityHook {
             dev,

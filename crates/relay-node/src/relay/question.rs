@@ -1138,10 +1138,43 @@ impl Core {
         cwd: &str,
         limit: Duration,
     ) -> Option<String> {
+        let args = &text::copilot_args(args)?;
         let questions = text::copilot_questions(args)?;
+        self.escalate_tool_question_within(registration, questions, args, cwd, limit)
+            .await
+    }
+
+    /// Antigravity's `ask_question` (`args`), from `registration`'s
+    /// conversation, sent within `limit` (at most `ROUTE_LIMIT`, less when
+    /// the hook has less time left): the reason its tool call is denied with
+    /// once the question went to the inbox; `None` otherwise, and
+    /// Antigravity asks as usual.
+    pub(crate) async fn escalate_antigravity_question_within(
+        &self,
+        registration: &Registration,
+        args: &Value,
+        cwd: &str,
+        limit: Duration,
+    ) -> Option<String> {
+        let questions = text::antigravity_questions(args)?;
+        self.escalate_tool_question_within(registration, questions, args, cwd, limit)
+            .await
+    }
+
+    /// A tool's question a hook refuses once it is sent (Copilot's,
+    /// Antigravity's): the reason to refuse it with, or `None`, and the
+    /// harness asks as usual.
+    async fn escalate_tool_question_within(
+        &self,
+        registration: &Registration,
+        questions: Vec<text::Question>,
+        input: &Value,
+        cwd: &str,
+        limit: Duration,
+    ) -> Option<String> {
         let asked = Asked {
             questions,
-            input: args,
+            input,
             cwd,
             via: Via::Session,
         };
@@ -1705,13 +1738,19 @@ session: OpenCode did not confirm it. It is not sent again."
 
 impl Core {
     /// Whether an answer typed into `registration`'s session can reach it:
-    /// a Devin session only while Agent Relay's Devin hooks are on (they
-    /// carry it in), an already-open Grok session only while Grok lists it.
+    /// a Devin session while Agent Relay's Devin delivery hooks are on (they
+    /// carry it in) or while the ACP host this computer spawned it under
+    /// still runs (it types the answer in), an already-open Grok session
+    /// only while Grok lists it.
     /// Every other session takes its answer as it takes any message.
     async fn answer_reaches(&self, registration: &Registration) -> bool {
         match registration.target.kind {
+            // Devin's delivery hooks drain the answer; a Devin this
+            // computer spawned is answered through its ACP host instead,
+            // only while the spawner still finds that host running.
             crate::relay::store::SessionKind::Devin => {
                 self.settings().get(crate::relay::devin::SETTING) != Some(&Value::Bool(false))
+                    || self.spawned_process_alive(registration).await == Some(true)
             }
             // Pi and omp take an answer through the extension's live
             // binding, which the directory finds only while it holds.

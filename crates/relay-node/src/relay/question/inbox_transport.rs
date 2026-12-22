@@ -117,6 +117,7 @@ fn tool(kind: SessionKind, via: &Via) -> &'static str {
         (SessionKind::Grok | SessionKind::GrokOpen, _) => "ask_user_question",
         (SessionKind::Devin, _) => "ask_user_question",
         (SessionKind::OpenCode | SessionKind::OpenCodeOpen, _) => "question",
+        (SessionKind::Antigravity, _) => crate::relay::antigravity::QUESTION_TOOL,
         _ => "",
     }
 }
@@ -232,6 +233,24 @@ impl Core {
             }
         };
         let _sending = Sending(reference.clone());
+        // Each filing attempt's items are its own: an attempt a caller's
+        // deadline cut off cancels what it filed, and the same question
+        // asked again must not be handed one of those cancelled items back.
+        let mut attempt = [0_u8; 8];
+        if getrandom::getrandom(&mut attempt).is_err() {
+            attempt = (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64)
+                .to_le_bytes();
+        }
+        let key = format!(
+            "{key}-{}",
+            attempt
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
         let source = Source {
             harness: owner_inbox::harness(registration.target.kind).to_string(),
             session_id: registration.target.id.clone(),

@@ -117,7 +117,7 @@ fn hook_launcher(
     }
     let command = settings::installed_command(config, event).expect("managed hook installed");
     let pid = 9000
-        + ["start", "pre", "post", "stop"]
+        + ["start", "pre", "post", "stop", "question"]
             .iter()
             .position(|e| *e == event)
             .unwrap() as i32;
@@ -210,7 +210,7 @@ fn profile_sidecar_targets_its_own_core_and_refresh_respects_off() {
     let settings = AntigravitySettings::new(&config, helper_at("agent-relay-probe"));
     settings.set_enabled(true).unwrap();
     assert!(settings.enabled());
-    for event in ["start", "pre", "post", "stop"] {
+    for event in ["start", "pre", "post", "stop", "question"] {
         let command = super::settings::installed_command(&config, event).unwrap();
         assert!(command.ends_with(&format!(
             "antigravity-hook --event {event} --profile=-wakeqa"
@@ -407,6 +407,42 @@ fn hook_delivery_claims_offers_and_settles_from_transcript() {
         outcome,
         crate::relay::inject::InjectOutcome::Waiting(_)
     ));
+    // The question hook, proven like the others, takes no relay message:
+    // the core takes the question over after the proof. Its event from the
+    // stop hook's process is refused.
+    let question_helper = table.executable(200).unwrap();
+    table.insert(
+        201,
+        FakeProcess {
+            parent: hook_launcher(proof::PLATFORM, &config, &table, ls_pid, "question"),
+            uid: 501,
+            start: 41,
+            executable: Some(question_helper),
+            arguments: vec![
+                "agent-relay-probe".into(),
+                "antigravity-hook".into(),
+                "--event".into(),
+                "question".into(),
+            ],
+            cwd: Some(config.config_dir.clone()),
+            ..Default::default()
+        },
+    );
+    let question = json!({
+        "conversationId": SID_A,
+        "relayEvent": "question",
+        "relayBinding": binding,
+        "cwd": "/work/relay",
+        "toolCall": {"name": "ask_question", "args": {"questions": []}},
+    });
+    assert_eq!(
+        hook_answer(&config, &table, 501, 201, &question, &|| true),
+        Some(json!({}))
+    );
+    assert_eq!(
+        hook_answer(&config, &table, 501, 200, &question, &|| true),
+        None
+    );
     let payload = json!({
         "conversationId": SID_A,
         "relayEvent": "stop",
@@ -1987,6 +2023,37 @@ fn settings_extension_refresh_and_legacy_dev_cleanup() {
     let refreshed: serde_json::Value =
         serde_json::from_slice(&std::fs::read(cfg.hooks_file()).unwrap()).unwrap();
     assert_eq!(refreshed["agent-relay"]["Stop"][0]["timeout"], json!(10));
+    // The question hook: a PreToolUse group for `ask_question` alone, its
+    // command the helper's `--event question`, with time for the question.
+    let question = &refreshed["agent-relay"][settings::QUESTION_EVENT][0];
+    assert_eq!(question["matcher"], "^ask_question$");
+    assert_eq!(question["hooks"][0]["timeout"], json!(30));
+    assert_eq!(
+        question["hooks"][0]["command"],
+        json!(settings::hook_command(
+            proof::PLATFORM,
+            &helper_at("new-helper"),
+            settings::QUESTION_FLAG,
+            false
+        ))
+    );
+    assert_eq!(
+        settings::installed_command(&cfg, settings::QUESTION_FLAG).as_deref(),
+        question["hooks"][0]["command"].as_str()
+    );
+    // An install from before the question hook is brought up to date.
+    let mut older = refreshed.clone();
+    older["agent-relay"]
+        .as_object_mut()
+        .unwrap()
+        .remove(settings::QUESTION_EVENT);
+    std::fs::write(cfg.hooks_file(), serde_json::to_vec_pretty(&older).unwrap()).unwrap();
+    assert!(!updated.enabled());
+    updated.refresh().unwrap();
+    assert!(updated.enabled());
+    let upgraded: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(cfg.hooks_file()).unwrap()).unwrap();
+    assert_eq!(upgraded, refreshed);
 
     // Add a legacy owned `"agent-relay-dev"` entry beside `"agent-relay"` and
     // verify disabling cleans up both while preserving user entries.

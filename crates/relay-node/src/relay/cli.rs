@@ -676,10 +676,18 @@ pub fn claude_question_hook(socket: Option<&Path>, build: &Build) -> Result<()> 
 /// can never break the session it observes. `--dev` selects Agent Relay
 /// Dev's session socket (and drains an unmigrated legacy `inbox-dev.d` if
 /// present, without reading production's `inbox.d`).
-pub fn devin_hook(development: bool) -> Result<()> {
+///
+/// `question` is the question hook (`devin-hook --question`): it hands
+/// `ask_user_question` over and never drains the inbox. A plain
+/// `devin-hook` at PreToolUse, the question hook of an earlier build, hands
+/// it over too.
+pub fn devin_hook(development: bool, question: bool) -> Result<()> {
     let mut input = Vec::new();
     let _ = std::io::stdin().take(4 << 20).read_to_end(&mut input);
     let payload = serde_json::from_slice::<Value>(&input).unwrap_or_else(|_| json!({}));
+    if question && payload["hook_event_name"] != crate::relay::devin::QUESTION_EVENT {
+        return Ok(());
+    }
     let home = match paths::home() {
         Ok(home) => home,
         Err(_) => return Ok(()),
@@ -1974,7 +1982,7 @@ mod tests {
     }
 }
 
-mod antigravity_hook;
+pub(crate) mod antigravity_hook;
 pub use antigravity_hook::antigravity_hook;
 mod antigravity_sidecar;
 pub use antigravity_sidecar::antigravity_sidecar;

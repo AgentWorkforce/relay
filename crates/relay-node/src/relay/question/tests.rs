@@ -526,55 +526,6 @@ pub(crate) fn core_with(
     (core, temp)
 }
 
-/// `core_with`, in `dir`: a second core in the same `dir` is the first one
-/// restarted.
-fn core_in(
-    dir: &std::path::Path,
-    base: &str,
-    asker: &Registration,
-    on: bool,
-    plugins: crate::relay::daemon::Plugins,
-) -> Arc<Core> {
-    let temp = dir;
-    let config = crate::relay::daemon::Config {
-        paths: crate::relay::paths::CorePaths::for_socket(temp.join("core.sock")).unwrap(),
-        home: temp.into(),
-        app_data_dir: temp.join("app-data"),
-        env: std::collections::BTreeMap::new(),
-        version: "0.0.0-test".into(),
-        host_name: "Test Desk.local".into(),
-        rediscover_every: Duration::from_secs(3600),
-        push_timing: crate::relay::push::PushTiming::default(),
-        delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
-    };
-    let (core, _signals) = Core::with_plugins(config, plugins);
-    *core.workspace.lock().unwrap() = Some(crate::relay::workspace::Workspace {
-        key: Secret::new("rk_live_test"),
-        base_url: base.into(),
-        workspace_id: None,
-        source: crate::relay::workspace::WorkspaceSource::Cloud,
-        control_url: None,
-        gate_url: None,
-    });
-    let asker = asker.clone();
-    core.store
-        .remember(|store| {
-            store
-                .tokens
-                .insert(asker.name.clone(), Secret::new("at_live_asker"));
-            store.registrations.push(asker);
-            if on {
-                store.extras.question_escalation = Some(true);
-                store.extras.question_escalation_inbox = Some("triage".into());
-            } else {
-                // Escalation is on unless turned off: off is explicit.
-                store.extras.question_escalation = Some(false);
-            }
-        })
-        .unwrap();
-    core
-}
-
 fn asked(input: &Value) -> Asked<'_> {
     Asked {
         questions: text::claude_questions(input),
@@ -2143,6 +2094,33 @@ fn hook_asked(input: &Value) -> Asked<'_> {
     }
 }
 
+/// A spawner whose agents' processes are all running, or none.
+struct HostRunning(bool);
+
+impl crate::relay::spawn::launch::Spawner for HostRunning {
+    fn available(&self) -> Vec<crate::relay::harness::HarnessId> {
+        Vec::new()
+    }
+    fn launch(
+        &self,
+        _: &crate::relay::spawn::launch::Launch,
+        _: crate::relay::spawn::launch::Started,
+    ) -> Result<crate::relay::spawn::launch::Launched, crate::relay::spawn::launch::LaunchError>
+    {
+        Err(crate::relay::spawn::launch::LaunchError::Unavailable(
+            "test".into(),
+        ))
+    }
+    fn alive(
+        &self,
+        _: &Target,
+        process: Option<&crate::relay::spawn::launch::SpawnedProcess>,
+    ) -> bool {
+        self.0 && process.is_some()
+    }
+    fn stop(&self, _: &Target, _: Option<&crate::relay::spawn::launch::SpawnedProcess>) {}
+}
+
 /// The Devin hooks' setting, turned off since the hook was installed.
 struct DevinHooksOff;
 
@@ -2156,7 +2134,8 @@ impl crate::relay::agents::SettingsExtension for DevinHooksOff {
 }
 
 /// A question whose answer could never reach its session is not sent: a
-/// Devin session whose hooks were turned off, an already-open Grok session
+/// Devin session whose delivery hooks were turned off (and that Agent Relay
+/// did not spawn), an already-open Grok session
 /// Grok no longer lists. It is asked in the session as usual.
 #[tokio::test]
 async fn a_question_whose_answer_cannot_reach_the_session_is_asked_as_usual() {
@@ -2180,6 +2159,49 @@ async fn a_question_whose_answer_cannot_reach_the_session_is_asked_as_usual() {
         core.escalate_question(&devin, hook_asked(&input)).await,
         Escalation::Off
     );
+    // A Devin this computer spawned is answered through its ACP host: with
+    // the delivery hooks off its question goes to the inbox only while the
+    // spawner finds that host running, never for a spawn record alone.
+    let mut spawned = registration(
+        "asker-devin-spawned",
+        Target::new(SessionKind::Devin, "real-spawned"),
+        &base,
+    );
+    spawned.spawn = Some(
+        serde_json::from_value(json!({"nodeID": "node", "nodeName": "desk",
+            "invocationID": "inv", "harness": "devin",
+            "process": {"pid": 4242, "start": 7}}))
+        .unwrap(),
+    );
+    let mut no_process = spawned.clone();
+    no_process.spawn.as_mut().unwrap().process = None;
+    for (asker, running, sent) in [
+        (&spawned, true, true),
+        (&spawned, false, false),
+        (&no_process, true, false),
+    ] {
+        let (spawned_core, _spawned_temp) = core_with(
+            &base,
+            asker,
+            true,
+            crate::relay::daemon::Plugins {
+                settings: vec![Arc::new(DevinHooksOff)],
+                spawner: Arc::new(HostRunning(running)),
+                ..crate::relay::daemon::Plugins::default()
+            },
+        );
+        let escalation = spawned_core
+            .escalate_question(asker, hook_asked(&input))
+            .await;
+        assert_eq!(
+            matches!(escalation, Escalation::Sent { .. }),
+            sent,
+            "running {running}, process {:?}: {escalation:?}",
+            asker.spawn.as_ref().unwrap().process
+        );
+    }
+    assert_eq!(dm_count(&hits), 1);
+    hits.lock().unwrap().clear();
     let grok = registration(
         "asker-grok-gone",
         Target::new(
@@ -2248,6 +2270,911 @@ fn every_question_shape_keeps_the_caps() {
     let copilot = |choices: usize| json!({"question": "Which?", "choices": (0..choices).map(|j| format!("c{j}")).collect::<Vec<_>>()});
     assert!(text::copilot_questions(&copilot(text::MAX_OPTIONS)).is_some());
     assert!(text::copilot_questions(&copilot(text::MAX_OPTIONS + 1)).is_none());
+}
+
+/// A question fixture's `input`.
+fn question_fixture(text: &str) -> Value {
+    serde_json::from_str::<Value>(text).unwrap()["input"].clone()
+}
+
+/// The Copilot CLI 1.0.112's `ask_user` (`fixtures/questions/copilot-1.0.112-
+/// ...`), captured live: its `elicitation` form, sent to the inbox as one
+/// choice that also takes the sender's own words.
+#[tokio::test]
+async fn a_copilot_cli_form_question_goes_to_the_inbox() {
+    let (base, hits) = relaycast(false);
+    let input = question_fixture(include_str!(
+        "../fixtures/questions/copilot-1.0.112-pre-tool-use-ask-user.json"
+    ));
+    let args = &input["toolArgs"];
+    let asker = registration(
+        "asker-copilot-cli",
+        Target::new(SessionKind::Copilot, input["sessionId"].as_str().unwrap()),
+        &base,
+    );
+    let (core, _temp) = core(&base, &asker, true);
+    let reason = core
+        .escalate_copilot_question(&asker, args, "/work/project")
+        .await
+        .expect("sent");
+    assert!(reason.starts_with("Sent to @triage"), "{reason}");
+    assert_eq!(dm_count(&hits), 1);
+    let dm = hits
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|hit| hit.starts_with("POST /v1/dm"))
+        .cloned()
+        .unwrap();
+    for part in [
+        "Colour: Which colour should the button be?",
+        "1. Red",
+        "2. Blue",
+        "Choose a number, or answer in free text.",
+    ] {
+        assert!(dm.contains(part), "{part} not in {dm}");
+    }
+    // The same arguments as a JSON string, as GitHub's hook reference
+    // shows `toolArgs`: the open question, not a second message.
+    let again = core
+        .escalate_copilot_question(&asker, &json!(args.to_string()), "/work/project")
+        .await;
+    assert_eq!(again, Some(reason));
+    assert_eq!(dm_count(&hits), 1);
+    let questions = text::copilot_questions(args).unwrap();
+    let answers = text::resolve(&questions, "2").unwrap();
+    assert_eq!(answers[0].values, vec!["Blue".to_string()]);
+}
+
+/// Every field kind the Copilot CLI's `ask_user` form has, from the live
+/// four-field capture, and the shapes it never asks, which Copilot keeps.
+#[test]
+fn copilot_form_fields_become_questions() {
+    let input = question_fixture(include_str!(
+        "../fixtures/questions/copilot-1.0.112-pre-tool-use-ask-user-form.json"
+    ));
+    let questions = text::copilot_questions(&input["toolArgs"]).unwrap();
+    let by_id = |id: &str| questions.iter().find(|q| q.id == id).unwrap().clone();
+    assert_eq!(questions.len(), 4);
+    assert!(questions[0]
+        .text
+        .starts_with("Please provide these project settings.\n"));
+    assert!(questions.iter().all(|q| q.free));
+    let labels = |q: &Question| {
+        q.options
+            .iter()
+            .map(|c| c.label.clone())
+            .collect::<Vec<_>>()
+    };
+    let platforms = by_id("platforms");
+    assert!(platforms.multi);
+    assert_eq!(platforms.header, "Platforms");
+    assert_eq!(labels(&platforms), ["macOS", "Linux", "Windows"]);
+    let cache = by_id("cache");
+    assert!(!cache.multi);
+    assert_eq!(
+        cache.options,
+        vec![choice("Yes", "default"), choice("No", "")]
+    );
+    let name = by_id("name");
+    assert!(name.options.is_empty());
+    assert_eq!(name.header, "Project name");
+    let env = by_id("env");
+    assert_eq!(labels(&env), ["Development", "Staging", "Production"]);
+    assert_eq!(env.options[1].description, "default");
+    // One answer per field, in the order the message lists them.
+    let order: Vec<String> = questions.iter().map(|q| q.id.clone()).collect();
+    let answer: Vec<&str> = order
+        .iter()
+        .map(|id| match id.as_str() {
+            "platforms" => "1,2",
+            "cache" => "2",
+            "name" => "relay-hooks",
+            _ => "3",
+        })
+        .collect();
+    let answers = text::resolve(&questions, &answer.join("; ")).unwrap();
+    let line = text::answer_line("q0000abcd", &questions, &answers);
+    for part in [
+        "Platforms: 1. macOS, 2. Linux",
+        "Enable caching: 2. No",
+        "Project name: relay-hooks",
+        "Environment: 3. Production",
+    ] {
+        assert!(line.contains(part), "{part} not in {line}");
+    }
+
+    let field = |field: Value| json!({"message": "Which?", "requestedSchema": {"properties": {"f": field}}});
+    let one = text::copilot_questions(&field(json!({"type": "integer", "title": "Port"}))).unwrap();
+    assert_eq!(
+        (one[0].header.as_str(), one[0].text.as_str()),
+        ("Port", "Which?")
+    );
+    let described = text::copilot_questions(&field(
+        json!({"type": "string", "description": "Lower case", "oneOf": [{"const": "a", "title": "A"}]}),
+    ))
+    .unwrap();
+    assert_eq!(described[0].text, "Which? (Lower case)");
+    assert_eq!(described[0].options, vec![choice("A", "")]);
+    let many = |n: usize| {
+        let values: Vec<String> = (0..n).map(|i| format!("v{i}")).collect();
+        field(json!({"type": "string", "enum": values}))
+    };
+    assert!(text::copilot_questions(&many(text::MAX_OPTIONS)).is_some());
+    for bad in [
+        many(text::MAX_OPTIONS + 1),
+        field(json!({"type": "object"})),
+        field(json!({"title": "No type"})),
+        field(json!({"type": "string", "enum": [1, 2]})),
+        field(json!({"type": "string", "oneOf": [{"title": "No const"}]})),
+        field(json!({"type": "array", "items": {"type": "string"}})),
+        json!({"message": "Which?", "requestedSchema": {"properties": {}}}),
+        json!({"message": "", "requestedSchema": {"properties": {"f": {"type": "string"}}}}),
+        json!({"message": "Which?", "mode": "url", "url": "https://example.com",
+            "requestedSchema": {"properties": {"f": {"type": "string"}}}}),
+        json!({"message": "Which?", "requestedSchema": {"properties":
+            (0..=text::MAX_QUESTIONS).map(|i| (format!("f{i}"), json!({"type": "string"})))
+                .collect::<serde_json::Map<String, Value>>()}}),
+    ] {
+        assert_eq!(text::copilot_questions(&bad), None, "{bad}");
+    }
+    for bad in [json!("not json"), json!("[1]"), json!(7), Value::Null] {
+        assert_eq!(text::copilot_args(&bad), None, "{bad}");
+    }
+    let args = json!({"message": "Which?"});
+    assert_eq!(
+        text::copilot_args(&json!(args.to_string())),
+        Some(args.clone())
+    );
+    assert_eq!(text::copilot_args(&args), Some(args));
+}
+
+/// Codex 0.154 (from its source), 0.170 and 0.179 (captured live) hand
+/// `request_user_input` to the PreToolUse hook in one shape; each is read
+/// whole, each question taking an answer in the user's own words.
+#[test]
+fn codex_hook_payloads_keep_their_shape_across_versions() {
+    for (version, text) in [
+        (
+            "0.154",
+            include_str!("../fixtures/questions/codex-0.154-pre-tool-use-request-user-input.json"),
+        ),
+        (
+            "0.170",
+            include_str!("../fixtures/questions/codex-0.170-pre-tool-use-request-user-input.json"),
+        ),
+        (
+            "0.179",
+            include_str!("../fixtures/questions/codex-0.179-pre-tool-use-request-user-input.json"),
+        ),
+    ] {
+        let input = question_fixture(text);
+        for key in ["session_id", "turn_id", "cwd"] {
+            assert!(input[key].is_string(), "{version}: {key}");
+        }
+        assert_eq!(input["hook_event_name"], "PreToolUse", "{version}");
+        assert_eq!(input["tool_name"], "request_user_input", "{version}");
+        let asked = input["tool_input"]["questions"].as_array().unwrap();
+        let questions = text::codex_tool_questions(&input["tool_input"]).unwrap();
+        assert_eq!(questions.len(), asked.len(), "{version}");
+        for (question, raw) in questions.iter().zip(asked) {
+            assert_eq!(question.id, raw["id"].as_str().unwrap(), "{version}");
+            assert_eq!(question.text, raw["question"].as_str().unwrap());
+            assert_eq!(
+                question.options.len(),
+                raw["options"].as_array().unwrap().len()
+            );
+            assert!(question.free && !question.multi, "{version}");
+        }
+    }
+}
+
+/// Antigravity's `ask_question` (`fixtures/questions/agy-1.6.1-...`, from
+/// agy's own hook reference and tool schema): sent once to the inbox, each
+/// question with its options and Antigravity's write-in; another shape asks
+/// nothing, and Antigravity shows it.
+#[tokio::test]
+async fn an_antigravity_question_goes_to_the_inbox() {
+    let (base, hits) = relaycast(false);
+    let input = question_fixture(include_str!(
+        "../fixtures/questions/agy-1.6.1-pre-tool-use-ask-question.json"
+    ));
+    assert_eq!(
+        input["toolCall"]["name"],
+        crate::relay::antigravity::QUESTION_TOOL
+    );
+    let args = &input["toolCall"]["args"];
+    let asker = registration(
+        "asker-agy",
+        Target::new(
+            SessionKind::Antigravity,
+            input["conversationId"].as_str().unwrap(),
+        ),
+        &base,
+    );
+    let (core, _temp) = core(&base, &asker, true);
+    let reason = core
+        .escalate_antigravity_question_within(&asker, args, "/work/project", ROUTE_LIMIT)
+        .await
+        .expect("sent");
+    assert!(reason.starts_with("Sent to @triage"), "{reason}");
+    assert_eq!(
+        core.escalate_antigravity_question_within(&asker, args, "/work/project", ROUTE_LIMIT)
+            .await,
+        Some(reason),
+        "the open question, not a second message"
+    );
+    assert_eq!(dm_count(&hits), 1);
+    let dm = hits
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|hit| hit.starts_with("POST /v1/dm"))
+        .cloned()
+        .unwrap();
+    for part in [
+        "(1/2) Which cache should the service use?",
+        "2. In-memory",
+        "(2/2) Which endpoints should be cached?",
+        "Choose one or more (comma-separated numbers), or answer in free text.",
+    ] {
+        assert!(dm.contains(part), "{part} not in {dm}");
+    }
+    let questions = text::antigravity_questions(args).unwrap();
+    assert!(!questions[0].multi && questions[1].multi);
+    assert!(questions.iter().all(|q| q.free));
+    let answers = text::resolve(&questions, "1; 1,3").unwrap();
+    assert_eq!(answers[1].values, ["GET /items", "GET /orders"]);
+    for bad in [
+        json!({}),
+        json!({"questions": []}),
+        json!({"questions": [{"question": "Which?"}]}),
+        json!({"questions": [{"question": "Which?", "options": [{"label": "A"}]}]}),
+        json!({"questions": [{"question": "", "options": ["A", "B"]}]}),
+        json!({"questions": [{"question": "Which?", "options": ["A", "B"], "is_multi_select": "yes"}]}),
+    ] {
+        assert_eq!(text::antigravity_questions(&bad), None, "{bad}");
+        assert_eq!(
+            core.escalate_antigravity_question_within(&asker, &bad, "", ROUTE_LIMIT)
+                .await,
+            None,
+            "{bad}"
+        );
+    }
+    assert_eq!(dm_count(&hits), 1);
+}
+
+/// A Cloud that serves the owner inbox's question routes: it keeps what was
+/// filed and cancelled, and answers each item's read with the next status
+/// it was given (the last one from then on).
+struct InboxCloud {
+    calls: Mutex<Vec<(String, String, Option<Value>)>>,
+    reads: Mutex<std::collections::VecDeque<Value>>,
+    /// Filing is refused with this, after `file_delay`.
+    file_error: Option<crate::relay::cloud_session::CloudError>,
+    file_delay: Duration,
+    /// The Relaycast origin the owner's person identity is on, for the
+    /// direct-message fallback.
+    relaycast: String,
+}
+
+impl InboxCloud {
+    fn new(reads: impl IntoIterator<Item = Value>) -> Arc<InboxCloud> {
+        Arc::new(InboxCloud {
+            calls: Mutex::default(),
+            reads: Mutex::new(reads.into_iter().collect()),
+            file_error: None,
+            file_delay: Duration::ZERO,
+            relaycast: String::new(),
+        })
+    }
+    fn refusing(
+        relaycast: &str,
+        error: Option<crate::relay::cloud_session::CloudError>,
+        delay: Duration,
+    ) -> Arc<InboxCloud> {
+        Arc::new(InboxCloud {
+            calls: Mutex::default(),
+            reads: Mutex::default(),
+            file_error: error,
+            file_delay: delay,
+            relaycast: relaycast.into(),
+        })
+    }
+    /// The bodies of calls of `kind`: `file` (with a question), `read`
+    /// (a request id alone) or `cancel`.
+    fn calls(&self, kind: &str) -> Vec<Value> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(_, _, body)| body.clone())
+            .filter(|body| kind_of(body) == kind)
+            .collect()
+    }
+    fn paths(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(method, path, _)| format!("{method} {path}"))
+            .collect()
+    }
+}
+
+fn kind_of(body: &Value) -> &'static str {
+    if body.get("question").is_some() {
+        "file"
+    } else if body["cancel"] == true {
+        "cancel"
+    } else {
+        "read"
+    }
+}
+
+impl crate::relay::cloud_session::CloudAccess for InboxCloud {
+    fn account(&self) -> Option<crate::relay::cloud_session::CloudAccount> {
+        Some(crate::relay::cloud_session::CloudAccount {
+            site_url: "https://agentrelay.example".into(),
+            workspace_id: "ws-1".into(),
+            user_id: Some("user-owner".into()),
+        })
+    }
+    fn agent_owner(&self) -> Option<crate::relay::cloud_session::AgentOwner> {
+        None
+    }
+    fn request(
+        &self,
+        method: &'static str,
+        path: String,
+        body: Option<Value>,
+    ) -> futures_util::future::BoxFuture<'_, Result<Value, crate::relay::cloud_session::CloudError>>
+    {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((method.into(), path.clone(), body.clone()));
+        if path.ends_with("/messaging/identity/credential") {
+            let base = self.relaycast.clone();
+            return Box::pin(async move {
+                Ok(
+                    json!({"identity": {"name": "owner", "agentId": "agent-owner",
+                    "token": "at_live_owner", "relaycastUrl": base}}),
+                )
+            });
+        }
+        let body = body.unwrap_or_default();
+        if kind_of(&body) == "file" && (self.file_error.is_some() || !self.file_delay.is_zero()) {
+            let (error, delay) = (self.file_error.clone(), self.file_delay);
+            return Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                match error {
+                    Some(error) => Err(error),
+                    None => Ok(json!({"data": {"request_id": "huq_late0001"}})),
+                }
+            });
+        }
+        let answer = match kind_of(&body) {
+            "file" => {
+                let filed = self.calls("file").len();
+                json!({"data": {"request_id": format!("huq_item{filed:04}"), "status": "pending"}})
+            }
+            "read" => {
+                let mut reads = self.reads.lock().unwrap();
+                if reads.len() > 1 {
+                    reads.pop_front().unwrap()
+                } else {
+                    reads
+                        .front()
+                        .cloned()
+                        .unwrap_or(json!({"status": "pending"}))
+                }
+            }
+            _ => json!({"status": "cancelled"}),
+        };
+        Box::pin(async move { Ok(answer) })
+    }
+}
+
+fn inbox_core(
+    base: &str,
+    asker: &Registration,
+    cloud: &Arc<InboxCloud>,
+    injector: &Arc<Scripted>,
+) -> (Arc<Core>, tempfile::TempDir) {
+    let (core, temp) = core_with(
+        base,
+        asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    // Nobody named: the owner's inbox.
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    (core, temp)
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// With nobody named, a question is filed in the owner's inbox with a
+/// severity and its options as choices, proved by the asking agent's own
+/// token; the tapped choice is typed into the session, and no direct
+/// message is sent.
+#[tokio::test]
+async fn a_question_is_filed_in_the_owners_inbox_and_its_tapped_answer_typed() {
+    let (base, hits) = relaycast(false);
+    let asker = registration(
+        "asker-inbox",
+        Target::new(SessionKind::ClaudeTerminal, "sess-inbox"),
+        &base,
+    );
+    let cloud = InboxCloud::new([
+        json!({"status": "pending"}),
+        json!({"data": {"status": "answered", "answer": "SQLite", "choice_ids": ["o2"], "choice_id": "o2"}}),
+    ]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let escalation = core.escalate_question(&asker, asked(&input())).await;
+    let Escalation::Sent { reference, inbox } = &escalation else {
+        panic!("{escalation:?}");
+    };
+    assert_eq!(inbox, owner_inbox::INBOX);
+    assert!(reason(inbox, reference).contains("Needs your input"));
+    let filed = cloud.calls("file");
+    assert_eq!(filed.len(), 1, "{filed:?}");
+    assert!(cloud
+        .paths()
+        .iter()
+        .all(|path| path == "POST /workspaces/ws-1/messaging/owner-questions"));
+    let body = filed[0].clone();
+    assert_eq!(body["severity"], "blocking");
+    assert_eq!(
+        body["expires_in_minutes"], 29,
+        "a minute before the question"
+    );
+    assert_eq!(body["agent_id"], "agent-asker-inbox");
+    assert_eq!(body["agent_token"], "at_live_asker");
+    assert_eq!(body["choices"][0]["id"], "o1");
+    assert_eq!(body["choices"][0]["label"], "Postgres");
+    assert_eq!(body["choices"][1]["label"], "SQLite");
+    assert_eq!(body["source"]["harness"], "Claude Code");
+    assert_eq!(body["source"]["tool"], "AskUserQuestion");
+    let key = body["idempotency_key"].as_str().unwrap();
+    assert!(
+        key.starts_with("question-") && key.ends_with("-0") && key.len() <= 128,
+        "{key}"
+    );
+    until("the answer", || !injector.typed().is_empty()).await;
+    assert_eq!(
+        injector.typed(),
+        vec![format!("[Answer to question {reference}] 2. SQLite")]
+    );
+    until("the record settled", || {
+        state_of(reference) == Some(State::Answered)
+    })
+    .await;
+    assert!(
+        hits.lock()
+            .unwrap()
+            .iter()
+            .all(|hit| !hit.starts_with("POST /v1/dm")),
+        "no direct message: {:?}",
+        hits.lock().unwrap()
+    );
+    // Asked again once answered: a new item, not the old one replayed.
+    let again = core.escalate_question(&asker, asked(&input())).await;
+    assert!(matches!(&again, Escalation::Sent { reference: other, .. } if other != reference));
+}
+
+/// A gate-only install files in the inbox too, proved by the agent's
+/// relaygate token, which the site checks with relaygate.
+#[tokio::test]
+async fn a_gate_only_question_is_filed_in_the_inbox() {
+    let (base, _hits) = relaycast(false);
+    let asker = registration(
+        "asker-gate-inbox",
+        Target::new(SessionKind::ClaudeTerminal, "sess-gate-inbox"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "pending"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    core.workspace.lock().unwrap().as_mut().unwrap().gate_url = Some(base.clone());
+    assert!(core.delegation_unavailable().is_some(), "gate-only");
+    let escalation = core.escalate_question(&asker, asked(&input())).await;
+    assert!(
+        matches!(&escalation, Escalation::Sent { inbox, .. } if inbox == owner_inbox::INBOX),
+        "{escalation:?}"
+    );
+    let filed = cloud.calls("file");
+    assert_eq!(filed.len(), 1, "{filed:?}");
+    assert_eq!(filed[0]["agent_id"], "agent-asker-gate-inbox");
+}
+
+/// The same question asked again while it is open is not filed again; a
+/// direct message cannot answer an inbox question.
+#[tokio::test]
+async fn an_open_inbox_question_is_filed_once_and_no_dm_answers_it() {
+    let (base, _hits) = relaycast(false);
+    let asker = registration(
+        "asker-inbox-once",
+        Target::new(SessionKind::ClaudeTerminal, "sess-inbox-once"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "pending"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let first = core.escalate_question(&asker, asked(&input())).await;
+    let second = core.escalate_question(&asker, asked(&input())).await;
+    let (Escalation::Sent { reference: a, .. }, Escalation::Sent { reference: b, .. }) =
+        (&first, &second)
+    else {
+        panic!("{first:?} {second:?}");
+    };
+    assert_eq!(a, b);
+    assert_eq!(cloud.calls("file").len(), 1);
+    let token = Secret::new("at_live_asker");
+    let answer = reply("d-inbox-once", "agent-owner", &format!("answer {a} 1"));
+    let outcome = core
+        .question_reply(&asker, &answer, (base.as_str(), &token))
+        .await;
+    assert!(!matches!(outcome, OwnerReply::Settled(ref detail) if detail.ends_with("answered")));
+    assert_eq!(state_of(a), Some(State::Open));
+    assert!(injector.typed().is_empty());
+}
+
+/// An item that expires or is cancelled in the inbox closes the question:
+/// the session is told to continue without it, once.
+#[tokio::test]
+async fn an_item_closed_in_the_inbox_tells_the_session_to_go_on() {
+    let (base, _hits) = relaycast(false);
+    // A spawned Claude whose process runs: a session that is still there.
+    let asker = spawned_with_process(
+        "asker-inbox-closed",
+        Target::new(SessionKind::ClaudeTerminal, "sess-inbox-closed"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "expired"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            spawner: Arc::new(Running),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    let Escalation::Sent { reference, .. } = core.escalate_question(&asker, asked(&input())).await
+    else {
+        panic!("filed");
+    };
+    until("the session told", || !injector.typed().is_empty()).await;
+    assert_eq!(injector.typed(), vec![text::expired_line(&reference)]);
+    assert_eq!(state_of(&reference), Some(State::Expired));
+    // The item still open is cancelled; the closed one needs nothing.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(injector.typed().len(), 1, "told once");
+}
+
+/// Several questions in one call are filed as one item each, answered
+/// together; a free-text answer is taken where the question takes words.
+#[tokio::test]
+async fn several_questions_are_several_items_answered_together() {
+    let (base, _hits) = relaycast(false);
+    let asker = registration(
+        "asker-inbox-many",
+        Target::new(SessionKind::ClaudeTerminal, "sess-inbox-many"),
+        &base,
+    );
+    let input = json!({"questions": [
+        {"question": "Ship it?", "header": "Ship", "options": [
+            {"label": "Yes", "description": ""}, {"label": "No", "description": ""}],
+         "multiSelect": false},
+        {"question": "Which port?", "header": "Port", "options": [
+            {"label": "8080", "description": ""}, {"label": "9090", "description": ""}],
+         "multiSelect": false}]});
+    let cloud = InboxCloud::new([
+        json!({"status": "answered", "choice_ids": ["yes"], "answer": "Yes"}),
+        json!({"status": "answered", "choice_ids": ["o2"], "answer": "9090"}),
+    ]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let asked = Asked {
+        questions: text::claude_questions(&input),
+        input: &input,
+        cwd: "",
+        via: Via::Session,
+    };
+    let Escalation::Sent { reference, .. } = core.escalate_question(&asker, asked).await else {
+        panic!("filed");
+    };
+    let filed = cloud.calls("file");
+    assert_eq!(filed.len(), 2);
+    let first = filed[0].clone();
+    assert_eq!(first["choices"][0]["id"], "yes");
+    assert!(first["question"]
+        .as_str()
+        .unwrap()
+        .starts_with("(1 of 2) Ship: Ship it?"));
+    until("the answer", || !injector.typed().is_empty()).await;
+    assert_eq!(
+        injector.typed(),
+        vec![format!(
+            "[Answer to question {reference}] Ship: 1. Yes; Port: 2. 9090"
+        )]
+    );
+}
+
+/// An inbox that refuses the question (an expired sign-in, a 403, an older
+/// route shape) or does not answer in time is no reason to lose it: it goes
+/// to the owner as a direct message, as before the inbox took questions.
+#[tokio::test]
+async fn a_refusing_or_slow_inbox_falls_back_to_a_direct_message() {
+    use crate::relay::cloud_session::CloudError;
+    let cases = [
+        ("rejected", Some(CloudError::Rejected), Duration::ZERO),
+        (
+            "forbidden",
+            Some(CloudError::Status {
+                status: 403,
+                message: None,
+                code: None,
+            }),
+            Duration::ZERO,
+        ),
+        (
+            "old-shape",
+            Some(CloudError::Status {
+                status: 422,
+                message: None,
+                code: None,
+            }),
+            Duration::ZERO,
+        ),
+        ("slow", None, Duration::from_millis(600)),
+    ];
+    for (case, error, delay) in cases {
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(ACCEPT));
+        let (base, hits) = relaycast_with(mode, &[("owner", "agent-owner")]);
+        let asker = registration(
+            &format!("asker-fallback-{case}"),
+            Target::new(SessionKind::ClaudeTerminal, format!("sess-fallback-{case}")),
+            &base,
+        );
+        let cloud = InboxCloud::refusing(&base, error, delay);
+        let injector = Scripted::new([]);
+        let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+        let escalation = core.escalate_question(&asker, asked(&input())).await;
+        assert!(
+            matches!(&escalation, Escalation::Sent { inbox, .. } if inbox == "owner"),
+            "{case}: {escalation:?}"
+        );
+        let dms = hits
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|hit| hit.starts_with("POST /v1/dm"))
+            .count();
+        assert_eq!(dms, 1, "{case}");
+        if case == "slow" {
+            // The late item is cancelled once it is filed.
+            until("the late item cancelled", || {
+                !cloud.calls("cancel").is_empty()
+            })
+            .await;
+            assert_eq!(cloud.calls("cancel")[0]["request_id"], "huq_late0001");
+        }
+    }
+}
+
+/// A spawned Codex's request whose item closes in the inbox is answered
+/// with no answers at once, not left waiting for the question's expiry.
+#[tokio::test]
+async fn a_codex_request_is_released_when_its_item_closes() {
+    let (base, _hits) = relaycast(false);
+    let thread = "thread-inbox-codex";
+    let asker = registration(
+        "asker-inbox-codex",
+        Target::new(SessionKind::Codex, thread),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "cancelled"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let notice = drive::open_request(
+        thread,
+        json!({"id": 9, "method": "item/tool/requestUserInput", "params": {
+            "threadId": thread, "turnId": "t", "itemId": "i",
+            "questions": [{"id": "db", "header": "Database", "question": "Which?",
+                "options": [{"label": "Postgres", "description": ""},
+                            {"label": "SQLite", "description": ""}]}],
+        }}),
+    );
+    assert!(core.escalate_codex_question(&asker, &notice).await);
+    assert_eq!(cloud.calls("file").len(), 1, "filed in the inbox");
+    until("the request answered", || {
+        drive::recorded_answer(&notice.reference).is_some()
+    })
+    .await;
+    assert_eq!(
+        drive::recorded_answer(&notice.reference),
+        Some(json!({"answers": {}}))
+    );
+    assert!(
+        injector.typed().is_empty(),
+        "a Codex request is answered, not typed"
+    );
+}
+
+/// A question that just fell back to a direct message is not filed in the
+/// inbox by its same ask a moment later: one record, one direct message.
+#[tokio::test]
+async fn the_same_ask_after_a_fallback_follows_it_to_the_direct_message() {
+    use crate::relay::cloud_session::CloudError;
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(ACCEPT));
+    let (base, hits) = relaycast_with(mode, &[("owner", "agent-owner")]);
+    let asker = registration(
+        "asker-fell-back",
+        Target::new(SessionKind::ClaudeTerminal, "sess-fell-back"),
+        &base,
+    );
+    let cloud = InboxCloud::refusing(
+        &base,
+        Some(CloudError::Rejected),
+        Duration::from_millis(100),
+    );
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    // Asked twice at once: the second waits on the first's filing, which
+    // the inbox refuses after a moment.
+    let input = input();
+    let (first, second) = tokio::join!(
+        core.escalate_question(&asker, asked(&input)),
+        core.escalate_question(&asker, asked(&input)),
+    );
+    let (Escalation::Sent { reference: a, .. }, Escalation::Sent { reference: b, .. }) =
+        (&first, &second)
+    else {
+        panic!("{first:?} {second:?}");
+    };
+    assert_eq!(a, b, "the one direct message");
+    assert_eq!(cloud.calls("file").len(), 1, "tried in the inbox once");
+    let dms = hits
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|hit| hit.starts_with("POST /v1/dm"))
+        .count();
+    assert_eq!(dms, 1);
+}
+
+/// A spawned Grok's question, in the shape Grok 1.0.116's hook hands it
+/// over (`fixtures/questions/grok-1.0.116-...`): it goes to the inbox once
+/// with its two questions and their options, and the inbox's answer, the
+/// multi-select one with two choices, is handed to the session's message
+/// delivery (a stand-in here) as one line naming each choice.
+#[tokio::test]
+async fn a_grok_question_reaches_the_inbox_and_its_answer_is_handed_on_as_one_line() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../fixtures/questions/grok-1.0.116-pre-tool-use-ask-user-question.json"
+    ))
+    .unwrap();
+    let input = fixture["input"]["tool_input"].clone();
+    let (base, hits) = relaycast(false);
+    let asker = registration(
+        "asker-grok",
+        Target::new(
+            SessionKind::Grok,
+            fixture["input"]["session_id"].as_str().unwrap(),
+        ),
+        &base,
+    );
+    let injector = Scripted::new([]);
+    let (core, _temp) = scripted_core(&base, &asker, &injector);
+    let escalation = core.escalate_question(&asker, hook_asked(&input)).await;
+    let Escalation::Sent { reference, inbox } = escalation else {
+        panic!("{escalation:?}");
+    };
+    assert_eq!(inbox, "triage");
+    assert_eq!(dm_count(&hits), 1);
+    let sent = hits
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|hit| hit.starts_with("POST /v1/dm"))
+        .cloned()
+        .unwrap();
+    for text in ["Which features should I add?", "Billing", "Beacon"] {
+        assert!(sent.contains(text), "{text}: {sent}");
+    }
+    assert!(sent.contains("Choose one or more"), "{sent}");
+    let token = Secret::new("at_live_asker");
+    let answer = reply(
+        "d-grok",
+        "agent-triage",
+        &format!("answer {reference} 1,3; Atlas"),
+    );
+    let OwnerReply::Settled(_) = core
+        .question_reply(&asker, &answer, (base.as_str(), &token))
+        .await
+    else {
+        panic!("settled");
+    };
+    let typed = injector.typed();
+    assert_eq!(typed.len(), 1, "{typed:?}");
+    for choice in ["Auth", "Billing", "Atlas"] {
+        assert!(typed[0].contains(choice), "{choice}: {}", typed[0]);
+    }
+    assert!(!typed[0].contains("Search"), "{}", typed[0]);
+    assert_eq!(state_of(&reference), Some(State::Answered));
+}
+
+/// `core_with`, in `dir`: a second core in the same `dir` is the first one
+/// restarted.
+fn core_in(
+    dir: &std::path::Path,
+    base: &str,
+    asker: &Registration,
+    on: bool,
+    plugins: crate::relay::daemon::Plugins,
+) -> Arc<Core> {
+    let temp = dir;
+    let config = crate::relay::daemon::Config {
+        paths: crate::relay::paths::CorePaths::for_socket(temp.join("core.sock")).unwrap(),
+        home: temp.into(),
+        app_data_dir: temp.join("app-data"),
+        env: std::collections::BTreeMap::new(),
+        version: "0.0.0-test".into(),
+        host_name: "Test Desk.local".into(),
+        rediscover_every: Duration::from_secs(3600),
+        push_timing: crate::relay::push::PushTiming::default(),
+        delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
+    };
+    let (core, _signals) = Core::with_plugins(config, plugins);
+    *core.workspace.lock().unwrap() = Some(crate::relay::workspace::Workspace {
+        key: Secret::new("rk_live_test"),
+        base_url: base.into(),
+        workspace_id: None,
+        source: crate::relay::workspace::WorkspaceSource::Cloud,
+        control_url: None,
+        gate_url: None,
+    });
+    let asker = asker.clone();
+    core.store
+        .remember(|store| {
+            store
+                .tokens
+                .insert(asker.name.clone(), Secret::new("at_live_asker"));
+            store.registrations.push(asker);
+            if on {
+                store.extras.question_escalation = Some(true);
+                store.extras.question_escalation_inbox = Some("triage".into());
+            } else {
+                // Escalation is on unless turned off: off is explicit.
+                store.extras.question_escalation = Some(false);
+            }
+        })
+        .unwrap();
+    core
 }
 
 /// A managed OpenCode server as the injector reads it: its pending
@@ -2938,590 +3865,6 @@ async fn a_spawned_opencode_question_not_with_the_inbox_gets_no_answer() {
     core.poll_opencode_questions().await;
     assert_eq!(no_answers(&server), ["que_sp_expiring"]);
     assert_eq!(dm_count(&hits), 1, "never offered again");
-}
-
-/// A Cloud that serves the owner inbox's question routes: it keeps what was
-/// filed and cancelled, and answers each item's read with the next status
-/// it was given (the last one from then on).
-struct InboxCloud {
-    calls: Mutex<Vec<(String, String, Option<Value>)>>,
-    reads: Mutex<std::collections::VecDeque<Value>>,
-    /// Filing is refused with this, after `file_delay`.
-    file_error: Option<crate::relay::cloud_session::CloudError>,
-    file_delay: Duration,
-    /// The Relaycast origin the owner's person identity is on, for the
-    /// direct-message fallback.
-    relaycast: String,
-}
-
-impl InboxCloud {
-    fn new(reads: impl IntoIterator<Item = Value>) -> Arc<InboxCloud> {
-        Arc::new(InboxCloud {
-            calls: Mutex::default(),
-            reads: Mutex::new(reads.into_iter().collect()),
-            file_error: None,
-            file_delay: Duration::ZERO,
-            relaycast: String::new(),
-        })
-    }
-    fn refusing(
-        relaycast: &str,
-        error: Option<crate::relay::cloud_session::CloudError>,
-        delay: Duration,
-    ) -> Arc<InboxCloud> {
-        Arc::new(InboxCloud {
-            calls: Mutex::default(),
-            reads: Mutex::default(),
-            file_error: error,
-            file_delay: delay,
-            relaycast: relaycast.into(),
-        })
-    }
-    /// The bodies of calls of `kind`: `file` (with a question), `read`
-    /// (a request id alone) or `cancel`.
-    fn calls(&self, kind: &str) -> Vec<Value> {
-        self.calls
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|(_, _, body)| body.clone())
-            .filter(|body| kind_of(body) == kind)
-            .collect()
-    }
-    fn paths(&self) -> Vec<String> {
-        self.calls
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(method, path, _)| format!("{method} {path}"))
-            .collect()
-    }
-}
-
-fn kind_of(body: &Value) -> &'static str {
-    if body.get("question").is_some() {
-        "file"
-    } else if body["cancel"] == true {
-        "cancel"
-    } else {
-        "read"
-    }
-}
-
-impl crate::relay::cloud_session::CloudAccess for InboxCloud {
-    fn account(&self) -> Option<crate::relay::cloud_session::CloudAccount> {
-        Some(crate::relay::cloud_session::CloudAccount {
-            site_url: "https://agentrelay.example".into(),
-            workspace_id: "ws-1".into(),
-            user_id: Some("user-owner".into()),
-        })
-    }
-    fn agent_owner(&self) -> Option<crate::relay::cloud_session::AgentOwner> {
-        None
-    }
-    fn request(
-        &self,
-        method: &'static str,
-        path: String,
-        body: Option<Value>,
-    ) -> futures_util::future::BoxFuture<'_, Result<Value, crate::relay::cloud_session::CloudError>>
-    {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((method.into(), path.clone(), body.clone()));
-        if path.ends_with("/messaging/identity/credential") {
-            let base = self.relaycast.clone();
-            return Box::pin(async move {
-                Ok(
-                    json!({"identity": {"name": "owner", "agentId": "agent-owner",
-                    "token": "at_live_owner", "relaycastUrl": base}}),
-                )
-            });
-        }
-        let body = body.unwrap_or_default();
-        if kind_of(&body) == "file" && (self.file_error.is_some() || !self.file_delay.is_zero()) {
-            let (error, delay) = (self.file_error.clone(), self.file_delay);
-            return Box::pin(async move {
-                tokio::time::sleep(delay).await;
-                match error {
-                    Some(error) => Err(error),
-                    None => Ok(json!({"data": {"request_id": "huq_late0001"}})),
-                }
-            });
-        }
-        let answer = match kind_of(&body) {
-            "file" => {
-                let filed = self.calls("file").len();
-                json!({"data": {"request_id": format!("huq_item{filed:04}"), "status": "pending"}})
-            }
-            "read" => {
-                let mut reads = self.reads.lock().unwrap();
-                if reads.len() > 1 {
-                    reads.pop_front().unwrap()
-                } else {
-                    reads
-                        .front()
-                        .cloned()
-                        .unwrap_or(json!({"status": "pending"}))
-                }
-            }
-            _ => json!({"status": "cancelled"}),
-        };
-        Box::pin(async move { Ok(answer) })
-    }
-}
-
-fn inbox_core(
-    base: &str,
-    asker: &Registration,
-    cloud: &Arc<InboxCloud>,
-    injector: &Arc<Scripted>,
-) -> (Arc<Core>, tempfile::TempDir) {
-    let (core, temp) = core_with(
-        base,
-        asker,
-        true,
-        crate::relay::daemon::Plugins {
-            cloud: cloud.clone(),
-            injector: injector.clone(),
-            ..crate::relay::daemon::Plugins::default()
-        },
-    );
-    // Nobody named: the owner's inbox.
-    core.store
-        .remember(|store| store.extras.question_escalation_inbox = None)
-        .unwrap();
-    (core, temp)
-}
-
-async fn until(what: &str, done: impl Fn() -> bool) {
-    for _ in 0..200 {
-        if done() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("timed out waiting for {what}");
-}
-
-/// With nobody named, a question is filed in the owner's inbox with a
-/// severity and its options as choices, proved by the asking agent's own
-/// token; the tapped choice is typed into the session, and no direct
-/// message is sent.
-#[tokio::test]
-async fn a_question_is_filed_in_the_owners_inbox_and_its_tapped_answer_typed() {
-    let (base, hits) = relaycast(false);
-    let asker = registration(
-        "asker-inbox",
-        Target::new(SessionKind::ClaudeTerminal, "sess-inbox"),
-        &base,
-    );
-    let cloud = InboxCloud::new([
-        json!({"status": "pending"}),
-        json!({"data": {"status": "answered", "answer": "SQLite", "choice_ids": ["o2"], "choice_id": "o2"}}),
-    ]);
-    let injector = Scripted::new([]);
-    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
-    let escalation = core.escalate_question(&asker, asked(&input())).await;
-    let Escalation::Sent { reference, inbox } = &escalation else {
-        panic!("{escalation:?}");
-    };
-    assert_eq!(inbox, owner_inbox::INBOX);
-    assert!(reason(inbox, reference).contains("Needs your input"));
-    let filed = cloud.calls("file");
-    assert_eq!(filed.len(), 1, "{filed:?}");
-    assert!(cloud
-        .paths()
-        .iter()
-        .all(|path| path == "POST /workspaces/ws-1/messaging/owner-questions"));
-    let body = filed[0].clone();
-    assert_eq!(body["severity"], "blocking");
-    assert_eq!(
-        body["expires_in_minutes"], 29,
-        "a minute before the question"
-    );
-    assert_eq!(body["agent_id"], "agent-asker-inbox");
-    assert_eq!(body["agent_token"], "at_live_asker");
-    assert_eq!(body["choices"][0]["id"], "o1");
-    assert_eq!(body["choices"][0]["label"], "Postgres");
-    assert_eq!(body["choices"][1]["label"], "SQLite");
-    assert_eq!(body["source"]["harness"], "Claude Code");
-    assert_eq!(body["source"]["tool"], "AskUserQuestion");
-    let key = body["idempotency_key"].as_str().unwrap();
-    assert!(
-        key.starts_with("question-") && key.ends_with("-0") && key.len() <= 128,
-        "{key}"
-    );
-    until("the answer", || !injector.typed().is_empty()).await;
-    assert_eq!(
-        injector.typed(),
-        vec![format!("[Answer to question {reference}] 2. SQLite")]
-    );
-    until("the record settled", || {
-        state_of(reference) == Some(State::Answered)
-    })
-    .await;
-    assert!(
-        hits.lock()
-            .unwrap()
-            .iter()
-            .all(|hit| !hit.starts_with("POST /v1/dm")),
-        "no direct message: {:?}",
-        hits.lock().unwrap()
-    );
-    // Asked again once answered: a new item, not the old one replayed.
-    let again = core.escalate_question(&asker, asked(&input())).await;
-    assert!(matches!(&again, Escalation::Sent { reference: other, .. } if other != reference));
-}
-
-/// A gate-only install files in the inbox too, proved by the agent's
-/// relaygate token, which the site checks with relaygate.
-#[tokio::test]
-async fn a_gate_only_question_is_filed_in_the_inbox() {
-    let (base, _hits) = relaycast(false);
-    let asker = registration(
-        "asker-gate-inbox",
-        Target::new(SessionKind::ClaudeTerminal, "sess-gate-inbox"),
-        &base,
-    );
-    let cloud = InboxCloud::new([json!({"status": "pending"})]);
-    let injector = Scripted::new([]);
-    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
-    core.workspace.lock().unwrap().as_mut().unwrap().gate_url = Some(base.clone());
-    assert!(core.delegation_unavailable().is_some(), "gate-only");
-    let escalation = core.escalate_question(&asker, asked(&input())).await;
-    assert!(
-        matches!(&escalation, Escalation::Sent { inbox, .. } if inbox == owner_inbox::INBOX),
-        "{escalation:?}"
-    );
-    let filed = cloud.calls("file");
-    assert_eq!(filed.len(), 1, "{filed:?}");
-    assert_eq!(filed[0]["agent_id"], "agent-asker-gate-inbox");
-}
-
-/// The same question asked again while it is open is not filed again; a
-/// direct message cannot answer an inbox question.
-#[tokio::test]
-async fn an_open_inbox_question_is_filed_once_and_no_dm_answers_it() {
-    let (base, _hits) = relaycast(false);
-    let asker = registration(
-        "asker-inbox-once",
-        Target::new(SessionKind::ClaudeTerminal, "sess-inbox-once"),
-        &base,
-    );
-    let cloud = InboxCloud::new([json!({"status": "pending"})]);
-    let injector = Scripted::new([]);
-    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
-    let first = core.escalate_question(&asker, asked(&input())).await;
-    let second = core.escalate_question(&asker, asked(&input())).await;
-    let (Escalation::Sent { reference: a, .. }, Escalation::Sent { reference: b, .. }) =
-        (&first, &second)
-    else {
-        panic!("{first:?} {second:?}");
-    };
-    assert_eq!(a, b);
-    assert_eq!(cloud.calls("file").len(), 1);
-    let token = Secret::new("at_live_asker");
-    let answer = reply("d-inbox-once", "agent-owner", &format!("answer {a} 1"));
-    let outcome = core
-        .question_reply(&asker, &answer, (base.as_str(), &token))
-        .await;
-    assert!(!matches!(outcome, OwnerReply::Settled(ref detail) if detail.ends_with("answered")));
-    assert_eq!(state_of(a), Some(State::Open));
-    assert!(injector.typed().is_empty());
-}
-
-/// An item that expires or is cancelled in the inbox closes the question:
-/// the session is told to continue without it, once.
-#[tokio::test]
-async fn an_item_closed_in_the_inbox_tells_the_session_to_go_on() {
-    let (base, _hits) = relaycast(false);
-    // A spawned Claude whose process runs: a session that is still there.
-    let asker = spawned_with_process(
-        "asker-inbox-closed",
-        Target::new(SessionKind::ClaudeTerminal, "sess-inbox-closed"),
-        &base,
-    );
-    let cloud = InboxCloud::new([json!({"status": "expired"})]);
-    let injector = Scripted::new([]);
-    let (core, _temp) = core_with(
-        &base,
-        &asker,
-        true,
-        crate::relay::daemon::Plugins {
-            cloud: cloud.clone(),
-            injector: injector.clone(),
-            spawner: Arc::new(Running),
-            ..crate::relay::daemon::Plugins::default()
-        },
-    );
-    core.store
-        .remember(|store| store.extras.question_escalation_inbox = None)
-        .unwrap();
-    let Escalation::Sent { reference, .. } = core.escalate_question(&asker, asked(&input())).await
-    else {
-        panic!("filed");
-    };
-    until("the session told", || !injector.typed().is_empty()).await;
-    assert_eq!(injector.typed(), vec![text::expired_line(&reference)]);
-    assert_eq!(state_of(&reference), Some(State::Expired));
-    // The item still open is cancelled; the closed one needs nothing.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(injector.typed().len(), 1, "told once");
-}
-
-/// Several questions in one call are filed as one item each, answered
-/// together; a free-text answer is taken where the question takes words.
-#[tokio::test]
-async fn several_questions_are_several_items_answered_together() {
-    let (base, _hits) = relaycast(false);
-    let asker = registration(
-        "asker-inbox-many",
-        Target::new(SessionKind::ClaudeTerminal, "sess-inbox-many"),
-        &base,
-    );
-    let input = json!({"questions": [
-        {"question": "Ship it?", "header": "Ship", "options": [
-            {"label": "Yes", "description": ""}, {"label": "No", "description": ""}],
-         "multiSelect": false},
-        {"question": "Which port?", "header": "Port", "options": [
-            {"label": "8080", "description": ""}, {"label": "9090", "description": ""}],
-         "multiSelect": false}]});
-    let cloud = InboxCloud::new([
-        json!({"status": "answered", "choice_ids": ["yes"], "answer": "Yes"}),
-        json!({"status": "answered", "choice_ids": ["o2"], "answer": "9090"}),
-    ]);
-    let injector = Scripted::new([]);
-    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
-    let asked = Asked {
-        questions: text::claude_questions(&input),
-        input: &input,
-        cwd: "",
-        via: Via::Session,
-    };
-    let Escalation::Sent { reference, .. } = core.escalate_question(&asker, asked).await else {
-        panic!("filed");
-    };
-    let filed = cloud.calls("file");
-    assert_eq!(filed.len(), 2);
-    let first = filed[0].clone();
-    assert_eq!(first["choices"][0]["id"], "yes");
-    assert!(first["question"]
-        .as_str()
-        .unwrap()
-        .starts_with("(1 of 2) Ship: Ship it?"));
-    until("the answer", || !injector.typed().is_empty()).await;
-    assert_eq!(
-        injector.typed(),
-        vec![format!(
-            "[Answer to question {reference}] Ship: 1. Yes; Port: 2. 9090"
-        )]
-    );
-}
-
-/// An inbox that refuses the question (an expired sign-in, a 403, an older
-/// route shape) or does not answer in time is no reason to lose it: it goes
-/// to the owner as a direct message, as before the inbox took questions.
-#[tokio::test]
-async fn a_refusing_or_slow_inbox_falls_back_to_a_direct_message() {
-    use crate::relay::cloud_session::CloudError;
-    let cases = [
-        ("rejected", Some(CloudError::Rejected), Duration::ZERO),
-        (
-            "forbidden",
-            Some(CloudError::Status {
-                status: 403,
-                message: None,
-                code: None,
-            }),
-            Duration::ZERO,
-        ),
-        (
-            "old-shape",
-            Some(CloudError::Status {
-                status: 422,
-                message: None,
-                code: None,
-            }),
-            Duration::ZERO,
-        ),
-        ("slow", None, Duration::from_millis(600)),
-    ];
-    for (case, error, delay) in cases {
-        let mode = Arc::new(std::sync::atomic::AtomicU8::new(ACCEPT));
-        let (base, hits) = relaycast_with(mode, &[("owner", "agent-owner")]);
-        let asker = registration(
-            &format!("asker-fallback-{case}"),
-            Target::new(SessionKind::ClaudeTerminal, format!("sess-fallback-{case}")),
-            &base,
-        );
-        let cloud = InboxCloud::refusing(&base, error, delay);
-        let injector = Scripted::new([]);
-        let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
-        let escalation = core.escalate_question(&asker, asked(&input())).await;
-        assert!(
-            matches!(&escalation, Escalation::Sent { inbox, .. } if inbox == "owner"),
-            "{case}: {escalation:?}"
-        );
-        let dms = hits
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|hit| hit.starts_with("POST /v1/dm"))
-            .count();
-        assert_eq!(dms, 1, "{case}");
-        if case == "slow" {
-            // The late item is cancelled once it is filed.
-            until("the late item cancelled", || {
-                !cloud.calls("cancel").is_empty()
-            })
-            .await;
-            assert_eq!(cloud.calls("cancel")[0]["request_id"], "huq_late0001");
-        }
-    }
-}
-
-/// A spawned Codex's request whose item closes in the inbox is answered
-/// with no answers at once, not left waiting for the question's expiry.
-#[tokio::test]
-async fn a_codex_request_is_released_when_its_item_closes() {
-    let (base, _hits) = relaycast(false);
-    let thread = "thread-inbox-codex";
-    let asker = registration(
-        "asker-inbox-codex",
-        Target::new(SessionKind::Codex, thread),
-        &base,
-    );
-    let cloud = InboxCloud::new([json!({"status": "cancelled"})]);
-    let injector = Scripted::new([]);
-    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
-    let notice = drive::open_request(
-        thread,
-        json!({"id": 9, "method": "item/tool/requestUserInput", "params": {
-            "threadId": thread, "turnId": "t", "itemId": "i",
-            "questions": [{"id": "db", "header": "Database", "question": "Which?",
-                "options": [{"label": "Postgres", "description": ""},
-                            {"label": "SQLite", "description": ""}]}],
-        }}),
-    );
-    assert!(core.escalate_codex_question(&asker, &notice).await);
-    assert_eq!(cloud.calls("file").len(), 1, "filed in the inbox");
-    until("the request answered", || {
-        drive::recorded_answer(&notice.reference).is_some()
-    })
-    .await;
-    assert_eq!(
-        drive::recorded_answer(&notice.reference),
-        Some(json!({"answers": {}}))
-    );
-    assert!(
-        injector.typed().is_empty(),
-        "a Codex request is answered, not typed"
-    );
-}
-
-/// A question that just fell back to a direct message is not filed in the
-/// inbox by its same ask a moment later: one record, one direct message.
-#[tokio::test]
-async fn the_same_ask_after_a_fallback_follows_it_to_the_direct_message() {
-    use crate::relay::cloud_session::CloudError;
-    let mode = Arc::new(std::sync::atomic::AtomicU8::new(ACCEPT));
-    let (base, hits) = relaycast_with(mode, &[("owner", "agent-owner")]);
-    let asker = registration(
-        "asker-fell-back",
-        Target::new(SessionKind::ClaudeTerminal, "sess-fell-back"),
-        &base,
-    );
-    let cloud = InboxCloud::refusing(
-        &base,
-        Some(CloudError::Rejected),
-        Duration::from_millis(100),
-    );
-    let injector = Scripted::new([]);
-    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
-    // Asked twice at once: the second waits on the first's filing, which
-    // the inbox refuses after a moment.
-    let input = input();
-    let (first, second) = tokio::join!(
-        core.escalate_question(&asker, asked(&input)),
-        core.escalate_question(&asker, asked(&input)),
-    );
-    let (Escalation::Sent { reference: a, .. }, Escalation::Sent { reference: b, .. }) =
-        (&first, &second)
-    else {
-        panic!("{first:?} {second:?}");
-    };
-    assert_eq!(a, b, "the one direct message");
-    assert_eq!(cloud.calls("file").len(), 1, "tried in the inbox once");
-    let dms = hits
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|hit| hit.starts_with("POST /v1/dm"))
-        .count();
-    assert_eq!(dms, 1);
-}
-
-/// A spawned Grok's question, in the shape Grok 1.0.116's hook hands it
-/// over (`fixtures/questions/grok-1.0.116-...`): it goes to the inbox once
-/// with its two questions and their options, and the inbox's answer, the
-/// multi-select one with two choices, is handed to the session's message
-/// delivery (a stand-in here) as one line naming each choice.
-#[tokio::test]
-async fn a_grok_question_reaches_the_inbox_and_its_answer_is_handed_on_as_one_line() {
-    let fixture: Value = serde_json::from_str(include_str!(
-        "../fixtures/questions/grok-1.0.116-pre-tool-use-ask-user-question.json"
-    ))
-    .unwrap();
-    let input = fixture["input"]["tool_input"].clone();
-    let (base, hits) = relaycast(false);
-    let asker = registration(
-        "asker-grok",
-        Target::new(
-            SessionKind::Grok,
-            fixture["input"]["session_id"].as_str().unwrap(),
-        ),
-        &base,
-    );
-    let injector = Scripted::new([]);
-    let (core, _temp) = scripted_core(&base, &asker, &injector);
-    let escalation = core.escalate_question(&asker, hook_asked(&input)).await;
-    let Escalation::Sent { reference, inbox } = escalation else {
-        panic!("{escalation:?}");
-    };
-    assert_eq!(inbox, "triage");
-    assert_eq!(dm_count(&hits), 1);
-    let sent = hits
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|hit| hit.starts_with("POST /v1/dm"))
-        .cloned()
-        .unwrap();
-    for text in ["Which features should I add?", "Billing", "Beacon"] {
-        assert!(sent.contains(text), "{text}: {sent}");
-    }
-    assert!(sent.contains("Choose one or more"), "{sent}");
-    let token = Secret::new("at_live_asker");
-    let answer = reply(
-        "d-grok",
-        "agent-triage",
-        &format!("answer {reference} 1,3; Atlas"),
-    );
-    let OwnerReply::Settled(_) = core
-        .question_reply(&asker, &answer, (base.as_str(), &token))
-        .await
-    else {
-        panic!("settled");
-    };
-    let typed = injector.typed();
-    assert_eq!(typed.len(), 1, "{typed:?}");
-    for choice in ["Auth", "Billing", "Atlas"] {
-        assert!(typed[0].contains(choice), "{choice}: {}", typed[0]);
-    }
-    assert!(!typed[0].contains("Search"), "{}", typed[0]);
-    assert_eq!(state_of(&reference), Some(State::Answered));
 }
 
 /// With nobody named, a managed OpenCode question is filed in the owner's
