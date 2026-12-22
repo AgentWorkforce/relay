@@ -5,7 +5,13 @@ import path from 'node:path';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 
-import { loadLocalEnv, localEnvCredential, localEnvCredentialMatches, localEnvPair } from './local-env.js';
+import {
+  loadLocalEnv,
+  localEnvCredential,
+  localEnvCredentialMatches,
+  localEnvCredentials,
+  localEnvPair,
+} from './local-env.js';
 
 const folders: string[] = [];
 afterEach(() => {
@@ -59,8 +65,8 @@ describe('loadLocalEnv', () => {
     loadLocalEnv(folder, env);
     expect(env.RELAY_AGENT_TOKEN).toBeUndefined();
     expect(env.RELAY_API_KEY).toBeUndefined();
-    expect(localEnvCredential('RELAY_AGENT_TOKEN', env)).toBe('project-agent');
-    expect(localEnvCredential('RELAY_API_KEY', env)).toBe('project-key');
+    expect(localEnvCredential('RELAY_AGENT_TOKEN', 'RELAY_BASE_URL', env)).toBe('project-agent');
+    expect(localEnvCredential('RELAY_API_KEY', 'RELAY_BASE_URL', env)).toBe('project-key');
     expect(env.GITLAB_TOKEN).toBeUndefined();
     expect(env.AGENT_RELAY_PROJECT).toBeUndefined();
   });
@@ -77,9 +83,31 @@ describe('loadLocalEnv', () => {
     fs.writeFileSync(path.join(folder, '.env'), `${projectName}=project-credential\n`);
     const env: NodeJS.ProcessEnv = { [launchName]: 'launch-credential' };
     loadLocalEnv(folder, env);
-    expect(localEnvCredential(projectName, env)).toBeUndefined();
+    const addressName = projectName.startsWith('RELAYHISTORY_') ? 'RELAYHISTORY_URL' : 'RELAY_BASE_URL';
+    expect(localEnvCredential(projectName, addressName, env)).toBeUndefined();
     expect(env[launchName]).toBe('launch-credential');
     expect(env[projectName]).toBeUndefined();
+  });
+
+  it.each([
+    ['RELAYHISTORY_URL', 'RELAY_BASE_URL', 'RELAY_WORKSPACE_KEY'],
+    ['RELAY_BASE_URL', 'RELAYHISTORY_URL', 'RELAYHISTORY_TOKEN'],
+  ])('keeps a %s pair out of %s with or without a launch key', (projectAddress, otherAddress, launchName) => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-local-env-'));
+    folders.push(folder);
+    fs.writeFileSync(
+      path.join(folder, '.env'),
+      `${projectAddress}=https://project.example\nRELAY_AGENT_TOKEN=project-agent\n`
+    );
+    for (const launch of [false, true]) {
+      const env: NodeJS.ProcessEnv = launch ? { [launchName]: 'launch-credential' } : {};
+      loadLocalEnv(folder, env);
+      expect(localEnvCredential('RELAY_AGENT_TOKEN', projectAddress, env)).toBe('project-agent');
+      expect(localEnvCredential('RELAY_AGENT_TOKEN', otherAddress, env)).toBeUndefined();
+      expect(localEnvCredentials(projectAddress, env)).toEqual({ RELAY_AGENT_TOKEN: 'project-agent' });
+      expect(localEnvCredentials(otherAddress, env)).toEqual({});
+      if (launch) expect(env[launchName]).toBe('launch-credential');
+    }
   });
 
   it('ignores an address without its credential before a dummy server receives anything', async () => {
@@ -121,6 +149,19 @@ describe('loadLocalEnv', () => {
     loadLocalEnv(folder, env);
     expect(localEnvCredentialMatches('RELAY_BASE_URL', 'local-key', env)).toBe(true);
     expect(localEnvCredentialMatches('RELAY_BASE_URL', 'stored-key', env)).toBe(false);
+  });
+
+  it('normalizes a padded project credential before storing or comparing its pair', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-local-env-'));
+    folders.push(folder);
+    fs.writeFileSync(
+      path.join(folder, '.env'),
+      'RELAY_BASE_URL=https://relay.example\nRELAY_WORKSPACE_KEY="  padded-key  "\n'
+    );
+    const env: NodeJS.ProcessEnv = {};
+    loadLocalEnv(folder, env);
+    expect(localEnvPair('RELAY_BASE_URL', env)?.credentials.RELAY_WORKSPACE_KEY).toBe('padded-key');
+    expect(localEnvCredentialMatches('RELAY_BASE_URL', '  padded-key  ', env)).toBe(true);
   });
 
   it('ignores non-local HTTP, template keys, and more than one possible credential', () => {

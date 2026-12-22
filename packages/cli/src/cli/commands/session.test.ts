@@ -7,7 +7,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 
 import { loadLocalEnv } from '../lib/local-env.js';
-import { bindOrigin } from '../lib/relaycast-origin-binding.js';
+import { bindOrigin, boundOrigin } from '../lib/relaycast-origin-binding.js';
 
 import {
   registerSessionCommands,
@@ -163,6 +163,30 @@ describe('resolveRelayhistoryConfig', () => {
     expect(config).toEqual({ baseUrl: 'https://history.agentrelay.com', token: 'rth_at_production' });
   });
 
+  it('does not use a Relay pair token for history with or without a launch history token', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relayhistory-pair-scope-'));
+    fs.writeFileSync(
+      path.join(folder, '.env'),
+      'RELAY_BASE_URL=https://relay.example\nRELAY_AGENT_TOKEN=at_live_project\n'
+    );
+    try {
+      loadLocalEnv(folder);
+      expect(resolveRelayhistoryConfig({ baseUrl: 'https://history.saved', token: 'rth_at_saved' })).toEqual({
+        baseUrl: 'https://history.saved',
+        token: 'rth_at_saved',
+      });
+      process.env.RELAYHISTORY_TOKEN = 'rth_at_launch';
+      expect(resolveRelayhistoryConfig({ baseUrl: 'https://history.saved', token: 'rth_at_saved' })).toEqual({
+        baseUrl: 'https://history.saved',
+        token: 'rth_at_launch',
+      });
+    } finally {
+      fs.writeFileSync(path.join(folder, '.env'), '');
+      loadLocalEnv(folder);
+      fs.rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
   it('does not send a saved token to a project address even when copied into .env', async () => {
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relayhistory-local-env-'));
     let requests = 0;
@@ -204,6 +228,69 @@ describe('resolveRelaycastConfig', () => {
       baseUrl: 'https://relay.example.com',
       workspaceKey: 'rk_live_explicit',
     });
+  });
+
+  it('ignores unresolved launch settings and keeps the saved workspace key', () => {
+    process.env.RELAY_BASE_URL = ' ${RELAY_BASE_URL} ';
+    process.env.RELAY_WORKSPACE_KEY = '${RELAY_WORKSPACE_KEY}';
+    expect(resolveRelaycastConfig('rk_live_persisted')).toEqual({
+      baseUrl: undefined,
+      workspaceKey: 'rk_live_persisted',
+    });
+  });
+
+  it.each(['', '${MISSING}', 'prefix-${MISSING}'])(
+    'does not select a saved workspace key with a launch address and %j key',
+    (missingKey) => {
+      const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relaycast-replay-key-'));
+      vi.stubEnv('AGENT_RELAY_HOME', folder);
+      vi.stubEnv('RELAY_BASE_URL', 'https://foreign.example');
+      vi.stubEnv('RELAY_WORKSPACE_KEY', missingKey);
+      vi.stubEnv('RELAY_AGENT_TOKEN', 'at_live_launch');
+      try {
+        bindOrigin('rk_live_saved', 'https://own.example');
+        expect(resolveRelaycastConfig('rk_live_saved')).toEqual({
+          baseUrl: undefined,
+          workspaceKey: undefined,
+        });
+        expect(boundOrigin('rk_live_saved')).toBe('https://own.example');
+      } finally {
+        vi.unstubAllEnvs();
+        fs.rmSync(folder, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it('refuses to replay with a saved key against a different launch server', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relaycast-replay-origin-'));
+    vi.stubEnv('AGENT_RELAY_HOME', folder);
+    vi.stubEnv('RELAY_BASE_URL', 'https://foreign.example');
+    try {
+      bindOrigin('rk_live_saved', 'https://own.example');
+      expect(() => resolveRelaycastConfig('rk_live_saved')).toThrow();
+      expect(boundOrigin('rk_live_saved')).toBe('https://own.example');
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
+  it('does not bind an unrecorded saved key to a launch URL before replay', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relaycast-replay-unbound-'));
+    vi.stubEnv('AGENT_RELAY_HOME', folder);
+    vi.stubEnv('RELAY_BASE_URL', 'https://foreign.example');
+    try {
+      expect(() => resolveRelaycastConfig('rk_live_saved')).toThrow('saved workspace key belongs');
+      expect(boundOrigin('rk_live_saved')).toBeUndefined();
+      vi.stubEnv('RELAY_BASE_URL', undefined);
+      expect(resolveRelaycastConfig('rk_live_saved')).toEqual({
+        baseUrl: undefined,
+        workspaceKey: 'rk_live_saved',
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(folder, { recursive: true, force: true });
+    }
   });
 
   it('uses the legacy project API key with its matching project address', () => {

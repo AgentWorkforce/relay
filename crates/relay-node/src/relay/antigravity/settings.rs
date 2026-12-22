@@ -18,6 +18,27 @@ const EVENTS: &[(&str, &str, u64)] = &[
     ("Stop", "stop", 10),
 ];
 
+/// The question hook: `PreToolUse` for Antigravity's `ask_question` alone,
+/// a tool event, so a group with a `matcher` (a regular expression on the
+/// tool's name). Its timeout, in seconds, outlasts the hook client's wait
+/// (`cli::antigravity_hook::QUESTION_WAIT`).
+pub const QUESTION_EVENT: &str = "PreToolUse";
+pub const QUESTION_FLAG: &str = "question";
+const QUESTION_MATCHER: &str = "^ask_question$";
+const QUESTION_TIMEOUT_SECS: u64 = 30;
+
+/// `entry` with the question hook's group, its command `command`.
+fn with_question_hook(mut entry: Value, command: String) -> Value {
+    if let Some(map) = entry.as_object_mut() {
+        map.insert(
+            QUESTION_EVENT.into(),
+            json!([{"matcher": QUESTION_MATCHER, "hooks": [{"type": "command",
+                "command": command, "timeout": QUESTION_TIMEOUT_SECS}]}]),
+        );
+    }
+    entry
+}
+
 pub struct AntigravitySettings {
     config: AntigravityConfig,
     lock: std::sync::Mutex<()>,
@@ -212,7 +233,10 @@ impl crate::relay::agents::SettingsExtension for AntigravitySettings {
 }
 
 fn managed_entry(executable: &Path) -> Value {
-    managed_entry_with_dev(executable, false, 10)
+    with_question_hook(
+        managed_entry_with_dev(executable, false, 10),
+        hook_command(PLATFORM, executable, QUESTION_FLAG, false),
+    )
 }
 
 fn managed_for(config: &AntigravityConfig) -> Value {
@@ -230,7 +254,10 @@ fn managed_entry_for(executable: &Path, build: &crate::relay::outbound::Build) -
             json!([{"type": "command", "command": hook_command_for(PLATFORM, executable, flag, build), "timeout": timeout}]),
         );
     }
-    Value::Object(entry)
+    with_question_hook(
+        Value::Object(entry),
+        hook_command_for(PLATFORM, executable, QUESTION_FLAG, build),
+    )
 }
 
 fn managed_entry_with_dev(executable: &Path, legacy_dev: bool, stop_timeout: u64) -> Value {
@@ -354,10 +381,14 @@ fn helper_of(platform: Platform, command: &str) -> Option<PathBuf> {
 /// The managed command Antigravity runs for `flag` (`start`, `pre`, `post`
 /// or `stop`), when the managed entry is installed for this core's helper.
 pub(super) fn installed_command(config: &AntigravityConfig, flag: &str) -> Option<String> {
-    let (event, _, _) = EVENTS.iter().find(|(_, f, _)| *f == flag)?;
-    installed_entry(config).ok()??[*event][0]["command"]
-        .as_str()
-        .map(str::to_owned)
+    let entry = installed_entry(config).ok()??;
+    let command = if flag == QUESTION_FLAG {
+        &entry[QUESTION_EVENT][0]["hooks"][0]["command"]
+    } else {
+        let (event, _, _) = EVENTS.iter().find(|(_, f, _)| *f == flag)?;
+        &entry[*event][0]["command"]
+    };
+    command.as_str().map(str::to_owned)
 }
 
 fn same_helper_file(left: &Path, right: &Path) -> bool {

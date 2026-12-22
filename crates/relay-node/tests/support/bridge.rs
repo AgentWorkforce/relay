@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 use agent_relay_node::relay::claude::inbox::Tail;
+use agent_relay_node::relay::cloud_http::Answer;
 use agent_relay_node::relay::cloud_session::{CloudAccess, CloudAccount, CloudError};
 use agent_relay_node::relay::inject::{InjectOutcome, Injector};
 use agent_relay_node::relay::managed_sessions::ManagedAuthority;
@@ -497,6 +498,7 @@ impl Injector for FakeInjector {
 pub struct FakeCloud {
     pub account: Mutex<Option<CloudAccount>>,
     pub answers: Mutex<HashMap<String, Result<Value, CloudError>>>,
+    pub pinned_answer: Mutex<Option<Answer>>,
     pub calls: Mutex<Vec<(String, String, Option<Value>)>>,
     /// What `device_token` hands out; `None` reads as signed out.
     pub device_token: Mutex<Option<Secret>>,
@@ -515,6 +517,7 @@ impl FakeCloud {
                 user_id: Some(user_id.into()),
             })),
             answers: Mutex::new(HashMap::new()),
+            pinned_answer: Mutex::new(None),
             calls: Mutex::new(Vec::new()),
             device_token: Mutex::new(None),
             during: Mutex::new(HashMap::new()),
@@ -574,8 +577,39 @@ impl CloudAccess for FakeCloud {
             .unwrap_or(Err(CloudError::Status {
                 status: 404,
                 message: None,
+                code: None,
             }));
         Box::pin(async move { answer })
+    }
+
+    fn request_for_account<'a>(
+        &'a self,
+        account: &'a CloudAccount,
+        generation: u64,
+        method: &'static str,
+        path: String,
+        body: Value,
+    ) -> BoxFuture<'a, Result<Answer, CloudError>> {
+        if self.account().as_ref() != Some(account) || self.identity_sync_generation() != generation
+        {
+            return Box::pin(async { Err(CloudError::Rejected) });
+        }
+        if let Some(answer) = self.pinned_answer.lock().unwrap().clone() {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.into(), path, Some(body)));
+            return Box::pin(async move { Ok(answer) });
+        }
+        Box::pin(async move {
+            self.request(method, path, Some(body))
+                .await
+                .map(|body| Answer {
+                    status: 200,
+                    body,
+                    retry_after_secs: None,
+                })
+        })
     }
 
     fn device_token(&self) -> BoxFuture<'_, Option<Secret>> {

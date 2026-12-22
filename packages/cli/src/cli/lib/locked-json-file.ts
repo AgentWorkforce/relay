@@ -50,6 +50,28 @@ function lockIsStale(lock: string): boolean {
   }
 }
 
+/** Let only one contender recheck and remove an abandoned lock. */
+function recoverStaleLock(lock: string): boolean {
+  const recovery = `${lock}.recovering`;
+  let recoveryFd: number;
+  try {
+    recoveryFd = fs.openSync(recovery, 'wx', 0o600);
+  } catch (error) {
+    if (isContention(error)) return false;
+    throw error;
+  }
+  try {
+    if (lockIsStale(lock)) fs.rmSync(lock, { recursive: true, force: true });
+  } finally {
+    try {
+      fs.closeSync(recoveryFd);
+    } finally {
+      fs.rmSync(recovery, { force: true });
+    }
+  }
+  return true;
+}
+
 /**
  * Run `fn` while holding an exclusive cross-process lock for `file`.
  *
@@ -59,6 +81,7 @@ function lockIsStale(lock: string): boolean {
  */
 export function withFileLock<T>(file: string, fn: () => T, timeoutMs = LOCK_TIMEOUT_MS): T {
   const lock = `${file}.lock`;
+  const recovery = `${lock}.recovering`;
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   // Read the clock only under contention, so an uncontended update has no
   // timing side effects.
@@ -72,13 +95,12 @@ export function withFileLock<T>(file: string, fn: () => T, timeoutMs = LOCK_TIME
       if (!isContention(error)) throw error;
     }
     if (lockIsStale(lock)) {
-      fs.rmSync(lock, { recursive: true, force: true });
-      continue;
+      if (recoverStaleLock(lock)) continue;
     }
     startedAt ??= Date.now();
     if (Date.now() - startedAt >= timeoutMs) {
       throw new Error(
-        `Timed out waiting for ${lock}. If no other agent-relay command is running, remove it and retry.`
+        `Timed out waiting for ${lock}. If no other agent-relay command is running, remove it and ${recovery} and retry.`
       );
     }
     Atomics.wait(LOCK_WAIT, 0, 0, LOCK_RETRY_MS);
@@ -99,11 +121,15 @@ export function withFileLock<T>(file: string, fn: () => T, timeoutMs = LOCK_TIME
 export function writeFileAtomically(file: string, contents: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temporary = `${file}.${randomUUID()}.tmp`;
-  fs.writeFileSync(temporary, contents, { mode: 0o600, flag: 'wx' });
+  const descriptor = fs.openSync(temporary, 'wx', 0o600);
   try {
+    try {
+      fs.writeFileSync(descriptor, contents);
+    } finally {
+      fs.closeSync(descriptor);
+    }
     fs.renameSync(temporary, file);
-  } catch (error) {
+  } finally {
     fs.rmSync(temporary, { force: true });
-    throw error;
   }
 }

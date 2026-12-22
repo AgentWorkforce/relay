@@ -38,11 +38,12 @@ test('the runtime check rejects a missing artifact and reports an incompatible t
   });
   assert.notEqual(missing.status, 0);
   assert.match(missing.stderr, /artifact path/);
+  const incompatibleTarget = process.platform === 'win32' ? 'bun-linux-x64' : 'bun-windows-x64';
   const skipped = spawnSync(
     process.execPath,
-    [script, '--target', 'bun-windows-x64', 'scripts/standalone-target.test.mjs'],
+    [script, '--target', incompatibleTarget, 'scripts/standalone-target.test.mjs'],
     { cwd: root, encoding: 'utf8' }
   );
   assert.equal(skipped.status, 0, skipped.stderr);
-  assert.match(skipped.stdout, /Skipped executing bun-windows-x64/);
+  assert.ok(skipped.stdout.includes(`Skipped executing ${incompatibleTarget}`));
 });

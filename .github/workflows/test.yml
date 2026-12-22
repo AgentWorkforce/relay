@@ -12,13 +12,18 @@ permissions:
   contents: read
   pull-requests: read
 
+# Pull requests cancel superseded runs. Each push to main keeps its own run,
+# so a quick later merge never cancels an earlier revision's Node checks.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
   AGENT_RELAY_TELEMETRY_DISABLED: 1
 
+# Every push to main runs the Node jobs whatever changed: main is what
+# publish.yml releases, so a scope miss there must not reach a release
+# unverified. Pull requests keep change scoping.
 jobs:
   changes:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
@@ -28,7 +33,7 @@ jobs:
     needs: changes
     if: >-
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      (needs.changes.outputs.node_changed == 'true')
+      (github.event_name == 'push' || needs.changes.outputs.node_changed == 'true')
     runs-on: ${{ matrix.os == 'ubuntu-latest' && (vars.CI_LINUX_RUNNER || 'ubuntu-latest') || matrix.os }}
     strategy:
       matrix:
@@ -60,7 +65,7 @@ jobs:
     needs: changes
     if: >-
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      (needs.changes.outputs.node_changed == 'true')
+      (github.event_name == 'push' || needs.changes.outputs.node_changed == 'true')
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -93,7 +98,7 @@ jobs:
     needs: changes
     if: >-
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      (needs.changes.outputs.node_changed == 'true')
+      (github.event_name == 'push' || needs.changes.outputs.node_changed == 'true')
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - name: Checkout repository
@@ -123,7 +128,7 @@ jobs:
     needs: changes
     if: >-
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      (needs.changes.outputs.node_changed == 'true')
+      (github.event_name == 'push' || needs.changes.outputs.node_changed == 'true')
     runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     steps:
       - name: Checkout repository

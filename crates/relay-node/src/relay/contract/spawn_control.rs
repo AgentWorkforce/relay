@@ -22,6 +22,26 @@ pub struct SpawnInvokeParams {
     pub task: String,
     pub directory: String,
     pub idempotency_key: String,
+    /// The login the agent runs under: one of the target's `accounts` for
+    /// this harness, by its `path` (a bare folder name under the node's
+    /// home, such as `.claude-work`), or an absolute folder path. The node
+    /// cannot tell where a spawn came from, so it takes an absolute path from
+    /// any caller, but only for a folder it watches and its owner shares,
+    /// like a name. Anything else is refused. Omitted, the harness's default
+    /// login, as before. The node refuses a folder its owner has not shared
+    /// (`spawn_account_refused`); the target must list it, so an older node
+    /// that would ignore it is never asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// The Relay task the agent works on (`relay_tasks.id`): up to 128
+    /// letters, digits, `.`, `_`, `:` or `-`. Sent on with the spawn, kept
+    /// with the agent and echoed in its answer, for the task tree. A
+    /// session caller's own identity is sent as the spawn's `owner` with
+    /// it; neither is ever read from these parameters. Omitted, no task.
+    /// Service callers' strict spawns cannot carry it yet and are refused
+    /// (`invalid_params`) when it is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -74,10 +94,34 @@ pub struct SpawnControlTarget {
     pub live: bool,
     pub handlers_live: bool,
     pub stale: bool,
+    /// The target's `spawn:<harness>` capabilities, and
+    /// `relay:spawn-account:v1` when it reads a spawn's `account`.
     pub capabilities: Vec<String>,
     pub active_agents: u64,
     pub reserved_agents: u64,
     pub max_agents: u64,
+    /// The logins a spawn on this target may choose (`SpawnInvokeParams::account`):
+    /// the config folders its owner shares, per harness, the default
+    /// first. Empty for a node that offers no choice, an older node
+    /// included.
+    #[serde(default)]
+    pub accounts: Vec<SpawnControlAccount>,
+}
+
+/// One login a spawn may run under: a Claude config folder
+/// (`CLAUDE_CONFIG_DIR`) or a Codex home (`CODEX_HOME`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct SpawnControlAccount {
+    /// The harness it is a login of (`claude`, `codex`).
+    pub harness: String,
+    /// The folder's bare name under the node's home (`.claude-work`,
+    /// `.claude` for the default), never a path with the home in it: the
+    /// value of `SpawnInvokeParams::account`.
+    pub path: String,
+    /// What a picker shows: the same bare name.
+    pub label: String,
+    /// The harness's default login, which a spawn without `account` uses.
+    pub default: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]

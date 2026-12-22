@@ -1,5 +1,6 @@
 import { getProjectPaths, isRelayHomeDir, RelayHomeProjectError } from '@agent-relay/config';
 import { resolveWorkspaceKeyWithSource } from '@agent-relay/cloud/workspace-key';
+import { readSetting } from '@agent-relay/session';
 import { localEnvCredentials } from './local-env.js';
 
 import {
@@ -57,7 +58,14 @@ export function validateWorkspaceSessionName(name: string): string {
  */
 export function resolveWorkspaceSessionKey(options: WorkspaceSessionOptions = {}): string | undefined {
   const env = options.env ?? process.env;
-  return resolveWorkspaceKeyWithSource({ ...options, env: { ...env, ...localEnvCredentials(env) } })?.key;
+  const launch = { ...env };
+  for (const name of ['RELAY_WORKSPACE_KEY', 'AGENT_RELAY_WORKSPACE_KEY', 'RELAY_API_KEY']) {
+    if (launch[name] !== undefined && !readSetting(launch[name])) delete launch[name];
+  }
+  return resolveWorkspaceKeyWithSource({
+    ...options,
+    env: { ...localEnvCredentials('RELAY_BASE_URL', env), ...launch },
+  })?.key;
 }
 
 export interface PersistWorkspaceSessionResult {

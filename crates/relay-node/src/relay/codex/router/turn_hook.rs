@@ -36,21 +36,22 @@ impl CodexRouter {
 
     /// The routes through Agent Relay's Codex hook, in order: a message the
     /// running turn's hook handed over goes no other way; with the queue
-    /// readable, a Conductor chat's Stop hook (`stop_hook_route`), then a
-    /// running turn's (`turn_hook_route`) when `hooks` allows it.
+    /// readable, a Conductor chat's Stop hook (`stop_hook_route`) when
+    /// `hold` allows it, then a running turn's (`turn_hook_route`) when
+    /// `hooks` allows it.
     pub(super) fn hook_routes(
         &self,
         thread: &str,
         message_id: &str,
         text: &str,
         queued: Option<bool>,
-        hooks: bool,
+        (hooks, hold): (bool, bool),
     ) -> Option<InjectOutcome> {
         if let Some(outcome) = self.turn_hook_claim(message_id) {
             return Some(outcome);
         }
         queued?;
-        self.stop_hook_route(thread, message_id, text)
+        self.stop_hook_route(thread, message_id, text, hold)
             .or_else(|| hooks.then(|| self.turn_hook_route(thread, message_id, text))?)
     }
 
@@ -76,7 +77,8 @@ impl CodexRouter {
         text: &str,
     ) -> Option<InjectOutcome> {
         let turns = self.turns().filter(|turns| turns.keeps_claims())?;
-        let ready = self.stop_hook.as_ref()?.is_ready();
+        self.stop_hook.as_ref()?;
+        let ready = self.hook_ready();
         let claimed = turns.claimed(message_id);
         if !ready || !matches!(claimed, Claimed::Free | Claimed::Offered) {
             return None;

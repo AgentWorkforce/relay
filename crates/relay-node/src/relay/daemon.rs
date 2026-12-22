@@ -582,7 +582,7 @@ impl Core {
 
     /// Reconciles the spawn node in the background, when there is a
     /// runtime to do it on.
-    fn sync_spawn_node_soon(&self) {
+    pub(crate) fn sync_spawn_node_soon(&self) {
         if let (Some(core), Ok(runtime)) = (self.arc(), tokio::runtime::Handle::try_current()) {
             runtime.spawn(async move { core.sync_spawn_node().await });
         }
@@ -949,6 +949,10 @@ async fn run_with(
     let watchers = watchers::start(&core);
 
     tokio::spawn(crate::relay::trusted::keep_members_current(core.clone()));
+    // Questions a managed OpenCode session's question tool asks.
+    tokio::spawn(core.clone().opencode_question_loop());
+    // Owner-inbox items an earlier run left open, with nothing to read them.
+    tokio::spawn(core.clone().cancel_left_inbox_items_loop());
     let _ = stopping.wait_for(|stop| *stop).await;
 
     if let Some(relay_send) = relay_send {

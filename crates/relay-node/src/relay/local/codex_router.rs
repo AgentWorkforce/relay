@@ -74,6 +74,14 @@ impl LocalInjector {
         if self.codex.input_store().as_ref() == store {
             return Some(self.codex.clone());
         }
+        // Another shared Codex home's router first. A store of a home that
+        // is no longer watched and shared, or of no known home, is refused.
+        if let Some(router) = self.home_router_for_store(home, sqlite_home) {
+            return Some(router);
+        }
+        if !self.input_store_allowed(home, sqlite_home) {
+            return None;
+        }
         if let Some(router) = self
             .fleet_codex
             .lock()
@@ -189,7 +197,7 @@ impl LocalInjector {
             .get(&target.key())
             .map(|cached| cached.router.clone());
         match fleet {
-            None => self.codex.inbox_stall(&target.id),
+            None => self.hinted_router(target).inbox_stall(&target.id),
             Some(router) if !router.watching(&target.id) => None,
             Some(_) => match self.fleet_codex_router(target) {
                 FleetCodexResolutionRouter::Bound(router) => router.inbox_stall(&target.id),

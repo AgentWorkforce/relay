@@ -275,6 +275,7 @@ fn fallback_user_evidence_rejects_internal_turns_and_prompt_text() {
     for change in [
         "agent",
         "unknown",
+        "user_without_terminal",
         "parent",
         "initiator",
         "root",
@@ -294,6 +295,7 @@ fn fallback_user_evidence_rejects_internal_turns_and_prompt_text() {
                     "app_tool_create_thread".into()
             }
             "unknown" => event["payload"]["turn_attribution"]["turn_trigger"] = "unknown".into(),
+            "user_without_terminal" => event = native_user_turn("user"),
             "parent" => event["payload"]["turn_attribution"]["parent_turn_id"] = OTHER.into(),
             "initiator" => {
                 event["payload"]["turn_attribution"]["initiating_agent_path"] = "/agent".into()
@@ -454,12 +456,13 @@ async fn assert_stdio_chats_register_and_keep_identity(trigger: &str) {
     assert_eq!(fake.calls("POST", "/v1/agents").len(), 2);
     assert!(core.activate_new_sessions().await.is_empty());
     assert_eq!(fake.calls("POST", "/v1/agents").len(), 2);
-    assert!(core.store.read(|s| s
-        .registrations
-        .iter()
-        .all(|r| r.auto_activated == Some(true)
-            && r.missing_since.is_none()
-            && r.added_by_session != Some(true))));
+    assert!(core.store.read(|s| {
+        s.registrations.iter().all(|r| {
+            r.auto_activated == Some(true)
+                && r.missing_since.is_none()
+                && r.added_by_session != Some(true)
+        })
+    }));
     assert!(sessions
         .sessions()
         .iter()
@@ -801,7 +804,9 @@ fn orca_terminal(w: &World) -> rusqlite::Connection {
 fn orca_terminal_stays_live_outside_the_recent_page_without_a_hook() {
     let w = world();
     let db = orca_terminal(&w);
-    for n in 0..codex::DISCOVERY_LIMIT {
+    db.execute("update threads set has_user_event=0", [])
+        .unwrap();
+    for n in 0..=codex::DISCOVERY_LIMIT {
         let id = format!("550e8400-e29b-41d4-a716-{n:012}");
         db.execute(
             "insert into threads values (?1, 'History', '/code/relay', 0, 'cli', 99, 1, 'user')",
@@ -810,12 +815,22 @@ fn orca_terminal_stays_live_outside_the_recent_page_without_a_hook() {
         .unwrap();
     }
     let target = Target::new(SessionKind::Codex, THREAD);
-    let live = || w.sessions.find_session(&target).is_some_and(|s| s.live);
-    assert!(live());
+    assert!(w.sessions.find_session(&target).is_none());
+    append_record(&w, THREAD, &native_user_turn("user"));
+    assert!(w.sessions.find_session(&target).is_some_and(|s| s.live));
+    let candidate = w
+        .sessions
+        .automatic_candidates()
+        .into_iter()
+        .find(|candidate| candidate.session.target == target)
+        .unwrap();
+    assert!(candidate.runtime.is_some());
+    assert!(w.sessions.automatic_candidate_current(&candidate));
     let mut host = w.table.processes.lock().unwrap()[&500].clone();
     host.arguments = vec!["codex".into(), "exec".into()];
     w.table.insert(500, host);
-    assert!(!live());
+    assert!(w.sessions.find_session(&target).is_none());
+    assert!(!w.sessions.automatic_candidate_current(&candidate));
     w.table.remove(500);
     assert!(w.sessions.find_session(&target).is_none());
 }
@@ -850,9 +865,9 @@ fn orca_terminal_can_supply_the_queue_binary_missing_from_relays_path() {
 }
 
 #[test]
-fn orca_windows_terminal_uses_the_profile_even_with_a_shell_home() {
+fn orca_windows_terminal_uses_userprofile_when_home_is_missing_or_different() {
     use codex::runner::{tests::FakeRunner, RunOutcome};
-    use codex::{CodexRoutes, QueueError};
+    use codex::CodexRoutes;
     let w = world_with_clock(StartClock::Windows);
     let _db = orca_terminal(&w);
     let mut config = w.sessions.config.codex.clone();
@@ -863,8 +878,6 @@ fn orca_windows_terminal_uses_the_profile_even_with_a_shell_home() {
         "USERPROFILE".into(),
         config.home.parent().unwrap().display().to_string(),
     );
-    let shell = w._temp.path().join("shell");
-    std::fs::create_dir_all(shell.join(".codex")).unwrap();
     let runner = Arc::new(FakeRunner::answering((0..3).map(|_| RunOutcome::Exited {
         code: 0,
         stdout: format!("Queued message q1 for thread {THREAD}.\n"),
@@ -873,18 +886,84 @@ fn orca_windows_terminal_uses_the_profile_even_with_a_shell_home() {
     let routes = SystemCodexRoutes::with_runner(config, w.table.clone(), UID, runner.clone());
     w.table.insert(500, host.clone());
     assert_eq!(routes.queue_send(THREAD, "hello"), Ok(()));
+
+    let shell_home = w._temp.path().join("shell");
+    std::fs::create_dir_all(shell_home.join(".codex")).unwrap();
     host.environment
-        .insert("HOME".into(), shell.display().to_string());
+        .insert("HOME".into(), shell_home.display().to_string());
+    w.table.insert(500, host);
+    assert_eq!(routes.queue_send(THREAD, "hello"), Ok(()));
+    assert_eq!(runner.runs.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn orca_windows_terminal_uses_home_with_or_without_userprofile() {
+    use codex::runner::{tests::FakeRunner, RunOutcome};
+    use codex::CodexRoutes;
+    let w = world_with_clock(StartClock::Windows);
+    let _db = orca_terminal(&w);
+    let mut config = w.sessions.config.codex.clone();
+    config.executable = None;
+    let mut host = w.table.process_record(500).unwrap();
+    host.environment.remove("CODEX_HOME");
+    host.environment.insert(
+        "HOME".into(),
+        config.home.parent().unwrap().display().to_string(),
+    );
+    let runner = Arc::new(FakeRunner::answering((0..3).map(|_| RunOutcome::Exited {
+        code: 0,
+        stdout: format!("Queued message q1 for thread {THREAD}.\n"),
+        stderr: String::new(),
+    })));
+    let routes = SystemCodexRoutes::with_runner(config, w.table.clone(), UID, runner.clone());
     w.table.insert(500, host.clone());
     assert_eq!(routes.queue_send(THREAD, "hello"), Ok(()));
+
+    let other_profile = w._temp.path().join("other-profile");
+    std::fs::create_dir_all(other_profile.join(".codex")).unwrap();
     host.environment
-        .insert("CODEX_HOME".into(), shell.display().to_string());
+        .insert("USERPROFILE".into(), other_profile.display().to_string());
+    w.table.insert(500, host.clone());
+    assert_eq!(routes.queue_send(THREAD, "hello"), Ok(()));
+
+    host.environment.insert(
+        "CODEX_HOME".into(),
+        other_profile.join(".codex").display().to_string(),
+    );
     w.table.insert(500, host);
     assert_eq!(
         routes.queue_send(THREAD, "hello"),
-        Err(QueueError::NotInstalled)
+        Err(codex::QueueError::NotInstalled)
     );
     assert_eq!(runner.runs.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn orca_windows_terminal_uses_system_home_when_home_and_userprofile_are_missing() {
+    use codex::stop_hook::trust::live::terminal_home_matches;
+
+    let w = world_with_clock(StartClock::Windows);
+    let _db = orca_terminal(&w);
+    let mut host = w.table.process_record(500).unwrap();
+    host.environment.remove("CODEX_HOME");
+    w.table.insert(500, host);
+    let codex_home = w.sessions.config.codex.home.canonicalize().unwrap();
+    let system_home = codex_home.parent();
+
+    assert!(terminal_home_matches(
+        &*w.table,
+        500,
+        &codex_home,
+        system_home
+    ));
+    assert!(!terminal_home_matches(&*w.table, 500, &codex_home, None));
+    w.table.unreadable_environment.lock().unwrap().insert(500);
+    assert!(!terminal_home_matches(
+        &*w.table,
+        500,
+        &codex_home,
+        system_home
+    ));
 }
 
 #[test]

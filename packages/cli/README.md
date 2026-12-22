@@ -2,6 +2,10 @@
 
 A thin operator console for an agent workforce: connect your agent tools with `relay init`, message and coordinate the agents in a workspace, and place workers on fleet nodes or Cloud sandboxes. Each command is a shallow wrapper over a backing package (`@agent-relay/sdk`, `@agent-relay/cloud`).
 
+`agent-relay share --help` and `agent-relay connect --help` show the locally installed Agent Relay Desktop helper commands; install or update Desktop to use them. For a private Share link, pass `-` and pipe the link through stdin so it does not appear in the command line: `printf '%s' "$LINK" | agent-relay share open -`. The older Connect helper requires its invite as a command argument; follow the installed helper's `connect join --help` instructions.
+
+For a custom Desktop installation, set `AGENT_RELAY_PROBE` to the absolute helper path. The CLI does not discover helpers through `PATH`.
+
 ## Install
 
 Requires Node.js 22 or newer.
@@ -78,13 +82,16 @@ The repository pin always beats the machine-global active workspace, so
 already pinned one.
 
 The CLI reads supported connection settings from a `.env` file in the current
-folder. Put an address and its credential in that file together, for example
+folder. If you set an address there, put its credential in the same file, for example
 `RELAY_BASE_URL` with `RELAY_WORKSPACE_KEY` or `RELAYHISTORY_URL` with
 `RELAYHISTORY_TOKEN`. An address with no credential or two possible credentials
 is ignored. An HTTP address on a local network is also ignored; project HTTP
 addresses must use localhost or a loopback IP. If another credential is
 selected, the CLI ignores the project address and writes one line to stderr
-with the reason. A saved credential keeps its saved address. To choose an
+with the reason. A credential without an address stays available only in the
+CLI process. Relay and Relayhistory each use only their own `.env` connection;
+a credential from the launching environment takes precedence within its service.
+A saved credential keeps its saved address. To choose an
 address explicitly, set it in the launching environment. Runtime options,
 executable paths and install locations must also be set in the launching
 environment. Unrelated `.env` entries, such as `POSTHOG_*` or `NODE_OPTIONS`,

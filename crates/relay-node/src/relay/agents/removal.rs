@@ -32,6 +32,12 @@ impl RemovalMode {
     fn removes_integrations(self) -> bool {
         self != RemovalMode::User
     }
+
+    /// A person or an agent took the session off the relay: its thread is
+    /// retired. Archived and spawned sessions leave for their own reasons.
+    fn retires_thread(self) -> bool {
+        matches!(self, RemovalMode::User | RemovalMode::UploadExcluded)
+    }
 }
 
 impl Core {
@@ -145,11 +151,20 @@ impl Core {
         } else if !launched_at_gate {
             self.remove_with_key(&registration, name).await?;
         }
+        // An explicit unregister retires a Codex thread, so automatic
+        // activation does not put it straight back (`retired_threads`).
+        let retires = mode.retires_thread() && registration.archived_at.is_none();
+        let now = crate::relay::state::now_ms();
         // A launched agent of a gate-only install has no workspace key: its
         // relaygate registration is ended with its own token once the
         // registration is dropped (`release_launch_gate`, below).
         self.store
-            .update(|store| store.remove(name))
+            .update(|store| {
+                store.remove(name);
+                if retires {
+                    store.retire_codex_thread(&registration.target, now);
+                }
+            })
             .map_err(|error| {
                 RpcError::new(
                     ErrorKind::StoreFailed,

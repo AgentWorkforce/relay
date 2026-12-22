@@ -96,6 +96,15 @@ pub struct SettingsValues {
     /// person turns it on. Absent in older cores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawn_share_usage: Option<bool>,
+    /// Whether a Claude spawn that names no account starts on the shared,
+    /// signed-in Claude login with the most usage left
+    /// (`spawn::account::AccountChooser`). On unless turned off. Owned by
+    /// the desktop's chooser: absent in a core without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_account_most_usage_claude: Option<bool>,
+    /// The same for a Codex spawn and the shared, signed-in Codex homes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_account_most_usage_codex: Option<bool>,
     /// Whose delegates' approvals this computer's sessions accept: `off`,
     /// `own_owner` (delegates of the person who owns this computer or the
     /// spawn) or `code_owners` (also delegates of any code owner of each
@@ -168,12 +177,16 @@ pub struct SettingsValues {
     pub spawn_harnesses: Option<BTreeMap<String, SpawnHarnessSettings>>,
     /// Question escalation, `off` or `on`; on unless turned off. On, a
     /// question a covered session asks its user (Claude Code, Codex, Devin,
-    /// Copilot: see `question_escalation_coverage`) is sent over Agent Relay to
-    /// `question_escalation_inbox` instead,
-    /// the session keeps working, and the reply (`answer <ref> <n|text>`) is
+    /// Copilot, OpenCode, Pi, Oh My Pi: see `question_escalation_coverage`) is
+    /// sent over Agent Relay to `question_escalation_inbox` instead, the
+    /// session keeps working, and the reply (`answer <ref> <n|text>`) is
     /// delivered to it; an unanswered question expires after 30 minutes. A
-    /// question that cannot be sent is asked in the session as usual. Absent
-    /// in older cores.
+    /// question that cannot be sent is asked in the session as usual. Two
+    /// OpenCode exceptions: an agent Agent Relay spawned waits for the
+    /// answer as its tool's result, and a question that cannot be sent, is
+    /// turned off or expires is answered with no answer so it goes on; in a
+    /// person's managed session the question also stays in OpenCode's
+    /// dialog and the first answer wins. Absent in older cores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question_escalation: Option<String>,
     /// The agent escalated questions go to, by name; empty means the
@@ -213,6 +226,11 @@ pub struct SettingsValues {
     /// its Keychain item). Off unless turned on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_cloud_sessions: Option<bool>,
+    /// Every Codex home (`CODEX_HOME`) this computer watches, the desktop's
+    /// own first; read-only here, and `codex_homes` in a change sets the
+    /// homes added in Settings. Absent from an older core.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_homes: Option<Vec<CodexHome>>,
     /// Whether Agent Relay sends usage analytics (`telemetry`). On unless
     /// turned off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -467,6 +485,31 @@ pub struct ClaudeConfigDir {
     pub shared: bool,
 }
 
+/// One watched Codex home (`CODEX_HOME`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CodexHome {
+    pub path: String,
+    /// Why it is watched: `default` (`CODEX_HOME`, else `~/.codex`),
+    /// `sibling` (a `.codex-<name>` folder beside it holding Codex state or
+    /// a login), `environment` (`AGENT_RELAY_CODEX_HOMES`), `added` (in
+    /// Settings) or `running` (a running Codex's `CODEX_HOME`).
+    pub origin: String,
+    /// Its sessions may be put on the relay. On unless turned off.
+    pub shared: bool,
+}
+
+/// A change to one watched Codex home. Each choice is optional; one left
+/// out is unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CodexHomeChange {
+    /// The home, as `codex_homes` lists it.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<bool>,
+}
+
 /// A change to one watched Claude Code config folder. Each choice is
 /// optional; one left out is unchanged.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -566,6 +609,20 @@ pub struct SettingsChange {
     )]
     #[schemars(with = "bool")]
     pub spawn_share_usage: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub spawn_account_most_usage_claude: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub spawn_account_most_usage_codex: Option<bool>,
     /// Whose delegates' approvals this computer's sessions accept: `off`,
     /// `own_owner` (delegates of the person who owns this computer or the
     /// spawn) or `code_owners` (also delegates of any code owner of each
@@ -711,6 +768,23 @@ pub struct SettingsChange {
     )]
     #[schemars(with = "ClaudeConfigDirChange")]
     pub claude_config_dir: Option<ClaudeConfigDirChange>,
+    /// The Codex homes added in Settings, replacing the last list. Each
+    /// must be an existing folder.
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Vec<String>")]
+    pub codex_homes: Option<Vec<String>>,
+    /// Changes one watched Codex home, such as whether it is shared.
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "CodexHomeChange")]
+    pub codex_home: Option<CodexHomeChange>,
     #[serde(
         default,
         deserialize_with = "given",

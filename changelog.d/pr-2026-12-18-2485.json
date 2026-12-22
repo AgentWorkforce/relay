@@ -1,0 +1,10 @@
+{
+  "number": 2485,
+  "title": "feat(core): watch several Codex homes (groundwork) and trust Codex in them on Linux",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-18T23:29:44Z",
+  "mergeCommit": "f060be8b2acd485c237257bc94445a12aa92fe33",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

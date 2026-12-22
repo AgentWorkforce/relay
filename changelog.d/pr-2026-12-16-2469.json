@@ -1,0 +1,10 @@
+{
+  "number": 2469,
+  "title": "fix(relay-node): route Copilot profile hooks to their own socket",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-16T20:15:50Z",
+  "mergeCommit": "845a9217fff5f3542ebf2c39f11a7d9f772df7b0",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

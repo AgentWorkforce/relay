@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { bindOrigin, boundOrigin } from '../lib/relaycast-origin-binding.js';
-import { loadLocalEnv } from '../lib/local-env.js';
+import { loadLocalEnv, localEnvCredentials } from '../lib/local-env.js';
 
 vi.mock('@agent-relay/cloud', () => ({
   ARMADILLO_RELAYCAST_ORIGIN: 'https://armadillo.agentrelay.com',
@@ -72,6 +72,23 @@ function createHarness() {
 }
 
 describe('registerWorkspaceCommands', () => {
+  it('rejects a refresh timeout with a unit suffix before refreshing', async () => {
+    const { program } = createHarness();
+
+    await expect(
+      program.parseAsync(['workspace', 'active', '--refresh-timeout', '30s'], { from: 'user' })
+    ).rejects.toMatchObject({ code: 'commander.invalidArgument' });
+    expect(resolveActiveWorkspace).not.toHaveBeenCalled();
+  });
+
+  it('rejects an unusable --api-url before looking up the active workspace', async () => {
+    const { program } = createHarness();
+    await expect(
+      program.parseAsync(['node', 'agent-relay', 'workspace', 'active', '--api-url', ''])
+    ).rejects.toThrow();
+    expect(resolveActiveWorkspace).not.toHaveBeenCalled();
+  });
+
   it('prints the active canonical workspace as JSON', async () => {
     const { program, deps } = createHarness();
     vi.mocked(resolveActiveWorkspace).mockResolvedValueOnce({
@@ -294,6 +311,34 @@ describe('registerWorkspaceCommands', () => {
     expect(switchWorkspace).not.toHaveBeenCalled();
   });
 
+  it('refuses a join before changing the pin when a project key still selects another workspace', async () => {
+    const project = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-join-project-'));
+    vi.stubEnv('RELAY_BASE_URL', undefined);
+    vi.stubEnv('RELAY_WORKSPACE_KEY', undefined);
+    vi.stubEnv('AGENT_RELAY_WORKSPACE_KEY', undefined);
+    vi.stubEnv('RELAY_API_KEY', undefined);
+    vi.stubEnv('RELAY_AGENT_TOKEN', undefined);
+    fs.writeFileSync(
+      path.join(project, '.env'),
+      'RELAY_BASE_URL=https://project.example\nRELAY_WORKSPACE_KEY=rk_live_old\n'
+    );
+    try {
+      loadLocalEnv(project);
+      expect(localEnvCredentials('RELAY_BASE_URL').RELAY_WORKSPACE_KEY).toBe('rk_live_old');
+      const { program, deps } = createHarness();
+      await expect(
+        program.parseAsync(['node', 'agent-relay', 'workspace', 'join', 'new', 'rk_live_new'])
+      ).rejects.toThrow('exit:1');
+      expect(deps.error).toHaveBeenCalledWith(expect.stringContaining('RELAY_WORKSPACE_KEY'));
+      expect(persistWorkspaceSession).not.toHaveBeenCalled();
+    } finally {
+      fs.writeFileSync(path.join(project, '.env'), '');
+      loadLocalEnv(project);
+      vi.unstubAllEnvs();
+      fs.rmSync(project, { recursive: true, force: true });
+    }
+  });
+
   it('workspace join points at relay init for injection without echoing the key', async () => {
     vi.stubEnv('RELAY_BASE_URL', '');
     const { program, deps } = createHarness();
@@ -344,6 +389,18 @@ describe('registerWorkspaceCommands', () => {
       fs.rmSync(home, { recursive: true, force: true });
     }
   });
+
+  it.each(['', '   ', '${RELAY_BASE_URL}'])(
+    'workspace create refuses an empty or unresolved --base-url %j before minting',
+    async (baseUrl) => {
+      const { program, deps } = createHarness();
+      await expect(
+        program.parseAsync(['node', 'agent-relay', 'workspace', 'create', 'fresh', '--base-url', baseUrl])
+      ).rejects.toThrow('exit:1');
+      expect(deps.createWorkspace).not.toHaveBeenCalled();
+      expect(vi.mocked(deps.error).mock.calls.flat().join('\n')).toContain('--base-url needs a server URL');
+    }
+  );
 
   it('workspace create binds a new key to an explicit server even when a different project key names it', async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-create-home-'));
@@ -402,7 +459,7 @@ describe('registerWorkspaceCommands', () => {
   });
 
   it('keeps a newly created key in a private recovery file when persistence fails', async () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-create-home-'));
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'relay create home-'));
     vi.stubEnv('AGENT_RELAY_HOME', home);
     try {
       const { program, deps } = createHarness();
@@ -416,12 +473,12 @@ describe('registerWorkspaceCommands', () => {
       const message = vi.mocked(deps.error).mock.calls.flat().join('\n');
       expect(message).not.toContain('rk_live_recover_me');
       expect(message).toContain('store is unavailable');
-      const file = /saved to (\S+\.json)/.exec(message)?.[1];
+      const file = /saved to (.+\.json) \(owner-only permissions\)/.exec(message)?.[1];
       expect(file).toBeDefined();
       expect(JSON.parse(fs.readFileSync(file!, 'utf8'))).toMatchObject({
         workspaceKey: 'rk_live_recover_me',
       });
-      expect(fs.statSync(file!).mode & 0o777).toBe(0o600);
+      if (process.platform !== 'win32') expect(fs.statSync(file!).mode & 0o777).toBe(0o600);
       fs.rmSync(file!);
     } finally {
       vi.unstubAllEnvs();

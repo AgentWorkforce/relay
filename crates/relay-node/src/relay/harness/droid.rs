@@ -12,6 +12,7 @@ pub mod host {
     use std::path::Path;
 
     pub fn run(
+        _options: &crate::relay::spawn::wire::ModelOptions,
         _executable: &Path,
         _directory: &Path,
         _runtime: &Path,
@@ -178,6 +179,7 @@ impl DroidAdapter {
             "--launch-id".into(),
             launch.session_id.clone(),
         ];
+        arguments.extend(launch.model_options.flags("--reasoning-effort"));
         match &self.build {
             Build::Production => {}
             Build::Development => arguments.push("--dev".into()),

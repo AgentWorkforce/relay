@@ -266,6 +266,13 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// Shared fleet ownership refresh, once per cadence rather than per domain.
     fn refresh_presentation_authority(&self) {}
 
+    /// Whether a registered session missing from the listing is still left
+    /// out of it, as [`Self::filter_presentation`] leaves its row out.
+    /// Must use cached data only.
+    fn presentation_hides(&self, _target: &Target) -> bool {
+        false
+    }
+
     /// Apply the latest shared authority to both fresh and retained rows.
     /// Must use cached data only; called on the presentation task.
     fn filter_presentation(&self, sessions: Vec<DiscoveredSession>) -> Vec<DiscoveredSession> {
@@ -390,6 +397,14 @@ pub trait SessionDirectory: Send + Sync + 'static {
         None
     }
 
+    /// The OpenCode session `session_id`, when `pid` is itself an OpenCode
+    /// process of this user's running Agent Relay's plugin (not a process
+    /// under one) whose plugin record holds that session: the plugin asking
+    /// for a session of its own process. May block.
+    fn opencode_plugin_caller(&self, _pid: i32, _session_id: &str) -> Option<DiscoveredSession> {
+        None
+    }
+
     /// Whether this Cursor hook's process ancestry proves the exact
     /// conversation supplied by its payload. Editor hooks need not have
     /// the conversation environment variable that ordinary tools carry.
@@ -412,6 +427,23 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// records this active turn, with trusted writer/uid/start/lock proof.
     /// Consuming hooks cannot use an inherited parent session id alone. May block.
     fn codex_hook_turn_matches(&self, _pid: i32, _thread: &str, _turn: &str) -> bool {
+        false
+    }
+
+    /// The Codex home `thread` is proven in now, for its hook's inbox
+    /// (`codex::stop_hook::HomeHooks`): `Some(None)` for the desktop's
+    /// default home, `Some(Some(home))` for another shared home, `None`
+    /// while that cannot be proven (in two homes, or its home cannot be
+    /// read or is no longer shared). May block.
+    fn codex_hook_home(&self, _thread: &str) -> Option<Option<std::path::PathBuf>> {
+        Some(None)
+    }
+
+    /// Whether no Codex home's catalog holds `thread` yet, and none ever
+    /// proved it (a session so new its rollout is not indexed): only then
+    /// may its SessionStart name a home before the home is proven. Every
+    /// catalog must be readable. May block.
+    fn codex_hook_thread_is_new(&self, _thread: &str) -> bool {
         false
     }
 
@@ -454,6 +486,16 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// for `grok-open`, its live binding's `existing:grok:` reference.
     fn route_binding(&self, _target: &Target) -> Option<String> {
         None
+    }
+
+    /// Whether `registration` may speak for its session's live binding: it
+    /// is pinned to that binding exactly, or, for a Pi-style extension that
+    /// writes a new instance on each `/reload` or resume, the binding follows
+    /// its pin's successor chain as delivery does (a pin whose holder still
+    /// runs keeps its claim). `false` when there is no live binding.
+    fn route_accepts(&self, registration: &crate::relay::store::Registration) -> bool {
+        self.route_binding(&registration.target)
+            .is_some_and(|live| registration.route_binding.as_deref() == Some(live.as_str()))
     }
 
     /// The live probe-owned authority for a managed target. Registration

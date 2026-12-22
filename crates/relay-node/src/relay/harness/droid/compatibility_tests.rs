@@ -81,6 +81,7 @@ fn a_failed_initial_file_create_never_deletes_another_launch_handoff() {
     let dir = runtime(&adapter.config);
     crate::relay::paths::socket_directory(&dir).unwrap();
     let launch = Launch {
+        model_options: Default::default(),
         harness: ID,
         name: "worker".into(),
         text: "new task".into(),
@@ -89,6 +90,7 @@ fn a_failed_initial_file_create_never_deletes_another_launch_handoff() {
         message_id: "new".into(),
         session_id: crate::relay::store::random_uuid(),
         fork: None,
+        account: None,
     };
     registry::write_initial(&dir, &launch.session_id, "original", "original task").unwrap();
     assert!(adapter
@@ -181,6 +183,7 @@ fn unverified_mcp_isolation_refuses_before_any_host_or_provider_side_effect() {
         matches!(adapter.detect(), Installed::Unusable(reason) if reason == STARTUP_ISOLATION_GUIDANCE)
     );
     let launch = Launch {
+        model_options: Default::default(),
         harness: ID,
         name: "worker".into(),
         text: "owned synthetic task".into(),
@@ -189,6 +192,7 @@ fn unverified_mcp_isolation_refuses_before_any_host_or_provider_side_effect() {
         message_id: "one".into(),
         session_id: crate::relay::store::random_uuid(),
         fork: None,
+        account: None,
     };
     assert!(matches!(
         adapter.launch(&launch, &|_, _| panic!("a held host must not start")),
@@ -197,6 +201,7 @@ fn unverified_mcp_isolation_refuses_before_any_host_or_provider_side_effect() {
     let runtime = runtime(&adapter.config);
     assert!(!runtime.exists());
     let error = host::run(
+        &Default::default(),
         &binary,
         home.path(),
         &runtime,

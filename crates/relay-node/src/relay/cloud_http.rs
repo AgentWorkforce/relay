@@ -19,6 +19,7 @@ const MAX_BODY: u64 = 4 * 1024 * 1024;
 pub struct Answer {
     pub status: u16,
     pub body: Value,
+    pub retry_after_secs: Option<u64>,
 }
 
 impl Answer {
@@ -94,6 +95,8 @@ pub fn sendable(url: &str) -> bool {
 pub struct Raw {
     pub status: u16,
     pub body: Vec<u8>,
+    /// The answer's `Retry-After` in whole seconds, when it gave one.
+    pub retry_after: Option<Duration>,
 }
 
 /// Why a raw request got no answer.
@@ -259,6 +262,7 @@ fn send_raw_with_access(
         };
         let status = response.status();
         received_status = Some(status);
+        let retry_after = response.header("Retry-After").and_then(retry_after_seconds);
         let access_answer = AccessAnswer::of(&response);
         let mut bytes = Vec::new();
         response
@@ -282,6 +286,7 @@ fn send_raw_with_access(
         Ok(Raw {
             status,
             body: bytes,
+            retry_after,
         })
     })();
     match &result {
@@ -319,15 +324,67 @@ pub fn send_blocking_with_headers(
         headers.push(("Content-Type", "application/json"));
     }
     let raw = send_raw_blocking(method, url, bearer, &headers, encoded.as_deref(), timeout)?;
+    Ok(answer_of(raw))
+}
+
+/// A `Retry-After` given as whole seconds (at most a day); an HTTP date or
+/// anything else is ignored.
+fn retry_after_seconds(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 6 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value
+        .parse::<u64>()
+        .ok()
+        .map(|seconds| Duration::from_secs(seconds.min(86_400)))
+}
+
+/// [`send`], also returning the answer's `Retry-After` (whole seconds), so a
+/// caller retrying a 503 waits as long as the server asked.
+pub async fn send_with_retry_after(
+    method: &'static str,
+    url: String,
+    bearer: Option<String>,
+    body: Option<Value>,
+    timeout: Duration,
+) -> Result<(Answer, Option<Duration>), Unreachable> {
+    tokio::task::spawn_blocking(move || {
+        let encoded = body
+            .as_ref()
+            .map(|body| serde_json::to_vec(body).unwrap_or_default());
+        let headers: &[(&str, &str)] = if encoded.is_some() {
+            &[("Content-Type", "application/json")]
+        } else {
+            &[]
+        };
+        let raw = send_raw_blocking(
+            method,
+            &url,
+            bearer.as_deref(),
+            headers,
+            encoded.as_deref(),
+            timeout,
+        )
+        .map_err(|error| Unreachable::from_raw(&url, error))?;
+        let retry_after = raw.retry_after;
+        Ok((answer_of(raw), retry_after))
+    })
+    .await
+    .unwrap_or_else(|_| Err(Unreachable::default()))
+}
+
+fn answer_of(raw: Raw) -> Answer {
     let body = if raw.body.iter().all(u8::is_ascii_whitespace) {
         Value::Null
     } else {
         serde_json::from_slice(&raw.body).unwrap_or(Value::Null)
     };
-    Ok(Answer {
+    Answer {
         status: raw.status,
         body,
-    })
+        retry_after_secs: raw.retry_after.map(|wait| wait.as_secs()),
+    }
 }
 
 /// [`send_blocking`] on a blocking thread.
@@ -649,7 +706,11 @@ mod tests {
 
     #[test]
     fn a_failure_keeps_only_cloud_s_one_line_message() {
-        let answer = |body| Answer { status: 400, body };
+        let answer = |body| Answer {
+            status: 400,
+            body,
+            retry_after_secs: None,
+        };
         assert_eq!(
             answer(json!({"error": {"message": "Workspace not found"}})).message(),
             Some("Workspace not found".into())
@@ -672,11 +733,13 @@ mod tests {
         let answer = Answer {
             status: 200,
             body: json!({"ok": true, "data": {"a": 1}}),
+            retry_after_secs: None,
         };
         assert_eq!(answer.inner(), &json!({"a": 1}));
         let bare = Answer {
             status: 200,
             body: json!({"a": 2}),
+            retry_after_secs: None,
         };
         assert_eq!(bare.inner(), &json!({"a": 2}));
     }
@@ -731,6 +794,58 @@ mod tests {
         assert!(!entry.failed);
         assert_eq!(entry.response, "{}");
         assert_eq!(entry.method, "POST");
+    }
+
+    #[test]
+    fn retry_after_is_whole_seconds_only() {
+        assert_eq!(retry_after_seconds("7"), Some(Duration::from_secs(7)));
+        assert_eq!(retry_after_seconds(" 0 "), Some(Duration::ZERO));
+        assert_eq!(
+            retry_after_seconds("999999"),
+            Some(Duration::from_secs(86_400))
+        );
+        assert_eq!(retry_after_seconds("1234567"), None);
+        assert_eq!(retry_after_seconds("Wed, 21 Oct 2026 07:28:00 GMT"), None);
+        assert_eq!(retry_after_seconds("-1"), None);
+        assert_eq!(retry_after_seconds(""), None);
+    }
+
+    #[tokio::test]
+    async fn a_503_answer_keeps_its_body_and_retry_after() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(&mut stream);
+            loop {
+                let mut line = String::new();
+                assert!(std::io::BufRead::read_line(&mut reader, &mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            drop(reader);
+            let body = br#"{"error":"unavailable","reason":"session_partial"}"#;
+            let head = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 9\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+        });
+        let (answer, retry_after) = send_with_retry_after(
+            "GET",
+            format!("http://{address}/events"),
+            None,
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(answer.status, 503);
+        assert_eq!(answer.body["reason"], "session_partial");
+        assert_eq!(retry_after, Some(Duration::from_secs(9)));
     }
 
     #[test]

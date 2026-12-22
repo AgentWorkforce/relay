@@ -304,6 +304,14 @@ pub struct CodexRouter {
     hidden: HiddenOrder,
     stalls: Mutex<HashMap<String, super::stall::Watch>>,
     stall_timing: super::stall::Timing,
+    /// The Codex home this router delivers into when it is not the
+    /// desktop's default one (`None`): the hook's readiness is asked for
+    /// this home (`StopHookInbox::ready_for`).
+    hook_home: Option<PathBuf>,
+    /// Whether a busy or stalled turn may be steered, interrupted or
+    /// resumed: never in another Codex home (`for_home`), whichever route
+    /// the message takes.
+    recovery: bool,
 }
 
 impl CodexRouter {
@@ -320,6 +328,8 @@ impl CodexRouter {
             hidden: HiddenOrder::default(),
             stalls: Mutex::default(),
             stall_timing: super::stall::Timing::from_env(&|key| std::env::var(key).ok()),
+            hook_home: None,
+            recovery: true,
         }
     }
 
@@ -328,13 +338,58 @@ impl CodexRouter {
         self
     }
 
+    /// A router for another shared Codex home (`home`) over `routes`, with
+    /// that home's own hook inbox (`stop_hook::HomeHooks`), never this
+    /// router's: the inbox's claims are keyed by message alone, so a claim
+    /// the default home's hook took must not settle the same message for a
+    /// thread in another home. Its hook is ready only once Agent Relay's
+    /// hook is installed and trusted in that home; until then, or with no
+    /// inbox, its threads take the queue route. It never steers, interrupts
+    /// or resumes a turn, by any route.
+    pub(crate) fn for_home(
+        &self,
+        routes: Arc<dyn CodexRoutes>,
+        home: PathBuf,
+        inbox: Option<Arc<StopHookInbox>>,
+    ) -> CodexRouter {
+        CodexRouter {
+            hook_home: Some(home),
+            stop_hook: inbox,
+            recovery: false,
+            ..CodexRouter::new(routes)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recovers(&self) -> bool {
+        self.recovery
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_stop_hook(&self) -> bool {
+        self.stop_hook.is_some()
+    }
+
+    /// Whether Agent Relay's Codex hook is ready in this router's home.
+    pub(crate) fn hook_ready(&self) -> bool {
+        self.stop_hook
+            .as_ref()
+            .is_some_and(|inbox| inbox.ready_for(self.hook_home.as_deref()))
+    }
+
     /// The Stop-hook route into a Conductor chat, or `None` to go on to the
     /// queue. A chat that is working gets the message as its turn ends,
     /// inside a turn Conductor shows; an idle one is not held, as no turn
     /// may come. A message still held when its turn ended without the hook
     /// taking it (the hook did not run) goes back to the queue, unless the
     /// hook took it meanwhile.
-    fn stop_hook_route(&self, thread: &str, message_id: &str, text: &str) -> Option<InjectOutcome> {
+    fn stop_hook_route(
+        &self,
+        thread: &str,
+        message_id: &str,
+        text: &str,
+        hold: bool,
+    ) -> Option<InjectOutcome> {
         let inbox = self.stop_hook.as_ref()?;
         if let Some(at) = inbox.taken_at(message_id) {
             if at.elapsed() < HANDOFF_GRACE {
@@ -347,7 +402,8 @@ impl CodexRouter {
         }
         // Never ahead of a relay message already in the thread's queue:
         // Codex runs those first, after this turn.
-        let holds = inbox.is_ready()
+        let holds = hold
+            && self.hook_ready()
             && self.routes.conductor_owned(thread)
             && !self.routes.idle(thread)
             && self.routes.relay_waiting(thread) == Some(false);
@@ -504,7 +560,13 @@ impl CodexRouter {
     /// Relay Connect observes an accepted handoff only through the queue
     /// and the rollout (`observe`). Blocking.
     pub fn inject(&self, thread: &str, message_id: &str, text: &str) -> InjectOutcome {
-        self.inject_using(thread, message_id, text, &|| None, (false, false, true))
+        self.inject_using(
+            thread,
+            message_id,
+            text,
+            &|| None,
+            (false, false, true, true),
+        )
     }
 
     /// `inject` for a registered agent, which a running turn's hook may
@@ -519,17 +581,31 @@ impl CodexRouter {
         text: &str,
         pointer: &dyn Fn() -> Option<String>,
     ) -> InjectOutcome {
-        self.inject_using(thread, message_id, text, pointer, (false, true, true))
+        self.inject_using(thread, message_id, text, pointer, (false, true, true, true))
     }
 
     /// Only the registered native-spawn path grants permission to resume.
     pub fn inject_spawned(&self, thread: &str, message_id: &str, text: &str) -> InjectOutcome {
-        self.inject_using(thread, message_id, text, &|| None, (true, true, true))
+        self.inject_using(thread, message_id, text, &|| None, (true, true, true, true))
     }
 
     /// Whether `thread` is owned by a verified T3 Code backend on this host.
     pub fn is_t3_thread(&self, thread: &str) -> bool {
         self.routes.t3_owns(thread)
+    }
+
+    /// Queues `text` for `thread` with no route through Agent Relay's hook
+    /// at all, not even a Conductor chat's Stop hook, which `observe` cannot
+    /// see: a Relay Connect handoff into another Codex home, which Connect
+    /// then only observes in the queue and rollout.
+    pub fn inject_queue_only(&self, thread: &str, message_id: &str, text: &str) -> InjectOutcome {
+        self.inject_using(
+            thread,
+            message_id,
+            text,
+            &|| None,
+            (false, false, false, false),
+        )
     }
 
     /// Queues `text` for `thread`'s next turn boundary without mid-turn hooks,
@@ -542,7 +618,13 @@ impl CodexRouter {
         pointer: &dyn Fn() -> Option<String>,
         spawned: bool,
     ) -> InjectOutcome {
-        self.inject_using(thread, message_id, text, pointer, (spawned, false, false))
+        self.inject_using(
+            thread,
+            message_id,
+            text,
+            pointer,
+            (spawned, false, false, true),
+        )
     }
 
     fn inject_using(
@@ -551,8 +633,9 @@ impl CodexRouter {
         message_id: &str,
         text: &str,
         pointer: &dyn Fn() -> Option<String>,
-        (spawned, hooks, allow_recovery): (bool, bool, bool),
+        (spawned, hooks, allow_recovery, hold): (bool, bool, bool, bool),
     ) -> InjectOutcome {
+        let allow_recovery = allow_recovery && self.recovery;
         if !queue::is_thread_id(thread) {
             return InjectOutcome::Refused("not a Codex thread id".into());
         }
@@ -590,7 +673,7 @@ impl CodexRouter {
         if self.recently_handed_off(message_id) {
             return InjectOutcome::Accepted(RECORDING.into());
         }
-        if let Some(outcome) = self.hook_routes(thread, message_id, text, queued, hooks) {
+        if let Some(outcome) = self.hook_routes(thread, message_id, text, queued, (hooks, hold)) {
             return outcome;
         }
         // A live TUI owns its turn scheduling. Hand it the message now
@@ -641,10 +724,7 @@ impl CodexRouter {
                 return outcome;
             }
         }
-        if hooks
-            && self.stop_hook.as_ref().is_some_and(|hook| hook.is_ready())
-            && routes.thread_live(thread)
-        {
+        if hooks && self.hook_ready() && routes.thread_live(thread) {
             return InjectOutcome::Waiting(WAITING_FOR_CODEX_TURN.into());
         }
         InjectOutcome::Waiting(NOT_RUNNING.into())
@@ -713,7 +793,7 @@ impl CodexRouter {
                 // the chat's next turn that it shows recaps it, once Codex
                 // records the agent's answer.
                 if let Some(inbox) = &self.stop_hook {
-                    if inbox.is_ready() && routes.conductor_owned(thread) {
+                    if self.hook_ready() && routes.conductor_owned(thread) {
                         inbox.note_unseen(thread, message_id, text);
                     }
                 }

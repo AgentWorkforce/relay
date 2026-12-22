@@ -253,6 +253,8 @@ fn record(registration: &Registration, base_key: &str) -> Record {
         via: Via::Session,
         sending: false,
         notified: false,
+        answered_in_session: false,
+        items: Vec::new(),
     }
 }
 
@@ -441,9 +443,22 @@ fn relaycast_with(
                             .map(|v| v.trim().to_string())
                     })
                     .unwrap_or_default();
+                // Agent lookups note the credential they were made with.
+                let auth = if line.starts_with("GET /v1/agents/") {
+                    head.lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .starts_with("authorization:")
+                                .then(|| l["authorization:".len()..].trim().to_string())
+                        })
+                        .map(|value| format!(" auth={value}"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 seen.lock()
                     .unwrap()
-                    .push(format!("{line} key={key} {body}"));
+                    .push(format!("{line} key={key} {body}{auth}"));
                 let mode = mode.load(std::sync::atomic::Ordering::SeqCst);
                 if mode == HANG && line.starts_with("POST /v1/dm") {
                     std::thread::sleep(Duration::from_secs(5));
@@ -500,49 +515,14 @@ fn core(base: &str, asker: &Registration, on: bool) -> (Arc<Core>, tempfile::Tem
 }
 
 /// `core`, built with `plugins`.
-fn core_with(
+pub(crate) fn core_with(
     base: &str,
     asker: &Registration,
     on: bool,
     plugins: crate::relay::daemon::Plugins,
 ) -> (Arc<Core>, tempfile::TempDir) {
     let temp = tempfile::tempdir().unwrap();
-    let config = crate::relay::daemon::Config {
-        paths: crate::relay::paths::CorePaths::for_socket(temp.path().join("core.sock")).unwrap(),
-        home: temp.path().into(),
-        app_data_dir: temp.path().join("app-data"),
-        env: std::collections::BTreeMap::new(),
-        version: "0.0.0-test".into(),
-        host_name: "Test Desk.local".into(),
-        rediscover_every: Duration::from_secs(3600),
-        push_timing: crate::relay::push::PushTiming::default(),
-        delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
-    };
-    let (core, _signals) = Core::with_plugins(config, plugins);
-    *core.workspace.lock().unwrap() = Some(crate::relay::workspace::Workspace {
-        key: Secret::new("rk_live_test"),
-        base_url: base.into(),
-        workspace_id: None,
-        source: crate::relay::workspace::WorkspaceSource::Cloud,
-        control_url: None,
-        gate_url: None,
-    });
-    let asker = asker.clone();
-    core.store
-        .remember(|store| {
-            store
-                .tokens
-                .insert(asker.name.clone(), Secret::new("at_live_asker"));
-            store.registrations.push(asker);
-            if on {
-                store.extras.question_escalation = Some(true);
-                store.extras.question_escalation_inbox = Some("triage".into());
-            } else {
-                // Escalation is on unless turned off: off is explicit.
-                store.extras.question_escalation = Some(false);
-            }
-        })
-        .unwrap();
+    let core = core_in(temp.path(), base, asker, on, plugins);
     (core, temp)
 }
 
@@ -1303,6 +1283,14 @@ impl crate::relay::cloud_session::CloudAccess for Owner {
     {
         let base = self.0.clone();
         Box::pin(async move {
+            // A Cloud from before the owner inbox took questions.
+            if path.ends_with("/messaging/owner-questions") {
+                return Err(crate::relay::cloud_session::CloudError::Status {
+                    status: 404,
+                    message: None,
+                    code: None,
+                });
+            }
             Ok(if path.ends_with("/messaging/identity/credential") {
                 json!({"identity": {"name": "owner", "agentId": "agent-owner",
                     "token": "at_live_owner", "relaycastUrl": base}})
@@ -1397,6 +1385,41 @@ async fn a_gate_agent_asks_the_named_inbox() {
         .cloned()
         .collect();
     assert_eq!(lookups.len(), 1, "{lookups:?}");
+    // Without a workspace key, with the agent's own credential.
+    assert!(
+        lookups[0].ends_with("auth=Bearer at_live_asker"),
+        "{lookups:?}"
+    );
+}
+
+/// Hosted Relaycast reads agents only with the workspace key: the named
+/// inbox is looked up with it, never with the asking agent's token.
+#[tokio::test]
+async fn the_named_inbox_is_looked_up_with_the_workspace_key() {
+    let (base, hits) = relaycast(false);
+    let asker = registration(
+        "asker-keyed",
+        Target::new(SessionKind::ClaudeTerminal, "sess-keyed"),
+        &base,
+    );
+    let (core, _temp) = core(&base, &asker, true);
+    let escalation = core.escalate_question(&asker, asked(&input())).await;
+    assert!(
+        matches!(&escalation, Escalation::Sent { inbox, .. } if inbox == "triage"),
+        "{escalation:?}"
+    );
+    let lookups: Vec<String> = hits
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|hit| hit.starts_with("GET /v1/agents/triage"))
+        .cloned()
+        .collect();
+    assert_eq!(lookups.len(), 1, "{lookups:?}");
+    assert!(
+        lookups[0].ends_with("auth=Bearer rk_live_test"),
+        "{lookups:?}"
+    );
 }
 
 /// Escalation is on unless turned off: a store that never set it sends the
@@ -1642,7 +1665,7 @@ fn codex_request_for(thread: &str, id: u64) -> Value {
 
 /// How many questions were sent: DMs by idempotency key, since the SDK
 /// retries a server error under the same key.
-fn dm_count(hits: &Arc<Mutex<Vec<String>>>) -> usize {
+pub(crate) fn dm_count(hits: &Arc<Mutex<Vec<String>>>) -> usize {
     hits.lock()
         .unwrap()
         .iter()
@@ -2071,6 +2094,33 @@ fn hook_asked(input: &Value) -> Asked<'_> {
     }
 }
 
+/// A spawner whose agents' processes are all running, or none.
+struct HostRunning(bool);
+
+impl crate::relay::spawn::launch::Spawner for HostRunning {
+    fn available(&self) -> Vec<crate::relay::harness::HarnessId> {
+        Vec::new()
+    }
+    fn launch(
+        &self,
+        _: &crate::relay::spawn::launch::Launch,
+        _: crate::relay::spawn::launch::Started,
+    ) -> Result<crate::relay::spawn::launch::Launched, crate::relay::spawn::launch::LaunchError>
+    {
+        Err(crate::relay::spawn::launch::LaunchError::Unavailable(
+            "test".into(),
+        ))
+    }
+    fn alive(
+        &self,
+        _: &Target,
+        process: Option<&crate::relay::spawn::launch::SpawnedProcess>,
+    ) -> bool {
+        self.0 && process.is_some()
+    }
+    fn stop(&self, _: &Target, _: Option<&crate::relay::spawn::launch::SpawnedProcess>) {}
+}
+
 /// The Devin hooks' setting, turned off since the hook was installed.
 struct DevinHooksOff;
 
@@ -2084,7 +2134,8 @@ impl crate::relay::agents::SettingsExtension for DevinHooksOff {
 }
 
 /// A question whose answer could never reach its session is not sent: a
-/// Devin session whose hooks were turned off, an already-open Grok session
+/// Devin session whose delivery hooks were turned off (and that Agent Relay
+/// did not spawn), an already-open Grok session
 /// Grok no longer lists. It is asked in the session as usual.
 #[tokio::test]
 async fn a_question_whose_answer_cannot_reach_the_session_is_asked_as_usual() {
@@ -2108,6 +2159,49 @@ async fn a_question_whose_answer_cannot_reach_the_session_is_asked_as_usual() {
         core.escalate_question(&devin, hook_asked(&input)).await,
         Escalation::Off
     );
+    // A Devin this computer spawned is answered through its ACP host: with
+    // the delivery hooks off its question goes to the inbox only while the
+    // spawner finds that host running, never for a spawn record alone.
+    let mut spawned = registration(
+        "asker-devin-spawned",
+        Target::new(SessionKind::Devin, "real-spawned"),
+        &base,
+    );
+    spawned.spawn = Some(
+        serde_json::from_value(json!({"nodeID": "node", "nodeName": "desk",
+            "invocationID": "inv", "harness": "devin",
+            "process": {"pid": 4242, "start": 7}}))
+        .unwrap(),
+    );
+    let mut no_process = spawned.clone();
+    no_process.spawn.as_mut().unwrap().process = None;
+    for (asker, running, sent) in [
+        (&spawned, true, true),
+        (&spawned, false, false),
+        (&no_process, true, false),
+    ] {
+        let (spawned_core, _spawned_temp) = core_with(
+            &base,
+            asker,
+            true,
+            crate::relay::daemon::Plugins {
+                settings: vec![Arc::new(DevinHooksOff)],
+                spawner: Arc::new(HostRunning(running)),
+                ..crate::relay::daemon::Plugins::default()
+            },
+        );
+        let escalation = spawned_core
+            .escalate_question(asker, hook_asked(&input))
+            .await;
+        assert_eq!(
+            matches!(escalation, Escalation::Sent { .. }),
+            sent,
+            "running {running}, process {:?}: {escalation:?}",
+            asker.spawn.as_ref().unwrap().process
+        );
+    }
+    assert_eq!(dm_count(&hits), 1);
+    hits.lock().unwrap().clear();
     let grok = registration(
         "asker-grok-gone",
         Target::new(
@@ -2176,4 +2270,2524 @@ fn every_question_shape_keeps_the_caps() {
     let copilot = |choices: usize| json!({"question": "Which?", "choices": (0..choices).map(|j| format!("c{j}")).collect::<Vec<_>>()});
     assert!(text::copilot_questions(&copilot(text::MAX_OPTIONS)).is_some());
     assert!(text::copilot_questions(&copilot(text::MAX_OPTIONS + 1)).is_none());
+}
+
+/// A question fixture's `input`.
+fn question_fixture(text: &str) -> Value {
+    serde_json::from_str::<Value>(text).unwrap()["input"].clone()
+}
+
+/// The Copilot CLI 1.0.112's `ask_user` (`fixtures/questions/copilot-1.0.112-
+/// ...`), captured live: its `elicitation` form, sent to the inbox as one
+/// choice that also takes the sender's own words.
+#[tokio::test]
+async fn a_copilot_cli_form_question_goes_to_the_inbox() {
+    let (base, hits) = relaycast(false);
+    let input = question_fixture(include_str!(
+        "../fixtures/questions/copilot-1.0.112-pre-tool-use-ask-user.json"
+    ));
+    let args = &input["toolArgs"];
+    let asker = registration(
+        "asker-copilot-cli",
+        Target::new(SessionKind::Copilot, input["sessionId"].as_str().unwrap()),
+        &base,
+    );
+    let (core, _temp) = core(&base, &asker, true);
+    let reason = core
+        .escalate_copilot_question(&asker, args, "/work/project")
+        .await
+        .expect("sent");
+    assert!(reason.starts_with("Sent to @triage"), "{reason}");
+    assert_eq!(dm_count(&hits), 1);
+    let dm = hits
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|hit| hit.starts_with("POST /v1/dm"))
+        .cloned()
+        .unwrap();
+    for part in [
+        "Colour: Which colour should the button be?",
+        "1. Red",
+        "2. Blue",
+        "Choose a number, or answer in free text.",
+    ] {
+        assert!(dm.contains(part), "{part} not in {dm}");
+    }
+    // The same arguments as a JSON string, as GitHub's hook reference
+    // shows `toolArgs`: the open question, not a second message.
+    let again = core
+        .escalate_copilot_question(&asker, &json!(args.to_string()), "/work/project")
+        .await;
+    assert_eq!(again, Some(reason));
+    assert_eq!(dm_count(&hits), 1);
+    let questions = text::copilot_questions(args).unwrap();
+    let answers = text::resolve(&questions, "2").unwrap();
+    assert_eq!(answers[0].values, vec!["Blue".to_string()]);
+}
+
+/// Every field kind the Copilot CLI's `ask_user` form has, from the live
+/// four-field capture, and the shapes it never asks, which Copilot keeps.
+#[test]
+fn copilot_form_fields_become_questions() {
+    let input = question_fixture(include_str!(
+        "../fixtures/questions/copilot-1.0.112-pre-tool-use-ask-user-form.json"
+    ));
+    let questions = text::copilot_questions(&input["toolArgs"]).unwrap();
+    let by_id = |id: &str| questions.iter().find(|q| q.id == id).unwrap().clone();
+    assert_eq!(questions.len(), 4);
+    assert!(questions[0]
+        .text
+        .starts_with("Please provide these project settings.\n"));
+    assert!(questions.iter().all(|q| q.free));
+    let labels = |q: &Question| {
+        q.options
+            .iter()
+            .map(|c| c.label.clone())
+            .collect::<Vec<_>>()
+    };
+    let platforms = by_id("platforms");
+    assert!(platforms.multi);
+    assert_eq!(platforms.header, "Platforms");
+    assert_eq!(labels(&platforms), ["macOS", "Linux", "Windows"]);
+    let cache = by_id("cache");
+    assert!(!cache.multi);
+    assert_eq!(
+        cache.options,
+        vec![choice("Yes", "default"), choice("No", "")]
+    );
+    let name = by_id("name");
+    assert!(name.options.is_empty());
+    assert_eq!(name.header, "Project name");
+    let env = by_id("env");
+    assert_eq!(labels(&env), ["Development", "Staging", "Production"]);
+    assert_eq!(env.options[1].description, "default");
+    // One answer per field, in the order the message lists them.
+    let order: Vec<String> = questions.iter().map(|q| q.id.clone()).collect();
+    let answer: Vec<&str> = order
+        .iter()
+        .map(|id| match id.as_str() {
+            "platforms" => "1,2",
+            "cache" => "2",
+            "name" => "relay-hooks",
+            _ => "3",
+        })
+        .collect();
+    let answers = text::resolve(&questions, &answer.join("; ")).unwrap();
+    let line = text::answer_line("q0000abcd", &questions, &answers);
+    for part in [
+        "Platforms: 1. macOS, 2. Linux",
+        "Enable caching: 2. No",
+        "Project name: relay-hooks",
+        "Environment: 3. Production",
+    ] {
+        assert!(line.contains(part), "{part} not in {line}");
+    }
+
+    let field = |field: Value| json!({"message": "Which?", "requestedSchema": {"properties": {"f": field}}});
+    let one = text::copilot_questions(&field(json!({"type": "integer", "title": "Port"}))).unwrap();
+    assert_eq!(
+        (one[0].header.as_str(), one[0].text.as_str()),
+        ("Port", "Which?")
+    );
+    let described = text::copilot_questions(&field(
+        json!({"type": "string", "description": "Lower case", "oneOf": [{"const": "a", "title": "A"}]}),
+    ))
+    .unwrap();
+    assert_eq!(described[0].text, "Which? (Lower case)");
+    assert_eq!(described[0].options, vec![choice("A", "")]);
+    let many = |n: usize| {
+        let values: Vec<String> = (0..n).map(|i| format!("v{i}")).collect();
+        field(json!({"type": "string", "enum": values}))
+    };
+    assert!(text::copilot_questions(&many(text::MAX_OPTIONS)).is_some());
+    for bad in [
+        many(text::MAX_OPTIONS + 1),
+        field(json!({"type": "object"})),
+        field(json!({"title": "No type"})),
+        field(json!({"type": "string", "enum": [1, 2]})),
+        field(json!({"type": "string", "oneOf": [{"title": "No const"}]})),
+        field(json!({"type": "array", "items": {"type": "string"}})),
+        json!({"message": "Which?", "requestedSchema": {"properties": {}}}),
+        json!({"message": "", "requestedSchema": {"properties": {"f": {"type": "string"}}}}),
+        json!({"message": "Which?", "mode": "url", "url": "https://example.com",
+            "requestedSchema": {"properties": {"f": {"type": "string"}}}}),
+        json!({"message": "Which?", "requestedSchema": {"properties":
+            (0..=text::MAX_QUESTIONS).map(|i| (format!("f{i}"), json!({"type": "string"})))
+                .collect::<serde_json::Map<String, Value>>()}}),
+    ] {
+        assert_eq!(text::copilot_questions(&bad), None, "{bad}");
+    }
+    for bad in [json!("not json"), json!("[1]"), json!(7), Value::Null] {
+        assert_eq!(text::copilot_args(&bad), None, "{bad}");
+    }
+    let args = json!({"message": "Which?"});
+    assert_eq!(
+        text::copilot_args(&json!(args.to_string())),
+        Some(args.clone())
+    );
+    assert_eq!(text::copilot_args(&args), Some(args));
+}
+
+/// Codex 0.154 (from its source), 0.170 and 0.179 (captured live) hand
+/// `request_user_input` to the PreToolUse hook in one shape; each is read
+/// whole, each question taking an answer in the user's own words.
+#[test]
+fn codex_hook_payloads_keep_their_shape_across_versions() {
+    for (version, text) in [
+        (
+            "0.154",
+            include_str!("../fixtures/questions/codex-0.154-pre-tool-use-request-user-input.json"),
+        ),
+        (
+            "0.170",
+            include_str!("../fixtures/questions/codex-0.170-pre-tool-use-request-user-input.json"),
+        ),
+        (
+            "0.179",
+            include_str!("../fixtures/questions/codex-0.179-pre-tool-use-request-user-input.json"),
+        ),
+    ] {
+        let input = question_fixture(text);
+        for key in ["session_id", "turn_id", "cwd"] {
+            assert!(input[key].is_string(), "{version}: {key}");
+        }
+        assert_eq!(input["hook_event_name"], "PreToolUse", "{version}");
+        assert_eq!(input["tool_name"], "request_user_input", "{version}");
+        let asked = input["tool_input"]["questions"].as_array().unwrap();
+        let questions = text::codex_tool_questions(&input["tool_input"]).unwrap();
+        assert_eq!(questions.len(), asked.len(), "{version}");
+        for (question, raw) in questions.iter().zip(asked) {
+            assert_eq!(question.id, raw["id"].as_str().unwrap(), "{version}");
+            assert_eq!(question.text, raw["question"].as_str().unwrap());
+            assert_eq!(
+                question.options.len(),
+                raw["options"].as_array().unwrap().len()
+            );
+            assert!(question.free && !question.multi, "{version}");
+        }
+    }
+}
+
+/// Antigravity's `ask_question` (`fixtures/questions/agy-1.6.1-...`, from
+/// agy's own hook reference and tool schema): sent once to the inbox, each
+/// question with its options and Antigravity's write-in; another shape asks
+/// nothing, and Antigravity shows it.
+#[tokio::test]
+async fn an_antigravity_question_goes_to_the_inbox() {
+    let (base, hits) = relaycast(false);
+    let input = question_fixture(include_str!(
+        "../fixtures/questions/agy-1.6.1-pre-tool-use-ask-question.json"
+    ));
+    assert_eq!(
+        input["toolCall"]["name"],
+        crate::relay::antigravity::QUESTION_TOOL
+    );
+    let args = &input["toolCall"]["args"];
+    let asker = registration(
+        "asker-agy",
+        Target::new(
+            SessionKind::Antigravity,
+            input["conversationId"].as_str().unwrap(),
+        ),
+        &base,
+    );
+    let (core, _temp) = core(&base, &asker, true);
+    let reason = core
+        .escalate_antigravity_question_within(&asker, args, "/work/project", ROUTE_LIMIT)
+        .await
+        .expect("sent");
+    assert!(reason.starts_with("Sent to @triage"), "{reason}");
+    assert_eq!(
+        core.escalate_antigravity_question_within(&asker, args, "/work/project", ROUTE_LIMIT)
+            .await,
+        Some(reason),
+        "the open question, not a second message"
+    );
+    assert_eq!(dm_count(&hits), 1);
+    let dm = hits
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|hit| hit.starts_with("POST /v1/dm"))
+        .cloned()
+        .unwrap();
+    for part in [
+        "(1/2) Which cache should the service use?",
+        "2. In-memory",
+        "(2/2) Which endpoints should be cached?",
+        "Choose one or more (comma-separated numbers), or answer in free text.",
+    ] {
+        assert!(dm.contains(part), "{part} not in {dm}");
+    }
+    let questions = text::antigravity_questions(args).unwrap();
+    assert!(!questions[0].multi && questions[1].multi);
+    assert!(questions.iter().all(|q| q.free));
+    let answers = text::resolve(&questions, "1; 1,3").unwrap();
+    assert_eq!(answers[1].values, ["GET /items", "GET /orders"]);
+    for bad in [
+        json!({}),
+        json!({"questions": []}),
+        json!({"questions": [{"question": "Which?"}]}),
+        json!({"questions": [{"question": "Which?", "options": [{"label": "A"}]}]}),
+        json!({"questions": [{"question": "", "options": ["A", "B"]}]}),
+        json!({"questions": [{"question": "Which?", "options": ["A", "B"], "is_multi_select": "yes"}]}),
+    ] {
+        assert_eq!(text::antigravity_questions(&bad), None, "{bad}");
+        assert_eq!(
+            core.escalate_antigravity_question_within(&asker, &bad, "", ROUTE_LIMIT)
+                .await,
+            None,
+            "{bad}"
+        );
+    }
+    assert_eq!(dm_count(&hits), 1);
+}
+
+/// A Cloud that serves the owner inbox's question routes: it keeps what was
+/// filed and cancelled, and answers each item's read with the next status
+/// it was given (the last one from then on).
+#[derive(Default)]
+struct InboxCloud {
+    calls: Mutex<Vec<(String, String, Option<Value>)>>,
+    /// Items filed, by idempotency key: filing a key again gives its item.
+    keys: Mutex<HashMap<String, String>>,
+    /// How many filings file their item but lose the answer on the way.
+    lose: std::sync::atomic::AtomicUsize,
+    /// The filing of the item whose key ends with this answers after the
+    /// delay.
+    slow: Option<(String, Duration)>,
+    /// How long a cancel takes.
+    cancel_delay: Duration,
+    reads: Mutex<std::collections::VecDeque<Value>>,
+    /// Filing is refused with this, after `file_delay`.
+    file_error: Option<crate::relay::cloud_session::CloudError>,
+    file_delay: Duration,
+    /// The Relaycast origin the owner's person identity is on, for the
+    /// direct-message fallback.
+    relaycast: String,
+    /// Another account signed in (`ws-2`, a new sign-in generation).
+    switched: std::sync::atomic::AtomicBool,
+    /// A filing made again under a key ending with this waits for a permit.
+    refile_gate: Option<(String, Arc<tokio::sync::Semaphore>)>,
+    /// Every cancel fails as out of reach while this is set.
+    cancel_fails: std::sync::atomic::AtomicBool,
+    /// Another account signs in while a read is answered.
+    switch_on_read: std::sync::atomic::AtomicBool,
+}
+
+impl InboxCloud {
+    fn switch_account(&self) {
+        self.switched
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// The first account signs in again.
+    fn switch_back(&self) {
+        self.switched
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn fail_cancels(&self, fail: bool) {
+        self.cancel_fails
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn new(reads: impl IntoIterator<Item = Value>) -> Arc<InboxCloud> {
+        Arc::new(InboxCloud {
+            reads: Mutex::new(reads.into_iter().collect()),
+            ..InboxCloud::default()
+        })
+    }
+    fn refusing(
+        relaycast: &str,
+        error: Option<crate::relay::cloud_session::CloudError>,
+        delay: Duration,
+    ) -> Arc<InboxCloud> {
+        Arc::new(InboxCloud {
+            file_error: error,
+            file_delay: delay,
+            relaycast: relaycast.into(),
+            ..InboxCloud::default()
+        })
+    }
+    /// The bodies of calls of `kind`: `file` (with a question), `read`
+    /// (a request id alone) or `cancel`.
+    fn calls(&self, kind: &str) -> Vec<Value> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(_, _, body)| body.clone())
+            .filter(|body| kind_of(body) == kind)
+            .collect()
+    }
+    fn paths(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(method, path, _)| format!("{method} {path}"))
+            .collect()
+    }
+}
+
+fn kind_of(body: &Value) -> &'static str {
+    if body.get("question").is_some() {
+        "file"
+    } else if body["cancel"] == true {
+        "cancel"
+    } else {
+        "read"
+    }
+}
+
+impl crate::relay::cloud_session::CloudAccess for InboxCloud {
+    fn account(&self) -> Option<crate::relay::cloud_session::CloudAccount> {
+        let switched = self.switched.load(std::sync::atomic::Ordering::SeqCst);
+        Some(crate::relay::cloud_session::CloudAccount {
+            site_url: "https://agentrelay.example".into(),
+            workspace_id: if switched { "ws-2" } else { "ws-1" }.into(),
+            user_id: Some(if switched { "user-other" } else { "user-owner" }.into()),
+        })
+    }
+    fn identity_sync_generation(&self) -> u64 {
+        u64::from(self.switched.load(std::sync::atomic::Ordering::SeqCst))
+    }
+    /// As the real session does: refused unless the account and sign-in
+    /// it is bound to are still the ones signed in; then `request`.
+    fn request_for_account<'a>(
+        &'a self,
+        account: &'a crate::relay::cloud_session::CloudAccount,
+        generation: u64,
+        method: &'static str,
+        path: String,
+        body: Value,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<crate::relay::cloud_http::Answer, crate::relay::cloud_session::CloudError>,
+    > {
+        Box::pin(async move {
+            if self.account().as_ref() != Some(account)
+                || self.identity_sync_generation() != generation
+            {
+                return Err(crate::relay::cloud_session::CloudError::Rejected);
+            }
+            let body = self.request(method, path, Some(body)).await?;
+            Ok(crate::relay::cloud_http::Answer {
+                status: 200,
+                body,
+                retry_after_secs: None,
+            })
+        })
+    }
+    fn agent_owner(&self) -> Option<crate::relay::cloud_session::AgentOwner> {
+        None
+    }
+    fn request(
+        &self,
+        method: &'static str,
+        path: String,
+        body: Option<Value>,
+    ) -> futures_util::future::BoxFuture<'_, Result<Value, crate::relay::cloud_session::CloudError>>
+    {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((method.into(), path.clone(), body.clone()));
+        if path.ends_with("/messaging/identity/credential") {
+            let base = self.relaycast.clone();
+            return Box::pin(async move {
+                Ok(
+                    json!({"identity": {"name": "owner", "agentId": "agent-owner",
+                    "token": "at_live_owner", "relaycastUrl": base}}),
+                )
+            });
+        }
+        let body = body.unwrap_or_default();
+        if kind_of(&body) == "file" && (self.file_error.is_some() || !self.file_delay.is_zero()) {
+            let (error, delay) = (self.file_error.clone(), self.file_delay);
+            return Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                match error {
+                    Some(error) => Err(error),
+                    None => Ok(json!({"data": {"request_id": "huq_late0001"}})),
+                }
+            });
+        }
+        if kind_of(&body) == "file" {
+            let key = body["idempotency_key"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let (id, again) = {
+                let mut keys = self.keys.lock().unwrap();
+                let again = keys.contains_key(&key);
+                let next = format!("huq_item{:04}", keys.len() + 1);
+                (keys.entry(key.clone()).or_insert(next).clone(), again)
+            };
+            let gate = self
+                .refile_gate
+                .as_ref()
+                .filter(|(suffix, _)| again && key.ends_with(suffix.as_str()))
+                .map(|(_, gate)| gate.clone());
+            let answer = json!({"data": {"request_id": id, "status": "pending"}});
+            let lost = self
+                .lose
+                .fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                )
+                .is_ok();
+            let delay = self
+                .slow
+                .as_ref()
+                .filter(|(suffix, _)| key.ends_with(suffix.as_str()))
+                .map(|(_, delay)| *delay)
+                .unwrap_or_default();
+            return Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                if let Some(gate) = gate {
+                    let _ = gate.acquire().await;
+                }
+                if lost {
+                    return Err(crate::relay::cloud_session::CloudError::Unreachable);
+                }
+                Ok(answer)
+            });
+        }
+        if kind_of(&body) == "cancel" && self.cancel_fails.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Box::pin(async { Err(crate::relay::cloud_session::CloudError::Unreachable) });
+        }
+        if kind_of(&body) == "cancel" && !self.cancel_delay.is_zero() {
+            let delay = self.cancel_delay;
+            return Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok(json!({"status": "cancelled"}))
+            });
+        }
+        if kind_of(&body) == "read"
+            && self
+                .switch_on_read
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.switch_account();
+        }
+        let answer = match kind_of(&body) {
+            "read" => {
+                let mut reads = self.reads.lock().unwrap();
+                if reads.len() > 1 {
+                    reads.pop_front().unwrap()
+                } else {
+                    reads
+                        .front()
+                        .cloned()
+                        .unwrap_or(json!({"status": "pending"}))
+                }
+            }
+            _ => json!({"status": "cancelled"}),
+        };
+        Box::pin(async move { Ok(answer) })
+    }
+}
+
+fn inbox_core(
+    base: &str,
+    asker: &Registration,
+    cloud: &Arc<InboxCloud>,
+    injector: &Arc<Scripted>,
+) -> (Arc<Core>, tempfile::TempDir) {
+    let (core, temp) = core_with(
+        base,
+        asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    // Nobody named: the owner's inbox.
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    (core, temp)
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// With nobody named, a question is filed in the owner's inbox with a
+/// severity and its options as choices, proved by the asking agent's own
+/// token; the tapped choice is typed into the session, and no direct
+/// message is sent.
+#[tokio::test]
+async fn a_question_is_filed_in_the_owners_inbox_and_its_tapped_answer_typed() {
+    let (base, hits) = relaycast(false);
+    let asker = registration(
+        "asker-inbox",
+        Target::new(SessionKind::ClaudeTerminal, "sess-inbox"),
+        &base,
+    );
+    let cloud = InboxCloud::new([
+        json!({"status": "pending"}),
+        json!({"data": {"status": "answered", "answer": "SQLite", "choice_ids": ["o2"], "choice_id": "o2"}}),
+    ]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let escalation = core.escalate_question(&asker, asked(&input())).await;
+    let Escalation::Sent { reference, inbox } = &escalation else {
+        panic!("{escalation:?}");
+    };
+    assert_eq!(inbox, owner_inbox::INBOX);
+    assert!(reason(inbox, reference).contains("Needs your input"));
+    let filed = cloud.calls("file");
+    assert_eq!(filed.len(), 1, "{filed:?}");
+    assert!(cloud
+        .paths()
+        .iter()
+        .all(|path| path == "POST /workspaces/ws-1/messaging/owner-questions"));
+    let body = filed[0].clone();
+    assert_eq!(body["severity"], "blocking");
+    assert_eq!(
+        body["expires_in_minutes"], 29,
+        "a minute before the question"
+    );
+    assert_eq!(body["agent_id"], "agent-asker-inbox");
+    assert_eq!(body["agent_token"], "at_live_asker");
+    assert_eq!(body["choices"][0]["id"], "o1");
+    assert_eq!(body["choices"][0]["label"], "Postgres");
+    assert_eq!(body["choices"][1]["label"], "SQLite");
+    assert_eq!(body["source"]["harness"], "Claude Code");
+    assert_eq!(body["source"]["tool"], "AskUserQuestion");
+    let key = body["idempotency_key"].as_str().unwrap();
+    assert!(
+        key.starts_with("question-") && key.ends_with("-0") && key.len() <= 128,
+        "{key}"
+    );
+    until("the answer", || !injector.typed().is_empty()).await;
+    assert_eq!(
+        injector.typed(),
+        vec![format!("[Answer to question {reference}] 2. SQLite")]
+    );
+    until("the record settled", || {
+        state_of(reference) == Some(State::Answered)
+    })
+    .await;
+    assert!(
+        hits.lock()
+            .unwrap()
+            .iter()
+            .all(|hit| !hit.starts_with("POST /v1/dm")),
+        "no direct message: {:?}",
+        hits.lock().unwrap()
+    );
+    // Asked again once answered: a new item, not the old one replayed.
+    let again = core.escalate_question(&asker, asked(&input())).await;
+    assert!(matches!(&again, Escalation::Sent { reference: other, .. } if other != reference));
+}
+
+/// A gate-only install files in the inbox too, proved by the agent's
+/// relaygate token, which the site checks with relaygate.
+#[tokio::test]
+async fn a_gate_only_question_is_filed_in_the_inbox() {
+    let (base, _hits) = relaycast(false);
+    let asker = registration(
+        "asker-gate-inbox",
+        Target::new(SessionKind::ClaudeTerminal, "sess-gate-inbox"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "pending"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    core.workspace.lock().unwrap().as_mut().unwrap().gate_url = Some(base.clone());
+    assert!(core.delegation_unavailable().is_some(), "gate-only");
+    let escalation = core.escalate_question(&asker, asked(&input())).await;
+    assert!(
+        matches!(&escalation, Escalation::Sent { inbox, .. } if inbox == owner_inbox::INBOX),
+        "{escalation:?}"
+    );
+    let filed = cloud.calls("file");
+    assert_eq!(filed.len(), 1, "{filed:?}");
+    assert_eq!(filed[0]["agent_id"], "agent-asker-gate-inbox");
+}
+
+/// The same question asked again while it is open is not filed again; a
+/// direct message cannot answer an inbox question.
+#[tokio::test]
+async fn an_open_inbox_question_is_filed_once_and_no_dm_answers_it() {
+    let (base, _hits) = relaycast(false);
+    let asker = registration(
+        "asker-inbox-once",
+        Target::new(SessionKind::ClaudeTerminal, "sess-inbox-once"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "pending"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let first = core.escalate_question(&asker, asked(&input())).await;
+    let second = core.escalate_question(&asker, asked(&input())).await;
+    let (Escalation::Sent { reference: a, .. }, Escalation::Sent { reference: b, .. }) =
+        (&first, &second)
+    else {
+        panic!("{first:?} {second:?}");
+    };
+    assert_eq!(a, b);
+    assert_eq!(cloud.calls("file").len(), 1);
+    let token = Secret::new("at_live_asker");
+    let answer = reply("d-inbox-once", "agent-owner", &format!("answer {a} 1"));
+    let outcome = core
+        .question_reply(&asker, &answer, (base.as_str(), &token))
+        .await;
+    assert!(!matches!(outcome, OwnerReply::Settled(ref detail) if detail.ends_with("answered")));
+    assert_eq!(state_of(a), Some(State::Open));
+    assert!(injector.typed().is_empty());
+}
+
+/// An item that expires or is cancelled in the inbox closes the question:
+/// the session is told to continue without it, once.
+#[tokio::test]
+async fn an_item_closed_in_the_inbox_tells_the_session_to_go_on() {
+    let (base, _hits) = relaycast(false);
+    // A spawned Claude whose process runs: a session that is still there.
+    let asker = spawned_with_process(
+        "asker-inbox-closed",
+        Target::new(SessionKind::ClaudeTerminal, "sess-inbox-closed"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "expired"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            spawner: Arc::new(Running),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    let Escalation::Sent { reference, .. } = core.escalate_question(&asker, asked(&input())).await
+    else {
+        panic!("filed");
+    };
+    until("the session told", || !injector.typed().is_empty()).await;
+    assert_eq!(injector.typed(), vec![text::expired_line(&reference)]);
+    assert_eq!(state_of(&reference), Some(State::Expired));
+    // The item still open is cancelled; the closed one needs nothing.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(injector.typed().len(), 1, "told once");
+}
+
+/// Several questions in one call are filed as one item each, answered
+/// together; a free-text answer is taken where the question takes words.
+#[tokio::test]
+async fn several_questions_are_several_items_answered_together() {
+    let (base, _hits) = relaycast(false);
+    let asker = registration(
+        "asker-inbox-many",
+        Target::new(SessionKind::ClaudeTerminal, "sess-inbox-many"),
+        &base,
+    );
+    let input = json!({"questions": [
+        {"question": "Ship it?", "header": "Ship", "options": [
+            {"label": "Yes", "description": ""}, {"label": "No", "description": ""}],
+         "multiSelect": false},
+        {"question": "Which port?", "header": "Port", "options": [
+            {"label": "8080", "description": ""}, {"label": "9090", "description": ""}],
+         "multiSelect": false}]});
+    let cloud = InboxCloud::new([
+        json!({"status": "answered", "choice_ids": ["yes"], "answer": "Yes"}),
+        json!({"status": "answered", "choice_ids": ["o2"], "answer": "9090"}),
+    ]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let asked = Asked {
+        questions: text::claude_questions(&input),
+        input: &input,
+        cwd: "",
+        via: Via::Session,
+    };
+    let Escalation::Sent { reference, .. } = core.escalate_question(&asker, asked).await else {
+        panic!("filed");
+    };
+    let filed = cloud.calls("file");
+    assert_eq!(filed.len(), 2);
+    let first = filed[0].clone();
+    assert_eq!(first["choices"][0]["id"], "yes");
+    assert!(first["question"]
+        .as_str()
+        .unwrap()
+        .starts_with("(1 of 2) Ship: Ship it?"));
+    until("the answer", || !injector.typed().is_empty()).await;
+    assert_eq!(
+        injector.typed(),
+        vec![format!(
+            "[Answer to question {reference}] Ship: 1. Yes; Port: 2. 9090"
+        )]
+    );
+}
+
+/// An inbox that refuses the question (an expired sign-in, a 403, an older
+/// route shape) or does not answer in time is no reason to lose it: it goes
+/// to the owner as a direct message, as before the inbox took questions.
+#[tokio::test]
+async fn a_refusing_or_slow_inbox_falls_back_to_a_direct_message() {
+    use crate::relay::cloud_session::CloudError;
+    let cases = [
+        ("rejected", Some(CloudError::Rejected), Duration::ZERO),
+        (
+            "forbidden",
+            Some(CloudError::Status {
+                status: 403,
+                message: None,
+                code: None,
+            }),
+            Duration::ZERO,
+        ),
+        (
+            "old-shape",
+            Some(CloudError::Status {
+                status: 422,
+                message: None,
+                code: None,
+            }),
+            Duration::ZERO,
+        ),
+        ("slow", None, Duration::from_millis(600)),
+    ];
+    for (case, error, delay) in cases {
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(ACCEPT));
+        let (base, hits) = relaycast_with(mode, &[("owner", "agent-owner")]);
+        let asker = registration(
+            &format!("asker-fallback-{case}"),
+            Target::new(SessionKind::ClaudeTerminal, format!("sess-fallback-{case}")),
+            &base,
+        );
+        let cloud = InboxCloud::refusing(&base, error, delay);
+        let injector = Scripted::new([]);
+        let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+        let escalation = core.escalate_question(&asker, asked(&input())).await;
+        assert!(
+            matches!(&escalation, Escalation::Sent { inbox, .. } if inbox == "owner"),
+            "{case}: {escalation:?}"
+        );
+        let dms = hits
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|hit| hit.starts_with("POST /v1/dm"))
+            .count();
+        assert_eq!(dms, 1, "{case}");
+        if case == "slow" {
+            // The late item is cancelled once it is filed.
+            until("the late item cancelled", || {
+                !cloud.calls("cancel").is_empty()
+            })
+            .await;
+            assert_eq!(cloud.calls("cancel")[0]["request_id"], "huq_late0001");
+        }
+    }
+}
+
+/// A spawned Codex's request whose item closes in the inbox is answered
+/// with no answers at once, not left waiting for the question's expiry.
+#[tokio::test]
+async fn a_codex_request_is_released_when_its_item_closes() {
+    let (base, _hits) = relaycast(false);
+    let thread = "thread-inbox-codex";
+    let asker = registration(
+        "asker-inbox-codex",
+        Target::new(SessionKind::Codex, thread),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "cancelled"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let notice = drive::open_request(
+        thread,
+        json!({"id": 9, "method": "item/tool/requestUserInput", "params": {
+            "threadId": thread, "turnId": "t", "itemId": "i",
+            "questions": [{"id": "db", "header": "Database", "question": "Which?",
+                "options": [{"label": "Postgres", "description": ""},
+                            {"label": "SQLite", "description": ""}]}],
+        }}),
+    );
+    assert!(core.escalate_codex_question(&asker, &notice).await);
+    assert_eq!(cloud.calls("file").len(), 1, "filed in the inbox");
+    until("the request answered", || {
+        drive::recorded_answer(&notice.reference).is_some()
+    })
+    .await;
+    assert_eq!(
+        drive::recorded_answer(&notice.reference),
+        Some(json!({"answers": {}}))
+    );
+    assert!(
+        injector.typed().is_empty(),
+        "a Codex request is answered, not typed"
+    );
+}
+
+/// A question that just fell back to a direct message is not filed in the
+/// inbox by its same ask a moment later: one record, one direct message.
+#[tokio::test]
+async fn the_same_ask_after_a_fallback_follows_it_to_the_direct_message() {
+    use crate::relay::cloud_session::CloudError;
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(ACCEPT));
+    let (base, hits) = relaycast_with(mode, &[("owner", "agent-owner")]);
+    let asker = registration(
+        "asker-fell-back",
+        Target::new(SessionKind::ClaudeTerminal, "sess-fell-back"),
+        &base,
+    );
+    let cloud = InboxCloud::refusing(
+        &base,
+        Some(CloudError::Rejected),
+        Duration::from_millis(100),
+    );
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    // Asked twice at once: the second waits on the first's filing, which
+    // the inbox refuses after a moment.
+    let input = input();
+    let (first, second) = tokio::join!(
+        core.escalate_question(&asker, asked(&input)),
+        core.escalate_question(&asker, asked(&input)),
+    );
+    let (Escalation::Sent { reference: a, .. }, Escalation::Sent { reference: b, .. }) =
+        (&first, &second)
+    else {
+        panic!("{first:?} {second:?}");
+    };
+    assert_eq!(a, b, "the one direct message");
+    assert_eq!(cloud.calls("file").len(), 1, "tried in the inbox once");
+    let dms = hits
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|hit| hit.starts_with("POST /v1/dm"))
+        .count();
+    assert_eq!(dms, 1);
+}
+
+/// A spawned Grok's question, in the shape Grok 1.0.116's hook hands it
+/// over (`fixtures/questions/grok-1.0.116-...`): it goes to the inbox once
+/// with its two questions and their options, and the inbox's answer, the
+/// multi-select one with two choices, is handed to the session's message
+/// delivery (a stand-in here) as one line naming each choice.
+#[tokio::test]
+async fn a_grok_question_reaches_the_inbox_and_its_answer_is_handed_on_as_one_line() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../fixtures/questions/grok-1.0.116-pre-tool-use-ask-user-question.json"
+    ))
+    .unwrap();
+    let input = fixture["input"]["tool_input"].clone();
+    let (base, hits) = relaycast(false);
+    let asker = registration(
+        "asker-grok",
+        Target::new(
+            SessionKind::Grok,
+            fixture["input"]["session_id"].as_str().unwrap(),
+        ),
+        &base,
+    );
+    let injector = Scripted::new([]);
+    let (core, _temp) = scripted_core(&base, &asker, &injector);
+    let escalation = core.escalate_question(&asker, hook_asked(&input)).await;
+    let Escalation::Sent { reference, inbox } = escalation else {
+        panic!("{escalation:?}");
+    };
+    assert_eq!(inbox, "triage");
+    assert_eq!(dm_count(&hits), 1);
+    let sent = hits
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|hit| hit.starts_with("POST /v1/dm"))
+        .cloned()
+        .unwrap();
+    for text in ["Which features should I add?", "Billing", "Beacon"] {
+        assert!(sent.contains(text), "{text}: {sent}");
+    }
+    assert!(sent.contains("Choose one or more"), "{sent}");
+    let token = Secret::new("at_live_asker");
+    let answer = reply(
+        "d-grok",
+        "agent-triage",
+        &format!("answer {reference} 1,3; Atlas"),
+    );
+    let OwnerReply::Settled(_) = core
+        .question_reply(&asker, &answer, (base.as_str(), &token))
+        .await
+    else {
+        panic!("settled");
+    };
+    let typed = injector.typed();
+    assert_eq!(typed.len(), 1, "{typed:?}");
+    for choice in ["Auth", "Billing", "Atlas"] {
+        assert!(typed[0].contains(choice), "{choice}: {}", typed[0]);
+    }
+    assert!(!typed[0].contains("Search"), "{}", typed[0]);
+    assert_eq!(state_of(&reference), Some(State::Answered));
+}
+
+/// `core_with`, in `dir`: a second core in the same `dir` is the first one
+/// restarted.
+fn core_in(
+    dir: &std::path::Path,
+    base: &str,
+    asker: &Registration,
+    on: bool,
+    plugins: crate::relay::daemon::Plugins,
+) -> Arc<Core> {
+    let temp = dir;
+    let config = crate::relay::daemon::Config {
+        paths: crate::relay::paths::CorePaths::for_socket(temp.join("core.sock")).unwrap(),
+        home: temp.into(),
+        app_data_dir: temp.join("app-data"),
+        env: std::collections::BTreeMap::new(),
+        version: "0.0.0-test".into(),
+        host_name: "Test Desk.local".into(),
+        rediscover_every: Duration::from_secs(3600),
+        push_timing: crate::relay::push::PushTiming::default(),
+        delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
+    };
+    let (core, _signals) = Core::with_plugins(config, plugins);
+    *core.workspace.lock().unwrap() = Some(crate::relay::workspace::Workspace {
+        key: Secret::new("rk_live_test"),
+        base_url: base.into(),
+        workspace_id: None,
+        source: crate::relay::workspace::WorkspaceSource::Cloud,
+        control_url: None,
+        gate_url: None,
+    });
+    let asker = asker.clone();
+    core.store
+        .remember(|store| {
+            store
+                .tokens
+                .insert(asker.name.clone(), Secret::new("at_live_asker"));
+            store.registrations.push(asker);
+            if on {
+                store.extras.question_escalation = Some(true);
+                store.extras.question_escalation_inbox = Some("triage".into());
+            } else {
+                // Escalation is on unless turned off: off is explicit.
+                store.extras.question_escalation = Some(false);
+            }
+        })
+        .unwrap();
+    core
+}
+
+/// A managed OpenCode server as the injector reads it: its pending
+/// questions (`None`: not readable), and the replies it was given.
+struct OpenCodeServer {
+    pending: Mutex<Option<Vec<Value>>>,
+    replies: Mutex<Vec<(String, Value)>>,
+    outcome: Mutex<crate::relay::opencode_existing::ReplyOutcome>,
+    /// How long each read of the pending questions takes.
+    slow: Mutex<Duration>,
+}
+
+impl OpenCodeServer {
+    fn new() -> Arc<OpenCodeServer> {
+        Arc::new(OpenCodeServer {
+            pending: Mutex::new(Some(Vec::new())),
+            replies: Mutex::default(),
+            outcome: Mutex::new(crate::relay::opencode_existing::ReplyOutcome::Taken),
+            slow: Mutex::new(Duration::ZERO),
+        })
+    }
+    fn ask(&self, pending: Option<Vec<Value>>) {
+        *self.pending.lock().unwrap() = pending;
+    }
+}
+
+impl crate::relay::inject::Injector for OpenCodeServer {
+    fn inject(&self, _: &Target, _: &str, _: &str) -> InjectOutcome {
+        InjectOutcome::Delivered
+    }
+    fn reply_hint(&self, _: &Target, _: Option<&str>, _: Option<&str>, _: &str) -> Option<String> {
+        None
+    }
+    fn final_answer(&self, _: &Target, _: &str) -> Option<String> {
+        None
+    }
+    fn opencode_questions(&self, registration: &Registration) -> Option<Vec<Value>> {
+        let slow = *self.slow.lock().unwrap();
+        std::thread::sleep(slow);
+        // Each session's own questions, from a shared list.
+        self.pending.lock().unwrap().clone().map(|pending| {
+            pending
+                .into_iter()
+                .filter(|request| request["sessionID"] == registration.target.id.as_str())
+                .collect()
+        })
+    }
+    fn opencode_reply(
+        &self,
+        _: &Registration,
+        request: &str,
+        answers: &Value,
+        proceed: &(dyn Fn() -> bool + Send + Sync),
+    ) -> crate::relay::opencode_existing::ReplyOutcome {
+        if !proceed() {
+            return crate::relay::opencode_existing::ReplyOutcome::Held;
+        }
+        self.replies
+            .lock()
+            .unwrap()
+            .push((request.to_string(), answers.clone()));
+        *self.outcome.lock().unwrap()
+    }
+}
+
+/// The no-answer reply is the one a real OpenCode 1.18.31 took, with its
+/// turn going on (`fixtures/questions/opencode-1.18.31-question-list.json`).
+#[test]
+fn the_no_answer_reply_is_the_captured_one() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../fixtures/questions/opencode-1.18.31-question-list.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        fixture["no_answer"]["request"]["answers"],
+        json!([[text::NO_ANSWER]])
+    );
+    assert_eq!(fixture["reject"]["ends_turn"], true);
+}
+
+/// The questions `server` was answered with `text::NO_ANSWER`.
+fn no_answers(server: &OpenCodeServer) -> Vec<String> {
+    server
+        .replies
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, answers)| *answers == json!([[text::NO_ANSWER]]))
+        .map(|(request, _)| request.clone())
+        .collect()
+}
+
+/// `registration` as an agent Agent Relay spawned.
+fn spawned(mut registration: Registration) -> Registration {
+    registration.spawn = Some(
+        serde_json::from_value(json!({"nodeID": "node-1", "nodeName": "desk",
+            "invocationID": "inv-1", "harness": "opencode"}))
+        .unwrap(),
+    );
+    registration
+}
+
+/// OpenCode's pending question for `session`, as `GET /question` lists it
+/// (`fixtures/questions/opencode-1.18.31-question-list.json`), under `id`.
+fn opencode_request(session: &str, id: &str) -> Value {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../fixtures/questions/opencode-1.18.31-question-list.json"
+    ))
+    .unwrap();
+    let mut request = fixture["list"][0].clone();
+    request["id"] = json!(id);
+    request["sessionID"] = json!(session);
+    request
+}
+
+fn opencode_core(
+    base: &str,
+    asker: &Registration,
+    server: &Arc<OpenCodeServer>,
+) -> (Arc<Core>, tempfile::TempDir) {
+    core_with(
+        base,
+        asker,
+        true,
+        crate::relay::daemon::Plugins {
+            injector: server.clone(),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    )
+}
+
+fn reference_for(target: &str) -> String {
+    records()
+        .iter()
+        .find(|(_, record)| record.target.id == target)
+        .map(|(reference, _)| reference.clone())
+        .unwrap()
+}
+
+/// A managed OpenCode question goes to the inbox once and stays in
+/// OpenCode's dialog; the inbox's answer is OpenCode's reply, once.
+#[tokio::test]
+async fn an_opencode_question_is_answered_from_the_inbox_once() {
+    let (base, hits) = relaycast(false);
+    let session = "ses_oc_answered";
+    let asker = registration(
+        "asker-oc",
+        Target::new(SessionKind::OpenCode, session),
+        &base,
+    );
+    let server = OpenCodeServer::new();
+    let (core, _temp) = opencode_core(&base, &asker, &server);
+    server.ask(Some(vec![opencode_request(session, "que_oc_1")]));
+    core.poll_opencode_questions().await;
+    core.poll_opencode_questions().await;
+    assert_eq!(dm_count(&hits), 1, "once");
+    let reference = reference_for(session);
+    let dm = hits
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|hit| hit.starts_with("POST /v1/dm"))
+        .cloned()
+        .unwrap();
+    assert!(
+        dm.contains("Which package managers should CI test?"),
+        "{dm}"
+    );
+    let token = Secret::new("at_live_asker");
+    let answer = reply("d-oc", "agent-triage", &format!("answer {reference} 1"));
+    let OwnerReply::Settled(_) = core
+        .question_reply(&asker, &answer, (base.as_str(), &token))
+        .await
+    else {
+        panic!("answered");
+    };
+    assert_eq!(
+        server.replies.lock().unwrap().as_slice(),
+        [("que_oc_1".to_string(), json!([["pnpm"]]))]
+    );
+    assert_eq!(state_of(&reference), Some(State::Answered));
+}
+
+/// The first answer wins: a question answered in OpenCode's own dialog is
+/// closed, and the inbox's late answer is refused without touching OpenCode.
+/// A read that fails leaves the question as it is.
+#[tokio::test]
+async fn an_opencode_question_answered_in_the_session_refuses_the_inbox() {
+    let (base, hits) = relaycast(false);
+    let session = "ses_oc_session";
+    let asker = registration(
+        "asker-oc-2",
+        Target::new(SessionKind::OpenCode, session),
+        &base,
+    );
+    let server = OpenCodeServer::new();
+    let (core, _temp) = opencode_core(&base, &asker, &server);
+    server.ask(Some(vec![opencode_request(session, "que_oc_2")]));
+    core.poll_opencode_questions().await;
+    let reference = reference_for(session);
+    // Not readable: nothing changes.
+    server.ask(None);
+    core.poll_opencode_questions().await;
+    assert_eq!(state_of(&reference), Some(State::Open));
+    // Answered in OpenCode: closed.
+    server.ask(Some(Vec::new()));
+    core.poll_opencode_questions().await;
+    assert_eq!(state_of(&reference), Some(State::Answered));
+    let token = Secret::new("at_live_asker");
+    let answer = reply("d-oc-2", "agent-triage", &format!("answer {reference} 1"));
+    let OwnerReply::Settled(detail) = core
+        .question_reply(&asker, &answer, (base.as_str(), &token))
+        .await
+    else {
+        panic!("refused");
+    };
+    assert!(
+        detail.contains("no longer open in the session: it was answered or dismissed there"),
+        "{detail}"
+    );
+    assert!(server.replies.lock().unwrap().is_empty());
+    let questions = hits
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|hit| hit.starts_with("POST /v1/dm") && hit.contains("[Question"))
+        .count();
+    assert_eq!(questions, 1);
+}
+
+/// A reply OpenCode refuses is not tried again: the question stays in its
+/// dialog and the inbox is told. A session that left the relay closes its
+/// questions. Off, or a question of another shape, sends nothing.
+#[tokio::test]
+async fn an_opencode_reply_is_one_attempt_and_off_sends_nothing() {
+    let (base, hits) = relaycast(false);
+    let session = "ses_oc_refused";
+    let asker = registration(
+        "asker-oc-3",
+        Target::new(SessionKind::OpenCode, session),
+        &base,
+    );
+    let server = OpenCodeServer::new();
+    let (core, _temp) = opencode_core(&base, &asker, &server);
+    server.ask(Some(vec![opencode_request(session, "que_oc_3")]));
+    core.poll_opencode_questions().await;
+    let reference = reference_for(session);
+    *server.outcome.lock().unwrap() = crate::relay::opencode_existing::ReplyOutcome::Refused;
+    let token = Secret::new("at_live_asker");
+    let answer = reply("d-oc-3", "agent-triage", &format!("answer {reference} 2"));
+    let OwnerReply::Settled(detail) = core
+        .question_reply(&asker, &answer, (base.as_str(), &token))
+        .await
+    else {
+        panic!("refused");
+    };
+    assert!(detail.contains("still open in the session"), "{detail}");
+    let again = reply("d-oc-3b", "agent-triage", &format!("answer {reference} 1"));
+    let _ = core
+        .question_reply(&asker, &again, (base.as_str(), &token))
+        .await;
+    assert_eq!(server.replies.lock().unwrap().len(), 1, "one attempt");
+    let questions = |hits: &Arc<Mutex<Vec<String>>>| {
+        hits.lock()
+            .unwrap()
+            .iter()
+            .filter(|hit| hit.starts_with("POST /v1/dm") && hit.contains("[Question"))
+            .count()
+    };
+    let sent = questions(&hits);
+
+    // Off: a new question is not sent; another shape is not either.
+    core.store
+        .remember(|store| store.extras.question_escalation = Some(false))
+        .unwrap();
+    server.ask(Some(vec![opencode_request(session, "que_oc_4")]));
+    core.poll_opencode_questions().await;
+    core.store
+        .remember(|store| store.extras.question_escalation = None)
+        .unwrap();
+    server.ask(Some(vec![json!({"id": "que_oc_5", "sessionID": session,
+        "questions": [{"question": "Which?", "options": "a, b"}]})]));
+    core.poll_opencode_questions().await;
+    assert_eq!(questions(&hits), sent);
+
+    // A session that left the relay: its open questions close.
+    let session_gone = "ses_oc_gone";
+    let gone = registration(
+        "asker-oc-4",
+        Target::new(SessionKind::OpenCode, session_gone),
+        &base,
+    );
+    let (core, _temp) = opencode_core(&base, &gone, &server);
+    server.ask(Some(vec![opencode_request(session_gone, "que_oc_6")]));
+    core.poll_opencode_questions().await;
+    let reference = reference_for(session_gone);
+    core.store
+        .remember(|store| store.registrations.clear())
+        .unwrap();
+    core.poll_opencode_questions().await;
+    assert_eq!(state_of(&reference), Some(State::Answered));
+}
+
+/// Every outcome of the inbox's answer to an OpenCode question is told as
+/// it is: no longer open there (answered or dismissed: it cannot tell),
+/// unknown once the reply went out, refused, or not reachable. No text
+/// carries a type name.
+#[tokio::test]
+async fn each_opencode_reply_outcome_is_told_as_it_is() {
+    use crate::relay::opencode_existing::ReplyOutcome;
+    let (base, hits) = relaycast(false);
+    for (n, outcome, told, state) in [
+        (
+            1,
+            ReplyOutcome::NoLongerPending,
+            "no longer open in the session: it was answered or dismissed there",
+            State::Answered,
+        ),
+        (
+            2,
+            ReplyOutcome::Unknown,
+            "may have reached",
+            State::Answered,
+        ),
+        (
+            3,
+            ReplyOutcome::Refused,
+            "OpenCode did not take it. It is still open in the session: answer it there",
+            State::Expired,
+        ),
+        (
+            4,
+            ReplyOutcome::Unavailable,
+            "its OpenCode server could not be reached",
+            State::Expired,
+        ),
+    ] {
+        let session = format!("ses_oc_outcome_{n}");
+        let asker = registration(
+            &format!("asker-oc-outcome-{n}"),
+            Target::new(SessionKind::OpenCode, &session),
+            &base,
+        );
+        let server = OpenCodeServer::new();
+        *server.outcome.lock().unwrap() = outcome;
+        let (core, _temp) = opencode_core(&base, &asker, &server);
+        server.ask(Some(vec![opencode_request(
+            &session,
+            &format!("que_outcome_{n}"),
+        )]));
+        core.poll_opencode_questions().await;
+        let reference = reference_for(&session);
+        let token = Secret::new("at_live_asker");
+        let answer = reply(
+            &format!("d-oc-outcome-{n}"),
+            "agent-triage",
+            &format!("answer {reference} 1"),
+        );
+        let _ = core
+            .question_reply(&asker, &answer, (base.as_str(), &token))
+            .await;
+        let said = replies_to_inbox(&hits)
+            .iter()
+            .find(|reply| reply.contains(&reference))
+            .cloned()
+            .unwrap_or_default();
+        assert!(said.contains(told), "{outcome:?}: {said}");
+        assert!(
+            !said.contains("ReplyOutcome") && !said.contains("Failure"),
+            "{said}"
+        );
+        assert_eq!(state_of(&reference), Some(state), "{outcome:?}");
+    }
+}
+
+/// A core that restarts does not send a still-pending OpenCode question
+/// again: what it tried is kept in its own data.
+#[tokio::test]
+async fn an_opencode_question_is_not_sent_again_after_a_restart() {
+    let (base, hits) = relaycast(false);
+    let session = "ses_oc_restart";
+    let asker = registration(
+        "asker-oc-restart",
+        Target::new(SessionKind::OpenCode, session),
+        &base,
+    );
+    let server = OpenCodeServer::new();
+    server.ask(Some(vec![opencode_request(session, "que_oc_restart")]));
+    let dir = tempfile::tempdir().unwrap();
+    let plugins = || crate::relay::daemon::Plugins {
+        injector: server.clone(),
+        ..crate::relay::daemon::Plugins::default()
+    };
+    let first = core_in(dir.path(), &base, &asker, true, plugins());
+    first.poll_opencode_questions().await;
+    assert_eq!(dm_count(&hits), 1);
+    drop(first);
+    // A restart loses the records held in memory.
+    records().retain(|_, record| record.target.id != session);
+    let restarted = core_in(dir.path(), &base, &asker, true, plugins());
+    restarted.poll_opencode_questions().await;
+    assert_eq!(dm_count(&hits), 1, "not sent again");
+}
+
+/// A question left open in OpenCode is offered once however long it stays
+/// open: its entry is kept while it is pending, even past the time an
+/// entry of a question gone from the list would be dropped.
+#[tokio::test]
+async fn an_opencode_question_left_open_is_not_offered_again() {
+    let (base, hits) = relaycast(false);
+    let session = "ses_oc_left_open";
+    let asker = registration(
+        "asker-oc-left",
+        Target::new(SessionKind::OpenCode, session),
+        &base,
+    );
+    let server = OpenCodeServer::new();
+    server.ask(Some(vec![opencode_request(session, "que_oc_left")]));
+    let (core, _temp) = opencode_core(&base, &asker, &server);
+    let path = core.config.app_data_dir.join(OPENCODE_TRIED_FILE);
+    let key = format!("{}:que_oc_left", asker.target.key());
+    let long_ago = now_ms() - 2 * (TTL + KEEP).as_millis() as u64;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&json!({ key.clone(): long_ago })).unwrap(),
+    )
+    .unwrap();
+    core.poll_opencode_questions().await;
+    assert_eq!(dm_count(&hits), 0, "still pending: not offered again");
+    let kept: std::collections::BTreeMap<String, u64> =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(now_ms() - kept[&key] < 60_000, "kept fresh while pending");
+}
+
+/// A record that does not parse starts a new one: the questions pending
+/// then are offered once more, and then not again.
+#[tokio::test]
+async fn an_unparseable_opencode_record_starts_a_new_one() {
+    let (base, hits) = relaycast(false);
+    let session = "ses_oc_torn";
+    let asker = registration(
+        "asker-oc-torn",
+        Target::new(SessionKind::OpenCode, session),
+        &base,
+    );
+    let server = OpenCodeServer::new();
+    server.ask(Some(vec![opencode_request(session, "que_oc_torn")]));
+    let (core, _temp) = opencode_core(&base, &asker, &server);
+    let path = core.config.app_data_dir.join(OPENCODE_TRIED_FILE);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"").unwrap();
+    core.poll_opencode_questions().await;
+    assert_eq!(dm_count(&hits), 1);
+    let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(record
+        .get(format!("{}:que_oc_torn", asker.target.key()))
+        .is_some());
+    records().retain(|_, record| record.target.id != session);
+    core.poll_opencode_questions().await;
+    assert_eq!(dm_count(&hits), 1, "then not again");
+}
+
+/// A free-text answer reaches OpenCode as the inbox wrote it: brackets and
+/// spacing stay; only what a terminal would act on comes out.
+#[tokio::test]
+async fn an_opencode_free_text_answer_is_sent_as_written() {
+    let (base, _hits) = relaycast(false);
+    let session = "ses_oc_text";
+    let asker = registration(
+        "asker-oc-text",
+        Target::new(SessionKind::OpenCode, session),
+        &base,
+    );
+    let server = OpenCodeServer::new();
+    let (core, _temp) = opencode_core(&base, &asker, &server);
+    server.ask(Some(vec![opencode_request(session, "que_oc_text")]));
+    core.poll_opencode_questions().await;
+    let reference = reference_for(session);
+    let token = Secret::new("at_live_asker");
+    let answer = reply(
+        "d-oc-text",
+        "agent-triage",
+        &format!("answer {reference} [1, 2]  as  a list\u{1b}[31m"),
+    );
+    let _ = core
+        .question_reply(&asker, &answer, (base.as_str(), &token))
+        .await;
+    assert_eq!(
+        server.replies.lock().unwrap().as_slice(),
+        [("que_oc_text".to_string(), json!([["[1, 2]  as  a list"]]))]
+    );
+}
+
+/// The organization's hold on messages from outside its admins holds an
+/// inbox's OpenCode answer too: nothing reaches OpenCode until it lifts.
+#[tokio::test]
+async fn an_opencode_answer_waits_for_the_organizations_hold() {
+    let (base, _hits) = relaycast(false);
+    let session = "ses_oc_held";
+    let asker = registration(
+        "asker-oc-held",
+        Target::new(SessionKind::OpenCode, session),
+        &base,
+    );
+    let server = OpenCodeServer::new();
+    let (core, _temp) = opencode_core(&base, &asker, &server);
+    server.ask(Some(vec![opencode_request(session, "que_oc_held")]));
+    core.poll_opencode_questions().await;
+    let reference = reference_for(session);
+    assert!(
+        core.set_organization_hold(Some(std::collections::BTreeSet::from(
+            ["admin".to_string()]
+        )))
+    );
+    let token = Secret::new("at_live_asker");
+    let answer = reply(
+        "d-oc-held",
+        "agent-triage",
+        &format!("answer {reference} 1"),
+    );
+    assert!(matches!(
+        core.question_reply(&asker, &answer, (base.as_str(), &token))
+            .await,
+        OwnerReply::Unsaved
+    ));
+    assert!(server.replies.lock().unwrap().is_empty(), "held");
+    assert_eq!(state_of(&reference), Some(State::Open));
+    core.set_organization_hold(None);
+    let OwnerReply::Settled(_) = core
+        .question_reply(&asker, &answer, (base.as_str(), &token))
+        .await
+    else {
+        panic!("let through");
+    };
+    assert_eq!(server.replies.lock().unwrap().len(), 1);
+}
+
+/// One slow OpenCode server does not hold up another session's questions:
+/// sessions are read at the same time.
+#[tokio::test]
+async fn slow_opencode_sessions_are_read_at_the_same_time() {
+    let (base, hits) = relaycast(false);
+    let server = OpenCodeServer::new();
+    // Each read takes 1.5 s: read one after the other they take three, so
+    // a loaded machine's slack never passes for reading at the same time.
+    *server.slow.lock().unwrap() = Duration::from_millis(1500);
+    let first = registration(
+        "asker-oc-slow-1",
+        Target::new(SessionKind::OpenCode, "ses_oc_slow_1"),
+        &base,
+    );
+    let (core, _temp) = opencode_core(&base, &first, &server);
+    let second = registration(
+        "asker-oc-slow-2",
+        Target::new(SessionKind::OpenCode, "ses_oc_slow_2"),
+        &base,
+    );
+    core.store
+        .remember(|store| {
+            store
+                .tokens
+                .insert(second.name.clone(), Secret::new("at_live_asker"));
+            store.registrations.push(second.clone());
+        })
+        .unwrap();
+    server.ask(Some(vec![
+        opencode_request("ses_oc_slow_1", "que_oc_slow_1"),
+        opencode_request("ses_oc_slow_2", "que_oc_slow_2"),
+    ]));
+    let started = Instant::now();
+    core.poll_opencode_questions().await;
+    assert!(
+        started.elapsed() < Duration::from_millis(2900),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(dm_count(&hits), 2);
+}
+
+/// A spawned OpenCode agent's question, which nobody watches in a dialog,
+/// goes to the inbox, and the inbox's answer is the tool's result. With
+/// escalation off it is answered with no answer at once through OpenCode's
+/// own API, so the agent goes on; a person's managed session keeps its
+/// question in its dialog.
+#[tokio::test]
+async fn a_spawned_opencode_question_goes_to_the_inbox_or_gets_no_answer() {
+    let (base, hits) = relaycast(false);
+    let session = "ses_oc_spawned";
+    let asker = spawned(registration(
+        "asker-oc-spawned",
+        Target::new(SessionKind::OpenCode, session),
+        &base,
+    ));
+    let server = OpenCodeServer::new();
+    let (core, _temp) = opencode_core(&base, &asker, &server);
+    server.ask(Some(vec![opencode_request(session, "que_sp_1")]));
+    core.poll_opencode_questions().await;
+    assert_eq!(dm_count(&hits), 1);
+    assert!(no_answers(&server).is_empty());
+    // Still open: offered once, and left alone while it waits.
+    core.poll_opencode_questions().await;
+    assert_eq!(dm_count(&hits), 1);
+    assert!(no_answers(&server).is_empty());
+    let reference = reference_for(session);
+    let token = Secret::new("at_live_asker");
+    let answer = reply("d-sp", "agent-triage", &format!("answer {reference} 2"));
+    let OwnerReply::Settled(_) = core
+        .question_reply(&asker, &answer, (base.as_str(), &token))
+        .await
+    else {
+        panic!("answered");
+    };
+    assert_eq!(
+        server.replies.lock().unwrap().as_slice(),
+        [("que_sp_1".to_string(), json!([["npm"]]))]
+    );
+    // OpenCode took it and no longer lists it: nothing more is sent.
+    server.ask(Some(Vec::new()));
+    core.poll_opencode_questions().await;
+    assert!(no_answers(&server).is_empty());
+
+    // Off: a spawned agent's question gets no answer, a person's nothing.
+    let (off_base, off_hits) = relaycast(false);
+    let person = registration(
+        "asker-oc-person",
+        Target::new(SessionKind::OpenCode, "ses_oc_person"),
+        &off_base,
+    );
+    let agent = spawned(registration(
+        "asker-oc-agent",
+        Target::new(SessionKind::OpenCode, "ses_oc_agent"),
+        &off_base,
+    ));
+    let server = OpenCodeServer::new();
+    let (core, _temp) = core_with(
+        &off_base,
+        &person,
+        false,
+        crate::relay::daemon::Plugins {
+            injector: server.clone(),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.registrations.push(agent.clone()))
+        .unwrap();
+    server.ask(Some(vec![
+        opencode_request("ses_oc_person", "que_person"),
+        opencode_request("ses_oc_agent", "que_agent"),
+    ]));
+    core.poll_opencode_questions().await;
+    assert_eq!(dm_count(&off_hits), 0);
+    assert_eq!(no_answers(&server), ["que_agent"]);
+}
+
+/// A spawned OpenCode agent's question that cannot reach the inbox, or
+/// that expired there, is answered with no answer rather than left waiting
+/// for ever.
+#[tokio::test]
+async fn a_spawned_opencode_question_not_with_the_inbox_gets_no_answer() {
+    // The inbox refuses the send.
+    let (base, _hits) = relaycast(true);
+    let session = "ses_oc_spawn_refused";
+    let asker = spawned(registration(
+        "asker-oc-refused",
+        Target::new(SessionKind::OpenCode, session),
+        &base,
+    ));
+    let server = OpenCodeServer::new();
+    let (core, _temp) = opencode_core(&base, &asker, &server);
+    server.ask(Some(vec![opencode_request(session, "que_sp_refused")]));
+    core.poll_opencode_questions().await;
+    assert_eq!(no_answers(&server), ["que_sp_refused"]);
+
+    // Sent, then expired before any answer: the next pass answers it.
+    let (base, hits) = relaycast(false);
+    let session = "ses_oc_expiring";
+    let asker = spawned(registration(
+        "asker-oc-expiring",
+        Target::new(SessionKind::OpenCode, session),
+        &base,
+    ));
+    let server = OpenCodeServer::new();
+    let (core, _temp) = opencode_core(&base, &asker, &server);
+    server.ask(Some(vec![opencode_request(session, "que_sp_expiring")]));
+    core.poll_opencode_questions().await;
+    assert_eq!(dm_count(&hits), 1);
+    assert!(no_answers(&server).is_empty());
+    let reference = reference_for(session);
+    expire_now(&reference);
+    core.expire_question(&reference).await;
+    assert_eq!(state_of(&reference), Some(State::Expired));
+    core.poll_opencode_questions().await;
+    assert_eq!(no_answers(&server), ["que_sp_expiring"]);
+    assert_eq!(dm_count(&hits), 1, "never offered again");
+}
+
+/// With nobody named, a managed OpenCode question is filed in the owner's
+/// inbox, and the tapped choice is the reply to OpenCode's question, once.
+#[tokio::test]
+async fn an_opencode_question_is_answered_from_the_owners_inbox() {
+    let (base, hits) = relaycast(false);
+    let session = "ses_oc_owner_inbox";
+    let asker = registration(
+        "asker-oc-inbox",
+        Target::new(SessionKind::OpenCode, session),
+        &base,
+    );
+    let server = OpenCodeServer::new();
+    let cloud = InboxCloud::new([json!({"status": "answered", "choice_ids": ["o1"]})]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: server.clone(),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    server.ask(Some(vec![opencode_request(session, "que_oc_inbox")]));
+    core.poll_opencode_questions().await;
+    let filed = cloud.calls("file");
+    assert_eq!(filed.len(), 1, "{filed:?}");
+    assert_eq!(filed[0]["source"]["tool"], "question");
+    let reference = reference_for(session);
+    until("the reply", || !server.replies.lock().unwrap().is_empty()).await;
+    assert_eq!(
+        server.replies.lock().unwrap().as_slice(),
+        [("que_oc_inbox".to_string(), json!([["pnpm"]]))]
+    );
+    until("the record settled", || {
+        state_of(&reference) == Some(State::Answered)
+    })
+    .await;
+    assert_eq!(dm_count(&hits), 0, "no direct message");
+}
+
+#[test]
+fn pi_ask_users_context_goes_with_its_first_question() {
+    let questions = text::pi_questions(&json!({
+        "question": "Ship it?",
+        "context": "  The canary is green.  ",
+        "options": [{"title": "Yes"}, {"title": "No"}],
+    }));
+    assert_eq!(questions.len(), 1);
+    assert_eq!(
+        questions[0].text,
+        "Ship it?\n\nContext: The canary is green."
+    );
+    let long = "x".repeat(5000);
+    let questions = text::pi_questions(&json!({"question": "Q?", "context": long}));
+    assert_eq!(
+        questions[0].text.chars().count(),
+        "Q?\n\nContext: ".len() + 1000
+    );
+    let questions = text::pi_questions(&json!({"question": "Q?", "context": "  "}));
+    assert_eq!(questions[0].text, "Q?");
+}
+
+/// An organization hold holds the owner's inbox answer to an OpenCode
+/// question, as it holds any answer: nothing reaches OpenCode until it
+/// lifts, and the answer is not lost. An answer OpenCode could not be sent
+/// (its server out of reach) is likewise kept and sent at the next look.
+#[tokio::test]
+async fn a_held_or_unreachable_opencode_inbox_answer_waits_and_is_kept() {
+    use crate::relay::opencode_existing::ReplyOutcome;
+    let (base, _hits) = relaycast(false);
+    let session = "ses_oc_owner_inbox_held";
+    let asker = registration(
+        "asker-oc-inbox-held",
+        Target::new(SessionKind::OpenCode, session),
+        &base,
+    );
+    let server = OpenCodeServer::new();
+    let cloud = InboxCloud::new([json!({"status": "answered", "choice_ids": ["o1"]})]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: server.clone(),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    core.claude_delivery
+        .set_organization_hold(Some(["an-admin".to_string()].into()));
+    server.ask(Some(vec![opencode_request(session, "que_oc_held")]));
+    core.poll_opencode_questions().await;
+    let reference = reference_for(session);
+    until("the answer was read", || !cloud.calls("read").is_empty()).await;
+    // Several looks (`owner_inbox::POLL`) go by while it is held.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        server.replies.lock().unwrap().is_empty(),
+        "a held answer never reaches OpenCode"
+    );
+    assert_eq!(state_of(&reference), Some(State::Open));
+
+    // The hold lifts, but OpenCode's server is out of reach: kept again.
+    *server.outcome.lock().unwrap() = ReplyOutcome::Unavailable;
+    core.claude_delivery.set_organization_hold(None);
+    until("a reply was tried", || {
+        !server.replies.lock().unwrap().is_empty()
+    })
+    .await;
+    until("the record reopened", || {
+        state_of(&reference) == Some(State::Open)
+    })
+    .await;
+
+    // Reachable again: the owner's answer is the reply, once.
+    *server.outcome.lock().unwrap() = ReplyOutcome::Taken;
+    until("the record settled", || {
+        state_of(&reference) == Some(State::Answered)
+    })
+    .await;
+    let replies = server.replies.lock().unwrap().clone();
+    assert!(replies.len() >= 2, "{replies:?}");
+    assert!(replies
+        .iter()
+        .all(|reply| *reply == ("que_oc_held".to_string(), json!([["pnpm"]]))));
+}
+
+/// An older registration kept no workspace key: on the connected
+/// workspace's origin the owner is still looked up with that workspace's
+/// key (as `key_for` reads such a registration), so a question the inbox
+/// refused still reaches the owner as a direct message.
+#[tokio::test]
+async fn an_older_registration_looks_the_owner_up_with_the_workspace_key() {
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(ACCEPT));
+    let (base, hits) = relaycast_with(mode, &[("owner", "agent-owner")]);
+    let mut asker = registration(
+        "asker-older",
+        Target::new(SessionKind::ClaudeTerminal, "sess-older"),
+        &base,
+    );
+    asker.workspace_key = None;
+    let cloud = InboxCloud::refusing(
+        &base,
+        Some(crate::relay::cloud_session::CloudError::Rejected),
+        Duration::ZERO,
+    );
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let escalation = core.escalate_question(&asker, asked(&input())).await;
+    assert!(
+        matches!(&escalation, Escalation::Sent { inbox, .. } if inbox == "owner"),
+        "{escalation:?}"
+    );
+    let lookups: Vec<String> = hits
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|hit| hit.starts_with("GET /v1/agents/owner"))
+        .cloned()
+        .collect();
+    assert_eq!(lookups.len(), 1, "{lookups:?}");
+    assert!(
+        lookups[0].ends_with("auth=Bearer rk_live_test"),
+        "{lookups:?}"
+    );
+}
+
+/// A node-scoped workspace key never goes to Relaycast: the owner is
+/// looked up through Control, which brokers that read.
+#[tokio::test]
+async fn a_node_scoped_workspace_looks_the_owner_up_through_control() {
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(ACCEPT));
+    let (base, hits) = relaycast_with(mode, &[("owner", "agent-owner")]);
+    let mut asker = registration(
+        "asker-node",
+        Target::new(SessionKind::ClaudeTerminal, "sess-node"),
+        &base,
+    );
+    asker.workspace_key = Some(Secret::new("sh_wk_fixture0123456789"));
+    let cloud = InboxCloud::refusing(
+        &base,
+        Some(crate::relay::cloud_session::CloudError::Rejected),
+        Duration::ZERO,
+    );
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    {
+        let mut workspace = core.workspace.lock().unwrap();
+        let workspace = workspace.as_mut().unwrap();
+        workspace.key = Secret::new("sh_wk_fixture0123456789");
+        workspace.control_url = Some(base.clone());
+    }
+    let _ = core.escalate_question(&asker, asked(&input())).await;
+    let hits = hits.lock().unwrap().clone();
+    let brokered = hits
+        .iter()
+        .filter(|hit| hit.starts_with("GET /relay-node/v1/agents/owner"))
+        .count();
+    assert_eq!(brokered, 1, "{hits:?}");
+    assert!(
+        hits.iter()
+            .all(|hit| !hit.starts_with("GET /v1/agents/owner")),
+        "{hits:?}"
+    );
+}
+
+/// Two questions, filed as two items.
+fn two_questions() -> Value {
+    json!({"questions": [
+        {"question": "Ship it?", "header": "Ship", "options": [
+            {"label": "Yes", "description": ""}, {"label": "No", "description": ""}],
+         "multiSelect": false},
+        {"question": "Which port?", "header": "Port", "options": [
+            {"label": "8080", "description": ""}, {"label": "9090", "description": ""}],
+         "multiSelect": false}]})
+}
+
+fn asked_two(input: &Value) -> Asked<'_> {
+    Asked {
+        questions: text::claude_questions(input),
+        input,
+        cwd: "",
+        via: Via::Session,
+    }
+}
+
+fn cancelled_ids(cloud: &InboxCloud) -> std::collections::BTreeSet<String> {
+    cloud
+        .calls("cancel")
+        .iter()
+        .filter_map(|body| body["request_id"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// An item the inbox filed but whose answer was lost on the way back is not
+/// left open where nobody reads it: filed again under its same key, it
+/// gives its id back, and is cancelled with the others when the question
+/// goes as a direct message.
+#[tokio::test]
+async fn a_filed_item_whose_answer_was_lost_is_found_and_cancelled() {
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(ACCEPT));
+    let (base, hits) = relaycast_with(mode, &[("owner", "agent-owner")]);
+    let asker = registration(
+        "asker-lost-answer",
+        Target::new(SessionKind::ClaudeTerminal, "sess-lost-answer"),
+        &base,
+    );
+    let cloud = Arc::new(InboxCloud {
+        relaycast: base.clone(),
+        lose: 1.into(),
+        ..InboxCloud::default()
+    });
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let input = two_questions();
+    let escalation = core.escalate_question(&asker, asked_two(&input)).await;
+    assert!(
+        matches!(&escalation, Escalation::Sent { inbox, .. } if inbox == "owner"),
+        "{escalation:?}"
+    );
+    assert!(hits
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|hit| hit.starts_with("POST /v1/dm")));
+    until("both items cancelled", || cancelled_ids(&cloud).len() == 2).await;
+    assert_eq!(
+        cancelled_ids(&cloud),
+        ["huq_item0001", "huq_item0002"]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    );
+}
+
+/// When filing takes too long, the items already filed are cancelled at
+/// once, not after the slowest filing answers.
+#[tokio::test]
+async fn items_filed_before_a_slow_one_are_cancelled_without_waiting_for_it() {
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(ACCEPT));
+    let (base, _hits) = relaycast_with(mode, &[("owner", "agent-owner")]);
+    let asker = registration(
+        "asker-slow-item",
+        Target::new(SessionKind::ClaudeTerminal, "sess-slow-item"),
+        &base,
+    );
+    let cloud = Arc::new(InboxCloud {
+        relaycast: base.clone(),
+        slow: Some(("-1".into(), Duration::from_secs(4))),
+        ..InboxCloud::default()
+    });
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let input = two_questions();
+    let escalation = core.escalate_question(&asker, asked_two(&input)).await;
+    assert!(
+        matches!(&escalation, Escalation::Sent { inbox, .. } if inbox == "owner"),
+        "{escalation:?}"
+    );
+    // Well before the slow filing answers.
+    until("the fast item cancelled", || {
+        !cancelled_ids(&cloud).is_empty()
+    })
+    .await;
+    assert_eq!(cancelled_ids(&cloud).len(), 1);
+}
+
+/// An item closed in the inbox tells the session at once; cancelling the
+/// other items still open is best effort and does not hold it up.
+#[tokio::test]
+async fn a_closed_item_tells_the_session_before_the_rest_are_cancelled() {
+    let (base, _hits) = relaycast(false);
+    let asker = spawned_with_process(
+        "asker-close-first",
+        Target::new(SessionKind::ClaudeTerminal, "sess-close-first"),
+        &base,
+    );
+    let cloud = Arc::new(InboxCloud {
+        reads: Mutex::new([json!({"status": "expired"})].into_iter().collect()),
+        cancel_delay: Duration::from_secs(4),
+        ..InboxCloud::default()
+    });
+    let injector = Scripted::new([]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            spawner: Arc::new(Running),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    let input = two_questions();
+    let Escalation::Sent { reference, .. } =
+        core.escalate_question(&asker, asked_two(&input)).await
+    else {
+        panic!("filed");
+    };
+    until("the session told", || !injector.typed().is_empty()).await;
+    assert_eq!(injector.typed(), vec![text::expired_line(&reference)]);
+}
+
+/// When a lost item is refiled to learn its id, the items already known are
+/// cancelled first: a slow refile never leaves them answerable beside the
+/// direct message.
+#[tokio::test]
+async fn known_items_are_cancelled_before_a_lost_one_is_refiled() {
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(ACCEPT));
+    let (base, _hits) = relaycast_with(mode, &[("owner", "agent-owner")]);
+    let asker = registration(
+        "asker-lost-slow",
+        Target::new(SessionKind::ClaudeTerminal, "sess-lost-slow"),
+        &base,
+    );
+    // The first item's filing is slow and its answer lost; its refile waits
+    // until the test lets it go, so the order is checked, not the timing.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let cloud = Arc::new(InboxCloud {
+        relaycast: base.clone(),
+        lose: 1.into(),
+        slow: Some(("-0".into(), Duration::from_millis(100))),
+        refile_gate: Some(("-0".into(), gate.clone())),
+        ..InboxCloud::default()
+    });
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let input = two_questions();
+    let escalation = core.escalate_question(&asker, asked_two(&input)).await;
+    assert!(
+        matches!(&escalation, Escalation::Sent { inbox, .. } if inbox == "owner"),
+        "{escalation:?}"
+    );
+    until("the known item cancelled", || {
+        !cancelled_ids(&cloud).is_empty()
+    })
+    .await;
+    assert_eq!(
+        cancelled_ids(&cloud),
+        ["huq_item0002".to_string()].into_iter().collect(),
+        "the known item goes first, while the lost one is still refiling"
+    );
+    gate.add_permits(1);
+    until("the refiled item cancelled too", || {
+        cancelled_ids(&cloud).len() == 2
+    })
+    .await;
+}
+
+/// An item whose filing answer was lost, and whose first refile is lost
+/// too, is found by a later try and cancelled; each lost item is recovered
+/// on its own, without waiting for another item's cancel.
+#[tokio::test]
+async fn a_lost_item_is_found_by_a_later_try_and_recovered_on_its_own() {
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(ACCEPT));
+    let (base, _hits) = relaycast_with(mode, &[("owner", "agent-owner")]);
+    let asker = registration(
+        "asker-lost-twice",
+        Target::new(SessionKind::ClaudeTerminal, "sess-lost-twice"),
+        &base,
+    );
+    // Both filings lose their answer, and so does the first refile; a cancel
+    // takes far longer than the whole recovery.
+    let cloud = Arc::new(InboxCloud {
+        relaycast: base.clone(),
+        lose: 3.into(),
+        cancel_delay: Duration::from_secs(5),
+        ..InboxCloud::default()
+    });
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let input = two_questions();
+    let escalation = core.escalate_question(&asker, asked_two(&input)).await;
+    assert!(
+        matches!(&escalation, Escalation::Sent { inbox, .. } if inbox == "owner"),
+        "{escalation:?}"
+    );
+    // Both items are found and their cancels sent, each as soon as its own
+    // recovery finds it: no cancel answers within the test.
+    until("both items found and cancelled", || {
+        cancelled_ids(&cloud).len() == 2
+    })
+    .await;
+    assert!(
+        cloud.calls("file").len() >= 5,
+        "{:?}",
+        cloud.calls("file").len()
+    );
+}
+
+/// After another account signs in, nothing more is sent for a question's
+/// items under its bearer, and the question closes as at its expiry.
+#[tokio::test]
+async fn an_account_switch_closes_the_question_and_sends_nothing_more() {
+    let (base, _hits) = relaycast(false);
+    let asker = spawned_with_process(
+        "asker-switch",
+        Target::new(SessionKind::ClaudeTerminal, "sess-switch"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "pending"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            spawner: Arc::new(Running),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    let input = two_questions();
+    let Escalation::Sent { reference, .. } =
+        core.escalate_question(&asker, asked_two(&input)).await
+    else {
+        panic!("filed");
+    };
+    until("an item read", || !cloud.calls("read").is_empty()).await;
+    cloud.switch_account();
+    let sent = cloud.calls.lock().unwrap().len();
+    until("the session told", || !injector.typed().is_empty()).await;
+    assert_eq!(injector.typed(), vec![text::expired_line(&reference)]);
+    tokio::time::sleep(owner_inbox::POLL * 5).await;
+    assert_eq!(
+        cloud.calls.lock().unwrap().len(),
+        sent,
+        "no read or cancel goes out under the other account"
+    );
+    // Its items stay on disk, to be cancelled once that account is back;
+    // under the other account, nothing is cancelled.
+    let dir = core.config.app_data_dir.clone();
+    assert!(super::inbox_transport::open_items::read(&dir).contains_key(&reference));
+    assert_eq!(core.cancel_left_inbox_items().await, 1);
+    assert_eq!(cloud.calls.lock().unwrap().len(), sent);
+}
+
+/// A filed question's items are kept on disk while it is open and dropped
+/// once it closes; at start, a core cancels the items an earlier run left
+/// open for a question it does not have.
+#[tokio::test]
+async fn items_left_open_by_an_earlier_run_are_cancelled_at_start() {
+    use super::inbox_transport::open_items;
+    let (base, _hits) = relaycast(false);
+    let asker = spawned_with_process(
+        "asker-restart",
+        Target::new(SessionKind::ClaudeTerminal, "sess-restart"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "pending"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            spawner: Arc::new(Running),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    let dir = core.config.app_data_dir.clone();
+    let input = two_questions();
+    let Escalation::Sent { reference, .. } =
+        core.escalate_question(&asker, asked_two(&input)).await
+    else {
+        panic!("filed");
+    };
+    let kept = open_items::read(&dir);
+    assert_eq!(kept[&reference].items, ["huq_item0001", "huq_item0002"]);
+    assert_eq!(kept[&reference].agent_id, asker.agent_id);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.join(open_items::FILE))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "owner-only");
+    }
+    // An open question this run has is left alone at start.
+    core.cancel_left_inbox_items().await;
+    assert!(cloud.calls("cancel").is_empty());
+
+    // One an earlier run filed, which this run does not have, is cancelled.
+    let mut left = kept[&reference].clone();
+    left.items = vec!["huq_left0001".into()];
+    open_items::remember(&dir, "qdeadbeef", left);
+    core.cancel_left_inbox_items().await;
+    assert_eq!(
+        cancelled_ids(&cloud),
+        ["huq_left0001".to_string()].into_iter().collect()
+    );
+    assert!(!open_items::read(&dir).contains_key("qdeadbeef"));
+
+    // Closing the question drops its entry.
+    expire_now(&reference);
+    core.expire_question(&reference).await;
+    until("its entry dropped", || {
+        !open_items::read(&dir).contains_key(&reference)
+    })
+    .await;
+}
+
+/// A saved item whose cancel does not go through (the inbox out of reach,
+/// say at a start while offline) is kept, and cancelled at a later sweep.
+#[tokio::test]
+async fn a_left_item_whose_cancel_fails_is_kept_for_the_next_sweep() {
+    use super::inbox_transport::open_items;
+    let (base, _hits) = relaycast(false);
+    let asker = spawned_with_process(
+        "asker-cancel-fails",
+        Target::new(SessionKind::ClaudeTerminal, "sess-cancel-fails"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "pending"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            spawner: Arc::new(Running),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    let dir = core.config.app_data_dir.clone();
+    let input = two_questions();
+    let Escalation::Sent { reference, .. } =
+        core.escalate_question(&asker, asked_two(&input)).await
+    else {
+        panic!("filed");
+    };
+    let mut left = open_items::read(&dir)[&reference].clone();
+    left.items = vec!["huq_left0001".into(), "huq_left0002".into()];
+    open_items::remember(&dir, "qcafef00d", left);
+    cloud.fail_cancels(true);
+    assert_eq!(core.cancel_left_inbox_items().await, 1, "kept, not dropped");
+    assert_eq!(
+        open_items::read(&dir)["qcafef00d"].items,
+        ["huq_left0001", "huq_left0002"]
+    );
+    cloud.fail_cancels(false);
+    assert_eq!(core.cancel_left_inbox_items().await, 0);
+    assert!(!open_items::read(&dir).contains_key("qcafef00d"));
+    assert!(cancelled_ids(&cloud).contains("huq_left0002"));
+}
+
+/// The watcher's own cancel that does not go through keeps the items on
+/// disk for the sweep, rather than forgetting them.
+#[tokio::test]
+async fn a_watchers_failed_cancel_keeps_its_items_on_disk() {
+    use super::inbox_transport::open_items;
+    let (base, _hits) = relaycast(false);
+    let asker = spawned_with_process(
+        "asker-watch-cancel-fails",
+        Target::new(SessionKind::ClaudeTerminal, "sess-watch-cancel-fails"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "pending"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            spawner: Arc::new(Running),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    let dir = core.config.app_data_dir.clone();
+    let input = two_questions();
+    let Escalation::Sent { reference, .. } =
+        core.escalate_question(&asker, asked_two(&input)).await
+    else {
+        panic!("filed");
+    };
+    until("an item read", || !cloud.calls("read").is_empty()).await;
+    cloud.fail_cancels(true);
+    expire_now(&reference);
+    core.expire_question(&reference).await;
+    until("the watcher tried its cancels", || {
+        cloud.calls("cancel").len() >= 2
+    })
+    .await;
+    tokio::time::sleep(owner_inbox::POLL * 3).await;
+    assert_eq!(
+        open_items::read(&dir)[&reference].items,
+        ["huq_item0001", "huq_item0002"],
+        "kept for the sweep"
+    );
+}
+
+/// The sweep goes on while the core runs: items an account switch left
+/// behind after a clean start are cancelled once that account is back.
+#[tokio::test]
+async fn the_sweep_goes_on_and_cancels_items_once_their_account_is_back() {
+    use super::inbox_transport::open_items;
+    let (base, _hits) = relaycast(false);
+    let asker = spawned_with_process(
+        "asker-sweep-on",
+        Target::new(SessionKind::ClaudeTerminal, "sess-sweep-on"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "pending"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            spawner: Arc::new(Running),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    let dir = core.config.app_data_dir.clone();
+    // A clean start: nothing on disk.
+    tokio::spawn(core.clone().cancel_left_inbox_items_loop());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let input = two_questions();
+    let Escalation::Sent { reference, .. } =
+        core.escalate_question(&asker, asked_two(&input)).await
+    else {
+        panic!("filed");
+    };
+    until("an item read", || !cloud.calls("read").is_empty()).await;
+    cloud.switch_account();
+    until("the session told", || !injector.typed().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(open_items::read(&dir).contains_key(&reference));
+    assert!(cancelled_ids(&cloud).is_empty());
+    cloud.switch_back();
+    until("its items cancelled by the sweep", || {
+        cancelled_ids(&cloud).len() == 2
+    })
+    .await;
+    until("its entry dropped", || {
+        !open_items::read(&dir).contains_key(&reference)
+    })
+    .await;
+}
+
+/// The sweep leaves alone a question this run is still filing: its entry
+/// is written before the record is marked open.
+#[tokio::test]
+async fn the_sweep_leaves_a_question_still_being_filed_alone() {
+    use super::inbox_transport::open_items;
+    let (base, _hits) = relaycast(false);
+    let asker = spawned_with_process(
+        "asker-sweep-unsent",
+        Target::new(SessionKind::ClaudeTerminal, "sess-sweep-unsent"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "pending"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            spawner: Arc::new(Running),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    let dir = core.config.app_data_dir.clone();
+    let input = two_questions();
+    let Escalation::Sent { reference, .. } =
+        core.escalate_question(&asker, asked_two(&input)).await
+    else {
+        panic!("filed");
+    };
+    // As between `remember` and `opened`: on disk, not open yet.
+    set_state(&reference, State::Unsent);
+    core.cancel_left_inbox_items().await;
+    assert!(cloud.calls("cancel").is_empty(), "nothing cancelled");
+    assert!(open_items::read(&dir).contains_key(&reference));
+    set_state(&reference, State::Open);
+}
+
+/// An answer read while the account changed is not delivered: the
+/// question closes instead.
+#[tokio::test]
+async fn an_answer_read_as_the_account_changes_is_not_delivered() {
+    let (base, _hits) = relaycast(false);
+    let asker = spawned_with_process(
+        "asker-switch-mid-read",
+        Target::new(SessionKind::ClaudeTerminal, "sess-switch-mid-read"),
+        &base,
+    );
+    let cloud = Arc::new(InboxCloud {
+        reads: Mutex::new([json!({"status": "answered", "choice_ids": ["yes"]})].into()),
+        switch_on_read: true.into(),
+        ..InboxCloud::default()
+    });
+    let injector = Scripted::new([]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            spawner: Arc::new(Running),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    let input = json!({"questions": [
+        {"question": "Ship it?", "header": "Ship", "options": [
+            {"label": "Yes", "description": ""}, {"label": "No", "description": ""}],
+         "multiSelect": false}]});
+    let Escalation::Sent { reference, .. } =
+        core.escalate_question(&asker, asked_two(&input)).await
+    else {
+        panic!("filed");
+    };
+    until("the session told", || !injector.typed().is_empty()).await;
+    assert_eq!(
+        injector.typed(),
+        vec![text::expired_line(&reference)],
+        "closed, not answered"
+    );
 }

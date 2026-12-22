@@ -44,9 +44,9 @@ function rememberToken(
   }
   try {
     const { workspaceKey, baseUrl } = resolveWorkspaceTransport(sdkOptionsFromOpts(opts));
-    saveAgentToken(workspaceKey, baseUrl, name, token);
     // The token belongs to the same server as the key that minted it.
     acceptMintedDestination(token, baseUrl);
+    saveAgentToken(workspaceKey, baseUrl, name, token);
     deps.error(`Saved the token for "${name}". Act as this agent with --as ${name}.`);
   } catch (error) {
     // The token is still printed; only the convenience of --as is lost.
