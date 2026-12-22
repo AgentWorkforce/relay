@@ -475,6 +475,40 @@ impl SessionDirectory for LocalSessions {
         (self.table.process(pid) == Some(caller)).then_some(row)
     }
 
+    fn opencode_plugin_caller(&self, pid: i32, session_id: &str) -> Option<DiscoveredSession> {
+        if !self.config.opencode_open || !crate::relay::opencode::is_session_id(session_id) {
+            return None;
+        }
+        let table = &*self.table;
+        let uid = self.config.uid;
+        let caller = table.process(pid).filter(|process| process.uid == uid)?;
+        // Everything under an OpenClaw Gateway is the Gateway's agent, never
+        // a session a host below it holds (as `caller_among_held`).
+        if self.openclaw_caller(pid).is_some() {
+            return None;
+        }
+        // A server Agent Relay runs is reached by its own route, not the
+        // plugin's (`opencode::managed`).
+        if table
+            .environment_var(pid, crate::relay::opencode_serve::MARKER)
+            .is_some()
+        {
+            return None;
+        }
+        let holds = crate::relay::opencode::open_processes(&self.config.opencode, table, uid)
+            .into_iter()
+            .find(|process| process.pid == pid)?
+            .sessions
+            .iter()
+            .any(|session| session.session_id == session_id);
+        if !holds {
+            return None;
+        }
+        let row = self.caller_row(Target::new(SessionKind::OpenCodeOpen, session_id));
+        // Still the same process once its record is read.
+        (table.process(pid) == Some(caller)).then_some(row)
+    }
+
     fn holds_codex_thread(&self, pid: i32, thread: &str) -> bool {
         crate::relay::process::has_unambiguous_codex_hook_writer(
             &*self.table,
@@ -533,6 +567,10 @@ impl SessionDirectory for LocalSessions {
 
     fn route_binding(&self, target: &Target) -> Option<String> {
         self.live_route_binding(target)
+    }
+
+    fn route_accepts(&self, registration: &crate::relay::store::Registration) -> bool {
+        self.live_route_accepts(registration)
     }
 
     fn register_existing(

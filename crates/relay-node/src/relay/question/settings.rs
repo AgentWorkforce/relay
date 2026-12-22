@@ -1,6 +1,7 @@
 //! The question escalation settings: `question_escalation` (`off` or `on`,
 //! on unless turned off) and `question_escalation_inbox` (the agent questions go
-//! to; empty means the owner's person identity). The store keeps them;
+//! to; empty means the owner's Agent Relay inbox, "Needs your input", and the
+//! owner's person identity by direct message where that inbox is not served). The store keeps them;
 //! `settings.set` checks them here. An agent may turn escalation on and off.
 //! The inbox decides who can answer as the person, so only the person (and
 //! fleet policy) sets it: `question_escalation_inbox` is in `PERSON_SETS`.

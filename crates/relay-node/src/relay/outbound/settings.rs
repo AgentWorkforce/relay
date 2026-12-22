@@ -479,7 +479,7 @@ fn checked(fields: Map<String, Value>) -> Result<Map<String, Value>, OutboundErr
 /// sessions. Every setting a change takes that is not the store's (store
 /// settings are written last and never put back) is listed here; a test
 /// fails for one that is not, and an unlisted one counts as widening.
-const PUT_BACK: [(&str, Widens); 23] = [
+const PUT_BACK: [(&str, Widens); 25] = [
     // Sharing and data leaving this computer.
     ("analytics_enabled", Widens::Yes),
     (crate::relay::claude_dirs::CLOUD_SETTING, Widens::Yes),
@@ -505,6 +505,9 @@ const PUT_BACK: [(&str, Widens); 23] = [
     ("grok_leader", Widens::Yes),
     (crate::relay::trusted::SETTING, Widens::Yes),
     (crate::relay::trusted::MEMBERS_SETTING, Widens::Yes),
+    // Which shared login a spawn naming none starts on; it leaves nothing.
+    ("spawn_account_most_usage_claude", Widens::No),
+    ("spawn_account_most_usage_codex", Widens::No),
     // How long session history is kept here; it leaves nothing.
     (
         crate::relay::contract::agents::history_retention::SETTING,

@@ -5,7 +5,73 @@ All notable changes to Agent Relay will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Unreleased - Minor]
+
+### Added
+
+- feat(relay-node): apply model and reasoning options across native spawn harnesses (#2522, khaliqgant, 2026-12-22)
+- feat(relay-node): support per-agent model and reasoning effort for MCP spawns (#2518, khaliqgant, 2026-12-22)
+- feat(relay-node): escalate OpenCode, Pi and Oh My Pi questions to the owner&#39;s inbox (#2520, miyaontherelay, 2026-12-22)
+- feat(relay-node): raise blockers in the owner inbox with severity and structured options across session types (#2444, khaliqgant, 2026-12-22)
+- feat(relay-node): take over Copilot form questions, Antigravity ask&#95;question and Devin questions without direct delivery (#2517, khaliqgant, 2026-12-22)
+- feat(relay-node): file harness questions in the owner&#39;s inbox with severity and Yes/No choices (#2516, miyaontherelay, 2026-12-21)
+- feat(relay-node): prove Grok 1.0.116 question escalation and say why Droid is not covered (#2515, khaliqgant, 2026-12-21)
+- feat(relay-node): host and join self-hosted Relay Connect rooms (#2512, khaliqgant, 2026-12-21)
+- feat(relay-node): keep a Cloud answer&#39;s Retry-After (#2513, miyaontherelay, 2026-12-21)
+- feat(relay-node): accept an optional source on SessionOverviewParams (#2511, miyaontherelay, 2026-12-21)
+
+### Fixed
+
+- fix(relay-node): attribute Antigravity callers across long sibling turns (#2524, khaliqgant, 2026-12-22)
+- fix(relay-node): owner-inbox follow-ups: restart, account switch and #2521 review (#2523, miyaontherelay, 2026-12-22)
+- fix(relay-node): owner-inbox follow-ups from #2516 review (#2521, miyaontherelay, 2026-12-22)
+- fix(relay-node): prevent panic on missing fields in POST /claude/question (#2451, crubn, 2026-12-21)
+- fix(relay-node): keep a self-hosted Connect seat whose bearer was rotated (#2514, khaliqgant, 2026-12-21)
+
+## [18.25.0] - 2026-12-21
+
+### Added
+
+- feat(relay-node): show who spawned each agent, and its task, on its agents.list row (#2510, miyaontherelay, 2026-12-20)
+- feat(relay-node): discover and wake native Orca Codex chats on Windows (#2505, khaliqgant, 2026-12-20)
+- feat(core): let the host pick the login for a spawn that names none (#2507, khaliqgant, 2026-12-20)
+- feat(relay-node): stamp spawn owner and task&#95;id on spawns for the task tree (#2499, khaliqgant, 2026-12-20)
+- feat(relay-node): discover and wake native Orca Codex chats on macOS (#2492, replicas-connector&#91;bot&#93;, 2026-12-20)
+- feat(core): choose the Claude or Codex account for a spawn (#2493, khaliqgant, 2026-12-20)
+- feat(cli): run share and connect through the installed Desktop helper (#2480, khaliqgant, 2026-12-19)
+- feat(core): install Relay&#39;s Codex hook in every shared Codex home (#2487, khaliqgant, 2026-12-19)
+- feat(core): discover Codex sessions in every shared Codex home (#2488, khaliqgant, 2026-12-19)
+- feat(core): deliver to Codex threads in any shared Codex home (#2486, khaliqgant, 2026-12-19)
+- feat(core): watch several Codex homes (groundwork) and trust Codex in them on Linux (#2485, khaliqgant, 2026-12-18)
+
+### Changed
+
+- ci: record changelog on push to main and run Node tests on every main push (#2508, khaliqgant, 2026-12-20)
+- docs: let reviewed PRs merge without hold labels (#2503, khaliqgant, 2026-12-20)
+
+### Fixed
+
+- fix(core-bridge): send spawn.invoke task&#95;id to match relay-node&#39;s contract (#2506, khaliqgant, 2026-12-20)
+- fix(relay-node): name gated merges, not every merge to main, in relayed approval limits (#2504, replicas-connector&#91;bot&#93;, 2026-12-20)
+- fix(core): offer and admit spawns for a usable alternate Codex home (#2498, replicas-connector&#91;bot&#93;, 2026-12-20)
+- fix(relay-node): keep unregistered Codex threads off the relay and off a lead&#39;s name (#2501, replicas-connector&#91;bot&#93;, 2026-12-20)
+- fix(relay-node): keep Codex SessionStart hook within its limit and name hook failures (cs#30) (#2475, agent-relay-code&#91;bot&#93;, 2026-12-20)
+- fix(relay-node): stop store writes racing the compact flag in router tests (#2497, replicas-connector&#91;bot&#93;, 2026-12-20)
+- fix(relay-node): keep folders unshared when a failed settings batch rolls back (#2491, replicas-connector&#91;bot&#93;, 2026-12-20)
+- fix(relay-node): preserve Cloud delegation refusal codes (#2455, khaliqgant, 2026-12-19)
+- fix(core): avoid recompiling on Git index changes (#2080, willwashburn, 2026-12-19)
+- fix(relay-node): keep older Orca Codex chats visible and restore Windows queue delivery (#2443, AgentRelayBot, 2026-12-19)
+- fix(cli): reject partial and unsafe integers in workflow options (#2428, DivyamTalwar, 2026-12-18)
+- fix(cli): wake Windows Antigravity chats through agentapi.bat (#2484, khaliqgant, 2026-12-18)
+- fix(cli): validate changed sync entries before printing patches (#2430, DivyamTalwar, 2026-12-18)
+- fix(sdk): bound observer backfill reads through the JSON body (#2432, DivyamTalwar, 2026-12-18)
+- fix(cli): check cloud worker startup before reporting a daemon PID (#2427, DivyamTalwar, 2026-12-18)
+- fix(cli): keep the skill download timeout active through the response body (#2429, DivyamTalwar, 2026-12-18)
+- fix(cloud): preserve escaped quotes in workflow paths and PR text (#2431, DivyamTalwar, 2026-12-18)
+- fix(sdk): defer forwarding late event sources until reconnect (#2435, DivyamTalwar, 2026-12-18)
+- fix(sdk): count Unicode code points for action string limits (#2433, DivyamTalwar, 2026-12-18)
+- fix(session): order mixed-precision replay timestamps chronologically (#2434, DivyamTalwar, 2026-12-18)
+- fix(cli): follow-ups to connection selection and local writes (#2483, khaliqgant, 2026-12-18)
 
 ## [18.24.0] - 2026-12-18
 

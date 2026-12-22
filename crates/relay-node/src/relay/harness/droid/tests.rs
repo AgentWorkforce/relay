@@ -143,6 +143,9 @@ fn restart_finds_only_its_live_host_and_never_adopts_a_reused_pid() {
     let cli = home.path().join("droid-1.6.0");
     std::fs::write(&cli, "").unwrap();
     let intent = Intent {
+        orchestrator: None,
+        task_id: None,
+        account: None,
         invocation_id: "test-invocation".into(),
         gate_launch: false,
         name: "worker".into(),
@@ -449,6 +452,7 @@ fn transport_distinguishes_no_submission_from_a_lost_acknowledgement() {
 fn host_arguments_pass_build_flag_explicitly_for_dev_and_profile() {
     let home = tempfile::tempdir().unwrap();
     let launch = Launch {
+        model_options: Default::default(),
         harness: ID,
         name: "worker".into(),
         text: "hello".into(),

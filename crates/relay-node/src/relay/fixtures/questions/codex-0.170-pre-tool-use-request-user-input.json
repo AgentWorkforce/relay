@@ -1,0 +1,33 @@
+{
+  "_source": "Codex CLI 0.170.0 on Linux x64 (2026-12-21), one question asked in Plan mode. Captured live: the PreToolUse hook's stdin, read by a command hook in hooks.json matched to ^request_user_input$ in a trusted CODEX_HOME, whose deny answer {hookSpecificOutput: {hookEventName: PreToolUse, permissionDecision: deny, permissionDecisionReason}} Codex honoured ('Tool call blocked by PreToolUse hook: <reason>', and the turn went on). Same shape as codex-0.154-pre-tool-use-request-user-input.json. Only cwd and the transcript path's home are replaced.",
+  "input": {
+    "session_id": "01a29a09-bc98-7663-9bf4-cbfe4d772272",
+    "turn_id": "01a29a09-efda-7fc3-b6a4-88adc2a5fccf",
+    "transcript_path": "/home/user/.codex/sessions/2026/12/21/rollout-2026-12-21T11-17-39-01a29a09-bc98-7663-9bf4-cbfe4d772272.jsonl",
+    "cwd": "/work/project",
+    "hook_event_name": "PreToolUse",
+    "model": "gpt-6.2-sol",
+    "permission_mode": "default",
+    "tool_name": "request_user_input",
+    "tool_input": {
+      "questions": [
+        {
+          "id": "colour",
+          "header": "Colour",
+          "question": "Which colour should the button be?",
+          "options": [
+            {
+              "label": "Red",
+              "description": "Use red for the button."
+            },
+            {
+              "label": "Blue",
+              "description": "Use blue for the button."
+            }
+          ]
+        }
+      ]
+    },
+    "tool_use_id": "exec-2b6e88f1-57c3-41fa-af86-365714b661b1"
+  }
+}

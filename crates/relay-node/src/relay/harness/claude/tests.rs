@@ -116,6 +116,30 @@ fn a_fork_resumes_the_source_transcript_into_its_own_named_session() {
 }
 
 #[test]
+fn spawn_model_options_are_separate_claude_arguments() {
+    let mut args = arguments("s1", None, false);
+    let base = args.clone();
+    let key = "CLAUDE_CODE_EFFORT_LEVEL";
+    let mut environment = BTreeMap::from([(key.to_owned(), "low".to_owned())]);
+    apply_model_options(&mut args, &mut environment, &Default::default());
+    assert_eq!(environment[key], "low");
+    assert_eq!(args, base);
+    apply_model_options(
+        &mut args,
+        &mut environment,
+        &crate::relay::spawn::wire::ModelOptions {
+            model: Some("fable".into()),
+            reasoning_effort: Some("high".into()),
+        },
+    );
+    assert!(!environment.contains_key(key));
+    assert_eq!(
+        &args[base.len()..],
+        ["--model", "fable", "--effort", "high"]
+    );
+}
+
+#[test]
 fn the_first_message_is_one_stream_json_user_line() {
     let line = first_message("fix \"CI\"\nplease");
     assert!(!line.contains('\n'));
@@ -131,6 +155,7 @@ fn it_is_offered_where_claude_code_is_installed_and_owns_its_sessions() {
     assert_eq!(claude.detect(), Installed::No);
     let refused = claude.launch(
         &Launch {
+            model_options: Default::default(),
             harness: ID,
             name: "c1".into(),
             text: "hi".into(),

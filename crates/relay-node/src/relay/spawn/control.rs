@@ -236,6 +236,9 @@ enum Caller {
         agent_id: String,
         token: Secret,
         recheck: Option<Arc<dyn SpawnCallers>>,
+        /// The session's own identity, from the registration this core
+        /// authenticated it by: sent as the spawn's `owner`.
+        orchestrator: crate::relay::store::SpawnOrchestrator,
     },
     External {
         caller: ExternalCaller,
@@ -319,20 +322,22 @@ fn caller_in(
         Resolved::Session { recheck } => recheck,
     };
     let name = name.ok_or_else(unbound)?;
-    let (agent_id, token) = core.store.read(|store| {
+    let (agent_id, token, orchestrator) = core.store.read(|store| {
         let token = caller_token(store, workspace, name)?;
-        let agent_id = store
+        let registration = store
             .registrations
             .iter()
             .find(|r| r.name == name && active(r, workspace))
-            .map(|r| r.agent_id.clone())
             .ok_or_else(refused)?;
-        Ok::<_, RpcError>((agent_id, token))
+        let orchestrator =
+            crate::relay::spawn::orchestrator::of_session(registration, &core.machine_prefix);
+        Ok::<_, RpcError>((registration.agent_id.clone(), token, orchestrator))
     })?;
     Ok(Caller::Session {
         agent_id,
         token,
         recheck,
+        orchestrator,
     })
 }
 
@@ -466,7 +471,8 @@ async fn with_own_accounts(core: &Arc<Core>, workspace: &Workspace, listed: &mut
     }
 }
 
-/// The shared logins of each harness in `capabilities` (`spawn:<harness>`).
+/// The logins offered for each harness in `capabilities` (`spawn:<harness>`):
+/// only those an agent can be started under (`account::offered`).
 fn own_accounts(core: &Core, capabilities: &[String]) -> Vec<SpawnControlAccount> {
     capabilities
         .iter()
@@ -476,8 +482,9 @@ fn own_accounts(core: &Core, capabilities: &[String]) -> Vec<SpawnControlAccount
                 .and_then(crate::relay::harness::HarnessId::from_name)
         })
         .flat_map(|harness| {
-            super::account::usable(
-                core.plugins.spawner.accounts(harness).unwrap_or_default(),
+            super::account::offered(
+                core.plugins.spawner.as_ref(),
+                harness,
                 crate::relay::paths::home().ok().as_deref(),
             )
             .into_iter()
@@ -638,6 +645,18 @@ async fn invoke(
             return Err(invalid());
         }
     }
+    // Empty is no task, as the node reads it. Anything else must be one the
+    // node would accept, so the spawn is never refused after it is sent.
+    if params.task_id.as_deref() == Some("") {
+        params.task_id = None;
+    }
+    if params
+        .task_id
+        .as_deref()
+        .is_some_and(|id| !super::orchestrator::valid_task_id(id))
+    {
+        return Err(invalid());
+    }
     // Whether the login is offered is the node's to say, when it spawns
     // (`spawn_account_refused`): checking it here would also refuse the
     // replay of a spawn already made under a login since turned off.
@@ -662,6 +681,11 @@ async fn invoke_as(
     let http = caller.http(workspace)?;
     if let Some(external) = caller.external() {
         scoped_harness(external, &params.harness)?;
+        // Relaycast's strict spawn contract takes no other input fields, so
+        // a task here could not reach the node: refused, never dropped.
+        if params.task_id.is_some() {
+            return Err(invalid());
+        }
         let mut logical = json!({
             "schema": STRICT_SPAWN_REPLAY_RESUME_SCHEMA,
             "target_node_id": params.node_id,
@@ -740,6 +764,14 @@ async fn invoke_as(
     if let Some(account) = &params.account {
         body["input"]["account"] = json!(account);
     }
+    // The calling session's own identity, for the task tree; the node
+    // verifies it against Relaycast's record of who invoked the spawn.
+    if let Some(input) = session_provenance(caller, params) {
+        body["input"]
+            .as_object_mut()
+            .expect("the input is an object")
+            .extend(input);
+    }
     let result: Value = http
         .post(
             "/v1/actions/spawn/invoke",
@@ -751,6 +783,23 @@ async fn invoke_as(
         .await
         .map_err(|e| RpcError::from_relaycast(&e))?;
     receipt(&result)
+}
+
+/// The `owner` (a session caller's own identity) and `task_id` a spawn's
+/// input carries; none for a service caller.
+fn session_provenance(
+    caller: &Caller,
+    params: &SpawnInvokeParams,
+) -> Option<serde_json::Map<String, Value>> {
+    let Caller::Session { orchestrator, .. } = caller else {
+        return None;
+    };
+    let mut input = serde_json::Map::new();
+    input.insert("owner".into(), super::orchestrator::wire(orchestrator));
+    if let Some(task_id) = &params.task_id {
+        input.insert("task_id".into(), json!(task_id));
+    }
+    Some(input)
 }
 
 async fn invocation(

@@ -820,6 +820,16 @@ impl Core {
             runtime_admission
         };
         if candidate.is_some()
+            && self.store.read(|s| {
+                s.codex_thread_held(target, session.updated_at_ms, crate::relay::state::now_ms())
+            })
+        {
+            return Err(RpcError::new(
+                ErrorKind::Refused,
+                "This session was taken off the relay and has no new activity since.",
+            ));
+        }
+        if candidate.is_some()
             && (!still_admitted
                 || !(auto_activation::activation_applies(
                     &self.store.read(auto_activation::ActivationSettings::of),
@@ -1777,6 +1787,14 @@ impl Core {
             }
         }
         applied?;
+        // Whether a shared Codex home can host an agent decides whether the
+        // spawn node offers Codex (`Spawner::offered`): it is checked again.
+        if changes
+            .keys()
+            .any(|key| crate::relay::codex_dirs::is_home_setting(key))
+        {
+            self.sync_spawn_node_soon();
+        }
         Ok(self.settings())
     }
 
@@ -1980,6 +1998,14 @@ impl Core {
             .map(|candidate| (candidate.session.target.clone(), candidate))
             .collect();
         let moved = self.follow_cleared(&cleared);
+        // A Codex thread taken off the relay stays off until it shows new
+        // activity; replayed or stopped-turn writes keep it held.
+        let now_ms = crate::relay::state::now_ms();
+        self.store.read(|store| {
+            found.retain(|target, candidate| {
+                !store.codex_thread_held(target, candidate.session.updated_at_ms, now_ms)
+            })
+        });
         let now = chrono::Utc::now();
         let now_text = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let mut failures = Vec::new();

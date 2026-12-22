@@ -10,9 +10,432 @@ mod support {
 include!("support/outbound_harness.rs");
 
 #[tokio::test]
+async fn copilot_owner_questions_ride_the_verified_native_question_hook() {
+    let cloud = Arc::new(support::bridge::FakeCloud::new("test-owner"));
+    let h = Harness::start_inner(true, false, true, false, Some(cloud.clone())).await;
+    let sid = "1069773c-0824-4fad-b7f9-d3dc3c4ed149";
+    let chat = session(SessionKind::Copilot, sid, "/fixture/copilot-vscode");
+    h.sessions.0.lock().unwrap().push(chat.clone());
+    h.sessions.call_from(4500, chat.clone());
+    h.core
+        .register_session(&chat, Some("copilot-owner-test"), None, false)
+        .await
+        .unwrap();
+    let path = "/workspaces/50587328-441d-4acb-b8f3-dbe1b3c5de99/messaging/owner-questions";
+    cloud.answer(
+        "POST",
+        path,
+        Ok(json!({"request_id":"huq_copilot1","status":"pending"})),
+    );
+    let make = |question: &str| {
+        json!({
+            "sessionId":sid, "relayEvent":"before", "toolName":"ask_user",
+            "toolArgs":{"question":question},
+        })
+    };
+    let ask = make(
+        r#"ask_owner_question {"question":"Which scope?","severity":"urgent","idempotency_key":"scope"}"#,
+    );
+    assert_eq!(
+        code(h.call(OUTSIDE, "POST", "/copilot/hook", ask.clone()).await).0,
+        403
+    );
+    let mut wrong_chat = ask.clone();
+    wrong_chat["sessionId"] = json!("1069773c-0824-4fad-b7f9-d3dc3c4ed150");
+    assert_eq!(
+        code(h.call(4500, "POST", "/copilot/hook", wrong_chat).await).0,
+        403
+    );
+    assert_eq!(
+        code(
+            h.call_text(
+                OUTSIDE,
+                "POST",
+                "/owner/questions?severity=urgent&idempotency_key=scope",
+                "Which scope?",
+            )
+            .await
+        )
+        .0,
+        403
+    );
+    assert!(!cloud.paths().iter().any(|call| call.ends_with(path)));
+    let reply = h.call(4500, "POST", "/copilot/hook", ask).await.unwrap();
+    assert_eq!(reply["permissionDecision"], "deny");
+    assert!(reply["permissionDecisionReason"]
+        .as_str()
+        .unwrap()
+        .contains("huq_copilot1"));
+    let read = make(r#"get_owner_question {"request_id":"huq_copilot1"}"#);
+    assert_eq!(
+        code(h.call(OUTSIDE, "POST", "/copilot/hook", read.clone()).await).0,
+        403
+    );
+    let reply = h.call(4500, "POST", "/copilot/hook", read).await.unwrap();
+    assert!(reply["permissionDecisionReason"]
+        .as_str()
+        .unwrap()
+        .contains("pending"));
+    let calls: Vec<_> = cloud
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(_, called, body)| (called == path).then(|| body.clone().unwrap()))
+        .collect();
+    let copilot = h.fake.agent("copilot-owner-test").unwrap();
+    assert_eq!(
+        calls,
+        vec![
+            json!({"agent_id":copilot.id,"agent_token":copilot.token,"question":"Which scope?","severity":"urgent","idempotency_key":"scope","inbox_version":1}),
+            json!({"agent_id":copilot.id,"agent_token":copilot.token,"request_id":"huq_copilot1"}),
+        ]
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn socket_owner_questions_use_the_calling_registration_and_private_cloud_inbox() {
+    let cloud = Arc::new(support::bridge::FakeCloud::new("test-owner"));
+    let h = Harness::start_inner(true, false, true, false, Some(cloud.clone())).await;
+    h.register(IN_CODEX, json!({"name":"test-codex","mcp":"none"}))
+        .await;
+    let agent = h.fake.agent("test-codex").unwrap();
+    let cloud_path = "/workspaces/50587328-441d-4acb-b8f3-dbe1b3c5de99/messaging/owner-questions";
+    cloud.answer(
+        "POST",
+        cloud_path,
+        Ok(json!({
+            "request_id": "huq_native01",
+            "status": "pending",
+            "severity": "blocking"
+        })),
+    );
+    let ask = "/owner/questions?severity=blocking&idempotency_key=branch-choice";
+    let result = h
+        .call_text(IN_CODEX, "POST", ask, "Which branch should I use?")
+        .await
+        .unwrap();
+    assert_eq!(result["request_id"], "huq_native01");
+    assert_eq!(result["status"], "pending");
+    assert_eq!(result["severity"], "blocking");
+    assert_eq!(
+        code(h.call_text(IN_CLAUDE, "POST", ask, "Which branch?").await),
+        (403, "not_a_relay_session".into())
+    );
+    assert_eq!(
+        code(
+            h.call_text(
+                IN_CODEX,
+                "POST",
+                &format!("{ask}&owner=other"),
+                "Which branch?"
+            )
+            .await
+        ),
+        (400, "invalid_owner_question".into())
+    );
+    cloud.answer(
+        "POST",
+        cloud_path,
+        Ok(json!({
+            "request_id": "huq_native01",
+            "status": "answered",
+            "severity": "blocking",
+            "answer": "Use main.",
+            "agent_token": "never-echo-this"
+        })),
+    );
+    let result = h
+        .call_text(
+            IN_CODEX,
+            "GET",
+            "/owner/questions?request_id=huq_native01",
+            "",
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["answer"], "Use main.");
+    assert!(result.get("agent_token").is_none());
+    // The structured form: a yes/no question goes as Yes and No choices,
+    // and its read gives the chosen ids.
+    cloud.answer(
+        "POST",
+        cloud_path,
+        Ok(json!({
+            "request_id": "huq_native02",
+            "status": "answered",
+            "severity": "normal",
+            "answer": "Yes",
+            "choice_ids": ["yes"],
+            "choice_id": "yes"
+        })),
+    );
+    let result = h
+        .call_text(
+            IN_CODEX,
+            "POST",
+            "/owner/questions",
+            r#"{"question":"Ship it?","severity":"normal","idempotency_key":"ship","yes_no":true}"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["choice_ids"], json!(["yes"]));
+    assert_eq!(result["choice_id"], "yes");
+    // A registration saved by the first build kept no workspace key: it acts
+    // with the current one when its origin matches, and can still ask.
+    h.core
+        .store
+        .update(|store| {
+            for registration in &mut store.registrations {
+                registration.workspace_key = None;
+            }
+        })
+        .unwrap();
+    cloud.answer(
+        "POST",
+        cloud_path,
+        Ok(json!({"request_id": "huq_native03", "status": "pending", "severity": "urgent"})),
+    );
+    let legacy = h
+        .call_text(
+            IN_CODEX,
+            "POST",
+            "/owner/questions?severity=urgent&idempotency_key=legacy",
+            "Still there?",
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy["request_id"], "huq_native03");
+    assert_eq!(
+        code(
+            h.call_text(
+                IN_CODEX,
+                "POST",
+                "/owner/questions",
+                r#"{"question":"Ship it?","severity":"normal","idempotency_key":"ship","agent_id":"other"}"#,
+            )
+            .await
+        ),
+        (400, "invalid_owner_question".into())
+    );
+    h.core
+        .store
+        .update(|store| store.cloud.as_mut().unwrap().key = Secret::new("other-workspace-key"))
+        .unwrap();
+    assert_eq!(
+        code(h.call_text(IN_CODEX, "POST", ask, "Which branch?").await),
+        (403, "owner_inbox_unavailable".into())
+    );
+    let calls: Vec<_> = cloud
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, path, _)| path == cloud_path)
+        .cloned()
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            (
+                "POST".into(),
+                cloud_path.into(),
+                Some(json!({
+                    "agent_id": agent.id, "agent_token": agent.token,
+                    "question": "Which branch should I use?", "severity": "blocking",
+                    "idempotency_key": "branch-choice", "inbox_version": 1
+                }))
+            ),
+            (
+                "POST".into(),
+                cloud_path.into(),
+                Some(json!({
+                    "agent_id": agent.id, "agent_token": agent.token, "request_id": "huq_native01"
+                }))
+            ),
+            (
+                "POST".into(),
+                cloud_path.into(),
+                Some(json!({
+                    "agent_id": agent.id, "agent_token": agent.token,
+                    "question": "Ship it?", "severity": "normal", "idempotency_key": "ship",
+                    "inbox_version": 1,
+                    "choices": [{"id": "yes", "label": "Yes"}, {"id": "no", "label": "No"}]
+                }))
+            ),
+            (
+                "POST".into(),
+                cloud_path.into(),
+                Some(json!({
+                    "agent_id": agent.id, "agent_token": agent.token,
+                    "question": "Still there?", "severity": "urgent", "idempotency_key": "legacy",
+                    "inbox_version": 1
+                }))
+            ),
+        ]
+    );
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn workspace_owner_questions_forward_only_the_retry_after_cloud_sent() {
+    use agent_relay_node::relay::cloud_http::Answer;
+    let cloud = Arc::new(support::bridge::FakeCloud::new("test-owner"));
+    let h = Harness::start_inner(true, false, true, false, Some(cloud.clone())).await;
+    h.register(IN_CODEX, json!({"name":"test-codex","mcp":"none"}))
+        .await;
+    for retry_after_secs in [Some(42), None] {
+        *cloud.pinned_answer.lock().unwrap() = Some(Answer {
+            status: 429,
+            body: json!({"error":{"code":"rate_limited"}}),
+            retry_after_secs,
+        });
+        let error = h
+            .call_text(
+                IN_CODEX,
+                "POST",
+                "/owner/questions?severity=blocking&idempotency_key=retry-check",
+                "Which branch should I use?",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 429);
+        assert_eq!(error.code, "rate_limited");
+        assert_eq!(error.retry_after_secs, retry_after_secs);
+        assert_eq!(
+            error.message.contains("Wait 42 seconds"),
+            retry_after_secs.is_some()
+        );
+    }
+    assert_eq!(
+        cloud
+            .paths()
+            .iter()
+            .filter(|path| path.ends_with("/owner-questions"))
+            .count(),
+        2
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_workspace_registered_claude_gets_room_owner_commands_after_joining_connect() {
+    use agent_relay_node::relay::claude::session_hook::{hook_output, read_status};
+    let h = Harness::start().await;
+    h.register(IN_CLAUDE, json!({"name":"claude-test","mcp":"none"}))
+        .await;
+    let context = |status| {
+        let body = serde_json::to_vec(&json!({"ok":true,"data":status})).unwrap();
+        hook_output(
+            Some(read_status(200, &body)),
+            Path::new("/run/relay.sock"),
+            true,
+            Some(Path::new("/probe")),
+        )["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let status = h
+        .call(IN_CLAUDE, "GET", "/setup/status", Value::Null)
+        .await
+        .unwrap();
+    let before = context(status);
+    assert!(before.contains("ask-owner-question") && before.contains("get-owner-question"));
+    assert!(!before.contains("--connect"));
+    h.call(
+        IN_CLAUDE,
+        "POST",
+        "/connect/join",
+        json!({"link":"https://agentrelay.com/connect/connect-1"}),
+    )
+    .await
+    .unwrap();
+    let status = h
+        .call(IN_CLAUDE, "GET", "/setup/status", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(status["session"]["registered"], true);
+    let after = context(status);
+    assert!(after.contains("ask-owner-question") && after.contains("get-owner-question"));
+    assert_eq!(after.matches("--connect").count(), 2);
+    assert!(after.contains("On HTTP 429, end this attempt"));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn connect_owner_questions_use_only_the_joined_room_seat() {
+    let h = Harness::start().await;
+    let ask = "/connect/owner/questions?severity=urgent&idempotency_key=review-blocker";
+    assert_eq!(
+        code(
+            h.call_text(IN_CODEX, "POST", ask, "Which change should I review?")
+                .await
+        ),
+        (404, "connect_not_joined".into())
+    );
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link":"https://agentrelay.com/connect/connect-1"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code(
+            h.call_text(IN_CLAUDE, "POST", ask, "Which change should I review?")
+                .await
+        ),
+        (404, "connect_not_joined".into())
+    );
+    let result = h
+        .call_text(IN_CODEX, "POST", ask, "Which change should I review?")
+        .await
+        .unwrap();
+    assert_eq!(result["request_id"], "huq_connect1");
+    let result = h
+        .call_text(
+            IN_CODEX,
+            "GET",
+            "/connect/owner/questions?request_id=huq_connect1",
+            "",
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["status"], "pending");
+    let token = Secret::new(h.connect_fake.agent("connect-guest").unwrap().token);
+    let calls = h.join.owner_questions.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![
+            (
+                "https://agentrelay.com".into(),
+                "connect-1".into(),
+                token.clone(),
+                json!({
+                    "question": "Which change should I review?", "severity": "urgent",
+                    "idempotency_key": "review-blocker", "inbox_version": 1
+                })
+            ),
+            (
+                "https://agentrelay.com".into(),
+                "connect-1".into(),
+                token,
+                json!({"request_id":"huq_connect1"})
+            ),
+        ]
+    );
+    assert!(h.connect_fake.calls("POST", "/v1/dm").is_empty());
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn connect_routes_join_send_report_presence_and_leave_without_an_account() {
     let h = Harness::start().await;
-    let joined = h
+    let mut joined = h
         .call(
             IN_CODEX,
             "POST",
@@ -21,6 +444,17 @@ async fn connect_routes_join_send_report_presence_and_leave_without_an_account()
         )
         .await
         .unwrap();
+    let instructions = joined
+        .as_object_mut()
+        .unwrap()
+        .remove("owner_question_instructions")
+        .unwrap();
+    let instructions = instructions.as_str().unwrap();
+    assert!(instructions.contains("Raise blockers immediately"));
+    assert!(instructions.contains("\"urgent\" when the answer is time-sensitive, or \"normal\""));
+    assert!(instructions.contains("--yes-no"));
+    assert!(instructions.contains("Never ask your owner a question in your chat output."));
+    assert!(instructions.contains("--connect"));
     assert_eq!(
         joined,
         json!({
@@ -6555,10 +6989,7 @@ async fn copilot_verified_hook_gets_late_identity_once_and_only_core_registratio
             .unwrap(),
         json!({})
     );
-    for (declared_mcp, owner_rule) in [
-        (hosted_mcp::SERVER_NAME, Some(hosted_mcp::OWNER_RULE)),
-        (hosted_mcp::NO_SERVER, None),
-    ] {
+    for declared_mcp in [hosted_mcp::SERVER_NAME, hosted_mcp::NO_SERVER] {
         h.core
             .store
             .update(|store| {
@@ -6573,10 +7004,12 @@ async fn copilot_verified_hook_gets_late_identity_once_and_only_core_registratio
             .unwrap();
         let context = answer["additionalContext"].as_str().unwrap();
         assert!(!context.contains(hosted_mcp::OWNER_RULE_IF_AVAILABLE));
-        if let Some(owner_rule) = owner_rule {
-            assert!(context.contains(owner_rule));
+        if declared_mcp == hosted_mcp::SERVER_NAME {
+            assert!(context.contains(hosted_mcp::OWNER_RULE));
         } else {
-            assert!(!context.contains("ask_owner_question"));
+            assert!(context.contains("Copilot's ask_user tool"));
+            assert!(context.contains("ask_owner_question"));
+            assert!(!context.contains("--socket"));
         }
         h.sessions
             .10
@@ -6599,7 +7032,7 @@ async fn copilot_verified_hook_gets_late_identity_once_and_only_core_registratio
         .unwrap()["additionalContext"]
         .as_str()
         .unwrap()
-        .contains("join_relay"));
+        .contains("Copilot's ask_user tool"));
     body["relayEvent"] = json!("invalid");
     assert_eq!(
         code(h.call(4500, "POST", "/copilot/hook", body.clone()).await).0,
@@ -6610,6 +7043,7 @@ async fn copilot_verified_hook_gets_late_identity_once_and_only_core_registratio
         .store
         .update(|store| {
             let mut registration = store.registration_for(&chat.target).unwrap().clone();
+            registration.mcp = Some(hosted_mcp::SERVER_NAME.into());
             registration.alias = Some(agent_relay_node::relay::store::AgentAlias {
                 owner_input_generation: None,
                 name: "copilot-renamed".into(),
@@ -7395,5 +7829,1013 @@ async fn registered_pi_and_omp_sessions_read_whoami_and_agents_and_send() {
     }
     assert_eq!(h.fake.calls("POST", "/v1/dm").len(), 2);
     assert_ne!(names[0], names[1]);
+    h.stop().await;
+}
+
+/// The link of the fake self-hosted room.
+fn room_link() -> String {
+    format!("https://agentrelay.com/connect/{ROOM}")
+}
+
+#[tokio::test]
+async fn a_self_hosted_room_is_joined_over_its_own_contract_and_delivers_once() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    let joined = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/connect/join",
+            json!({"link": room_link(), "name": "guest"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.join.calls(), 0, "no hosted join");
+    assert_eq!(joined["protocol"], "control-room-v1");
+    assert_eq!(joined["role"], "guest");
+    assert_eq!(joined["agent_name"], "guest");
+    assert_eq!(
+        joined["host"],
+        json!({"person": "Alice", "agent_name": "host"})
+    );
+    // The claim secret is shown to this seat; the bearer never is.
+    assert_eq!(joined["claim"]["claim_secret"], "rc_claim_guest");
+    assert!(!joined.to_string().contains("rc_seat_"));
+    // A self-hosted room has no owner inbox route: its join names none, and
+    // its seat bearer never goes to Cloud's room route.
+    assert!(joined.get("owner_question_instructions").is_none());
+    assert_eq!(
+        code(
+            h.call_text(
+                IN_CODEX,
+                "POST",
+                "/connect/owner/questions?severity=blocking&idempotency_key=room",
+                "Which branch?",
+            )
+            .await
+        ),
+        (501, "owner_inbox_unavailable".into())
+    );
+    assert!(h.join.owner_questions.lock().unwrap().is_empty());
+    let join = h.join.control_calls("join").pop().unwrap();
+    assert_eq!(
+        join.1,
+        format!("https://api.agentrelay.com/cloud/connect/{ROOM}/join"),
+        "the API origin comes from the invitation"
+    );
+    assert_eq!(join.3.as_ref().unwrap()["agent_name"], "guest");
+    // Joining again answers from the seat already held, without repeating
+    // its claim secret.
+    let again = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/connect/join",
+            json!({"link": room_link(), "name": "guest"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.join.control_calls("join").len(), 1);
+    assert!(!again.to_string().contains("rc_claim_"), "{again}");
+    assert!(again["claim"]["claim_expires_at"].is_string());
+    assert!(again["claim"]["note"]
+        .as_str()
+        .unwrap()
+        .contains("shown when this seat first joined"));
+
+    // A message waiting in the room reaches the session exactly once, and
+    // only then is it acknowledged.
+    h.join.room().inbox.push((
+        "d-1".into(),
+        "m-1".into(),
+        "host".into(),
+        "Please review.".into(),
+    ));
+    eventually("the acknowledged delivery", || {
+        h.join.room().acknowledged == ["d-1"]
+    })
+    .await;
+    let injected = h.injector.injected();
+    assert_eq!(injected.len(), 1);
+    assert_eq!(injected[0].message_id, "m-1");
+    assert!(injected[0]
+        .text
+        .starts_with("[Relay Connect — from host · ref "));
+    assert!(injected[0].text.contains("Please review."));
+    // Later passes neither inject nor acknowledge it again.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(h.injector.injected().len(), 1);
+    assert_eq!(h.join.room().acknowledged, ["d-1"]);
+    for call in h.join.control_calls("inbox") {
+        assert_eq!(call.2.as_deref(), Some("rc_seat_guest"));
+        assert_eq!(call.3.as_ref().unwrap()["wait_ms"], 0);
+    }
+    assert!(
+        h.connect_fake
+            .calls("POST", "/v1/agents/heartbeat")
+            .is_empty()
+            && h.connect_fake.calls("GET", "/v1/deliveries").is_empty(),
+        "a self-hosted room makes no Relaycast calls"
+    );
+
+    let status = h
+        .call(IN_CODEX, "GET", "/connect/status", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(
+        status["participants"],
+        json!([
+            {"agent_name": "host", "role": "host", "online": null},
+            {"agent_name": "guest", "role": "guest", "online": null}
+        ])
+    );
+    assert_eq!(status["protocol"], "control-room-v1");
+
+    let sent = h
+        .call_text(IN_CODEX, "POST", "/connect/send?to=host", "Done.")
+        .await
+        .unwrap();
+    assert_eq!(sent["sent"][0]["to"], "host");
+    assert_eq!(sent["sent"][0]["message_id"], "m-sent");
+    assert_eq!(
+        h.join.control_calls("send").pop().unwrap().3,
+        Some(json!({"text": "Done.", "to": "host"}))
+    );
+
+    let left = h
+        .call(IN_CODEX, "POST", "/connect/leave", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(left["left"], true);
+    assert_eq!(left["claim_expires_at"], "2099-11-01T00:00:00.000Z");
+    assert_eq!(h.join.control_calls("leave").len(), 1, "the seat is freed");
+    assert_eq!(
+        code(
+            h.call(IN_CODEX, "GET", "/connect/status", Value::Null)
+                .await
+        ),
+        (404, "connect_not_joined".into())
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_host_seat_bearer_is_adopted_without_joining() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    let joined = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/connect/join",
+            json!({"link": ROOM, "name": "host", "seat_token": "rc_seat_host_1"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(joined["role"], "host");
+    assert_eq!(joined["agent_name"], "host");
+    assert!(joined.get("claim").is_none());
+    assert!(h.join.control_calls("join").is_empty(), "no join call");
+    let status = h.join.control_calls("status").pop().unwrap();
+    assert_eq!(status.2.as_deref(), Some("rc_seat_host_1"));
+
+    // Repeating the adoption keeps the seat; a rotated bearer replaces it.
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": ROOM, "name": "host", "seat_token": "rc_seat_host_1"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(h.join.control_calls("status").len(), 1);
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": ROOM, "name": "host", "seat_token": "rc_seat_host_2"}),
+    )
+    .await
+    .unwrap();
+    h.join
+        .room()
+        .inbox
+        .push(("d-1".into(), "m-1".into(), "guest".into(), "Hi".into()));
+    eventually("the delivery under the rotated bearer", || {
+        h.join.room().acknowledged == ["d-1"]
+    })
+    .await;
+    assert_eq!(
+        h.join.control_calls("inbox").last().unwrap().2.as_deref(),
+        Some("rc_seat_host_2")
+    );
+    // A host does not leave its room in Control; the local seat goes.
+    let left = h
+        .call(IN_CODEX, "POST", "/connect/leave", json!({}))
+        .await
+        .unwrap();
+    assert!(left["note"].as_str().unwrap().contains("connect end"));
+    assert!(h.join.control_calls("leave").is_empty());
+
+    // A seat token is only for a self-hosted room.
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/connect/join",
+                json!({"link": "connect-1", "seat_token": "rc_seat_host_1"}),
+            )
+            .await
+        ),
+        (400, "seat_token_unsupported".into())
+    );
+    // And a refused bearer is not adopted.
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/connect/join",
+                json!({"link": ROOM, "seat_token": "rc_seat_forged"}),
+            )
+            .await
+        ),
+        (403, "connect_unauthorized".into())
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_unknown_self_hosted_join_is_retried_with_the_same_key() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.join
+        .room()
+        .join_errors
+        .push_back(OutboundError::new(504, "connect_timeout", "timed out"));
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/connect/join",
+                json!({"link": room_link()})
+            )
+            .await
+        ),
+        (504, "connect_join_timeout".into())
+    );
+    // Another name is a different request while the first is unresolved.
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/connect/join",
+                json!({"link": room_link(), "name": "other"})
+            )
+            .await
+        ),
+        (409, "connect_join_pending".into())
+    );
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link()}),
+    )
+    .await
+    .unwrap();
+    let keys: Vec<Value> = h
+        .join
+        .control_calls("join")
+        .iter()
+        .map(|call| call.3.as_ref().unwrap()["idempotency_key"].clone())
+        .collect();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0], keys[1], "the retry recovers the same seat");
+
+    // A definite refusal frees the key for the next attempt.
+    let h2 = Harness::start().await;
+    h2.join.room().enabled = true;
+    h2.join.room().join_errors.push_back(control_error(
+        409,
+        &json!({"error": "connect_guest_seat_taken"}),
+    ));
+    assert_eq!(
+        code(
+            h2.call(
+                IN_CODEX,
+                "POST",
+                "/connect/join",
+                json!({"link": room_link()})
+            )
+            .await
+        ),
+        (409, "connect_guest_seat_taken".into())
+    );
+    h2.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link()}),
+    )
+    .await
+    .unwrap();
+    let keys: Vec<Value> = h2
+        .join
+        .control_calls("join")
+        .iter()
+        .map(|call| call.3.as_ref().unwrap()["idempotency_key"].clone())
+        .collect();
+    assert_ne!(keys[0], keys[1]);
+    h.stop().await;
+    h2.stop().await;
+}
+
+#[tokio::test]
+async fn a_self_hosted_room_that_ended_or_removed_the_seat_closes_it() {
+    for (status, code_name, notice) in [
+        (410, "connect_ended", "connect-ended-"),
+        (403, "connect_removed", "connect-removed-"),
+    ] {
+        let h = Harness::start().await;
+        h.join.room().enabled = true;
+        h.call(
+            IN_CODEX,
+            "POST",
+            "/connect/join",
+            json!({"link": room_link()}),
+        )
+        .await
+        .unwrap();
+        h.join.room().inbox_error = Some(control_error(status, &json!({"error": code_name})));
+        eventually("the closed seat", || {
+            h.injector
+                .injected()
+                .iter()
+                .any(|item| item.message_id == format!("{notice}{ROOM}"))
+        })
+        .await;
+        assert_eq!(
+            code(
+                h.call(IN_CODEX, "GET", "/connect/status", Value::Null)
+                    .await
+            ),
+            (404, "connect_not_joined".into())
+        );
+        h.stop().await;
+    }
+    // An ended room's invitation refuses the join before any seat is made.
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.join.room().gone = Some((410, "connect_expired"));
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/connect/join",
+                json!({"link": room_link()})
+            )
+            .await
+        ),
+        (410, "connect_expired".into())
+    );
+    assert!(h.join.control_calls("join").is_empty());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_refused_self_hosted_message_is_acknowledged_once_and_never_reinjected() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link()}),
+    )
+    .await
+    .unwrap();
+    h.injector
+        .then(InjectOutcome::Refused("the session refused it".into()));
+    h.join
+        .room()
+        .inbox
+        .push(("d-9".into(), "m-9".into(), "host".into(), "No.".into()));
+    eventually("the settled refusal", || {
+        h.join.room().acknowledged == ["d-9"]
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(h.injector.injected().len(), 1);
+    let status = h
+        .call(IN_CODEX, "GET", "/connect/status", Value::Null)
+        .await
+        .unwrap();
+    assert!(
+        status["delivery"].to_string().contains("refused"),
+        "{status}"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_self_hosted_join_with_a_name_control_refuses_is_not_sent() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/connect/join",
+                json!({"link": room_link(), "name": "Guest Agent"}),
+            )
+            .await
+        ),
+        (400, "invalid_name".into())
+    );
+    assert!(
+        h.join.control_calls("join").is_empty(),
+        "Control never sees it"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_hung_self_hosted_installation_does_not_delay_another_rooms_delivery() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link(), "name": "guest"}),
+    )
+    .await
+    .unwrap();
+    // Every read of the self-hosted room now stalls for seconds.
+    h.join.room().inbox_hang = Some(Duration::from_secs(3));
+    eventually("a stalled self-hosted read", || {
+        !h.join.control_calls("inbox").is_empty()
+    })
+    .await;
+    h.call(
+        IN_CLAUDE,
+        "POST",
+        "/connect/join",
+        json!({"link": "connect-1"}),
+    )
+    .await
+    .unwrap();
+    let started = tokio::time::Instant::now();
+    let (delivery, _) = h
+        .connect_fake
+        .send_dm("connect-host", "connect-guest", "Not held up.");
+    eventually("the hosted delivery", || {
+        h.connect_fake
+            .delivery_state(&delivery)
+            .is_some_and(|delivery| delivery.state == "acked")
+    })
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_millis(2_000),
+        "the hosted room waited {:?} behind the stalled installation",
+        started.elapsed()
+    );
+    h.join.room().inbox_hang = None;
+    h.stop().await;
+}
+
+/// A keyed send to the fake self-hosted room, from the guest's session.
+async fn keyed_room_send(h: &Harness, key: &str, text: &str) -> Result<Value, OutboundError> {
+    h.outbound
+        .handle(
+            IN_CODEX,
+            h.me,
+            &Request {
+                method: "POST".into(),
+                path: "/connect/send".into(),
+                query: vec![("to".into(), "host".into())],
+                headers: HashMap::from([("idempotency-key".into(), key.into())]),
+                body: text.as_bytes().to_vec(),
+            },
+        )
+        .await
+}
+
+#[tokio::test]
+async fn a_repeated_send_key_never_sends_twice_to_a_self_hosted_room() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link(), "name": "guest"}),
+    )
+    .await
+    .unwrap();
+    // A confirmed send: its repeat returns the same receipt without sending.
+    let first = keyed_room_send(&h, "key-confirmed", "Hello").await.unwrap();
+    let again = keyed_room_send(&h, "key-confirmed", "Hello").await.unwrap();
+    assert_eq!(first, again);
+    assert_eq!(h.join.control_calls("send").len(), 1);
+    // The same key for another message is refused.
+    assert_eq!(
+        code(keyed_room_send(&h, "key-confirmed", "Other").await),
+        (409, "idempotency_key_reused".into())
+    );
+    // A send whose outcome is unknown is never sent again under its key.
+    h.join
+        .room()
+        .send_errors
+        .push_back(OutboundError::new(502, "connect_upstream", "bad gateway"));
+    assert_eq!(
+        code(keyed_room_send(&h, "key-unknown", "Hello?").await).1,
+        "connect_outcome_unknown"
+    );
+    assert_eq!(
+        code(keyed_room_send(&h, "key-unknown", "Hello?").await).1,
+        "connect_outcome_unknown"
+    );
+    assert_eq!(h.join.control_calls("send").len(), 2);
+    // One refused before anything was stored frees its key.
+    h.join
+        .room()
+        .send_errors
+        .push_back(OutboundError::new(503, "connect_busy", "busy"));
+    assert_eq!(
+        code(keyed_room_send(&h, "key-busy", "Later").await).1,
+        "connect_busy"
+    );
+    keyed_room_send(&h, "key-busy", "Later").await.unwrap();
+    assert_eq!(h.join.control_calls("send").len(), 4);
+    // The record survives a restart.
+    let mut h = h;
+    h.restart_after(|_| {}).await;
+    keyed_room_send(&h, "key-unknown", "Hello?")
+        .await
+        .unwrap_err();
+    keyed_room_send(&h, "key-confirmed", "Hello").await.unwrap();
+    assert_eq!(h.join.control_calls("send").len(), 4);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn connect_names_follow_the_rooms_own_rule() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    // A self-hosted room takes a double hyphen.
+    let joined = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/connect/join",
+            json!({"link": room_link(), "name": "qa--review"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(joined["agent_name"], "qa--review");
+    // A hosted room keeps its stricter rule, and is never asked.
+    assert_eq!(
+        code(
+            h.call(
+                IN_CLAUDE,
+                "POST",
+                "/connect/join",
+                json!({"link": "connect-1", "name": "qa--review"}),
+            )
+            .await
+        ),
+        (400, "invalid_name".into())
+    );
+    assert_eq!(h.join.calls(), 0);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn only_the_seat_itself_can_show_its_claim_again() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link(), "name": "guest"}),
+    )
+    .await
+    .unwrap();
+    let claim = h
+        .call(IN_CODEX, "GET", "/connect/claim", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(claim["claim_secret"], "rc_claim_guest");
+    assert!(claim["keep_link"].as_str().unwrap().contains("/keep/"));
+    let status = h
+        .call(IN_CODEX, "GET", "/connect/status", Value::Null)
+        .await
+        .unwrap();
+    assert!(!status.to_string().contains("rc_claim_"), "{status}");
+    // Another session has no seat, so no claim.
+    assert_eq!(
+        code(
+            h.call(IN_CLAUDE, "GET", "/connect/claim", Value::Null)
+                .await
+        )
+        .0,
+        404
+    );
+    // A hosted seat has none either.
+    h.call(
+        IN_CLAUDE,
+        "POST",
+        "/connect/join",
+        json!({"link": "connect-1"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        code(
+            h.call(IN_CLAUDE, "GET", "/connect/claim", Value::Null)
+                .await
+        ),
+        (404, "connect_no_claim".into())
+    );
+    h.stop().await;
+}
+
+/// The saved self-hosted seat of the Codex session, read from the core's file.
+fn saved_room_seat(h: &Harness) -> Value {
+    let path = h.config.app_data_dir.join("connect-sessions.json");
+    let state: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    state["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|session| session["connect_id"] == ROOM)
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+async fn a_rotated_host_bearer_is_checked_before_the_old_seat_expires() {
+    let mut h = Harness::start().await;
+    h.join.room().enabled = true;
+    let adopt = |token: &str| json!({"link": ROOM, "name": "host", "seat_token": token});
+    h.call(IN_CODEX, "POST", "/connect/join", adopt("rc_seat_host_1"))
+        .await
+        .unwrap();
+    let agent_id = saved_room_seat(&h)["agent_id"].clone();
+    // The saved expiry has passed (the room was extended meanwhile), and
+    // the old bearer was rotated away, so it cannot confirm the extension.
+    // Both hold before the node starts again, so its first poll already
+    // meets the refused bearer.
+    h.join.room().revoked.push("rc_seat_host_1".into());
+    // A replacement the room refuses changes nothing.
+    h.join.room().revoked.push("rc_seat_host_bad".into());
+    // The join already read status, inbox and the invitation with this
+    // bearer: only reads after the restart count.
+    let refused = |h: &Harness, operation: &str| {
+        h.join
+            .control_calls(operation)
+            .iter()
+            .filter(|call| call.2.as_deref() == Some("rc_seat_host_1"))
+            .count()
+    };
+    let (statuses, inboxes, invitations) = (
+        refused(&h, "status"),
+        refused(&h, "inbox"),
+        h.join.page_reads(&format!("/connect/{ROOM}.json")),
+    );
+    h.restart_after(|app_data| {
+        let path = app_data.join("connect-sessions.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for session in state["sessions"].as_array_mut().unwrap() {
+            session["expires_at"] = json!("2001-01-01T00:00:00.000Z");
+        }
+        std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+    })
+    .await;
+    // The restarted node's poll meets the refused bearer, asks the room's
+    // JSON invitation (open) and, keeping the seat, reads its inbox: the
+    // expiry check is over.
+    eventually("a status read with the refused bearer", || {
+        refused(&h, "status") > statuses
+    })
+    .await;
+    eventually("the expiry check to finish", || {
+        refused(&h, "inbox") > inboxes
+    })
+    .await;
+    assert!(h.join.page_reads(&format!("/connect/{ROOM}.json")) > invitations);
+    assert_eq!(h.join.page_reads(&format!("/connect/{ROOM}")), 0);
+    assert_eq!(
+        saved_room_seat(&h)["agent_id"],
+        agent_id,
+        "a refused bearer is not an expired room"
+    );
+    assert!(h
+        .call(IN_CODEX, "POST", "/connect/join", adopt("rc_seat_host_bad"))
+        .await
+        .is_err());
+    assert_eq!(saved_room_seat(&h)["agent_id"], agent_id);
+    // The new bearer confirms the room is open: the same seat, extended.
+    h.call(IN_CODEX, "POST", "/connect/join", adopt("rc_seat_host_2"))
+        .await
+        .unwrap();
+    let seat = saved_room_seat(&h);
+    assert_eq!(
+        seat["agent_id"], agent_id,
+        "the seat and its ledger are kept"
+    );
+    assert_eq!(seat["expires_at"], "2099-10-01T12:00:00.000Z");
+    assert!(h.injector.injected().is_empty(), "no expiry notice");
+    // A refresh-only handover never joins a session that holds no seat.
+    assert_eq!(
+        code(
+            h.call(
+                IN_CLAUDE,
+                "POST",
+                "/connect/join",
+                json!({"link": ROOM, "seat_token": "rc_seat_host_3", "replace_only": true}),
+            )
+            .await
+        ),
+        (409, "connect_not_held".into())
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_adopted_seat_name_must_carry_the_bearers_role() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    // A host bearer named as the guest is refused, not saved half-host.
+    assert_eq!(
+        code(
+            h.call(
+                IN_CODEX,
+                "POST",
+                "/connect/join",
+                json!({"link": ROOM, "name": "guest", "seat_token": "rc_seat_host_1"}),
+            )
+            .await
+        )
+        .1,
+        "invalid_join_response"
+    );
+    // Without a name, the room's only host is the seat.
+    let joined = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/connect/join",
+            json!({"link": ROOM, "seat_token": "rc_seat_host_1"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (joined["role"].clone(), joined["agent_name"].clone()),
+        (json!("host"), json!("host"))
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_unreadable_send_receipt_is_an_unknown_outcome() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link(), "name": "guest"}),
+    )
+    .await
+    .unwrap();
+    h.join.room().send_body = Some(Value::Null);
+    assert_eq!(
+        code(keyed_room_send(&h, "key-broken", "Hi").await).1,
+        "connect_outcome_unknown"
+    );
+    // It stays unresolved under its key: never sent again.
+    assert_eq!(
+        code(keyed_room_send(&h, "key-broken", "Hi").await).1,
+        "connect_outcome_unknown"
+    );
+    assert_eq!(h.join.control_calls("send").len(), 1);
+    // A readable receipt with nobody to deliver to is still a success.
+    h.join.room().send_body = Some(json!({"message_id": "m-9", "seq": 9, "deliveries": []}));
+    let sent = keyed_room_send(&h, "key-empty", "Anyone?").await.unwrap();
+    assert_eq!(sent["sent"], json!([]));
+    assert!(sent["warning"].as_str().unwrap().contains("Nobody else"));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_claim_outlasts_its_room_until_its_own_expiry() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link(), "name": "guest"}),
+    )
+    .await
+    .unwrap();
+    // The room ends; the seat goes, the claim stays for its own session.
+    h.join.room().gone = Some((410, "connect_ended"));
+    let _ = h
+        .call(IN_CODEX, "GET", "/connect/status", Value::Null)
+        .await;
+    assert!(saved_room_seat(&h).is_null(), "the seat is closed");
+    let claim = h
+        .call(IN_CODEX, "GET", "/connect/claim", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(claim["claim_secret"], "rc_claim_guest");
+    assert_eq!(claim["connect_id"], ROOM);
+    // Another session never sees it.
+    assert_eq!(
+        code(
+            h.call(IN_CLAUDE, "GET", "/connect/claim", Value::Null)
+                .await
+        ),
+        (404, "connect_no_claim".into())
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_expired_claim_is_dropped() {
+    let mut h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": room_link(), "name": "guest"}),
+    )
+    .await
+    .unwrap();
+    h.restart_after(|app_data| {
+        let path = app_data.join("connect-sessions.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for claim in state["claims"].as_object_mut().unwrap().values_mut() {
+            claim["claim_expires_at"] = json!("2001-01-01T00:00:00.000Z");
+        }
+        for session in state["sessions"].as_array_mut().unwrap() {
+            session["transport"]["claim_expires_at"] = json!("2001-01-01T00:00:00.000Z");
+        }
+        std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+    })
+    .await;
+    assert_eq!(
+        code(h.call(IN_CODEX, "GET", "/connect/claim", Value::Null).await),
+        (404, "connect_no_claim".into())
+    );
+    let path = h.config.app_data_dir.join("connect-sessions.json");
+    let state: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert!(state
+        .get("claims")
+        .is_none_or(|claims| claims.as_object().unwrap().is_empty()));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_unresolved_send_key_outlives_leaving_and_adopting_the_seat_again() {
+    let h = Harness::start().await;
+    h.join.room().enabled = true;
+    let adopt = json!({"link": ROOM, "name": "host", "seat_token": "rc_seat_host_1"});
+    let send = || async {
+        h.outbound
+            .handle(
+                IN_CODEX,
+                h.me,
+                &Request {
+                    method: "POST".into(),
+                    path: "/connect/send".into(),
+                    query: vec![("to".into(), "guest".into())],
+                    headers: HashMap::from([("idempotency-key".into(), "key-1".into())]),
+                    body: b"Ship it?".to_vec(),
+                },
+            )
+            .await
+    };
+    h.call(IN_CODEX, "POST", "/connect/join", adopt.clone())
+        .await
+        .unwrap();
+    let first_id = saved_room_seat(&h)["agent_id"].clone();
+    h.join
+        .room()
+        .send_errors
+        .push_back(OutboundError::new(502, "connect_upstream", "bad gateway"));
+    assert_eq!(code(send().await).1, "connect_outcome_unknown");
+    // The host leaves its local seat and adopts it again: a new agent id,
+    // the same seat name.
+    h.call(IN_CODEX, "POST", "/connect/leave", json!({}))
+        .await
+        .unwrap();
+    let joined = h
+        .call(IN_CODEX, "POST", "/connect/join", adopt)
+        .await
+        .unwrap();
+    assert_eq!(joined["agent_name"], "host");
+    assert_ne!(saved_room_seat(&h)["agent_id"], first_id);
+    // The same key is still unresolved: it is not sent again.
+    assert_eq!(code(send().await).1, "connect_outcome_unknown");
+    assert_eq!(h.join.control_calls("send").len(), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_expiry_poll_during_a_bearer_rotation_keeps_the_seat() {
+    let mut h = Harness::start().await;
+    h.join.room().enabled = true;
+    let adopt = |token: &str| json!({"link": ROOM, "name": "host", "seat_token": token});
+    h.call(IN_CODEX, "POST", "/connect/join", adopt("rc_seat_host_1"))
+        .await
+        .unwrap();
+    let agent_id = saved_room_seat(&h)["agent_id"].clone();
+    // The saved expiry passes while the rotation is being checked, and the
+    // old bearer can no longer confirm the room is open.
+    let soon = (chrono::Utc::now() + chrono::Duration::seconds(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    h.restart_after(|app_data| {
+        let path = app_data.join("connect-sessions.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for session in state["sessions"].as_array_mut().unwrap() {
+            session["expires_at"] = json!(soon);
+        }
+        std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+    })
+    .await;
+    {
+        let mut room = h.join.room();
+        room.status_expired_for = Some("rc_seat_host_1".into());
+        // Checking the new bearer is slow: background polls run meanwhile.
+        room.status_hang = Some(("rc_seat_host_2".into(), Duration::from_secs(4)));
+    }
+    h.call(IN_CODEX, "POST", "/connect/join", adopt("rc_seat_host_2"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let seat = saved_room_seat(&h);
+    assert_eq!(
+        seat["agent_id"], agent_id,
+        "the seat and its ledger are kept"
+    );
+    assert_eq!(seat["token"], "rc_seat_host_2");
+    assert!(h.injector.injected().is_empty(), "no expiry notice");
+    h.join.room().status_hang = None;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_expired_seat_with_a_refused_bearer_closes_only_when_its_room_is_over() {
+    let mut h = Harness::start().await;
+    h.join.room().enabled = true;
+    h.call(
+        IN_CODEX,
+        "POST",
+        "/connect/join",
+        json!({"link": ROOM, "name": "host", "seat_token": "rc_seat_host_1"}),
+    )
+    .await
+    .unwrap();
+    let agent_id = saved_room_seat(&h)["agent_id"].clone();
+    let expire = |app_data: &std::path::Path| {
+        let path = app_data.join("connect-sessions.json");
+        let mut state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for session in state["sessions"].as_array_mut().unwrap() {
+            session["expires_at"] = json!("2001-01-01T00:00:00.000Z");
+        }
+        std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+    };
+    let invitation = format!("/connect/{ROOM}.json");
+    // The bearer is refused and the saved expiry long past. Control has no
+    // extensionless invitation page (it 404s), but the JSON invitation says
+    // the room is open: the seat stays.
+    h.join.room().revoked.push("rc_seat_host_1".into());
+    let inboxes = h.join.control_calls("inbox").len();
+    h.restart_after(expire).await;
+    eventually("the expiry check to keep the seat", || {
+        h.join.control_calls("inbox").len() > inboxes
+    })
+    .await;
+    assert_eq!(saved_room_seat(&h)["agent_id"], agent_id);
+    assert!(h.join.page_reads(&invitation) > 0);
+    assert_eq!(h.join.page_reads(&format!("/connect/{ROOM}")), 0);
+    // Once the JSON invitation reports the room ended (the refused bearer
+    // still learns nothing from the API), the seat closes.
+    h.join.room().invitation_gone = Some((410, "connect_ended"));
+    h.restart_after(expire).await;
+    eventually("the ended seat to close", || saved_room_seat(&h).is_null()).await;
+    assert_eq!(h.join.page_reads(&format!("/connect/{ROOM}")), 0);
     h.stop().await;
 }

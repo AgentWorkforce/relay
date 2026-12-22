@@ -436,6 +436,7 @@ mod tests {
             executable,
             directory: "/synthetic".into(),
             project_id: "project".into(),
+            model_options: Default::default(),
             opencode_workspace_id: None,
             credential_reference: String::new(),
         };

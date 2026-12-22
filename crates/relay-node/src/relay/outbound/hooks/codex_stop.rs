@@ -24,11 +24,24 @@ use std::time::Duration;
 /// compact or fork), as Codex names it in the hook's input.
 const SESSION_START: &str = "SessionStart";
 
-/// How long a starting session that the core is putting on the relay by
-/// itself waits for its registration, so the preamble can name it. The
-/// hook's own client waits longer for a SessionStart answer
-/// (`cli::codex_stop_hook`).
-const JOIN_WAIT: Duration = Duration::from_secs(5);
+/// How long, from the request's arrival, a starting session that the core
+/// is putting on the relay by itself waits for its registration, so the
+/// preamble can name it: the hook client's SessionStart wait
+/// (`cli::SESSION_START_TIMEOUT`, itself within Codex's hook limit) less
+/// [`ANSWER_MARGIN`].
+const JOIN_WAIT: Duration = join_wait(crate::relay::cli::SESSION_START_TIMEOUT);
+
+/// Time kept back from the hook client's wait for answering once the wait
+/// for a registration ends.
+const ANSWER_MARGIN: Duration = Duration::from_secs(3);
+
+/// [`JOIN_WAIT`] for a hook client that waits `client`.
+const fn join_wait(client: Duration) -> Duration {
+    client.saturating_sub(ANSWER_MARGIN)
+}
+
+/// The SessionStart source Codex names after compacting a thread.
+const COMPACT_SOURCE: &str = "compact";
 
 /// How often that wait looks again.
 const JOIN_POLL: Duration = Duration::from_millis(250);
@@ -144,10 +157,15 @@ impl Outbound {
                 .and_then(Value::as_str)
                 .filter(|cwd| std::path::Path::new(cwd).is_absolute())
                 .map(str::to_string);
+            let compacted = fields.get("source").and_then(Value::as_str) == Some(COMPACT_SOURCE);
+            // The registration wait runs from here, the home proof included.
+            let deadline = tokio::time::Instant::now() + JOIN_WAIT;
             if !self.codex_hook_home_allows(&inbox, &thread, true).await {
                 return Err(OutboundError::not_a_session());
             }
-            return self.codex_session_start(pid, thread, cwd, &inbox).await;
+            return self
+                .codex_session_start(pid, thread, cwd, compacted, &inbox, deadline)
+                .await;
         }
         if event_name == Some(crate::relay::codex::stop_hook::QUESTION_EVENT) {
             // The question's budget runs from here, the home proof included.
@@ -179,7 +197,7 @@ impl Outbound {
                 .as_ref()
                 .filter(|(_, address, _)| inbox.needs_registered_identity(&thread, address))
                 .and_then(|(name, address, link_address)| {
-                    let commands = self.codex_socket_commands()?;
+                    let commands = self.codex_socket_commands(&target)?;
                     Some(json!({"hookSpecificOutput":{"hookEventName":"PostToolUse",
                     "additionalContext": self.codex_identity_text(
                         &target, Some((name, address, link_address)), &commands)}}))
@@ -389,13 +407,18 @@ impl Outbound {
     /// relay, so for one that activation admits the pass runs now, and the
     /// answer waits briefly for its name. `cwd` is the folder Codex names in
     /// the hook's input, which activation checks when the directory does
-    /// not know the thread yet.
+    /// not know the thread yet. Its waits for a registration end at
+    /// `deadline`, [`JOIN_WAIT`] after the request arrived. After a
+    /// compaction (`compacted`) the context also
+    /// restores how to reply (`hosted_mcp::codex_compaction_rule`).
     async fn codex_session_start(
         &self,
         pid: i32,
         thread: String,
         cwd: Option<String>,
+        compacted: bool,
         inbox: &crate::relay::codex::stop_hook::StopHookInbox,
+        deadline: tokio::time::Instant,
     ) -> Result<Value, OutboundError> {
         let directory = self.core.plugins.sessions.clone();
         let trusted_host =
@@ -438,7 +461,7 @@ impl Outbound {
                 Err(OutboundError::not_a_session())
             };
         };
-        let Some(commands) = self.codex_socket_commands() else {
+        let Some(commands) = self.codex_socket_commands(&session.target) else {
             return Ok(json!({}));
         };
         // Its one current name, as `GET /whoami` and its sends use: the
@@ -455,14 +478,21 @@ impl Outbound {
             })
         };
         let mut identity = registered();
+        // Whether a spawn here started this session: if the wait for the
+        // spawn's registration ends first, it is pending, not absent.
+        let mut spawn_pending = false;
         if identity.is_none() && self.core.spawning_targets().contains(&session.target) {
+            spawn_pending = true;
             // A thread a spawn here started is that spawn's agent: it waits
             // for the spawn's registration, never one of its own.
-            identity = self
-                .core
-                .saved_spawn_registration(&session.target)
-                .await
-                .and(registered());
+            identity = tokio::time::timeout_at(
+                deadline,
+                self.core.saved_spawn_registration(&session.target),
+            )
+            .await
+            .ok()
+            .flatten()
+            .and(registered());
         } else if identity.is_none() {
             if !self.setup.auto_activates(&session).await {
                 if self.core.workspace().is_none()
@@ -476,19 +506,32 @@ impl Outbound {
                 // next poll. It goes on by itself if the answer stops waiting.
                 let core = self.core.clone();
                 tokio::spawn(async move { core.activate_new_sessions().await });
-                let deadline = tokio::time::Instant::now() + JOIN_WAIT;
                 while identity.is_none() && tokio::time::Instant::now() < deadline {
                     tokio::time::sleep(JOIN_POLL).await;
                     identity = registered();
                 }
             }
         }
-        let text = self.codex_identity_text(
-            &session.target,
-            identity.as_ref().map(|(name, address, link_address)| {
-                (name.as_str(), address.as_str(), link_address.as_str())
-            }),
-            &commands,
+        let text = match identity.as_ref() {
+            // A spawned agent's registration pending: never the join advice
+            // of a chat that is not on the relay, which it cannot follow.
+            None if spawn_pending => crate::relay::hosted_mcp::codex_pending_preamble(&commands),
+            identity => self.codex_identity_text(
+                &session.target,
+                identity.map(|(name, address, link_address)| {
+                    (name.as_str(), address.as_str(), link_address.as_str())
+                }),
+                &commands,
+            ),
+        };
+        // An agent spawned here keeps its socket commands: the MCP may
+        // refuse it as an unsynced chat. Any other chat is told the route
+        // its MCP access leaves it (`Core::relay_mcp_access`).
+        let text = crate::relay::hosted_mcp::with_codex_compaction_rule(
+            text,
+            compacted && !spawn_pending && !self.core.is_spawned(&session.target),
+            cfg!(windows),
+            self.core.relay_mcp_access(&session.target),
         );
         let mut answer = json!({"hookSpecificOutput": {
             "hookEventName": SESSION_START,
@@ -573,17 +616,24 @@ impl Outbound {
     }
 
     /// What the Codex session `target` is told about itself: an agent
-    /// spawned here gets its own text (`codex_spawned_preamble`).
+    /// spawned here gets its own text (`codex_spawned_preamble`), and a
+    /// registered chat without the MCP tools only its socket commands
+    /// (`codex_socket_only_preamble`).
     fn codex_identity_text(
         &self,
         target: &Target,
         identity: Option<(&str, &str, &str)>,
         commands: &crate::relay::hosted_mcp::CodexSocketCommands,
     ) -> String {
-        use crate::relay::hosted_mcp::{codex_preamble, codex_spawned_preamble};
+        use crate::relay::hosted_mcp::{
+            codex_preamble, codex_socket_only_preamble, codex_spawned_preamble, McpAccess,
+        };
         match identity {
             Some(identity) if self.core.is_spawned(target) => {
                 codex_spawned_preamble(identity, commands)
+            }
+            Some(identity) if self.core.relay_mcp_access(target) == McpAccess::SocketOnly => {
+                codex_socket_only_preamble(identity, commands)
             }
             identity => codex_preamble(identity, commands),
         }
@@ -591,11 +641,15 @@ impl Outbound {
 
     /// The probe commands on this core's serving session socket, naming the
     /// space-free link to the probe while the core keeps one (`probe_alias`).
-    fn codex_socket_commands(&self) -> Option<crate::relay::hosted_mcp::CodexSocketCommands> {
+    fn codex_socket_commands(
+        &self,
+        target: &Target,
+    ) -> Option<crate::relay::hosted_mcp::CodexSocketCommands> {
         let socket = self.core.plugins.relay_send.as_ref()?.serving.get()?;
-        crate::relay::hosted_mcp::CodexSocketCommands::for_probe(
+        crate::relay::hosted_mcp::CodexSocketCommands::for_probe_with_membership(
             &super::super::fetch::probe_executable()?,
             &socket,
+            self.core.owner_questions_via_connect(target),
         )
     }
 }
@@ -797,6 +851,8 @@ mod tests {
             .unwrap();
         assert!(context.contains("MCP join_relay with no arguments"));
         assert!(!context.contains("register --socket"));
+        assert!(!context.contains("ask-owner-question --socket"));
+        assert!(!context.contains("get-owner-question --socket"));
         let receipt = answer["relayIdentityReceipt"].as_str().unwrap();
         assert!(inbox.needs_registration_guidance(THREAD));
         let ack = json!({"session_id": THREAD, "hook_event_name": "RelayIdentityReceipt", "receipt": receipt});
@@ -819,6 +875,224 @@ mod tests {
             .core
             .store
             .read(|store| store.registrations.is_empty()));
+    }
+
+    /// cs#30: the core's wait for a registration ends with time left for
+    /// the hook client to get the answer within its own SessionStart wait,
+    /// which is within Codex's hook limit. Other platforms keep five seconds.
+    #[test]
+    fn the_join_wait_leaves_the_hook_client_time_to_answer() {
+        use crate::relay::cli::{hook_start_margin, session_start_timeout};
+        let limit = Duration::from_secs(crate::relay::codex::stop_hook::HOOK_TIMEOUT_SECS);
+        for windows in [true, false] {
+            let client = session_start_timeout(windows);
+            let wait = join_wait(client);
+            assert!(!wait.is_zero(), "windows={windows}");
+            assert!(wait + ANSWER_MARGIN <= client, "windows={windows}");
+            assert!(
+                hook_start_margin(windows) + wait + ANSWER_MARGIN <= limit,
+                "windows={windows}"
+            );
+        }
+        assert_eq!(
+            join_wait(session_start_timeout(true)),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            join_wait(session_start_timeout(false)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            JOIN_WAIT,
+            join_wait(crate::relay::cli::SESSION_START_TIMEOUT)
+        );
+    }
+
+    /// cs#30: a SessionStart after a compaction gets the same context as a
+    /// startup, plus, on Windows only, the rule to reply through the MCP.
+    #[tokio::test]
+    async fn a_compaction_session_start_restores_the_reply_guidance() {
+        let (_temp, outbound, _) = fixture();
+        let send = outbound.core.plugins.relay_send.as_ref().unwrap();
+        send.serving.set(Some(send.socket.clone()));
+        let mut contexts = Vec::new();
+        for source in ["startup", "compact"] {
+            let start =
+                json!({"session_id": THREAD, "hook_event_name": "SessionStart", "source": source});
+            let answer = outbound
+                .codex_stop_hook(42, outbound.uid, start.as_object().unwrap())
+                .await
+                .unwrap();
+            contexts.push(
+                answer["hookSpecificOutput"]["additionalContext"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        let rule = crate::relay::hosted_mcp::CODEX_WINDOWS_COMPACTION_RULE;
+        assert!(!contexts[0].contains(rule));
+        if cfg!(windows) {
+            assert_eq!(contexts[1], format!("{} {rule}", contexts[0]));
+        } else {
+            assert_eq!(contexts[1], contexts[0]);
+        }
+    }
+
+    /// PR #2475 review: a spawned agent whose registration is not saved
+    /// when the shorter wait ends is told its registration is pending, not
+    /// that it is off the relay and must call join_relay.
+    #[tokio::test(start_paused = true)]
+    async fn a_spawned_agent_whose_registration_is_pending_gets_no_join_advice() {
+        let (_temp, outbound, _) = fixture();
+        let send = outbound.core.plugins.relay_send.as_ref().unwrap();
+        send.serving.set(Some(send.socket.clone()));
+        let target = Target::new(SessionKind::Codex, THREAD);
+        crate::relay::spawn::intents::put(
+            &outbound.core.config.app_data_dir,
+            &crate::relay::spawn::tests::interrupted("w1", false, Some(target.clone())),
+        )
+        .unwrap();
+        assert!(outbound.core.spawning_targets().contains(&target));
+        for source in ["startup", "compact"] {
+            let start =
+                json!({"session_id": THREAD, "hook_event_name": "SessionStart", "source": source});
+            let answer = outbound
+                .codex_stop_hook(42, outbound.uid, start.as_object().unwrap())
+                .await
+                .unwrap();
+            let context = answer["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            assert!(
+                context.contains("registration is still completing"),
+                "{source}"
+            );
+            assert!(context.contains("Do not call join_relay"), "{source}");
+            assert!(!context.contains("not on Agent Relay yet"), "{source}");
+            assert!(
+                !context.contains("join_relay with no arguments"),
+                "{source}"
+            );
+            // Nor, compacted on Windows, the MCP reply rule.
+            assert!(
+                !context.contains(crate::relay::hosted_mcp::CODEX_WINDOWS_COMPACTION_RULE),
+                "{source}"
+            );
+        }
+    }
+
+    /// Registers THREAD declaring `mcp` (absent when `None`) and returns
+    /// its SessionStart context for `source`, with the identity it names.
+    async fn session_start_context(
+        outbound: &Outbound,
+        mcp: Option<&str>,
+        source: &str,
+    ) -> (String, (String, String, String)) {
+        let send = outbound.core.plugins.relay_send.as_ref().unwrap();
+        send.serving.set(Some(send.socket.clone()));
+        let mut registration = json!({
+            "name":"codex-api", "agentID":"agent-1",
+            "target":{"kind":"codex", "id":THREAD}, "title":"API",
+            "baseURL":"https://cast.test", "registeredAt":"2026-11-02T00:00:00Z"
+        });
+        if let Some(mcp) = mcp {
+            registration["mcp"] = json!(mcp);
+        }
+        let registration = serde_json::from_value(registration).unwrap();
+        outbound
+            .core
+            .store
+            .update(|s| {
+                assert!(s.add(registration, Secret::new("fixture-only")));
+            })
+            .unwrap();
+        let identity = outbound.core.store.read(|s| {
+            let r = s
+                .registration_for(&Target::new(SessionKind::Codex, THREAD))
+                .unwrap();
+            (
+                r.display_name().to_string(),
+                r.current_address(&outbound.core.machine_prefix),
+                r.link_address(&outbound.core.machine_prefix),
+            )
+        });
+        let start =
+            json!({"session_id": THREAD, "hook_event_name": "SessionStart", "source": source});
+        let answer = outbound
+            .codex_stop_hook(42, outbound.uid, start.as_object().unwrap())
+            .await
+            .unwrap();
+        let context = answer["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        (context, identity)
+    }
+
+    /// PR #2475 review: a registered chat declaring `mcp: none` gets only
+    /// its socket commands at SessionStart, compacted or not: no join and
+    /// no MCP tool.
+    #[tokio::test]
+    async fn a_socket_only_codex_session_start_names_no_mcp_tool() {
+        use crate::relay::hosted_mcp::{
+            codex_socket_only_preamble, CODEX_WINDOWS_SOCKET_ONLY_COMPACTION_RULE,
+        };
+        for source in ["startup", "compact"] {
+            let (_temp, outbound, _) = fixture();
+            let (context, (name, address, link)) =
+                session_start_context(&outbound, Some("none"), source).await;
+            let commands = outbound
+                .codex_socket_commands(&Target::new(SessionKind::Codex, THREAD))
+                .unwrap();
+            let preamble = codex_socket_only_preamble(
+                (name.as_str(), address.as_str(), link.as_str()),
+                &commands,
+            );
+            if cfg!(windows) && source == "compact" {
+                assert_eq!(
+                    context,
+                    format!("{preamble} {CODEX_WINDOWS_SOCKET_ONLY_COMPACTION_RULE}")
+                );
+            } else {
+                assert_eq!(context, preamble, "{source}");
+            }
+            for tool in [
+                "join_relay",
+                "send_relay_message",
+                "list_relay_agents",
+                "check_relay_inbox",
+                "expected_sender_mode",
+            ] {
+                assert!(!context.contains(tool), "{source}: {tool}");
+            }
+            for command in commands.all() {
+                assert!(context.contains(command), "{source}: {command}");
+            }
+        }
+    }
+
+    /// A registered chat that declared the MCP tools keeps `codex_preamble`.
+    #[tokio::test]
+    async fn a_declared_codex_session_start_keeps_the_mcp_preamble() {
+        let (_temp, outbound, _) = fixture();
+        let (context, (name, address, link)) = session_start_context(
+            &outbound,
+            Some(crate::relay::hosted_mcp::SERVER_NAME),
+            "startup",
+        )
+        .await;
+        let commands = outbound
+            .codex_socket_commands(&Target::new(SessionKind::Codex, THREAD))
+            .unwrap();
+        assert_eq!(
+            context,
+            crate::relay::hosted_mcp::codex_preamble(
+                Some((name.as_str(), address.as_str(), link.as_str())),
+                &commands
+            )
+        );
+        assert!(context.contains("join_relay desktop_address="));
     }
 
     #[tokio::test]
@@ -847,6 +1121,86 @@ mod tests {
                 .unwrap(),
             json!({})
         );
+    }
+
+    #[tokio::test]
+    async fn registered_codex_owner_commands_follow_connect_membership() {
+        use crate::relay::connect::ConnectSession;
+
+        let (_temp, outbound, _) = fixture();
+        let send = outbound.core.plugins.relay_send.as_ref().unwrap();
+        send.serving.set(Some(send.socket.clone()));
+        let target = Target::new(SessionKind::Codex, THREAD);
+        let registration = serde_json::from_value(json!({
+            "name":"codex-api", "agentID":"agent-1",
+            "target":target, "title":"API",
+            "baseURL":"https://cast.test", "registeredAt":"2026-11-02T00:00:00Z"
+        }))
+        .unwrap();
+        outbound
+            .core
+            .store
+            .update(|store| assert!(store.add(registration, Secret::new("fixture-only"))))
+            .unwrap();
+
+        let start =
+            json!({"session_id": THREAD, "hook_event_name": "SessionStart", "source": "startup"});
+        let answer = outbound
+            .codex_stop_hook(42, outbound.uid, start.as_object().unwrap())
+            .await
+            .unwrap();
+        let context = answer["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(context.contains("ask-owner-question --socket"));
+        assert!(context.contains("get-owner-question --socket"));
+        assert!(!context.contains("--connect"));
+
+        // Save the seat returned by a successful join, alongside the workspace registration.
+        let join = serde_json::from_value(json!({
+            "connect_id": "connect-fixture",
+            "task": "Connect fixture",
+            "expires_at": "2099-10-01T12:00:00Z",
+            "host": {"person": "Room owner", "agent_name": "host"},
+            "participant": {
+                "agent_name": "codex-guest", "agent_id": "room-agent", "role": "guest",
+                "token": "fixture-seat-token", "relay_base_url": "https://cast.test"
+            },
+            "participants": [{"agent_name": "codex-guest", "role": "guest"}]
+        }))
+        .unwrap();
+        outbound
+            .core
+            .connect
+            .lock()
+            .unwrap()
+            .insert(ConnectSession::from_join(target, join).unwrap())
+            .unwrap();
+
+        let resume =
+            json!({"session_id": THREAD, "hook_event_name": "SessionStart", "source": "resume"});
+        let compact =
+            json!({"session_id": THREAD, "hook_event_name": "SessionStart", "source": "compact"});
+        // An unacknowledged SessionStart must leave the PostToolUse identity refresh available.
+        for event in [
+            resume.as_object().unwrap(),
+            compact.as_object().unwrap(),
+            &fields(),
+        ] {
+            let answer = outbound
+                .codex_stop_hook(42, outbound.uid, event)
+                .await
+                .unwrap();
+            let context = answer["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            assert!(context.contains("as @codex-api"), "{context}");
+            assert!(
+                context.contains("--idempotency-key your-unique-key --yes-no --connect"),
+                "{context}"
+            );
+            assert!(context.contains("huq_exampleid --connect"), "{context}");
+        }
     }
 
     #[tokio::test]
@@ -954,6 +1308,9 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(context.contains("codex-api"));
+        assert!(context.contains("ask-owner-question --socket"));
+        assert!(context.contains("get-owner-question --socket"));
+        assert!(!context.contains("--connect"));
         assert!(context.contains("late delivery fixture"));
         assert!(!context.contains("This Codex chat is not registered"));
         assert!(!inbox.needs_registered_identity(THREAD, &address));
