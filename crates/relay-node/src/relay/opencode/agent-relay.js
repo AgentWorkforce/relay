@@ -13,6 +13,13 @@
 //   GET  /session/<id>/message
 //   GET  /session/<id>/message/<message id>
 //   POST /session/<id>/prompt_async   (one text part, a msg_relay_ id)
+//
+// It also hands OpenCode's `question` tool, in a session it holds, to the
+// Agent Relay core that has that session (`relay::question`), before
+// OpenCode shows its dialog: once the core sent it to the question inbox,
+// the tool is refused with the core's reason and the session keeps
+// working; the answer arrives later as a message. Every failure lets the
+// tool ask in the session as usual.
 
 import fs from "node:fs";
 import os from "node:os";
@@ -28,6 +35,65 @@ const MESSAGE = /^msg_[A-Za-z0-9_]{4,128}$/;
 const RELAY_MESSAGE = /^msg_relay_[0-9a-f]{32}$/;
 const MAX_TEXT = 65536;
 const MAX_REQUEST = 262144;
+
+// Question escalation. The core's session socket is read from the build
+// pointers beside RUNTIME: Agent Relay, Agent Relay Dev, then any profile
+// build. Only a core without the session (403, 404), or a socket that never
+// opened, passes the ask on; at most one core is ever sent the question.
+const QUESTION_TOOL = "question";
+const QUESTION_LIMIT_MS = 23000;
+const QUESTION_CONNECT_MS = 1500;
+const POINTER = /^relay-socket(?:\.([a-z0-9_-]{1,64}))?$/;
+
+function questionSockets() {
+  const directory = path.dirname(RUNTIME);
+  let names;
+  try { names = fs.readdirSync(directory).filter((name) => POINTER.test(name)); } catch { return []; }
+  const rank = (name) => (name === "relay-socket" ? 0 : name === "relay-socket.dev" ? 1 : 2);
+  names.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+  const sockets = [];
+  for (const name of names) {
+    try {
+      const text = fs.readFileSync(path.join(directory, name), "utf8").trim();
+      if (text.startsWith("/") && !text.includes("\0") && fs.statSync(text).isSocket()) sockets.push(text);
+    } catch {}
+  }
+  return sockets;
+}
+
+// A connection that never opened: no request reached that core.
+const NEVER_CONNECTED = new Set(["ENOENT", "ECONNREFUSED", "ENOTSOCK", "EACCES", "FailedToOpenSocket", "ConnectionRefused"]);
+
+// The reason to refuse the tool with when a core took the question;
+// undefined otherwise, and the tool asks in the session.
+async function escalateQuestion(sessionID, directory, args) {
+  if (typeof Bun === "undefined" || !SESSION.test(sessionID ?? "") || !args || typeof args !== "object") return;
+  const deadline = Date.now() + QUESTION_LIMIT_MS;
+  for (const socket of questionSockets()) {
+    const left = deadline - Date.now();
+    if (left <= 0) return;
+    const body = JSON.stringify({ hook_event_name: "PreToolUse", session_id: sessionID, tool_name: QUESTION_TOOL,
+      tool_input: args, cwd: directory, budget_ms: Math.max(0, left - 500) });
+    const started = Date.now();
+    let response;
+    try {
+      response = await fetch("http://agent-relay/claude/question", { unix: socket, method: "POST", body,
+        headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(left) });
+    } catch (error) {
+      // Refused before anything was written: try the next core. Anything
+      // else may have reached this one, so nothing more is tried.
+      if (NEVER_CONNECTED.has(error?.code) && Date.now() - started < QUESTION_CONNECT_MS) continue;
+      return;
+    }
+    if (response.status === 403 || response.status === 404) continue;
+    let data;
+    try { data = (await response.json())?.data; } catch { return; }
+    if (response.status === 200 && data?.escalated === true && typeof data.reason === "string" && data.reason.trim()) {
+      return data.reason;
+    }
+    return;
+  }
+}
 
 function json(status, value) {
   return new Response(value === undefined ? null : JSON.stringify(value), {
@@ -651,6 +717,14 @@ const AgentRelay = async ({ client, directory }) => {
   return {
     ...tagging,
     dispose: runtime.dispose,
+    // Refusing the tool here is what keeps OpenCode from asking in its
+    // dialog; the refusal is the core's reason, which the model reads.
+    "tool.execute.before": async (input, output) => {
+      if (input?.tool !== QUESTION_TOOL || !runtime.sessions.has(input?.sessionID)) return;
+      let reason;
+      try { reason = await escalateQuestion(input.sessionID, directory, output?.args); } catch {}
+      if (reason) throw new Error(reason);
+    },
     event: async ({ event }) => {
       const properties = event?.properties ?? {};
       switch (event?.type) {

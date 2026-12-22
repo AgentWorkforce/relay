@@ -1191,6 +1191,38 @@ mod tests {
         assert!(late.starts_with("Agent Relay did not answer POST /send within 5 seconds."));
     }
 
+    /// Codex's question hook with no core to reach prints `{}`, which Codex
+    /// takes as allow: the question shows in its dialog, never lost.
+    #[test]
+    fn the_codex_question_hook_lets_the_dialog_show_when_the_core_is_unreachable() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "fixtures/questions/codex-0.154-pre-tool-use-request-user-input.json"
+        ))
+        .unwrap();
+        let input = serde_json::to_vec(&fixture["input"]).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("no-core.sock");
+        let not_a_socket = temp.path().join("plain-file.sock");
+        std::fs::write(&not_a_socket, b"").unwrap();
+        for socket in [&missing, &not_a_socket] {
+            let (answer, receipt) = codex_hook_answer(
+                &input,
+                Some(socket),
+                &Build::Production,
+                SESSION_START_TIMEOUT,
+            );
+            assert_eq!(answer, json!({}), "{}", socket.display());
+            assert!(receipt.is_none());
+        }
+        let (answer, _) = codex_hook_answer(
+            b"not json",
+            Some(&missing),
+            &Build::Production,
+            SESSION_START_TIMEOUT,
+        );
+        assert_eq!(answer, json!({}));
+    }
+
     /// Failed writes/flushes must leave startup fallback available.
     #[test]
     fn codex_startup_ack_follows_successful_output_flush() {

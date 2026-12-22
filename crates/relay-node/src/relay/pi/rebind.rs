@@ -479,6 +479,34 @@ mod tests {
     }
 
     #[test]
+    fn a_reloaded_session_may_still_ask_but_a_rival_may_not() {
+        let accepts = |world: &World, config: &PiConfig, r: &Registration| {
+            crate::relay::pi::accepts_live(config, &world.table, current_uid(), r)
+        };
+        let world = world();
+        start(&world, &world.pi, 900, 5, OLD);
+        let r = registration(&world.pi, &world);
+        assert!(accepts(&world, &world.pi, &r));
+        // `/reload` before anything was delivered: no successor link yet,
+        // but the pin's holder let it go, so the new instance speaks for it.
+        release(&world, 900);
+        start(&world, &world.pi, 900, 5, NEW);
+        assert!(accepts(&world, &world.pi, &r));
+        // And after a resume in a new process.
+        exit(&world, 900);
+        start(&world, &world.pi, 901, 6, THIRD);
+        assert!(accepts(&world, &world.pi, &r));
+
+        // A second process claiming the session while the pin's holder
+        // still runs is refused.
+        let world = self::world();
+        start(&world, &world.omp, 900, 5, OLD);
+        let r = registration(&world.omp, &world);
+        start(&world, &world.omp, 902, 7, NEW);
+        assert!(!accepts(&world, &world.omp, &r));
+    }
+
+    #[test]
     fn after_a_restart_delivery_follows_the_new_process() {
         let world = world();
         start(&world, &world.pi, 900, 5, OLD);

@@ -5006,12 +5006,16 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
     public let piExtension: Bool?
     /// Question escalation, `off` or `on`; on unless turned off. On, a
     /// question a covered session asks its user (Claude Code, Codex, Devin,
-    /// Copilot: see `question_escalation_coverage`) is sent over Agent Relay to
-    /// `question_escalation_inbox` instead,
-    /// the session keeps working, and the reply (`answer <ref> <n|text>`) is
+    /// Copilot, OpenCode, Pi, Oh My Pi: see `question_escalation_coverage`) is
+    /// sent over Agent Relay to `question_escalation_inbox` instead, the
+    /// session keeps working, and the reply (`answer <ref> <n|text>`) is
     /// delivered to it; an unanswered question expires after 30 minutes. A
-    /// question that cannot be sent is asked in the session as usual. Absent
-    /// in older cores.
+    /// question that cannot be sent is asked in the session as usual. Two
+    /// OpenCode exceptions: an agent Agent Relay spawned waits for the
+    /// answer as its tool's result, and a question that cannot be sent, is
+    /// turned off or expires is answered with no answer so it goes on; in a
+    /// person's managed session the question also stays in OpenCode's
+    /// dialog and the first answer wins. Absent in older cores.
     public let questionEscalation: String?
     /// How far question escalation reaches each kind of session, by its
     /// kind (`claude-terminal`, `codex`, `cursor-cli`, ...): a state the
