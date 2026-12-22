@@ -3394,6 +3394,7 @@ mod tests {
             executable: executable.clone(),
             directory: PathBuf::from("/work/project"),
             project_id: "prj_exact".into(),
+            model_options: Default::default(),
             opencode_workspace_id: Some("wrk_exact".into()),
             credential_reference: String::new(),
         };
@@ -8176,6 +8177,7 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
             executable: cli,
             directory: world._temp.path().to_path_buf(),
             project_id: "test-project".into(),
+            model_options: Default::default(),
             opencode_workspace_id: None,
             credential_reference: String::new(),
         };

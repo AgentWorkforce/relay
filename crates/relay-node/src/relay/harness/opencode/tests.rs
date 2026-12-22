@@ -89,6 +89,7 @@ fn binding(pid: i32, start: u64, directory: &Path) -> Binding {
         executable: PathBuf::from("/opt/opencode/bin/opencode"),
         directory: directory.to_path_buf(),
         project_id: "prj_1".into(),
+        model_options: Default::default(),
         opencode_workspace_id: None,
         credential_reference: format!("probe:opencode:{}", "0".repeat(64)),
     }

@@ -45,6 +45,7 @@ fn managed_reply_needs_exact_process_tag_attestation_and_sealed_session() {
         executable,
         directory: home.path().to_path_buf(),
         project_id: "project-test".into(),
+        model_options: Default::default(),
         opencode_workspace_id: None,
         credential_reference: String::new(),
     };

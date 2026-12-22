@@ -58,6 +58,11 @@ pub struct Binding {
     pub executable: PathBuf,
     pub directory: PathBuf,
     pub project_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::relay::spawn::wire::ModelOptions::omitted"
+    )]
+    pub model_options: crate::relay::spawn::wire::ModelOptions,
     pub opencode_workspace_id: Option<String>,
     /// An opaque probe-owned marker. The Basic-auth password is never stored.
     pub credential_reference: String,
@@ -600,6 +605,9 @@ pub(crate) fn credential_reference(binding: &Binding, marker: &str) -> String {
 
 fn binding_valid(binding: &Binding, relay_workspace_id: &str) -> bool {
     binding.relay_workspace_id == relay_workspace_id
+        && binding
+            .model_options
+            .valid_for(crate::relay::harness::opencode::ID)
         && printable(relay_workspace_id, 256)
         && printable(&binding.owner_id, 256)
         && printable(&binding.session_id, 256)
@@ -679,7 +687,7 @@ impl Journal {
 
     fn request_hash(request: &Request<'_>) -> String {
         let binding = request.binding;
-        Self::digest(&[
+        let original = Self::digest(&[
             &binding.relay_workspace_id,
             &binding.owner_id,
             &binding.session_id,
@@ -694,7 +702,21 @@ impl Journal {
             &binding.credential_reference,
             request.message_id,
             request.text,
-        ])
+        ]);
+        // Retain pre-upgrade delivery receipts when the prompt is unchanged.
+        if binding.model_options.omitted() {
+            original
+        } else {
+            Self::digest(&[
+                &original,
+                binding.model_options.model.as_deref().unwrap_or(""),
+                binding
+                    .model_options
+                    .reasoning_effort
+                    .as_deref()
+                    .unwrap_or(""),
+            ])
+        }
     }
 
     fn path(&self, delivery_id: &str) -> PathBuf {
@@ -915,11 +937,19 @@ impl OpenCodeInjector {
             }
         };
         let user_message_id = Self::message_id(request);
-        let body = serde_json::to_vec(&json!({
+        let mut payload = json!({
             "messageID": user_message_id,
             "parts": [{"type": "text", "text": request.text}],
-        }))
-        .unwrap();
+        });
+        let options = &request.binding.model_options;
+        if let Some((provider, model)) = options.model.as_deref().and_then(|id| id.split_once('/'))
+        {
+            payload["model"] = json!({"providerID":provider,"modelID":model});
+        }
+        if let Some(variant) = &options.reasoning_effort {
+            payload["variant"] = json!(variant);
+        }
+        let body = serde_json::to_vec(&payload).unwrap();
         let prompt = format!("{base}/session/{}/prompt_async", request.binding.session_id);
         // All provider reads are complete. Recheck the core's current owner,
         // scope and opt-in at the last boundary before mutating this session.
@@ -1413,6 +1443,7 @@ mod tests {
             executable: std::env::current_exe().unwrap(),
             directory: PathBuf::from("/work/project"),
             project_id: "prj_exact".into(),
+            model_options: Default::default(),
             opencode_workspace_id: Some("wrk_exact".into()),
             credential_reference: String::new(),
         };
@@ -1452,6 +1483,21 @@ mod tests {
     }
 
     #[test]
+    fn old_bindings_keep_defaults_and_prompt_settings_are_part_of_replay_identity() {
+        let prior = serde_json::to_value(binding()).unwrap();
+        assert!(prior.get("model_options").is_none());
+        let mut binding: Binding = serde_json::from_value(prior).unwrap();
+        let cancel = AtomicBool::new(false);
+        let before = Journal::request_hash(&request(&binding, &cancel));
+        binding.model_options.reasoning_effort = Some("low".into());
+        assert_ne!(before, Journal::request_hash(&request(&binding, &cancel)));
+        binding.model_options.model = Some("missing-provider".into());
+        assert!(!OpenCodeInjector::valid_request(&request(
+            &binding, &cancel
+        )));
+    }
+
+    #[test]
     fn exact_prompt_and_parent_receipt_complete_once_without_leaking_basic_secret() {
         let temp = tempfile::tempdir().unwrap();
         let http = Arc::new(FakeHttp::default());
@@ -1459,7 +1505,11 @@ mod tests {
         http.push(200, br#"{}"#.to_vec());
         http.push(204, Vec::new());
         let cancelled = AtomicBool::new(false);
-        let binding = binding();
+        let mut binding = binding();
+        binding.model_options.model = Some("router/owner/model".into());
+        binding.model_options.reasoning_effort = Some("high".into());
+        let binding: Binding =
+            serde_json::from_value(serde_json::to_value(binding).unwrap()).unwrap();
         let request = request(&binding, &cancelled);
         let user_id = OpenCodeInjector::message_id(&request);
         http.push(
@@ -1492,6 +1542,12 @@ mod tests {
         assert_eq!(prompt.0, "POST");
         assert!(prompt.1.ends_with("/session/ses_exact/prompt_async"));
         assert!(!String::from_utf8_lossy(&prompt.3).contains("super-secret"));
+        let payload: Value = serde_json::from_slice(&prompt.3).unwrap();
+        assert_eq!(
+            payload["model"],
+            json!({"providerID":"router","modelID":"owner/model"})
+        );
+        assert_eq!(payload["variant"], "high");
         assert!(prompt.2.starts_with("Basic "));
     }
 
@@ -2007,6 +2063,7 @@ mod tests {
             executable: table.executable(process.pid).unwrap(),
             directory: std::env::current_dir().unwrap(),
             project_id: "prj_exact".into(),
+            model_options: Default::default(),
             opencode_workspace_id: None,
             credential_reference: String::new(),
         };

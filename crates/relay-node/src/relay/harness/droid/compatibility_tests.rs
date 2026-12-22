@@ -201,6 +201,7 @@ fn unverified_mcp_isolation_refuses_before_any_host_or_provider_side_effect() {
     let runtime = runtime(&adapter.config);
     assert!(!runtime.exists());
     let error = host::run(
+        &Default::default(),
         &binary,
         home.path(),
         &runtime,

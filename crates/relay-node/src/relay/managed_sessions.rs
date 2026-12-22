@@ -1205,6 +1205,7 @@ mod tests {
             executable: root.join("opencode"),
             directory: root.join("project"),
             project_id: "project_exact".into(),
+            model_options: Default::default(),
             opencode_workspace_id: Some("workspace_exact".into()),
             credential_reference: format!("probe:opencode:{}", "a".repeat(64)),
         })

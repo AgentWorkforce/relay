@@ -268,6 +268,7 @@ fn timeout_host_fixture() {
     let provider = std::env::var_os(TIMEOUT_PROVIDER).expect("fixture provider");
     let marker = std::env::var(MARKER).expect("fixture launch identity");
     let _ = host::run(
+        &Default::default(),
         Path::new(&provider),
         Path::new(&directory),
         Path::new(&runtime),
