@@ -15,21 +15,37 @@ use super::text::{self, Answer, Question};
 use super::*;
 use crate::relay::cloud_session::CloudError;
 use crate::relay::store::SessionKind;
+use std::sync::Arc;
 
 /// What filing one item did: its id, or why it was not filed (refused, not
 /// served, or an outcome not known).
+#[derive(Clone)]
 enum Filed {
     Item(String),
     Not(String),
 }
 
-fn filed(answer: Result<Value, CloudError>) -> Filed {
+fn filed(answer: &Result<Value, CloudError>) -> Filed {
     match answer {
-        Ok(answer) => match owner_inbox::request_id(&answer) {
+        Ok(answer) => match owner_inbox::request_id(answer) {
             Some(id) => Filed::Item(id),
             None => Filed::Not("the inbox answered without a request id".into()),
         },
         Err(error) => Filed::Not(error.to_string()),
+    }
+}
+
+/// Whether a filing that failed may still have filed its item: its answer
+/// was lost on the way back (unreachable, or the server failed after
+/// taking it), or came back as a success without a readable id; not
+/// refused.
+fn maybe_filed(answer: &Result<Value, CloudError>) -> bool {
+    match answer {
+        Ok(answer) => owner_inbox::request_id(answer).is_none(),
+        Err(error) => matches!(
+            error,
+            CloudError::Unreachable | CloudError::Status { status: 500.., .. }
+        ),
     }
 }
 
@@ -173,6 +189,90 @@ enum Delivered {
     Later,
 }
 
+/// Files `bodies` together and sends what each filing did to `sent` once
+/// they all answered. Unless the question is kept (`kept` answered), every
+/// item filed is cancelled: those filed before it was let go at once, the
+/// rest as their filing answers; an item whose answer was lost is filed
+/// again under its same key to learn its id, then cancelled too.
+async fn file_items(
+    cloud: Arc<dyn crate::relay::cloud_session::CloudAccess>,
+    path: String,
+    (agent_id, token): (String, Secret),
+    bodies: Vec<Value>,
+    mut sent: tokio::sync::oneshot::Sender<Vec<Filed>>,
+    mut kept: tokio::sync::oneshot::Receiver<()>,
+) {
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+    let total = bodies.len();
+    let mut filing: FuturesUnordered<_> = bodies
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(index, body)| {
+            let (cloud, path) = (cloud.clone(), path.clone());
+            async move { (index, cloud.request("POST", path, Some(body)).await) }
+        })
+        .collect();
+    let mut outcomes: Vec<Option<Filed>> = vec![None; total];
+    let mut lost: Vec<usize> = Vec::new();
+    let mut abandoned = false;
+    // Abandons, apart from the filings still answering: cancels `ids` at
+    // once, then refiles each lost one and cancels its item as its id comes
+    // back, so a slow refile never keeps a known item answerable.
+    let let_go = |ids: Vec<String>, refile: Vec<usize>| {
+        let (cloud, path, agent_id, token) =
+            (cloud.clone(), path.clone(), agent_id.clone(), token.clone());
+        let bodies: Vec<Value> = refile.iter().map(|&index| bodies[index].clone()).collect();
+        tokio::spawn(async move {
+            cancel(cloud.as_ref(), &path, (&agent_id, &token), &ids).await;
+            for body in bodies {
+                let answer = cloud.request("POST", path.clone(), Some(body)).await;
+                if let Filed::Item(id) = filed(&answer) {
+                    cancel(cloud.as_ref(), &path, (&agent_id, &token), &[id]).await;
+                }
+            }
+        })
+    };
+    loop {
+        tokio::select! {
+            next = filing.next() => {
+                let Some((index, answer)) = next else { break };
+                let outcome = filed(&answer);
+                if abandoned {
+                    let (ids, refile) = match &outcome {
+                        Filed::Item(id) => (vec![id.clone()], Vec::new()),
+                        Filed::Not(_) if maybe_filed(&answer) => (Vec::new(), vec![index]),
+                        Filed::Not(_) => (Vec::new(), Vec::new()),
+                    };
+                    let_go(ids, refile);
+                } else if maybe_filed(&answer) {
+                    lost.push(index);
+                }
+                outcomes[index] = Some(outcome);
+            }
+            // The caller stopped waiting (`FILE_LIMIT`): let go of what is
+            // filed already, without waiting for the rest.
+            () = sent.closed(), if !abandoned => {
+                abandoned = true;
+                let ids = filed_ids(&outcomes.iter().flatten().cloned().collect::<Vec<_>>());
+                let_go(ids, std::mem::take(&mut lost));
+            }
+        }
+    }
+    if abandoned {
+        return;
+    }
+    let outcomes: Vec<Filed> = outcomes.into_iter().flatten().collect();
+    let ids = filed_ids(&outcomes);
+    if sent.send(outcomes).is_err() {
+        let_go(ids, lost);
+        return;
+    }
+    if (&mut kept).await.is_err() {
+        let_go(ids, lost);
+    }
+}
+
 impl Core {
     /// Files `asked` as items in the owner's inbox: `None` when the inbox
     /// is not served here (or nobody is signed in) and the question goes as
@@ -190,6 +290,18 @@ impl Core {
         // Desktop identities.
         let account = self.plugins.cloud.account()?;
         if fell_back().contains_key(&(base_key.to_string(), registration.agent_id.clone())) {
+            return None;
+        }
+        let asker = format!("@{} on {}", registration.name, self.config.host_name);
+        let total = asked.questions.len();
+        // A question whose options, listed in words, cannot all be read in
+        // one inbox item goes as a direct message, which takes any length.
+        if !asked
+            .questions
+            .iter()
+            .enumerate()
+            .all(|(index, question)| owner_inbox::fits(question, index, total, &asker))
+        {
             return None;
         }
         let record = Record {
@@ -210,8 +322,17 @@ impl Core {
             items: Vec::new(),
             answered_in_session: false,
         };
+        let fell =
+            || fell_back().contains_key(&(base_key.to_string(), registration.agent_id.clone()));
         let (reference, key) = loop {
             match reserve(record.clone()) {
+                // An attempt this ask waited on marks its fall back before
+                // it lets its reservation go: one that fell back between
+                // this ask's last look and its reservation is followed.
+                Some(Reserved::Send { reference, .. }) if fell() => {
+                    release(&reference);
+                    return None;
+                }
                 Some(Reserved::Send { reference, key }) => break (reference, key),
                 Some(Reserved::Open { reference, inbox }) => {
                     return Some(Escalation::Sent { reference, inbox })
@@ -219,9 +340,7 @@ impl Core {
                 Some(Reserved::InFlight) => {
                     tokio::time::sleep(IN_FLIGHT_POLL).await;
                     // The attempt waited on fell back: so does this ask.
-                    if fell_back()
-                        .contains_key(&(base_key.to_string(), registration.agent_id.clone()))
-                    {
+                    if fell() {
                         return None;
                     }
                 }
@@ -257,9 +376,7 @@ impl Core {
             tool: tool(registration.target.kind, &asked.via).to_string(),
             place: place(asked.cwd),
         };
-        let asker = format!("@{} on {}", registration.name, self.config.host_name);
         let path = owner_inbox::route(&account.workspace_id);
-        let total = asked.questions.len();
         let bodies: Vec<Value> = asked
             .questions
             .iter()
@@ -279,44 +396,35 @@ impl Core {
                 body
             })
             .collect();
-        // Filed together, apart from this call: one past `FILE_LIMIT` is left
-        // to finish, and every item it filed is cancelled then.
+        // Filed together, apart from this call. The filing keeps what it
+        // filed until this call keeps the question (`keep`); when it does
+        // not (past `FILE_LIMIT`, or another item failed), every item filed
+        // is cancelled as soon as its filing answers, and one whose answer
+        // was lost is filed again under its same key, which gives back the
+        // item it may have made, to cancel that too.
         let (sent, outcome) = tokio::sync::oneshot::channel::<Vec<Filed>>();
+        let (keep, kept) = tokio::sync::oneshot::channel::<()>();
         {
             let cloud = self.plugins.cloud.clone();
             let (path, agent_id, token) =
                 (path.clone(), registration.agent_id.clone(), token.clone());
-            tokio::spawn(async move {
-                let answers = futures_util::future::join_all(
-                    bodies
-                        .into_iter()
-                        .map(|body| cloud.request("POST", path.clone(), Some(body))),
-                )
-                .await;
-                let outcomes: Vec<Filed> = answers.into_iter().map(filed).collect();
-                if let Err(outcomes) = sent.send(outcomes) {
-                    let ids = filed_ids(&outcomes);
-                    cancel(cloud.as_ref(), &path, (&agent_id, &token), &ids).await;
-                }
-            });
+            tokio::spawn(file_items(
+                cloud,
+                path,
+                (agent_id, token),
+                bodies,
+                sent,
+                kept,
+            ));
         }
         let mut outcome = outcome;
         let outcomes = match tokio::time::timeout(FILE_LIMIT, &mut outcome).await {
             Ok(Ok(outcomes)) => outcomes,
             _ => {
-                // Closed first: what the filing sends from now on is refused
-                // and cancelled there; what it sent just before is read here
-                // and cancelled too.
+                // Dropping `keep` and closing `outcome` tells the filing to
+                // cancel what it filed and what it still files.
                 outcome.close();
-                if let Ok(late) = outcome.try_recv() {
-                    let ids = filed_ids(&late);
-                    let cloud = self.plugins.cloud.clone();
-                    let (path, agent_id, token) =
-                        (path.clone(), registration.agent_id.clone(), token.clone());
-                    tokio::spawn(async move {
-                        cancel(cloud.as_ref(), &path, (&agent_id, &token), &ids).await;
-                    });
-                }
+                drop(keep);
                 fall_back(&reference, base_key, &registration.agent_id);
                 crate::relay::diagnostics::write(format_args!(
                     "question from @{} not filed in the owner's inbox within {FILE_LIMIT:?}; \
@@ -335,11 +443,8 @@ sent as a direct message",
                     Filed::Item(_) => None,
                 })
                 .unwrap_or_default();
-            let cloud = self.plugins.cloud.clone();
-            let (agent_id, token) = (registration.agent_id.clone(), token.clone());
-            tokio::spawn(async move {
-                cancel(cloud.as_ref(), &path, (&agent_id, &token), &items).await;
-            });
+            // `keep` dropped: the filing cancels every item it filed.
+            drop(keep);
             fall_back(&reference, base_key, &registration.agent_id);
             crate::relay::diagnostics::write(format_args!(
                 "question from @{} not filed in the owner's inbox ({why}); sent as a direct \
@@ -351,6 +456,7 @@ message",
         if let Some(record) = records().get_mut(&reference) {
             record.items = items;
         }
+        let _ = keep.send(());
         opened(&reference);
         crate::relay::diagnostics::write(format_args!(
             "question {reference} from @{} filed in the owner's inbox",
@@ -463,6 +569,9 @@ message",
                 crate::relay::diagnostics::write(format_args!(
                     "question {reference} closed in the owner's inbox: {why}"
                 ));
+                // The session (and a spawned Codex's request) is told first:
+                // cancelling what is still open is best effort and may be slow.
+                self.close_inbox_question(reference).await;
                 let open: Vec<String> = items
                     .iter()
                     .zip(&answers)
@@ -471,7 +580,6 @@ message",
                     .collect();
                 self.cancel_items(registration, token, workspace, &open)
                     .await;
-                self.close_inbox_question(reference).await;
                 return;
             }
             if answers.iter().all(Option::is_some) {
@@ -637,10 +745,10 @@ mod tests {
     #[test]
     fn only_an_answer_with_a_request_id_is_a_filed_item() {
         assert!(matches!(
-            filed(Ok(json!({"data": {"request_id": "huq_12345678"}}))),
+            filed(&Ok(json!({"data": {"request_id": "huq_12345678"}}))),
             Filed::Item(id) if id == "huq_12345678"
         ));
-        assert!(matches!(filed(Ok(json!({}))), Filed::Not(_)));
+        assert!(matches!(filed(&Ok(json!({}))), Filed::Not(_)));
         for error in [
             CloudError::SignedOut,
             CloudError::Rejected,
@@ -651,8 +759,22 @@ mod tests {
                 code: None,
             },
         ] {
-            assert!(matches!(filed(Err(error)), Filed::Not(_)));
+            let lost = matches!(error, CloudError::Unreachable);
+            let answer = Err(error);
+            assert!(matches!(filed(&answer), Filed::Not(_)));
+            assert_eq!(maybe_filed(&answer), lost);
         }
+        let failed = Err(CloudError::Status {
+            status: 502,
+            message: None,
+            code: None,
+        });
+        assert!(maybe_filed(&failed));
+        // A success without a readable id may have filed its item too.
+        assert!(maybe_filed(&Ok(json!({"data": {"status": "pending"}}))));
+        assert!(!maybe_filed(&Ok(
+            json!({"data": {"request_id": "huq_12345678"}})
+        )));
     }
 
     #[test]

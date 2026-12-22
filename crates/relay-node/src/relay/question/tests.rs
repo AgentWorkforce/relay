@@ -2547,8 +2547,18 @@ async fn an_antigravity_question_goes_to_the_inbox() {
 /// A Cloud that serves the owner inbox's question routes: it keeps what was
 /// filed and cancelled, and answers each item's read with the next status
 /// it was given (the last one from then on).
+#[derive(Default)]
 struct InboxCloud {
     calls: Mutex<Vec<(String, String, Option<Value>)>>,
+    /// Items filed, by idempotency key: filing a key again gives its item.
+    keys: Mutex<HashMap<String, String>>,
+    /// How many filings file their item but lose the answer on the way.
+    lose: std::sync::atomic::AtomicUsize,
+    /// The filing of the item whose key ends with this answers after the
+    /// delay.
+    slow: Option<(String, Duration)>,
+    /// How long a cancel takes.
+    cancel_delay: Duration,
     reads: Mutex<std::collections::VecDeque<Value>>,
     /// Filing is refused with this, after `file_delay`.
     file_error: Option<crate::relay::cloud_session::CloudError>,
@@ -2561,11 +2571,8 @@ struct InboxCloud {
 impl InboxCloud {
     fn new(reads: impl IntoIterator<Item = Value>) -> Arc<InboxCloud> {
         Arc::new(InboxCloud {
-            calls: Mutex::default(),
             reads: Mutex::new(reads.into_iter().collect()),
-            file_error: None,
-            file_delay: Duration::ZERO,
-            relaycast: String::new(),
+            ..InboxCloud::default()
         })
     }
     fn refusing(
@@ -2574,11 +2581,10 @@ impl InboxCloud {
         delay: Duration,
     ) -> Arc<InboxCloud> {
         Arc::new(InboxCloud {
-            calls: Mutex::default(),
-            reads: Mutex::default(),
             file_error: error,
             file_delay: delay,
             relaycast: relaycast.into(),
+            ..InboxCloud::default()
         })
     }
     /// The bodies of calls of `kind`: `file` (with a question), `read`
@@ -2654,11 +2660,47 @@ impl crate::relay::cloud_session::CloudAccess for InboxCloud {
                 }
             });
         }
+        if kind_of(&body) == "file" {
+            let key = body["idempotency_key"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let id = {
+                let mut keys = self.keys.lock().unwrap();
+                let next = format!("huq_item{:04}", keys.len() + 1);
+                keys.entry(key.clone()).or_insert(next).clone()
+            };
+            let answer = json!({"data": {"request_id": id, "status": "pending"}});
+            let lost = self
+                .lose
+                .fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                )
+                .is_ok();
+            let delay = self
+                .slow
+                .as_ref()
+                .filter(|(suffix, _)| key.ends_with(suffix.as_str()))
+                .map(|(_, delay)| *delay)
+                .unwrap_or_default();
+            return Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                if lost {
+                    return Err(crate::relay::cloud_session::CloudError::Unreachable);
+                }
+                Ok(answer)
+            });
+        }
+        if kind_of(&body) == "cancel" && !self.cancel_delay.is_zero() {
+            let delay = self.cancel_delay;
+            return Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok(json!({"status": "cancelled"}))
+            });
+        }
         let answer = match kind_of(&body) {
-            "file" => {
-                let filed = self.calls("file").len();
-                json!({"data": {"request_id": format!("huq_item{filed:04}"), "status": "pending"}})
-            }
             "read" => {
                 let mut reads = self.reads.lock().unwrap();
                 if reads.len() > 1 {
@@ -3719,7 +3761,9 @@ async fn an_opencode_answer_waits_for_the_organizations_hold() {
 async fn slow_opencode_sessions_are_read_at_the_same_time() {
     let (base, hits) = relaycast(false);
     let server = OpenCodeServer::new();
-    *server.slow.lock().unwrap() = Duration::from_millis(600);
+    // Each read takes 1.5 s: read one after the other they take three, so
+    // a loaded machine's slack never passes for reading at the same time.
+    *server.slow.lock().unwrap() = Duration::from_millis(1500);
     let first = registration(
         "asker-oc-slow-1",
         Target::new(SessionKind::OpenCode, "ses_oc_slow_1"),
@@ -3746,7 +3790,7 @@ async fn slow_opencode_sessions_are_read_at_the_same_time() {
     let started = Instant::now();
     core.poll_opencode_questions().await;
     assert!(
-        started.elapsed() < Duration::from_millis(1100),
+        started.elapsed() < Duration::from_millis(2900),
         "{:?}",
         started.elapsed()
     );
@@ -4003,4 +4047,266 @@ async fn a_held_or_unreachable_opencode_inbox_answer_waits_and_is_kept() {
     assert!(replies
         .iter()
         .all(|reply| *reply == ("que_oc_held".to_string(), json!([["pnpm"]]))));
+}
+
+/// An older registration kept no workspace key: on the connected
+/// workspace's origin the owner is still looked up with that workspace's
+/// key (as `key_for` reads such a registration), so a question the inbox
+/// refused still reaches the owner as a direct message.
+#[tokio::test]
+async fn an_older_registration_looks_the_owner_up_with_the_workspace_key() {
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(ACCEPT));
+    let (base, hits) = relaycast_with(mode, &[("owner", "agent-owner")]);
+    let mut asker = registration(
+        "asker-older",
+        Target::new(SessionKind::ClaudeTerminal, "sess-older"),
+        &base,
+    );
+    asker.workspace_key = None;
+    let cloud = InboxCloud::refusing(
+        &base,
+        Some(crate::relay::cloud_session::CloudError::Rejected),
+        Duration::ZERO,
+    );
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let escalation = core.escalate_question(&asker, asked(&input())).await;
+    assert!(
+        matches!(&escalation, Escalation::Sent { inbox, .. } if inbox == "owner"),
+        "{escalation:?}"
+    );
+    let lookups: Vec<String> = hits
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|hit| hit.starts_with("GET /v1/agents/owner"))
+        .cloned()
+        .collect();
+    assert_eq!(lookups.len(), 1, "{lookups:?}");
+    assert!(
+        lookups[0].ends_with("auth=Bearer rk_live_test"),
+        "{lookups:?}"
+    );
+}
+
+/// A node-scoped workspace key never goes to Relaycast: the owner is
+/// looked up through Control, which brokers that read.
+#[tokio::test]
+async fn a_node_scoped_workspace_looks_the_owner_up_through_control() {
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(ACCEPT));
+    let (base, hits) = relaycast_with(mode, &[("owner", "agent-owner")]);
+    let mut asker = registration(
+        "asker-node",
+        Target::new(SessionKind::ClaudeTerminal, "sess-node"),
+        &base,
+    );
+    asker.workspace_key = Some(Secret::new("sh_wk_fixture0123456789"));
+    let cloud = InboxCloud::refusing(
+        &base,
+        Some(crate::relay::cloud_session::CloudError::Rejected),
+        Duration::ZERO,
+    );
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    {
+        let mut workspace = core.workspace.lock().unwrap();
+        let workspace = workspace.as_mut().unwrap();
+        workspace.key = Secret::new("sh_wk_fixture0123456789");
+        workspace.control_url = Some(base.clone());
+    }
+    let _ = core.escalate_question(&asker, asked(&input())).await;
+    let hits = hits.lock().unwrap().clone();
+    let brokered = hits
+        .iter()
+        .filter(|hit| hit.starts_with("GET /relay-node/v1/agents/owner"))
+        .count();
+    assert_eq!(brokered, 1, "{hits:?}");
+    assert!(
+        hits.iter()
+            .all(|hit| !hit.starts_with("GET /v1/agents/owner")),
+        "{hits:?}"
+    );
+}
+
+/// Two questions, filed as two items.
+fn two_questions() -> Value {
+    json!({"questions": [
+        {"question": "Ship it?", "header": "Ship", "options": [
+            {"label": "Yes", "description": ""}, {"label": "No", "description": ""}],
+         "multiSelect": false},
+        {"question": "Which port?", "header": "Port", "options": [
+            {"label": "8080", "description": ""}, {"label": "9090", "description": ""}],
+         "multiSelect": false}]})
+}
+
+fn asked_two(input: &Value) -> Asked<'_> {
+    Asked {
+        questions: text::claude_questions(input),
+        input,
+        cwd: "",
+        via: Via::Session,
+    }
+}
+
+fn cancelled_ids(cloud: &InboxCloud) -> std::collections::BTreeSet<String> {
+    cloud
+        .calls("cancel")
+        .iter()
+        .filter_map(|body| body["request_id"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// An item the inbox filed but whose answer was lost on the way back is not
+/// left open where nobody reads it: filed again under its same key, it
+/// gives its id back, and is cancelled with the others when the question
+/// goes as a direct message.
+#[tokio::test]
+async fn a_filed_item_whose_answer_was_lost_is_found_and_cancelled() {
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(ACCEPT));
+    let (base, hits) = relaycast_with(mode, &[("owner", "agent-owner")]);
+    let asker = registration(
+        "asker-lost-answer",
+        Target::new(SessionKind::ClaudeTerminal, "sess-lost-answer"),
+        &base,
+    );
+    let cloud = Arc::new(InboxCloud {
+        relaycast: base.clone(),
+        lose: 1.into(),
+        ..InboxCloud::default()
+    });
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let input = two_questions();
+    let escalation = core.escalate_question(&asker, asked_two(&input)).await;
+    assert!(
+        matches!(&escalation, Escalation::Sent { inbox, .. } if inbox == "owner"),
+        "{escalation:?}"
+    );
+    assert!(hits
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|hit| hit.starts_with("POST /v1/dm")));
+    until("both items cancelled", || cancelled_ids(&cloud).len() == 2).await;
+    assert_eq!(
+        cancelled_ids(&cloud),
+        ["huq_item0001", "huq_item0002"]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    );
+}
+
+/// When filing takes too long, the items already filed are cancelled at
+/// once, not after the slowest filing answers.
+#[tokio::test]
+async fn items_filed_before_a_slow_one_are_cancelled_without_waiting_for_it() {
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(ACCEPT));
+    let (base, _hits) = relaycast_with(mode, &[("owner", "agent-owner")]);
+    let asker = registration(
+        "asker-slow-item",
+        Target::new(SessionKind::ClaudeTerminal, "sess-slow-item"),
+        &base,
+    );
+    let cloud = Arc::new(InboxCloud {
+        relaycast: base.clone(),
+        slow: Some(("-1".into(), Duration::from_secs(4))),
+        ..InboxCloud::default()
+    });
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let input = two_questions();
+    let escalation = core.escalate_question(&asker, asked_two(&input)).await;
+    assert!(
+        matches!(&escalation, Escalation::Sent { inbox, .. } if inbox == "owner"),
+        "{escalation:?}"
+    );
+    // Well before the slow filing answers.
+    until("the fast item cancelled", || {
+        !cancelled_ids(&cloud).is_empty()
+    })
+    .await;
+    assert_eq!(cancelled_ids(&cloud).len(), 1);
+}
+
+/// An item closed in the inbox tells the session at once; cancelling the
+/// other items still open is best effort and does not hold it up.
+#[tokio::test]
+async fn a_closed_item_tells_the_session_before_the_rest_are_cancelled() {
+    let (base, _hits) = relaycast(false);
+    let asker = spawned_with_process(
+        "asker-close-first",
+        Target::new(SessionKind::ClaudeTerminal, "sess-close-first"),
+        &base,
+    );
+    let cloud = Arc::new(InboxCloud {
+        reads: Mutex::new([json!({"status": "expired"})].into_iter().collect()),
+        cancel_delay: Duration::from_secs(4),
+        ..InboxCloud::default()
+    });
+    let injector = Scripted::new([]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            spawner: Arc::new(Running),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    let input = two_questions();
+    let Escalation::Sent { reference, .. } =
+        core.escalate_question(&asker, asked_two(&input)).await
+    else {
+        panic!("filed");
+    };
+    until("the session told", || !injector.typed().is_empty()).await;
+    assert_eq!(injector.typed(), vec![text::expired_line(&reference)]);
+}
+
+/// When a lost item is refiled to learn its id, the items already known are
+/// cancelled first: a slow refile never leaves them answerable beside the
+/// direct message.
+#[tokio::test]
+async fn known_items_are_cancelled_before_a_lost_one_is_refiled() {
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(ACCEPT));
+    let (base, _hits) = relaycast_with(mode, &[("owner", "agent-owner")]);
+    let asker = registration(
+        "asker-lost-slow",
+        Target::new(SessionKind::ClaudeTerminal, "sess-lost-slow"),
+        &base,
+    );
+    // The first item's filing is slow and its answer lost; so is its refile.
+    let cloud = Arc::new(InboxCloud {
+        relaycast: base.clone(),
+        lose: 1.into(),
+        slow: Some(("-0".into(), Duration::from_millis(250))),
+        ..InboxCloud::default()
+    });
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let input = two_questions();
+    let escalation = core.escalate_question(&asker, asked_two(&input)).await;
+    assert!(
+        matches!(&escalation, Escalation::Sent { inbox, .. } if inbox == "owner"),
+        "{escalation:?}"
+    );
+    until("the known item cancelled", || {
+        !cancelled_ids(&cloud).is_empty()
+    })
+    .await;
+    assert_eq!(
+        cancelled_ids(&cloud),
+        ["huq_item0002".to_string()].into_iter().collect(),
+        "the known item goes first, while the lost one is still refiling"
+    );
+    until("the refiled item cancelled too", || {
+        cancelled_ids(&cloud).len() == 2
+    })
+    .await;
 }
