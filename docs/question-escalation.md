@@ -25,8 +25,12 @@ as `question_escalation_coverage`.
    - `source`: the harness, session, tool, and repository (branch), shown
      beside the question;
    - it expires after 29 minutes, a minute before the question's own
-     30-minute expiry, so an answer the inbox took is always read before the
-     question closes.
+     30-minute expiry, so that an answer the inbox took is read before the
+     question closes. Reads that keep failing back off (up to 48 seconds
+     apart), but not in the question's last two minutes, when the item is
+     read every 3 seconds; a read can still take up to 30 seconds, so an
+     answer given in its last seconds while the inbox is slow can miss the
+     question.
 
    Options too few (one) or too many (more than 10) to go as choices are
    listed in the question's text, numbered, and answered by number. Every
@@ -34,7 +38,21 @@ as `question_escalation_coverage`.
    are cut first, and descriptions share what room is left. A question whose
    labels cannot all fit in one item goes as a direct message.
 
-   The answer is read by polling the item every 3 seconds. When every item
+   The answer is read by polling the item every 3 seconds. Every call for a
+   question's items goes out as the account it was filed under: when
+   another account signs in, nothing more is sent for them and the question
+   closes as at its expiry. The items of open questions are kept on disk
+   (`owner-inbox-open-items.json`, owner-only, in the app's data directory),
+   and a core that restarts cancels those it no longer has a question for,
+   since nothing would read their answer. While the core runs, it looks at
+   that file every minute: items whose cancel did not go through, and items
+   left under an account since signed out, are cancelled once they can be
+   (that account signed in again), until they expire. A cancel counts as
+   done when the inbox cancels the item or answers that it is gone or
+   already closed. One case is not covered: an agent that a relaygate
+   launch gate registered with a one-time launch credential keeps that
+   credential only in memory, so after a restart nothing can prove it, and
+   its items are left to expire in the inbox (within 30 minutes). When every item
    is answered, the chosen labels (or the owner's words, where the question
    takes them) are typed into the session, or returned as the spawned Codex
    request's result. An item that expires or is cancelled in the inbox closes

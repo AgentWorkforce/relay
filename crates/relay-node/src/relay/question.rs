@@ -717,6 +717,13 @@ fn close_answered_in_session(target: &Target, pending: Option<&[String]>) {
 }
 
 #[cfg(test)]
+fn set_state(reference: &str, state: State) {
+    if let Some(record) = records().get_mut(reference) {
+        record.state = state;
+    }
+}
+
+#[cfg(test)]
 fn expire_now(reference: &str) {
     if let Some(record) = records().get_mut(reference) {
         record.expires = Instant::now();
