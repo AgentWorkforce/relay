@@ -14,6 +14,10 @@ use serde_json::{Map, Value};
 
 use QuestionCoverageState::{Covered, NotApplicable, NotCovered, Partial};
 
+/// A terminal OpenCode's plugin and the Pi and omp extensions reach the core
+/// over its Unix socket, which Windows does not have.
+const TERMINAL_EXTENSION: QuestionCoverageState = if cfg!(windows) { NotCovered } else { Covered };
+
 /// Every kind of session, in the order the table lists them.
 pub const KINDS: [SessionKind; 17] = [
     SessionKind::ClaudeTerminal,
@@ -94,14 +98,17 @@ in a live session, and the desktop app may not run tool hooks.",
         ),
         SessionKind::OpenCode => row(
             "OpenCode",
-            NotCovered,
-            "Not yet: Agent Relay does not read the question events of the OpenCode server it \
-runs.",
+            Covered,
+            "OpenCode's question tool, on a server Agent Relay runs: read from the server, sent \
+to the inbox, and the inbox's answer is the tool's result. An agent Agent Relay spawned waits \
+for it, and gets no answer and goes on when it cannot be sent, is turned off or expires; in a \
+person's session the question also stays in OpenCode's dialog and the first answer wins.",
         ),
         SessionKind::OpenCodeOpen => row(
             "OpenCode",
-            NotCovered,
-            "Not yet: Agent Relay's OpenCode plugin does not hand questions over.",
+            TERMINAL_EXTENSION,
+            "OpenCode's question tool, in an OpenCode run in a terminal, through Agent Relay's \
+OpenCode plugin (opencode_plugin), before OpenCode shows its dialog. Not on Windows.",
         ),
         SessionKind::Grok | SessionKind::GrokOpen => row(
             "Grok",
@@ -129,13 +136,17 @@ as usual.",
         ),
         SessionKind::Pi => row(
             "Pi",
-            NotCovered,
-            "Not yet. Pi has no built-in ask tool; a question tool comes from an extension.",
+            TERMINAL_EXTENSION,
+            "Pi has no ask tool of its own: through Agent Relay's Pi extension (pi_extension), \
+the ask_user_question of @juicesharp/rpiv-ask-user-question, the ask_user of pi-ask-user and \
+the question tool of Pi's own example, or the extension's own ask_user_question where none is \
+loaded. Not on Windows.",
         ),
         SessionKind::Omp => row(
             "Oh My Pi",
-            NotCovered,
-            "Not yet: Agent Relay's extension does not hand omp's ask tool over.",
+            TERMINAL_EXTENSION,
+            "omp's ask tool, and the Pi question tools above when omp loads them, through Agent \
+Relay's Oh My Pi extension (pi_extension). Not on Windows.",
         ),
         SessionKind::MuseOpen => row(
             "Muse",
@@ -244,6 +255,13 @@ mod tests {
             assert_eq!(place(*kind), i, "{kind:?}");
             let row = row(*kind);
             assert!(!row.label.is_empty() && !row.reason.is_empty());
+            // Text a person reads: no stray continuation or line break.
+            for text in [row.label, row.reason] {
+                assert!(
+                    !text.contains('\\') && !text.contains('\n') && !text.contains("  "),
+                    "{kind:?}: {text}"
+                );
+            }
         }
         let value = value();
         let map = value.as_object().unwrap();
@@ -261,6 +279,14 @@ mod tests {
         let value = value();
         let state = |kind: SessionKind| value[kind.as_str()]["state"].clone();
         assert_eq!(state(SessionKind::ClaudeTerminal), "covered");
+        for kind in [
+            SessionKind::OpenCode,
+            SessionKind::OpenCodeOpen,
+            SessionKind::Pi,
+            SessionKind::Omp,
+        ] {
+            assert_eq!(state(kind), "covered", "{kind:?}");
+        }
         assert_eq!(state(SessionKind::Codex), "partial");
         assert_eq!(state(SessionKind::ClaudeCloud), "not_covered");
         for kind in [
@@ -282,7 +308,10 @@ mod tests {
     #[test]
     fn the_status_text_is_written_from_the_table() {
         let text = status_text();
-        assert!(text.starts_with("Available for Claude Code."), "{text}");
+        assert!(
+            text.starts_with("Available for Claude Code, OpenCode, Pi, Oh My Pi."),
+            "{text}"
+        );
         assert!(
             text.contains("Partly available for Codex, Copilot, Grok, Devin, Antigravity."),
             "{text}"

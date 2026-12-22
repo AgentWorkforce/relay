@@ -128,6 +128,7 @@ fn tool(kind: SessionKind, via: &Via) -> &'static str {
         (SessionKind::Copilot, _) => "ask_user",
         (SessionKind::Grok | SessionKind::GrokOpen, _) => "ask_user_question",
         (SessionKind::Devin, _) => "ask_user_question",
+        (SessionKind::OpenCode | SessionKind::OpenCodeOpen, _) => "question",
         (SessionKind::Antigravity, _) => crate::relay::antigravity::QUESTION_TOOL,
         _ => "",
     }
@@ -314,6 +315,7 @@ impl Core {
             sending: false,
             notified: false,
             items: Vec::new(),
+            answered_in_session: false,
         };
         let fell =
             || fell_back().contains_key(&(base_key.to_string(), registration.agent_id.clone()));
@@ -526,8 +528,9 @@ message",
             let token = &token;
             match state_of(reference) {
                 Some(State::Open) => {}
-                // Closed here (expired): the owner no longer needs to answer.
-                Some(State::Expired) => {
+                // Closed here (expired, or answered in the session's own
+                // dialog): the owner no longer needs to answer.
+                Some(State::Expired | State::Answered) => {
                     self.cancel_items(registration, token, workspace, &items)
                         .await;
                     return;
@@ -673,6 +676,56 @@ message",
                 match drive::answer_question(&registration.target.id, &request, value) {
                     ReplyResult::Answered => settle(reference),
                     _ => closed(reference),
+                }
+                Delivered::Done
+            }
+            // A spawned OpenCode: the answer is the reply to its question,
+            // once; an expired one is answered with no answer by its poll.
+            Via::OpenCode { request } => {
+                use crate::relay::opencode_existing::ReplyOutcome;
+                // The organization's hold holds the owner's answer as it
+                // holds one delivered to any session: kept for later.
+                let id = format!("question-answer-{reference}");
+                let delivery = Delivery {
+                    id: id.clone(),
+                    message_id: id,
+                    reason: Some("dm".into()),
+                    ..Delivery::default()
+                };
+                if self.organization_now_holds(&registration, &delivery) {
+                    if reopen(reference) {
+                        self.expire_question(reference).await;
+                        return Delivered::Done;
+                    }
+                    return Delivered::Later;
+                }
+                let values: Value = answers.iter().map(|answer| json!(answer.values)).collect();
+                let injector = self.plugins.injector.clone();
+                let held = registration.clone();
+                let epoch = self.claude_delivery.hold_epoch();
+                let replied = tokio::task::spawn_blocking(move || {
+                    injector.opencode_reply(&held, &request, &values, &|| epoch.unchanged())
+                })
+                .await
+                .unwrap_or(ReplyOutcome::Unknown);
+                match replied {
+                    // Taken, or it may have landed: never sent again.
+                    ReplyOutcome::Taken | ReplyOutcome::Unknown => settle(reference),
+                    // Answered in OpenCode's own dialog first.
+                    ReplyOutcome::NoLongerPending => close_in_session(reference),
+                    ReplyOutcome::Refused => closed(reference),
+                    // Nothing was sent (the server was out of reach, or the
+                    // delivery policy changed while the reply was checked),
+                    // so the owner's answer is kept and tried again at the
+                    // next look, until the question's expiry answers it with
+                    // no answer.
+                    ReplyOutcome::Unavailable | ReplyOutcome::Held => {
+                        if reopen(reference) {
+                            self.expire_question(reference).await;
+                            return Delivered::Done;
+                        }
+                        return Delivered::Later;
+                    }
                 }
                 Delivered::Done
             }

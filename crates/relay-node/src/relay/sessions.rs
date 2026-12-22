@@ -397,6 +397,14 @@ pub trait SessionDirectory: Send + Sync + 'static {
         None
     }
 
+    /// The OpenCode session `session_id`, when `pid` is itself an OpenCode
+    /// process of this user's running Agent Relay's plugin (not a process
+    /// under one) whose plugin record holds that session: the plugin asking
+    /// for a session of its own process. May block.
+    fn opencode_plugin_caller(&self, _pid: i32, _session_id: &str) -> Option<DiscoveredSession> {
+        None
+    }
+
     /// Whether this Cursor hook's process ancestry proves the exact
     /// conversation supplied by its payload. Editor hooks need not have
     /// the conversation environment variable that ordinary tools carry.
@@ -478,6 +486,16 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// for `grok-open`, its live binding's `existing:grok:` reference.
     fn route_binding(&self, _target: &Target) -> Option<String> {
         None
+    }
+
+    /// Whether `registration` may speak for its session's live binding: it
+    /// is pinned to that binding exactly, or, for a Pi-style extension that
+    /// writes a new instance on each `/reload` or resume, the binding follows
+    /// its pin's successor chain as delivery does (a pin whose holder still
+    /// runs keeps its claim). `false` when there is no live binding.
+    fn route_accepts(&self, registration: &crate::relay::store::Registration) -> bool {
+        self.route_binding(&registration.target)
+            .is_some_and(|live| registration.route_binding.as_deref() == Some(live.as_str()))
     }
 
     /// The live probe-owned authority for a managed target. Registration
