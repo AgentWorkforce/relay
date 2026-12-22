@@ -1743,7 +1743,7 @@ read only; it is absent until a list has been read.
 ### Delegate approvals
 
 An owner can name, in Agent Relay Cloud, agents that relay their approval
-for named actions: delegates (design: `docs/design/owner-trusted-delegates.md`).
+for named actions: delegates.
 A delegate's message carries a structured `owner_approval`, which Relaycast
 stores with the message and never hands the recipient; the delivery says
 only `has_owner_approval: true` (on the message or the delivery, in a queue
