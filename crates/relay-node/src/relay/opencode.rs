@@ -711,6 +711,7 @@ pub fn binding(
         executable: process.executable.clone(),
         directory: session.directory.clone(),
         project_id: String::new(),
+        model_options: Default::default(),
         opencode_workspace_id: None,
         credential_reference: String::new(),
     };

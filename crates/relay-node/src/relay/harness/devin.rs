@@ -12,6 +12,7 @@ pub mod host {
     use std::path::Path;
 
     pub fn run(
+        _options: &crate::relay::spawn::wire::ModelOptions,
         _executable: &Path,
         _directory: &Path,
         _runtime: &Path,
@@ -403,6 +404,7 @@ impl DevinAdapter {
             "--launch-id".into(),
             launch.session_id.clone(),
         ];
+        arguments.extend(launch.model_options.flags("--reasoning-effort"));
         if launch.full_access {
             arguments.push("--full-access".into());
         }

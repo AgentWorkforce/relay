@@ -65,6 +65,10 @@ pub enum RelayCommands {
     #[command(hide = true)]
     DevinSpawnHost {
         #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        reasoning_effort: Option<String>,
+        #[arg(long)]
         executable: PathBuf,
         #[arg(long)]
         directory: PathBuf,
@@ -95,6 +99,10 @@ pub enum RelayCommands {
     /// Private Factory Droid runtime host.
     #[command(hide = true)]
     DroidSpawnHost {
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        reasoning_effort: Option<String>,
         #[arg(long)]
         executable: PathBuf,
         #[arg(long)]
@@ -834,6 +842,8 @@ pub fn run(command: RelayCommands) -> Result<()> {
             Ok(())
         }
         RelayCommands::DevinSpawnHost {
+            model,
+            reasoning_effort,
             executable,
             directory,
             runtime,
@@ -846,6 +856,10 @@ pub fn run(command: RelayCommands) -> Result<()> {
             // legacy `spawned-dev` runtime folder), else Agent Relay.
             let development = dev || (profile.is_none() && runtime.ends_with("spawned-dev"));
             relay::harness::devin::host::run(
+                &relay::spawn::wire::ModelOptions {
+                    model,
+                    reasoning_effort,
+                },
                 &executable,
                 &directory,
                 &runtime,
@@ -858,6 +872,8 @@ pub fn run(command: RelayCommands) -> Result<()> {
             relay::harness::devin::mcp::run(&build(dev, profile)?)
         }
         RelayCommands::DroidSpawnHost {
+            model,
+            reasoning_effort,
             executable,
             directory,
             runtime,
@@ -867,6 +883,10 @@ pub fn run(command: RelayCommands) -> Result<()> {
         } => {
             let development = dev || (profile.is_none() && runtime.ends_with("spawned-dev"));
             relay::harness::droid::host::run(
+                &relay::spawn::wire::ModelOptions {
+                    model,
+                    reasoning_effort,
+                },
                 &executable,
                 &directory,
                 &runtime,
