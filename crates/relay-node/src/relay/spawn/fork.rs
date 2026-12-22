@@ -398,6 +398,7 @@ mod tests {
 
     fn request(directory: Option<&Path>) -> SpawnRequest {
         SpawnRequest {
+            model_options: Default::default(),
             owner: None,
             task_id: None,
             invocation_id: "inv_fork".into(),

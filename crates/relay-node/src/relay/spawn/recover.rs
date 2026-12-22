@@ -315,6 +315,7 @@ impl Core {
         workspace: &Workspace,
     ) -> bool {
         let request = wire::SpawnRequest {
+            model_options: Default::default(),
             owner: None,
             task_id: None,
             invocation_id: intent.invocation_id.clone(),

@@ -460,6 +460,8 @@ pub struct StartedThread {
 /// What a thread start does beyond starting the thread.
 #[derive(Clone, Copy, Default)]
 pub struct StartOptions<'a> {
+    pub model: Option<&'a str>,
+    pub reasoning_effort: Option<&'a str>,
     /// Told the thread's id once it is usable, before its first turn, so a
     /// caller that stops in between still knows the thread.
     pub created: Option<&'a dyn Fn(&str)>,
@@ -506,6 +508,13 @@ fn start_thread_state(
         Access::Full => full_access_params(&mut client, directory, deadline)?,
     };
     params["cwd"] = json!(directory);
+    if let Some(model) = options.model {
+        params["model"] = json!(model);
+    }
+    if let Some(effort) = options.reasoning_effort {
+        // Preserve any per-tool overrides set by full_access_params.
+        params["config"]["model_reasoning_effort"] = json!(effort);
+    }
     let method = match options.fork {
         Some(source) => {
             params["threadId"] = json!(source);
@@ -1489,6 +1498,37 @@ pub(crate) mod tests {
         assert_eq!(thread, THREAD);
         assert!(!before.iter().any(|m| m == "turn/start"));
         assert!(started.turn.is_ok());
+    }
+
+    #[test]
+    fn spawn_options_preserve_access_and_set_thread_defaults() {
+        for access in [Access::Full, Access::Workspace] {
+            let mut server = spawning_server();
+            start_thread(
+                &mut server,
+                "/tmp",
+                access,
+                "hello",
+                "m1",
+                SEND_TIMEOUT,
+                StartOptions {
+                    model: Some("gpt-6.3-astra"),
+                    reasoning_effort: Some("ultra"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let seen = server.seen.lock().unwrap();
+            let params = &seen.iter().find(|r| r["method"] == "thread/start").unwrap()["params"];
+            assert_eq!(params["model"], "gpt-6.3-astra");
+            assert_eq!(params["config"]["model_reasoning_effort"], "ultra");
+            if access == Access::Full {
+                assert_eq!(
+                    params["config"]["apps._default.default_tools_approval_mode"],
+                    "approve"
+                );
+            }
+        }
     }
 
     #[test]

@@ -137,6 +137,7 @@ fn fixture(server: impl FnOnce(&mut FakeServer)) -> Fixture {
 
 fn launch(directory: &Path, full_access: bool) -> Launch {
     Launch {
+        model_options: Default::default(),
         harness: ID,
         name: "o1".into(),
         text: "[via Agent Relay]\n\nFix CI".into(),

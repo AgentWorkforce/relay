@@ -627,6 +627,7 @@ impl Core {
             None => request.task.clone(),
         };
         let launch = Launch {
+            model_options: request.model_options.clone(),
             harness: request.harness,
             name: request.name.clone(),
             text: first_text(&request.name, &address, &task, &report),
