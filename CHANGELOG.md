@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- fix(relay-node): owner-inbox follow-ups from #2516 review (#2521, miyaontherelay, 2026-12-22)
 - fix(relay-node): prevent panic on missing fields in POST /claude/question (#2451, crubn, 2026-12-21)
 - fix(relay-node): keep a self-hosted Connect seat whose bearer was rotated (#2514, khaliqgant, 2026-12-21)
 
