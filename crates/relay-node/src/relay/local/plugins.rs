@@ -62,15 +62,16 @@ pub fn plugins_for(
     plugins_with_options(config, agent_environment, profile, true, Default::default())
 }
 
-/// `plugins_for`; `install_pi_at_start` false (a core `relay init`
-/// manages) leaves Pi's folder alone until `pi_extension` is turned on.
+/// `plugins_for`; `install_unasked` false (a core `relay init`
+/// manages) leaves Pi's folder alone until `pi_extension` is turned on,
+/// and Devin's `config.json` until `devin_direct_delivery` is.
 /// `sources` are what the build knows about sessions beyond this computer's
 /// discovery.
 pub fn plugins_with_options(
     config: &Config,
     agent_environment: Option<claude::AgentEnvironment>,
     profile: Option<ClientProfile>,
-    install_pi_at_start: bool,
+    install_unasked: bool,
     sources: crate::relay::session_sources::SessionSources,
 ) -> Plugins {
     let build = outbound::Build::of(&config.app_data_dir);
@@ -119,7 +120,7 @@ pub fn plugins_with_options(
     }
     // Pi's and OMP's extension is one file every build would share, so a
     // profile build never writes it, not even at start.
-    let install_pi_at_start = install_pi_at_start && !matches!(build, outbound::Build::Profile(_));
+    let install_pi_at_start = install_unasked && !matches!(build, outbound::Build::Profile(_));
     let pi_setup = Arc::new(crate::relay::pi::setup::PiSetup::new(
         &local.pi,
         install_pi_at_start,
@@ -192,12 +193,15 @@ pub fn plugins_with_options(
     }
     // Devin's lifecycle hooks in ~/.config/devin/config.json drain the
     // inbox deliveries stage into the conversation — the managed route in.
-    let devin_settings = Arc::new(devin::DevinSettings::new(
-        &local.devin,
-        devin::DevinSettings::command_for(
-            &std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-relay-node")),
-        ),
-    ));
+    let devin_settings = Arc::new(
+        devin::DevinSettings::new(
+            &local.devin,
+            devin::DevinSettings::command_for(
+                &std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-relay-node")),
+            ),
+        )
+        .with_question_hook_unasked(install_unasked),
+    );
     // Agent Relay's Antigravity hooks in ~/.gemini/config/hooks.json hand
     // staged messages to the session at its next tool call or turn end. An
     // installed copy is brought up to date off the start path in production.
