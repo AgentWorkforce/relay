@@ -60,7 +60,7 @@ command says about itself (`relay::antigravity::caller`). On macOS and Linux:
 - While the tool shell runs, its `-c` script must equal a `CommandLine` that
   exactly one chat recorded, in a model response that could have started it.
 - A shell may replace itself with its last command, as `zsh -c 'agent-relay-node
-  whoami'` does. The arguments left are not proof, since any chat's shell can
+whoami'` does. The arguments left are not proof, since any chat's shell can
   `exec` the same ones. The process keeps its kernel start time, though, and a
   response's commands start before the next response begins. The caller is
   named only when one chat alone had a `run_command` to start at that moment
