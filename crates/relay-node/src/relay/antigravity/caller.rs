@@ -1,10 +1,8 @@
 //! Caller identification for tool commands running under an Antigravity
 //! runtime: the desktop app's shared `language_server`, or the `agy` CLI.
 //!
-//! When `language_server` holds a single conversation open, its open
-//! `conversations/<uuid>.db` descriptor names the caller directly. When it
-//! holds several conversations, the direct child shell's command line is
-//! matched against each held conversation's live `transcript_full.jsonl`
+//! For desktop tool commands on Unix, the direct child shell's command line
+//! is matched against each held conversation's live `transcript_full.jsonl`
 //! active-turn `run_command` tool calls (the same transcript-witness pattern
 //! Codex's shared stdio app-server uses), so another conversation cannot spoof
 //! `ANTIGRAVITY_CONVERSATION_ID` and Apple-signed `/usr/bin/curl` / `/bin/zsh`
@@ -23,6 +21,9 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const TAIL_BYTES: u64 = 256 * 1024;
+const SCAN_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_TRANSCRIPT_ROW_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CALLER_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Identify which held Antigravity conversation started the tool process `pid`
 /// under the trusted `language_server` `host` (with `direct_child` being the
@@ -56,7 +57,11 @@ pub(super) fn identify_on(
     if held.is_empty() {
         return None;
     }
-    if held.len() == 1 {
+    // A desktop runtime can briefly close one chat's database while that
+    // chat's shell still runs. The remaining open database alone must not
+    // identify the other chat's command. Unix shells have a transcript
+    // witness even when only one database is visible.
+    if held.len() == 1 && (platform == proof::Platform::Windows || kind == Host::Cli) {
         return (table.process(host.pid) == Some(host)).then(|| held[0].clone());
     }
     if platform == proof::Platform::Windows {
@@ -66,13 +71,11 @@ pub(super) fn identify_on(
     let command = shell_command(table, child.pid)?;
     let mut matches = Vec::new();
     let mut uncertain = false;
+    let mut scan_budget = MAX_CALLER_SCAN_BYTES;
     for sid in &held {
-        match active_turn_commands(config, kind, sid) {
-            Some(commands) => {
-                if commands.iter().any(|c| c == &command) {
-                    matches.push(sid.clone());
-                }
-            }
+        match active_turn_command_matches(config, kind, sid, &command, &mut scan_budget) {
+            Some(true) => matches.push(sid.clone()),
+            Some(false) => {}
             None => uncertain = true,
         }
     }
@@ -143,55 +146,101 @@ pub(super) fn transcript_path(config: &AntigravityConfig, sid: &str) -> Option<P
     }
 }
 
-/// Returns `Some(rows)` for the active turn (empty when no transcript file
-/// exists yet), or `None` when the transcript exists but is unreadable or
-/// truncated past `TAIL_BYTES` without a visible turn boundary.
-fn active_turn_rows(config: &AntigravityConfig, host: Host, sid: &str) -> Option<Vec<Value>> {
+/// Scan backward through the last explicit user turn without a fixed tail window. A
+/// sibling may produce much more than 256 KiB of tool output before the next call; a
+/// missing turn boundary in a short tail is not evidence that its command did
+/// not match. Keep only one bounded row in memory and a shared byte budget
+/// across all candidate chats. An incomplete scan is unknown, never a miss.
+fn active_turn_command_matches(
+    config: &AntigravityConfig,
+    host: Host,
+    sid: &str,
+    command: &str,
+    scan_budget: &mut u64,
+) -> Option<bool> {
     let path = match transcript_file(config, host, sid) {
-        TranscriptFile::Absent => return Some(Vec::new()),
+        TranscriptFile::Absent => return Some(false),
         TranscriptFile::Unreadable => return None,
         TranscriptFile::Readable(path) => path,
     };
-    let (tail, truncated) = read_tail_checked(&path, TAIL_BYTES)?;
-    let mut rows = Vec::new();
-    for line in tail.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(row) = serde_json::from_str::<Value>(line) else {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut position = file.metadata().ok()?.len();
+    // Pieces of one row, encountered from right to left. They are joined
+    // once, when its leading newline arrives, rather than copied on each
+    // preceding chunk.
+    let mut fragments: Vec<Vec<u8>> = Vec::new();
+    let mut fragment_bytes = 0usize;
+    let mut matched = false;
+    while position > 0 {
+        let count = position.min(SCAN_CHUNK_BYTES as u64).min(*scan_budget) as usize;
+        if count == 0 {
             return None;
-        };
-        rows.push(row);
+        }
+        *scan_budget -= count as u64;
+        position -= count as u64;
+        file.seek(SeekFrom::Start(position)).ok()?;
+        let mut bytes = vec![0; count];
+        file.read_exact(&mut bytes).ok()?;
+        let mut end = bytes.len();
+        while let Some(newline) = bytes[..end].iter().rposition(|byte| *byte == b'\n') {
+            let prefix = &bytes[newline + 1..end];
+            let complete = complete_row(prefix, &mut fragments, &mut fragment_bytes)?;
+            if witness_line(complete.as_ref(), command, &mut matched)? {
+                return Some(matched);
+            }
+            end = newline;
+        }
+        fragment_bytes = fragment_bytes.checked_add(end)?;
+        if fragment_bytes > MAX_TRANSCRIPT_ROW_BYTES {
+            return None;
+        }
+        fragments.push(bytes[..end].to_vec());
     }
-    let user_idx = rows.iter().rposition(|row| {
-        row["source"].as_str() == Some("USER_EXPLICIT")
-            && row["type"].as_str() == Some("USER_INPUT")
-    });
-    if truncated && user_idx.is_none() {
-        return None;
-    }
-    let turn_start = user_idx.map_or(0, |idx| idx + 1);
-    Some(rows.split_off(turn_start))
+    let complete = complete_row(&[], &mut fragments, &mut fragment_bytes)?;
+    witness_line(complete.as_ref(), command, &mut matched)?;
+    Some(matched)
 }
 
-fn active_turn_commands(config: &AntigravityConfig, host: Host, sid: &str) -> Option<Vec<String>> {
-    let rows = active_turn_rows(config, host, sid)?;
-    let mut commands = Vec::new();
-    for row in &rows {
-        if row["type"].as_str() != Some("PLANNER_RESPONSE") {
-            continue;
-        }
+fn complete_row<'a>(
+    prefix: &'a [u8],
+    fragments: &mut Vec<Vec<u8>>,
+    fragment_bytes: &mut usize,
+) -> Option<std::borrow::Cow<'a, [u8]>> {
+    let size = prefix.len().checked_add(*fragment_bytes)?;
+    if size > MAX_TRANSCRIPT_ROW_BYTES {
+        return None;
+    }
+    if fragments.is_empty() {
+        return Some(std::borrow::Cow::Borrowed(prefix));
+    }
+    let mut row = Vec::with_capacity(size);
+    row.extend_from_slice(prefix);
+    for fragment in fragments.drain(..).rev() {
+        row.extend_from_slice(&fragment);
+    }
+    *fragment_bytes = 0;
+    Some(std::borrow::Cow::Owned(row))
+}
+
+/// Returns true at the current turn's boundary.
+fn witness_line(line: &[u8], command: &str, matched: &mut bool) -> Option<bool> {
+    if line.iter().all(u8::is_ascii_whitespace) {
+        return Some(false);
+    }
+    let row: Value = serde_json::from_slice(line).ok()?;
+    if row["source"].as_str() == Some("USER_EXPLICIT") && row["type"].as_str() == Some("USER_INPUT")
+    {
+        return Some(true);
+    }
+    if row["type"].as_str() == Some("PLANNER_RESPONSE") {
         if let Some(calls) = row["tool_calls"].as_array() {
-            for call in calls {
-                if call["name"].as_str() == Some("run_command") {
-                    if let Some(cmd) = call["args"]["CommandLine"].as_str() {
-                        commands.push(cmd.to_owned());
-                    }
-                }
-            }
+            *matched |= calls.iter().any(|call| {
+                call["name"].as_str() == Some("run_command")
+                    && call["args"]["CommandLine"].as_str() == Some(command)
+            });
         }
     }
-    Some(commands)
+    Some(false)
 }
 
 /// Parse the tail rows of `sid`'s transcript for the in-flight hook check.
@@ -400,4 +449,36 @@ fn read_tail_checked(path: &Path, limit: u64) -> Option<(String, bool)> {
 
 pub(super) fn read_tail(path: &Path, limit: u64) -> Option<String> {
     read_tail_checked(path, limit).map(|(text, _)| text)
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn incomplete_budget_stays_unknown() {
+        let home = tempfile::tempdir().unwrap();
+        let config = AntigravityConfig::from_env(&|_| None, home.path());
+        let sid = "7f657d11-b145-477f-a76b-28408ec8cbb1";
+        let logs = config
+            .brain_of(Host::Desktop)
+            .join(sid)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(
+            logs.join("transcript_full.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({"source":"USER_EXPLICIT","type":"USER_INPUT"}),
+                json!({"type":"TOOL_RESULT","content":"x".repeat(1024 * 1024)}),
+            ),
+        )
+        .unwrap();
+        let mut budget = 512 * 1024;
+        assert!(
+            active_turn_command_matches(&config, Host::Desktop, sid, "whoami", &mut budget)
+                .is_none()
+        );
+    }
 }
