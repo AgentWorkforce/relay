@@ -429,9 +429,10 @@ impl ConnectJoinClient for FakeJoin {
         if control.enabled && connect_id == ROOM {
             // Control has no extensionless page: like Cloud's client, a 404
             // reads as a Connect that is not there.
-            control
-                .page_reads
-                .push(format!("{}/connect/{connect_id}", site.trim_end_matches('/')));
+            control.page_reads.push(format!(
+                "{}/connect/{connect_id}",
+                site.trim_end_matches('/')
+            ));
             return Ok(ConnectAvailability::Gone {
                 code: "connect_not_found".into(),
                 message: "This Connect was not found.".into(),
@@ -495,6 +496,36 @@ impl ConnectJoinClient for FakeJoin {
     }
 }
 
+/// The embedding app's seat claims (`ConnectSeats`), in memory: each notice
+/// it is asked about, answered with the grant a site's claim answer reads as.
+#[derive(Default)]
+struct FakeSeats {
+    answer: Mutex<Option<Value>>,
+    notices: Mutex<Vec<agent_relay_node::relay::connect::desktop_seat::ConnectNotice>>,
+    /// Runs once while the next claim is pending: what changes meanwhile.
+    #[allow(clippy::type_complexity)]
+    during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl agent_relay_node::relay::daemon::ConnectSeats for FakeSeats {
+    fn connect_notice<'a>(
+        &'a self,
+        notice: &'a agent_relay_node::relay::connect::desktop_seat::ConnectNotice,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Option<agent_relay_node::relay::connect::desktop_seat::ConnectSeatGrant>,
+    > {
+        self.notices.lock().unwrap().push(notice.clone());
+        if let Some(during) = self.during.lock().unwrap().take() {
+            during();
+        }
+        let grant = self.answer.lock().unwrap().as_ref().and_then(
+            agent_relay_node::relay::connect::desktop_seat::ConnectSeatGrant::from_site_answer,
+        );
+        Box::pin(async move { grant })
+    }
+}
+
 struct Harness {
     fake: FakeRelaycast,
     connect_fake: FakeRelaycast,
@@ -508,6 +539,7 @@ struct Harness {
     serving: ServingPath,
     clock: Clock,
     join: Arc<FakeJoin>,
+    seats: Arc<FakeSeats>,
     outbound: Outbound,
     me: u32,
     config: Config,
@@ -675,10 +707,12 @@ impl Harness {
         // Exercise shell quoting even when the host's temporary path has no spaces.
         let relay_socket = home.join("r s/relay.sock");
         let injector = Arc::new(FakeInjector::default());
+        let seats = Arc::new(FakeSeats::default());
         let plugins = Plugins {
             injector: injector.clone(),
             sessions: sessions.clone(),
             connect_cloud: join.clone(),
+            connect_seats: seats.clone(),
             codex_stop_hook: Some(Arc::new(
                 agent_relay_node::relay::codex::stop_hook::StopHookInbox::default(),
             )),
@@ -723,6 +757,7 @@ impl Harness {
             serving,
             clock,
             join,
+            seats,
             outbound,
             me: agent_relay_node::relay::peer::current_uid(),
             config,
@@ -830,6 +865,7 @@ impl Harness {
             injector: self.injector.clone(),
             sessions: self.sessions.clone(),
             connect_cloud: self.join.clone(),
+            connect_seats: self.seats.clone(),
             codex_stop_hook: Some(Arc::new(
                 agent_relay_node::relay::codex::stop_hook::StopHookInbox::default(),
             )),
