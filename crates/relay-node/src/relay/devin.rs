@@ -1151,6 +1151,11 @@ impl DevinSettings {
         if !self.missing_question_hook() {
             return Ok(());
         }
+        // Delivery may have been turned off since reclaim looked; on a core
+        // `relay init` manages, the question hook then stays out.
+        if !self.question_hook_unasked && !self.hook_enabled() {
+            return Ok(());
+        }
         let mut object = self.read_object()?;
         let Some(hooks) = object
             .entry("hooks")
@@ -2053,6 +2058,12 @@ mod tests {
             .unwrap()
             .unwrap();
         settings.reclaim();
+        assert!(!std::fs::read_to_string(config.config_file())
+            .unwrap()
+            .contains(HOOK_SUBCOMMAND));
+        // A reclaim that saw delivery on before it was turned off rechecks
+        // under the lock and writes nothing.
+        settings.add_question_hook_to_file().unwrap();
         assert!(!std::fs::read_to_string(config.config_file())
             .unwrap()
             .contains(HOOK_SUBCOMMAND));
