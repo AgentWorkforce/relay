@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub mod control;
+pub mod desktop_seat;
 mod reply_hint;
 
 use control::{ControlInvitation, ControlRequest, ControlRoomSeat};
@@ -856,6 +857,11 @@ pub struct ConnectSession {
     /// is still saved without it, exactly as before.
     #[serde(default, skip_serializing_if = "ConnectTransport::is_relaycast")]
     pub transport: ConnectTransport,
+    /// The Relaycast agent id the site's Relay Connect notices for this seat
+    /// come from, when the seat was adopted from such a notice
+    /// (`desktop_seat`): only a notice from it wakes the seat's inbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice_sender_id: Option<String>,
 }
 
 /// The room contract a joined session speaks.
@@ -917,7 +923,35 @@ impl ConnectSession {
             observed_participants: Vec::new(),
             cloud_site: None,
             transport: ConnectTransport::Relaycast,
+            notice_sender_id: None,
         })
+    }
+
+    /// A hosted (Relaycast) room's seat from a join answer for `connect_id`
+    /// that the site `site` issued: the answer must name that room, and a
+    /// room that has already expired is never adopted.
+    pub(crate) fn from_hosted_join(
+        target: Target,
+        site: &str,
+        connect_id: &str,
+        join: JoinResponse,
+    ) -> Result<Self, OutboundError> {
+        if join.connect_id != connect_id {
+            return Err(OutboundError::new(
+                502,
+                "invalid_join_response",
+                "Relay Connect returned a different Connect.",
+            ));
+        }
+        let adopted = Self::from_join(target, join)?.issued_by(site);
+        if adopted.expired() {
+            return Err(OutboundError::new(
+                410,
+                "connect_expired",
+                "This Connect has expired.",
+            ));
+        }
+        Ok(adopted)
     }
 
     /// A seat of a self-hosted Control room issued by `site`: a guest's
@@ -989,6 +1023,7 @@ impl ConnectSession {
             observed_participants: Vec::new(),
             cloud_site: Some(site.to_string()),
             transport: ConnectTransport::ControlRoom(seat),
+            notice_sender_id: None,
         };
         if !session.valid() {
             return Err(OutboundError::new(
@@ -1784,6 +1819,32 @@ impl ConnectState {
         Ok(())
     }
 
+    /// Records the Relay Connect notice sender of `target`'s seat
+    /// `agent_id` (`ConnectSession::notice_sender_id`) and saves it.
+    pub(crate) fn set_notice_sender(
+        &mut self,
+        target: &Target,
+        agent_id: &str,
+        sender_id: &str,
+    ) -> std::io::Result<()> {
+        let key = target.key();
+        let Some(session) = self
+            .sessions
+            .get_mut(&key)
+            .filter(|session| session.agent_id == agent_id)
+        else {
+            return Err(std::io::Error::other("the seat changed"));
+        };
+        let previous = session.notice_sender_id.replace(sender_id.to_owned());
+        let saved = self.persist();
+        if saved.is_err() {
+            if let Some(session) = self.sessions.get_mut(&key) {
+                session.notice_sender_id = previous;
+            }
+        }
+        saved
+    }
+
     pub(crate) fn begin_join_attempt(
         &mut self,
         target: &Target,
@@ -2368,6 +2429,30 @@ impl Core {
             .sessions
             .get(&target.key())
             .cloned()
+    }
+
+    /// Saves a seat just joined or adopted for its session, then polls it
+    /// at once. `held`, a seat delivery lock its caller took for a bearer
+    /// rotation, is released once the seat is saved.
+    pub(crate) fn save_connect_seat(
+        &self,
+        adopted: ConnectSession,
+        held: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<(), OutboundError> {
+        self.connect.lock().unwrap().insert(adopted).map_err(|_| {
+            OutboundError::new(
+                500,
+                "connect_save_failed",
+                "This Connect could not be saved locally.",
+            )
+        })?;
+        drop(held);
+        if let Some(core) = self.arc() {
+            tokio::spawn(async move {
+                core.poll_connects().await;
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn connect_delivery_public(&self, session: &ConnectSession) -> Option<Value> {
@@ -4121,6 +4206,7 @@ mod tests {
             observed_participants: Vec::new(),
             cloud_site: None,
             transport: ConnectTransport::Relaycast,
+            notice_sender_id: None,
         };
         let entry = |name: &str, role: Option<&str>| RosterEntry {
             agent_name: name.into(),
@@ -4424,6 +4510,7 @@ mod tests {
                 observed_participants: Vec::new(),
                 cloud_site: None,
                 transport: ConnectTransport::Relaycast,
+                notice_sender_id: None,
             })
             .unwrap();
         let saved = state.sessions.get(&target.key()).unwrap().clone();
@@ -4704,6 +4791,7 @@ mod tests {
                 observed_participants: Vec::new(),
                 cloud_site: None,
                 transport: ConnectTransport::Relaycast,
+                notice_sender_id: None,
             })
             .unwrap();
         state
@@ -4764,6 +4852,7 @@ mod tests {
                 observed_participants: Vec::new(),
                 cloud_site: None,
                 transport: ConnectTransport::Relaycast,
+                notice_sender_id: None,
             })
             .unwrap();
         state

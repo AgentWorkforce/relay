@@ -1619,6 +1619,14 @@ impl Core {
         {
             return;
         }
+        // A Relay Connect notice for a room this chat holds through the MCP
+        // tools: its seat is adopted, and the room's messages follow.
+        if self
+            .took_connect_notice(registration, delivery, (&workspace, base, token))
+            .await
+        {
+            return;
+        }
         match self.claude_delivery.decide(registration, delivery) {
             ClaudeConsent::Deliver => {}
             ClaudeConsent::Hold => {

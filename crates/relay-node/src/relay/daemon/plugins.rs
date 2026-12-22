@@ -4,6 +4,7 @@ use crate::relay::admission::Admission;
 use crate::relay::agents::SettingsExtension;
 use crate::relay::client::WorkspaceInfo;
 use crate::relay::cloud_session::{CloudAccess, SignedOut};
+use crate::relay::connect::desktop_seat::{ConnectNotice, ConnectSeatGrant};
 use crate::relay::connect::{CloudJoinClient, ConnectJoinClient};
 use crate::relay::contract::spawn_control::{
     SpawnControlInvocation, SpawnInvocationParams, SpawnInvokeParams, SpawnReleaseParams,
@@ -119,6 +120,32 @@ pub trait SessionPolicy: Send + Sync + 'static {
     /// admit, or `None` to say nothing. `agents` is never empty.
     fn leaving_after_clear(&self, agents: &[String]) -> Option<String>;
 }
+
+/// Claims a Relay Connect seat a chat holds through the remote MCP tools
+/// (`create_connect`, `join_connect`), for the app that embeds the core. The
+/// core speaks only messaging: it recognises a site's seat notice from its
+/// verified Relay Connect sender and hands it here; claiming the seat with
+/// the person's account (`POST /cloud/api/v1/connect/desktop-seats`) is the
+/// app's. A grant is held for the chat and its room's messages are injected
+/// with their text; `None` leaves the notice to be injected as before. Called
+/// with the chat's delivery waiting, and abandoned after about ten seconds.
+/// An unsupported internal seam, like [`SessionPolicy`].
+pub trait ConnectSeats: Send + Sync + 'static {
+    /// The seat `notice.chat` holds in `notice.connect_id`, or `None`: no
+    /// seat, a refusal, or a site that could not be reached.
+    fn connect_notice<'a>(
+        &'a self,
+        _notice: &'a ConnectNotice,
+    ) -> BoxFuture<'a, Option<ConnectSeatGrant>> {
+        Box::pin(async { None })
+    }
+}
+
+/// A core without an app's seat claims: every notice is injected as before,
+/// unless its chat already holds the room.
+pub struct NoConnectSeats;
+
+impl ConnectSeats for NoConnectSeats {}
 
 /// One turn-end delivery: the text to show and the advisory ids it carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -347,6 +374,9 @@ pub struct Plugins {
     /// Public Relay Connect join and invite-status access. It carries no
     /// account credential and is fakeable for socket-route tests.
     pub connect_cloud: Arc<dyn ConnectJoinClient>,
+    /// Claims the Relay Connect seats chats hold through the remote MCP
+    /// tools; [`NoConnectSeats`] claims none.
+    pub connect_seats: Arc<dyn ConnectSeats>,
     pub settings: Vec<Arc<dyn SettingsExtension>>,
     /// Extra bridge methods. Their names may not repeat a core method's.
     pub extensions: Vec<Arc<dyn MethodExtension>>,
@@ -398,6 +428,7 @@ impl Default for Plugins {
             sessions: Arc::new(NoSessions),
             cloud: Arc::new(SignedOut),
             connect_cloud: Arc::new(CloudJoinClient),
+            connect_seats: Arc::new(NoConnectSeats),
             settings: Vec::new(),
             extensions: Vec::new(),
             relay_send: None,

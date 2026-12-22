@@ -12,7 +12,7 @@ use crate::relay::daemon::Core;
 use crate::relay::spawn::drive::OwnerReply;
 use crate::relay::store::Registration;
 use crate::relay::workspace::Secret;
-use std::sync::{MutexGuard, PoisonError};
+use std::sync::{Arc, MutexGuard, PoisonError};
 #[cfg(test)]
 use std::time::{Duration, Instant};
 
@@ -458,6 +458,38 @@ impl Core {
             delivery,
             DeliveryOutcome::Skipped,
             Some(detail),
+        );
+        true
+    }
+
+    /// Whether `delivery` was a Relay Connect seat notice that the core
+    /// answered itself (`connect::desktop_seat`): from the room's verified
+    /// notice sender, it woke the chat's room inbox or adopted a seat the
+    /// app granted, so the room's own messages reach the
+    /// chat with their text. Such a notice is acknowledged and recorded as
+    /// skipped, never injected. Any other message, or a notice the core
+    /// could not answer, goes on to be injected as before.
+    pub(super) async fn took_connect_notice(
+        self: &Arc<Self>,
+        registration: &Registration,
+        delivery: &Delivery,
+        (workspace, base, token): (&WorkspaceScope, &str, &Secret),
+    ) -> bool {
+        let Some(room) = crate::relay::connect::desktop_seat::notice_room(delivery) else {
+            return false;
+        };
+        let taken = self.take_seat_notice(registration, delivery, &room).await;
+        let Some(detail) = taken.taken_detail() else {
+            return false;
+        };
+        let _ = self
+            .relaycast_ack(workspace, base, token, &delivery.id)
+            .await;
+        self.record(
+            registration,
+            delivery,
+            DeliveryOutcome::Skipped,
+            Some(detail.into()),
         );
         true
     }
