@@ -42,7 +42,37 @@ impl Drop for Provider {
     }
 }
 
+// Droid ignores --model and --reasoning-effort in stream-jsonrpc mode.
+fn initialize(
+    directory: &Path,
+    server: Value,
+    options: &crate::relay::spawn::wire::ModelOptions,
+) -> Value {
+    let mut params = json!({"machineId":"agent-relay","cwd":directory,"autonomyMode":"normal","mcpServers":[server]});
+    if let Some(model) = &options.model {
+        params["modelId"] = json!(model);
+    }
+    if let Some(effort) = &options.reasoning_effort {
+        params["reasoningEffort"] = json!(effort);
+    }
+    json!({"jsonrpc":"2.0","id":"initialize","method":"droid.initialize_session","params":params})
+}
+
+#[test]
+fn session_settings_are_rpc_fields_only_when_requested() {
+    let mut options = crate::relay::spawn::wire::ModelOptions::default();
+    let params = || initialize(Path::new("/tmp"), Value::Null, &options);
+    assert!(params()["params"].get("modelId").is_none());
+    assert!(params()["params"].get("reasoningEffort").is_none());
+    options.model = Some("custom:m".into());
+    options.reasoning_effort = Some("high".into());
+    let frame = initialize(Path::new("/tmp"), Value::Null, &options);
+    assert_eq!(frame["params"]["modelId"], "custom:m");
+    assert_eq!(frame["params"]["reasoningEffort"], "high");
+}
+
 pub fn run(
+    options: &crate::relay::spawn::wire::ModelOptions,
     executable: &Path,
     directory: &Path,
     runtime: &Path,
@@ -90,10 +120,7 @@ pub fn run(
         super::super::relay_mcp::Harness::Droid,
     );
     server["env"] = json!({});
-    send(
-        &mut input,
-        json!({"jsonrpc":"2.0","id":"initialize","method":"droid.initialize_session","params":{"machineId":"agent-relay","cwd":directory,"autonomyMode":"normal","mcpServers":[server]}}),
-    )?;
+    send(&mut input, initialize(directory, server, options))?;
     let created = reply(&rx, &mut input, "initialize", Duration::from_secs(30))?;
     let session = created["result"]["sessionId"]
         .as_str()
