@@ -349,6 +349,7 @@ impl Core {
                 harnesses: harnesses
                     .iter()
                     .map(|harness| HarnessConfigured {
+                        supports_effort: self.plugins.spawner.supports_effort(*harness),
                         harness: *harness,
                         billing: settings.billing(*harness),
                         full_access: settings.full_access(*harness),

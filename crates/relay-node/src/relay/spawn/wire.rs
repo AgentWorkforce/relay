@@ -250,6 +250,7 @@ impl Billing {
 /// One offered harness, as configured.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HarnessConfigured {
+    pub supports_effort: bool,
     pub harness: HarnessId,
     pub billing: Billing,
     pub full_access: bool,
@@ -347,6 +348,11 @@ impl Advertisement {
             && (harness.harness != crate::relay::harness::droid::ID
                 || crate::relay::harness::droid::unavailable_reason().is_none())
         {
+            let efforts = if harness.supports_effort {
+                efforts
+            } else {
+                &[]
+            };
             configured["model_options"] = json!({"version":1,"reasoning_efforts":efforts});
         }
         if let Some(folders) = &self.configured.recent_folders {
@@ -1053,6 +1059,7 @@ mod tests {
                 harnesses: harnesses
                     .iter()
                     .map(|harness| HarnessConfigured {
+                        supports_effort: true,
                         harness: *harness,
                         billing: Billing::Subscription,
                         full_access: *harness == codex::ID,
@@ -1232,6 +1239,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn older_devin_installs_advertise_only_model_selection() {
+        let mut ad = advertisement(&[harness::devin::ID], 0);
+        ad.configured.harnesses[0].supports_effort = false;
+        assert_eq!(
+            ad.capabilities()[0]["metadata"]["configured"]["model_options"],
+            json!({"version":1,"reasoning_efforts":[]})
+        );
     }
 
     #[test]
