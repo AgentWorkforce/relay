@@ -580,6 +580,22 @@ message",
             // once; an expired one is answered with no answer by its poll.
             Via::OpenCode { request } => {
                 use crate::relay::opencode_existing::ReplyOutcome;
+                // The organization's hold holds the owner's answer as it
+                // holds one delivered to any session: kept for later.
+                let id = format!("question-answer-{reference}");
+                let delivery = Delivery {
+                    id: id.clone(),
+                    message_id: id,
+                    reason: Some("dm".into()),
+                    ..Delivery::default()
+                };
+                if self.organization_now_holds(&registration, &delivery) {
+                    if reopen(reference) {
+                        self.expire_question(reference).await;
+                        return Delivered::Done;
+                    }
+                    return Delivered::Later;
+                }
                 let values: Value = answers.iter().map(|answer| json!(answer.values)).collect();
                 let injector = self.plugins.injector.clone();
                 let held = registration.clone();

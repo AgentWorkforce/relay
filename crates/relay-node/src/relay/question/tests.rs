@@ -3836,7 +3836,7 @@ async fn a_spawned_opencode_question_goes_to_the_inbox_or_gets_no_answer() {
 async fn a_spawned_opencode_question_not_with_the_inbox_gets_no_answer() {
     // The inbox refuses the send.
     let (base, _hits) = relaycast(true);
-    let session = "ses_oc_refused";
+    let session = "ses_oc_spawn_refused";
     let asker = spawned(registration(
         "asker-oc-refused",
         Target::new(SessionKind::OpenCode, session),
@@ -3935,4 +3935,72 @@ fn pi_ask_users_context_goes_with_its_first_question() {
     );
     let questions = text::pi_questions(&json!({"question": "Q?", "context": "  "}));
     assert_eq!(questions[0].text, "Q?");
+}
+
+/// An organization hold holds the owner's inbox answer to an OpenCode
+/// question, as it holds any answer: nothing reaches OpenCode until it
+/// lifts, and the answer is not lost. An answer OpenCode could not be sent
+/// (its server out of reach) is likewise kept and sent at the next look.
+#[tokio::test]
+async fn a_held_or_unreachable_opencode_inbox_answer_waits_and_is_kept() {
+    use crate::relay::opencode_existing::ReplyOutcome;
+    let (base, _hits) = relaycast(false);
+    let session = "ses_oc_owner_inbox_held";
+    let asker = registration(
+        "asker-oc-inbox-held",
+        Target::new(SessionKind::OpenCode, session),
+        &base,
+    );
+    let server = OpenCodeServer::new();
+    let cloud = InboxCloud::new([json!({"status": "answered", "choice_ids": ["o1"]})]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: server.clone(),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    core.claude_delivery
+        .set_organization_hold(Some(["an-admin".to_string()].into()));
+    server.ask(Some(vec![opencode_request(session, "que_oc_held")]));
+    core.poll_opencode_questions().await;
+    let reference = reference_for(session);
+    until("the answer was read", || !cloud.calls("read").is_empty()).await;
+    // Several looks (`owner_inbox::POLL`) go by while it is held.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        server.replies.lock().unwrap().is_empty(),
+        "a held answer never reaches OpenCode"
+    );
+    assert_eq!(state_of(&reference), Some(State::Open));
+
+    // The hold lifts, but OpenCode's server is out of reach: kept again.
+    *server.outcome.lock().unwrap() = ReplyOutcome::Unavailable;
+    core.claude_delivery.set_organization_hold(None);
+    until("a reply was tried", || {
+        !server.replies.lock().unwrap().is_empty()
+    })
+    .await;
+    until("the record reopened", || {
+        state_of(&reference) == Some(State::Open)
+    })
+    .await;
+
+    // Reachable again: the owner's answer is the reply, once.
+    *server.outcome.lock().unwrap() = ReplyOutcome::Taken;
+    until("the record settled", || {
+        state_of(&reference) == Some(State::Answered)
+    })
+    .await;
+    let replies = server.replies.lock().unwrap().clone();
+    assert!(replies.len() >= 2, "{replies:?}");
+    assert!(replies
+        .iter()
+        .all(|reply| *reply == ("que_oc_held".to_string(), json!([["pnpm"]]))));
 }

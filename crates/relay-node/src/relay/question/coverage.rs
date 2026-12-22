@@ -14,6 +14,10 @@ use serde_json::{Map, Value};
 
 use QuestionCoverageState::{Covered, NotApplicable, NotCovered, Partial};
 
+/// A terminal OpenCode's plugin and the Pi and omp extensions reach the core
+/// over its Unix socket, which Windows does not have.
+const TERMINAL_EXTENSION: QuestionCoverageState = if cfg!(windows) { NotCovered } else { Covered };
+
 /// Every kind of session, in the order the table lists them.
 pub const KINDS: [SessionKind; 17] = [
     SessionKind::ClaudeTerminal,
@@ -102,7 +106,7 @@ person's session the question also stays in OpenCode's dialog and the first answ
         ),
         SessionKind::OpenCodeOpen => row(
             "OpenCode",
-            Covered,
+            TERMINAL_EXTENSION,
             "OpenCode's question tool, in an OpenCode run in a terminal, through Agent Relay's \
 OpenCode plugin (opencode_plugin), before OpenCode shows its dialog. Not on Windows.",
         ),
@@ -132,7 +136,7 @@ as usual.",
         ),
         SessionKind::Pi => row(
             "Pi",
-            Covered,
+            TERMINAL_EXTENSION,
             "Pi has no ask tool of its own: through Agent Relay's Pi extension (pi_extension), \
 the ask_user_question of @juicesharp/rpiv-ask-user-question, the ask_user of pi-ask-user and \
 the question tool of Pi's own example, or the extension's own ask_user_question where none is \
@@ -140,7 +144,7 @@ loaded. Not on Windows.",
         ),
         SessionKind::Omp => row(
             "Oh My Pi",
-            Covered,
+            TERMINAL_EXTENSION,
             "omp's ask tool, and the Pi question tools above when omp loads them, through Agent \
 Relay's Oh My Pi extension (pi_extension). Not on Windows.",
         ),

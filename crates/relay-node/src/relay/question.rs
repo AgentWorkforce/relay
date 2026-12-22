@@ -610,8 +610,11 @@ starting a new one"
         }
         return true;
     }
-    let keep = (TTL + KEEP).as_millis() as u64;
-    tried.retain(|_, at| now.saturating_sub(*at) < keep);
+    // A still-pending question's entry is written again whenever its session
+    // is read, but not while the poll cannot run: a long outage must not
+    // let one session's new question prune another's entry. Kept a day,
+    // well past any outage, and capped by count below.
+    tried.retain(|_, at| now.saturating_sub(*at) < OPENCODE_TRIED_KEEP_MS);
     tried.insert(key.to_string(), now);
     while tried.len() > OPENCODE_TRIED_KEPT {
         let oldest = tried
@@ -627,6 +630,9 @@ starting a new one"
     // it would be sent again.
     write_tried(path, &tried).is_err()
 }
+
+/// How long an offered OpenCode question's entry is kept unread.
+const OPENCODE_TRIED_KEEP_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// How often a still-pending question's entry is written again.
 const OPENCODE_TRIED_REFRESH_MS: u64 = 60_000;

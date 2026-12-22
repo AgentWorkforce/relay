@@ -5,8 +5,10 @@ sessions: agents it spawns, and managed sessions) and an OpenCode a person runs
 in a terminal, through Agent Relay's OpenCode plugin (`opencode-open`
 sessions, the `opencode_plugin` setting). Both hand the questions OpenCode's
 `question` tool asks to question escalation (`relay::question`), so they reach
-the question inbox instead of waiting in OpenCode's dialog. Every path fails
-open: a question that cannot be handed over is asked as OpenCode would ask it.
+the question inbox instead of waiting in OpenCode's dialog. A question that
+cannot be handed over is asked as OpenCode would ask it, except in an agent
+Agent Relay spawned, where nobody watches the dialog: there it is answered with
+no answer and the turn goes on (below).
 
 ## Questions on a server Agent Relay runs
 
@@ -26,7 +28,9 @@ result.
   on. A `POST /question/{id}/reject` would end the agent's turn instead, so it
   is never used.
 - **A person's managed session** keeps the question in OpenCode's dialog too;
-  the first answer wins, and the inbox is told when it was answered there.
+  the first answer wins. When it was answered there, the owner's inbox items
+  are cancelled; a named inbox agent is not told at once, but is told the
+  question is closed if it replies later.
 
 ## Questions in a terminal
 
