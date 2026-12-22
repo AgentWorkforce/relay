@@ -3761,7 +3761,9 @@ async fn an_opencode_answer_waits_for_the_organizations_hold() {
 async fn slow_opencode_sessions_are_read_at_the_same_time() {
     let (base, hits) = relaycast(false);
     let server = OpenCodeServer::new();
-    *server.slow.lock().unwrap() = Duration::from_millis(600);
+    // Each read takes 1.5 s: read one after the other they take three, so
+    // a loaded machine's slack never passes for reading at the same time.
+    *server.slow.lock().unwrap() = Duration::from_millis(1500);
     let first = registration(
         "asker-oc-slow-1",
         Target::new(SessionKind::OpenCode, "ses_oc_slow_1"),
@@ -3788,7 +3790,7 @@ async fn slow_opencode_sessions_are_read_at_the_same_time() {
     let started = Instant::now();
     core.poll_opencode_questions().await;
     assert!(
-        started.elapsed() < Duration::from_millis(1100),
+        started.elapsed() < Duration::from_millis(2900),
         "{:?}",
         started.elapsed()
     );
