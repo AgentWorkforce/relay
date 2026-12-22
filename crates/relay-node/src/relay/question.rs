@@ -740,28 +740,31 @@ impl Core {
 
     /// A client to look an agent up by name where the asking agent sends.
     /// Hosted Relaycast reads agents only with the workspace key, so the
-    /// connected workspace's key is used when the asking agent was
-    /// registered with it; otherwise (a gate-only install keeps none) the
-    /// agent's own credential.
+    /// connected workspace's route is used when the asking agent was
+    /// registered with it: with its key, or (an older registration, which
+    /// kept none) on its origin, as `key_for` reads it. A node-scoped key
+    /// goes to Control, which brokers this read. Otherwise (a gate-only
+    /// install, or a relaygate registration) the agent's own credential.
     fn lookup_http(
         &self,
         registration: &Registration,
         (acting_base, acting_token): (&str, &Secret),
     ) -> Result<crate::relay::diagnostic_http::HttpClient, String> {
-        let key = self
-            .workspace()
-            .filter(|workspace| {
-                !workspace.is_gate_only()
-                    && workspace.base_url == acting_base
-                    && registration.base_url == acting_base
-                    && registration
-                        .workspace_key
-                        .as_ref()
-                        .is_some_and(|key| *key == workspace.key)
-            })
-            .map(|workspace| workspace.key);
-        sdk_gaps::http(acting_base, key.as_ref().unwrap_or(acting_token))
-            .map_err(|error| format!("the workspace is unreachable: {error}"))
+        let workspace = self.workspace().filter(|workspace| {
+            !workspace.is_gate_only()
+                && registration.gate.is_none()
+                && workspace.base_url == acting_base
+                && registration.base_url == acting_base
+                && registration
+                    .workspace_key
+                    .as_ref()
+                    .is_none_or(|key| *key == workspace.key)
+        });
+        match workspace {
+            Some(workspace) => sdk_gaps::workspace_http(&workspace),
+            None => sdk_gaps::http(acting_base, acting_token),
+        }
+        .map_err(|error| format!("the workspace is unreachable: {error}"))
     }
 
     /// The inbox's name and immutable id: the owner's person identity, or

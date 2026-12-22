@@ -97,32 +97,108 @@ fn has_choices(question: &Question) -> bool {
     (MIN_CHOICES..=MAX_CHOICES).contains(&question.options.len())
 }
 
-/// The text of question `index` of `total`, with who asks and where.
-fn question_text(question: &Question, index: usize, total: usize, asker: &str) -> String {
-    let mut text = String::new();
-    if total > 1 {
-        text.push_str(&format!("({} of {total}) ", index + 1));
-    }
+/// The least of a text-listed question's own words kept beside its
+/// options: one whose options leave less is not filed (`fits`).
+const MIN_TEXT: usize = 100;
+/// The least room a description is given: less and it is left out.
+const MIN_DESCRIPTION: usize = 20;
+
+fn chars(text: &str) -> usize {
+    text.chars().count()
+}
+
+/// The parts of question `index` of `total`: its number, its own words
+/// (header and text), its options' lines as text when they do not go as
+/// choices, and how to answer with who asks.
+struct Parts {
+    number: String,
+    words: String,
+    labels: Vec<String>,
+    tail: String,
+}
+
+fn parts(question: &Question, index: usize, total: usize, asker: &str) -> Parts {
+    let number = if total > 1 {
+        format!("({} of {total}) ", index + 1)
+    } else {
+        String::new()
+    };
+    let mut words = String::new();
     if !question.header.is_empty() && question.header != question.text {
-        text.push_str(&question.header);
-        text.push_str(": ");
+        words.push_str(&question.header);
+        words.push_str(": ");
     }
-    text.push_str(&question.text);
-    // Options past the inbox's limit are still read, in words.
-    if !question.options.is_empty() && !has_choices(question) {
-        for (number, option) in question.options.iter().enumerate() {
-            text.push_str(&format!("\n{}. {}", number + 1, option.label));
-            if !option.description.is_empty() {
-                text.push_str(&format!(" ({})", option.description));
-            }
-        }
-        text.push_str("\n\nAnswer with a number");
+    words.push_str(&question.text);
+    let listed = !question.options.is_empty() && !has_choices(question);
+    let labels = if listed {
+        question
+            .options
+            .iter()
+            .enumerate()
+            .map(|(number, option)| format!("\n{}. {}", number + 1, cut(&option.label, MAX_LABEL)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut tail = String::new();
+    if listed {
+        tail.push_str("\n\nAnswer with a number");
         if question.multi {
-            text.push_str(" or several, separated by commas");
+            tail.push_str(" or several, separated by commas");
         }
-        text.push('.');
+        tail.push('.');
     }
-    text.push_str(&format!("\n\nAsked by {asker}."));
+    tail.push_str(&format!("\n\nAsked by {asker}."));
+    Parts {
+        number,
+        words,
+        labels,
+        tail,
+    }
+}
+
+/// What a text-listed question needs before its own words: its number,
+/// every option's label and how to answer.
+fn required(parts: &Parts) -> usize {
+    chars(&parts.number) + parts.labels.iter().map(|l| chars(l)).sum::<usize>() + chars(&parts.tail)
+}
+
+/// Whether question `index` of `total` can be filed with every option it
+/// lists in words still readable: one that cannot goes as a direct message
+/// instead, which takes any length.
+pub fn fits(question: &Question, index: usize, total: usize, asker: &str) -> bool {
+    let parts = parts(question, index, total, asker);
+    parts.labels.is_empty() || required(&parts) + MIN_TEXT.min(chars(&parts.words)) <= MAX_QUESTION
+}
+
+/// The text of question `index` of `total`, with who asks and where.
+/// Options listed in words (too few or too many to go as choices) keep
+/// every label and the answer instructions: the question's own words are
+/// cut first, and descriptions share what is left.
+fn question_text(question: &Question, index: usize, total: usize, asker: &str) -> String {
+    let parts = parts(question, index, total, asker);
+    if parts.labels.is_empty() {
+        let text = format!("{}{}{}", parts.number, parts.words, parts.tail);
+        return cut(&text, MAX_QUESTION);
+    }
+    let needed = required(&parts);
+    let words = cut(&parts.words, MAX_QUESTION.saturating_sub(needed).max(1));
+    let left = MAX_QUESTION.saturating_sub(needed + chars(&words));
+    let described = question
+        .options
+        .iter()
+        .filter(|option| !option.description.is_empty())
+        .count();
+    // " (…)" around each description.
+    let share = (left / described.max(1)).min(MAX_DESCRIPTION + 3);
+    let mut text = format!("{}{words}", parts.number);
+    for (line, option) in parts.labels.iter().zip(&question.options) {
+        text.push_str(line);
+        if !option.description.is_empty() && share >= MIN_DESCRIPTION + 3 {
+            text.push_str(&format!(" ({})", cut(&option.description, share - 3)));
+        }
+    }
+    text.push_str(&parts.tail);
     cut(&text, MAX_QUESTION)
 }
 
@@ -426,6 +502,51 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("\n12. option 12"));
+    }
+
+    #[test]
+    fn every_option_listed_in_words_stays_readable_beside_long_descriptions() {
+        // 11 options with 400-character descriptions: more than the inbox
+        // takes in one question, so descriptions share what is left and
+        // the last option and the answer instructions are still there.
+        let mut many = question(&[], false, false);
+        many.options = (1..=11)
+            .map(|n| Choice {
+                label: format!("option {n}"),
+                description: "d".repeat(400),
+            })
+            .collect();
+        assert!(fits(&many, 0, 1, "@a on mac"));
+        let body = ask_body(&many, (0, 1), "@a on mac", &source(), "k", 29);
+        let text = body["question"].as_str().unwrap();
+        assert!(text.chars().count() <= MAX_QUESTION, "{}", text.len());
+        assert!(text.contains("\n11. option 11 (d"), "{text}");
+        assert!(text.contains("Answer with a number."), "{text}");
+        assert!(text.ends_with("Asked by @a on mac."), "{text}");
+        assert!(text.contains("Deploy: Ship it to staging?"), "{text}");
+        // A long question's own words are cut before any option.
+        many.text = "w".repeat(5_000);
+        let body = ask_body(&many, (1, 2), "@a on mac", &source(), "k", 29);
+        let text = body["question"].as_str().unwrap();
+        assert!(text.chars().count() <= MAX_QUESTION);
+        assert!(text.starts_with("(2 of 2) Deploy: www"));
+        assert!(text.contains("\n11. option 11"), "{text}");
+        assert!(text.ends_with("Asked by @a on mac."));
+    }
+
+    #[test]
+    fn a_question_whose_options_cannot_all_be_read_is_not_filed() {
+        let mut huge = question(&[], false, false);
+        huge.options = (1..=50)
+            .map(|n| Choice {
+                label: format!("{n} {}", "l".repeat(190)),
+                description: String::new(),
+            })
+            .collect();
+        assert!(!fits(&huge, 0, 1, "@a"));
+        // Choices and open questions always fit.
+        assert!(fits(&question(&["Yes", "No"], false, false), 0, 1, "@a"));
+        assert!(fits(&question(&[], false, true), 0, 1, "@a"));
     }
 
     #[test]

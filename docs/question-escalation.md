@@ -24,7 +24,15 @@ as `question_escalation_coverage`.
      the apps show them as a swipe. Other options get `o1`…`o10`;
    - `source`: the harness, session, tool, and repository (branch), shown
      beside the question;
-   - it expires with the question (30 minutes).
+   - it expires after 29 minutes, a minute before the question's own
+     30-minute expiry, so an answer the inbox took is always read before the
+     question closes.
+
+   Options too few (one) or too many (more than 10) to go as choices are
+   listed in the question's text, numbered, and answered by number. Every
+   label and the answer instructions stay readable: the question's own words
+   are cut first, and descriptions share what room is left. A question whose
+   labels cannot all fit in one item goes as a direct message.
 
    The answer is read by polling the item every 3 seconds. When every item
    is answered, the chosen labels (or the owner's words, where the question
@@ -38,7 +46,9 @@ as `question_escalation_coverage`.
    the inbox does not take the question: nobody is signed in, the site
    refuses it (an older Cloud or Control, an expired
    sign-in, any 4xx), or filing takes longer than 8 seconds. Items filed by
-   a failed or late attempt are cancelled. The answer is a reply
+   a failed or late attempt are cancelled as soon as their filing answers,
+   and an item whose filing answer was lost is filed again under its same
+   key to learn its id, then cancelled too. The answer is a reply
    `answer <ref> <n|text>`.
 
 A question that cannot be taken over either way is asked in the session as
