@@ -888,7 +888,6 @@ impl Outbound {
                         invitation,
                         replacing,
                         rotation_guard,
-                        None,
                     )
                     .await;
             }
@@ -1007,9 +1006,6 @@ impl Core {
     /// key: Control then sees the orphaned seat and answers 409
     /// (`connect_guest_seat_taken` or `connect_name_taken`). That is left as
     /// is; the person asks the host for a new link.
-    ///
-    /// `notice_sender`: the seat is adopted from a site's Relay Connect
-    /// notice (`connect::desktop_seat`), whose sender is saved with it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn connect_join_control(
         &self,
@@ -1022,8 +1018,40 @@ impl Core {
         invitation: crate::relay::connect::control::ControlInvitation,
         replacing: Option<ConnectSession>,
         rotation_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-        notice_sender: Option<String>,
     ) -> Result<Value, OutboundError> {
+        let adopted = self
+            .control_seat(
+                target,
+                site,
+                connect_id,
+                name,
+                claim,
+                seat_token,
+                invitation,
+                replacing.as_ref(),
+            )
+            .await?;
+        let result = adopted.join_public();
+        self.save_connect_seat(adopted, rotation_guard)?;
+        Ok(result)
+    }
+
+    /// The seat [`Self::connect_join_control`] joins or adopts, checked but
+    /// not yet saved: a seat adopted from a site's notice
+    /// (`connect::desktop_seat`) is saved by its caller once the notice's
+    /// delivery consent is checked again.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn control_seat(
+        &self,
+        target: &Target,
+        site: &str,
+        connect_id: &str,
+        name: Option<String>,
+        claim: Option<String>,
+        seat_token: Option<Secret>,
+        invitation: crate::relay::connect::control::ControlInvitation,
+        replacing: Option<&ConnectSession>,
+    ) -> Result<ConnectSession, OutboundError> {
         use crate::relay::connect::control::{
             ControlJoin, ControlRequest, ControlRoomSeat, CONTROL_TIMEOUT,
         };
@@ -1207,7 +1235,7 @@ impl Core {
         // A rotated bearer is the same seat: keep its delivery ledger. Its
         // caller ([`Outbound::connect_join`]) holds the seat's delivery lock
         // from before the new bearer was checked through this save.
-        if let Some(previous) = replacing.as_ref() {
+        if let Some(previous) = replacing {
             adopted.agent_id = previous.agent_id.clone();
             adopted.notice_sender_id = previous.notice_sender_id.clone();
             if let (Some(previous), crate::relay::connect::ConnectTransport::ControlRoom(seat)) =
@@ -1220,14 +1248,7 @@ impl Core {
                 }
             }
         }
-        // A seat adopted from a site's notice is saved with its notice
-        // sender in this one write (`connect::desktop_seat`).
-        if notice_sender.is_some() {
-            adopted.notice_sender_id = notice_sender;
-        }
-        let result = adopted.join_public();
-        self.save_connect_seat(adopted, rotation_guard)?;
-        Ok(result)
+        Ok(adopted)
     }
 }
 

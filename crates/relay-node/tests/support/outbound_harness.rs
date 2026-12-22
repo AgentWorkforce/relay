@@ -429,9 +429,10 @@ impl ConnectJoinClient for FakeJoin {
         if control.enabled && connect_id == ROOM {
             // Control has no extensionless page: like Cloud's client, a 404
             // reads as a Connect that is not there.
-            control
-                .page_reads
-                .push(format!("{}/connect/{connect_id}", site.trim_end_matches('/')));
+            control.page_reads.push(format!(
+                "{}/connect/{connect_id}",
+                site.trim_end_matches('/')
+            ));
             return Ok(ConnectAvailability::Gone {
                 code: "connect_not_found".into(),
                 message: "This Connect was not found.".into(),
@@ -501,6 +502,9 @@ impl ConnectJoinClient for FakeJoin {
 struct FakeSeats {
     answer: Mutex<Option<Value>>,
     notices: Mutex<Vec<agent_relay_node::relay::connect::desktop_seat::ConnectNotice>>,
+    /// Runs once while the next claim is pending: what changes meanwhile.
+    #[allow(clippy::type_complexity)]
+    during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl agent_relay_node::relay::daemon::ConnectSeats for FakeSeats {
@@ -512,6 +516,9 @@ impl agent_relay_node::relay::daemon::ConnectSeats for FakeSeats {
         Option<agent_relay_node::relay::connect::desktop_seat::ConnectSeatGrant>,
     > {
         self.notices.lock().unwrap().push(notice.clone());
+        if let Some(during) = self.during.lock().unwrap().take() {
+            during();
+        }
         let grant = self.answer.lock().unwrap().as_ref().and_then(
             agent_relay_node::relay::connect::desktop_seat::ConnectSeatGrant::from_site_answer,
         );

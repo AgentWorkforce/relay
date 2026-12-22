@@ -16,6 +16,19 @@ use std::sync::{Arc, MutexGuard, PoisonError};
 #[cfg(test)]
 use std::time::{Duration, Instant};
 
+/// What became of a delivery that may be a Relay Connect seat notice
+/// (`Core::took_connect_notice`).
+pub(super) enum NoticeTaken {
+    /// Not a notice the core answered: deliver it as any message.
+    Not,
+    /// Answered (a room woken or a seat adopted) and settled.
+    Taken,
+    /// The chat's delivery consent changed to this decision while the
+    /// notice's seat was claimed: nothing was adopted, and the notice takes
+    /// the decision's path.
+    Reconsent(crate::relay::claude_delivery_policy::Decision),
+}
+
 /// Why a delivery admitted before the organization's hold began waits.
 pub(crate) const HELD_SINCE: &str =
     "Your organization started holding messages from senders who are not its admins; this one waits for your approval.";
@@ -474,13 +487,17 @@ impl Core {
         registration: &Registration,
         delivery: &Delivery,
         (workspace, base, token): (&WorkspaceScope, &str, &Secret),
-    ) -> bool {
+    ) -> NoticeTaken {
+        use crate::relay::connect::desktop_seat::SeatNotice;
         let Some(room) = crate::relay::connect::desktop_seat::notice_room(delivery) else {
-            return false;
+            return NoticeTaken::Not;
         };
         let taken = self.take_seat_notice(registration, delivery, &room).await;
+        if let SeatNotice::ConsentChanged(decision) = taken {
+            return NoticeTaken::Reconsent(decision);
+        }
         let Some(detail) = taken.taken_detail() else {
-            return false;
+            return NoticeTaken::Not;
         };
         // The notice is settled for good before it is acknowledged: a lost
         // acknowledgement brings it back to the handled check in `handle`,
@@ -491,7 +508,7 @@ impl Core {
             .remember(|store| store.record_injected(&delivery.id))
             .is_err()
         {
-            return true;
+            return NoticeTaken::Taken;
         }
         let _ = self
             .relaycast_ack(workspace, base, token, &delivery.id)
@@ -504,7 +521,7 @@ impl Core {
             DeliveryOutcome::Skipped,
             Some(detail.into()),
         );
-        true
+        NoticeTaken::Taken
     }
 
     /// Whether `delivery` is a teammate's direct message that the session's

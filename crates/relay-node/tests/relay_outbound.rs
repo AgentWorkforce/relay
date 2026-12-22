@@ -9438,3 +9438,53 @@ async fn a_notice_redelivered_after_a_lost_ack_is_not_adopted_again() {
     );
     h.stop().await;
 }
+
+#[tokio::test]
+async fn a_hold_that_starts_while_the_seat_is_claimed_adopts_nothing_and_holds_the_notice() {
+    let (h, sender) = notice_harness().await;
+    h.join.room().enabled = true;
+    *h.seats.answer.lock().unwrap() = Some(control_grant(ROOM, Some(&sender)));
+    // The organization starts holding messages from non-admins while the
+    // app claims the seat, after consent first let the notice through.
+    let core = h.core.clone();
+    *h.seats.during.lock().unwrap() = Some(Box::new(move || {
+        let policy = serde_json::from_value(json!({
+            "locked": {"inbound_default": "hold", "admin_senders": ["lead"]},
+        }))
+        .unwrap();
+        core.apply_settings_policy(Some(policy)).unwrap();
+    }));
+    let notice = queue_notice(&h, CONNECT_SENDER, "codex-api", &control_notice(ROOM));
+    eventually("the notice held for approval", || {
+        h.core
+            .claude_delivery_status()
+            .held
+            .iter()
+            .any(|held| held.id == notice)
+    })
+    .await;
+    assert_eq!(seat_claims(&h).len(), 1, "consent let it reach the claim");
+    assert_eq!(
+        code(
+            h.call(IN_CODEX, "GET", "/connect/status", Value::Null)
+                .await
+        ),
+        (404, "connect_not_joined".into()),
+        "no seat"
+    );
+    // Nothing partial: no saved seat, sender or leave.
+    let saved = std::fs::read_to_string(connect_store(&h)).unwrap_or_default();
+    assert!(!saved.contains("notice_sender_id"), "{saved}");
+    assert!(!saved.contains("left_seats"), "{saved}");
+    assert!(
+        h.join.control_calls("inbox").is_empty(),
+        "the room is not read"
+    );
+    assert!(h.injector.injected().is_empty(), "the notice waits, held");
+    assert!(skipped_notice_detail(&h).is_none());
+    assert_ne!(
+        h.fake.delivery_state(&notice).map(|d| d.state).as_deref(),
+        Some("acked")
+    );
+    h.stop().await;
+}

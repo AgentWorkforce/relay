@@ -1619,92 +1619,42 @@ impl Core {
         {
             return;
         }
-        match self.claude_delivery.decide(registration, delivery) {
-            ClaudeConsent::Deliver => {}
-            ClaudeConsent::Hold => {
-                self.hold_claude_delivery(registration, delivery);
-                return;
-            }
-            ClaudeConsent::Dismiss => {
-                if self
-                    .relaycast_ack(&workspace, base, token, &delivery.id)
-                    .await
-                {
-                    self.claude_delivery.finish(&delivery.id);
-                }
-                self.record(
-                    registration,
-                    delivery,
-                    DeliveryOutcome::Skipped,
-                    Some("Dismissed by the local user.".into()),
-                );
-                return;
-            }
-            ClaudeConsent::ReadQueue => {
-                if from_push {
-                    self.request_drain(&registration.name);
-                } else {
-                    // The full queue record is also missing an authenticated
-                    // address. Keep it visible for a one-time choice, but do
-                    // not offer a persistent sender exception.
-                    self.hold_claude_delivery(registration, delivery);
-                }
-                return;
-            }
-            ClaudeConsent::Handled(outcome) => {
-                let recorded = match &outcome {
-                    PriorOutcome::Delivered => self.store.remember(|store| {
-                        store.record_injected(&delivery.id);
-                    }),
-                    PriorOutcome::InDoubt => self.store.remember(|store| {
-                        store.record_in_doubt(&delivery.id);
-                    }),
-                    PriorOutcome::Refused(reason) => self.store.remember(|store| {
-                        store.queue_refusal_with_reason(
-                            &delivery.id,
-                            &registration.agent_id,
-                            Some(reason),
-                        );
-                    }),
-                };
-                if recorded.is_ok() {
-                    match outcome {
-                        PriorOutcome::Delivered => {
-                            let _ = self
-                                .relaycast_ack(&workspace, base, token, &delivery.id)
-                                .await;
-                        }
-                        PriorOutcome::InDoubt => {
-                            let _ = self
-                                .relaycast_fail(
-                                    &workspace,
-                                    base,
-                                    token,
-                                    &delivery.id,
-                                    "in doubt, not resent",
-                                    false,
-                                )
-                                .await;
-                        }
-                        PriorOutcome::Refused(_) => {
-                            self.settle_refused_delivery(registration, token, &delivery.id)
-                                .await;
-                        }
-                    }
-                    self.claude_delivery.finish(&delivery.id);
-                }
-                return;
-            }
+        let decision = self.claude_delivery.decide(registration, delivery);
+        if !self
+            .apply_consent(
+                registration,
+                delivery,
+                decision,
+                from_push,
+                (&workspace, base, token),
+            )
+            .await
+        {
+            return;
         }
         // A Relay Connect notice for a room this chat holds through the MCP
         // tools: its seat is adopted, and the room's messages follow. Only a
         // notice the chat's delivery consent lets through (above) can adopt
         // or wake a room; a held or dismissed one never does.
-        if self
+        match self
             .took_connect_notice(registration, delivery, (&workspace, base, token))
             .await
         {
-            return;
+            session_text::NoticeTaken::Not => {}
+            session_text::NoticeTaken::Taken => return,
+            // Consent changed while the notice's seat was claimed: the
+            // notice takes the new decision's path, and nothing was adopted.
+            session_text::NoticeTaken::Reconsent(decision) => {
+                self.apply_consent(
+                    registration,
+                    delivery,
+                    decision,
+                    from_push,
+                    (&workspace, base, token),
+                )
+                .await;
+                return;
+            }
         }
         // Direct messages go in in the order they were sent: one sent after
         // a message still waiting for its retry would otherwise take the
@@ -2121,6 +2071,96 @@ impl Core {
                 core.request_drain(&registration.name);
             }
         });
+    }
+
+    /// Applies the chat's delivery consent `decision` to `delivery`: `true`
+    /// when it delivers; otherwise holds, dismisses, re-reads or settles
+    /// the delivery as the decision says and answers `false`.
+    async fn apply_consent(
+        self: &Arc<Core>,
+        registration: &Registration,
+        delivery: &Delivery,
+        decision: ClaudeConsent,
+        from_push: bool,
+        (workspace, base, token): (&WorkspaceScope, &str, &Secret),
+    ) -> bool {
+        match decision {
+            ClaudeConsent::Deliver => true,
+            ClaudeConsent::Hold => {
+                self.hold_claude_delivery(registration, delivery);
+                false
+            }
+            ClaudeConsent::Dismiss => {
+                if self
+                    .relaycast_ack(workspace, base, token, &delivery.id)
+                    .await
+                {
+                    self.claude_delivery.finish(&delivery.id);
+                }
+                self.record(
+                    registration,
+                    delivery,
+                    DeliveryOutcome::Skipped,
+                    Some("Dismissed by the local user.".into()),
+                );
+                false
+            }
+            ClaudeConsent::ReadQueue => {
+                if from_push {
+                    self.request_drain(&registration.name);
+                } else {
+                    // The full queue record is also missing an authenticated
+                    // address. Keep it visible for a one-time choice, but do
+                    // not offer a persistent sender exception.
+                    self.hold_claude_delivery(registration, delivery);
+                }
+                false
+            }
+            ClaudeConsent::Handled(outcome) => {
+                let recorded = match &outcome {
+                    PriorOutcome::Delivered => self.store.remember(|store| {
+                        store.record_injected(&delivery.id);
+                    }),
+                    PriorOutcome::InDoubt => self.store.remember(|store| {
+                        store.record_in_doubt(&delivery.id);
+                    }),
+                    PriorOutcome::Refused(reason) => self.store.remember(|store| {
+                        store.queue_refusal_with_reason(
+                            &delivery.id,
+                            &registration.agent_id,
+                            Some(reason),
+                        );
+                    }),
+                };
+                if recorded.is_ok() {
+                    match outcome {
+                        PriorOutcome::Delivered => {
+                            let _ = self
+                                .relaycast_ack(workspace, base, token, &delivery.id)
+                                .await;
+                        }
+                        PriorOutcome::InDoubt => {
+                            let _ = self
+                                .relaycast_fail(
+                                    workspace,
+                                    base,
+                                    token,
+                                    &delivery.id,
+                                    "in doubt, not resent",
+                                    false,
+                                )
+                                .await;
+                        }
+                        PriorOutcome::Refused(_) => {
+                            self.settle_refused_delivery(registration, token, &delivery.id)
+                                .await;
+                        }
+                    }
+                    self.claude_delivery.finish(&delivery.id);
+                }
+                false
+            }
+        }
     }
 
     fn record(

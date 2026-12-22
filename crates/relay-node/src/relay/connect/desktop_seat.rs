@@ -40,6 +40,7 @@
 
 use super::control::valid_agent_name;
 use super::{connect_id, connect_site, log_connect_failure, ConnectSession, JoinResponse};
+use crate::relay::claude_delivery_policy::Decision;
 use crate::relay::daemon::Core;
 use crate::relay::delivery::policy::Delivery;
 use crate::relay::spawn::drive::ONE_TO_ONE_DM_CHANNEL;
@@ -217,6 +218,11 @@ pub(crate) enum SeatNotice {
     Adopted,
     /// Nothing was done, for this reason: inject the notice as before.
     Declined(String),
+    /// The chat's delivery consent no longer delivers the notice (an
+    /// organization hold or Ask first began while its seat was claimed):
+    /// nothing was adopted or woken, and the notice takes this decision's
+    /// path, as if consent had said so at first.
+    ConsentChanged(Decision),
 }
 
 impl SeatNotice {
@@ -229,7 +235,7 @@ impl SeatNotice {
             SeatNotice::Adopted => Some(
                 "Relay Connect notice: this chat's room seat is now held here, and each room message is delivered with its text.",
             ),
-            SeatNotice::Declined(_) => None,
+            SeatNotice::Declined(_) | SeatNotice::ConsentChanged(_) => None,
         }
     }
 }
@@ -267,7 +273,14 @@ impl Core {
             if current.notice_sender_id.as_deref() != Some(sender_id) {
                 return SeatNotice::Declined("unverified_sender".into());
             }
-            self.wake_connect_inbox(&current);
+            {
+                // As before a seat is saved (below): the hold setter's lock.
+                let _consent = self.delivery_state();
+                if let Some(changed) = self.notice_consent_changed(registration, delivery) {
+                    return changed;
+                }
+                self.wake_connect_inbox(&current);
+            }
             let core = Arc::clone(self);
             tokio::spawn(async move { core.poll_connects().await });
             return SeatNotice::Woken;
@@ -298,12 +311,29 @@ impl Core {
             if grant.notice_sender_id() != Some(sender_id) {
                 return Err("unverified_sender".to_string());
             }
-            self.adopt_seat_grant(target, room, sender_id, grant).await
+            self.granted_seat(target, room, grant).await
         })
         .await
-        .unwrap_or_else(|_| Err("grant_timeout".into()));
+        .unwrap_or_else(|_| Err("grant_timeout".into()))
+        .and_then(|mut seat| {
+            seat.notice_sender_id = Some(sender_id.to_owned());
+            // The final consent check, in one step with the save under the
+            // delivery lock the hold setter also takes
+            // (`Core::set_organization_hold`), as a channel batch is checked
+            // with its pin: a hold that began while the seat was claimed
+            // keeps the seat, and its room's messages, out; one that begins
+            // after waits for the save.
+            let _consent = self.delivery_state();
+            if let Some(changed) = self.notice_consent_changed(registration, delivery) {
+                return Ok(Some(changed));
+            }
+            self.save_connect_seat(seat, None)
+                .map(|()| None)
+                .map_err(|error| error.code)
+        });
         match adopted {
-            Ok(()) => SeatNotice::Adopted,
+            Ok(None) => SeatNotice::Adopted,
+            Ok(Some(changed)) => changed,
             Err(code) => {
                 if code != "no_grant" {
                     log_connect_failure("seat_notice", room, &code, "notice_injected");
@@ -313,19 +343,30 @@ impl Core {
         }
     }
 
-    /// Holds `grant` for `target` as `connect_join` holds a room bearer or
-    /// a hosted join answer, once it checks out: it names `room`, and its
-    /// link is one this build accepts for that room, and the room's
-    /// invitation, read as a socket join reads it, says the same kind of
-    /// room. The seat keeps `sender_id` as its notice sender. Errors are
-    /// short codes for the diagnostics log.
-    async fn adopt_seat_grant(
+    /// [`SeatNotice::ConsentChanged`] when the chat's delivery consent no
+    /// longer delivers `delivery`, read now.
+    fn notice_consent_changed(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> Option<SeatNotice> {
+        match self.claude_delivery.decide(registration, delivery) {
+            Decision::Deliver => None,
+            changed => Some(SeatNotice::ConsentChanged(changed)),
+        }
+    }
+
+    /// The seat `grant` gives `target`, checked as `connect_join` checks a
+    /// room bearer or a hosted join answer, but not yet saved: it names
+    /// `room`, its link is one this build accepts for that room, and the
+    /// room's invitation, read as a socket join reads it, says the same
+    /// kind of room. Errors are short codes for the diagnostics log.
+    async fn granted_seat(
         &self,
         target: &Target,
         room: &str,
-        sender_id: &str,
         grant: ConnectSeatGrant,
-    ) -> Result<(), String> {
+    ) -> Result<ConnectSession, String> {
         let link = grant.link();
         let site = connect_site(link)
             .filter(|_| grant.connect_id() == room && connect_id(link).as_deref() == Some(room))
@@ -350,7 +391,7 @@ impl Core {
                 if !valid_agent_name(&agent_name) {
                     return Err("invalid_grant".into());
                 }
-                self.connect_join_control(
+                self.control_seat(
                     target,
                     site,
                     room,
@@ -359,25 +400,18 @@ impl Core {
                     Some(seat_token),
                     invitation,
                     None,
-                    None,
-                    Some(sender_id.to_owned()),
                 )
                 .await
-                .map_err(|error| error.code)?;
+                .map_err(|error| error.code)
             }
             (ConnectSeatGrant::Hosted { join, .. }, None) => {
                 crate::relay::request_log::mark_connect_credential(join.participant.token.expose());
-                let mut adopted =
-                    ConnectSession::from_hosted_join(target.clone(), site, room, join)
-                        .map_err(|error| error.code)?;
-                adopted.notice_sender_id = Some(sender_id.to_owned());
-                self.save_connect_seat(adopted, None)
-                    .map_err(|error| error.code)?;
+                ConnectSession::from_hosted_join(target.clone(), site, room, join)
+                    .map_err(|error| error.code)
             }
-            (_, Some(Err(error))) => return Err(error.code),
-            _ => return Err("room_kind_mismatch".into()),
+            (_, Some(Err(error))) => Err(error.code),
+            _ => Err("room_kind_mismatch".into()),
         }
-        Ok(())
     }
 }
 
