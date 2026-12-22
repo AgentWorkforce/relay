@@ -247,6 +247,53 @@ pub enum RelayCommands {
         #[arg(long, allow_hyphen_values = true)]
         body: Option<String>,
     },
+    /// Raise a blocker in the calling session's owner's Agent Relay inbox.
+    AskOwnerQuestion {
+        #[command(flatten)]
+        target: SessionSocket,
+        /// blocking when dependent work has stopped, urgent when the answer
+        /// is time-sensitive, normal otherwise.
+        #[arg(long, value_parser = ["blocking", "urgent", "normal"])]
+        severity: String,
+        /// Reuse the same key when retrying the same question.
+        #[arg(long, allow_hyphen_values = true)]
+        idempotency_key: String,
+        /// Offer Yes and No as the answers (choice ids yes and no).
+        #[arg(long, conflicts_with = "choice")]
+        yes_no: bool,
+        /// One answer to offer, as ID=LABEL (2–10 of them; the id is 1–64
+        /// letters, digits, _ or -).
+        #[arg(long, value_parser = id_and_text, allow_hyphen_values = true)]
+        choice: Vec<(String, String)>,
+        /// A choice's description, as ID=TEXT.
+        #[arg(long, value_parser = id_and_text, allow_hyphen_values = true)]
+        describe: Vec<(String, String)>,
+        /// Let the owner pick several choices.
+        #[arg(long)]
+        multi_select: bool,
+        /// Let the owner answer in words instead of a choice.
+        #[arg(long)]
+        allow_other: bool,
+        /// How long the question waits for its answer, 1–1440 minutes
+        /// (60 when omitted). Ask again with a new key once it expires.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=1440))]
+        expires_in_minutes: Option<u64>,
+        /// Ask through the Relay Connect room the calling session joined.
+        #[arg(long)]
+        connect: bool,
+        /// The question. Read from standard input when omitted.
+        #[arg(long, allow_hyphen_values = true)]
+        body: Option<String>,
+    },
+    /// Read a question the calling session sent to its owner's inbox.
+    GetOwnerQuestion {
+        #[command(flatten)]
+        target: SessionSocket,
+        request_id: String,
+        /// Read the question through the calling session's Relay Connect room.
+        #[arg(long)]
+        connect: bool,
+    },
     /// Join one channel as the calling session, so its posts are delivered
     /// (`POST /channels/subscribe`), or leave it with `--remove`. With
     /// `--create` a channel that does not exist yet is created and joined
@@ -516,6 +563,52 @@ impl SocketTarget<'_> {
 /// `whoami`, `register`, `read --socket`, `fetch-attachment`, `connect-send` and
 /// `subscribe-channel`. `None` for every
 /// other command.
+/// `ID=TEXT`, split at its first `=`.
+fn id_and_text(value: &str) -> std::result::Result<(String, String), String> {
+    match value.split_once('=') {
+        Some((id, text)) if !id.is_empty() => Ok((id.to_string(), text.to_string())),
+        _ => Err("use ID=TEXT, for example deploy=Deploy now".into()),
+    }
+}
+
+/// The structured options `--yes-no`, `--choice`, `--describe`,
+/// `--multi-select` and `--allow-other` give. A description naming no
+/// choice becomes a choice without a label, which the check refuses.
+fn owner_options(
+    yes_no: bool,
+    choices: &[(String, String)],
+    descriptions: &[(String, String)],
+    multi_select: bool,
+    allow_other: bool,
+) -> crate::relay::session_cli::OwnerOptions {
+    use crate::relay::session_cli::{OwnerChoice, OwnerOptions};
+    let mut choices: Vec<OwnerChoice> = choices
+        .iter()
+        .map(|(id, label)| OwnerChoice {
+            id: id.clone(),
+            label: label.clone(),
+            description: None,
+        })
+        .collect();
+    for (id, text) in descriptions {
+        match choices.iter_mut().find(|choice| choice.id == *id) {
+            Some(choice) => choice.description = Some(text.clone()),
+            None => choices.push(OwnerChoice {
+                id: id.clone(),
+                label: String::new(),
+                description: Some(text.clone()),
+            }),
+        }
+    }
+    OwnerOptions {
+        yes_no,
+        choices,
+        multi_select,
+        allow_other,
+        expires_in_minutes: None,
+    }
+}
+
 pub fn session_command(
     command: &RelayCommands,
 ) -> Option<(SocketTarget<'_>, SessionCommand, Option<&str>)> {
@@ -633,6 +726,43 @@ pub fn session_command(
             SessionCommand::ConnectSend { to: to.clone() },
             body.as_deref(),
         ),
+        RelayCommands::AskOwnerQuestion {
+            target,
+            severity,
+            idempotency_key,
+            yes_no,
+            choice,
+            describe,
+            multi_select,
+            allow_other,
+            expires_in_minutes,
+            connect,
+            body,
+        } => (
+            SocketTarget::Default(target),
+            SessionCommand::AskOwnerQuestion {
+                severity: severity.clone(),
+                idempotency_key: idempotency_key.clone(),
+                connect: *connect,
+                options: crate::relay::session_cli::OwnerOptions {
+                    expires_in_minutes: *expires_in_minutes,
+                    ..owner_options(*yes_no, choice, describe, *multi_select, *allow_other)
+                },
+            },
+            body.as_deref(),
+        ),
+        RelayCommands::GetOwnerQuestion {
+            target,
+            request_id,
+            connect,
+        } => (
+            SocketTarget::Default(target),
+            SessionCommand::GetOwnerQuestion {
+                request_id: request_id.clone(),
+                connect: *connect,
+            },
+            None,
+        ),
         RelayCommands::Read {
             socket: Some(socket),
             message_ref,
@@ -669,6 +799,9 @@ pub fn run(command: RelayCommands) -> Result<()> {
         | RelayCommands::ConnectSend { .. } => Err(user_error(
             "Name exactly one of --to, --address or --channel.",
         )),
+        RelayCommands::AskOwnerQuestion { .. } | RelayCommands::GetOwnerQuestion { .. } => {
+            unreachable!("owner question commands are handled by session_command")
+        }
         RelayCommands::Serve {
             socket,
             app_data_dir,
@@ -860,6 +993,16 @@ mod tests {
         &["read", "0123456789ab"],
         &["fetch-attachment", "f1"],
         &["connect-send", "--body", "hi"],
+        &[
+            "ask-owner-question",
+            "--severity",
+            "blocking",
+            "--idempotency-key",
+            "one",
+            "--body",
+            "Which branch?",
+        ],
+        &["get-owner-question", "huq_exampleid"],
         &["subscribe-channel", "planning"],
         &["subscribe", "owner/repo#1"],
         &["socket-request", "--method", "GET", "--path", "/whoami"],

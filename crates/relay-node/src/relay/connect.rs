@@ -160,6 +160,21 @@ pub trait ConnectJoinClient: Send + Sync + 'static {
             "This Relay Connect client cannot reach self-hosted rooms.",
         ))
     }
+
+    /// Submit or read a private owner question using only this room seat.
+    fn owner_question(
+        &self,
+        _site: &str,
+        _connect_id: &str,
+        _token: &Secret,
+        _body: &Value,
+    ) -> Result<Value, OutboundError> {
+        Err(OutboundError::new(
+            503,
+            "owner_inbox_unavailable",
+            "The owner inbox is unavailable in this Connect room.",
+        ))
+    }
 }
 
 pub struct CloudJoinClient;
@@ -316,6 +331,11 @@ fn cloud_roster_url(site: &str, id: &str, debug_override: Option<&str>) -> Strin
     format!("{}/participants", join.trim_end_matches("/join"))
 }
 
+fn cloud_owner_question_url(site: &str, id: &str, debug_override: Option<&str>) -> String {
+    let join = cloud_join_url(site, id, debug_override);
+    format!("{}/owner-questions", join.trim_end_matches("/join"))
+}
+
 fn cloud_invite_url(site: &str, id: &str, debug_override: Option<&str>) -> String {
     if let Some(join) = cloud_join_url(site, id, debug_override).strip_suffix("/join") {
         return join.replace("/cloud/connect/", "/connect/");
@@ -377,6 +397,60 @@ fn join_at(
 }
 
 impl ConnectJoinClient for CloudJoinClient {
+    fn owner_question(
+        &self,
+        site: &str,
+        connect_id: &str,
+        token: &Secret,
+        body: &Value,
+    ) -> Result<Value, OutboundError> {
+        #[cfg(debug_assertions)]
+        let debug_override = std::env::var(CONNECT_JOIN_OVERRIDE).ok();
+        #[cfg(not(debug_assertions))]
+        let debug_override: Option<String> = None;
+        let url = cloud_owner_question_url(site, connect_id, debug_override.as_deref());
+        let answer = cloud_http::send_blocking(
+            "POST",
+            &url,
+            Some(token.expose()),
+            Some(body),
+            Duration::from_secs(12),
+        )
+        .map_err(|error| {
+            error.access_blocked().map_or_else(
+                || OutboundError::new(
+                    503,
+                    "owner_inbox_unavailable",
+                    "Agent Relay could not reach the room's owner inbox. Reuse the same key if retrying.",
+                ),
+                |message| OutboundError::new(403, "cloudflare_access_blocked", message),
+            )
+        })?;
+        if answer.status == 429 {
+            return Err(OutboundError::owner_question_rate_limit(
+                "Relay Connect",
+                answer.retry_after_secs,
+            ));
+        }
+        if !answer.ok() {
+            let message = (answer.status < 500)
+                .then(|| answer.message())
+                .flatten()
+                .unwrap_or_else(|| {
+                    format!(
+                        "Agent Relay refused the owner question (HTTP {}).",
+                        answer.status
+                    )
+                });
+            return Err(OutboundError::new(
+                answer.status,
+                "owner_question_refused",
+                message,
+            ));
+        }
+        Ok(answer.body)
+    }
+
     fn join(
         &self,
         link: &str,
@@ -2279,6 +2353,14 @@ impl ConnectState {
 }
 
 impl Core {
+    /// Whether `target` asks its owner through the Relay Connect room it
+    /// joined: a hosted room has an owner inbox route; a self-hosted Control
+    /// room has none, so its session asks through its workspace instead.
+    pub(crate) fn owner_questions_via_connect(&self, target: &Target) -> bool {
+        self.connect_for(target)
+            .is_some_and(|room| !room.is_control_room())
+    }
+
     pub(crate) fn connect_for(&self, target: &Target) -> Option<ConnectSession> {
         self.connect
             .lock()
@@ -3782,6 +3864,71 @@ mod tests {
         assert!(error.message.contains("safe to retry"));
     }
 
+    #[test]
+    fn an_owner_question_rate_limit_preserves_the_wait_and_does_not_retry() {
+        use std::io::{BufRead, Read, Write};
+
+        for retry_after in [Some(42), None] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let site = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = std::io::BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(
+                    line.trim_end(),
+                    "POST /cloud/connect/room/owner-questions HTTP/1.1"
+                );
+                let mut content_length = 0;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                reader.read_exact(&mut vec![0; content_length]).unwrap();
+                let retry_header = retry_after
+                    .map(|seconds| format!("Retry-After: {seconds}\r\n"))
+                    .unwrap_or_default();
+                let body = r#"{"error":{"code":"rate_limited","message":"Limit reached"}}"#;
+                write!(
+                    reader.into_inner(),
+                    "HTTP/1.1 429 Too Many Requests\r\n{retry_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+
+            let error = CloudJoinClient
+                .owner_question(
+                    &site,
+                    "room",
+                    &Secret::new("fixture-seat"),
+                    &json!({"question":"Which branch?","severity":"blocking","idempotency_key":"fixture"}),
+                )
+                .unwrap_err();
+            server.join().unwrap();
+            assert_eq!(error.status, 429);
+            assert_eq!(error.code, "rate_limited");
+            assert_eq!(error.retry_after_secs, retry_after);
+            assert!(error.message.contains("HTTP 429"));
+            if retry_after.is_some() {
+                assert!(error.message.contains("Wait 42 seconds"));
+            } else {
+                assert!(error.message.contains("Report the rate limit"));
+            }
+        }
+    }
+
     /// An Access block names the origin the join went to, never its path.
     #[test]
     fn an_access_blocked_join_names_the_origin() {
@@ -4088,9 +4235,31 @@ mod tests {
     }
 
     #[test]
+    fn a_rooms_owner_questions_follow_its_join_site_and_debug_override() {
+        assert_eq!(
+            cloud_owner_question_url("https://agentrelay.com/", "c-1", None),
+            "https://agentrelay.com/cloud/connect/c-1/owner-questions"
+        );
+        assert_eq!(
+            cloud_owner_question_url(
+                "https://agentrelay.com",
+                "c-1",
+                Some("http://127.0.0.1:4000")
+            ),
+            "http://127.0.0.1:4000/cloud/connect/c-1/owner-questions"
+        );
+    }
+
+    #[test]
     fn a_site_builds_unreadable_invitation_is_retryable_not_a_hosted_join() {
         let url = "https://relay.example/connect/x.json";
-        let answer = |status: u16, body: Value| Ok(cloud_http::Answer { status, body });
+        let answer = |status: u16, body: Value| {
+            Ok(cloud_http::Answer {
+                status,
+                body,
+                retry_after_secs: None,
+            })
+        };
         let failed = |result: Option<Result<ControlInvitation, OutboundError>>| {
             let error = result.unwrap().unwrap_err();
             (error.status, error.code)

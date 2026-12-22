@@ -19,6 +19,7 @@ const MAX_BODY: u64 = 4 * 1024 * 1024;
 pub struct Answer {
     pub status: u16,
     pub body: Value,
+    pub retry_after_secs: Option<u64>,
 }
 
 impl Answer {
@@ -382,6 +383,7 @@ fn answer_of(raw: Raw) -> Answer {
     Answer {
         status: raw.status,
         body,
+        retry_after_secs: raw.retry_after.map(|wait| wait.as_secs()),
     }
 }
 
@@ -704,7 +706,11 @@ mod tests {
 
     #[test]
     fn a_failure_keeps_only_cloud_s_one_line_message() {
-        let answer = |body| Answer { status: 400, body };
+        let answer = |body| Answer {
+            status: 400,
+            body,
+            retry_after_secs: None,
+        };
         assert_eq!(
             answer(json!({"error": {"message": "Workspace not found"}})).message(),
             Some("Workspace not found".into())
@@ -727,11 +733,13 @@ mod tests {
         let answer = Answer {
             status: 200,
             body: json!({"ok": true, "data": {"a": 1}}),
+            retry_after_secs: None,
         };
         assert_eq!(answer.inner(), &json!({"a": 1}));
         let bare = Answer {
             status: 200,
             body: json!({"a": 2}),
+            retry_after_secs: None,
         };
         assert_eq!(bare.inner(), &json!({"a": 2}));
     }

@@ -13,6 +13,8 @@
 //! Bash(<probe> read --socket <socket> *)
 //! Bash(<probe> send --socket <socket> *)
 //! Bash(<probe> connect-send --socket <socket> *)
+//! Bash(<probe> ask-owner-question --socket <socket> *)
+//! Bash(<probe> get-owner-question --socket <socket> *)
 //! Bash(<probe> fetch-attachment --socket <socket> *)
 //! Bash(<probe> agents --socket <socket>)
 //! Bash(<probe> whoami --socket <socket>)
@@ -83,6 +85,8 @@ impl PermissionRules {
             format!("Bash({} *)", command("send")),
             // A reply in a Relay Connect room (`connect::connect_reply_line`).
             format!("Bash({} *)", command("connect-send")),
+            format!("Bash({} *)", command("ask-owner-question")),
+            format!("Bash({} *)", command("get-owner-question")),
             // An attachment this session was sent (`outbound::fetch_hint`).
             format!("Bash({} *)", command("fetch-attachment")),
             // The `[agents: …]` line.
@@ -302,6 +306,8 @@ mod tests {
                 format!("Bash({probe} read {on} *)"),
                 format!("Bash({probe} send {on} *)"),
                 format!("Bash({probe} connect-send {on} *)"),
+                format!("Bash({probe} ask-owner-question {on} *)"),
+                format!("Bash({probe} get-owner-question {on} *)"),
                 format!("Bash({probe} fetch-attachment {on} *)"),
                 format!("Bash({probe} agents {on})"),
                 format!("Bash({probe} whoami {on})"),
@@ -386,7 +392,7 @@ mod tests {
         };
         // Claude's seven permissions intentionally exclude Codex-only
         // registration. Do not couple this check to Codex's rule count.
-        assert_eq!(rules.rules().len(), 7);
+        assert_eq!(rules.rules().len(), 9);
     }
 
     #[test]

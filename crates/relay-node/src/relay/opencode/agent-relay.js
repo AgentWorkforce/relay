@@ -15,8 +15,11 @@
 //   POST /session/<id>/prompt_async   (one text part, a msg_relay_ id)
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
+import { execFile } from "node:child_process";
+import { pathToFileURL } from "node:url";
 
 const RUNTIME = __RUNTIME__;
 const VERSION = __VERSION__;
@@ -135,6 +138,157 @@ async function tagV1(input, output) {
 function tagV2(event) {
   const id = event?.env?.OPENCODE_SESSION_ID;
   if (typeof id === "string" && SESSION.test(id)) event.env.AGENT_RELAY_OPENCODE_SESSION = id;
+}
+
+// The probe's flags for an ask_owner_question tool call. Each value rides
+// in one `--flag=value` argument, so none can be read as another flag.
+const CHOICE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+function ownerQuestionArgs(input) {
+  const args = ["--severity", String(input.severity ?? ""), `--idempotency-key=${input.idempotency_key ?? ""}`];
+  if (input.yes_no === true) args.push("--yes-no");
+  if (input.choices !== undefined && !Array.isArray(input.choices)) throw new Error("choices must be a list of {id, label, description?}.");
+  const choices = input.choices ?? [];
+  for (const choice of choices) {
+    // An id with "=" or any other character would be split differently by the probe.
+    if (typeof choice?.id !== "string" || !CHOICE_ID.test(choice.id) || typeof choice.label !== "string") {
+      throw new Error("Each choice needs an id of 1-64 letters, digits, _ or - and a label.");
+    }
+    args.push(`--choice=${choice.id}=${choice.label}`);
+  }
+  for (const choice of choices) {
+    if (choice.description !== undefined && typeof choice.description !== "string") {
+      throw new Error("A choice description must be text.");
+    }
+    if (choice.description) args.push(`--describe=${choice.id}=${choice.description}`);
+  }
+  if (input.multi_select === true) args.push("--multi-select");
+  if (input.allow_other === true) args.push("--allow-other");
+  if (input.expires_in_minutes !== undefined) {
+    const minutes = Number(input.expires_in_minutes);
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) throw new Error("expires_in_minutes must be 1-1440.");
+    args.push(`--expires-in-minutes=${minutes}`);
+  }
+  return args;
+}
+
+function ownerTools() {
+  const probe = process.env.AGENT_RELAY_OPENCODE_OWNER_PROBE ?? "";
+  const socket = process.env.AGENT_RELAY_OPENCODE_OWNER_SOCKET ?? "";
+  if (!path.isAbsolute(probe) || !path.isAbsolute(socket)) return [];
+  const run = (command, args, sessionID, question) => {
+    if (!SESSION.test(sessionID ?? "")) throw new Error("Agent Relay could not identify this OpenCode session.");
+    // The session id comes from OpenCode's execution context. The probe
+    // verifies the child process, its managed parent and that exact session.
+    return new Promise((resolve, reject) => {
+      const child = execFile(probe, [command, "--socket", socket, ...args], {
+        env: { ...process.env, AGENT_RELAY_OPENCODE_SESSION: sessionID },
+        maxBuffer: 64 * 1024,
+        timeout: 20_000,
+      }, (error, stdout, stderr) => {
+        if (error) {
+          let message;
+          try { message = JSON.parse(stdout).error?.message; } catch {}
+          reject(new Error(message || stderr.trim() || "Agent Relay could not confirm the owner inbox response."));
+        } else {
+          resolve(stdout.trim());
+        }
+      });
+      child.stdin.on("error", () => {});
+      child.stdin.end(question);
+    });
+  };
+  return [
+    {
+      name: "ask_owner_question",
+      description: "Raise a blocker immediately in the owner's Agent Relay inbox. Set yes_no for a yes/no question, or give 2-10 choices for other fixed answers.",
+      properties: {
+        question: { type: "string" },
+        severity: {
+          type: "string",
+          enum: ["blocking", "urgent", "normal"],
+          description: "blocking when dependent work has stopped, urgent when time-sensitive, else normal.",
+        },
+        idempotency_key: { type: "string", description: "Reuse the key when retrying this question." },
+        yes_no: { type: "boolean", description: "Offer Yes and No (choice ids yes and no)." },
+        choices: {
+          type: "array",
+          minItems: 2,
+          maxItems: 10,
+          description: "Fixed answers to offer, in place of yes_no.",
+          items: {
+            type: "object",
+            properties: { id: { type: "string" }, label: { type: "string" }, description: { type: "string" } },
+            required: ["id", "label"],
+            additionalProperties: false,
+          },
+        },
+        multi_select: { type: "boolean", description: "Let the owner pick several choices." },
+        allow_other: { type: "boolean", description: "Let the owner answer in words instead." },
+        expires_in_minutes: {
+          type: "integer",
+          minimum: 1,
+          maximum: 1440,
+          description: "How long the question waits (60 when omitted). Ask again with a new key once it expires.",
+        },
+      },
+      required: ["question", "severity", "idempotency_key"],
+      execute: async (input, context) => run("ask-owner-question", ownerQuestionArgs(input), context.sessionID, input.question),
+    },
+    {
+      name: "get_owner_question",
+      description: "Check an owner question raised by this OpenCode session; choice_ids name the chosen answers.",
+      properties: { request_id: { type: "string" } },
+      required: ["request_id"],
+      execute: (input, context) => run("get-owner-question", [input.request_id], context.sessionID),
+    },
+  ];
+}
+
+async function ownerToolsV1() {
+  const tools = ownerTools();
+  if (!tools.length) return {};
+  // OpenCode installs its V1 plugin SDK beside its global config. Resolve it
+  // there because Relay's private spawn plugin lives outside that directory.
+  const xdg = process.env.XDG_CONFIG_HOME ?? "";
+  const config = path.isAbsolute(xdg) ? xdg : path.join(os.homedir(), ".config");
+  const sdk = path.join(config, "opencode", "node_modules", "@opencode-ai", "plugin");
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(sdk, "package.json"), "utf8"));
+    const exported = manifest.exports?.["./tool"] ?? manifest.exports?.["."];
+    const relative = typeof exported === "string" ? exported : exported?.import;
+    if (typeof relative !== "string") return {};
+    const entry = path.resolve(sdk, relative);
+    if (!entry.startsWith(sdk + path.sep)) return {};
+    const { tool } = await import(pathToFileURL(entry).href);
+    const z = tool.schema;
+    const zod = (schema) => {
+      if (schema.enum) return z.enum(schema.enum);
+      if (schema.type === "boolean") return z.boolean();
+      if (schema.type === "integer") return z.number().int().min(schema.minimum).max(schema.maximum);
+      if (schema.type === "array") return z.array(zod(schema.items)).min(schema.minItems).max(schema.maxItems);
+      if (schema.type === "object") {
+        return z.object(Object.fromEntries(Object.entries(schema.properties).map(([key, field]) => [
+          key,
+          schema.required.includes(key) ? zod(field) : zod(field).optional(),
+        ])));
+      }
+      return z.string();
+    };
+    return Object.fromEntries(tools.map(({ name, description, properties, required, execute }) => [
+      name,
+      tool({
+        description,
+        args: Object.fromEntries(Object.entries(properties).map(([key, schema]) => {
+          const field = zod(schema);
+          return [key, required.includes(key) ? field : field.optional()];
+        })),
+        execute,
+      }),
+    ]));
+  } catch {
+    return {};
+  }
 }
 
 function errorStatus(error) {
@@ -489,7 +643,7 @@ const AgentRelay = async ({ client, directory }) => {
   if (!release) return {};
   const tagging = { "shell.env": tagV1 };
   if (process.env.AGENT_RELAY_MANAGED_SESSION_MARKER) {
-    return {...tagging, dispose: managedTagging(release)};
+    return {...tagging, tool: await ownerToolsV1(), dispose: managedTagging(release)};
   }
   if (!client?._client?.getConfig) return tagging;
   const runtime = await serve({ api: v1Adapter(client), directory, release });
@@ -529,7 +683,21 @@ async function setupV2(context) {
   }
   if (process.env.AGENT_RELAY_MANAGED_SESSION_MARKER) {
     const dispose = managedTagging(release);
-    return async () => { await shell.dispose(); dispose(); };
+    const tools = ownerTools();
+    let registration;
+    try {
+      if (tools.length) registration = await context.tool.transform((editor) => {
+        for (const { name, description, properties, required, execute } of tools) {
+          editor.add({
+            name,
+            description,
+            input: { type: "object", properties, required, additionalProperties: false },
+            execute: async (input, call) => ({ content: await execute(input, call) }),
+          });
+        }
+      });
+    } catch {}
+    return async () => { await registration?.dispose(); await shell.dispose(); dispose(); };
   }
   const statuses = new Map();
   const pendingPrompts = new Map();
