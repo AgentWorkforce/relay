@@ -63,18 +63,27 @@ command says about itself (`relay::antigravity::caller`). On macOS and Linux:
 whoami'` does. The arguments left are not proof, since any chat's shell can
   `exec` the same ones. The process keeps its kernel start time, though, and a
   response's commands start before the next response begins. The caller is
-  named only when one chat alone had a `run_command` to start at that moment
-  and that command ends in the program now running. The process must also have
-  a terminal, which hooks and MCP servers do not.
+  named only when one chat alone had anything to start at that moment and its
+  command ends in the program now running. A `run_command` that has not
+  exited, a workflow and any tool step that has not ended count. The process
+  must also have a terminal, which hooks and MCP servers normally do not.
 
-Anything less certain is refused with `not_a_relay_session`: two chats that
-started commands within the same few seconds, a transcript that cannot be read
+Anything less certain is refused with `not_a_relay_session`: for a replaced shell,
+two chats with something to start at the same moment, a transcript that cannot be read
 or has no times, or a last command with shell expansions (`"$HOME"`, `~`,
 globs). Following the call with another command (`...; rc=$?; echo $rc`) keeps
 the shell, and with it the exact script. MCP calls do not depend on any of
 this.
 
-A `PreToolUse` hook can rewrite `CommandLine` after it is recorded. That can
-make a shell show a script its chat never recorded, so such a call is normally
-refused. It passes as another chat's only if that chat started a command with
-exactly that script within the same few seconds.
+### Limits
+
+These need a claim signed by Antigravity's runtime to close:
+
+- A shell can show a script its chat never recorded, through a `PreToolUse`
+  hook that rewrites `CommandLine` or by `exec zsh -c '<script>'`. It passes as
+  another chat's if that chat recorded exactly that script in a response that
+  had begun, and whose next response had not, when the shell started. Refusing
+  every such overlap would refuse chats that work side by side.
+- A hook or MCP server is in no transcript. One written to deceive can open a
+  terminal for itself and `exec` with the arguments of a command another chat
+  is starting at that moment.

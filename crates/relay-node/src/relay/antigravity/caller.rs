@@ -13,10 +13,12 @@
 //! nothing alone: any chat's shell can `exec` a program with the arguments
 //! another chat recorded. What `exec` cannot change is when the kernel started
 //! the process. Antigravity dates each model response, and starts a response's
-//! commands before the next one, so the process belongs to a chat that had a
-//! command to start at that moment. A caller is named only when exactly one
-//! chat did, and that command ends in the program now running: the chat that
-//! really started it always counts, so it can hide behind no other.
+//! commands before the next one, so the process belongs to a chat that had
+//! something to start at that moment. A caller is named only when exactly one
+//! chat did, and its command ends in the program now running. A chat's own
+//! `run_command` and workflows always count, so what they start hides behind no
+//! other chat. A hook or MCP server is not in the transcript; it is told apart
+//! by having no terminal, which one written to deceive can give itself.
 //!
 //! On Windows the tool command runs inside the shell that would be its
 //! witness and can rewrite what that shell shows: under `cmd` it can `set` the
@@ -271,47 +273,51 @@ impl Running<'_> {
     }
 }
 
+/// Marks a redirection the shell acts on, to tell it from quoted text.
+const REDIRECTS: char = '\u{1}';
+
 /// The words of the last simple command in `script`, without its variable
 /// assignments and redirections: the arguments a shell that replaces itself
 /// with that command gives it. Expansions are left as written, so a command
 /// that has any equals no process's arguments.
 fn last_command(script: &str) -> Option<Vec<String>> {
-    let mut start = 0;
-    let (mut single, mut double, mut escaped) = (false, false, false);
-    let mut previous = ' ';
     let script = script.trim_end_matches(|c: char| c.is_whitespace() || c == ';');
-    for (at, ch) in script.char_indices() {
-        if escaped {
-            escaped = false;
-            previous = ' ';
-            continue;
-        }
+    let (mut single, mut double, mut escaped) = (false, false, false);
+    let mut last = String::new();
+    let mut chars = script.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let bare = !single && !double && !escaped;
         match ch {
+            _ if escaped => escaped = false,
             '\\' if !single => escaped = true,
             '\'' if !double => single = !single,
             '"' if !single => double = !double,
-            ';' | '\n' | '|' if !single && !double => start = at + 1,
-            // Not the `&` of `2>&1` or `&>file`.
-            '&' if !single
-                && !double
-                && !matches!(previous, '>' | '<')
-                && !script[at + 1..].starts_with('>') =>
-            {
-                start = at + 1
+            ';' | '\n' | '|' if bare => {
+                last.clear();
+                continue;
             }
+            // Not the `&` of `2>&1` or `&>file`.
+            '&' if bare && !last.ends_with(['<', '>']) && chars.peek() != Some(&'>') => {
+                last.clear();
+                continue;
+            }
+            '<' | '>' if bare => last.push(REDIRECTS),
             _ => {}
         }
-        previous = ch;
+        last.push(ch);
     }
-    let mut words = shell_words::split(&script[start..]).ok()?.into_iter();
+    let mut words = shell_words::split(&last).ok()?.into_iter();
     let mut command = Vec::new();
     while let Some(word) = words.next() {
-        let target = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
-        if target.starts_with(['<', '>']) {
+        if let Some((before, _)) = word.split_once(REDIRECTS) {
             // `> file` names its target in the next word, `>file` in this one.
-            if target.ends_with(['<', '>', '&']) {
+            if word.ends_with(['<', '>', '&']) {
                 words.next()?;
             }
+            if before.chars().all(|c| c.is_ascii_digit() || c == '&') {
+                continue;
+            }
+            command.push(before.to_owned());
             continue;
         }
         let assigns = word.split_once('=').is_some_and(|(name, _)| {
@@ -319,19 +325,32 @@ fn last_command(script: &str) -> Option<Vec<String>> {
                 && !name.starts_with(|c: char| c.is_ascii_digit())
                 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         });
-        if !(command.is_empty() && assigns) {
+        // Each of these gives way to the command after it.
+        let prefix = assigns || matches!(word.as_str(), "exec" | "command" | "env");
+        if !(command.is_empty() && prefix) {
             command.push(word);
         }
     }
     (!command.is_empty()).then_some(command)
 }
 
+/// Whether a finished `run_command` step's `content` says its command exited.
+/// The line follows the step's two times, or a notice that the output was cut.
+fn says_exited(content: &str) -> bool {
+    let mut lines = content.lines().skip(2);
+    let exited = |line: &str| line.starts_with("Command exited with code ");
+    lines.next().is_some_and(|line| {
+        exited(line)
+            || (line.starts_with("The tool's output was truncated") && lines.take(6).any(exited))
+    })
+}
+
 /// What a chat's transcript says about one tool process.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Launches {
-    /// The chat had a command to start when the process started.
+    /// The chat had something to start when the process started.
     possible: bool,
-    /// Such a command is what the process runs.
+    /// A command it had to start then is what the process runs.
     matched: bool,
 }
 
@@ -343,8 +362,9 @@ struct LaunchScan<'a> {
     /// When the model response after the row being read began: by then the
     /// commands of the response before it had started. None at the newest.
     next_response: Option<i64>,
-    /// Steps read since that response whose command has exited.
-    exited: Vec<i64>,
+    /// Steps read since that response that have ended, each with whether its
+    /// command exited.
+    ended: Vec<(i64, bool)>,
     /// A response without a time was read, so times cannot bound the scan.
     untimed: bool,
     found: Launches,
@@ -367,14 +387,13 @@ impl LaunchScan<'_> {
             }
             Some("PLANNER_RESPONSE") => self.response(&row),
             _ => {
-                let exited = row["content"].as_str().is_some_and(|content| {
-                    content
-                        .lines()
-                        .nth(2)
-                        .is_some_and(|line| line.starts_with("Command exited with code "))
-                });
-                if exited && row["status"].as_str() == Some("DONE") {
-                    self.exited.extend(row["step_index"].as_i64());
+                let status = row["status"].as_str();
+                if let (Some(step), Some("DONE" | "ERROR" | "CANCELED" | "INVALID")) =
+                    (row["step_index"].as_i64(), status)
+                {
+                    let exited =
+                        status == Some("DONE") && row["content"].as_str().is_some_and(says_exited);
+                    self.ended.push((step, exited));
                 }
                 Some(false)
             }
@@ -400,17 +419,32 @@ impl LaunchScan<'_> {
         });
         let step = row["step_index"].as_i64();
         for (index, call) in (1..).zip(row["tool_calls"].as_array().into_iter().flatten()) {
-            // The process runs now, so a command that exited is not it.
-            let exited = step.is_some_and(|step| self.exited.contains(&(step + index)));
-            if !in_time || exited || call["name"].as_str() != Some("run_command") {
+            if !in_time {
+                continue;
+            }
+            let ended = step
+                .and_then(|step| step.checked_add(index))
+                .and_then(|step| self.ended.iter().find(|(ended, _)| *ended == step));
+            // The process runs now, so a command that exited is not it. A
+            // workflow may leave processes behind; any other tool may run a
+            // hook, which ends before its step does.
+            let over = match call["name"].as_str() {
+                Some("run_command") => ended.is_some_and(|(_, exited)| *exited),
+                Some("run_workflow") => false,
+                _ => ended.is_some(),
+            };
+            if over {
                 continue;
             }
             self.found.possible = true;
+            if call["name"].as_str() != Some("run_command") {
+                continue;
+            }
             self.found.matched |= call["args"]["CommandLine"]
                 .as_str()
                 .is_some_and(|recorded| self.running.came_from(recorded));
         }
-        self.exited.clear();
+        self.ended.clear();
         self.next_response = began;
         Some(matches!((began, self.started), (Some(began), Some(started))
             if began < started - LAUNCH_SLACK_MS))
@@ -448,7 +482,7 @@ fn launches(
         running,
         started,
         next_response: None,
-        exited: Vec::new(),
+        ended: Vec::new(),
         untimed: false,
         found: Launches::default(),
     };
@@ -757,6 +791,15 @@ mod scan_tests {
             ("probe whoami > /tmp/out 2>/dev/null", "probe|whoami"),
             ("probe whoami &>/tmp/out", "probe|whoami"),
             ("probe send --body \"$TEXT\"", "probe|send|--body|$TEXT"),
+            (
+                "probe send --body '> quoted' 2>&1",
+                "probe|send|--body|> quoted",
+            ),
+            ("probe send --body a\\>b", "probe|send|--body|a>b"),
+            ("probe send a>out", "probe|send|a"),
+            ("sleep 1; exec probe whoami", "probe|whoami"),
+            ("env FOO=1 probe whoami", "probe|whoami"),
+            ("command probe env", "probe|env"),
         ] {
             assert_eq!(words(script).as_deref(), Some(expected), "{script}");
         }

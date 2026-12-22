@@ -527,11 +527,16 @@ fn runtime_running(
     (config, table)
 }
 
-fn write_rows(config: &AntigravityConfig, sid: &str, rows: &[Value]) {
+fn transcript_path(config: &AntigravityConfig, sid: &str) -> PathBuf {
     let logs = config.brain().join(sid).join(".system_generated/logs");
-    std::fs::create_dir_all(&logs).unwrap();
+    logs.join("transcript_full.jsonl")
+}
+
+fn write_rows(config: &AntigravityConfig, sid: &str, rows: &[Value]) {
+    let path = transcript_path(config, sid);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
-    std::fs::write(logs.join("transcript_full.jsonl"), text).unwrap();
+    std::fs::write(path, text).unwrap();
 }
 
 fn prompt(second: u32) -> Value {
@@ -639,12 +644,61 @@ fn a_replaced_shell_counts_chats_whose_database_is_closed() {
 
     // A sibling whose transcript cannot be read may have.
     write_rows(&config, SID_A, &[prompt(90), response(1, 95, &[command])]);
-    write_rows(
-        &config,
-        SID_B,
-        &[json!("not a row"), json!({"type":"PLANNER_RESPONSE"})],
-    );
+    let sibling = transcript_path(&config, SID_B);
+    write_rows(&config, SID_B, &[prompt(10), response(1, 20, &[])]);
+    assert_eq!(named(&config, &table).as_deref(), Some(SID_A));
+    std::fs::write(&sibling, "{ not json\n").unwrap();
     assert_eq!(named(&config, &table), None);
+
+    // One last written before the process started cannot have started it, and
+    // is not read at all.
+    let day = chrono::DateTime::parse_from_rfc3339(&at(0)).unwrap();
+    let before = std::time::UNIX_EPOCH
+        + std::time::Duration::from_secs(day.timestamp() as u64 + u64::from(STARTED) - 5);
+    let file = std::fs::File::options().write(true).open(&sibling).unwrap();
+    file.set_modified(before).unwrap();
+    assert_eq!(named(&config, &table).as_deref(), Some(SID_A));
+}
+
+#[test]
+fn a_replaced_shell_counts_everything_a_sibling_may_have_started() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, table) = runtime_running(home.path(), &[SID_A, SID_B], WHOAMI);
+    let command = "agent-relay-probe whoami --json";
+    write_rows(&config, SID_A, &[prompt(90), response(1, 95, &[command])]);
+    let tool = |name: &str, outcome: Option<Value>| {
+        let mut call = response(1, 95, &[]);
+        call["tool_calls"] = json!([{"name":name,"args":{}}]);
+        let mut rows = vec![prompt(90), call];
+        rows.extend(outcome);
+        write_rows(&config, SID_B, &rows);
+        named(&config, &table)
+    };
+    let done = || Some(result(2, 98, "DONE", "ok"));
+    // A workflow runs code, and may leave it running. Any other tool can run
+    // a hook, until its step ends.
+    assert_eq!(tool("run_workflow", None), None);
+    assert_eq!(tool("run_workflow", done()), None);
+    assert_eq!(tool("read_file", None), None);
+    assert_eq!(tool("read_file", done()).as_deref(), Some(SID_A));
+
+    // A command has ended only once its result says it exited.
+    let truncated =
+        "The tool's output was truncated due to being too long.\n\nHere is a preview:\n";
+    for (outcome, named) in [
+        ("Command exited with code 0.".to_owned(), Some(SID_A)),
+        (
+            format!("{truncated}Command exited with code 0."),
+            Some(SID_A),
+        ),
+        ("Command sent to the background".to_owned(), None),
+    ] {
+        assert_eq!(
+            tool("run_command", Some(result(2, 98, "DONE", &outcome))).as_deref(),
+            named,
+            "{outcome}"
+        );
+    }
 }
 
 #[test]
@@ -698,6 +752,24 @@ fn a_shell_showing_another_chats_command_must_have_started_with_it() {
         ],
     );
     assert_eq!(named(&config, &table), None);
+
+    // Nor when that command left no word of its end: only its time tells.
+    let earlier = |next| {
+        [
+            prompt(10),
+            response(1, 20, &[command]),
+            response(3, next, &[]),
+        ]
+    };
+    write_rows(&config, SID_A, &earlier(97));
+    assert_eq!(named(&config, &table), None);
+    write_rows(&config, SID_A, &earlier(99));
+    assert_eq!(named(&config, &table).as_deref(), Some(SID_A));
+    write_rows(&config, SID_A, &[prompt(90), response(1, 103, &[command])]);
+    assert_eq!(named(&config, &table), None);
+    write_rows(&config, SID_A, &[prompt(90), response(1, 102, &[command])]);
+    assert_eq!(named(&config, &table).as_deref(), Some(SID_A));
+    write_rows(&config, SID_A, &earlier(30));
 
     // Two chats that ran the same command at different times are told apart,
     // and a new message does not take a running command from its chat.
