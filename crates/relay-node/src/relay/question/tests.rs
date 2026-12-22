@@ -2570,12 +2570,25 @@ struct InboxCloud {
     switched: std::sync::atomic::AtomicBool,
     /// A filing made again under a key ending with this waits for a permit.
     refile_gate: Option<(String, Arc<tokio::sync::Semaphore>)>,
+    /// Every cancel fails as out of reach while this is set.
+    cancel_fails: std::sync::atomic::AtomicBool,
+    /// Another account signs in while a read is answered.
+    switch_on_read: std::sync::atomic::AtomicBool,
 }
 
 impl InboxCloud {
     fn switch_account(&self) {
         self.switched
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// The first account signs in again.
+    fn switch_back(&self) {
+        self.switched
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn fail_cancels(&self, fail: bool) {
+        self.cancel_fails
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
     fn new(reads: impl IntoIterator<Item = Value>) -> Arc<InboxCloud> {
         Arc::new(InboxCloud {
@@ -2741,12 +2754,23 @@ impl crate::relay::cloud_session::CloudAccess for InboxCloud {
                 Ok(answer)
             });
         }
+        if kind_of(&body) == "cancel" && self.cancel_fails.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Box::pin(async { Err(crate::relay::cloud_session::CloudError::Unreachable) });
+        }
         if kind_of(&body) == "cancel" && !self.cancel_delay.is_zero() {
             let delay = self.cancel_delay;
             return Box::pin(async move {
                 tokio::time::sleep(delay).await;
                 Ok(json!({"status": "cancelled"}))
             });
+        }
+        if kind_of(&body) == "read"
+            && self
+                .switch_on_read
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.switch_account();
         }
         let answer = match kind_of(&body) {
             "read" => {
@@ -4524,4 +4548,246 @@ async fn items_left_open_by_an_earlier_run_are_cancelled_at_start() {
         !open_items::read(&dir).contains_key(&reference)
     })
     .await;
+}
+
+/// A saved item whose cancel does not go through (the inbox out of reach,
+/// say at a start while offline) is kept, and cancelled at a later sweep.
+#[tokio::test]
+async fn a_left_item_whose_cancel_fails_is_kept_for_the_next_sweep() {
+    use super::inbox_transport::open_items;
+    let (base, _hits) = relaycast(false);
+    let asker = spawned_with_process(
+        "asker-cancel-fails",
+        Target::new(SessionKind::ClaudeTerminal, "sess-cancel-fails"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "pending"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            spawner: Arc::new(Running),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    let dir = core.config.app_data_dir.clone();
+    let input = two_questions();
+    let Escalation::Sent { reference, .. } =
+        core.escalate_question(&asker, asked_two(&input)).await
+    else {
+        panic!("filed");
+    };
+    let mut left = open_items::read(&dir)[&reference].clone();
+    left.items = vec!["huq_left0001".into(), "huq_left0002".into()];
+    open_items::remember(&dir, "qcafef00d", left);
+    cloud.fail_cancels(true);
+    assert_eq!(core.cancel_left_inbox_items().await, 1, "kept, not dropped");
+    assert_eq!(
+        open_items::read(&dir)["qcafef00d"].items,
+        ["huq_left0001", "huq_left0002"]
+    );
+    cloud.fail_cancels(false);
+    assert_eq!(core.cancel_left_inbox_items().await, 0);
+    assert!(!open_items::read(&dir).contains_key("qcafef00d"));
+    assert!(cancelled_ids(&cloud).contains("huq_left0002"));
+}
+
+/// The watcher's own cancel that does not go through keeps the items on
+/// disk for the sweep, rather than forgetting them.
+#[tokio::test]
+async fn a_watchers_failed_cancel_keeps_its_items_on_disk() {
+    use super::inbox_transport::open_items;
+    let (base, _hits) = relaycast(false);
+    let asker = spawned_with_process(
+        "asker-watch-cancel-fails",
+        Target::new(SessionKind::ClaudeTerminal, "sess-watch-cancel-fails"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "pending"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            spawner: Arc::new(Running),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    let dir = core.config.app_data_dir.clone();
+    let input = two_questions();
+    let Escalation::Sent { reference, .. } =
+        core.escalate_question(&asker, asked_two(&input)).await
+    else {
+        panic!("filed");
+    };
+    until("an item read", || !cloud.calls("read").is_empty()).await;
+    cloud.fail_cancels(true);
+    expire_now(&reference);
+    core.expire_question(&reference).await;
+    until("the watcher tried its cancels", || {
+        cloud.calls("cancel").len() >= 2
+    })
+    .await;
+    tokio::time::sleep(owner_inbox::POLL * 3).await;
+    assert_eq!(
+        open_items::read(&dir)[&reference].items,
+        ["huq_item0001", "huq_item0002"],
+        "kept for the sweep"
+    );
+}
+
+/// The sweep goes on while the core runs: items an account switch left
+/// behind after a clean start are cancelled once that account is back.
+#[tokio::test]
+async fn the_sweep_goes_on_and_cancels_items_once_their_account_is_back() {
+    use super::inbox_transport::open_items;
+    let (base, _hits) = relaycast(false);
+    let asker = spawned_with_process(
+        "asker-sweep-on",
+        Target::new(SessionKind::ClaudeTerminal, "sess-sweep-on"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "pending"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            spawner: Arc::new(Running),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    let dir = core.config.app_data_dir.clone();
+    // A clean start: nothing on disk.
+    tokio::spawn(core.clone().cancel_left_inbox_items_loop());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let input = two_questions();
+    let Escalation::Sent { reference, .. } =
+        core.escalate_question(&asker, asked_two(&input)).await
+    else {
+        panic!("filed");
+    };
+    until("an item read", || !cloud.calls("read").is_empty()).await;
+    cloud.switch_account();
+    until("the session told", || !injector.typed().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(open_items::read(&dir).contains_key(&reference));
+    assert!(cancelled_ids(&cloud).is_empty());
+    cloud.switch_back();
+    until("its items cancelled by the sweep", || {
+        cancelled_ids(&cloud).len() == 2
+    })
+    .await;
+    until("its entry dropped", || {
+        !open_items::read(&dir).contains_key(&reference)
+    })
+    .await;
+}
+
+/// The sweep leaves alone a question this run is still filing: its entry
+/// is written before the record is marked open.
+#[tokio::test]
+async fn the_sweep_leaves_a_question_still_being_filed_alone() {
+    use super::inbox_transport::open_items;
+    let (base, _hits) = relaycast(false);
+    let asker = spawned_with_process(
+        "asker-sweep-unsent",
+        Target::new(SessionKind::ClaudeTerminal, "sess-sweep-unsent"),
+        &base,
+    );
+    let cloud = InboxCloud::new([json!({"status": "pending"})]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            spawner: Arc::new(Running),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    let dir = core.config.app_data_dir.clone();
+    let input = two_questions();
+    let Escalation::Sent { reference, .. } =
+        core.escalate_question(&asker, asked_two(&input)).await
+    else {
+        panic!("filed");
+    };
+    // As between `remember` and `opened`: on disk, not open yet.
+    set_state(&reference, State::Unsent);
+    core.cancel_left_inbox_items().await;
+    assert!(cloud.calls("cancel").is_empty(), "nothing cancelled");
+    assert!(open_items::read(&dir).contains_key(&reference));
+    set_state(&reference, State::Open);
+}
+
+/// An answer read while the account changed is not delivered: the
+/// question closes instead.
+#[tokio::test]
+async fn an_answer_read_as_the_account_changes_is_not_delivered() {
+    let (base, _hits) = relaycast(false);
+    let asker = spawned_with_process(
+        "asker-switch-mid-read",
+        Target::new(SessionKind::ClaudeTerminal, "sess-switch-mid-read"),
+        &base,
+    );
+    let cloud = Arc::new(InboxCloud {
+        reads: Mutex::new([json!({"status": "answered", "choice_ids": ["yes"]})].into()),
+        switch_on_read: true.into(),
+        ..InboxCloud::default()
+    });
+    let injector = Scripted::new([]);
+    let (core, _temp) = core_with(
+        &base,
+        &asker,
+        true,
+        crate::relay::daemon::Plugins {
+            cloud: cloud.clone(),
+            injector: injector.clone(),
+            spawner: Arc::new(Running),
+            ..crate::relay::daemon::Plugins::default()
+        },
+    );
+    core.store
+        .remember(|store| store.extras.question_escalation_inbox = None)
+        .unwrap();
+    let input = json!({"questions": [
+        {"question": "Ship it?", "header": "Ship", "options": [
+            {"label": "Yes", "description": ""}, {"label": "No", "description": ""}],
+         "multiSelect": false}]});
+    let Escalation::Sent { reference, .. } =
+        core.escalate_question(&asker, asked_two(&input)).await
+    else {
+        panic!("filed");
+    };
+    until("the session told", || !injector.typed().is_empty()).await;
+    assert_eq!(
+        injector.typed(),
+        vec![text::expired_line(&reference)],
+        "closed, not answered"
+    );
 }

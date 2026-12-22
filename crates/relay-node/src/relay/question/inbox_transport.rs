@@ -146,21 +146,45 @@ fn item_key(key: &str, index: usize) -> String {
     format!("question-{hex}-{index}")
 }
 
-/// Cancels `items`, best effort: an item left open in the inbox only
-/// expires there.
+/// Cancels `items`, and returns those not settled: an item whose cancel
+/// could not be made (out of reach, or refused for now) is still open in
+/// the inbox, and is kept for another try until it expires there.
 async fn cancel(
     cloud: &dyn CloudAccess,
     bound: &Bound,
     (agent_id, token): (&str, &Secret),
     items: &[String],
-) {
+) -> Vec<String> {
+    let mut open = Vec::new();
     for item in items {
         let mut body = owner_inbox::cancel_body(item);
         body["agent_id"] = json!(agent_id);
         body["agent_token"] = json!(token.expose());
-        let _ = post(cloud, bound, body).await;
+        if !settled(&post(cloud, bound, body).await) {
+            open.push(item.clone());
+        }
     }
+    open
 }
+
+/// Whether a cancel settled its item: cancelled, or refused for good
+/// because the inbox no longer has it open (gone, or already closed).
+fn settled(answer: &Result<Value, CloudError>) -> bool {
+    matches!(
+        answer,
+        Ok(_)
+            | Err(CloudError::Status {
+                status: 404 | 409 | 410,
+                ..
+            })
+    )
+}
+
+/// How often the items left open on disk are looked at again.
+#[cfg(not(test))]
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const SWEEP_EVERY: Duration = Duration::from_millis(40);
 
 /// How much sooner an inbox item expires than its question.
 const ITEM_MARGIN: Duration = Duration::from_secs(60);
@@ -582,12 +606,10 @@ message",
             tokio::spawn(async move {
                 // Left open under an account no longer signed in: kept on
                 // disk, to be cancelled once that account is back.
-                if core
+                let left = core
                     .watch_question_items(&watched, &registration, &bound, &token)
-                    .await
-                {
-                    open_items::forget(&core.config.app_data_dir, &watched);
-                }
+                    .await;
+                open_items::keep_only(&core.config.app_data_dir, &watched, left);
             });
             let expiring = reference.clone();
             let core = self.arc();
@@ -604,37 +626,40 @@ message",
         })
     }
 
-    /// Cancels `items` of `registration`'s question, best effort.
+    /// Cancels `items` of `registration`'s question; returns those still
+    /// open in the inbox.
     async fn cancel_items(
         &self,
         registration: &Registration,
         token: &Secret,
         bound: &Bound,
         items: &[String],
-    ) {
+    ) -> Vec<String> {
         cancel(
             self.plugins.cloud.as_ref(),
             bound,
             (&registration.agent_id, token),
             items,
         )
-        .await;
+        .await
     }
 
     /// Reads `reference`'s items until they are all answered, one closes,
     /// or the question closes here; then delivers, closes or cancels.
-    /// False when another account signed in, and the items were left open
-    /// under the one they were filed under.
+    /// Returns the items still open in the inbox: all of them when another
+    /// account signed in (left under the one they were filed under), and
+    /// any whose cancel did not go through; they stay on disk for the
+    /// sweep (`cancel_left_inbox_items`).
     async fn watch_question_items(
         &self,
         reference: &str,
         registration: &Registration,
         bound: &Bound,
         token: &Secret,
-    ) -> bool {
+    ) -> Vec<String> {
         let (items, questions) = match records().get(reference) {
             Some(record) => (record.items.clone(), record.questions.clone()),
-            None => return true,
+            None => return Vec::new(),
         };
         let mut answers: Vec<Option<Answer>> = vec![None; items.len()];
         // Reads that failed in a row: each doubles the wait, up to 16 times
@@ -665,17 +690,16 @@ message",
 signed in"
                 ));
                 self.close_inbox_question(reference).await;
-                return false;
+                return items;
             }
             match state_of(reference) {
                 Some(State::Open) => {}
                 // Closed here (expired, or answered in the session's own
                 // dialog): the owner no longer needs to answer.
                 Some(State::Expired | State::Answered) => {
-                    self.cancel_items(registration, token, bound, &items).await;
-                    return true;
+                    return self.cancel_items(registration, token, bound, &items).await;
                 }
-                _ => return true,
+                _ => return Vec::new(),
             }
             let mut closed = None;
             for (index, item) in items.iter().enumerate() {
@@ -712,13 +736,22 @@ signed in"
                     .filter(|(_, answer)| answer.is_none())
                     .map(|(item, _)| item.clone())
                     .collect();
-                self.cancel_items(registration, token, bound, &open).await;
-                return true;
+                return self.cancel_items(registration, token, bound, &open).await;
             }
             if answers.iter().all(Option::is_some) {
+                // The account may have changed while the last read was in
+                // flight: an answer read under the one no longer signed in
+                // is not delivered.
+                if !bound.holds(self.plugins.cloud.as_ref()) {
+                    crate::relay::diagnostics::write(format_args!(
+                        "question {reference} closed: the account it was filed under signed out while its answer was read"
+                    ));
+                    self.close_inbox_question(reference).await;
+                    return Vec::new();
+                }
                 let answers: Vec<Answer> = answers.iter().flatten().cloned().collect();
                 match self.deliver_inbox_answers(reference, &answers).await {
-                    Delivered::Done => return true,
+                    Delivered::Done => return Vec::new(),
                     Delivered::Later => continue,
                 }
             }
@@ -984,19 +1017,28 @@ pub(super) mod open_items {
             entries.remove(reference);
         });
     }
+
+    /// Keeps only `items` of `reference`'s entry, the ones still open in
+    /// the inbox; with none left, the entry goes.
+    pub(in crate::relay::question) fn keep_only(dir: &Path, reference: &str, items: Vec<String>) {
+        change(dir, |entries| {
+            if items.is_empty() {
+                entries.remove(reference);
+            } else if let Some(entry) = entries.get_mut(reference) {
+                entry.items = items;
+            }
+        });
+    }
 }
 
 impl Core {
-    /// While the core runs: every minute, until none is left or they have
-    /// all expired, the items `cancel_left_inbox_items` cannot cancel yet
-    /// (not signed in yet, or as another account) are tried again.
+    /// While the core runs, every `SWEEP_EVERY`: items left behind since
+    /// (by an account switch, or a cancel that did not go through) are
+    /// cancelled once they can be, until they expire.
     pub(crate) async fn cancel_left_inbox_items_loop(self: Arc<Self>) {
-        let until = Instant::now() + TTL;
-        while self.cancel_left_inbox_items().await > 0 && Instant::now() < until {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            if self.stopping() {
-                return;
-            }
+        while !self.stopping() {
+            self.cancel_left_inbox_items().await;
+            tokio::time::sleep(SWEEP_EVERY).await;
         }
     }
 
@@ -1012,7 +1054,11 @@ impl Core {
         let now_ms = super::now_ms();
         let mut kept = 0;
         for (reference, entry) in entries {
-            if state_of(&reference).is_some_and(State::pending) || entry.expires_ms <= now_ms {
+            // A question this run still has (being filed, open, or having
+            // its answer delivered) is its own watcher's to settle.
+            let live = state_of(&reference)
+                .is_some_and(|state| !matches!(state, State::Answered | State::Expired));
+            if live || entry.expires_ms <= now_ms {
                 continue;
             }
             let Some(bound) = now.as_ref().filter(|bound| {
@@ -1025,13 +1071,20 @@ impl Core {
             };
             match self.agent_credential(&entry.agent) {
                 Some((registration, token)) if registration.agent_id == entry.agent_id => {
-                    cancel(
+                    let open = cancel(
                         self.plugins.cloud.as_ref(),
                         bound,
                         (&entry.agent_id, &token),
                         &entry.items,
                     )
                     .await;
+                    if !open.is_empty() {
+                        // Not settled yet (out of reach, say): kept, and
+                        // tried again at the next sweep.
+                        kept += 1;
+                        open_items::keep_only(&dir, &reference, open);
+                        continue;
+                    }
                     crate::relay::diagnostics::write(format_args!(
                         "question {reference}'s owner-inbox items were cancelled: an earlier run \
 filed them and nothing here reads their answer now"

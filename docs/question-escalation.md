@@ -44,7 +44,15 @@ as `question_escalation_coverage`.
    closes as at its expiry. The items of open questions are kept on disk
    (`owner-inbox-open-items.json`, owner-only, in the app's data directory),
    and a core that restarts cancels those it no longer has a question for,
-   since nothing would read their answer. When every item
+   since nothing would read their answer. While the core runs, it looks at
+   that file every minute: items whose cancel did not go through, and items
+   left under an account since signed out, are cancelled once they can be
+   (that account signed in again), until they expire. A cancel counts as
+   done when the inbox cancels the item or answers that it is gone or
+   already closed. One case is not covered: an agent that a relaygate
+   launch gate registered with a one-time launch credential keeps that
+   credential only in memory, so after a restart nothing can prove it, and
+   its items are left to expire in the inbox (within 30 minutes). When every item
    is answered, the chosen labels (or the owner's words, where the question
    takes them) are typed into the session, or returned as the spawned Codex
    request's result. An item that expires or is cancelled in the inbox closes
