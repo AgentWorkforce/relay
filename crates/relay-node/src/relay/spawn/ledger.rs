@@ -94,6 +94,9 @@ pub(super) struct LedgerState {
     /// One background filesystem refresh at a time. A stalled mount must not
     /// accumulate blocking tasks on every heartbeat.
     pub(super) refreshing_folders: bool,
+    /// Version-dependent effort support. Only the blocking pool may probe it.
+    pub(super) devin_effort: bool,
+    pub(super) probing_devin: bool,
     pub(super) reclaimed: VecDeque<Reclaimed>,
     /// Agents being taken over (`handover`), each with whether it is to
     /// be stopped at once, in the middle of a turn, and its answer.

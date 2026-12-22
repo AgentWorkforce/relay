@@ -324,7 +324,7 @@ impl SpawnFacet for OpenCodeAdapter {
         let directory = std::fs::canonicalize(&launch.directory).map_err(|error| {
             LaunchError::Failed(format!("{}: {error}", launch.directory.display()))
         })?;
-        let binding = self
+        let mut binding = self
             .server
             .start(&ServerStart {
                 executable,
@@ -334,6 +334,7 @@ impl SpawnFacet for OpenCodeAdapter {
                 rules: permission_rules(launch.full_access),
             })
             .map_err(|error| LaunchError::Failed(format!("OpenCode could not start: {error}")))?;
+        binding.model_options = launch.model_options.clone();
         let target = Target::new(SessionKind::OpenCode, binding.session_id.clone());
         let process = SpawnedProcess {
             pid: binding.server_pid,
