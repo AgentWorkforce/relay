@@ -2887,6 +2887,32 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn devin_effort_is_published_after_probing_off_the_node_task() {
+        let home = tempfile::tempdir().unwrap();
+        let core = core(home.path(), Arc::new(FakeSpawner::default()));
+        let offered = || {
+            core.spawn_advertisement(&[crate::relay::harness::devin::ID], &[])
+                .configured
+                .harnesses[0]
+                .supports_effort
+        };
+        // This test uses a single-thread runtime. Neither frame may wait for
+        // the probe or schedule a second one before the first completes.
+        assert!(!offered());
+        assert!(!offered());
+        let ledger = core.ledger();
+        assert!(ledger.lock().probing_devin);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !ledger.lock().devin_effort {
+                ledger.changed.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(offered());
+    }
+
+    #[tokio::test]
     async fn configured_settings_are_checked_stored_and_advertised() {
         let home = tempfile::tempdir().unwrap();
         let core = core(home.path(), Arc::new(FakeSpawner::default()));
