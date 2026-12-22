@@ -214,7 +214,10 @@ const ASK_TOOL = {
     for (const question of questions) {
       const labels = Array.isArray(question?.options) ? question.options.map(o => o?.label).filter(l => typeof l === 'string' && l) : [];
       let answer;
-      if (labels.length && typeof ctx.ui.select === 'function') {
+      if (labels.length && question?.multiSelect === true) {
+        // A pick list takes one choice: several are typed instead.
+        answer = await ctx.ui.input(`${question.question} (any of: ${labels.join(', ')}; separate them with commas)`);
+      } else if (labels.length && typeof ctx.ui.select === 'function') {
         answer = await ctx.ui.select(String(question.question), [...labels, 'Type something']);
         if (answer === 'Type something') answer = await ctx.ui.input(String(question.question));
       } else {

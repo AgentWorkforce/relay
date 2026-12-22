@@ -1276,7 +1276,7 @@ impl Core {
             id.clone(),
         );
         let outcome = tokio::task::spawn_blocking(move || {
-            injector.opencode_reply(&held, &request_id, &answers)
+            injector.opencode_reply(&held, &request_id, &answers, &|| true)
         })
         .await
         .unwrap_or(crate::relay::opencode_existing::ReplyOutcome::Unknown);
@@ -1522,8 +1522,9 @@ session at its next turn.",
                     request.clone(),
                 );
                 use crate::relay::opencode_existing::ReplyOutcome;
+                let epoch = self.claude_delivery.hold_epoch();
                 let replied = tokio::task::spawn_blocking(move || {
-                    injector.opencode_reply(&held, &request, &answers)
+                    injector.opencode_reply(&held, &request, &answers, &|| epoch.unchanged())
                 })
                 .await
                 .unwrap_or(ReplyOutcome::Unknown);
@@ -1539,6 +1540,12 @@ session at its next turn.",
 session: OpenCode did not confirm it. It is not sent again."
                         );
                         self.answered(&reference, delivery, token, &unsure).await
+                    }
+                    // The policy changed while the reply was checked: read
+                    // again, and held if a hold began.
+                    ReplyOutcome::Held => {
+                        self.reopen_question(&reference).await;
+                        OwnerReply::Unsaved
                     }
                     ReplyOutcome::NoLongerPending => {
                         close_in_session(&reference);

@@ -42,15 +42,15 @@ impl Outbound {
                 .read(|store| store.registration_for(target).cloned())
         })?;
         // A Pi or omp session asks through the extension, whose process is
-        // the caller: its registration must be pinned to that exact live
-        // binding (pid, start time and instance), or it is not this one.
+        // the caller: its registration must speak for that live binding (pid,
+        // start time and instance): pinned to it, or handed to it by a
+        // `/reload` or resume as delivery follows, or it is not this one.
         if matches!(session.target.kind, SessionKind::Pi | SessionKind::Omp) {
-            let (sessions, target) = (self.core.plugins.sessions.clone(), session.target.clone());
-            let live = tokio::task::spawn_blocking(move || sessions.route_binding(&target))
+            let (sessions, pinned) = (self.core.plugins.sessions.clone(), registration.clone());
+            let accepted = tokio::task::spawn_blocking(move || sessions.route_accepts(&pinned))
                 .await
-                .ok()
-                .flatten();
-            if !pinned_to(&registration, live.as_deref()) {
+                .unwrap_or(false);
+            if !accepted {
                 return Err(OutboundError::new(
                     404,
                     "question_session_unknown",
@@ -136,12 +136,6 @@ fn send_limit(
         .checked_sub(elapsed + SEND_MARGIN)?
         .min(question::ROUTE_LIMIT);
     (left >= MIN_SEND).then_some(left)
-}
-
-/// Whether `registration` is pinned to the session's `live` route binding
-/// (a Pi or omp session's pid, start time and instance).
-fn pinned_to(registration: &crate::relay::store::Registration, live: Option<&str>) -> bool {
-    live.is_some() && registration.route_binding.as_deref() == live
 }
 
 /// The questions in a hook's `fields`. A hook that cut the input short
@@ -695,15 +689,6 @@ mod tests {
             found.route_binding = Some(format!("{}:42:7:abc", kind.as_str()));
             let registration =
                 question_registration(&fields, &target, |_| Some(found.clone())).unwrap();
-            assert!(pinned_to(
-                &registration,
-                Some(&format!("{}:42:7:abc", kind.as_str()))
-            ));
-            assert!(!pinned_to(
-                &registration,
-                Some(&format!("{}:42:7:new", kind.as_str()))
-            ));
-            assert!(!pinned_to(&registration, None));
             let mut wrong = fields.clone();
             wrong.insert("tool_name".into(), json!(other));
             assert_eq!(
@@ -832,7 +817,14 @@ mod tests {
                 );
                 let questions = route_questions(&fields, kind);
                 assert_eq!(questions.len(), 1, "{name}");
-                assert_eq!(questions[0].text, "Which test framework should we use?");
+                // `pi-ask-user`'s `context` goes with its question.
+                let asked = match event["input"]["context"].as_str() {
+                    Some(context) => {
+                        format!("Which test framework should we use?\n\nContext: {context}")
+                    }
+                    None => "Which test framework should we use?".to_string(),
+                };
+                assert_eq!(questions[0].text, asked, "{name}");
                 let read: Vec<&str> = questions[0]
                     .options
                     .iter()

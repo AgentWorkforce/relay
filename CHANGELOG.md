@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- feat(relay-node): take over Copilot form questions, Antigravity ask&#95;question and Devin questions without direct delivery (#2517, khaliqgant, 2026-12-22)
 - feat(relay-node): file harness questions in the owner&#39;s inbox with severity and Yes/No choices (#2516, miyaontherelay, 2026-12-21)
 - feat(relay-node): prove Grok 1.0.116 question escalation and say why Droid is not covered (#2515, khaliqgant, 2026-12-21)
 - feat(relay-node): host and join self-hosted Relay Connect rooms (#2512, khaliqgant, 2026-12-21)

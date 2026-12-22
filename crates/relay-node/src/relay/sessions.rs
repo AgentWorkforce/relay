@@ -488,6 +488,16 @@ pub trait SessionDirectory: Send + Sync + 'static {
         None
     }
 
+    /// Whether `registration` may speak for its session's live binding: it
+    /// is pinned to that binding exactly, or, for a Pi-style extension that
+    /// writes a new instance on each `/reload` or resume, the binding follows
+    /// its pin's successor chain as delivery does (a pin whose holder still
+    /// runs keeps its claim). `false` when there is no live binding.
+    fn route_accepts(&self, registration: &crate::relay::store::Registration) -> bool {
+        self.route_binding(&registration.target)
+            .is_some_and(|live| registration.route_binding.as_deref() == Some(live.as_str()))
+    }
+
     /// The live probe-owned authority for a managed target. Registration
     /// requires an exact match; ordinary discovery cannot manufacture one.
     fn managed_authority(&self, _target: &Target) -> Option<ManagedAuthority> {

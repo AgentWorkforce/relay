@@ -3227,7 +3227,11 @@ impl crate::relay::inject::Injector for OpenCodeServer {
         _: &Registration,
         request: &str,
         answers: &Value,
+        proceed: &(dyn Fn() -> bool + Send + Sync),
     ) -> crate::relay::opencode_existing::ReplyOutcome {
+        if !proceed() {
+            return crate::relay::opencode_existing::ReplyOutcome::Held;
+        }
         self.replies
             .lock()
             .unwrap()
@@ -3909,4 +3913,26 @@ async fn an_opencode_question_is_answered_from_the_owners_inbox() {
     })
     .await;
     assert_eq!(dm_count(&hits), 0, "no direct message");
+}
+
+#[test]
+fn pi_ask_users_context_goes_with_its_first_question() {
+    let questions = text::pi_questions(&json!({
+        "question": "Ship it?",
+        "context": "  The canary is green.  ",
+        "options": [{"title": "Yes"}, {"title": "No"}],
+    }));
+    assert_eq!(questions.len(), 1);
+    assert_eq!(
+        questions[0].text,
+        "Ship it?\n\nContext: The canary is green."
+    );
+    let long = "x".repeat(5000);
+    let questions = text::pi_questions(&json!({"question": "Q?", "context": long}));
+    assert_eq!(
+        questions[0].text.chars().count(),
+        "Q?\n\nContext: ".len() + 1000
+    );
+    let questions = text::pi_questions(&json!({"question": "Q?", "context": "  "}));
+    assert_eq!(questions[0].text, "Q?");
 }

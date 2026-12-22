@@ -556,12 +556,14 @@ pub trait Injector: Send + Sync + 'static {
     }
 
     /// Answers a managed OpenCode session's pending question once, through
-    /// its own server (`opencode_existing::reply_question`).
+    /// its own server (`opencode_existing::reply_question`), only while
+    /// `proceed` still answers true right before the reply goes.
     fn opencode_reply(
         &self,
         _registration: &Registration,
         _request_id: &str,
         _answers: &serde_json::Value,
+        _proceed: &(dyn Fn() -> bool + Send + Sync),
     ) -> crate::relay::opencode_existing::ReplyOutcome {
         crate::relay::opencode_existing::ReplyOutcome::Unavailable
     }

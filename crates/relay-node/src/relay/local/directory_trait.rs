@@ -482,6 +482,11 @@ impl SessionDirectory for LocalSessions {
         let table = &*self.table;
         let uid = self.config.uid;
         let caller = table.process(pid).filter(|process| process.uid == uid)?;
+        // Everything under an OpenClaw Gateway is the Gateway's agent, never
+        // a session a host below it holds (as `caller_among_held`).
+        if self.openclaw_caller(pid).is_some() {
+            return None;
+        }
         // A server Agent Relay runs is reached by its own route, not the
         // plugin's (`opencode::managed`).
         if table
@@ -562,6 +567,10 @@ impl SessionDirectory for LocalSessions {
 
     fn route_binding(&self, target: &Target) -> Option<String> {
         self.live_route_binding(target)
+    }
+
+    fn route_accepts(&self, registration: &crate::relay::store::Registration) -> bool {
+        self.live_route_accepts(registration)
     }
 
     fn register_existing(

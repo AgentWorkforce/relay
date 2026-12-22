@@ -2494,6 +2494,7 @@ impl Injector for LocalInjector {
         registration: &crate::relay::store::Registration,
         request_id: &str,
         answers: &serde_json::Value,
+        proceed: &(dyn Fn() -> bool + Send + Sync),
     ) -> opencode_existing::ReplyOutcome {
         let binding = (registration.target.kind == SessionKind::OpenCode)
             .then(|| self.managed.as_ref()?.binding(&registration.target))
@@ -2503,7 +2504,7 @@ impl Injector for LocalInjector {
         else {
             return opencode_existing::ReplyOutcome::Unavailable;
         };
-        injector.reply_question(&binding, request_id, answers)
+        injector.reply_question(&binding, request_id, answers, proceed)
     }
 }
 

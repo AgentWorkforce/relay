@@ -193,6 +193,19 @@ pub fn binding(config: &PiConfig, table: &dyn ProcessTable, uid: u32, id: &str) 
         .find(|b| b.registry.session_id == id)
 }
 
+/// Whether `registration` may speak for its session's live binding: the
+/// pinned binding, or a successor it is proven to have been handed to
+/// (`rebind::accepts`), as delivery follows a `/reload` or resume.
+pub fn accepts_live(
+    config: &PiConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+    registration: &crate::relay::store::Registration,
+) -> bool {
+    binding(config, table, uid, &registration.target.id)
+        .is_some_and(|binding| rebind::accepts(config, table, uid, registration, &binding))
+}
+
 /// Transport capability only; the core must separately authorize the owner's
 /// direct message and opt-in. Older loaded extensions retain peer delivery.
 pub fn native_continuation(

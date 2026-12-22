@@ -313,6 +313,7 @@ fn spawned_sessions_never_ask_and_off_keeps_them_to_reading_and_editing() {
             .any(|rule| rule.0 == permission && rule.1 == "*" && rule.2 == "allow")
     };
     assert!(allowed("edit") && allowed("read") && allowed("grep"));
+    assert!(allowed("ask_owner_question") && allowed("get_owner_question"));
     assert!(!allowed("bash") && !allowed("webfetch") && !allowed("external_directory"));
     assert!(confined.contains(&("read".into(), "*.env".into(), "deny".into())));
 }
@@ -551,6 +552,7 @@ fn system_server(
         systemd_run: None,
         logs: folder.join("logs"),
         journal: folder.join("journal"),
+        owner_socket: None,
         opencode: OpenCodeConfig {
             config_dir: folder.join("config/opencode"),
             data_dir: folder.join("data/opencode"),

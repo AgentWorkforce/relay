@@ -583,8 +583,9 @@ message",
                 let values: Value = answers.iter().map(|answer| json!(answer.values)).collect();
                 let injector = self.plugins.injector.clone();
                 let held = registration.clone();
+                let epoch = self.claude_delivery.hold_epoch();
                 let replied = tokio::task::spawn_blocking(move || {
-                    injector.opencode_reply(&held, &request, &values)
+                    injector.opencode_reply(&held, &request, &values, &|| epoch.unchanged())
                 })
                 .await
                 .unwrap_or(ReplyOutcome::Unknown);
@@ -593,7 +594,19 @@ message",
                     ReplyOutcome::Taken | ReplyOutcome::Unknown => settle(reference),
                     // Answered in OpenCode's own dialog first.
                     ReplyOutcome::NoLongerPending => close_in_session(reference),
-                    ReplyOutcome::Refused | ReplyOutcome::Unavailable => closed(reference),
+                    ReplyOutcome::Refused => closed(reference),
+                    // Nothing was sent (the server was out of reach, or the
+                    // delivery policy changed while the reply was checked),
+                    // so the owner's answer is kept and tried again at the
+                    // next look, until the question's expiry answers it with
+                    // no answer.
+                    ReplyOutcome::Unavailable | ReplyOutcome::Held => {
+                        if reopen(reference) {
+                            self.expire_question(reference).await;
+                            return Delivered::Done;
+                        }
+                        return Delivered::Later;
+                    }
                 }
                 Delivered::Done
             }

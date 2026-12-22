@@ -93,6 +93,9 @@ pub enum ReplyOutcome {
     Refused,
     /// Nothing was sent: the server could not be proven or reached.
     Unavailable,
+    /// Nothing was sent: the delivery policy changed before the reply (an
+    /// organization hold may have begun), so it is decided again.
+    Held,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1114,6 +1117,7 @@ impl OpenCodeInjector {
         binding: &Binding,
         request_id: &str,
         answers: &Value,
+        proceed: &(dyn Fn() -> bool + Send + Sync),
     ) -> ReplyOutcome {
         if binding.endpoint.starts_with("unix:")
             || !printable(request_id, 256)
@@ -1140,6 +1144,11 @@ impl OpenCodeInjector {
         let Ok(body) = serde_json::to_vec(&json!({"answers": answers})) else {
             return ReplyOutcome::Unavailable;
         };
+        // The checks above took time: what let the answer through must
+        // still stand right before it goes.
+        if !proceed() {
+            return ReplyOutcome::Held;
+        }
         let response = self.http.request(
             "POST",
             &format!("{base}/question/{request_id}/reply"),
@@ -2568,7 +2577,7 @@ mod tests {
         http.push(200, question_list());
         http.push(200, b"true".to_vec());
         assert_eq!(
-            injector.reply_question(&binding(), "que_exact", &answers),
+            injector.reply_question(&binding(), "que_exact", &answers, &|| true),
             ReplyOutcome::Taken
         );
         let post = http.calls.lock().unwrap().last().cloned().unwrap();
@@ -2585,7 +2594,7 @@ mod tests {
         }
         http.push(200, b"[]".to_vec());
         assert_eq!(
-            injector.reply_question(&binding(), "que_exact", &answers),
+            injector.reply_question(&binding(), "que_exact", &answers, &|| true),
             ReplyOutcome::NoLongerPending
         );
         assert!(http.calls.lock().unwrap()[before..]
@@ -2597,11 +2606,11 @@ mod tests {
         }
         http.push(200, question_list());
         assert_eq!(
-            injector.reply_question(&binding(), "que_other_session", &answers),
+            injector.reply_question(&binding(), "que_other_session", &answers, &|| true),
             ReplyOutcome::NoLongerPending
         );
         assert_eq!(
-            injector.reply_question(&binding(), "../session", &answers),
+            injector.reply_question(&binding(), "../session", &answers, &|| true),
             ReplyOutcome::Unavailable
         );
         // Refused by OpenCode: one attempt.
@@ -2611,7 +2620,7 @@ mod tests {
         http.push(200, question_list());
         http.push(500, Vec::new());
         assert_eq!(
-            injector.reply_question(&binding(), "que_exact", &answers),
+            injector.reply_question(&binding(), "que_exact", &answers, &|| true),
             ReplyOutcome::Refused
         );
         // Gone after the reply was posted: OpenCode no longer waits on it.
@@ -2621,7 +2630,7 @@ mod tests {
         http.push(200, question_list());
         http.push(404, Vec::new());
         assert_eq!(
-            injector.reply_question(&binding(), "que_exact", &answers),
+            injector.reply_question(&binding(), "que_exact", &answers, &|| true),
             ReplyOutcome::NoLongerPending
         );
         // Posted, and no full answer came back: it may have landed.
@@ -2631,13 +2640,13 @@ mod tests {
         http.push(200, question_list());
         http.responses.lock().unwrap().push_back(None);
         assert_eq!(
-            injector.reply_question(&binding(), "que_exact", &answers),
+            injector.reply_question(&binding(), "que_exact", &answers, &|| true),
             ReplyOutcome::Unknown
         );
         // The server cannot be proven: nothing is sent.
         http.responses.lock().unwrap().push_back(None);
         assert_eq!(
-            injector.reply_question(&binding(), "que_exact", &answers),
+            injector.reply_question(&binding(), "que_exact", &answers, &|| true),
             ReplyOutcome::Unavailable
         );
     }

@@ -649,20 +649,67 @@ sessions (`harness_setup::local_socket_instructions`, `harness-setup.md`), and
 the description of the `send_relay_message` tool Devin and Muse sessions get
 (`harness::relay_mcp`).
 
-A session that has the hosted MCP's tools is also told how to get its
-owner's decision (`hosted_mcp::OWNER_RULE`): only through the owner's Agent
-Relay inbox, with `ask_owner_question` for a question or
-`request_owner_approval` for one exact action, at `blocking` severity when
-work waits on it; it keeps the returned request ID and polls it
-(`get_owner_question`, `get_owner_approval_request`), sends no DM repeating
-the request, and, if those tools are unavailable, reports that blocker
-instead of asking by DM. The Claude SessionStart preamble states it for
-`McpAccess::Declared` and, worded "if they are available"
-(`OWNER_RULE_IF_AVAILABLE`), for `McpAccess::Unknown`. Claude chats waiting to
-join also get conditional guidance for use once they are on Relay. Copilot's
-identity context uses its current MCP access. A socket-only session (`McpAccess::SocketOnly`, Codex's
-preamble, the spawned-session socket instructions) has no owner inbox on the
-socket and is not told it, and no per-message reply hint carries it.
+The Claude and Codex startup hooks, Copilot's identity context, the first
+prompt for a spawned session, and the Connect join response tell agents to
+raise blockers immediately in the owner's Agent Relay inbox, and never to ask
+the owner a question in their chat output. An agent with hosted MCP uses
+`ask_owner_question` and checks the answer with `get_owner_question`. Hosted
+MCP also provides `request_owner_approval` and `get_owner_approval_request`
+for exact actions that require approval.
+
+Every owner question carries a severity: `blocking` when dependent work has
+stopped, `urgent` when the answer is time-sensitive, or `normal`. A question
+with fixed answers carries them as structured choices, so the owner answers
+with a tap: `yes_no: true` stands for the choices `yes` ("Yes") and `no`
+("No"), and other fixed answers are 2–10 `choices` of `{id, label,
+description?}` (ids of 1–64 letters, digits, `_` or `-`, labels up to 200 and
+descriptions up to 500 UTF-16 code units), with `multi_select` to allow
+several and `allow_other` to allow an answer in words. The core expands
+`yes_no` before it sends the question (`outbound::owner_question::ask_object`)
+and refuses any other field, so Cloud never sees `yes_no`. Every question goes
+as inbox version 1 (`inbox_version: 1`): it waits 60 minutes for its answer
+unless it sets `expires_in_minutes` (1–1440), and once it reads `expired` the
+agent asks again with a new idempotency key (the same key replays the expired
+question). A read returns `status` (`pending`, `answered`, `expired` or
+`cancelled`), `answer`, `choice_ids`, the first of them as `choice_id`, and
+`other` for words typed beside or in place of a choice. A session with the
+hosted MCP tools passes the choices itself, Yes and No included, with
+`inbox_version: 1`.
+
+This route serves explicit owner-inbox requests only. A question a harness
+hook captures on its own (for example Claude Code's `AskUserQuestion` or
+Copilot's `ask_user`) still goes to the owner as a direct
+message with numbered options (`question::Core::escalate_question`, and
+`escalate_copilot_question` for Copilot), answered in words: it has no
+request ID to read and no structured choice ids.
+
+Agents on the session socket use `ask-owner-question` and
+`get-owner-question`. `ask-owner-question` takes `--severity`,
+`--idempotency-key`, `--yes-no`, `--choice ID=LABEL` (repeated),
+`--describe ID=TEXT`, `--multi-select`, `--allow-other` and
+`--expires-in-minutes N`, and sends the
+question and its options as one JSON object to `POST /owner/questions`; that
+route also takes the plain form, the question's text with `severity` and
+`idempotency_key` in the query. They keep the returned request ID and reuse
+the same idempotency key if a submission needs to be retried. Both commands take
+`--connect` to address the host owner's inbox through the calling session's
+Connect seat; a self-hosted Control room has no owner inbox route, so its
+seat is refused there and its join response carries no owner instructions.
+The core authenticates the caller from the socket's peer
+credentials. Cloud verifies the registration or room seat and scopes
+question retrieval to that identity. The socket accepts no owner selection
+or caller credential. These requests require Cloud's owner-question
+endpoints for the workspace or the room issuer.
+
+Copilot can also reach that inbox through its verified native `ask_user`
+hook. The hook recognizes explicit `ask_owner_question` and
+`get_owner_question` requests and returns the inbox result in the tool
+response. Ordinary Copilot questions continue through the existing
+question handler. Confined OpenCode spawns get the two inbox tools through
+the managed Agent Relay plugin. The plugin takes the session ID from
+OpenCode's tool context and runs the fixed-route probe outside the agent's
+shell tools. The socket still verifies the child process and its managed
+session.
 
 When Relaycast finds no agent for a direct send's recipient (`agent_not_found`
 or `address_not_found`), the core reads the workspace roster, idle agents

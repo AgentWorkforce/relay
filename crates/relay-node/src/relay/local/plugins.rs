@@ -361,6 +361,7 @@ pub fn plugins_with_options(
     let harnesses = crate::relay::harness::HarnessContext {
         environment: agent_environment.clone(),
         antigravity: Some(local.antigravity.clone()),
+        opencode_owner_socket: Some(relay_send_socket.clone()),
         ..crate::relay::harness::HarnessContext::system(
             client_env,
             client_home,

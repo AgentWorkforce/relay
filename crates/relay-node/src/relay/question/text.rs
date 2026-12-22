@@ -71,14 +71,29 @@ pub fn hook_questions(input: &Value) -> Vec<Question> {
 /// several in `questions`, options `{title, description}`, `allowMultiple`,
 /// `allowFreeform`), or the `question` tool of Pi's example extension, which
 /// asks one at the top level (`{question, options}`). Read as strictly as
-/// `hook_questions`.
+/// `hook_questions`. `pi-ask-user`'s `context` goes with the first
+/// question, so the owner sees what the session saw.
 pub fn pi_questions(input: &Value) -> Vec<Question> {
-    match input["questions"].as_array() {
+    let mut questions = match input["questions"].as_array() {
         Some(asked) => read_questions(asked, true),
         None if input["question"].is_string() => read_questions(std::slice::from_ref(input), true),
         None => Vec::new(),
+    };
+    if let (Some(first), Some(context)) = (
+        questions.first_mut(),
+        input["context"]
+            .as_str()
+            .map(str::trim)
+            .filter(|context| !context.is_empty()),
+    ) {
+        let context: String = context.chars().take(PI_CONTEXT_CHARS).collect();
+        first.text = format!("{}\n\nContext: {context}", first.text);
     }
+    questions
 }
+
+/// The most of `pi-ask-user`'s `context` shown with its question.
+const PI_CONTEXT_CHARS: usize = 1000;
 
 /// `asked` read strictly; `multi` names a multiple choice too (omp's).
 fn read_questions(asked: &[Value], omp: bool) -> Vec<Question> {
