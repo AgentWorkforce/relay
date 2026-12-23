@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- feat(cli): lease short-lived provider credentials with relay auth lease (#2537, khaliqgant, 2026-12-23)
 - feat(relay-node): inject MCP-made Relay Connect rooms by adopting the chat&#39;s seat from the site&#39;s notice (#2525, khaliqgant, 2026-12-22)
 - feat(relay-node): apply model and reasoning options across native spawn harnesses (#2522, khaliqgant, 2026-12-22)
 - feat(relay-node): support per-agent model and reasoning effort for MCP spawns (#2518, khaliqgant, 2026-12-22)
