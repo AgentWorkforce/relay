@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 mod codex_hook;
 mod codex_runtime;
@@ -235,6 +236,22 @@ pub trait ProcessTable: Send + Sync {
     /// The scan outcome together with the held files' inode information.
     fn scan_opened_files(&self, pid: i32) -> Result<Vec<OpenedFile>, OpenFilesError> {
         Ok(self.opened_files(pid))
+    }
+    /// Scan within the caller's deadline. Windows can stop waiting for
+    /// the kernel walk when it expires. Synchronous tables check on return.
+    fn scan_opened_files_before(
+        &self,
+        pid: i32,
+        deadline: Instant,
+    ) -> Result<Vec<OpenedFile>, OpenFilesError> {
+        if Instant::now() >= deadline {
+            return Err(OpenFilesError::TimedOut);
+        }
+        let files = self.scan_opened_files(pid)?;
+        if Instant::now() >= deadline {
+            return Err(OpenFilesError::TimedOut);
+        }
+        Ok(files)
     }
     fn cwd(&self, pid: i32) -> Option<PathBuf>;
     /// Whether the kernel reports a listening TCP socket on this exact
@@ -776,7 +793,7 @@ pub(crate) fn codex_process_vouches_for_thread(
     pid: i32,
     thread: &str,
 ) -> bool {
-    codex_writer_scope(table, pid, thread).is_some()
+    codex_writer_scope(table, pid, thread, None).is_some()
 }
 
 /// A pointer needs proof before its command runs. A shared app-server has
@@ -785,9 +802,10 @@ pub(crate) fn codex_process_vouches_for_reader(
     table: &dyn ProcessTable,
     pid: i32,
     thread: &str,
+    deadline: Option<Instant>,
 ) -> bool {
     matches!(
-        codex_writer_scope(table, pid, thread),
+        codex_writer_scope(table, pid, thread, deadline),
         Some(CodexWriterScope::Thread)
     )
 }
@@ -801,9 +819,14 @@ fn codex_writer_scope(
     table: &dyn ProcessTable,
     pid: i32,
     thread: &str,
+    deadline: Option<Instant>,
 ) -> Option<CodexWriterScope> {
     let thread = thread.to_lowercase();
-    let files = table.scan_opened_files(pid).ok()?;
+    let files = match deadline {
+        Some(deadline) => table.scan_opened_files_before(pid, deadline),
+        None => table.scan_opened_files(pid),
+    }
+    .ok()?;
     let locks = codex_writer_locks(&files);
     let app_server = table.arguments(pid).iter().any(|arg| arg == "app-server");
     if !vouches_from(&files, &locks, app_server, &thread) {

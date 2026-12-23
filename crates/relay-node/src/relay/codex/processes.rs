@@ -13,6 +13,16 @@ use crate::relay::process::{
 };
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+#[cfg(any(windows, test))]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(windows)]
+const POINTER_READER_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+#[cfg(windows)]
+static POINTER_READER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// A live process backing a Codex thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,23 +133,86 @@ pub fn resumed_without_lock(table: &dyn ProcessTable, uid: u32, thread: &str) ->
 /// Whether an owned, trusted Codex has positive proof for a read command
 /// from this thread. Queue eligibility can also come from legacy argv or
 /// a shared host that cannot yet vouch for the reader.
-pub(crate) fn has_pointer_reader(table: &dyn ProcessTable, uid: u32, thread: &str) -> bool {
+pub(crate) fn has_pointer_reader(table: &Arc<dyn ProcessTable>, uid: u32, thread: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let deadline = Instant::now() + POINTER_READER_BUDGET;
+        let table = Arc::clone(table);
+        let thread = thread.to_owned();
+        return pointer_reader_before(&POINTER_READER_ACTIVE, deadline, move |deadline| {
+            find_pointer_reader(table.as_ref(), uid, &thread, Some(deadline))
+        });
+    }
+    #[cfg(not(windows))]
+    find_pointer_reader(table.as_ref(), uid, thread, None)
+}
+
+fn find_pointer_reader(
+    table: &dyn ProcessTable,
+    uid: u32,
+    thread: &str,
+    deadline: Option<Instant>,
+) -> bool {
     let thread = thread.to_lowercase();
     if !crate::relay::store::is_uuid(&thread) {
         return false;
     }
     let mut trust = Trust::default();
-    table.all_pids().into_iter().any(|pid| {
+    for pid in table.all_pids() {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            break;
+        }
         let Some(process) = table.process(pid).filter(|process| process.uid == uid) else {
-            return false;
+            continue;
         };
-        table
+        if table
             .executable(pid)
             .is_some_and(|exe| trust.trusted(table, &exe))
             && !table.zombie(pid)
-            && codex_process_vouches_for_reader(table, pid, &thread)
+            && codex_process_vouches_for_reader(table, pid, &thread, deadline)
             && table.process(pid) == Some(process)
-    })
+        {
+            return deadline.is_none_or(|deadline| Instant::now() < deadline);
+        }
+    }
+    false
+}
+
+/// The proof can touch the filesystem as well as waiting for native handle
+/// scans. Let the handoff stop waiting even if one query is stuck. Allow
+/// only one such lookup at a time so a stuck query cannot pile up workers.
+#[cfg(any(windows, test))]
+fn pointer_reader_before(
+    active: &'static AtomicBool,
+    deadline: Instant,
+    lookup: impl FnOnce(Instant) -> bool + Send + 'static,
+) -> bool {
+    struct LookupSlot(&'static AtomicBool);
+    impl Drop for LookupSlot {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Relaxed);
+        }
+    }
+
+    if Instant::now() >= deadline || active.swap(true, Ordering::Relaxed) {
+        return false;
+    }
+    let slot = LookupSlot(active);
+    let (send, receive) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("codex-pointer-reader".into())
+        .spawn(move || {
+            let found = Instant::now() < deadline && lookup(deadline);
+            drop(slot);
+            let _ = send.send(found);
+        });
+    if worker.is_err() {
+        return false;
+    }
+    receive
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or(false)
+        && Instant::now() < deadline
 }
 
 /// Whether a Codex that drains `codex queue` runs `thread` now: the
@@ -1022,6 +1095,7 @@ pub(crate) mod tests {
         inner: FakeProcesses,
         checks: Mutex<Vec<PathBuf>>,
         file_reads: Mutex<Vec<i32>>,
+        deadlines: Mutex<Vec<(i32, Instant)>>,
     }
 
     impl ProcessTable for Counting {
@@ -1045,6 +1119,15 @@ pub(crate) mod tests {
             self.file_reads.lock().unwrap().push(pid);
             self.inner.open_files(pid)
         }
+        fn scan_opened_files_before(
+            &self,
+            pid: i32,
+            deadline: Instant,
+        ) -> Result<Vec<crate::relay::process::OpenedFile>, crate::relay::process::OpenFilesError>
+        {
+            self.deadlines.lock().unwrap().push((pid, deadline));
+            self.inner.scan_opened_files_before(pid, deadline)
+        }
         fn cwd(&self, pid: i32) -> Option<PathBuf> {
             self.inner.cwd(pid)
         }
@@ -1061,6 +1144,7 @@ pub(crate) mod tests {
             inner: trusted_table(),
             checks: Mutex::default(),
             file_reads: Mutex::default(),
+            deadlines: Mutex::default(),
         };
         table
             .inner
@@ -1973,6 +2057,64 @@ pub(crate) mod tests {
         assert!(!resumed_without_lock(&table, UID, "not-a-thread"));
     }
 
+    #[test]
+    fn pointer_reader_scans_share_one_deadline() {
+        use std::time::Duration;
+
+        let table = Counting {
+            inner: trusted_table(),
+            checks: Mutex::default(),
+            file_reads: Mutex::default(),
+            deadlines: Mutex::default(),
+        };
+        table
+            .inner
+            .insert(600, codex_process(10, &["codex", "resume", OTHER]));
+        table.inner.insert(
+            601,
+            FakeProcess {
+                open_files: vec![lock(SESSION)],
+                ..codex_process(11, &["codex"])
+            },
+        );
+        assert!(!find_pointer_reader(
+            &table,
+            UID,
+            SESSION,
+            Some(Instant::now())
+        ));
+        assert!(table.deadlines.lock().unwrap().is_empty());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(find_pointer_reader(&table, UID, SESSION, Some(deadline)));
+        assert_eq!(
+            *table.deadlines.lock().unwrap(),
+            [(600, deadline), (601, deadline)]
+        );
+    }
+
+    #[test]
+    fn a_stuck_pointer_reader_does_not_hold_up_delivery() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        static ACTIVE: AtomicBool = AtomicBool::new(false);
+        let (release, wait) = mpsc::channel();
+        let (started, worker_started) = mpsc::channel();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        assert!(!pointer_reader_before(&ACTIVE, deadline, move |_| {
+            let _ = started.send(());
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            true
+        }));
+        worker_started.recv_timeout(Duration::from_secs(1)).unwrap();
+        // The stalled lookup still holds its slot. Another delivery can
+        // fall back to full text without starting a second lookup.
+        let next_deadline = Instant::now() + Duration::from_secs(5);
+        assert!(!pointer_reader_before(&ACTIVE, next_deadline, |_| true));
+        release.send(()).unwrap();
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_probe_reply_client_requires_no_handle_scan() {
@@ -1980,6 +2122,7 @@ pub(crate) mod tests {
             inner: trusted_table(),
             checks: Mutex::default(),
             file_reads: Mutex::default(),
+            deadlines: Mutex::default(),
         };
         table.inner.insert(
             600,

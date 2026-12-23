@@ -886,11 +886,19 @@ impl ProcessTable for SystemProcesses {
     }
 
     fn scan_opened_files(&self, pid: i32) -> Result<Vec<OpenedFile>, OpenFilesError> {
+        self.scan_opened_files_before(pid, Instant::now() + OPEN_FILES_TIMEOUT)
+    }
+
+    fn scan_opened_files_before(
+        &self,
+        pid: i32,
+        deadline: Instant,
+    ) -> Result<Vec<OpenedFile>, OpenFilesError> {
         let raw = u32::try_from(pid)
             .ok()
             .filter(|pid| *pid > 0)
             .ok_or(OpenFilesError::Unavailable)?;
-        let deadline = Instant::now() + OPEN_FILES_TIMEOUT;
+        let deadline = deadline.min(Instant::now() + OPEN_FILES_TIMEOUT);
         let slot = OPEN_FILES_WALKS.acquire(deadline)?;
         let (send, receive) = mpsc::channel();
         let _worker = std::thread::Builder::new()

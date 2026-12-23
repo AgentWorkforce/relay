@@ -53,7 +53,7 @@ impl LocalInjector {
         configured_reader: impl FnOnce() -> Option<(DeliveredTexts, String)>,
     ) -> Option<String> {
         if !message_pointer::reachable(target.kind, serving, || match target.kind {
-            SessionKind::Codex => has_pointer_reader(&*self.table, self.config.uid, &target.id),
+            SessionKind::Codex => has_pointer_reader(&self.table, self.config.uid, &target.id),
             _ => self.relay_socket(target).is_some(),
         }) {
             return None;

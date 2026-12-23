@@ -274,6 +274,23 @@ impl ProcessTable for ProcessSnapshot {
             .clone()
     }
 
+    fn scan_opened_files_before(
+        &self,
+        pid: i32,
+        deadline: Instant,
+    ) -> Result<Vec<OpenedFile>, OpenFilesError> {
+        if Instant::now() >= deadline {
+            return Err(OpenFilesError::TimedOut);
+        }
+        // Reuse a completed observation. Waiting for an in-flight scan
+        // or caching a timeout from a shorter budget would affect discovery.
+        self.facts(pid)
+            .opened_files
+            .get()
+            .cloned()
+            .unwrap_or_else(|| self.inner.scan_opened_files_before(pid, deadline))
+    }
+
     fn cwd(&self, pid: i32) -> Option<PathBuf> {
         self.facts(pid)
             .cwd
