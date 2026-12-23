@@ -25,7 +25,7 @@
 //!
 //! Target grammar (`provider:env:scope`), TTL bounds and the wire shapes are
 //! the shared contract with relay-control#676 and cloud#7285; see
-//! `docs/design/credential-lease.md`.
+//! <https://github.com/AgentWorkforce/relay/blob/9f55aef72c68dec7dc2c8da763ca7323079fb5eb/docs/design/credential-lease.md>.
 //!
 //! Who is asking is one seam ([`Caller`]): today the agent's id and its
 //! Relaycast token travel in the body under the desktop's signed-in session,

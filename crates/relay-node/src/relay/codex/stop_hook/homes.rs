@@ -1,5 +1,5 @@
 //! Agent Relay's Codex hook in every shared Codex home, not only the
-//! default one (`docs/design/codex-multiple-homes.md`, section 4).
+//! default one.
 //!
 //! Each other shared home gets the same hook the default home does, by the
 //! same code (`CodexStopHookSettings` for that home): its `hooks.json`
