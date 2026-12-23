@@ -279,6 +279,58 @@ async fn socket_owner_questions_use_the_calling_registration_and_private_cloud_i
     h.stop().await;
 }
 
+/// A renamed session asks with its alias's own id and token; its owner is
+/// still the one its registration was made for.
+#[tokio::test]
+async fn a_renamed_session_asks_owner_questions_only_as_its_registered_owner() {
+    let cloud = Arc::new(support::bridge::FakeCloud::new("test-owner"));
+    let h = Harness::start_inner(true, false, true, false, Some(cloud.clone())).await;
+    let sid = "1069773c-0824-4fad-b7f9-d3dc3c4ed149";
+    let chat = session(SessionKind::Copilot, sid, "/fixture/copilot-vscode");
+    h.sessions.0.lock().unwrap().push(chat.clone());
+    h.sessions.call_from(4500, chat.clone());
+    h.core
+        .register_session(&chat, Some("copilot-first"), None, false)
+        .await
+        .unwrap();
+    h.core
+        .register_session(&chat, Some("copilot-renamed"), None, false)
+        .await
+        .unwrap();
+    let alias = h.fake.agent("copilot-renamed").unwrap();
+    let path = "/workspaces/50587328-441d-4acb-b8f3-dbe1b3c5de99/messaging/owner-questions";
+    cloud.answer(
+        "POST",
+        path,
+        Ok(json!({"request_id":"huq_copilot1","status":"pending"})),
+    );
+    let ask = json!({
+        "sessionId": sid, "relayEvent": "before", "toolName": "ask_user",
+        "toolArgs": {"question":
+            r#"ask_owner_question {"question":"Which scope?","severity":"urgent","idempotency_key":"scope"}"#},
+    });
+    let asked = || -> Vec<Value> {
+        let calls = cloud.calls.lock().unwrap();
+        calls
+            .iter()
+            .filter_map(|(_, called, body)| (called == path).then(|| body.clone().unwrap()))
+            .collect()
+    };
+
+    let _ = h.call(4500, "POST", "/copilot/hook", ask.clone()).await;
+    assert_eq!(asked().len(), 1);
+    assert_eq!(asked()[0]["agent_id"], alias.id);
+
+    cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("other-owner".into());
+    let _ = h.call(4500, "POST", "/copilot/hook", ask).await;
+    assert_eq!(
+        asked().len(),
+        1,
+        "another person asked as the owner's agent"
+    );
+    h.stop().await;
+}
+
 /// An owner saved before their Cloud workspace was attached names no
 /// workspace. The same person may still ask; nobody else may.
 #[tokio::test]

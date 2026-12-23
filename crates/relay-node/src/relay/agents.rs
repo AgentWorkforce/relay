@@ -378,7 +378,7 @@ impl Core {
     /// when it was not recorded, which leaves published owner fields alone.
     pub(super) fn registered_owner(&self, registration: &Registration) -> Option<AgentOwner> {
         self.store
-            .read(|store| store.agent_owners.get(&registration.agent_id).cloned())
+            .read(|store| store.owner_of(&registration.agent_id).cloned())
     }
 
     /// Account changes never transfer ownership of an existing agent.
