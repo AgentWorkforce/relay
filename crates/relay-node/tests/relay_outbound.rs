@@ -8958,14 +8958,19 @@ fn skipped_notice_detail(h: &Harness) -> Option<String> {
         .and_then(|activity| activity.detail)
 }
 
-/// The activity entry of a notice the core answered itself. It is written
-/// after the acknowledgement `send_notice` waits for, so it is waited for too.
-async fn taken_notice_detail(h: &Harness) -> String {
+/// Waits for the activity entry, saying `detail`, of a notice the core
+/// answered itself. It is written after the acknowledgement `send_notice`
+/// waits for.
+async fn notice_recorded(h: &Harness, detail: &str) {
     eventually("the notice's activity entry", || {
-        skipped_notice_detail(h).is_some()
+        h.core.activity_list(None).into_iter().any(|activity| {
+            activity.outcome == agent_relay_node::relay::delivery::DeliveryOutcome::Skipped
+                && activity.detail.is_some_and(|text| {
+                    text.starts_with("Relay Connect notice") && text.contains(detail)
+                })
+        })
     })
     .await;
-    skipped_notice_detail(h).unwrap()
 }
 
 #[tokio::test]
@@ -9036,7 +9041,7 @@ async fn a_control_room_notice_adopts_the_granted_seat_and_injects_room_messages
         .unwrap();
     assert_eq!(status["protocol"], "control-room-v1");
     assert_eq!(status["role"], "host");
-    assert!(taken_notice_detail(&h).await.contains("now held here"));
+    notice_recorded(&h, "now held here").await;
     // The notice sender is saved with the seat.
     let saved = std::fs::read_to_string(
         h.config
@@ -9063,7 +9068,7 @@ async fn a_control_room_notice_adopts_the_granted_seat_and_injects_room_messages
     let injected = h.injector.injected();
     assert_eq!(injected.len(), 2);
     assert!(injected[1].text.contains("One more thing."));
-    taken_notice_detail(&h).await;
+    notice_recorded(&h, "already holds the room").await;
     h.stop().await;
 }
 
@@ -9112,7 +9117,7 @@ async fn a_cloud_notice_adopts_the_granted_seat_from_its_join_answer() {
         .await
         .unwrap();
     assert_eq!(status["connect_id"], HOSTED_ROOM);
-    assert!(taken_notice_detail(&h).await.contains("now held here"));
+    notice_recorded(&h, "now held here").await;
     h.stop().await;
 }
 
@@ -9139,7 +9144,7 @@ async fn a_grant_for_another_sender_never_adopts_or_swallows_a_notice() {
     // never swallowed, and asks nothing of the app.
     *h.seats.answer.lock().unwrap() = Some(control_grant(ROOM, Some(&sender)));
     send_notice(&h, CONNECT_SENDER, &control_notice(ROOM)).await;
-    taken_notice_detail(&h).await;
+    notice_recorded(&h, "now held here").await;
     send_notice(&h, "agent-relay-connect-2", &control_notice(ROOM)).await;
     let injected = h.injector.injected();
     assert_eq!(injected.len(), 3);
