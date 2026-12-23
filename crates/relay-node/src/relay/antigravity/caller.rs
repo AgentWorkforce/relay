@@ -21,11 +21,11 @@
 //! started at another time. A hook or MCP server is not in the transcript; it is told apart
 //! by having no terminal, which one written to deceive can give itself.
 //!
-//! On Windows the tool command runs inside the shell that would be its
-//! witness and can rewrite what that shell shows: under `cmd` it can `set` the
-//! `_AGY_CMD` variable its command came in, and under PowerShell it can rewrite
-//! its own command line in memory. So on Windows a caller is identified only
-//! while `language_server` holds a single conversation.
+//! On Windows the shell stays the command's parent, but the command can
+//! rewrite the command line its shell shows, so that proves nothing alone
+//! either. The shell's start is the kernel's, so the same rule applies: only
+//! one chat had something to start then, and the shell shows its command. A
+//! `cmd` shell, whose command is in a variable, names no chat.
 use super::{proof, AntigravityConfig, Host};
 use crate::relay::claude::clear::start_epoch_ms;
 use crate::relay::process::{ProcessInfo, ProcessTable};
@@ -83,18 +83,31 @@ pub(super) fn identify_on(
     if held.len() == 1 && (platform == proof::Platform::Windows || kind == Host::Cli) {
         return (table.process(host.pid) == Some(host)).then(|| held[0].clone());
     }
-    if platform == proof::Platform::Windows {
-        return None;
-    }
     let child = direct_child?;
     let started = start_epoch_ms(table.start_clock(), &child);
-    let chosen = match shell_command(table, child.pid) {
-        Some(script) => chat_of_shell(config, kind, &held, &script, started)?,
-        None => {
-            let open = proof::held(config, table, host.pid, uid);
-            let sid = chat_of_replaced_shell(config, table, kind, open, &held, child, started?)?;
-            held.contains(&sid).then_some(sid)?
+    let only_chat = |is_its: &dyn Fn(&Command) -> bool| {
+        let open = proof::held(config, table, host.pid, uid);
+        only_chat_to_start(config, kind, open, &held, started?, is_its)
+            .filter(|sid| held.contains(sid))
+    };
+    let chosen = if platform == proof::Platform::Windows {
+        if kind == Host::Cli {
+            return None;
         }
+        let arguments = table.arguments(child.pid);
+        let script = powershell_command(&arguments)?;
+        only_chat(&|command| command.recorded == script)?
+    } else if let Some(script) = shell_command(table, child.pid) {
+        chat_of_shell(config, kind, &held, &script, started)?
+    } else {
+        // `run_command` gives its shell a terminal. Hooks and MCP servers,
+        // which the runtime also starts itself and no transcript records,
+        // have pipes.
+        let arguments = table.arguments(child.pid);
+        if arguments.is_empty() || !table.has_terminal(child.pid) {
+            return None;
+        }
+        only_chat(&|command| command.became(&arguments))?
     };
     let still_same = table.process(host.pid) == Some(host)
         && table.process(child.pid) == Some(child)
@@ -131,28 +144,18 @@ fn chat_of_shell(
     matches.pop()
 }
 
-/// The one chat that can have started `tool`, a tool process whose shell
-/// replaced itself with its last command. `None` when several chats, or a
-/// chat whose transcript cannot be read, may have started it. `held` are the
-/// chats whose database the runtime has open.
-fn chat_of_replaced_shell(
+/// The one chat that can have started a process at `started`, if `is_its`
+/// holds for one of the commands it had to start. `None` when several chats,
+/// or a chat whose transcript cannot be read, may have started it. `held` are
+/// the chats whose database the runtime has open.
+fn only_chat_to_start(
     config: &AntigravityConfig,
-    table: &dyn ProcessTable,
     host: Host,
     open: Vec<String>,
     held: &[String],
-    tool: ProcessInfo,
     started: i64,
+    is_its: &dyn Fn(&Command) -> bool,
 ) -> Option<String> {
-    // `run_command` gives its shell a terminal. Hooks and MCP servers, which
-    // the runtime also starts itself and no transcript records, have pipes.
-    if !table.has_terminal(tool.pid) {
-        return None;
-    }
-    let arguments = table.arguments(tool.pid);
-    if arguments.is_empty() {
-        return None;
-    }
     let mut scan_budget = MAX_CALLER_SCAN_BYTES;
     let mut only: Option<(String, Launches)> = None;
     for sid in chats_since(config, host, &open, started)? {
@@ -166,7 +169,7 @@ fn chat_of_replaced_shell(
             return None;
         }
     }
-    only.filter(|(_, found)| found.commands.iter().any(|c| c.became(&arguments)))
+    only.filter(|(_, found)| found.commands.iter().any(is_its))
         .map(|(sid, _)| sid)
 }
 
@@ -201,6 +204,17 @@ fn chats_since(
     chats.sort();
     chats.dedup();
     Some(chats)
+}
+
+/// The command in the arguments of a PowerShell that the desktop app's
+/// `run_command` started.
+fn powershell_command(arguments: &[String]) -> Option<&str> {
+    const SETUP: &str = "try { $OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+        [Console]::OutputEncoding = $OutputEncoding } catch {}; ";
+    match arguments {
+        [_, flag, script] if flag == "-Command" => script.strip_prefix(SETUP),
+        _ => None,
+    }
 }
 
 fn shell_command(table: &dyn ProcessTable, pid: i32) -> Option<String> {

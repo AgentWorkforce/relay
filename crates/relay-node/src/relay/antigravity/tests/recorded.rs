@@ -391,3 +391,83 @@ fn the_longest_valid_numbers_are_read() {
     record(&config, SID_B, &[(2, (metadata, task))]);
     assert_eq!(named(&config, &table).as_deref(), Some(SID_A));
 }
+
+const PROBE: &str = r#"powershell -File "C:\Users\Jo Doe\p.ps1" one"#;
+
+/// The command line of the PowerShell that Antigravity 2.43.0 starts for
+/// `PROBE`.
+fn powershell() -> String {
+    let command = PROBE.replace('"', r#"\""#);
+    format!(
+        "C:\\windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -Command \"try {{ \
+         $OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+         [Console]::OutputEncoding = $OutputEncoding }} catch {{}}; {command}\""
+    )
+}
+
+fn named_on_windows(
+    config: &AntigravityConfig,
+    table: &FakeProcesses,
+    line: &str,
+) -> Option<String> {
+    let mut shell = table.process_record(102).unwrap();
+    shell.arguments = proof::windows_argv(line);
+    table.insert(102, shell);
+    caller::identify_on(
+        proof::Platform::Windows,
+        config,
+        table,
+        501,
+        102,
+        table.process(101).unwrap(),
+        table.process(102),
+    )
+}
+
+#[test]
+fn a_windows_shell_names_the_only_chat_that_had_something_to_start() {
+    let home = tempfile::tempdir().unwrap();
+    let rows = [prompt(50), response(1, 60, &["sleep 600"])];
+    let (config, table) = beside(home.path(), &rows);
+    write_rows(&config, SID_A, &[prompt(80), response(1, 85, &[PROBE])]);
+    // It waited for the person before it started, as its record shows.
+    record(&config, SID_A, &[(2, step(PROBE, &[88], None))]);
+    let named = |line: &str| named_on_windows(&config, &table, line);
+
+    record(&config, SID_B, &[(2, step("sleep 600", &[61], Some(66)))]);
+    assert_eq!(named(&powershell()).as_deref(), Some(SID_A));
+
+    // What a shell shows is its own to change, so it names no other chat.
+    for line in [
+        powershell().replace("one", "two"),
+        powershell().replace("catch {}; ", ""),
+        PROBE.to_owned(),
+        "cmd /d /v:off /c %_AGY_CMD%".to_owned(),
+        format!("cmd /s /c \"{PROBE}\""),
+        String::new(),
+    ] {
+        assert_eq!(named(&line), None, "{line}");
+    }
+
+    // The sibling's command still waits, or runs in front.
+    record(&config, SID_B, &[(2, step("sleep 600", &[61], None))]);
+    assert_eq!(named(&powershell()), None);
+    // Both chats recorded the same command, but one had started its own.
+    write_rows(&config, SID_B, &[prompt(50), response(1, 60, &[PROBE])]);
+    record(&config, SID_B, &[(2, step(PROBE, &[61], Some(66)))]);
+    assert_eq!(named(&powershell()).as_deref(), Some(SID_A));
+}
+
+/// A chat's own command counts, so one that shows another chat's names none.
+#[test]
+fn a_windows_shell_cannot_pose_as_another_chats() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, table) = beside(home.path(), &[]);
+    write_rows(&config, SID_A, &[prompt(80), response(1, 85, &["ls"])]);
+    record(&config, SID_A, &[(2, step("ls", &[99], None))]);
+    write_rows(&config, SID_B, &[prompt(50), response(1, 60, &[PROBE])]);
+    for (running, background) in [(61, Some(66)), (61, None), (103, None)] {
+        record(&config, SID_B, &[(2, step(PROBE, &[running], background))]);
+        assert_eq!(named_on_windows(&config, &table, &powershell()), None);
+    }
+}

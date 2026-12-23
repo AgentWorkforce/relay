@@ -76,6 +76,14 @@ whoami'` does. The arguments left are not proof, since any chat's shell can
   seconds), and 2 seconds more for clocks that differ. The format is not
   published: a record that is missing or reads differently narrows nothing.
 
+On Windows the PowerShell that ran the command stays its parent, but the
+command can rewrite what that shell shows. So the desktop app's caller is
+named by the shell's start time, as for a replaced shell: one chat alone had
+something to start then, and the shell shows exactly the command that chat
+recorded. A step counts as running while it waits for the person's approval, so
+another chat's command that waits blocks an answer. A `cmd` shell or
+the `agy` CLI is named only while the runtime holds a single chat.
+
 Anything less certain is refused with `not_a_relay_session`: for a replaced shell,
 two chats with something to start at the same moment, such as another chat's
 command that has not finished or moved to the background yet, a transcript that
@@ -96,6 +104,9 @@ These need a claim signed by Antigravity's runtime to close:
 - A hook or MCP server is in no transcript. One written to deceive can open a
   terminal for itself and `exec` with the arguments of a command another chat
   is starting at that moment.
+- On Windows no terminal tells a hook or MCP server apart, and a program can
+  start another as a child of Antigravity's runtime. Either can show the
+  command another chat is starting at that moment.
 - A chat's transcript and database are files its own commands can write. One
   that removes or redates its commands there hides them from these rules.
 - On Linux a process can start another as its parent's child (`clone` with
