@@ -801,26 +801,75 @@ fn resolve_one(
     Ok(Answer { values, shown })
 }
 
-/// The line the session is given for `answers`.
+/// The line the session is given for `answers`. Where it would pass
+/// `MAX_ANSWER` (and so be cut, losing words typed after the choices,
+/// where a condition often comes last), the chosen options go by number
+/// alone.
 pub fn answer_line(reference: &str, questions: &[Question], answers: &[Answer]) -> String {
-    let shown = if let [answer] = answers {
-        answer.shown.clone()
+    let full = answers_shown(questions, answers, |_, answer| answer.shown.clone());
+    let shown = if full.chars().count() <= MAX_ANSWER {
+        full
     } else {
-        questions
-            .iter()
-            .zip(answers)
-            .map(|(question, answer)| {
-                let name = if question.header.is_empty() {
-                    &question.text
-                } else {
-                    &question.header
-                };
-                format!("{name}: {}", answer.shown)
-            })
-            .collect::<Vec<_>>()
-            .join("; ")
+        answers_shown(questions, answers, |question, answer| {
+            numbered(question, answer).unwrap_or_else(|| answer.shown.clone())
+        })
     };
     format!("[Answer to question {reference}] {}", clean(&shown))
+}
+
+fn answers_shown(
+    questions: &[Question],
+    answers: &[Answer],
+    show: impl Fn(&Question, &Answer) -> String,
+) -> String {
+    if let [answer] = answers {
+        return match questions.first() {
+            Some(question) => show(question, answer),
+            None => answer.shown.clone(),
+        };
+    }
+    questions
+        .iter()
+        .zip(answers)
+        .map(|(question, answer)| {
+            let name = if question.header.is_empty() {
+                &question.text
+            } else {
+                &question.header
+            };
+            format!("{name}: {}", show(question, answer))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// `answer` with its chosen options (its leading values that are
+/// `question`'s labels) by number alone and any words after them as they
+/// are; `None` where it chose no option.
+fn numbered(question: &Question, answer: &Answer) -> Option<String> {
+    let mut numbers = Vec::new();
+    let mut rest = answer.values.as_slice();
+    while let Some((value, tail)) = rest.split_first() {
+        let Some(index) = question
+            .options
+            .iter()
+            .position(|option| option.label == *value)
+        else {
+            break;
+        };
+        numbers.push((index + 1).to_string());
+        rest = tail;
+    }
+    if numbers.is_empty() {
+        return None;
+    }
+    Some(
+        numbers
+            .into_iter()
+            .chain(rest.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
 }
 
 /// The line a session that is still running is given when its question

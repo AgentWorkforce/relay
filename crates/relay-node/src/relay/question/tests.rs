@@ -4791,3 +4791,53 @@ async fn an_answer_read_as_the_account_changes_is_not_delivered() {
         "closed, not answered"
     );
 }
+
+#[test]
+fn a_long_session_line_keeps_every_question_s_typed_words() {
+    let label = |c: char| "x".repeat(99) + &c.to_string();
+    let ask = |header: &str, labels: &[String]| Question {
+        id: String::new(),
+        header: header.into(),
+        text: String::new(),
+        options: labels
+            .iter()
+            .map(|label| Choice {
+                label: label.clone(),
+                description: String::new(),
+            })
+            .collect(),
+        multi: true,
+        free: true,
+    };
+    let (a, b, c) = (label('a'), label('b'), label('c'));
+    let first = ask("First", &[a.clone(), b.clone()]);
+    let second = ask("Second", &[c.clone(), "d".into()]);
+    let long = format!("{} keep the logs", "y".repeat(3_980));
+    let answers = [
+        Answer {
+            values: vec![a.clone(), b.clone(), long.clone()],
+            shown: format!("1. {a}, 2. {b}, {long}"),
+        },
+        Answer {
+            values: vec![c.clone(), "only after a backup".into()],
+            shown: format!("1. {c}, only after a backup"),
+        },
+    ];
+    let line = text::answer_line("q0123abcd", &[first, second], &answers);
+    assert!(line.chars().count() <= text::MAX_ANSWER + 40);
+    assert!(line.contains(&format!("First: 1, 2, {long}")));
+    assert!(
+        line.ends_with("Second: 1, only after a backup"),
+        "{}",
+        &line[line.len() - 60..]
+    );
+    // A line that fits keeps its labels.
+    let short = [Answer {
+        values: vec!["d".into(), "now".into()],
+        shown: "2. d, now".into(),
+    }];
+    assert_eq!(
+        text::answer_line("q0123abcd", &[ask("Second", &[c, "d".into()])], &short),
+        "[Answer to question q0123abcd] 2. d, now"
+    );
+}

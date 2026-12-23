@@ -16,7 +16,7 @@
 //! two options read as yes and no (approve/deny, allow/deny), whose ids are
 //! `yes` and `no` so the apps can show them as a swipe.
 
-use super::text::{self, Answer, Choice, Question};
+use super::text::{Answer, Choice, Question};
 use crate::relay::store::SessionKind;
 use serde_json::{json, Map, Value};
 
@@ -415,21 +415,9 @@ fn answered(question: &Question, view: &Value) -> Option<Answer> {
                 .collect();
             if let Some(other) = typed_beside(view, &held, &values) {
                 let other = cut(&other, MAX_QUESTION);
-                // The session's line is cut at `MAX_ANSWER`: where the
-                // labels and the words together would pass it, the choices
-                // go by number alone, so the words (a condition often comes
-                // last) are never what is cut.
-                let full = format!("{shown}, {other}");
-                shown = if full.chars().count() <= text::MAX_ANSWER {
-                    full
-                } else {
-                    let numbers = chosen
-                        .iter()
-                        .map(|index| (index + 1).to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    format!("{numbers}, {other}")
-                };
+                // `text::answer_line` names the choices by number alone
+                // where the whole line would pass `MAX_ANSWER`.
+                shown = format!("{shown}, {other}");
                 values.push(other);
             }
         }
@@ -806,12 +794,11 @@ mod tests {
             panic!("answered");
         };
         assert_eq!(answer.values, vec![a.clone(), b.clone(), other.clone()]);
-        assert_eq!(answer.shown, format!("1, 2, {other}"));
-        let line = text::answer_line("q0123abcd", std::slice::from_ref(&mixed), &[answer]);
-        assert!(
-            line.ends_with("only after a backup"),
-            "{}",
-            &line[line.len() - 40..]
+        let line =
+            super::super::text::answer_line("q0123abcd", std::slice::from_ref(&mixed), &[answer]);
+        assert_eq!(
+            line,
+            format!("[Answer to question q0123abcd] 1, 2, {other}")
         );
     }
 
