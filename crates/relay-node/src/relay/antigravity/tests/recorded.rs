@@ -237,6 +237,18 @@ fn a_contested_command_is_named_once_the_other_ends() {
     assert_eq!(name(), Err(caller::Miss::Unproven));
 }
 
+/// Closes `sid`, last written well before the command under test started.
+fn close(config: &AntigravityConfig, table: &FakeProcesses, sid: &str) {
+    let written = chrono::DateTime::parse_from_rfc3339(&at(95)).unwrap();
+    let path = transcript_path(config, sid);
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(written.into()).unwrap();
+    let mut runtime = table.process_record(101).unwrap();
+    let open = runtime.opened_files.as_mut().unwrap();
+    open.retain(|file| !file.path.ends_with(format!("{sid}.db")));
+    table.insert(101, runtime);
+}
+
 /// The caller's own chat may be closed while its command runs. A look that
 /// follows a contested one still counts it, so it never names the other chat.
 #[test]
@@ -254,15 +266,8 @@ fn a_chat_closed_since_a_contested_look_still_counts() {
         panic!("not contested");
     };
 
-    // A's chat closes, last written well before its command started.
+    close(&config, &table, SID_A);
     let path = transcript_path(&config, SID_A);
-    let written = chrono::DateTime::parse_from_rfc3339(&at(95)).unwrap();
-    let file = std::fs::File::options().write(true).open(&path).unwrap();
-    file.set_modified(written.into()).unwrap();
-    let mut runtime = table.process_record(101).unwrap();
-    let open = runtime.opened_files.as_mut().unwrap();
-    open.retain(|file| !file.path.ends_with(format!("{SID_A}.db")));
-    table.insert(101, runtime);
     assert_eq!(look(&[]).as_deref(), Ok(SID_B), "a first look misses it");
     assert_eq!(look(&chats), Err(both()));
 
@@ -272,6 +277,84 @@ fn a_chat_closed_since_a_contested_look_still_counts() {
     assert_eq!(look(&chats).as_deref(), Ok(SID_B));
     std::fs::remove_file(&path).unwrap();
     assert_eq!(look(&chats), Err(caller::Miss::Unproven));
+}
+
+/// A contested chat that is deleted is not forgotten by a look that is still
+/// contested between others.
+#[test]
+fn a_chat_deleted_while_others_are_contested_is_not_forgotten() {
+    const SID_C: &str = "0b9c6a52-31d4-4c3e-9a57-5e0c1d2e3f40";
+    let home = tempfile::tempdir().unwrap();
+    let (config, table) = runtime_running(home.path(), &[SID_A, SID_B, SID_C], WHOAMI);
+    let rows = [prompt(94), response(1, 95, &[COMMAND])];
+    let ended = result(2, 96, "DONE", "Command exited with code 0.");
+    let ended = [rows[0].clone(), rows[1].clone(), ended];
+    for sid in [SID_A, SID_B, SID_C] {
+        std::fs::write(config.conversations().join(format!("{sid}.db")), b"").unwrap();
+        write_rows(&config, sid, &rows);
+    }
+    let look = |contested: &[String]| {
+        let (host, child) = (table.process(101).unwrap(), table.process(102));
+        let platform = proof::Platform::MacOs;
+        caller::name_on(platform, &config, &table, 501, host, child, contested)
+    };
+    let chats = |miss| match miss {
+        Err(caller::Miss::Contested(chats)) => chats,
+        other => panic!("{other:?}"),
+    };
+    let first = chats(look(&[]));
+    assert_eq!(first.len(), 3);
+    // One that is ruled out is still looked at again.
+    write_rows(&config, SID_C, &ended);
+    let second = chats(look(&first));
+    assert_eq!(second, first);
+
+    std::fs::remove_file(transcript_path(&config, SID_A)).unwrap();
+    assert_eq!(look(&second), Err(caller::Miss::Unproven));
+    write_rows(&config, SID_C, &rows);
+    assert_eq!(look(&second), Err(caller::Miss::Unproven));
+}
+
+/// The same through the directory the daemon asks.
+#[cfg(not(windows))]
+#[test]
+fn a_contested_caller_is_looked_up_again_by_what_the_first_look_proved() {
+    use crate::relay::local::{LocalConfig, LocalSessions};
+    use crate::relay::sessions::{CallerMiss, SessionDirectory};
+    let home = tempfile::tempdir().unwrap();
+    let rows = [prompt(94), response(1, 95, &[COMMAND])];
+    let (config, table) = beside(home.path(), &rows);
+    write_rows(&config, SID_A, &rows);
+    // The caller is a program that the command started.
+    let mut caller = table.process_record(102).unwrap();
+    caller.parent = 102;
+    caller.start += 1;
+    table.insert(103, caller.clone());
+    let table = std::sync::Arc::new(table);
+    let mut local = LocalConfig::from_env(&|_| None, home.path());
+    local.uid = 501;
+    let sessions = LocalSessions::new(local, table.clone());
+    let Err(CallerMiss::Contested(contest)) = sessions.caller(103) else {
+        panic!("not contested");
+    };
+    close(&config, &table, SID_A);
+    assert_eq!(
+        sessions.caller_again(&contest),
+        Err(CallerMiss::Contested(contest.clone()))
+    );
+
+    let ended = result(2, 96, "DONE", "Command exited with code 0.");
+    write_rows(&config, SID_A, &[rows[0].clone(), rows[1].clone(), ended]);
+    let named = sessions.caller_again(&contest).unwrap();
+    assert_eq!(named.target.id, SID_B);
+
+    // Its pid now belongs to another process.
+    caller.start += 1;
+    table.insert(103, caller);
+    assert_eq!(
+        sessions.caller_again(&contest),
+        Err(CallerMiss::Unattributed)
+    );
 }
 
 #[test]

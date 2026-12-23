@@ -150,22 +150,29 @@ pub(super) fn name_on(
         open.extend_from_slice(contested);
         let slack = record_slack_ms(table.start_clock());
         let started = started.ok_or(Miss::Unproven)?;
-        only_chat_to_start(config, kind, open, &held, started, slack, is_its)
-            .and_then(|sid| {
-                // A chat whose transcript is gone had nothing to start as far
-                // as this look can tell, but an earlier one saw that it did.
-                let readable = contested.iter().all(|sid| {
-                    let transcript = transcript_file(config, kind, sid);
-                    matches!(transcript, TranscriptFile::Readable(_))
-                });
-                (readable && held.contains(&sid))
-                    .then_some(sid)
-                    .ok_or(Miss::Unproven)
-            })
-            .map_err(|miss| match (platform, kind) {
-                (proof::Platform::Windows, _) | (_, Host::Cli) => Miss::Unproven,
-                _ => miss,
-            })
+        let found = only_chat_to_start(config, kind, open, &held, started, slack, is_its)
+            .and_then(|sid| held.contains(&sid).then_some(sid).ok_or(Miss::Unproven));
+        // A chat whose transcript is gone had nothing to start as far as this
+        // look can tell, but an earlier one saw that it did.
+        let readable = contested.iter().all(|sid| {
+            let transcript = transcript_file(config, kind, sid);
+            matches!(transcript, TranscriptFile::Readable(_))
+        });
+        if !readable {
+            return Err(Miss::Unproven);
+        }
+        found.map_err(|miss| match (platform, kind, miss) {
+            (proof::Platform::Windows, ..) | (_, Host::Cli, _) => Miss::Unproven,
+            // Every later look counts them all: each must be ruled out by what
+            // that look reads, not by an earlier one.
+            (.., Miss::Contested(mut chats)) => {
+                chats.extend_from_slice(contested);
+                chats.sort();
+                chats.dedup();
+                Miss::Contested(chats)
+            }
+            (.., miss) => miss,
+        })
     };
     let chosen = if platform == proof::Platform::Windows {
         let shell = table.executable(child.pid).ok_or(Miss::Unproven)?;
