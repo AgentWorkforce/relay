@@ -1,0 +1,10 @@
+{
+  "number": 2537,
+  "title": "feat(cli): lease short-lived provider credentials with relay auth lease",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-23T13:39:02Z",
+  "mergeCommit": "9f55aef72c68dec7dc2c8da763ca7323079fb5eb",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

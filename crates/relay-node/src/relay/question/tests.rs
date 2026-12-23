@@ -4791,3 +4791,112 @@ async fn an_answer_read_as_the_account_changes_is_not_delivered() {
         "closed, not answered"
     );
 }
+
+#[test]
+fn a_long_session_line_keeps_every_question_s_typed_words() {
+    let label = |c: char| "x".repeat(99) + &c.to_string();
+    let ask = |header: &str, labels: &[String]| Question {
+        id: String::new(),
+        header: header.into(),
+        text: String::new(),
+        options: labels
+            .iter()
+            .map(|label| Choice {
+                label: label.clone(),
+                description: String::new(),
+            })
+            .collect(),
+        multi: true,
+        free: true,
+    };
+    let (a, b, c) = (label('a'), label('b'), label('c'));
+    let first = ask("First", &[a.clone(), b.clone()]);
+    let second = ask("Second", &[c.clone(), "d".into()]);
+    let mixed = |labels: &[(usize, &String)], words: &str| Answer {
+        values: labels
+            .iter()
+            .map(|(_, label)| (*label).clone())
+            .chain([words.to_string()])
+            .collect(),
+        shown: labels
+            .iter()
+            .map(|(number, label)| format!("{number}. {label}"))
+            .chain([words.to_string()])
+            .collect::<Vec<_>>()
+            .join(", "),
+        brief: Some(text::with_typed(
+            &text::numbered(labels.iter().map(|(number, _)| *number)),
+            words,
+        )),
+    };
+    let long = format!("{} keep the logs", "y".repeat(3_980));
+    let answers = [
+        mixed(&[(1, &a), (2, &b)], &long),
+        mixed(&[(1, &c)], "only after a backup"),
+    ];
+    let questions = [first.clone(), second.clone()];
+    let line = text::answer_line("q0123abcd", &questions, &answers);
+    assert!(line.contains(&format!("First: options 1, 2; typed: {long}")));
+    assert!(line.ends_with("Second: option 1; typed: only after a backup"));
+    // A line that fits keeps its labels.
+    let short = [mixed(&[(2, &"d".to_string())], "now")];
+    assert_eq!(
+        text::answer_line("q0123abcd", std::slice::from_ref(&second), &short),
+        "[Answer to question q0123abcd] 2. d, now"
+    );
+    // Where even the short form does not fit, the line says it is cut.
+    let longer = format!("{} only after a backup", "z".repeat(80));
+    let answers = [mixed(&[(1, &a)], &long), mixed(&[(1, &c)], &longer)];
+    let line = text::answer_line("q0123abcd", &questions, &answers);
+    let body = line
+        .strip_prefix("[Answer to question q0123abcd] ")
+        .unwrap();
+    assert_eq!(body.chars().count(), text::MAX_ANSWER);
+    assert!(
+        line.ends_with(text::CUT_NOTE),
+        "{}",
+        &line[line.len() - 120..]
+    );
+}
+
+#[test]
+fn a_choice_only_answer_with_long_labels_gives_way_to_a_later_condition() {
+    let ask = |header: &str, labels: Vec<String>| Question {
+        id: String::new(),
+        header: header.into(),
+        text: String::new(),
+        options: labels
+            .into_iter()
+            .map(|label| Choice {
+                label,
+                description: String::new(),
+            })
+            .collect(),
+        multi: true,
+        free: true,
+    };
+    let labels: Vec<String> = (0..10).map(|n| format!("{n}{}", "L".repeat(189))).collect();
+    let first = ask("First", labels.clone());
+    let second = ask("Second", vec!["go".into(), "stop".into()]);
+    let questions = [first.clone(), second.clone()];
+    // First: all ten long labels by number (as text::resolve gives them).
+    let all = (1..=10)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let chose = text::resolve(std::slice::from_ref(&first), &all).unwrap();
+    assert_eq!(
+        chose[0].brief.as_deref(),
+        Some("options 1, 2, 3, 4, 5, 6, 7, 8, 9, 10")
+    );
+    let words = format!("{} only after a backup", "w".repeat(2_280));
+    let typed = Answer {
+        values: vec!["go".into(), words.clone()],
+        shown: format!("1. go, {words}"),
+        brief: Some(text::with_typed("option 1", &words)),
+    };
+    let line = text::answer_line("q0123abcd", &questions, &[chose[0].clone(), typed]);
+    assert!(!line.ends_with(text::CUT_NOTE));
+    assert!(line.starts_with("[Answer to question q0123abcd] First: options 1, 2, 3"));
+    assert!(line.ends_with("only after a backup"));
+}

@@ -703,6 +703,10 @@ fn parse_answer_with(text: &str, tidy: fn(&str) -> String) -> Option<(String, St
 pub struct Answer {
     pub values: Vec<String>,
     pub shown: String,
+    /// `shown` with its chosen options by number alone (and any words
+    /// typed beside them as they are), where it chose options: what
+    /// `answer_line` gives the session where the full line would not fit.
+    pub brief: Option<String>,
 }
 
 /// The answers `rest` gives `questions`, one per question (`;` between
@@ -760,6 +764,7 @@ fn resolve_one(
         Answer {
             values: vec![words.clone()],
             shown: words,
+            brief: None,
         }
     };
     let Some(numbers) = numbers else {
@@ -798,29 +803,84 @@ fn resolve_one(
         .map(|(number, label)| format!("{number}. {label}"))
         .collect::<Vec<_>>()
         .join(", ");
-    Ok(Answer { values, shown })
+    Ok(Answer {
+        values,
+        shown,
+        brief: Some(numbered(chosen.iter().copied())),
+    })
 }
 
-/// The line the session is given for `answers`.
-pub fn answer_line(reference: &str, questions: &[Question], answers: &[Answer]) -> String {
-    let shown = if let [answer] = answers {
-        answer.shown.clone()
+/// Chosen option `numbers` (counted from 1) as `brief` gives them:
+/// "option 2" or "options 1, 3", so no number reads as typed words.
+pub fn numbered(numbers: impl Iterator<Item = usize>) -> String {
+    let numbers: Vec<String> = numbers.map(|number| number.to_string()).collect();
+    let word = if numbers.len() == 1 {
+        "option"
     } else {
-        questions
-            .iter()
-            .zip(answers)
-            .map(|(question, answer)| {
-                let name = if question.header.is_empty() {
-                    &question.text
-                } else {
-                    &question.header
-                };
-                format!("{name}: {}", answer.shown)
-            })
-            .collect::<Vec<_>>()
-            .join("; ")
+        "options"
     };
-    format!("[Answer to question {reference}] {}", clean(&shown))
+    format!("{word} {}", numbers.join(", "))
+}
+
+/// `brief` with the words typed beside its choices, marked as typed so
+/// they never read as more choices.
+pub fn with_typed(brief: &str, words: &str) -> String {
+    format!("{brief}; typed: {words}")
+}
+
+/// What `answer_line` adds where even its shortest form does not fit, so
+/// the session never takes a cut answer for the whole of it.
+pub const CUT_NOTE: &str = " … [cut: the owner's answer is longer than a session line holds; ask them for the rest before acting on it]";
+
+/// The line the session is given for `answers`. Where it would pass
+/// `MAX_ANSWER`, each answer goes in its `brief` form (its chosen options
+/// by number alone, so words typed after them, where a condition often
+/// comes last, are kept); where even that does not fit, the line is cut
+/// and says so (`CUT_NOTE`).
+pub fn answer_line(reference: &str, questions: &[Question], answers: &[Answer]) -> String {
+    let tidy = |shown: String| crate::relay::delivery::policy::one_line(&without_escapes(&shown));
+    let mut body = tidy(answers_shown(questions, answers, |answer| {
+        answer.shown.clone()
+    }));
+    if body.chars().count() > MAX_ANSWER {
+        body = tidy(answers_shown(questions, answers, |answer| {
+            answer.brief.clone().unwrap_or_else(|| answer.shown.clone())
+        }));
+    }
+    if body.chars().count() > MAX_ANSWER {
+        let keep = MAX_ANSWER - CUT_NOTE.chars().count();
+        body = body
+            .chars()
+            .take(keep)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+            + CUT_NOTE;
+    }
+    format!("[Answer to question {reference}] {body}")
+}
+
+fn answers_shown(
+    questions: &[Question],
+    answers: &[Answer],
+    show: impl Fn(&Answer) -> String,
+) -> String {
+    if let [answer] = answers {
+        return show(answer);
+    }
+    questions
+        .iter()
+        .zip(answers)
+        .map(|(question, answer)| {
+            let name = if question.header.is_empty() {
+                &question.text
+            } else {
+                &question.header
+            };
+            format!("{name}: {}", show(answer))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// The line a session that is still running is given when its question

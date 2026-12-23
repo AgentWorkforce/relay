@@ -16,7 +16,7 @@
 //! two options read as yes and no (approve/deny, allow/deny), whose ids are
 //! `yes` and `no` so the apps can show them as a swipe.
 
-use super::text::{Answer, Choice, Question};
+use super::text::{numbered, with_typed, Answer, Choice, Question};
 use crate::relay::store::SessionKind;
 use serde_json::{json, Map, Value};
 
@@ -336,8 +336,41 @@ pub fn status(question: &Question, answer: &Value) -> Status {
     }
 }
 
+/// The words an owner typed beside the choices `ids` (labelled `labels`)
+/// in `view`: its `other` field, or, from a server that does not send
+/// `other`, whatever its `answer` (the labels as the server holds them and
+/// the typed words, joined with `", "`) carries after the labels. The
+/// server's labels come from the view's own `choices` where it returns
+/// them (they may be normalized beyond what was sent), and otherwise are
+/// the labels as filed, cut to `MAX_LABEL`.
+fn typed_beside(view: &Value, ids: &[String], labels: &[String]) -> Option<String> {
+    let other = match view["other"].as_str() {
+        Some(other) => other.trim().to_string(),
+        None => {
+            let answer = view["answer"].as_str().unwrap_or_default().trim();
+            let held = |id: &String| {
+                view["choices"]
+                    .as_array()?
+                    .iter()
+                    .find(|choice| choice["id"].as_str() == Some(id.as_str()))?["label"]
+                    .as_str()
+                    .map(str::to_string)
+            };
+            let filed: Vec<String> = ids
+                .iter()
+                .zip(labels)
+                .map(|(id, label)| held(id).unwrap_or_else(|| cut(label, MAX_LABEL)))
+                .collect();
+            let prefix = format!("{}, ", filed.join(", "));
+            answer.strip_prefix(&prefix)?.trim().to_string()
+        }
+    };
+    (!other.is_empty()).then_some(other)
+}
+
 /// The answer an answered `view` gives `question`: its chosen options by
-/// id, or else its words when the question takes words.
+/// id, plus any words typed beside them, or else its words when the
+/// question takes words.
 fn answered(question: &Question, view: &Value) -> Option<Answer> {
     let mut ids: Vec<String> = view["choice_ids"]
         .as_array()
@@ -362,17 +395,40 @@ fn answered(question: &Question, view: &Value) -> Option<Answer> {
         if chosen.len() > 1 && !question.multi {
             return None;
         }
-        let values: Vec<String> = chosen
+        let mut values: Vec<String> = chosen
             .iter()
             .map(|&index| question.options[index].label.clone())
             .collect();
-        let shown = chosen
+        let mut shown = chosen
             .iter()
             .zip(&values)
             .map(|(index, label)| format!("{}. {label}", index + 1))
             .collect::<Vec<_>>()
             .join(", ");
-        return Some(Answer { values, shown });
+        // The choices by number alone, from the ids chosen (never from
+        // labels, which two options may share), for a line too long to
+        // name them.
+        let mut brief = numbered(chosen.iter().map(|index| index + 1));
+        // Words typed beside the choices (`allow_other` with `multi_select`)
+        // are part of the answer: a condition such as "only after a backup"
+        // must reach the session, not be dropped for the labels.
+        if question.free && question.multi {
+            let held: Vec<String> = chosen
+                .iter()
+                .map(|&index| choice_id(question, index))
+                .collect();
+            if let Some(other) = typed_beside(view, &held, &values) {
+                let other = cut(&other, MAX_QUESTION);
+                shown = format!("{shown}, {other}");
+                brief = with_typed(&brief, &other);
+                values.push(other);
+            }
+        }
+        return Some(Answer {
+            values,
+            shown,
+            brief: Some(brief),
+        });
     }
     let words = view["answer"].as_str().unwrap_or_default().trim();
     if words.is_empty() {
@@ -406,7 +462,11 @@ fn answered(question: &Question, view: &Value) -> Option<Answer> {
                 .map(|(number, label)| format!("{number}. {label}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            return Some(Answer { values, shown });
+            return Some(Answer {
+                values,
+                shown,
+                brief: Some(numbered(chosen.iter().copied())),
+            });
         }
     }
     // Words that name an option exactly are that option.
@@ -419,6 +479,7 @@ fn answered(question: &Question, view: &Value) -> Option<Answer> {
         return Some(Answer {
             shown: format!("{}. {label}", index + 1),
             values: vec![label],
+            brief: Some(numbered(std::iter::once(index + 1))),
         });
     }
     if !question.free && !question.options.is_empty() {
@@ -428,6 +489,7 @@ fn answered(question: &Question, view: &Value) -> Option<Answer> {
     Some(Answer {
         values: vec![words.clone()],
         shown: words,
+        brief: None,
     })
 }
 
@@ -649,7 +711,8 @@ mod tests {
             status(&pair, &view),
             Status::Answered(Answer {
                 values: vec!["No".into()],
-                shown: "2. No".into()
+                shown: "2. No".into(),
+                brief: Some("option 2".into())
             })
         );
         // #466's single choice id alone is read too.
@@ -658,7 +721,8 @@ mod tests {
             status(&pair, &view),
             Status::Answered(Answer {
                 values: vec!["Yes".into()],
-                shown: "1. Yes".into()
+                shown: "1. Yes".into(),
+                brief: Some("option 1".into())
             })
         );
     }
@@ -671,13 +735,128 @@ mod tests {
             status(&multi, &view),
             Status::Answered(Answer {
                 values: vec!["c".into(), "a".into()],
-                shown: "3. c, 1. a".into()
+                shown: "3. c, 1. a".into(),
+                brief: Some("options 3, 1".into())
             })
         );
         let single = question(&["a", "b", "c"], false, false);
         assert!(matches!(status(&single, &view), Status::Closed(_)));
         let unknown = json!({"status": "answered", "choice_ids": ["o9"]});
         assert!(matches!(status(&single, &unknown), Status::Closed(_)));
+    }
+
+    #[test]
+    fn words_typed_beside_choices_reach_the_session() {
+        let mixed = question(&["Deploy", "Migrate", "Notify"], true, true);
+        let expected = Status::Answered(Answer {
+            values: vec![
+                "Deploy".into(),
+                "Notify".into(),
+                "only after a backup".into(),
+            ],
+            shown: "1. Deploy, 3. Notify, only after a backup".into(),
+            brief: Some("options 1, 3; typed: only after a backup".into()),
+        });
+        // The words come in `other`, as Cloud and relay-control send them.
+        let view = json!({"status": "answered", "choice_ids": ["o1", "o3"],
+            "answer": "Deploy, Notify, only after a backup", "other": "  only after a backup  "});
+        assert_eq!(status(&mixed, &view), expected);
+        // A server without `other` still carries them after the labels in `answer`.
+        let older = json!({"status": "answered", "choice_ids": ["o1", "o3"],
+            "answer": "Deploy, Notify, only after a backup"});
+        assert_eq!(status(&mixed, &older), expected);
+        // A long label is filed cut, and the answer names it as filed.
+        let long = "L".repeat(MAX_LABEL + 50);
+        let lengthy = question(&[long.as_str(), "Notify"], true, true);
+        let filed = format!("{}, Notify, only after a backup", cut(&long, MAX_LABEL));
+        let cut_view = json!({"status": "answered", "choice_ids": ["o1", "o2"], "answer": filed});
+        assert_eq!(
+            status(&lengthy, &cut_view),
+            Status::Answered(Answer {
+                values: vec![long.clone(), "Notify".into(), "only after a backup".into()],
+                shown: format!("1. {long}, 2. Notify, only after a backup"),
+                brief: Some("options 1, 2; typed: only after a backup".into()),
+            })
+        );
+        // Choices alone stay the choices.
+        let plain = json!({"status": "answered", "choice_ids": ["o1", "o3"],
+            "answer": "Deploy, Notify", "other": null});
+        assert_eq!(
+            status(&mixed, &plain),
+            Status::Answered(Answer {
+                values: vec!["Deploy".into(), "Notify".into()],
+                shown: "1. Deploy, 3. Notify".into(),
+                brief: Some("options 1, 3".into())
+            })
+        );
+        // A question that takes no words takes none beside its choices.
+        let strict = question(&["Deploy", "Migrate", "Notify"], true, false);
+        assert_eq!(
+            status(&strict, &view),
+            Status::Answered(Answer {
+                values: vec!["Deploy".into(), "Notify".into()],
+                shown: "1. Deploy, 3. Notify".into(),
+                brief: Some("options 1, 3".into())
+            })
+        );
+    }
+
+    #[test]
+    fn a_long_condition_survives_the_session_line() {
+        let a = "A".repeat(100);
+        let b = "B".repeat(100);
+        let mixed = question(&[a.as_str(), b.as_str(), "c"], true, true);
+        let other = format!("{} only after a backup", "x".repeat(MAX_QUESTION - 20));
+        let other = cut(&other, MAX_QUESTION);
+        assert!(other.ends_with("only after a backup"));
+        let view = json!({"status": "answered", "choice_ids": ["o1", "o2"], "other": other});
+        let Status::Answered(answer) = status(&mixed, &view) else {
+            panic!("answered");
+        };
+        assert_eq!(answer.values, vec![a.clone(), b.clone(), other.clone()]);
+        let line =
+            super::super::text::answer_line("q0123abcd", std::slice::from_ref(&mixed), &[answer]);
+        assert_eq!(
+            line,
+            format!("[Answer to question q0123abcd] options 1, 2; typed: {other}")
+        );
+    }
+
+    #[test]
+    fn the_short_form_names_the_choice_by_its_id_not_its_label() {
+        let twins = question(&["Same", "Same", "Same, ok"], true, true);
+        let view = json!({"status": "answered", "choice_ids": ["o2"], "other": "Same"});
+        let Status::Answered(answer) = status(&twins, &view) else {
+            panic!("answered");
+        };
+        assert_eq!(answer.brief.as_deref(), Some("option 2; typed: Same"));
+        assert_eq!(answer.values, vec!["Same".to_string(), "Same".to_string()]);
+    }
+
+    #[test]
+    fn a_typed_number_never_reads_as_a_choice_in_the_short_form() {
+        let pick = question(&["a", "b", "c"], true, true);
+        let two = json!({"status": "answered", "choice_ids": ["o1", "o2"]});
+        let typed = json!({"status": "answered", "choice_ids": ["o1"], "other": "2"});
+        let brief = |view| match status(&pick, &view) {
+            Status::Answered(answer) => answer.brief.unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(brief(two), "options 1, 2");
+        assert_eq!(brief(typed), "option 1; typed: 2");
+    }
+
+    #[test]
+    fn the_fallback_reads_the_labels_the_server_holds() {
+        // The server trims a leading U+FEFF that Rust's trim keeps.
+        let mixed = question(&["\u{feff}Deploy", "Notify"], true, true);
+        let view = json!({"status": "answered", "choice_ids": ["o1"],
+            "choices": [{"id": "o1", "label": "Deploy"}, {"id": "o2", "label": "Notify"}],
+            "answer": "Deploy, only after a backup"});
+        let Status::Answered(answer) = status(&mixed, &view) else {
+            panic!("answered");
+        };
+        assert_eq!(answer.values.last().unwrap(), "only after a backup");
     }
 
     #[test]
@@ -689,7 +868,8 @@ mod tests {
             status(&free, &view),
             Status::Answered(Answer {
                 values: vec!["something else".into()],
-                shown: "something else".into()
+                shown: "something else".into(),
+                brief: None
             })
         );
         let strict = question(&["a", "b"], false, false);
@@ -700,7 +880,8 @@ mod tests {
             status(&strict, &named),
             Status::Answered(Answer {
                 values: vec!["b".into()],
-                shown: "2. b".into()
+                shown: "2. b".into(),
+                brief: Some("option 2".into())
             })
         );
     }
