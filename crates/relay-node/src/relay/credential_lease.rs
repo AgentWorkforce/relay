@@ -1102,8 +1102,11 @@ impl Core {
                 if (200..300).contains(&answer.status)
                     && unwrap_data(&answer.body)["ok"] == false =>
             {
-                let reason = unwrap_data(&answer.body)["reason"]
+                let body = unwrap_data(&answer.body);
+                let reason = body["reason"]
                     .as_str()
+                    .or(body["code"].as_str())
+                    .or(body["error"]["code"].as_str())
                     .filter(|reason| is_code(reason))
                     .unwrap_or("refused");
                 json!({"ok": false, "dropped": dropped, "status": "denied", "reason": reason})
