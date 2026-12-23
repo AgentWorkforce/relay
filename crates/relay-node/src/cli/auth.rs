@@ -6,7 +6,7 @@
 //! eval "$(agent-relay-node auth lease --provider gcp --scope prod:readonly)"
 //! agent-relay-node auth lease --provider gcp --scope prod:write --approval-ref apv_…
 //! agent-relay-node auth lease --list
-//! agent-relay-node auth lease --revoke cl_…
+//! agent-relay-node auth lease --revoke cls_…
 //! ```
 //!
 //! The credential goes to standard output only (shell `export` lines, or
@@ -54,14 +54,16 @@ pub struct Lease {
     /// The whole target, provider:env:scope, instead of --provider and --scope.
     #[arg(long, conflicts_with_all = ["list", "revoke"])]
     target: Option<String>,
-    /// How long the lease lasts, in seconds (60–43200; 900 when omitted).
+    /// How long the lease lasts, in seconds (60–3600; 900 when omitted).
     /// The broker may shorten it to its rule's limit.
     #[arg(long, value_parser = clap::value_parser!(u64).range(MIN_TTL_SECS..=MAX_TTL_SECS))]
     ttl: Option<u64>,
     /// How the credential is printed.
     #[arg(long, value_enum, default_value_t = Format::Env)]
     format: Format,
-    /// The owner approval to redeem, as an earlier answer named it.
+    /// The owner approval to redeem: the approval id (`apv_…`), or the
+    /// approval request id (`apq_…`) an earlier answer named, where the broker
+    /// accepts it.
     #[arg(long, conflicts_with_all = ["list", "revoke"])]
     approval_ref: Option<String>,
     /// Keep the lease fresh while Agent Relay runs, when the workspace's
@@ -243,8 +245,10 @@ pub(super) fn print_lease(answer: &Value, format: Format) -> Result<Printed> {
             let reason = answer["reason"].as_str().unwrap_or("refused");
             Err(refuse(if status == "denied" {
                 format!("The credential broker refused this lease: {reason}.")
+            } else if answer["approval_consumed"] == true {
+                format!("The credential broker could not issue this lease ({reason}) after using the owner's approval. Ask again without --approval-ref for a new approval.")
             } else {
-                format!("The credential broker could not be asked: {reason}.")
+                format!("The credential broker could not issue this lease now: {reason}.")
             }))
         }
         _ => Err(refuse("Agent Relay answered with something unexpected.")),
@@ -433,7 +437,7 @@ mod tests {
                 .is_err()
         );
         assert!(lease(&["--target", "gcp:prod:readonly", "--ttl", "59"]).is_err());
-        assert!(lease(&["--target", "gcp:prod:readonly", "--ttl", "43201"]).is_err());
+        assert!(lease(&["--target", "gcp:prod:readonly", "--ttl", "3601"]).is_err());
     }
 
     #[test]
