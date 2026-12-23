@@ -50,9 +50,12 @@ pub const PROVIDERS: [&str; 4] = ["gcp", "cloudflare", "azure", "posthog"];
 
 /// The shortest lease that may be asked for, in seconds.
 pub const MIN_TTL_SECS: u64 = 60;
-/// The longest lease that may be asked for, in seconds (12 hours). The
-/// broker clamps further, to its rule's `max_ttl_seconds`.
-pub const MAX_TTL_SECS: u64 = 12 * 60 * 60;
+/// The longest lease that may be asked for, in seconds (the v1 cap: one
+/// hour). The broker clamps further, to its rule's `max_ttl_seconds`.
+pub const MAX_TTL_SECS: u64 = 60 * 60;
+
+/// The wire contract version every broker request carries as `v`.
+pub const CONTRACT_VERSION: u64 = 1;
 /// The lease asked for when the session names no TTL, in seconds.
 pub const DEFAULT_TTL_SECS: u64 = 15 * 60;
 
@@ -206,7 +209,7 @@ impl LeaseRequest {
             Some(value) => value
                 .as_u64()
                 .filter(|ttl| (MIN_TTL_SECS..=MAX_TTL_SECS).contains(ttl))
-                .ok_or_else(|| invalid("ttl_seconds is a whole number from 60 to 43200."))?,
+                .ok_or_else(|| invalid("ttl_seconds is a whole number from 60 to 3600."))?,
         };
         let approval_ref = match fields.get("approval_ref") {
             None | Some(Value::Null) => None,
@@ -255,7 +258,7 @@ impl LeaseInfo {
             "provider": self.target.provider,
             "env": self.target.env,
             "scope": self.target.scope,
-            "machine": self.machine,
+            "machine_id": self.machine,
             "issued_at": self.issued_at,
             "expires_at": self.expires_at,
             "refreshable": self.refreshable,
@@ -280,11 +283,18 @@ impl LeaseInfo {
         Some(LeaseInfo {
             lease_id,
             target: target.clone(),
-            machine: text("machine").filter(|machine| is_plain_id(machine)),
+            machine: text("machine_id")
+                .or_else(|| text("machine"))
+                .filter(|machine| is_plain_id(machine)),
             issued_at: text("issued_at").filter(|at| crate::parse_iso_ms(at).is_some()),
             expires_at,
             expires_at_ms,
-            refreshable: value["refreshable"].as_bool() == Some(true),
+            // Issued without an owner approval (under a pre-approved rule or
+            // grant), a lease can be minted again without asking; a broker
+            // may also say so outright.
+            refreshable: value["refreshable"]
+                .as_bool()
+                .unwrap_or(value["approval_id"].is_null()),
             approval_id: text("approval_id").filter(|id| is_plain_id(id)),
         })
     }
@@ -304,13 +314,11 @@ impl std::fmt::Debug for Credential {
 }
 
 impl Credential {
-    /// Reads the broker's `credential` object (`{"kind":"env","env":{…}}`)
-    /// for `provider`: 1–16 variables whose names start with one of the
-    /// provider's prefixes and whose values have no control characters.
+    /// Reads the broker's `credential` object for `provider`: its `env`
+    /// map, whatever its `kind` (`access_token`, `api_token`, `env`, …): 1–16
+    /// variables from the provider's list ([`env_names`]) whose values have
+    /// no control characters. A bare `token` is never used.
     fn from_broker(value: &Value, provider: &str) -> Option<Credential> {
-        if value["kind"].as_str() != Some("env") {
-            return None;
-        }
         let vars = value["env"].as_object()?;
         if vars.is_empty() || vars.len() > MAX_ENV_VARS {
             return None;
@@ -366,19 +374,29 @@ pub enum Minted {
     Pending { approval_ref: String },
     /// The broker refused, with its reason code.
     Denied { reason: String },
-    /// The broker could not be asked or answered with something unusable.
-    Unavailable { reason: String },
+    /// The broker could not be asked, or answered with something unusable.
+    /// `approval_consumed`: the owner approval was spent before the provider
+    /// failed, so a retry needs a new approval.
+    Unavailable {
+        reason: String,
+        approval_consumed: bool,
+    },
 }
 
 impl Minted {
     fn unavailable(reason: &str) -> Minted {
         Minted::Unavailable {
             reason: reason.into(),
+            approval_consumed: false,
         }
     }
 
-    /// Reads the broker's answer (`status`, `body`) to a mint for `target`.
+    /// Reads the broker's answer (`status`, `body`) to a mint for `target`:
+    /// Cloud's bare v1 body (`{"v":1,"status":…}`, 201 issued, 202 approval,
+    /// 403 denied, 5xx unavailable) or Control's `{"data":{…}}` envelope with
+    /// `{"error":{"code"}}` refusals.
     pub fn from_answer(status: u16, body: &Value, target: &Target, now_ms: i64) -> Minted {
+        let body = unwrap_data(body);
         let reason = || {
             body["reason"]
                 .as_str()
@@ -390,22 +408,18 @@ impl Minted {
         if status == 401 {
             return Minted::unavailable("unauthorized");
         }
-        if (400..500).contains(&status) {
-            return Minted::Denied {
-                reason: reason().unwrap_or_else(|| "refused".into()),
-            };
-        }
-        if !(200..300).contains(&status) {
-            return Minted::unavailable("broker_unavailable");
-        }
+        let success = (200..300).contains(&status);
+        // The approval request to name on the retry: Cloud's
+        // `approval_request_id`, Control's `request_id`.
         let approval_ref = || {
-            body["approval_ref"]
-                .as_str()
+            ["approval_request_id", "request_id", "approval_ref"]
+                .iter()
+                .find_map(|key| body[*key].as_str())
                 .filter(|id| is_plain_id(id))
                 .map(str::to_string)
         };
         match body["status"].as_str() {
-            Some("issued") if body["ok"].as_bool() == Some(true) => {
+            Some("issued") if success => {
                 let lease = LeaseInfo::from_broker(&body["lease"], target, now_ms);
                 let credential = Credential::from_broker(&body["credential"], &target.provider);
                 match (lease, credential) {
@@ -413,7 +427,7 @@ impl Minted {
                     _ => Minted::unavailable("invalid_broker_answer"),
                 }
             }
-            Some("approval_required") => match approval_ref() {
+            Some("approval_required") if success => match approval_ref() {
                 Some(approval_ref) => Minted::ApprovalRequired {
                     approval_ref,
                     approve_url: body["approve_url"].as_str().and_then(approve_url),
@@ -424,13 +438,23 @@ impl Minted {
                 },
                 None => Minted::unavailable("invalid_broker_answer"),
             },
-            Some("pending") => match approval_ref() {
+            Some("pending") if success => match approval_ref() {
                 Some(approval_ref) => Minted::Pending { approval_ref },
                 None => Minted::unavailable("invalid_broker_answer"),
             },
             Some("denied") => Minted::Denied {
                 reason: reason().unwrap_or_else(|| "refused".into()),
             },
+            Some("unavailable") => Minted::Unavailable {
+                reason: reason().unwrap_or_else(|| "unavailable".into()),
+                approval_consumed: body["approval_consumed"] == true,
+            },
+            _ if (400..500).contains(&status) => Minted::Denied {
+                reason: reason().unwrap_or_else(|| "refused".into()),
+            },
+            _ if !success => {
+                Minted::unavailable(&reason().unwrap_or_else(|| "broker_unavailable".into()))
+            }
             _ => Minted::unavailable("invalid_broker_answer"),
         }
     }
@@ -471,9 +495,10 @@ pub(crate) struct Caller<'a> {
 }
 
 impl Caller<'_> {
-    /// The caller's fields of a broker request body.
+    /// A broker request body: the contract version and the caller's fields.
     fn fields(&self) -> Map<String, Value> {
         let mut fields = Map::new();
+        fields.insert("v".into(), json!(CONTRACT_VERSION));
         fields.insert("agent_id".into(), json!(self.agent_id));
         fields.insert("agent_token".into(), json!(self.token.expose()));
         fields
@@ -722,6 +747,16 @@ fn issued_value(held: &Held, cached: bool) -> Value {
     })
 }
 
+/// A broker answer's own object: Control's `{"data":{…}}` unwrapped, Cloud's
+/// bare body as it is.
+fn unwrap_data(body: &Value) -> &Value {
+    if body["data"].is_object() {
+        &body["data"]
+    } else {
+        body
+    }
+}
+
 fn refused(status: &str, reason: &str) -> Value {
     json!({"ok": false, "status": status, "reason": reason})
 }
@@ -828,7 +863,7 @@ impl Core {
             token,
         };
         let mut body = caller.fields();
-        body.insert("machine".into(), json!(self.lease_machine()));
+        body.insert("machine_id".into(), json!(self.lease_machine()));
         body.insert("target".into(), json!(request.target.to_string()));
         body.insert("ttl_seconds".into(), json!(request.ttl_seconds));
         if let Some(approval) = &request.approval_ref {
@@ -925,12 +960,19 @@ impl Core {
                 ));
                 refused("denied", &reason)
             }
-            Minted::Unavailable { reason } => {
+            Minted::Unavailable {
+                reason,
+                approval_consumed,
+            } => {
                 log(format_args!(
-                    "{target} for {} not asked: {reason}",
+                    "{target} for {} not issued: {reason}",
                     registration.agent_id
                 ));
-                refused("unavailable", &reason)
+                let mut answer = refused("unavailable", &reason);
+                if approval_consumed {
+                    answer["approval_consumed"] = json!(true);
+                }
+                answer
             }
         }
     }
@@ -960,7 +1002,8 @@ impl Core {
                 None => None,
             };
             match answer.unwrap_or(Err(CloudError::SignedOut)) {
-                Ok(answer) if (200..300).contains(&answer.status) => answer.body["leases"]
+                Ok(answer) if (200..300).contains(&answer.status) => unwrap_data(&answer.body)
+                    ["leases"]
                     .as_array()
                     .map(|leases| {
                         leases
@@ -1012,17 +1055,32 @@ impl Core {
             None => Err(CloudError::SignedOut),
         };
         match answer {
-            Ok(answer) if (200..300).contains(&answer.status) && answer.body["ok"] == true => {
+            // `{"v":1,"lease":{…},"upstream_revoked":…}`, or Control's
+            // `{"data":{"lease":{…}}}`.
+            Ok(answer) if (200..300).contains(&answer.status) => {
                 log(format_args!("revoked {lease_id}"));
-                let revoked_at = answer.body["revoked_at"]
+                let body = unwrap_data(&answer.body);
+                let revoked_at = body["lease"]["revoked_at"]
                     .as_str()
+                    .or(body["revoked_at"].as_str())
                     .filter(|at| crate::parse_iso_ms(at).is_some());
-                json!({"ok": true, "dropped": dropped, "revoked_at": revoked_at})
+                let mut done = json!({"ok": true, "dropped": dropped, "revoked_at": revoked_at});
+                if let Some(upstream) = body["upstream_revoked"].as_bool() {
+                    done["upstream_revoked"] = json!(upstream);
+                }
+                done
+            }
+            // Already revoked: it is revoked.
+            Ok(answer) if answer.status == 409 => {
+                json!({"ok": true, "dropped": dropped, "already_revoked": true})
             }
             Ok(answer) if answer.status < 500 && answer.status != 401 => {
-                let reason = answer.body["reason"]
+                let body = unwrap_data(&answer.body);
+                let reason = body["reason"]
                     .as_str()
-                    .or(answer.body["code"].as_str())
+                    .or(body["code"].as_str())
+                    .or(body["error"]["code"].as_str())
+                    .or(answer.body["error"]["code"].as_str())
                     .filter(|reason| is_code(reason))
                     .unwrap_or("refused");
                 json!({"ok": false, "dropped": dropped, "status": "denied", "reason": reason})
