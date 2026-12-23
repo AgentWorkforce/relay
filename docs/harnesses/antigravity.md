@@ -65,12 +65,21 @@ whoami'` does. The arguments left are not proof, since any chat's shell can
   response's commands start before the next response begins. The caller is
   named only when one chat alone had anything to start at that moment and its
   command ends in the program now running. A `run_command` that has not
-  exited, a workflow and any tool step that has not ended count. The process
-  must also have a terminal, which hooks and MCP servers normally do not.
+  exited or that keeps its terminal (`RunPersistent`), a workflow and any tool
+  step that has not ended count. The process must also have a terminal, which
+  hooks and MCP servers normally do not.
+- Antigravity's own database narrows when a `run_command` can have started its
+  process (`caller::recorded`): not before its step first ran, and not after it
+  moved to the background. So a build or server that another chat started
+  earlier stops counting once it is in the background, which is
+  when the `WaitMsBeforeAsync` its chat chose has passed (usually 5 to 10
+  seconds), and 2 seconds more for clocks that differ. The format is not
+  published: a record that is missing or reads differently narrows nothing.
 
 Anything less certain is refused with `not_a_relay_session`: for a replaced shell,
-two chats with something to start at the same moment, a transcript that cannot be read
-or has no times, or a last command with shell expansions (`"$HOME"`, `~`,
+two chats with something to start at the same moment, such as another chat's
+command that has not finished or moved to the background yet, a transcript that
+cannot be read or has no times, or a last command with shell expansions (`"$HOME"`, `~`,
 globs). Following the call with another command (`...; rc=$?; echo $rc`) keeps
 the shell, and with it the exact script. MCP calls do not depend on any of
 this.
@@ -87,3 +96,8 @@ These need a claim signed by Antigravity's runtime to close:
 - A hook or MCP server is in no transcript. One written to deceive can open a
   terminal for itself and `exec` with the arguments of a command another chat
   is starting at that moment.
+- A chat's transcript and database are files its own commands can write. One
+  that removes or redates its commands there hides them from these rules.
+- On Linux a process can start another as its parent's child (`clone` with
+  `CLONE_PARENT`). A chat's command can so start a process at the moment another
+  chat's command starts, and `exec` with that command's arguments.
