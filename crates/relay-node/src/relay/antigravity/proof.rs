@@ -485,6 +485,15 @@ pub(crate) fn windows_cmd() -> Option<PathBuf> {
     windows_folder().map(|folder| PathBuf::from(format!("{folder}\\System32\\cmd.exe")))
 }
 
+/// The system's Windows PowerShell, in the same folder as `windows_cmd`.
+pub(crate) fn windows_powershell() -> Option<PathBuf> {
+    windows_folder().map(|folder| {
+        PathBuf::from(format!(
+            "{folder}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+        ))
+    })
+}
+
 #[cfg(windows)]
 fn windows_folder() -> Option<String> {
     use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
