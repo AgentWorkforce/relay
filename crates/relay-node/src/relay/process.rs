@@ -776,25 +776,65 @@ pub(crate) fn codex_process_vouches_for_thread(
     pid: i32,
     thread: &str,
 ) -> bool {
+    codex_writer_scope(table, pid, thread).is_some()
+}
+
+/// A pointer needs proof before its command runs. A shared app-server has
+/// to attest the individual tool call, which cannot be checked yet.
+pub(crate) fn codex_process_vouches_for_reader(
+    table: &dyn ProcessTable,
+    pid: i32,
+    thread: &str,
+) -> bool {
+    matches!(
+        codex_writer_scope(table, pid, thread),
+        Some(CodexWriterScope::Thread)
+    )
+}
+
+enum CodexWriterScope {
+    Thread,
+    SharedAppServer,
+}
+
+fn codex_writer_scope(
+    table: &dyn ProcessTable,
+    pid: i32,
+    thread: &str,
+) -> Option<CodexWriterScope> {
     let thread = thread.to_lowercase();
-    let Ok(files) = table.scan_opened_files(pid) else {
-        return false;
-    };
+    let files = table.scan_opened_files(pid).ok()?;
+    let locks = codex_writer_locks(&files);
     let app_server = table.arguments(pid).iter().any(|arg| arg == "app-server");
-    vouches_from(&files, app_server, &thread)
+    if !vouches_from(&files, &locks, app_server, &thread) {
+        return None;
+    }
+    Some(if app_server && locks.len() > 1 {
+        CodexWriterScope::SharedAppServer
+    } else {
+        CodexWriterScope::Thread
+    })
+}
+
+fn codex_writer_locks(files: &[OpenedFile]) -> BTreeSet<String> {
+    files
+        .iter()
+        .filter_map(|file| codex_thread_of_lock(&file.path))
+        .collect()
 }
 
 /// [`codex_process_vouches_for_thread`] from one observation of the
 /// process's open files.
-fn vouches_from(files: &[OpenedFile], app_server: bool, thread: &str) -> bool {
-    let locked = files
-        .iter()
-        .filter_map(|file| codex_thread_of_lock(&file.path))
-        .collect::<BTreeSet<_>>();
+fn vouches_from(
+    files: &[OpenedFile],
+    locked: &BTreeSet<String>,
+    app_server: bool,
+    thread: &str,
+) -> bool {
     if app_server || locked.len() == 1 {
         locked.contains(thread)
     } else {
-        cli_multilock_vouches(&locked, thread, files)
+        cli_multilock_vouches(locked, thread, files)
     }
 }
 
@@ -857,10 +897,7 @@ pub fn codex_tagged_caller(table: &dyn ProcessTable, pid: i32, uid: u32) -> Code
                 .arguments(current)
                 .iter()
                 .any(|arg| arg == "app-server");
-            let locks = files
-                .iter()
-                .filter_map(|file| codex_thread_of_lock(&file.path))
-                .collect::<BTreeSet<_>>();
+            let locks = codex_writer_locks(&files);
             let same =
                 table.process(current) == Some(process) && table.process(pid) == Some(caller);
             if !same {
@@ -877,7 +914,7 @@ pub fn codex_tagged_caller(table: &dyn ProcessTable, pid: i32, uid: u32) -> Code
                     _ => CodexTag::Ambiguous,
                 };
             }
-            return if vouches_from(&files, app_server, &thread) {
+            return if vouches_from(&files, &locks, app_server, &thread) {
                 CodexTag::Named(thread)
             } else {
                 CodexTag::Nobody

@@ -7,6 +7,7 @@ use super::LocalInjector;
 use crate::relay::claude;
 use crate::relay::claude_settings::{ClaudeSettings, DirectDeliveryError};
 use crate::relay::codex::compact;
+use crate::relay::codex::processes::has_pointer_reader;
 use crate::relay::inject::Injector;
 use crate::relay::message_pointer::{self, DeliveredTexts};
 use crate::relay::setup::DirectDelivery;
@@ -24,31 +25,47 @@ impl LocalInjector {
         text: &str,
         held: bool,
     ) -> Option<String> {
-        let enabled = compact::enabled()
-            && (!held || ClaudeSettings::new(&self.config.claude).delivers_directly());
-        let reachable = enabled
-            && message_pointer::reachable(target.kind, self.serving.get().is_some(), || {
-                self.relay_socket(target).is_some()
-            })
-            // A Codex that resumed the thread without its writer lock cannot
-            // run the read command (the socket needs the lock): it gets the
-            // whole text.
-            && !(target.kind == SessionKind::Codex
-                && crate::relay::codex::processes::resumed_without_lock(
-                    &*self.table,
-                    self.config.uid,
-                    &target.id,
-                ));
+        if !compact::enabled()
+            || (held && !ClaudeSettings::new(&self.config.claude).delivers_directly())
+        {
+            return None;
+        }
+        self.prepare_terminal_pointer(
+            target,
+            message_id,
+            text,
+            self.serving.get().is_some(),
+            || {
+                Some((
+                    DeliveredTexts::here()?,
+                    message_pointer::configured_reader()?,
+                ))
+            },
+        )
+    }
+
+    pub(super) fn prepare_terminal_pointer(
+        &self,
+        target: &Target,
+        message_id: &str,
+        text: &str,
+        serving: bool,
+        configured_reader: impl FnOnce() -> Option<(DeliveredTexts, String)>,
+    ) -> Option<String> {
+        if !message_pointer::reachable(target.kind, serving, || match target.kind {
+            SessionKind::Codex => has_pointer_reader(&*self.table, self.config.uid, &target.id),
+            _ => self.relay_socket(target).is_some(),
+        }) {
+            return None;
+        }
+        let (kept, reader) = configured_reader()?;
         message_pointer::prepare(
-            &DeliveredTexts::here()?,
+            &kept,
             &target.key(),
             message_id,
             text,
             target.kind,
-            reachable
-                .then(message_pointer::configured_reader)
-                .flatten()
-                .as_deref(),
+            Some(&reader),
             crate::relay::state::now_ms(),
         )
     }

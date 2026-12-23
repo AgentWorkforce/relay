@@ -554,14 +554,12 @@ pub fn reader(executable: Option<&Path>, development: bool) -> Option<String> {
 /// The session socket set when the core's plugins are built.
 static SOCKET: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-/// Whether the session can run a pointer's read command when it gets the
-/// pointer. A Codex handoff can wait in the queue until the terminal
-/// reopens, so the core's socket serving is enough; Claude Code is handed a
-/// message only while it runs, so it must be identifiable now (`live`).
-pub fn reachable(kind: SessionKind, serving: bool, live: impl FnOnce() -> bool) -> bool {
+/// Whether the session is proven able to run a pointer's read command.
+/// Codex also needs the core's socket to be serving.
+pub fn reachable(kind: SessionKind, serving: bool, reader: impl FnOnce() -> bool) -> bool {
     match kind {
-        SessionKind::Codex => serving,
-        _ => live(),
+        SessionKind::Codex => serving && reader(),
+        _ => reader(),
     }
 }
 
@@ -927,13 +925,11 @@ mod tests {
         );
     }
 
-    // Bugbot #512: a message queued while the terminal Codex is closed still
-    // gets a pointer it can follow once the terminal reopens; Claude Code,
-    // handed messages only while it runs, must be reachable now.
     #[test]
-    fn a_codex_pointer_does_not_need_the_terminal_running() {
-        assert!(reachable(SessionKind::Codex, true, || false));
+    fn a_codex_pointer_needs_a_serving_socket_and_reader_proof() {
+        assert!(!reachable(SessionKind::Codex, true, || false));
         assert!(!reachable(SessionKind::Codex, false, || true));
+        assert!(reachable(SessionKind::Codex, true, || true));
         assert!(!reachable(SessionKind::ClaudeTerminal, true, || false));
         assert!(reachable(SessionKind::ClaudeTerminal, true, || true));
     }

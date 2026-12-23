@@ -7,8 +7,9 @@
 //! shared app-server may hold several; a claimed thread still needs its lock.
 
 use crate::relay::process::{
-    codex_caller_thread, codex_locked_threads, codex_process_vouches_for_thread, is_codex_tui,
-    resume_argument, scan_codex_locked_threads, ProcessTable,
+    codex_caller_thread, codex_locked_threads, codex_process_vouches_for_reader,
+    codex_process_vouches_for_thread, is_codex_tui, resume_argument, scan_codex_locked_threads,
+    ProcessTable,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -102,9 +103,7 @@ pub fn process_sessions(
 }
 
 /// Whether a trusted live Codex of this user runs `resume <thread>` and a
-/// completed scan finds no writer locks (a Codex too old to hold one). Its
-/// commands cannot be identified on the relay-send socket, which needs the
-/// lock, so a pointer handed to it could never be read: it gets whole texts.
+/// completed scan finds no writer locks (a Codex too old to hold one).
 pub fn resumed_without_lock(table: &dyn ProcessTable, uid: u32, thread: &str) -> bool {
     let thread = thread.to_lowercase();
     if !crate::relay::store::is_uuid(&thread) {
@@ -118,6 +117,28 @@ pub fn resumed_without_lock(table: &dyn ProcessTable, uid: u32, thread: &str) ->
                 .executable(pid)
                 .is_some_and(|exe| trust.trusted(table, &exe))
             && scan_codex_locked_threads(table, pid).is_ok_and(|locked| locked.is_empty())
+    })
+}
+
+/// Whether an owned, trusted Codex has positive proof for a read command
+/// from this thread. Queue eligibility can also come from legacy argv or
+/// a shared host that cannot yet vouch for the reader.
+pub(crate) fn has_pointer_reader(table: &dyn ProcessTable, uid: u32, thread: &str) -> bool {
+    let thread = thread.to_lowercase();
+    if !crate::relay::store::is_uuid(&thread) {
+        return false;
+    }
+    let mut trust = Trust::default();
+    table.all_pids().into_iter().any(|pid| {
+        let Some(process) = table.process(pid).filter(|process| process.uid == uid) else {
+            return false;
+        };
+        table
+            .executable(pid)
+            .is_some_and(|exe| trust.trusted(table, &exe))
+            && !table.zombie(pid)
+            && codex_process_vouches_for_reader(table, pid, &thread)
+            && table.process(pid) == Some(process)
     })
 }
 
