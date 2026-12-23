@@ -1,5 +1,7 @@
-use super::{eventually, json, Harness, CODEX, PERSON};
-use agent_relay_node::relay::{people::identity_hash, sdk_gaps, workspace::Secret};
+use super::{eventually, eventually_for, json, Duration, Harness, CODEX, PERSON};
+use agent_relay_node::relay::{
+    local_methods::discovered_sessions, people::identity_hash, sdk_gaps, workspace::Secret,
+};
 use serde_json::Value;
 
 const NAME: &str = "codex-incumbent";
@@ -98,9 +100,19 @@ async fn discovery_recovers_a_retained_codex_chat_that_reopens_after_sign_in() {
     harness.stop().await;
 }
 
-/// One discovery pass, which a renamed chat makes due.
+/// Wait for the separate discovery watch to publish this pass's new title.
 async fn discover(harness: &Harness, title: &str) {
     harness.sessions.0.lock().unwrap()[0].title = title.into();
+    eventually_for(
+        "discovery to publish the new title",
+        Duration::from_secs(12),
+        || {
+            discovered_sessions(&harness.core)
+                .iter()
+                .any(|row| row.target.id == CODEX && row.title == title)
+        },
+    )
+    .await;
     harness.core.poll_once().await;
 }
 
@@ -125,13 +137,11 @@ async fn a_recovery_that_failed_is_tried_again_on_later_discovery_passes() {
     assert!(harness.fake.agent(NAME).unwrap().metadata["owner_hash"].is_null());
 
     harness.fake.set_failing(&[]);
-    let mut pass = 0;
-    while harness.fake.agent(NAME).unwrap().metadata["owner_hash"] != identity_hash("user-1") {
-        pass += 1;
-        assert!(pass < 50, "the failed recovery was never retried");
-        discover(&harness, &format!("later pass {pass}")).await;
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    discover(&harness, "later pass").await;
+    eventually("failed owner recovery to be retried", || {
+        harness.fake.agent(NAME).unwrap().metadata["owner_hash"] == identity_hash("user-1")
+    })
+    .await;
     assert_eq!(harness.fake.agent(NAME).unwrap().id, original.id);
 
     // Settled: later passes leave Relaycast alone.
