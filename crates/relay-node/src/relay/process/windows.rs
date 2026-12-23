@@ -73,6 +73,9 @@ impl OpenFilesSlot {
             active = available.wait_timeout(active, remaining).unwrap().0;
         }
         if Instant::now() >= deadline {
+            // We may be the only waiter a finished walk woke. Pass that
+            // wake to another waiter while the slot is still free.
+            available.notify_one();
             return None;
         }
         *active += 1;

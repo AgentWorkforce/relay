@@ -590,6 +590,11 @@ pub fn reply_capable_threads<'a>(
 /// ancestor can still identify its child from argv; a lock-backed Codex
 /// without that argv needs the probe client to preserve the environment.
 pub fn needs_probe_reply_client(table: &dyn ProcessTable, uid: u32, thread: &str) -> bool {
+    // Windows always uses the probe for named pipes. Do not scan processes
+    // just to choose the reply command that Windows would use anyway.
+    if cfg!(windows) {
+        return true;
+    }
     let thread = thread.to_lowercase();
     if !crate::relay::store::is_uuid(&thread) {
         return false;
@@ -599,23 +604,14 @@ pub fn needs_probe_reply_client(table: &dyn ProcessTable, uid: u32, thread: &str
         if !table.process(pid).is_some_and(|process| process.uid == uid) {
             return false;
         }
-        let mut trusted = || {
-            table
+        // The kernel's lock evidence is cheap; verifying an executable is
+        // not, so only a process that holds the thread is verified.
+        let locked = codex_locked_threads(table, pid);
+        locked.contains(&thread)
+            && resume_argument(&table.arguments(pid)).map(str::to_lowercase) != Some(thread.clone())
+            && table
                 .executable(pid)
                 .is_some_and(|exe| trust.trusted(table, &exe))
-        };
-        let holds_lock = || {
-            codex_locked_threads(table, pid).contains(&thread)
-                && resume_argument(&table.arguments(pid)).map(str::to_lowercase)
-                    != Some(thread.clone())
-        };
-        // On Windows a handle walk can hit a filesystem driver even if the
-        // process has nothing to do with Codex. Verify its image first.
-        if cfg!(windows) {
-            trusted() && holds_lock()
-        } else {
-            holds_lock() && trusted()
-        }
     })
 }
 
@@ -1942,7 +1938,7 @@ pub(crate) mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_probe_reply_scan_skips_handles_of_unrelated_processes() {
+    fn windows_probe_reply_client_requires_no_handle_scan() {
         let table = Counting {
             inner: trusted_table(),
             checks: Mutex::default(),
@@ -1951,21 +1947,13 @@ pub(crate) mod tests {
         table.inner.insert(
             600,
             FakeProcess {
-                executable: Some(PathBuf::from("other.exe")),
                 open_files: vec![lock(SESSION)],
-                ..process(1, 10)
+                ..codex_process(11, &["codex", "resume", SESSION])
             },
         );
-        table.inner.insert(
-            601,
-            FakeProcess {
-                open_files: vec![lock(OTHER)],
-                ..codex_process(11, &["codex"])
-            },
-        );
-        assert!(!needs_probe_reply_client(&table, UID, SESSION));
-        assert_eq!(*table.file_reads.lock().unwrap(), [601]);
-        assert!(needs_probe_reply_client(&table, UID, OTHER));
+        assert!(needs_probe_reply_client(&table, UID, SESSION));
+        assert!(table.file_reads.lock().unwrap().is_empty());
+        assert!(table.checks.lock().unwrap().is_empty());
     }
 
     // Review (local.rs reply hint): only a Codex that can vouch for its
@@ -1984,11 +1972,10 @@ pub(crate) mod tests {
         assert!(reply_capable(&table, UID, SESSION));
         assert!(reply_capable(&table, UID, OTHER));
         assert!(needs_probe_reply_client(&table, UID, SESSION));
-        assert!(!needs_probe_reply_client(
-            &table,
-            UID,
-            "33333333-3333-4333-8333-333333333333"
-        ));
+        assert_eq!(
+            needs_probe_reply_client(&table, UID, "33333333-3333-4333-8333-333333333333"),
+            cfg!(windows)
+        );
         table.insert(600, codex_process(10, &["codex", "app-server"]));
         // A TUI holding just this thread's lock.
         table.insert(
@@ -2007,13 +1994,16 @@ pub(crate) mod tests {
                 ..codex_process(11, &["codex", "resume", SESSION])
             },
         );
-        assert!(!needs_probe_reply_client(&table, UID, SESSION));
+        assert_eq!(
+            needs_probe_reply_client(&table, UID, SESSION),
+            cfg!(windows)
+        );
         assert!(!reply_capable(&table, UID + 1, SESSION));
         assert!(!reply_capable(&table, UID, OTHER));
         // An older Codex without locks, resumed on the thread.
         table.insert(602, codex_process(12, &["codex", "resume", OTHER]));
         assert!(reply_capable(&table, UID, OTHER));
-        assert!(!needs_probe_reply_client(&table, UID, OTHER));
+        assert_eq!(needs_probe_reply_client(&table, UID, OTHER), cfg!(windows));
         // A resume whose process holds another thread's lock cannot vouch.
         table.insert(
             602,

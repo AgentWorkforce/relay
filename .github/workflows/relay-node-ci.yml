@@ -277,7 +277,7 @@ jobs:
           relay::codex::router::native::tests::windows_t3_
           relay::codex::tests::discovery_reports_each_running_signal
           relay::codex::tests::recent_and_open_threads
-          relay::codex::processes::tests::a_probe_reply_scan_skips_handles_of_unrelated_processes
+          relay::codex::processes::tests::windows_probe_reply_client_requires_no_handle_scan
           relay::codex::ipc::
           relay::local::runtime_registration::
           relay::process::windows::
