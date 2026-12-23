@@ -13,6 +13,8 @@
 //! Bash(<probe> read --socket <socket> *)
 //! Bash(<probe> send --socket <socket> *)
 //! Bash(<probe> connect-send --socket <socket> *)
+//! Bash(<probe> ask-owner-question --socket <socket> *)
+//! Bash(<probe> get-owner-question --socket <socket> *)
 //! Bash(<probe> fetch-attachment --socket <socket> *)
 //! Bash(<probe> agents --socket <socket>)
 //! Bash(<probe> whoami --socket <socket>)
@@ -22,12 +24,12 @@
 //! That is: read a message handed to this session, reply (a DM, a channel
 //! thread or a Relay Connect room), fetch an attachment it was sent, and
 //! list who it can message and who it is, and join or leave a channel (the
-//! SessionStart preamble and a channel post's stop line). These are the same self-limiting commands
-//! Codex's sandbox rules allow (`session_cli`): each fixes its own method
+//! SessionStart preamble and a channel post's stop line). These are self-limiting
+//! session commands (`session_cli`): each fixes its own method
 //! and route and checks every other argument, so nothing after the `*`
-//! reaches another route. Every other session route (`/register`,
-//! `PATCH /settings`, `/integrations/subscribe`, …) is reached only through
-//! `socket-request`, which no rule allows, so it still asks.
+//! reaches another route. Claude's rules do not allow `register` (which has a
+//! separate Codex sandbox rule), `settings`, or generic `socket-request`;
+//! registration and other settings changes still ask here.
 //!
 //! Claude Code matches the text before a rule's `*` as written, after it
 //! splits compound commands and strips a few wrappers (verified against
@@ -83,6 +85,8 @@ impl PermissionRules {
             format!("Bash({} *)", command("send")),
             // A reply in a Relay Connect room (`connect::connect_reply_line`).
             format!("Bash({} *)", command("connect-send")),
+            format!("Bash({} *)", command("ask-owner-question")),
+            format!("Bash({} *)", command("get-owner-question")),
             // An attachment this session was sent (`outbound::fetch_hint`).
             format!("Bash({} *)", command("fetch-attachment")),
             // The `[agents: …]` line.
@@ -302,6 +306,8 @@ mod tests {
                 format!("Bash({probe} read {on} *)"),
                 format!("Bash({probe} send {on} *)"),
                 format!("Bash({probe} connect-send {on} *)"),
+                format!("Bash({probe} ask-owner-question {on} *)"),
+                format!("Bash({probe} get-owner-question {on} *)"),
                 format!("Bash({probe} fetch-attachment {on} *)"),
                 format!("Bash({probe} agents {on})"),
                 format!("Bash({probe} whoami {on})"),
@@ -333,6 +339,7 @@ mod tests {
             format!("{probe} agents {on}"),
             format!("{probe} whoami {on}"),
             format!("{probe} read {on} 0123456789ab"),
+            format!("{probe} subscribe-channel {on} swarm"),
         ] {
             assert!(allowed(&command), "{command}");
         }
@@ -357,6 +364,7 @@ mod tests {
             );
         }
         for command in [
+            format!("{probe} register {on} --name review-bot"),
             format!("{probe} settings {on} auto_join_general=true"),
             format!("{probe} subscribe {on} acme/api#1"),
             format!("{probe} agents {on} --body x"),
@@ -382,10 +390,9 @@ mod tests {
             probe: PathBuf::from("/Apps/Bob's Relay/probe"),
             socket: PathBuf::from("/s/relay.sock"),
         };
-        assert_eq!(
-            rules.rules().len(),
-            crate::relay::session_cli::ALLOWED_SUBCOMMANDS.len()
-        );
+        // Claude's seven permissions intentionally exclude Codex-only
+        // registration. Do not couple this check to Codex's rule count.
+        assert_eq!(rules.rules().len(), 9);
     }
 
     #[test]

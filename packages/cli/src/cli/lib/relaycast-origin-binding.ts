@@ -3,9 +3,15 @@ import { pbkdf2Sync } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
-import { ARMADILLO_RELAYCAST_ORIGIN, CANONICAL_RELAYCAST_ORIGIN } from '@agent-relay/cloud';
+import {
+  ARMADILLO_RELAYCAST_ORIGIN,
+  CANONICAL_RELAYCAST_ORIGIN,
+  readWorkspaceStore,
+} from '@agent-relay/cloud';
+import { resolveWorkspaceSelection } from '@agent-relay/cloud/workspace-key';
 
 import { withFileLock, writeFileAtomically } from './locked-json-file.js';
+import { localEnvCredentialMatches, localEnvValue, warnIgnoredLocalAddress } from './local-env.js';
 
 /**
  * Binds each Relaycast credential (workspace key or agent token) to the server
@@ -51,6 +57,16 @@ function isHostedOrigin(origin: string): boolean {
  */
 function isBindableOrigin(origin: string): boolean {
   return !isHostedOrigin(origin) || new URL(origin).origin === DEFAULT_HOSTED_ORIGIN;
+}
+
+function isSavedWorkspaceCredential(credential: string, env: NodeJS.ProcessEnv): boolean {
+  const withoutLocalKeys = { ...env };
+  for (const name of ['RELAY_WORKSPACE_KEY', 'AGENT_RELAY_WORKSPACE_KEY', 'RELAY_API_KEY']) {
+    if (localEnvValue(name, env) !== undefined) delete withoutLocalKeys[name];
+  }
+  const selected = resolveWorkspaceSelection({ env: withoutLocalKeys });
+  if (selected?.key === credential || selected?.relaycastApiKey === credential) return true;
+  return Object.values(readWorkspaceStore(env).workspaces).some((workspace) => workspace.key === credential);
 }
 
 /**
@@ -263,13 +279,37 @@ export function configuredBaseUrl(value: string | undefined, label: string): str
  * @param credential - Workspace key or agent token about to be sent.
  * @param requestedBaseUrl - The URL the caller explicitly chose, if any.
  * @param env - Environment used to locate the bindings file.
+ * @param source - Where the caller obtained the URL. A project address is only
+ *   usable with its paired credential. Minted credentials use the server that
+ *   issued them; saved credentials keep their recorded or prefix fallback.
  * @returns The base URL to use, or `undefined` for the SDK's default.
  */
 export function guardCredentialOrigin(
   credential: string,
   requestedBaseUrl: string | undefined,
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  source: 'explicit' | 'project' | 'derived' | 'minted'
 ): string | undefined {
+  if (source === 'minted') {
+    acceptMintedDestination(credential, requestedBaseUrl, env);
+    return requestedBaseUrl?.trim();
+  }
+  if (source === 'derived') {
+    acceptDerivedDestination(credential, requestedBaseUrl, env);
+    return requestedBaseUrl?.trim();
+  }
+  if (source === 'project') {
+    if (!localEnvCredentialMatches('RELAY_BASE_URL', credential, env)) return boundOrigin(credential, env);
+    const existing = boundOrigin(credential, env);
+    if (!existing && isSavedWorkspaceCredential(credential, env)) {
+      warnIgnoredLocalAddress('RELAY_BASE_URL', env);
+      return undefined;
+    }
+    if (existing && existing !== configuredBaseUrl(requestedBaseUrl, BASE_URL_LABEL)) {
+      warnIgnoredLocalAddress('RELAY_BASE_URL', env);
+      return existing;
+    }
+  }
   const requested = configuredBaseUrl(requestedBaseUrl, BASE_URL_LABEL);
   if (requested) {
     if (isBindableOrigin(requested)) bindOrigin(credential, requested, env);
@@ -295,7 +335,24 @@ export function acceptDerivedDestination(
   baseUrl: string | undefined,
   env: NodeJS.ProcessEnv = process.env
 ): void {
-  const bound = boundOrigin(credential, env);
+  checkDestination(credential, baseUrl, env, boundOrigin(credential, env));
+}
+
+/** A newly issued credential is tied to its issuing server, regardless of its prefix. */
+export function acceptMintedDestination(
+  credential: string,
+  baseUrl: string | undefined,
+  env: NodeJS.ProcessEnv = process.env
+): void {
+  checkDestination(credential, baseUrl, env, readBindings(env).origins[fingerprint(credential)]);
+}
+
+function checkDestination(
+  credential: string,
+  baseUrl: string | undefined,
+  env: NodeJS.ProcessEnv,
+  bound: string | undefined
+): void {
   const destination = baseUrl ? new URL(baseUrl).origin : UNBOUND_CREDENTIAL_ORIGIN;
   if (!bound) {
     if (baseUrl && isBindableOrigin(destination)) bindOrigin(credential, baseUrl, env);

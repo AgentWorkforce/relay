@@ -51,12 +51,29 @@ pub(super) enum ActivationAttempt {
 }
 
 impl Core {
+    /// [`Core::auto_activate_session`] for a test outside this module: one
+    /// automatic registration of `candidate`, bypassing the pass's own
+    /// filters, so the registration's own guards can be tested alone.
+    #[cfg(test)]
+    pub(crate) async fn auto_activate_for_test(
+        &self,
+        candidate: &AutomaticCandidate,
+    ) -> Result<(), String> {
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        match self.auto_activate_session(candidate, &now).await {
+            ActivationAttempt::Attempted(result) => result,
+            ActivationAttempt::Paused(message) | ActivationAttempt::StoreFailed(message) => {
+                Err(message)
+            }
+        }
+    }
+
     /// One auto-activation attempt: the write-pause check, the durable
     /// admission record, then the registration itself — refunding the
     /// admission when the fleet was never reached.
     pub(super) async fn auto_activate_session(
         &self,
-        session: &DiscoveredSession,
+        candidate: &AutomaticCandidate,
         now_text: &str,
     ) -> ActivationAttempt {
         if self.workspace().is_some_and(|workspace| {
@@ -79,7 +96,14 @@ impl Core {
             ));
         }
         match self
-            .register_session_with_origin(session, None, None, false, true)
+            .register_session_authorized(
+                &candidate.session,
+                None,
+                None,
+                false,
+                true,
+                Some(candidate),
+            )
             .await
         {
             Ok(_) => ActivationAttempt::Attempted(Ok(())),
@@ -111,7 +135,7 @@ impl Core {
     /// journal itself could not be written.
     pub(super) async fn activate_sessions(
         &self,
-        sessions: impl IntoIterator<Item = DiscoveredSession>,
+        sessions: impl IntoIterator<Item = AutomaticCandidate>,
         mut remaining: usize,
         wait_reason: &str,
         now_text: &str,
@@ -119,7 +143,8 @@ impl Core {
     ) -> (Vec<String>, BTreeMap<String, String>) {
         let mut cleared = Vec::new();
         let mut blocked = BTreeMap::new();
-        for session in sessions {
+        for candidate in sessions {
+            let session = &candidate.session;
             let key = session.target.key();
             if self
                 .store
@@ -127,11 +152,28 @@ impl Core {
             {
                 continue;
             }
+            // A session another build on this computer holds is that build's
+            // to put on: nothing blocks it here, so an earlier failure of this
+            // build's is cleared rather than published as still blocking.
             if remaining == 0 {
-                blocked.insert(key, wait_reason.to_string());
+                if self.activated_elsewhere(&session.target, false).await {
+                    cleared.push(key);
+                } else {
+                    blocked.insert(key, wait_reason.to_string());
+                }
                 continue;
             }
-            match self.auto_activate_session(&session, now_text).await {
+            // A build claims it only now, ready to try, and lets it go if it
+            // cannot.
+            if !self.claim_for_activation(&session.target).await {
+                cleared.push(key);
+                continue;
+            }
+            let attempt = self.auto_activate_session(&candidate, now_text).await;
+            if !matches!(attempt, ActivationAttempt::Attempted(Ok(()))) {
+                self.release_activation_claim(&session.target).await;
+            }
+            match attempt {
                 ActivationAttempt::Paused(message) => {
                     blocked.insert(key.clone(), message.clone());
                     failures.push(format!("{key}: {message}"));

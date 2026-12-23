@@ -56,6 +56,15 @@ describe('workspace session persistence', () => {
     expect(env.RELAY_WORKSPACE_KEY).toBe('rk_live_alias');
   });
 
+  it('skips an unresolved workspace-key template before promoting a valid alias', () => {
+    const env = {
+      RELAY_WORKSPACE_KEY: '${RELAY_WORKSPACE_KEY}',
+      AGENT_RELAY_WORKSPACE_KEY: ' rk_live_alias ',
+    };
+    expect(promoteWorkspaceKeyEnvAlias(env)).toBe('rk_live_alias');
+    expect(env.RELAY_WORKSPACE_KEY).toBe('rk_live_alias');
+  });
+
   it('preserves the canonical workspace-key environment precedence', () => {
     const env = {
       RELAY_WORKSPACE_KEY: ' rk_live_canonical ',

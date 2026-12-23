@@ -92,6 +92,7 @@ pub struct SystemServer {
     pub journal: PathBuf,
     /// Where Agent Relay's OpenCode plugin is, and where it listens.
     pub opencode: OpenCodeConfig,
+    pub owner_socket: Option<PathBuf>,
 }
 
 impl SystemServer {
@@ -101,12 +102,22 @@ impl SystemServer {
     /// load it still starts; its agent replies through MCP only.
     pub(super) fn environment(&self) -> BTreeMap<String, String> {
         let base: BTreeMap<String, String> = std::env::vars().collect();
-        let mut environment = match &self.environment {
-            Some(environment) => environment("opencode", base),
-            None => base,
-        };
+        let mut environment =
+            crate::relay::workspace::without_workspace_key_env(match &self.environment {
+                Some(environment) => environment("opencode", base),
+                None => base,
+            });
         let uid = crate::relay::peer::current_uid();
-        let _ = spawned::load_plugin(&self.opencode, uid, &mut environment);
+        environment.remove("AGENT_RELAY_OPENCODE_OWNER_PROBE");
+        environment.remove("AGENT_RELAY_OPENCODE_OWNER_SOCKET");
+        if spawned::load_plugin(&self.opencode, uid, &mut environment).is_ok() {
+            if let (Some(socket), Ok(probe)) = (&self.owner_socket, std::env::current_exe()) {
+                if let (Some(socket), Some(probe)) = (socket.to_str(), probe.to_str()) {
+                    environment.insert("AGENT_RELAY_OPENCODE_OWNER_PROBE".into(), probe.into());
+                    environment.insert("AGENT_RELAY_OPENCODE_OWNER_SOCKET".into(), socket.into());
+                }
+            }
+        }
         environment
     }
 

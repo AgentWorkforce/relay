@@ -66,7 +66,7 @@ pub(super) fn message_file(session_id: &str, message_id: &str) -> String {
     format!("{session_id}.{nonce}.msg")
 }
 
-const STAGED: &str = "in the session's inbox; Cursor shows it at the session's next tool call or when its turn ends, or at once to a Cursor editor chat that has finished its turn";
+const STAGED: &str = "in the session's inbox; Cursor shows it at the session's next tool call or when its turn ends, or at once to a Cursor chat or CLI session that has finished its turn";
 
 /// Queues `text` for the session in its inbox file, renamed into place once
 /// written and synced, so a hook never reads half a message. `Accepted`
@@ -207,22 +207,46 @@ pub(super) fn settle_claim(
     )
 }
 
+/// Where Cursor keeps a data folder's projects, each with its agents'
+/// transcripts in `agent_transcripts`.
+pub(super) fn projects_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("projects")
+}
+
+/// The folder of a project's agent transcripts, one subfolder per agent.
+pub(super) fn agent_transcripts(project: &Path) -> PathBuf {
+    project.join("agent-transcripts")
+}
+
+/// The transcript of `session_id` itself under a project's
+/// `agent_transcripts` folder: `<id>/<id>.jsonl`.
+pub(super) fn own_transcript(transcripts: &Path, session_id: &str) -> PathBuf {
+    transcripts
+        .join(session_id)
+        .join(format!("{session_id}.jsonl"))
+}
+
+/// The transcript of `session_id` as a subagent of the agent whose folder
+/// (in `agent_transcripts`) is `parent`: `<parent>/subagents/<id>.jsonl`.
+pub(super) fn subagent_transcript(parent: &Path, session_id: &str) -> PathBuf {
+    parent.join("subagents").join(format!("{session_id}.jsonl"))
+}
+
 /// Every transcript Cursor keeps for `session_id`, in any project: its own
 /// `<id>/<id>.jsonl`, or, for a subagent of the editor's agent,
 /// `<parent>/subagents/<id>.jsonl`. Subagent folders are listed only when
-/// no project has its own transcript.
+/// no project has its own transcript. What cannot be read is skipped.
 pub(super) fn transcripts(config: &CursorConfig, session_id: &str) -> Vec<PathBuf> {
-    let file = format!("{session_id}.jsonl");
-    let Ok(projects) = std::fs::read_dir(config.data_dir.join("projects")) else {
+    let Ok(projects) = std::fs::read_dir(projects_dir(&config.data_dir)) else {
         return Vec::new();
     };
     let roots: Vec<PathBuf> = projects
         .flatten()
-        .map(|project| project.path().join("agent-transcripts"))
+        .map(|project| agent_transcripts(&project.path()))
         .collect();
     let own: Vec<PathBuf> = roots
         .iter()
-        .map(|transcripts| transcripts.join(session_id).join(&file))
+        .map(|transcripts| own_transcript(transcripts, session_id))
         .filter(|path| path.is_file())
         .collect();
     if !own.is_empty() {
@@ -234,7 +258,7 @@ pub(super) fn transcripts(config: &CursorConfig, session_id: &str) -> Vec<PathBu
         .flat_map(|parents| {
             parents
                 .flatten()
-                .map(|parent| parent.path().join("subagents").join(&file))
+                .map(|parent| subagent_transcript(&parent.path(), session_id))
         })
         .filter(|path| path.is_file())
         .collect()
@@ -417,18 +441,90 @@ pub fn hook_answer(config: &CursorConfig, payload: &Value) -> Option<HookAnswer>
     Some(HookAnswer { output, claimed })
 }
 
+/// [`hook_answer`] for a completed turn that also carries `advisory`, the
+/// build's turn-end advisory (`TurnEndAdvisories`): it follows the pending
+/// messages in `followup_message` as a paragraph of its own, or is the
+/// follow-up alone when nothing is pending. A follow-up starts a new turn
+/// and Cursor sends no `stop_hook_active`, so the caller takes it once per
+/// completed stop and never while waiting (`wait`). Without one this is
+/// [`hook_answer`].
+pub fn hook_answer_with(
+    config: &CursorConfig,
+    payload: &Value,
+    advisory: Option<&str>,
+) -> Option<HookAnswer> {
+    let found = hook_answer(config, payload);
+    let Some(advisory) = advisory.filter(|text| {
+        !text.is_empty() && payload["hook_event_name"] == "stop" && payload["status"] == "completed"
+    }) else {
+        return found;
+    };
+    Some(match found {
+        Some(mut answer) => {
+            let joined = match answer.output["followup_message"].as_str() {
+                Some(text) if !text.is_empty() => format!("{text}\n\n{advisory}"),
+                _ => advisory.to_string(),
+            };
+            answer.output["followup_message"] = json!(joined);
+            answer
+        }
+        None => HookAnswer {
+            output: json!({ "followup_message": advisory }),
+            claimed: Vec::new(),
+        },
+    })
+}
+
+fn migrated_legacy_inbox(inbox: &Path) -> Option<PathBuf> {
+    (inbox.file_name().and_then(|name| name.to_str()) == Some("inbox-dev.d"))
+        .then(|| inbox.parent().map(|parent| parent.join("inbox.d")))
+        .flatten()
+        .filter(|migrated| {
+            std::fs::symlink_metadata(migrated).is_ok_and(|meta| {
+                meta.file_type().is_dir() && crate::platform::fs::owned_by_current_user(&meta)
+            })
+        })
+}
+
 /// Moves claimed files back into the inbox: the answer was not written, so
 /// Cursor has none of them and a later boundary may hand them over.
 pub fn unclaim(config: &CursorConfig, claimed: &[PathBuf]) {
+    let inbox = config.inbox();
     for path in claimed {
-        if let Some(name) = path.file_name() {
-            let _ = std::fs::rename(path, config.inbox().join(name));
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        match std::fs::rename(path, inbox.join(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // If Dev startup migration moved `inbox-dev.d` into `inbox.d`
+                // while this claim was open, restore the migrated claim into
+                // `inbox.d` so it is not stranded in `inbox.d/claimed/`.
+                if let Some(migrated) = migrated_legacy_inbox(&inbox) {
+                    let _ =
+                        std::fs::rename(migrated.join(CLAIMED_DIR).join(name), migrated.join(name));
+                }
+            }
+            Err(_) => {}
         }
     }
 }
 
 /// Tombstones claimed files once the answer they fed is written.
 pub fn drain(claimed: &[PathBuf]) {
+    let drain_in = |inbox: &Path, name: &std::ffi::OsStr| -> std::io::Result<()> {
+        let src = inbox.join(CLAIMED_DIR).join(name);
+        if !src.exists() {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        }
+        let drained = inbox.join(DRAINED_DIR);
+        std::fs::create_dir_all(&drained)?;
+        let _ = platform::set_mode(&drained, 0o700);
+        std::fs::rename(&src, drained.join(name))?;
+        let _ = std::fs::File::open(&drained).and_then(|dir| dir.sync_all());
+        prune_drained(&drained);
+        Ok(())
+    };
     for path in claimed {
         let Some((claimed_dir, name)) = path.parent().zip(path.file_name()) else {
             continue;
@@ -436,15 +532,13 @@ pub fn drain(claimed: &[PathBuf]) {
         let Some(inbox) = claimed_dir.parent() else {
             continue;
         };
-        let drained = inbox.join(DRAINED_DIR);
-        if std::fs::create_dir_all(&drained).is_err() {
-            continue;
+        if let Err(error) = drain_in(inbox, name) {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                if let Some(migrated) = migrated_legacy_inbox(inbox) {
+                    let _ = drain_in(&migrated, name);
+                }
+            }
         }
-        let _ = platform::set_mode(&drained, 0o700);
-        if std::fs::rename(path, drained.join(name)).is_ok() {
-            let _ = std::fs::File::open(&drained).and_then(|dir| dir.sync_all());
-        }
-        prune_drained(&drained);
     }
 }
 

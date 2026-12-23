@@ -6,28 +6,13 @@ import path from 'node:path';
 import { Command } from 'commander';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { createProgram, propagateTelemetryContextToChildren } from './bootstrap.js';
+import { createProgram, propagateTelemetryContextToChildren, runCli } from './bootstrap.js';
 
 const expectedLeafCommands = [
-  // node broker + agent group (local is a hidden alias, filtered out below)
-  'node up',
-  'node down',
-  'node status',
-  'node metrics',
-  'node deadletters',
-  'node redeliver',
-  'node tail',
-  'node agent list',
-  'node agent spawn',
-  'node agent new',
-  'node agent release',
-  'node agent set-model',
-  'node agent attach',
-  'node agent message flush',
-  'node agent message hold',
-  'node agent message auto',
   // `node workflow run|logs|sync` run on relayflows v1 and are deprecated in
   // favour of `agent-relay flows`; they still work but no longer appear here.
+  // The broker verbs (`node up|down|status|…`, `node agent …`, `node tail`)
+  // were removed with the local broker and survive only as hidden notices.
   // top-level composite status + maintenance + telemetry + mcp
   'status',
   'version',
@@ -42,14 +27,13 @@ const expectedLeafCommands = [
   'flows',
   // `session` (singular) is the hidden alias of `sessions`, so it is absent here.
   'sessions',
-  // fleet (serve is a hidden error stub; config/enable/disable/inherit are hidden no-ops)
+  // fleet (serve/status are hidden removal stubs; config/enable/disable/inherit are hidden no-ops)
   'fleet agent list',
   'fleet nodes list',
   'fleet relayfile attach',
   'fleet release',
   'fleet spawn',
   'fleet spawn-status',
-  'fleet status',
   // cloud
   'cloud login',
   'cloud logout',
@@ -69,14 +53,14 @@ const expectedLeafCommands = [
   'cloud worker start',
   'cloud worker status',
   'cloud worker logs',
-  'cloud room invite',
-  'cloud room invites',
-  'cloud room revoke-invite',
-  'cloud room members',
-  'cloud room remove-member',
-  'cloud room session',
-  'cloud room revoke-session',
-  'cloud room accept',
+  // owner-named delegates
+  'delegates list',
+  'connect',
+  'delegates add',
+  'delegates revoke',
+  'delegates revoke-all',
+  'delegates claim',
+  'auth lease',
   'cloud integration catalog',
   'cloud integration connections',
   'cloud integration connect',
@@ -148,6 +132,7 @@ const expectedLeafCommands = [
   'capabilities list',
   'capabilities delete',
   // skills
+  'share',
   'skills add',
 ];
 
@@ -196,7 +181,7 @@ describe('createProgram output redaction', () => {
     }) as never);
     try {
       await expect(
-        program.parseAsync(['node', 'agent-relay', 'node', 'up', '--workspce-key=rk_live_0123456789abcdef'])
+        program.parseAsync(['node', 'agent-relay', 'status', '--workspce-key=rk_live_0123456789abcdef'])
       ).rejects.toThrow();
     } finally {
       spy.mockRestore();
@@ -204,6 +189,34 @@ describe('createProgram output redaction', () => {
     const stderr = writes.join('');
     expect(stderr).toContain('rk_live_…cdef');
     expect(stderr).not.toContain('rk_live_0123456789abcdef');
+  });
+});
+
+describe('runCli Cloudflare Access configuration', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it('stops with exit 1 before anything runs, naming the variable and never the value', async () => {
+    vi.stubEnv('AGENT_RELAY_CF_ACCESS_CLIENT_ID', 'synthetic-id.access');
+    vi.stubEnv('AGENT_RELAY_CF_ACCESS_CLIENT_SECRET', '');
+    vi.stubEnv('AGENT_RELAY_CF_ACCESS_CLIENT_SECRET_FILE', '');
+    const writes: string[] = [];
+    vi.spyOn(process.stderr, 'write').mockImplementation(((chunk: unknown) => {
+      writes.push(String(chunk));
+      return true;
+    }) as never);
+    vi.spyOn(process, 'exit').mockImplementation(((code: number) => {
+      throw new Error(`exit:${code}`);
+    }) as never);
+
+    await expect(runCli(['node', 'agent-relay', '--version'])).rejects.toThrow('exit:1');
+    const stderr = writes.join('');
+    expect(stderr).toContain(
+      'Agent Relay cannot start: AGENT_RELAY_CF_ACCESS_CLIENT_ID is set without a secret'
+    );
+    expect(stderr).not.toContain('synthetic-id.access');
   });
 });
 
@@ -303,7 +316,8 @@ describe('bootstrap CLI', () => {
     expect(isHidden(local as Command)).toBe(true);
     // Hidden from the rendered help output.
     expect(program.helpInformation()).not.toContain('Deprecated alias');
-    // Still routable: the flat `local run|logs|sync` + agent surface is intact.
+    // Still routable: the flat `local run|logs|sync`, plus removal notices for
+    // the broker verbs it used to carry.
     expect(local?.commands.map((command) => command.name())).toEqual(
       expect.arrayContaining(['up', 'down', 'status', 'metrics', 'run', 'logs', 'sync', 'agent', 'tail'])
     );
@@ -505,7 +519,8 @@ describe('install.sh quick start', () => {
     // under `node`, so a first run failed with "unknown command 'up'".
     expect(usageFunction).not.toBe('');
     const commands = quickStartCommands('latest');
-    expect(commands).toContain('node up --background');
+    expect(commands).toContain('init');
+    expect(commands.some((command) => /\bnode (up|down)\b/.test(command))).toBe(false);
     const program = createProgram();
     for (const command of commands) {
       let current: Command = program;
@@ -521,9 +536,9 @@ describe('install.sh quick start', () => {
     }
   });
 
-  it('keeps the top-level up/down forms for pinned installs older than 9.2.2', () => {
-    expect(quickStartCommands('9.2.1')).toEqual(['up --background', 'status', 'down']);
-    expect(quickStartCommands('9.2.2')).toEqual(['node up --background', 'status', 'node down']);
-    expect(quickStartCommands('13.1.5')).toEqual(['node up --background', 'status', 'node down']);
+  it('prints the same broker-free quick start for every pinned version', () => {
+    for (const version of ['9.2.1', '13.1.5', 'latest']) {
+      expect(quickStartCommands(version)).toEqual(['init', 'status', '--help']);
+    }
   });
 });

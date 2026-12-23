@@ -1,0 +1,10 @@
+{
+  "number": 2483,
+  "title": "fix(cli): follow-ups to connection selection and local writes",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-18T08:25:08Z",
+  "mergeCommit": "606a247eefe5e8f0e42186b6526c9cd0b15c4828",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

@@ -1,84 +1,45 @@
-# Devin CLI
+# Devin questions
 
-Relay supports `devin` as a PTY harness in local spawning, fleet spawning and
-Agent Relay MCP. Install and authenticate Devin separately, then use:
+Agent Relay's Devin hook hands Devin's `ask_user_question` to question
+escalation before Devin shows it, and blocks the tool with
+`{"decision": "block", "reason": "<reason>"}` once the question is sent.
 
-```sh
-agent-relay local agent spawn devin --name reviewer --task 'Review the current diff'
-```
+The question hook is one `PreToolUse` group in `~/.config/devin/config.json`
+(`$XDG_CONFIG_HOME/devin`), matched to `^ask_user_question$` with a 30 s
+timeout. Its command is `<helper> devin-hook --question || exit 1`. A build
+from before this change does not recognise that form, so after a rollback it
+neither reads delivery as on nor takes questions over. The older helper
+rejects `--question` with exit code 2, which Devin treats as "block the tool";
+the `|| exit 1` turns that into 1, which Devin only logs, so Devin asks as
+usual. This build's question hook always exits 0. A profile build (`Agent
+Relay Alpha Helper` and so on) recognises its own hook, and startup brings
+any copies back to one. It is separate from the delivery hooks that
+`devin_direct_delivery` turns on:
 
-The TypeScript harness export is `devin` from `@agent-relay/harnesses`.
-Use `model` to pass Devin's `--model`; `/model <name>` switches a running session.
-Available model names depend on the account: run `devin models list`.
-An explicit Relay session reference resumes with `--resume <id>`; conflicting
-resume/continue arguments are rejected. Relay does not discover new Devin
-session IDs from terminal output.
+- It goes in wherever Devin has run: at startup, and when the delivery hooks
+  are turned on or off. Turning `devin_direct_delivery` off removes only the
+  delivery hooks. The setting reads on only while a delivery hook is in place,
+  never for the question hook alone.
+- Another Agent Relay on the same computer may already have its own question
+  hook in place, current or an earlier build's plain `devin-hook` group. If
+  so, that one counts and startup adds none, so two builds never take turns
+  rewriting the file. Only turning the delivery hooks on or off replaces every
+  Agent Relay hook with this build's, as it always has.
+- It takes a question over only from a Devin session on the relay whose answer
+  can reach it. That is a Devin that Agent Relay started, answered through its
+  ACP host, or any session while the delivery hooks are on, which carry the
+  answer in. Any other session, and any failure, prints nothing, and Devin asks
+  as usual.
+- A `PreToolUse` value that is one group (an object) or `null` is merged into
+  a list that keeps the person's group first. Any other value that is not a
+  list is left as it is, and Devin asks its own questions.
 
-## Permissions and readiness
+The arguments, `{questions: [{question, header, options, multi_select}]}`, are
+read from the Devin CLI (`fixtures/questions/devin-3000.12.57-*.json`). This
+has not been proven in a live, signed-in Devin session yet, so the coverage
+row stays partial.
 
-Verified against Devin `3000.10.31 (b98cc431)` on Linux. Its default permission
-mode is `auto` (read-only tools); workspace trust is enabled by default.
-Relay adds no approval, permission or trust bypass flags and disables generic
-PTY auto-responders for Devin. Trust and tool approvals require an operator in
-an attached terminal. Authenticate and trust the intended worktree before
-unattended spawning. Trust is scoped to that directory.
-
-During broker-managed PTY startup, a recognised directory-trust prompt blocks
-readiness and task injection. If still present 30 seconds after first detection,
-the worker reports `directory_trust_required` with instructions to trust the
-explicit spawn working directory. Verified fleet spawns return
-`spawn_directory_trust_required` and release the worker through spawn cleanup.
-An unverified (`confirm: false`) spawn reports the worker error but does not reap
-the harness. Once reported, the worker never becomes ready, so trusting the
-directory in an attached terminal does not resume it or deliver its initial
-task: stop it, trust the directory, then spawn again. Already-trusted
-installations retain the existing startup path. Relay does not yet answer this
-menu automatically: that requires captured evidence of Devin's actual menu and
-trust scope.
-
-Readiness requires the live idle `❭ Ask Devin to build features, fix bugs, or
-work on your code` composer at the cursor. Trust choices, busy composers and
-output byte counts do not establish readiness. Messages remain queued while
-an approval or other dialog occupies the composer.
-
-Both initial tasks and follow-up messages use bracketed paste, then a separate
-Enter after 250 ms. In the installed CLI, a paste and Enter in one terminal
-write left the prompt in the composer; a later Enter submitted it. Relay
-fleet PTY workers retry submit only while the compacted message tail remains
-visibly parked, and never while an approval dialog or human input owns the
-composer. Interactive `relay wrap` sessions fail an unconfirmed parked write
-instead of pressing a key when the Devin readiness gate is no longer idle.
-
-## MCP configuration
-
-Devin's `--config` overrides settings, but does not relocate its user MCP file.
-The broker's dedicated PTY worker creates a private temporary XDG configuration
-snapshot, preserving existing Devin settings and unrelated MCP server entries,
-and supplies a worker-specific `agent-relay` entry in
-`$XDG_CONFIG_HOME/devin/mcp_config.json`. HOME and data directories remain
-unchanged so authentication, workspace trust and session storage remain usable.
-No credentials appear in command arguments. The source user files are never
-rewritten; each worker receives its own snapshot. Snapshot files are private,
-MCP writes are atomic, and normal worker exit deletes the temporary directory.
-A forcibly killed wrapper can leave a private snapshot requiring cleanup.
-
-Malformed MCP files and symlinks inside the Devin configuration directory are
-rejected. A project MCP entry named `agent-relay` is rejected rather than
-silently overriding the worker's identity. Other project configuration remains
-under Devin's normal loading and trust rules. Configuration changes made in a
-running worker's user snapshot do not update the original user settings.
-
-The isolated configuration is installed by the broker PTY/wrap process;
-`mcp-args --cli devin` alone does not configure a standalone Devin process.
-Only Linux has been exercised end to end. The native Windows `devin.exe` spelling is
-recognized for readiness and submission; `.cmd` and `.bat` launchers are not
-supported. Native Windows configuration isolation has not been validated.
-
-## Rollout
-
-Deploy the patched broker and CLI through the normal approved rollout. Nodes
-using the default harness set advertise `spawn:devin`; nodes with an explicit
-harness list must add `devin`. The executable and authenticated account must be
-available on the selected node. No production broker restart is required to
-validate a candidate: use a separately built broker, unique node ID and private
-state directory on the same host.
+To remove the question hook, delete the `PreToolUse` group whose matcher is
+`^ask_user_question$` and whose command runs `devin-hook --question` from
+`~/.config/devin/config.json`. Agent Relay adds it back at its next start
+while it runs on this computer; with Agent Relay uninstalled it stays out.

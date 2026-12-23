@@ -92,6 +92,21 @@ jobs:
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           export HOME="$RUNNER_TEMP/relay-node-home"
           mkdir -p "$HOME"
+          # Report presence only, never certificate paths or environment values.
+          trust_override=false
+          for name in SSL_CERT_FILE SSL_CERT_DIR; do
+            if [ -n "${!name:-}" ]; then echo "$name=present"; trust_override=true; else echo "$name=absent"; fi
+          done
+          if [ "$trust_override" = true ]; then
+            echo "::error::The isolated test process inherited a file trust override. Its value has not been printed or changed."
+            exit 1
+          fi
+          # Cargo's Linux libgit2 initialization probes OpenSSL root paths and
+          # injects SSL_CERT_* into test children even when this shell is clean.
+          # Clean only Cargo's test-executable boundary. Negative child tests
+          # start their binary directly and retain their explicit overrides.
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='env -u SSL_CERT_FILE -u SSL_CERT_DIR'
+          cargo test --locked --lib relay::cloud_http::tests::tls_diagnostic_ -- --nocapture
           cargo test --locked -- --test-threads=4
 
   library:
@@ -130,6 +145,19 @@ jobs:
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           export HOME="$RUNNER_TEMP/relay-node-home"
           mkdir -p "$HOME"
+          # Report presence only, never certificate paths or environment values.
+          trust_override=false
+          for name in SSL_CERT_FILE SSL_CERT_DIR; do
+            if [ -n "${!name:-}" ]; then echo "$name=present"; trust_override=true; else echo "$name=absent"; fi
+          done
+          if [ "$trust_override" = true ]; then
+            echo "::error::The isolated test process inherited a file trust override. Its value has not been printed or changed."
+            exit 1
+          fi
+          # Preserve production refusal while removing Cargo's Linux-only
+          # OpenSSL probe variables from the isolated test executable.
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER='env -u SSL_CERT_FILE -u SSL_CERT_DIR'
+          cargo test --locked --no-default-features --lib relay::cloud_http::tests::tls_diagnostic_ -- --nocapture
           cargo test --locked --no-default-features -- --test-threads=4
 
   macos:
@@ -153,6 +181,16 @@ jobs:
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           export HOME="$RUNNER_TEMP/relay-node-home"
           mkdir -p "$HOME"
+          # Report presence only, never certificate paths or environment values.
+          trust_override=false
+          for name in SSL_CERT_FILE SSL_CERT_DIR; do
+            if [ -n "${!name:-}" ]; then echo "$name=present"; trust_override=true; else echo "$name=absent"; fi
+          done
+          if [ "$trust_override" = true ]; then
+            echo "::error::The isolated test process inherited a file trust override. Its value has not been printed or changed."
+            exit 1
+          fi
+          cargo test --locked --lib relay::cloud_http::tests::tls_diagnostic_ -- --nocapture
           cargo test --locked -- --test-threads=4
 
   harness-live:
@@ -210,3 +248,128 @@ jobs:
       - name: Test where the install lives
         shell: bash
         run: 'cargo test --locked --lib -- install::'
+      - name: Test native session transport deadlines
+        shell: bash
+        run: 'cargo test --locked --lib relay::transport::windows::deadline_tests::expired_deadline_does_not_poll_ready_work -- --exact'
+      # socket-request under Git Bash: an MSYS-rewritten route is taken back
+      # only after a real installation check (customer-success #12).
+      - name: Test the session socket client
+        shell: bash
+        run: 'cargo test --locked --lib -- relay::cli::socket_request:: relay::cli::tests::'
+      - name: Test Claude hooks in PowerShell and Git Bash
+        shell: bash
+        run: |
+          RELAY_TEST_GIT_BASH="$(cygpath -w "$BASH")"
+          export RELAY_TEST_GIT_BASH
+          cargo test --locked --lib -- windows_hook_ mixed_windows_install exec_form
+      # Codex discovery on real Windows (relay#2239): the bundled desktop-app
+      # executable, the app router's named pipe, the handle scan of a real
+      # codex.exe holding a writer lock, and the path forms it reports.
+      - name: Test Windows Codex discovery
+        shell: bash
+        run: >-
+          cargo test --locked --lib --
+          relay::codex::tests::windows_
+          relay::codex::t3::tests::
+          relay::t3_code::tests::
+          relay::codex::runner::tests::t3_runner_
+          relay::claude::app::tests::windows_t3_
+          relay::codex::router::native::tests::windows_t3_
+          relay::codex::tests::discovery_reports_each_running_signal
+          relay::codex::tests::recent_and_open_threads
+          relay::codex::ipc::
+          relay::local::runtime_registration::
+          relay::process::windows::
+          relay::process::snapshot::tests::argv_only_discovery
+          relay::process::tests::writer_lock
+      # VS Code's bundled Copilot runtime: its install layout and process
+      # chain, hooks run through PowerShell, the Authenticode checks against
+      # real signed and unsigned files, and the journal's file identity.
+      - name: Test Windows Copilot proof
+        shell: bash
+        run: >-
+          cargo test --locked --lib --
+          relay::copilot::
+          relay::process::windows_signing::
+      # Antigravity hook delivery on Windows: the install layout and the
+      # `cmd /s /c` hook chain under the Windows process table's path forms
+      # (its Authenticode check runs with windows_signing above), and which
+      # chat a tool shell belongs to.
+      - name: Test Windows Antigravity proof
+        shell: bash
+        run: >-
+          cargo test --locked --lib --
+          relay::antigravity::tests::windows_
+          relay::antigravity::tests::install_layouts_
+          relay::antigravity::tests::recorded::
+      - name: Test Windows Antigravity wake sidecar
+        run: 'cargo test --locked --lib relay::cli::antigravity_sidecar::tests::'
+
+  # The release binary for testing on Windows, built as fast-path.yml's
+  # build-node job builds it (unsigned), with a sha256sum-format sidecar. Its
+  # own job so test flakes never block it, from the PR head (not GitHub's merge
+  # commit) so the artifact is exactly that commit.
+  windows-artifact:
+    name: Windows x64 release artifact
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - name: Allow long paths
+        shell: pwsh
+        working-directory: .
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          targets: ${{ env.TARGET }}
+      # Only pushes to main save the cache; PR runs never grow it.
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+        with:
+          workspaces: crates/relay-node
+          key: release-x86_64-pc-windows-msvc
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Build the release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('../../package.json').version")"
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          AGENT_RELAY_PROBE_VERSION="$VERSION" cargo build --locked --release --target "$TARGET" \
+            --bin agent-relay-node
+      - name: Package with a .sha256 sidecar
+        shell: bash
+        working-directory: .
+        run: |
+          set -euo pipefail
+          ASSET="agent-relay-node-${VERSION}-windows-x64.exe"
+          mkdir -p dist
+          cp "crates/relay-node/target/${TARGET}/release/agent-relay-node.exe" "dist/${ASSET}"
+          cd dist
+          hash="$(sha256sum "$ASSET" | cut -d' ' -f1)"
+          printf '%s  %s\n' "$hash" "$ASSET" > "${ASSET}.sha256"
+          sha256sum -c "${ASSET}.sha256"
+          cat "${ASSET}.sha256"
+          echo "ASSET=${ASSET}" >> "$GITHUB_ENV"
+      - name: Smoke test (--version reports the version)
+        shell: bash
+        working-directory: .
+        run: |
+          set -euo pipefail
+          reported="$("dist/${ASSET}" --version)"
+          echo "$reported"
+          [ "$reported" = "agent-relay-node ${VERSION}" ] || { echo "::error::expected agent-relay-node ${VERSION}"; exit 1; }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: agent-relay-node-windows-x64-${{ env.SOURCE_SHA }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14

@@ -202,11 +202,41 @@ impl Completion {
         self.output["worker_cwd"].as_str().map(str::to_string)
     }
 
+    /// The `owner` and `task_id` the answer reported, kept with a restored
+    /// origin; none on receipts from older cores.
+    pub(super) fn provenance(
+        &self,
+    ) -> (
+        Option<crate::relay::store::SpawnOrchestrator>,
+        Option<String>,
+    ) {
+        super::orchestrator::of_output(&self.output)
+    }
+
+    /// The login the receipt's answer says the agent runs under, when one
+    /// was named or chosen; absent on receipts from older cores.
+    pub(super) fn account(&self) -> Option<String> {
+        self.output["account"]
+            .as_str()
+            .filter(|name| super::account::bare_name(name))
+            .map(str::to_owned)
+    }
+
     pub(super) fn verification(&self) -> Option<String> {
         self.output
             .pointer("/warning/verification")
             .and_then(Value::as_str)
             .map(str::to_owned)
+    }
+
+    /// The approval profile the receipt's answer says the spawn runs under,
+    /// and whether the node chose it; absent on receipts from older cores.
+    pub(super) fn approval_profile(&self) -> Option<(wire::ApprovalProfile, bool)> {
+        let profile = wire::ApprovalProfile::from_name(self.output["approval_profile"].as_str()?)?;
+        Some((
+            profile,
+            self.output["approval_profile_source"] == "node_default",
+        ))
     }
 
     pub(super) fn confirms(&self, name: &str, harness: HarnessId) -> bool {
@@ -237,14 +267,40 @@ fn digest(parts: &[&str]) -> String {
 /// restart, could not rule out).
 /// The answer to the spawn, with the working folder the registration
 /// recorded (none on a record from before it was kept).
-pub(super) fn spawned_output(registration: &Registration) -> Value {
+/// `spawner_answers`: whether a spawning agent may answer prompts here now
+/// (`Core::spawner_answers`), for where the answer says prompts go.
+pub(super) fn spawned_output(registration: &Registration, spawner_answers: bool) -> Value {
     let spawn = registration.spawn.as_ref();
     let directory = spawn.and_then(|spawn| spawn.worker_cwd.as_deref().map(Path::new));
-    match spawn.and_then(|spawn| spawn.task_unconfirmed.as_deref()) {
+    let mut output = match spawn.and_then(|spawn| spawn.task_unconfirmed.as_deref()) {
         Some(verification) => {
             wire::spawned_unconfirmed(&registration.name, directory, verification)
         }
         None => wire::spawned(&registration.name, directory),
+    };
+    // Who spawned it and for which task, as saved, so Cloud and Control
+    // record the spawn's parent edge (absent on older records).
+    if let Some(spawn) = spawn {
+        output = super::orchestrator::with_provenance(output, spawn);
+        // The login it runs under, when one was named or chosen.
+        if let (Some(account), Some(fields)) = (&spawn.account, output.as_object_mut()) {
+            fields.insert("account".into(), Value::String(account.clone()));
+        }
+    }
+    // The profile the spawn runs under, as it was saved (absent on spawns
+    // saved by older cores), so a replay answers as the first answer did.
+    match spawn.and_then(|spawn| Some((spawn, spawn.approval_profile?))) {
+        Some((spawn, profile)) => {
+            let harness = HarnessId::from_name(&spawn.harness);
+            wire::with_approval_profile(
+                output,
+                harness,
+                (!spawn.approval_profile_defaulted).then_some(profile),
+                profile,
+                spawner_answers,
+            )
+        }
+        None => output,
     }
 }
 
@@ -260,17 +316,24 @@ impl Core {
         let key = registration.workspace_key.as_ref().ok_or_else(invalid)?;
         let harness = HarnessId::from_name(&spawn.harness).ok_or_else(invalid)?;
         let request = SpawnRequest {
+            model_options: Default::default(),
+            owner: None,
+            task_id: None,
             invocation_id: spawn.invocation_id.clone(),
             harness,
             name: registration.name.clone(),
             task: String::new(),
             directory: None,
+            fork_from: None,
+            approval_profile: spawn.approval_profile,
+            launch_credential: None,
+            account: None,
         };
         Scope::new(&registration.base_url, key)
             .save(
                 &self.config.app_data_dir,
                 &request,
-                spawned_output(registration),
+                spawned_output(registration, self.spawner_answers()),
             )?
             .replay(&request)
             .map_err(|_| invalid())?;

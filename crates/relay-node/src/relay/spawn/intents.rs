@@ -31,6 +31,28 @@ pub struct Intent {
     pub invocation_id: String,
     pub name: String,
     pub harness: HarnessId,
+    /// The per-spawn approval policy, kept across a core restart.
+    #[serde(
+        rename = "approvalProfile",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub approval_profile: Option<super::wire::ApprovalProfile>,
+    /// The caller omitted the profile and the node chose `approval_profile`.
+    #[serde(
+        rename = "approvalProfileDefaulted",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub approval_profile_defaulted: bool,
+    /// The launch enabled Codex full access for this spawn. A cold resume
+    /// reapplies that policy using this saved value and the worker's folder.
+    #[serde(
+        rename = "codexFullAccess",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub codex_full_access: bool,
     #[serde(rename = "nodeID")]
     pub node_id: String,
     #[serde(rename = "nodeName")]
@@ -40,6 +62,14 @@ pub struct Intent {
     pub base_url: String,
     #[serde(rename = "workspaceKey")]
     pub workspace_key: Secret,
+    /// The Control origin brokering `workspace_key` when it is node-scoped
+    /// (`sh_wk_…`); absent for a workspace key.
+    #[serde(
+        rename = "controlURL",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub control_url: Option<String>,
     /// The Relaycast workspace id, when the workspace's source records it:
     /// it still names the workspace after its key is rotated.
     #[serde(
@@ -76,6 +106,17 @@ pub struct Intent {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub launch_failed: bool,
+    /// Its launch registers the agent at relaygate with Control's one-time
+    /// launch credential (a gate-only install). The registration lives in
+    /// memory alone, so a registration recovered from this intent after a
+    /// restart has none: it is marked (`SpawnOrigin::gate_launch`) and
+    /// never acts with another token.
+    #[serde(
+        rename = "gateLaunch",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub gate_launch: bool,
     /// Set once `agent.register` is sent and until Relaycast refuses it:
     /// an agent may be registered whose id never arrived (the answer late,
     /// or the spawn cancelled), and recovery has to find it (`unanswered`).
@@ -94,11 +135,29 @@ pub struct Intent {
     /// registration saved after a restart is still owed its final answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester: Option<SpawnRequester>,
+    /// The participant that invoked the spawn for `requester`, when another
+    /// (`SpawnOrigin::launcher`). Absent on intents from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<SpawnRequester>,
     /// Set once the launch started the agent's session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<Target>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<SpawnedProcess>,
+    /// Who spawned the agent, for the task tree (`orchestrator::stamp`):
+    /// the input's claim until Relaycast names the requester, then the
+    /// stamped result. Absent on intents from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator: Option<crate::relay::store::SpawnOrchestrator>,
+    /// The Relay task the spawn works on, as its input named it.
+    #[serde(rename = "taskID", default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// The login the agent runs under, by its folder's name
+    /// (`.claude-2`): the one the spawn named, or the one the host chose
+    /// (`account::AccountChooser`). Absent for the default login when
+    /// nobody chose it, and on intents from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 impl Intent {
@@ -117,6 +176,7 @@ impl Intent {
             && target.kind == crate::relay::store::SessionKind::MuseOpen)
             .then(|| crate::relay::existing_session::muse_open::courier_reference(&target.id));
         Registration {
+            owner_input_generation: None,
             name: self.name.clone(),
             agent_id: agent_id.to_string(),
             target,
@@ -139,12 +199,19 @@ impl Intent {
             alias: None,
             retired_aliases: None,
             cleared: None,
+            gate: None,
             spawn: Some(SpawnOrigin {
                 node_id: node_id.to_string(),
                 node_name: node_name.to_string(),
                 invocation_id: self.invocation_id.clone(),
                 harness: self.harness.name().to_string(),
+                approval_profile: self.approval_profile,
+                approval_profile_defaulted: self.approval_profile_defaulted,
+                codex_full_access: self.codex_full_access
+                    || (self.harness == crate::relay::harness::codex::ID
+                        && self.approval_profile == Some(super::wire::ApprovalProfile::FullAccess)),
                 requester: self.requester.clone(),
+                launcher: self.launcher.clone(),
                 process,
                 worker_cwd: self.worker_cwd.clone(),
                 // Relaycast's spawn invoke carries no owner it vouches for
@@ -157,7 +224,12 @@ impl Intent {
                 // task (`with_task`): a spawn kept after a restart never
                 // saw its launch finish.
                 task_unconfirmed: Some(INTERRUPTED.to_string()),
+                gate_launch: self.gate_launch,
+                orchestrator: self.orchestrator.clone(),
+                task_id: self.task_id.clone(),
+                account: self.account.clone(),
             }),
+            control_url: self.control_url.clone(),
         }
     }
 }
@@ -432,6 +504,21 @@ fn known(current: &mut Intent, memory: &Intent) {
     if current.target.is_none() {
         (current.target, current.process) = (memory.target.clone(), memory.process);
     }
+    // A verified orchestrator only memory knows outranks an unverified
+    // claim on disk; never the other way round.
+    let verified =
+        |o: &Option<crate::relay::store::SpawnOrchestrator>| o.as_ref().is_some_and(|o| o.verified);
+    if current.orchestrator.is_none()
+        || (verified(&memory.orchestrator) && !verified(&current.orchestrator))
+    {
+        current.orchestrator = memory.orchestrator.clone().or(current.orchestrator.take());
+    }
+    if current.task_id.is_none() {
+        current.task_id = memory.task_id.clone();
+    }
+    if current.account.is_none() {
+        current.account = memory.account.clone();
+    }
 }
 
 impl Drop for InFlight {
@@ -461,8 +548,12 @@ pub(super) mod tests {
     pub(crate) fn intent(name: &str) -> Intent {
         Intent {
             invocation_id: format!("inv_{name}"),
+            gate_launch: false,
             name: name.into(),
             harness: claude::ID,
+            approval_profile: None,
+            approval_profile_defaulted: false,
+            codex_full_access: false,
             node_id: "node_desktop_1".into(),
             node_name: "test-desk-desktop".into(),
             title: "Fix CI".into(),
@@ -480,8 +571,152 @@ pub(super) mod tests {
             agent_id: None,
             token: None,
             requester: None,
+            launcher: None,
             target: None,
             process: None,
+            control_url: None,
+            orchestrator: None,
+            task_id: None,
+            account: None,
+        }
+    }
+
+    // Older cores neither write nor read `approvalProfileDefaulted`: one
+    // without it reads as asked for, and it is written only when true.
+    #[test]
+    fn whether_the_profile_was_defaulted_reads_and_writes_with_older_records() {
+        let mut pending = intent("defaulted");
+        let saved = serde_json::to_value(&pending).unwrap();
+        assert!(saved.get("approvalProfileDefaulted").is_none());
+        pending.approval_profile_defaulted = true;
+        let saved = serde_json::to_value(&pending).unwrap();
+        assert_eq!(saved["approvalProfileDefaulted"], true);
+        let read: Intent = serde_json::from_value(saved.clone()).unwrap();
+        assert!(read.approval_profile_defaulted);
+        let target = Target::new(SessionKind::Codex, &read.session_id);
+        let origin = read
+            .registration("worker", target, None, ("node", "desk"))
+            .spawn
+            .unwrap();
+        assert!(origin.approval_profile_defaulted);
+        let origin = serde_json::to_value(&origin).unwrap();
+        assert_eq!(origin["approvalProfileDefaulted"], true);
+        let mut older = origin.clone();
+        older
+            .as_object_mut()
+            .unwrap()
+            .remove("approvalProfileDefaulted");
+        let older: crate::relay::store::SpawnOrigin = serde_json::from_value(older).unwrap();
+        assert!(!older.approval_profile_defaulted);
+    }
+
+    // Intents and origins from older cores have no orchestrator or task and
+    // still read; newer ones keep both through a restart to the registration.
+    #[test]
+    fn the_orchestrator_and_task_read_with_older_records_and_reach_the_registration() {
+        use crate::relay::store::{AgentRef, SessionRef, SpawnOrchestrator, SpawnOrigin};
+        let pending = intent("tree");
+        let saved = serde_json::to_value(&pending).unwrap();
+        assert!(saved.get("orchestrator").is_none());
+        assert!(saved.get("taskID").is_none());
+        let older: Intent = serde_json::from_value(saved).unwrap();
+        assert_eq!(
+            (older.orchestrator.clone(), older.task_id.clone()),
+            (None, None)
+        );
+        let target = Target::new(SessionKind::Codex, &older.session_id);
+        let origin = older
+            .registration("w", target.clone(), None, ("node", "desk"))
+            .spawn
+            .unwrap();
+        assert_eq!(
+            (origin.orchestrator.clone(), origin.task_id.clone()),
+            (None, None)
+        );
+        let mut older_origin = serde_json::to_value(&origin).unwrap();
+        assert!(older_origin.get("orchestrator").is_none());
+        older_origin.as_object_mut().unwrap().remove("taskID");
+        let read: SpawnOrigin = serde_json::from_value(older_origin).unwrap();
+        assert_eq!(read.orchestrator, None);
+
+        let mut stamped = intent("tree");
+        stamped.orchestrator = Some(SpawnOrchestrator {
+            name: Some("lead".into()),
+            agent_id: Some("agent_lead".into()),
+            agent_ref: Some(AgentRef {
+                session: Some(SessionRef {
+                    source: "codex".into(),
+                    session_id: "thread-1".into(),
+                }),
+                registration_ref: None,
+                relay_address: Some("lead@desk".into()),
+            }),
+            verified: true,
+        });
+        stamped.task_id = Some("task-1".into());
+        let folder = tempfile::tempdir().unwrap();
+        put(folder.path(), &stamped).unwrap();
+        let recovered = load(folder.path()).pop().unwrap();
+        assert_eq!(recovered, stamped);
+        let origin = recovered
+            .registration("w", target, None, ("node", "desk"))
+            .spawn
+            .unwrap();
+        assert_eq!(origin.orchestrator, stamped.orchestrator);
+        assert_eq!(origin.task_id.as_deref(), Some("task-1"));
+        let json = serde_json::to_value(&origin).unwrap();
+        assert_eq!(json["taskID"], "task-1");
+        assert_eq!(
+            json["orchestrator"]["agentRef"]["session"]["sessionId"],
+            "thread-1"
+        );
+        assert_eq!(serde_json::from_value::<SpawnOrigin>(json).unwrap(), origin);
+    }
+
+    #[test]
+    fn a_rewrite_keeps_a_verified_orchestrator_over_an_unverified_claim() {
+        use crate::relay::store::SpawnOrchestrator;
+        let claim = SpawnOrchestrator {
+            name: Some("lead".into()),
+            ..SpawnOrchestrator::default()
+        };
+        let mut memory = intent("w1");
+        memory.orchestrator = Some(SpawnOrchestrator {
+            verified: true,
+            ..claim.clone()
+        });
+        memory.task_id = Some("task-1".into());
+        let mut current = intent("w1");
+        current.orchestrator = Some(claim.clone());
+        known(&mut current, &memory);
+        assert_eq!(current.orchestrator, memory.orchestrator);
+        assert_eq!(current.task_id.as_deref(), Some("task-1"));
+        // Never the other way round.
+        let mut current = memory.clone();
+        let mut unverified = intent("w1");
+        unverified.orchestrator = Some(claim);
+        known(&mut current, &unverified);
+        assert!(current.orchestrator.unwrap().verified);
+    }
+
+    #[test]
+    fn legacy_full_access_codex_intents_recover_the_explicit_launch_policy() {
+        use crate::relay::harness::codex;
+        use crate::relay::spawn::wire::ApprovalProfile;
+        for (harness, profile, expected) in [
+            (codex::ID, Some(ApprovalProfile::FullAccess), true),
+            (codex::ID, None, false),
+            (claude::ID, Some(ApprovalProfile::FullAccess), false),
+        ] {
+            let mut pending = intent("legacy-access");
+            pending.harness = harness;
+            pending.approval_profile = profile;
+            let mut saved = serde_json::to_value(&pending).unwrap();
+            saved.as_object_mut().unwrap().remove("codexFullAccess");
+            let recovered: Intent = serde_json::from_value(saved).unwrap();
+            let target = Target::new(SessionKind::Codex, &recovered.session_id);
+            let registration = recovered.registration("worker", target, None, ("node", "desk"));
+            assert_eq!(registration.spawn.unwrap().codex_full_access, expected);
         }
     }
 

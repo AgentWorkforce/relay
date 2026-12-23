@@ -1,4 +1,4 @@
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -43,8 +43,10 @@ import {
   type ToolTarget,
 } from '../lib/agent-tools-mcp.js';
 import { desktopAppInstalled, startDesktopCore } from '../lib/desktop-presence.js';
+import { explicitIdentityOption, explicitUrlOption } from '../lib/explicit-url-option.js';
 import { CANCELLED, clackPrompter, type InitPrompter } from '../lib/init-prompts.js';
 import { sessionBaseName } from '../lib/mcp-session-name.js';
+import { ensureManagedCli, safeNpmInstall } from '../lib/managed-cli-install.js';
 import { runSdk, withSdkDefaults, type SdkCommandDeps } from '../lib/sdk-command.js';
 import {
   currentEnginePlatform,
@@ -99,6 +101,7 @@ import {
   type RunSkillsCli,
 } from '../lib/relay-skill.js';
 import { persistWorkspaceSession } from '../lib/workspace-session.js';
+import { createdWorkspaceFailure } from '../lib/workspace-key-recovery.js';
 import { readWorkspaceStore } from '../lib/workspace-store.js';
 import { assertProjectRoot, getProjectPaths, isHomeProjectRoot } from '@agent-relay/config';
 import {
@@ -106,7 +109,7 @@ import {
   getCanonicalRelayNodePath,
   getCanonicalRelaycastEnginePath,
   isUsableBinary,
-} from '@agent-relay/harness-driver/install-paths';
+} from '../lib/install-paths.js';
 
 /** The Relaycast server `relay init` runs locally. Pinned so every machine runs the same server. */
 export const LOCAL_ENGINE_VERSION = '11.1.0';
@@ -243,15 +246,13 @@ function engineInstalled(): boolean {
  * npm's npx cache, so it always lives in one known place. Returns its entry.
  */
 function packagedEngine(log: number): string {
-  const prefix = path.join(relayHome(), 'engine', LOCAL_ENGINE_VERSION);
+  const prefix = path.resolve(relayHome(), 'engine', LOCAL_ENGINE_VERSION);
   const entry = path.join(prefix, 'node_modules', '@relaycast', 'engine', 'dist', 'bin', 'serve.js');
   if (!fs.existsSync(entry)) {
     fs.mkdirSync(prefix, { recursive: true, mode: 0o700 });
-    execFileSync(
-      process.platform === 'win32' ? 'npm.cmd' : 'npm',
-      ['install', '--prefix', prefix, '--no-audit', '--no-fund', '--omit=dev', LOCAL_ENGINE_PACKAGE],
-      { stdio: ['ignore', log, log], env: process.env }
-    );
+    safeNpmInstall(prefix, LOCAL_ENGINE_PACKAGE, defaultToolContext(projectRoot()), {
+      stdio: ['ignore', log, log],
+    });
   }
   if (!fs.existsSync(entry)) throw new Error(`Installing ${LOCAL_ENGINE_PACKAGE} did not produce ${entry}.`);
   return entry;
@@ -332,7 +333,28 @@ export function withInitDefaults(overrides: Partial<InitCommandDependencies> = {
     prompter: clackPrompter,
     toolContext: () => defaultToolContext(projectRoot()),
     runTool: defaultRunTool,
-    resolveLaunch: (ctx, scope) => resolveMcpLaunch({ ctx, scope, version: overrides.cliVersion }),
+    resolveLaunch: (ctx, scope) => {
+      const launch = resolveMcpLaunch({ ctx, scope, version: overrides.cliVersion });
+      const spec = npxPackageSpec(launch);
+      if (!spec) {
+        const command = path.basename(launch.command).toLowerCase();
+        const wrapped = /^cmd(?:\.exe)?$/.test(command) && /^\/c$/i.test(launch.args[0] ?? '');
+        const runner = wrapped ? path.basename(launch.args[1] ?? '').toLowerCase() : command;
+        const args = wrapped ? launch.args.slice(2) : launch.args;
+        const temporary =
+          /^(npx|bunx)(?:\.cmd|\.exe)?$/.test(runner) ||
+          (/^npm(?:\.cmd|\.exe)?$/.test(runner) && ['exec', 'x'].includes(args[0] ?? '')) ||
+          (/^(pnpm|yarn)(?:\.cmd|\.exe)?$/.test(runner) && args[0] === 'dlx');
+        if (temporary) {
+          throw new Error(
+            'A saved temporary package command is not supported for MCP. Remove AGENT_RELAY_MCP_COMMAND and run relay init again.'
+          );
+        }
+        return launch;
+      }
+      const version = spec.slice('agent-relay@'.length);
+      return ensureManagedCli(ctx, version);
+    },
     warmLaunch: defaultWarmLaunch,
     downloadEngine: fetchDownload,
     engineVersion: readEngineVersion,
@@ -842,7 +864,7 @@ async function setupServer(deps: InitCommandDependencies, choice: ServerChoice):
     }
     const workspace = await verifyWorkspace(deps, origin, key);
     const workspaceId = workspace.id;
-    guardCredentialOrigin(key, url);
+    guardCredentialOrigin(key, url, process.env, 'explicit');
     const hosted = isJoinableHostedOrigin(origin);
     // Named as the person says, else as the server names the workspace.
     const name =
@@ -888,11 +910,19 @@ async function setupServer(deps: InitCommandDependencies, choice: ServerChoice):
     assertOriginBindingsWritable(origin);
     const relay = await deps.createWorkspace(name, origin);
     if (!relay.workspaceKey) throw new Error('The hosted service did not return a workspace key.');
-    guardCredentialOrigin(relay.workspaceKey, origin);
-    const { lines, ...saved } = saveWorkspace(name, relay.workspaceKey, activation);
+    let saved: ReturnType<typeof saveWorkspace>;
+    let workspaceId: string | undefined;
+    try {
+      guardCredentialOrigin(relay.workspaceKey, origin, process.env, 'minted');
+      workspaceId = await workspaceIdOf(deps, origin, relay.workspaceKey);
+      saved = saveWorkspace(name, relay.workspaceKey, activation);
+    } catch (error) {
+      throw createdWorkspaceFailure(error, { name, workspaceKey: relay.workspaceKey, baseUrl: origin });
+    }
+    const { lines, ...record } = saved;
     return moveRunningCore(deps, {
-      ...saved,
-      workspaceId: await workspaceIdOf(deps, origin, relay.workspaceKey),
+      ...record,
+      workspaceId,
       mode: 'hosted',
       origin,
       headline: `Created hosted workspace "${name}".`,
@@ -928,23 +958,33 @@ async function setupServer(deps: InitCommandDependencies, choice: ServerChoice):
       }
     );
   }
-  if (!workspaceKey) {
-    assertOriginBindingsWritable(origin);
-    const relay = await deps.createWorkspace(name, origin);
-    if (!relay.workspaceKey) throw new Error('The local server did not return a workspace key.');
-    workspaceKey = relay.workspaceKey;
-    guardCredentialOrigin(workspaceKey, origin);
-    workspaceId = await workspaceIdOf(deps, origin, workspaceKey);
+  let createdWorkspaceKey: string | undefined;
+  try {
+    if (!workspaceKey) {
+      assertOriginBindingsWritable(origin);
+      const relay = await deps.createWorkspace(name, origin);
+      if (!relay.workspaceKey) throw new Error('The local server did not return a workspace key.');
+      workspaceKey = relay.workspaceKey;
+      createdWorkspaceKey = workspaceKey;
+      guardCredentialOrigin(workspaceKey, origin, process.env, 'minted');
+      workspaceId = await workspaceIdOf(deps, origin, workspaceKey);
+    }
+    const { lines, ...saved } = saveWorkspace(name, workspaceKey);
+    return {
+      ...saved,
+      workspaceId,
+      mode: 'local',
+      origin,
+      headline: `Relay is running on this machine (${origin}), workspace "${name}". No account needed.`,
+      details: [
+        ...lines,
+        `To work with agents on other machines later, run: ${relayCommand('init --hosted')}`,
+      ],
+    };
+  } catch (error) {
+    if (!createdWorkspaceKey) throw error;
+    throw createdWorkspaceFailure(error, { name, workspaceKey: createdWorkspaceKey, baseUrl: origin });
   }
-  const { lines, ...saved } = saveWorkspace(name, workspaceKey);
-  return {
-    ...saved,
-    workspaceId,
-    mode: 'local',
-    origin,
-    headline: `Relay is running on this machine (${origin}), workspace "${name}". No account needed.`,
-    details: [...lines, `To work with agents on other machines later, run: ${relayCommand('init --hosted')}`],
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -995,9 +1035,7 @@ function describeResult(result: ToolResult, ctx: ToolContext): string {
                 ? 'left as is'
                 : 'failed';
   return `${STATUS_MARK[result.status]} ${result.label.padEnd(18)} ${what}: ${where}${how}${
-    result.message && (result.status === 'failed' || result.status === 'kept')
-      ? `\n    ${result.message}`
-      : ''
+    result.message ? `\n    ${result.message}` : ''
   }`;
 }
 
@@ -2141,10 +2179,12 @@ interface InitOptions {
 }
 
 function serverChoiceFromFlags(o: InitOptions): ServerChoice | undefined {
-  if (o.url && !o.key) throw new Error('Pass --key with --url for your own server.');
-  if (o.url && o.hosted) throw new Error('Choose either --hosted or --url/--key.');
+  const url = explicitUrlOption(o.url, '--url');
+  const key = explicitIdentityOption(o.key, '--key');
+  if (url && !key) throw new Error('Pass --key with --url for your own server.');
+  if (url && o.hosted) throw new Error('Choose either --hosted or --url/--key.');
   // A key joins its workspace: on --url's server, else on the hosted service.
-  if (o.key) return { mode: 'own', url: o.url, key: o.key, name: o.name, port: o.port };
+  if (key) return { mode: 'own', url, key, name: o.name, port: o.port };
   if (o.hosted) return { mode: 'hosted', name: o.name, port: o.port };
   return undefined;
 }
@@ -2281,6 +2321,12 @@ function injectionLines(plan: DeliveryPlan, ctx: ToolContext): string[] {
 
 /** `relay init` without prompts: flags, then sensible defaults. */
 async function runPlain(deps: InitCommandDependencies, o: InitOptions): Promise<void> {
+  const ctx = deps.toolContext();
+  const tools = o.tools ?? detectTools(ctx).map((tool) => tool.id);
+  const scope = o.scope ?? 'global';
+  // Resolve and install the MCP launcher before joining a workspace or starting
+  // a server. A failed install must leave both of those untouched.
+  const mcpLaunch = tools.length > 0 ? deps.resolveLaunch(ctx, scope) : undefined;
   const setup = await setupServer(
     deps,
     serverChoiceFromFlags(o) ?? { mode: 'local', name: o.name, port: o.port }
@@ -2288,9 +2334,6 @@ async function runPlain(deps: InitCommandDependencies, o: InitOptions): Promise<
   deps.log(setup.headline);
   for (const line of setup.details) deps.log(line);
 
-  const ctx = deps.toolContext();
-  const tools = o.tools ?? detectTools(ctx).map((tool) => tool.id);
-  const scope = o.scope ?? 'global';
   const plan = await planDelivery(deps, tools, o.delivery ?? 'inject', setup, ctx);
   if (plan.injection) {
     deps.log('');
@@ -2309,7 +2352,7 @@ async function runPlain(deps: InitCommandDependencies, o: InitOptions): Promise<
 
   const installed: ToolId[] = [];
   if (plan.mcp.length > 0) {
-    const launch = deps.resolveLaunch(ctx, scope);
+    const launch = mcpLaunch ?? deps.resolveLaunch(ctx, scope);
     deps.warmLaunch(launch);
     deps.log('');
     deps.log(
@@ -2423,20 +2466,7 @@ async function runGuided(deps: InitCommandDependencies, o: InitOptions): Promise
     }
   }
 
-  // b. Server and workspace.
-  const spin = p.spinner();
-  spin.start(choice.mode === 'local' ? 'Starting Relay on this machine' : 'Connecting to Relay');
-  let setup: ServerSetup;
-  try {
-    setup = await setupServer({ ...deps, log: (...args) => spin.message(args.join(' ')) }, choice);
-  } catch (error) {
-    spin.error('Relay could not be set up.');
-    throw error;
-  }
-  spin.stop(setup.headline);
-  for (const line of setup.details) p.info(line);
-
-  // c. Agent tools.
+  // b. Agent tools.
   const ctx = deps.toolContext();
   const detected = new Map(detectTools(ctx).map((tool) => [tool.id, tool]));
   let tools = o.tools;
@@ -2454,6 +2484,9 @@ async function runGuided(deps: InitCommandDependencies, o: InitOptions): Promise
     tools = picked;
   }
   if (tools.length === 0) {
+    const setup = await setupServer(deps, choice);
+    p.info(setup.headline);
+    for (const line of setup.details) p.info(line);
     p.note(cliFallback().join('\n'), 'No agents selected');
     p.outro(`Relay is ready. Run ${relayCommand('init')} again any time to add agents.`);
     return;
@@ -2476,8 +2509,9 @@ async function runGuided(deps: InitCommandDependencies, o: InitOptions): Promise
   }
   const mcpScope = scope ?? 'project';
 
-  // e. Install.
-  const launch = deps.resolveLaunch(ctx, mcpScope);
+  // c. Resolve an MCP launcher before the workspace is changed. Injection may
+  // fall back to MCP, so a failed install must leave the workspace untouched.
+  const launch = tools.length > 0 ? deps.resolveLaunch(ctx, mcpScope) : undefined;
   const summary =
     delivery === 'inject'
       ? [
@@ -2497,14 +2531,27 @@ async function runGuided(deps: InitCommandDependencies, o: InitOptions): Promise
             )})`;
           }),
           '',
-          `Runs: ${[launch.command, ...launch.args].join(' ')}`,
-          `      ${launch.reason}`,
+          `Runs: ${[launch!.command, ...launch!.args].join(' ')}`,
+          `      ${launch!.reason}`,
         ];
   p.note(summary.join('\n'), 'Installation Summary');
-  if (delivery === 'mcp' && launch.warning) p.warn(launch.warning);
+  if (delivery === 'mcp' && launch?.warning) p.warn(launch.warning);
   // `--interactive` asks to the end; `--yes` changes nothing here either.
   const proceed = await p.confirm({ message: 'Proceed with installation?', initialValue: true });
   if (proceed === CANCELLED || !proceed) return cancelled();
+
+  // d. Server and workspace. No changes have been made if launcher setup failed.
+  const spin = p.spinner();
+  spin.start(choice.mode === 'local' ? 'Starting Relay on this machine' : 'Connecting to Relay');
+  let setup: ServerSetup;
+  try {
+    setup = await setupServer({ ...deps, log: (...args) => spin.message(args.join(' ')) }, choice);
+  } catch (error) {
+    spin.error('Relay could not be set up.');
+    throw error;
+  }
+  spin.stop(setup.headline);
+  for (const line of setup.details) p.info(line);
 
   const injecting = p.spinner();
   if (delivery === 'inject') injecting.start('Setting up message injection');
@@ -2527,9 +2574,10 @@ async function runGuided(deps: InitCommandDependencies, o: InitOptions): Promise
 
   let results: ToolResult[] = [];
   if (plan.mcp.length > 0) {
-    if (delivery === 'inject' && launch.warning) p.warn(launch.warning);
-    deps.warmLaunch(launch);
-    results = installAll(deps, { tools: plan.mcp, scope: mcpScope }, ctx, launch);
+    const selectedLaunch = launch ?? deps.resolveLaunch(ctx, mcpScope);
+    if (delivery === 'inject' && selectedLaunch.warning) p.warn(selectedLaunch.warning);
+    deps.warmLaunch(selectedLaunch);
+    results = installAll(deps, { tools: plan.mcp, scope: mcpScope }, ctx, selectedLaunch);
     p.note(results.map((result) => describeResult(result, ctx)).join('\n'), 'Relay MCP server');
   }
   const installed = results
@@ -2617,6 +2665,7 @@ export function registerInitCommand(
     .option('--stop', 'Stop the local server and the Agent Relay core started by relay init')
     .action(async (o: InitOptions) => {
       await runSdk(deps, async () => {
+        explicitUrlOption(o.url, '--url');
         if (o.stop) return stopLocalServer(deps);
         if (o.uninstall) return uninstall(deps, o);
         // Before anything starts or is written: the workspace pin, and the

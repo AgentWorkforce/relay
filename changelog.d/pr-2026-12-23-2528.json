@@ -1,0 +1,10 @@
+{
+  "number": 2528,
+  "title": "fix(relay-node): relay init --tools leaves Devin's config alone unless Devin is selected",
+  "author": "replicas-connector[bot]",
+  "mergedAt": "2026-12-23T08:08:52Z",
+  "mergeCommit": "40c8438f972d60092ae7613eed435af686a325be",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

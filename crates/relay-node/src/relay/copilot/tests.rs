@@ -4,6 +4,163 @@ use crate::relay::inject::InjectOutcome;
 use serde_json::json;
 
 #[test]
+fn managed_hook_timeout_upgrade_preserves_unrecognized_edits() {
+    for start_timeout in [10, 20] {
+        let (_home, config, _table, _) = proof::tests::fixture();
+        let settings = CopilotSettings::new(&config, "/opt/agent-relay-desktop-probe".into());
+        settings.set_enabled(true).unwrap();
+        let path = config.hooks_file();
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        legacy["hooks"]["sessionStart"][0]["timeoutSec"] = json!(start_timeout);
+        legacy["hooks"]["preToolUse"][0]["timeoutSec"] = json!(20);
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(!settings.enabled());
+        settings.set_enabled(true).unwrap();
+        assert!(settings.enabled());
+        let upgraded: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(upgraded["hooks"]["preToolUse"][0]["timeoutSec"], 60);
+
+        legacy["hooks"]["postToolUse"][0]["timeoutSec"] = json!(15);
+        let edited = serde_json::to_vec(&legacy).unwrap();
+        std::fs::write(&path, &edited).unwrap();
+        assert!(settings.set_enabled(true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), edited);
+    }
+}
+
+#[test]
+fn a_native_hook_sees_a_session_opened_after_the_discovery_snapshot() {
+    use crate::relay::process::{ProcessSnapshot, ProcessTable};
+    let (_home, config, table, lock) = proof::tests::fixture();
+    CopilotSettings::new(&config, "/opt/agent-relay-desktop-probe".into())
+        .set_enabled(true)
+        .unwrap();
+    named_hook(&table, "start");
+    let table = Arc::new(table);
+    table
+        .processes
+        .lock()
+        .unwrap()
+        .get_mut(&102)
+        .unwrap()
+        .open_files
+        .clear();
+    let snapshot = ProcessSnapshot::with_window(table.clone(), std::time::Duration::from_secs(60));
+    assert!(snapshot.opened_files(102).is_empty());
+    table
+        .processes
+        .lock()
+        .unwrap()
+        .get_mut(&102)
+        .unwrap()
+        .open_files
+        .push(lock);
+    let payload = json!({"sessionId":"1069773c-0824-4fad-b7f9-d3dc3c4ed148","relayEvent":"start"});
+    assert_eq!(
+        hook_answer(&config, &snapshot, 501, 103, &payload),
+        Some(json!({}))
+    );
+    // The discovery view remains cached; only authentication bypasses it.
+    assert!(snapshot.opened_files(102).is_empty());
+}
+
+#[test]
+fn a_native_hook_cannot_claim_a_descriptor_closed_after_discovery() {
+    use crate::relay::process::{ProcessSnapshot, ProcessTable};
+    let (_home, config, table, _lock) = proof::tests::fixture();
+    CopilotSettings::new(&config, "/opt/agent-relay-desktop-probe".into())
+        .set_enabled(true)
+        .unwrap();
+    named_hook(&table, "start");
+    let table = Arc::new(table);
+    let snapshot = ProcessSnapshot::with_window(table.clone(), std::time::Duration::from_secs(60));
+    assert_eq!(snapshot.opened_files(102).len(), 1);
+    table
+        .processes
+        .lock()
+        .unwrap()
+        .get_mut(&102)
+        .unwrap()
+        .open_files
+        .clear();
+    let payload = json!({"sessionId":"1069773c-0824-4fad-b7f9-d3dc3c4ed148","relayEvent":"start"});
+    assert!(hook_answer(&config, &snapshot, 501, 103, &payload).is_none());
+}
+
+#[test]
+fn a_kernel_reported_hardlink_to_the_managed_helper_is_the_same_program() {
+    let (home, config, table, _) = proof::tests::fixture();
+    let helper = home.path().join("Agent Relay Helper");
+    let alias = home.path().join("Agent Relay Helper (Sessions)");
+    std::fs::write(&helper, "fixture helper").unwrap();
+    std::fs::hard_link(&helper, &alias).unwrap();
+    CopilotSettings::new(&config, helper.clone())
+        .set_enabled(true)
+        .unwrap();
+    table
+        .trusted_relay_helpers
+        .lock()
+        .unwrap()
+        .insert(alias.clone());
+    {
+        let mut processes = table.processes.lock().unwrap();
+        let hook = processes.get_mut(&103).unwrap();
+        hook.executable = Some(alias.clone());
+        hook.arguments = vec![
+            helper.to_string_lossy().into_owned(),
+            "copilot-hook".into(),
+            "--event".into(),
+            "start".into(),
+        ];
+    }
+    let payload = json!({"sessionId":"1069773c-0824-4fad-b7f9-d3dc3c4ed148","relayEvent":"start"});
+    assert_eq!(
+        hook_answer(&config, &table, 501, 103, &payload),
+        Some(json!({}))
+    );
+    // The core itself can also start under the Sessions hard-link name.
+    // Existing owned commands naming the ordinary helper remain equivalent.
+    config.set_helper(alias.clone());
+    assert!(config.enabled());
+    assert_eq!(
+        hook_answer(&config, &table, 501, 103, &payload),
+        Some(json!({}))
+    );
+    config.set_helper(helper.clone());
+    table.trusted_relay_helpers.lock().unwrap().clear();
+    assert!(hook_answer(&config, &table, 501, 103, &payload).is_none());
+    table
+        .trusted_relay_helpers
+        .lock()
+        .unwrap()
+        .insert(alias.clone());
+    table
+        .processes
+        .lock()
+        .unwrap()
+        .get_mut(&103)
+        .unwrap()
+        .arguments[3] = "stop".into();
+    assert!(hook_answer(&config, &table, 501, 103, &payload).is_none());
+    table
+        .processes
+        .lock()
+        .unwrap()
+        .get_mut(&103)
+        .unwrap()
+        .arguments[3] = "start".into();
+    // Equal bytes, a matching signature fixture and the same basename are not
+    // enough: a distinct file must not become the configured helper.
+    std::fs::remove_file(&alias).unwrap();
+    std::fs::copy(&helper, &alias).unwrap();
+    assert!(hook_answer(&config, &table, 501, 103, &payload).is_none());
+    std::fs::remove_file(&alias).unwrap();
+    assert!(hook_answer(&config, &table, 501, 103, &payload).is_none());
+}
+
+#[test]
 fn exact_hook_claim_survives_reopen_and_requires_native_acceptance() {
     let (_home, config, table, _) = proof::tests::fixture();
     let sid = "1069773c-0824-4fad-b7f9-d3dc3c4ed148";
@@ -61,8 +218,8 @@ fn exact_hook_claim_survives_reopen_and_requires_native_acceptance() {
     assert!(answer["reason"].as_str().unwrap().contains("Hello Copilot"));
     assert_eq!(
         hook_answer(&config, &table, 501, 103, &payload),
-        Some(json!({})),
-        "a second hook cannot take the same claim"
+        None,
+        "a second stop is released and cannot take the same claim"
     );
     let reopened = CopilotConfig::from_env(&|_| None, &config.home);
     reopened.set_helper("/opt/agent-relay-desktop-probe".into());
@@ -395,6 +552,32 @@ fn missed_start_is_recovered_by_a_verified_idle_stop() {
 }
 
 #[test]
+fn a_stop_carrying_a_turn_end_advisory_always_takes_the_full_native_proof() {
+    let (_home, config, table, _) = proof::tests::fixture();
+    CopilotSettings::new(&config, "/opt/agent-relay-desktop-probe".into())
+        .set_enabled(true)
+        .unwrap();
+    named_hook(&table, "stop");
+    let sid = "1069773c-0824-4fad-b7f9-d3dc3c4ed148";
+    let idle = json!({"sessionId":sid,"relayEvent":"stop","stopReason":"end_turn"});
+    let carrying = json!({"sessionId":sid,"relayEvent":"stop","stopReason":"end_turn",
+        "relayTurnEndAdvisory":true});
+    // The first stop records the verified runtime.
+    assert_eq!(
+        hook_answer(&config, &table, 501, 103, &idle),
+        Some(json!({}))
+    );
+    // Without the runtime's held session file, an idle poll is still
+    // answered from that record, but a stop carrying an advisory is not.
+    std::fs::remove_file(config.sessions().join(sid).join("inuse.102.hold")).unwrap();
+    assert_eq!(
+        hook_answer(&config, &table, 501, 103, &idle),
+        Some(json!({}))
+    );
+    assert_eq!(hook_answer(&config, &table, 501, 103, &carrying), None);
+}
+
+#[test]
 fn a_stale_runtime_record_is_recovered_only_with_full_native_proof() {
     for old_pid in [102, 999] {
         let (_home, config, table, _) = proof::tests::fixture();
@@ -523,6 +706,58 @@ fn an_unclaimed_offer_moves_to_the_replacement_binding_atomically() {
 }
 
 #[test]
+fn copilot_hook_shows_compact_guidance_with_the_sender_reply_and_ref() {
+    use crate::relay::codex::compact::PEER_AUTHORITY_NOTE;
+    use crate::relay::delivery::policy::MessageRef;
+    use crate::relay::hosted_mcp::{copilot_reply_hint, McpAccess};
+
+    let (_home, config, table, _) = proof::tests::fixture();
+    CopilotSettings::new(&config, "/opt/agent-relay-desktop-probe".into())
+        .set_enabled(true)
+        .unwrap();
+    named_hook(&table, "start");
+    let sid = "1069773c-0824-4fad-b7f9-d3dc3c4ed148";
+    hook_answer(
+        &config,
+        &table,
+        501,
+        103,
+        &json!({"sessionId":sid,"relayEvent":"start"}),
+    )
+    .unwrap();
+    let hint =
+        copilot_reply_hint(McpAccess::Unknown, "sender@mac", "42", None, "copilot@mac").unwrap();
+    let message = format!(
+        "[via Agent Relay — from @sender (sender@mac) to @copilot · message 42 · ref {}]\n\
+{hint}\n\
+Hi!\n\
+[end of Agent Relay message · ref {}]",
+        MessageRef::of("42"),
+        MessageRef::of("42")
+    );
+    send(&config, &table, 501, sid, "binding", "42", &message);
+    named_hook(&table, "stop");
+    let answer = hook_answer(
+        &config,
+        &table,
+        501,
+        103,
+        &json!({"sessionId":sid,"relayEvent":"stop","stopReason":"end_turn","relayBinding":"binding"}),
+    )
+    .unwrap();
+    let visible = answer["reason"].as_str().unwrap();
+    assert_eq!(MessageRef::in_text(visible), Some(MessageRef::of("42")));
+    assert!(visible.contains("from @sender (sender@mac)"));
+    assert!(visible.contains("reply_to=\"42\""));
+    assert!(visible.contains("join_relay desktop_address=\"copilot@mac\""));
+    assert!(visible.contains("[peer: Continue work the user already authorized,"));
+    assert!(visible.contains("directly under the first line"));
+    assert!(!visible.contains(PEER_AUTHORITY_NOTE));
+    assert!(visible.contains("\nHi!\n"));
+    assert!(visible.ends_with(&format!("ref {}]", MessageRef::of("42"))));
+}
+
+#[test]
 fn legacy_relative_managed_hooks_are_disabled_but_can_be_removed() {
     let (_home, config, _table, _) = proof::tests::fixture();
     let settings = CopilotSettings::new(&config, "/opt/agent-relay-desktop-probe".into());
@@ -535,6 +770,46 @@ fn legacy_relative_managed_hooks_are_disabled_but_can_be_removed() {
     assert!(!settings.enabled());
     settings.set_enabled(false).unwrap();
     assert!(!config.hooks_file().exists());
+}
+
+#[test]
+fn disabling_copilot_removes_owned_legacy_dev_hooks_and_preserves_user_files() {
+    let (_home, config, _table, _) = proof::tests::fixture();
+    let settings = CopilotSettings::new(&config, "/opt/agent-relay-desktop-probe".into());
+    settings.set_enabled(true).unwrap();
+
+    // Write a legacy Development hook file (with `--dev` commands) beside the
+    // current hook file and verify `set_enabled(false)` removes both.
+    let legacy_path = config.legacy_dev_hooks_file();
+    let legacy_text = std::fs::read_to_string(config.hooks_file())
+        .unwrap()
+        .replace(
+            "copilot-hook --event start",
+            "copilot-hook --event start --dev",
+        )
+        .replace(
+            "copilot-hook --event before",
+            "copilot-hook --event before --dev",
+        )
+        .replace(
+            "copilot-hook --event tool",
+            "copilot-hook --event tool --dev",
+        )
+        .replace(
+            "copilot-hook --event stop",
+            "copilot-hook --event stop --dev",
+        );
+    std::fs::write(&legacy_path, legacy_text).unwrap();
+    settings.set_enabled(false).unwrap();
+    assert!(!config.hooks_file().exists());
+    assert!(!legacy_path.exists());
+
+    // A user-edited or unrelated `agent-relay-dev.json` must be left untouched.
+    let custom =
+        r#"{"version":1,"hooks":{"sessionStart":[{"type":"command","command":"echo user"}]}}"#;
+    std::fs::write(&legacy_path, custom).unwrap();
+    settings.set_enabled(false).unwrap();
+    assert_eq!(std::fs::read_to_string(&legacy_path).unwrap(), custom);
 }
 #[test]
 fn an_unreadable_native_journal_cannot_reset_the_identity_receipt_epoch() {

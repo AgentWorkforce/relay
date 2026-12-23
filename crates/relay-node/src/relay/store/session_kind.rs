@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
     schemars::JsonSchema,
 )]
 pub enum SessionKind {
+    /// A persistent Relay-owned Factory Droid JSON-RPC session.
+    #[serde(rename = "droid")]
+    Droid,
     /// An existing Pi session connected through the bundled extension.
     #[serde(rename = "pi")]
     Pi,
@@ -85,11 +88,17 @@ pub enum SessionKind {
     /// relay sender gets a Hermes session of its own (`relay::hermes`).
     #[serde(rename = "hermes")]
     Hermes,
+    /// An Antigravity desktop conversation held by Antigravity's local
+    /// `language_server`, reached through lifecycle hooks in
+    /// `~/.gemini/config/hooks.json` (`relay::antigravity`).
+    #[serde(rename = "antigravity")]
+    Antigravity,
 }
 
 impl SessionKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            SessionKind::Droid => "droid",
             SessionKind::Codex => "codex",
             SessionKind::ClaudeTerminal => "claude-terminal",
             SessionKind::ClaudeCloud => "claude-cloud",
@@ -105,6 +114,7 @@ impl SessionKind {
             SessionKind::Hermes => "hermes",
             SessionKind::Pi => "pi",
             SessionKind::Omp => "omp",
+            SessionKind::Antigravity => "antigravity",
         }
     }
 
@@ -131,8 +141,7 @@ impl Target {
     pub fn upload_key(&self) -> Option<String> {
         match self.kind {
             SessionKind::ClaudeCloud | SessionKind::OpenClaw | SessionKind::Hermes => None,
-            // Cursor CLI transcripts are not collected yet.
-            SessionKind::Pi | SessionKind::Omp | SessionKind::CursorCli => None,
+            SessionKind::Pi | SessionKind::Omp => None,
             kind => Some(format!("{}:{}", kind.source(), self.id)),
         }
     }

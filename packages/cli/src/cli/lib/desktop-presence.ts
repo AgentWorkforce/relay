@@ -11,7 +11,138 @@ import {
   type CoreStatus,
 } from './relay-node.js';
 import { originBindingsPath } from './relaycast-origin-binding.js';
-import { isUsableBinary } from '@agent-relay/harness-driver/install-paths';
+import { isUsableBinary } from './install-paths.js';
+import { isEphemeralPath, projectPackagePath } from './agent-tools-mcp.js';
+
+/** A configured Desktop helper path cannot be run as given. */
+export class InvalidDesktopProbeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidDesktopProbeError';
+  }
+}
+
+// This module loads before bootstrap reads a project file.
+const INITIAL_HOME = os.homedir();
+
+function desktopSetting(env: NodeJS.ProcessEnv, name: string, platform: NodeJS.Platform): string | undefined {
+  if (platform !== 'win32') return env[name];
+  return env[name] ?? Object.entries(env).find(([key]) => key.toLowerCase() === name.toLowerCase())?.[1];
+}
+
+function absoluteForPlatform(file: string, platform: NodeJS.Platform): boolean {
+  return (platform === 'win32' ? path.win32 : path.posix).isAbsolute(file);
+}
+
+function packageOrCachePath(file: string): boolean {
+  const normalized = file.replace(/\\/g, '/');
+  return /(?:^|\/)node_modules(?:\/|$)/i.test(normalized) || isEphemeralPath(file);
+}
+
+function installedCandidate(
+  file: string,
+  platform: NodeJS.Platform,
+  usable: (file: string) => boolean
+): boolean {
+  if (packageOrCachePath(file) || !usable(file)) return false;
+  // Tests can supply a synthetic path. A real candidate must also have a safe target.
+  if (platform !== process.platform || !fs.existsSync(file)) return true;
+  try {
+    return !packageOrCachePath(fs.realpathSync(file));
+  } catch {
+    return false;
+  }
+}
+
+function installedProbePaths(
+  platform: NodeJS.Platform,
+  home: string,
+  prefix: string,
+  local: string | undefined,
+  name: string
+): string[] {
+  const own = path.join(home, '.agentworkforce', 'desktop', 'bin', name);
+  switch (platform) {
+    case 'darwin':
+      return [
+        own,
+        '/Applications/Agent Relay.app/Contents/Helpers/Agent Relay Helper',
+        path.join(home, 'Applications', 'Agent Relay.app', 'Contents', 'Helpers', 'Agent Relay Helper'),
+        '/Applications/Agent Relay.app/Contents/Helpers/agent-relay-probe',
+        path.join(prefix, 'current', 'agent_relay', 'helpers', name),
+        path.join(home, '.local', 'bin', name),
+      ];
+    case 'linux':
+      return [
+        own,
+        path.join(prefix, 'current', name),
+        path.join(prefix, 'current', 'agent_relay', 'helpers', name),
+        ...subdirectories(path.join(prefix, 'versions'))
+          .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+          .map((version) => path.join(version, name)),
+        path.join('/usr', 'lib', 'agent-relay', name),
+        path.join('/usr', 'lib', 'agent-relay', 'agent_relay', 'helpers', name),
+        path.join(home, '.local', 'bin', name),
+      ];
+    case 'win32': {
+      const known = [own, path.join(home, '.local', 'bin', name)];
+      if (!local) return known;
+      const root = path.join(local, 'Programs', 'AgentRelay');
+      return [
+        ...known,
+        path.join(root, 'core', 'current', name),
+        ...subdirectories(root)
+          .filter((version) => path.basename(version) !== 'core')
+          .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))
+          .flatMap((version) =>
+            subdirectories(version)
+              .filter((tree) => path.basename(tree).startsWith('AgentRelay-Windows-'))
+              .map((tree) => path.join(tree, 'bin', name))
+          ),
+      ];
+    }
+    default:
+      return [own];
+  }
+}
+
+/**
+ * Find the installed Desktop helper in known installation locations.
+ * @param platform - Platform whose installation layout to inspect.
+ * @param home - Home directory, or the captured environment's home.
+ * @param env - Environment captured before project settings are read.
+ * @param usable - Executable check, replaceable in tests.
+ * @returns An installed helper path, or null.
+ */
+export function findDesktopProbe(
+  platform: NodeJS.Platform = process.platform,
+  home: string | undefined = undefined,
+  env: NodeJS.ProcessEnv = process.env,
+  usable: (file: string) => boolean = isUsableBinary
+): string | null {
+  const name = platform === 'win32' ? 'agent-relay-probe.exe' : 'agent-relay-probe';
+  const savedHome = desktopSetting(env, platform === 'win32' ? 'USERPROFILE' : 'HOME', platform)?.trim();
+  const resolvedHome =
+    home ?? (savedHome && absoluteForPlatform(savedHome, platform) ? savedHome : INITIAL_HOME);
+  const explicit = desktopSetting(env, 'AGENT_RELAY_PROBE', platform)?.trim();
+  if (explicit) {
+    if (!absoluteForPlatform(explicit, platform) || !usable(explicit)) {
+      throw new InvalidDesktopProbeError('AGENT_RELAY_PROBE must name an absolute, runnable helper file.');
+    }
+    return explicit;
+  }
+  const configuredPrefix = desktopSetting(env, 'AGENT_RELAY_PREFIX', platform)?.trim();
+  if (configuredPrefix && !absoluteForPlatform(configuredPrefix, platform)) {
+    throw new InvalidDesktopProbeError('AGENT_RELAY_PREFIX must name an absolute directory.');
+  }
+  const prefix = configuredPrefix || path.join(resolvedHome, '.local', 'lib', 'agent-relay');
+  const local = desktopSetting(env, 'LOCALAPPDATA', platform)?.trim();
+  if (platform === 'win32' && local && !absoluteForPlatform(local, platform)) {
+    throw new InvalidDesktopProbeError('LOCALAPPDATA must name an absolute directory.');
+  }
+  const candidates = installedProbePaths(platform, resolvedHome, prefix, local, name);
+  return candidates.find((candidate) => installedCandidate(candidate, platform, usable)) ?? null;
+}
 
 function subdirectories(dir: string): string[] {
   try {
@@ -96,6 +227,67 @@ export interface DesktopStartEffects {
   launch: (command: string, args: string[]) => void;
   /** Whether a file is there and can be run. */
   executable: (file: string) => boolean;
+  /** Locate an installed systemctl without executing a project's PATH entry. */
+  systemctl: (env: NodeJS.ProcessEnv) => string | undefined;
+}
+
+function insideFolder(file: string, folder: string): boolean {
+  // The filesystem root is not a project boundary. Treating it as one would
+  // reject every installed system executable when cwd is "/".
+  if (folder === path.parse(folder).root) return false;
+  const relative = path.relative(folder, file);
+  return (
+    relative === '' ||
+    (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+  );
+}
+
+function packagePath(file: string): boolean {
+  return /(?:^|\/)node_modules(?:\/|$)/i.test(file.replace(/\\/g, '/'));
+}
+
+function trustedRootSystemctl(file: string): boolean {
+  return ['/usr/bin/systemctl', '/bin/systemctl'].includes(file);
+}
+
+/** Resolve an installed systemctl, excluding project package paths and links to them. */
+export function findSafeSystemctl(
+  env: NodeJS.ProcessEnv,
+  projectRoot: string = process.cwd(),
+  executable: (file: string) => boolean = isUsableBinary
+): string | undefined {
+  const project = fs.realpathSync(projectRoot);
+  const rootProject = project === path.parse(project).root;
+  for (const directory of (env.PATH ?? '').split(path.delimiter)) {
+    if (!path.isAbsolute(directory)) continue;
+    const candidate = path.join(directory, 'systemctl');
+    if (
+      (rootProject && !trustedRootSystemctl(candidate)) ||
+      isEphemeralPath(candidate) ||
+      packagePath(candidate) ||
+      projectPackagePath(candidate, project) ||
+      insideFolder(candidate, project) ||
+      !executable(candidate)
+    ) {
+      continue;
+    }
+    try {
+      const target = fs.realpathSync(candidate);
+      if (
+        (rootProject && !trustedRootSystemctl(target)) ||
+        isEphemeralPath(target) ||
+        packagePath(target) ||
+        projectPackagePath(target, project) ||
+        insideFolder(target, project)
+      ) {
+        continue;
+      }
+      return target;
+    } catch {
+      // A changed or unreadable executable is not a safe launcher.
+    }
+  }
+  return undefined;
 }
 
 const defaultDesktopStartEffects: DesktopStartEffects = {
@@ -106,6 +298,7 @@ const defaultDesktopStartEffects: DesktopStartEffects = {
     child.unref();
   },
   executable: isUsableBinary,
+  systemctl: (env) => findSafeSystemctl(env),
 };
 
 /** The Linux app launchers on this machine: the package's, then per-user trees, newest first. */
@@ -128,9 +321,10 @@ function shown(command: string, args: string[]): string {
  * desktop would cost them the tray app at login.
  */
 function startLinuxDesktopCore(home: string, env: NodeJS.ProcessEnv, effects: DesktopStartEffects): string {
-  if (effects.run('systemctl', ['--user', 'is-enabled', '--quiet', DESKTOP_LINUX_UNIT]) === 0) {
+  const systemctl = effects.systemctl(env);
+  if (systemctl && effects.run(systemctl, ['--user', 'is-enabled', '--quiet', DESKTOP_LINUX_UNIT]) === 0) {
     const args = ['--user', 'start', DESKTOP_LINUX_UNIT];
-    const status = effects.run('systemctl', args);
+    const status = effects.run(systemctl, args);
     if (status !== 0) throw new Error(`${shown('systemctl', args)} exited with ${status ?? 'no status'}`);
     return shown('systemctl', args);
   }
@@ -173,7 +367,7 @@ export function startDesktopCore(
   switch (platform) {
     case 'darwin': {
       const args = ['-g', '-j', '-b', DESKTOP_BUNDLE_ID];
-      const status = effects.run('open', args);
+      const status = effects.run('/usr/bin/open', args);
       if (status !== 0) throw new Error(`${shown('open', args)} exited with ${status ?? 'no status'}`);
       return shown('open', args);
     }

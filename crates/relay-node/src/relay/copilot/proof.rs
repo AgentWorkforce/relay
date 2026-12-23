@@ -5,9 +5,90 @@ use crate::relay::process::{file_birth_ns, ProcessInfo, ProcessTable};
 use crate::relay::store::is_uuid;
 use std::path::{Path, PathBuf};
 
-/// macOS currently supplies the installed Microsoft signature proof. Other
+/// macOS supplies the installed Microsoft signature proof from the kernel's
+/// code identity; Windows from the Authenticode signatures of VS Code's
+/// installed files (see `process::windows_signing` for its limits). Other
 /// platforms report messaging unavailable while still allowing MCP setup.
-pub const SUPPORTED: bool = cfg!(target_os = "macos");
+pub const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
+
+/// Where one VS Code install keeps the processes a native runtime runs under.
+struct Install {
+    /// The utility host that starts the runtime (`--type=utility`).
+    host: PathBuf,
+    /// VS Code's main process, which starts the host.
+    main: PathBuf,
+    /// What `is_trusted_vscode_bundle` checks: the `.app` on macOS, the
+    /// install folder on Windows.
+    bundle: PathBuf,
+}
+
+/// Paths compare without regard to case on Windows, as its file systems do,
+/// and without the `\\?\` prefix `canonicalize` adds there: an open handle's
+/// path reports names as stored, while a configured root keeps its own
+/// spelling.
+fn same_path(left: &Path, right: &Path) -> bool {
+    if cfg!(windows) {
+        fn plain(path: &Path) -> String {
+            let path = path.as_os_str().to_string_lossy();
+            let path = match path.strip_prefix(r"\\?\UNC\") {
+                Some(share) => format!(r"\\{share}"),
+                None => path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned(),
+            };
+            path.to_lowercase()
+        }
+        plain(left) == plain(right)
+    } else {
+        left == right
+    }
+}
+
+fn named(path: &Path, name: &str) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+}
+
+fn named_with_prefix(path: &Path, prefix: &str) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        n.len() > prefix.len()
+            && n.get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
+}
+
+/// The installs a Windows runtime path can belong to. VS Code on Windows
+/// keeps `Code.exe` in its install folder and the app's resources either
+/// beside it or in a folder named for the build's commit:
+/// `<install>\[<commit>\]resources\app\node_modules.asar.unpacked\
+/// @microsoft\copilot-sdk-win32-<arch>\prebuilds\win32-<arch>\
+/// copilot-runtime.exe` (earlier SDKs published under `@github`).
+fn windows_installs(exe: &Path) -> Vec<Install> {
+    let mut parts = exe.ancestors();
+    let checks: [&dyn Fn(&Path) -> bool; 8] = [
+        &|p| named(p, "copilot-runtime.exe"),
+        &|p| named_with_prefix(p, "win32-"),
+        &|p| named(p, "prebuilds"),
+        &|p| named_with_prefix(p, "copilot-sdk-win32-"),
+        &|p| named(p, "@microsoft") || named(p, "@github"),
+        &|p| named(p, "node_modules.asar.unpacked"),
+        &|p| named(p, "app"),
+        &|p| named(p, "resources"),
+    ];
+    for check in checks {
+        if !parts.next().is_some_and(check) {
+            return Vec::new();
+        }
+    }
+    parts
+        .take(2)
+        .filter(|root| root.file_name().is_some())
+        .map(|root| Install {
+            host: root.join("Code.exe"),
+            main: root.join("Code.exe"),
+            bundle: root.to_path_buf(),
+        })
+        .collect()
+}
 
 fn contents(path: &Path) -> Option<PathBuf> {
     path.ancestors()
@@ -27,10 +108,22 @@ pub fn runtime(table: &dyn ProcessTable, pid: i32, uid: u32) -> Option<ProcessIn
         return None;
     }
     let exe = table.executable(pid)?;
-    let root = contents(&exe)?;
-    let relative = exe
-        .strip_prefix(root.join("Resources/app/node_modules.asar.unpacked/@github"))
-        .ok()?;
+    if cfg!(windows) {
+        return trusted_runtime(table, process, &exe, &windows_installs(&exe))
+            .or_else(|| super::desktop::runtime(table, process, &exe));
+    }
+    let Some(root) = contents(&exe) else {
+        return super::desktop::runtime(table, process, &exe);
+    };
+    // The bundled SDK moved from @github to @microsoft in newer VS Code
+    // builds. Keep both exact scopes under the signed VS Code bundle.
+    let relative = ["@github", "@microsoft"].into_iter().find_map(|scope| {
+        exe.strip_prefix(
+            root.join("Resources/app/node_modules.asar.unpacked")
+                .join(scope),
+        )
+        .ok()
+    })?;
     let parts: Vec<_> = relative.iter().map(|s| s.to_string_lossy()).collect();
     if parts.len() != 4
         || !parts[0].starts_with("copilot-sdk-darwin-")
@@ -40,15 +133,23 @@ pub fn runtime(table: &dyn ProcessTable, pid: i32, uid: u32) -> Option<ProcessIn
     {
         return None;
     }
-    trusted_runtime(table, process, &exe, &root)
+    let install = Install {
+        host: root.join("Frameworks/Code Helper.app/Contents/MacOS/Code Helper"),
+        main: root.join("MacOS/Code"),
+        bundle: root.parent()?.to_path_buf(),
+    };
+    trusted_runtime(table, process, &exe, &[install])
 }
 
 fn trusted_runtime(
     table: &dyn ProcessTable,
     process: ProcessInfo,
     exe: &Path,
-    root: &Path,
+    installs: &[Install],
 ) -> Option<ProcessInfo> {
+    if installs.is_empty() {
+        return None;
+    }
     let args = table.arguments(process.pid);
     if !args.iter().any(|a| a == "--headless")
         || !args.iter().any(|a| a == "--stdio")
@@ -59,8 +160,9 @@ fn trusted_runtime(
     }
     let host = table.process(process.parent)?;
     let host_exe = table.executable(host.pid)?;
+    let install = installs.iter().find(|i| same_path(&host_exe, &i.host))?;
     if host.uid != process.uid
-        || host_exe != root.join("Frameworks/Code Helper.app/Contents/MacOS/Code Helper")
+        || table.zombie(host.pid)
         || !table.is_trusted_vscode(host.pid, &host_exe)
         || !table
             .arguments(host.pid)
@@ -69,18 +171,24 @@ fn trusted_runtime(
     {
         return None;
     }
-    let main = trusted_main(table, host.parent, process.uid, root)?;
+    let main = trusted_main(table, host.parent, process.uid, install)?;
     (table.process(main.pid) == Some(main)
         && table.process(host.pid) == Some(host)
         && table.process(process.pid) == Some(process))
     .then_some(process)
 }
 
-fn trusted_main(table: &dyn ProcessTable, pid: i32, uid: u32, root: &Path) -> Option<ProcessInfo> {
+fn trusted_main(
+    table: &dyn ProcessTable,
+    pid: i32,
+    uid: u32,
+    install: &Install,
+) -> Option<ProcessInfo> {
     let main = table.process(pid)?;
     let main_exe = table.executable(main.pid)?;
     if main.uid != uid
-        || main_exe != root.join("MacOS/Code")
+        || table.zombie(main.pid)
+        || !same_path(&main_exe, &install.main)
         || !table.is_trusted_vscode(main.pid, &main_exe)
         || !table.environment_readable(main.pid)
         || table
@@ -95,7 +203,7 @@ fn trusted_main(table: &dyn ProcessTable, pid: i32, uid: u32, root: &Path) -> Op
         return None;
     }
     table
-        .is_trusted_vscode_bundle(root.parent()?)
+        .is_trusted_vscode_bundle(&install.bundle)
         .then_some(main)
 }
 
@@ -127,7 +235,7 @@ pub fn held(config: &CopilotConfig, table: &dyn ProcessTable, pid: i32, uid: u32
         };
         if !roots
             .iter()
-            .any(|root| dir.parent() == Some(root.as_path()))
+            .any(|root| dir.parent().is_some_and(|parent| same_path(parent, root)))
         {
             continue;
         }
@@ -153,13 +261,63 @@ pub fn hook_holds(
     uid: u32,
     sid: &str,
 ) -> bool {
-    let Some(hook) = table.process(pid).filter(|p| p.uid == uid) else {
-        return false;
-    };
-    held(config, table, hook.parent, uid)
+    table
+        .process(pid)
+        .filter(|p| p.uid == uid)
+        .and_then(|hook| hook_launch(table, &hook))
+        .is_some_and(|launch| launch_holds(config, table, &launch, uid, sid))
+}
+
+/// One resolution of how a hook was started. Windows managed hooks now use
+/// direct `exec`, so the signed runtime is the helper's immediate parent.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Launch {
+    pub hook: ProcessInfo,
+    pub runtime: i32,
+    pub runtime_start: u64,
+}
+
+impl Launch {
+    /// Whether the hook and runtime still have the resolved incarnations.
+    pub fn current(&self, table: &dyn ProcessTable) -> bool {
+        table.process(self.hook.pid) == Some(self.hook)
+            && table
+                .process(self.runtime)
+                .is_some_and(|runtime| runtime.start == self.runtime_start)
+    }
+}
+
+/// Whether the runtime of `launch` holds `sid` and both PIDs are unchanged.
+pub fn launch_holds(
+    config: &CopilotConfig,
+    table: &dyn ProcessTable,
+    launch: &Launch,
+    uid: u32,
+    sid: &str,
+) -> bool {
+    held(config, table, launch.runtime, uid)
         .iter()
         .any(|id| id == sid)
-        && table.process(pid) == Some(hook)
+        && launch.current(table)
+}
+
+/// How a hook was started. Managed hooks are direct children of the runtime
+/// on every supported platform; ordinary tool shells cannot claim a chat.
+pub fn hook_launch(table: &dyn ProcessTable, hook: &ProcessInfo) -> Option<Launch> {
+    let runtime = table.process(hook.parent)?;
+    if runtime.uid != hook.uid || table.zombie(runtime.pid) {
+        return None;
+    }
+    Some(Launch {
+        hook: *hook,
+        runtime: runtime.pid,
+        runtime_start: runtime.start,
+    })
+}
+
+/// The process that ran a hook; see `hook_launch`.
+pub fn hook_launcher(table: &dyn ProcessTable, hook: &ProcessInfo) -> Option<i32> {
+    hook_launch(table, hook).map(|launch| launch.runtime)
 }
 
 #[cfg(test)]
@@ -167,7 +325,33 @@ pub(crate) mod tests {
     use super::*;
     use crate::relay::process::{FakeProcess, FakeProcesses, OpenedFile};
     const SID: &str = "1069773c-0824-4fad-b7f9-d3dc3c4ed148";
+    #[cfg(not(windows))]
     const ROOT: &str = "/Applications/Visual Studio Code.app/Contents";
+    #[cfg(not(windows))]
+    const BUNDLE: &str = "/Applications/Visual Studio Code.app";
+    #[cfg(not(windows))]
+    const LAYOUT: [&str; 3] = [
+        "MacOS/Code",
+        "Frameworks/Code Helper.app/Contents/MacOS/Code Helper",
+        "Resources/app/node_modules.asar.unpacked/@github/copilot-sdk-darwin-arm64/prebuilds/darwin-arm64/copilot-runtime",
+    ];
+    #[cfg(windows)]
+    const ROOT: &str = r"C:\Users\me\AppData\Local\Programs\Microsoft VS Code";
+    #[cfg(windows)]
+    const BUNDLE: &str = ROOT;
+    #[cfg(windows)]
+    const LAYOUT: [&str; 3] = [
+        "Code.exe",
+        "Code.exe",
+        r"fd90a6deb0\resources\app\node_modules.asar.unpacked\@microsoft\copilot-sdk-win32-arm64\prebuilds\win32-arm64\copilot-runtime.exe",
+    ];
+    /// Windows PowerShell, which ordinary Copilot tool calls may launch.
+    #[cfg(windows)]
+    pub(crate) const HOOK_SHELL: &str =
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+    /// VS Code (100) starts its utility host (101), which runs the native
+    /// runtime (102) holding `SID`; 103 is a hook the runtime ran. On
+    /// Windows direct-exec managed hooks are also immediate runtime children.
     pub(crate) fn fixture() -> (tempfile::TempDir, CopilotConfig, FakeProcesses, PathBuf) {
         let home = tempfile::tempdir().unwrap();
         let config = CopilotConfig::from_env(&|_| None, home.path());
@@ -179,20 +363,34 @@ pub(crate) mod tests {
             .trusted_vscode_bundles
             .lock()
             .unwrap()
-            .insert(Path::new(ROOT).parent().unwrap().into());
+            .insert(BUNDLE.into());
         table
             .trusted_relay_helpers
             .lock()
             .unwrap()
             .insert("/opt/agent-relay-desktop-probe".into());
         for (pid, parent, suffix, args) in [
-            (100, 1, "MacOS/Code", vec![]),
-            (101, 100, "Frameworks/Code Helper.app/Contents/MacOS/Code Helper", vec!["--type=utility"]),
-            (102, 101, "Resources/app/node_modules.asar.unpacked/@github/copilot-sdk-darwin-arm64/prebuilds/darwin-arm64/copilot-runtime", vec!["--headless", "--stdio"]),
+            (100, 1, LAYOUT[0], vec![]),
+            (101, 100, LAYOUT[1], vec!["--type=utility"]),
+            (102, 101, LAYOUT[2], vec!["--headless", "--stdio"]),
         ] {
             let executable = Path::new(ROOT).join(suffix);
-            table.trusted_vscode.lock().unwrap().insert(executable.clone());
-            table.insert(pid, FakeProcess { parent, uid: 501, start: pid as u64, executable: Some(executable), arguments: args.into_iter().map(str::to_owned).collect(), ..Default::default() });
+            table
+                .trusted_vscode
+                .lock()
+                .unwrap()
+                .insert(executable.clone());
+            table.insert(
+                pid,
+                FakeProcess {
+                    parent,
+                    uid: 501,
+                    start: pid as u64,
+                    executable: Some(executable),
+                    arguments: args.into_iter().map(str::to_owned).collect(),
+                    ..Default::default()
+                },
+            );
         }
         table
             .processes
@@ -202,6 +400,19 @@ pub(crate) mod tests {
             .unwrap()
             .open_files
             .push(lock.clone());
+        #[cfg(windows)]
+        {
+            table.insert(
+                105,
+                FakeProcess {
+                    parent: 102,
+                    uid: 501,
+                    start: 105,
+                    executable: Some(HOOK_SHELL.into()),
+                    ..Default::default()
+                },
+            );
+        }
         table.insert(
             103,
             FakeProcess {
@@ -237,6 +448,58 @@ pub(crate) mod tests {
         );
         assert!(!hook_holds(&config, &table, 104, 501, SID));
     }
+    #[cfg(not(windows))]
+    #[test]
+    fn mac_vscode_accepts_both_signed_sdk_package_roots() {
+        for package in ["@github", "@microsoft"] {
+            let (_home, config, table, _) = fixture();
+            let runtime = Path::new(ROOT).join(format!(
+                "Resources/app/node_modules.asar.unpacked/{package}/copilot-sdk-darwin-arm64/prebuilds/darwin-arm64/copilot-runtime"
+            ));
+            table.trusted_vscode.lock().unwrap().insert(runtime.clone());
+            table
+                .processes
+                .lock()
+                .unwrap()
+                .get_mut(&102)
+                .unwrap()
+                .executable = Some(runtime.clone());
+            assert_eq!(held(&config, &table, 102, 501), [SID], "{package}");
+
+            table.trusted_vscode.lock().unwrap().remove(&runtime);
+            assert!(
+                held(&config, &table, 102, 501).is_empty(),
+                "unsigned {package}"
+            );
+            table.trusted_vscode.lock().unwrap().insert(runtime);
+            table
+                .processes
+                .lock()
+                .unwrap()
+                .get_mut(&102)
+                .unwrap()
+                .parent = 100;
+            assert!(
+                held(&config, &table, 102, 501).is_empty(),
+                "wrong parent {package}"
+            );
+        }
+
+        let (_home, config, table, _) = fixture();
+        let other = Path::new(ROOT).join(
+            "Resources/app/node_modules.asar.unpacked/@other/copilot-sdk-darwin-arm64/prebuilds/darwin-arm64/copilot-runtime",
+        );
+        table.trusted_vscode.lock().unwrap().insert(other.clone());
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&102)
+            .unwrap()
+            .executable = Some(other);
+        assert!(held(&config, &table, 102, 501).is_empty());
+    }
+
     #[test]
     fn a_named_lock_or_replaced_inode_is_not_a_live_hold() {
         let (_home, config, table, lock) = fixture();
@@ -299,9 +562,166 @@ pub(crate) mod tests {
         table.trusted_vscode.lock().unwrap().clear();
         assert!(held(&config, &table, 102, 501).is_empty());
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_runtime_paths_name_their_vscode_install() {
+        let roots = |exe: &str| -> Vec<PathBuf> {
+            windows_installs(Path::new(exe))
+                .into_iter()
+                .map(|install| install.bundle)
+                .collect()
+        };
+        let base = r"C:\Users\me\AppData\Local\Programs\Microsoft VS Code";
+        // Today's layout: resources in a folder named for the commit.
+        assert_eq!(
+            roots(&format!(
+                r"{base}\fd90a6deb0\resources\app\node_modules.asar.unpacked\@microsoft\copilot-sdk-win32-arm64\prebuilds\win32-arm64\copilot-runtime.exe"
+            )),
+            [
+                PathBuf::from(format!(r"{base}\fd90a6deb0")),
+                PathBuf::from(base)
+            ]
+        );
+        // Resources beside Code.exe, an x64 build, an earlier @github SDK and
+        // a system install in other letter case.
+        assert_eq!(
+            roots(
+                r"C:\Program Files\Microsoft VS Code\RESOURCES\app\node_modules.asar.unpacked\@github\copilot-sdk-win32-x64\prebuilds\win32-x64\Copilot-Runtime.exe"
+            )[0],
+            PathBuf::from(r"C:\Program Files\Microsoft VS Code")
+        );
+        for wrong in [
+            r"C:\Code\resources\app\node_modules.asar.unpacked\@microsoft\copilot-sdk-win32-arm64\prebuilds\win32-arm64\extra\copilot-runtime.exe",
+            r"C:\Code\resources\app\node_modules.asar.unpacked\@evil\copilot-sdk-win32-arm64\prebuilds\win32-arm64\copilot-runtime.exe",
+            r"C:\Code\resources\app\node_modules\@microsoft\copilot-sdk-win32-arm64\prebuilds\win32-arm64\copilot-runtime.exe",
+            r"C:\Code\resources\app\node_modules.asar.unpacked\@microsoft\copilot-sdk-darwin-arm64\prebuilds\darwin-arm64\copilot-runtime.exe",
+            r"C:\Code\resources\app\node_modules.asar.unpacked\@microsoft\copilot-sdk-win32-arm64\prebuilds\win32-arm64\copilot.exe",
+            r"C:\Users\me\AppData\Local\GitHubCopilotCLI\copilot.exe",
+        ] {
+            assert!(roots(wrong).is_empty(), "{wrong}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_hooks_count_only_as_direct_runtime_children() {
+        let (_home, config, table, _) = fixture();
+        assert_eq!(held(&config, &table, 102, 501), [SID]);
+        assert!(hook_holds(&config, &table, 103, 501, SID));
+        // A child of an ordinary tool shell cannot claim the chat.
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&103)
+            .unwrap()
+            .parent = 105;
+        assert!(!hook_holds(&config, &table, 103, 501, SID));
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&103)
+            .unwrap()
+            .parent = 102;
+        assert!(hook_holds(&config, &table, 103, 501, SID));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_session_root_matches_in_any_letter_case() {
+        let (home, _, table, _) = fixture();
+        let spelled = home
+            .path()
+            .join(".copilot")
+            .to_string_lossy()
+            .to_uppercase();
+        let config = CopilotConfig::from_env(
+            &|key| (key == "COPILOT_HOME").then(|| spelled.clone()),
+            home.path(),
+        );
+        assert_ne!(
+            config.sessions(),
+            home.path().join(".copilot/session-state")
+        );
+        assert_eq!(held(&config, &table, 102, 501), [SID]);
+        assert!(same_path(
+            Path::new(r"\\?\C:\Users\Me\.copilot"),
+            Path::new(r"c:\users\me\.COPILOT")
+        ));
+        assert!(same_path(
+            Path::new(r"\\?\UNC\server\share\x"),
+            Path::new(r"\\SERVER\share\x")
+        ));
+        assert!(!same_path(
+            Path::new(r"C:\Users\me\.copilot"),
+            Path::new(r"C:\Users\me\.copilot2")
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_resolved_launch_fails_once_its_runtime_pid_is_recycled() {
+        let (_home, config, table, _) = fixture();
+        let hook = table.process(103).unwrap();
+        let launch = hook_launch(&table, &hook).unwrap();
+        assert_eq!(launch.runtime, 102);
+        assert!(launch_holds(&config, &table, &launch, 501, SID));
+        // A different process takes the native runtime's PID.
+        let runtime = table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&102)
+            .unwrap()
+            .clone();
+        table.insert(
+            102,
+            FakeProcess {
+                start: 999,
+                parent: 100,
+                ..runtime
+            },
+        );
+        assert!(!launch_holds(&config, &table, &launch, 501, SID));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_runtime_needs_vscode_main_and_utility_host() {
+        let (_home, config, table, _) = fixture();
+        // A runtime started by VS Code's main process directly, or by a host
+        // that is a different program, is not VS Code's bundled runtime.
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&102)
+            .unwrap()
+            .parent = 100;
+        assert!(held(&config, &table, 102, 501).is_empty());
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&102)
+            .unwrap()
+            .parent = 101;
+        let other = PathBuf::from(r"C:\Tools\Code.exe");
+        table.trusted_vscode.lock().unwrap().insert(other.clone());
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&101)
+            .unwrap()
+            .executable = Some(other);
+        assert!(held(&config, &table, 102, 501).is_empty());
+    }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", windows)))]
 #[test]
 #[ignore = "manual live VS Code runtime proof; pass RELAY_COPILOT_PROOF_PID"]
 fn live_installed_vscode_runtime_holds_native_sessions() {

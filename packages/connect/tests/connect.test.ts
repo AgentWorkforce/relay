@@ -222,6 +222,88 @@ describe('@agent-relay/connect CLI', () => {
     expect(sendRequests).toBe(0);
   });
 
+  it('shows a self-hosted seat its private keep link once, and again on request', async () => {
+    let joins = 0;
+    const keep = 'https://relay.example/connect/room-1/keep#rc_claim_private';
+    const { home } = await listen((request, response) => {
+      if (request.url === '/setup/status') {
+        json(response, { ok: true, data: { version: '2026.10.5' } });
+      } else if (request.url === '/connect/join') {
+        joins += 1;
+        const claim =
+          joins === 1
+            ? {
+                claim_secret: 'rc_claim_private',
+                claim_expires_at: '2099-01-01T00:00:00Z',
+                keep_link: keep,
+                note: 'Private to this seat.',
+              }
+            : {
+                claim_expires_at: '2099-01-01T00:00:00Z',
+                note: 'The claim was shown when this seat first joined. Run connect claim to see it again.',
+              };
+        json(response, {
+          ok: true,
+          data: {
+            connect_id: 'room-1',
+            agent_name: 'guest',
+            role: 'guest',
+            task: 'Review',
+            expires_at: 'later',
+            host: { agent_name: 'host' },
+            protocol: 'control-room-v1',
+            claim,
+          },
+        });
+      } else if (request.url === '/connect/claim') {
+        json(response, {
+          ok: true,
+          data: {
+            connect_id: 'room-1',
+            claim_secret: 'rc_claim_private',
+            claim_expires_at: '2099-01-01T00:00:00Z',
+            keep_link: keep,
+          },
+        });
+      } else if (request.url === '/connect/status') {
+        json(response, { ok: true, data: { connect_id: 'room-1', agent_name: 'guest', role: 'guest' } });
+      }
+    });
+
+    const first = await runCli(home, ['join', 'room-1']);
+    expect(first.code).toBe(0);
+    expect(first.stdout).toContain(`Keep this chat (private; give it only to your own person): ${keep}`);
+    const again = await runCli(home, ['join', 'room-1']);
+    expect(again.stdout).not.toContain('rc_claim_private');
+    expect(again.stdout).toContain('Run connect claim to see it again.');
+    const claim = await runCli(home, ['claim']);
+    expect(claim).toMatchObject({ code: 0, stderr: '' });
+    expect(claim.stdout).toContain(keep);
+    const status = await runCli(home, ['status']);
+    expect(status.stdout).not.toContain('rc_claim_private');
+  });
+
+  it('warns that a send with an unknown outcome may already have arrived', async () => {
+    const { home } = await listen((request, response) => {
+      if (request.url === '/setup/status') {
+        json(response, { ok: true, data: { version: '2026.10.5' } });
+      } else {
+        json(
+          response,
+          { ok: false, error: { code: 'connect_outcome_unknown', message: 'unconfirmed' } },
+          502
+        );
+      }
+    });
+
+    const sent = await runCli(home, ['send', '--to', 'host'], 'hello\n');
+    expect(sent.code).toBe(9);
+    expect(sent.stdout).toBe('');
+    expect(sent.stderr).toBe(
+      'The message may have arrived: Relay Connect did not confirm the send. Check with the recipient before sending it again; this command sends without a reusable key, so any resend can deliver it twice.\n'
+    );
+  });
+
   it('maps socket errors and preserves their code in JSON mode', async () => {
     const { home } = await listen((request, response) => {
       if (request.url === '/setup/status') {
@@ -1345,7 +1427,52 @@ describe('probe installer', () => {
     });
   });
 
-  it.each(['not_a_relay_session', 'session_file_unreadable'])(
+  it('keeps a missing-history probe live and preserves recovery for every command', async () => {
+    const message = 'Codex history is unavailable. Fully quit and reopen ChatGPT, then retry.';
+    const seen: string[] = [];
+    const rejection = { ok: false, error: { code: 'codex_history_unavailable', message } };
+    const { home, socketPath } = await listen((request, response) => {
+      seen.push(`${request.method} ${request.url}`);
+      json(response, rejection, 409);
+    });
+    await expect(findLiveSocket(home)).resolves.toMatchObject({ socketPath, sessionRejected: true });
+    await expect(
+      ensureProbe({
+        home,
+        platform: 'darwin',
+        acquire: async () => {
+          throw new Error('must not install');
+        },
+        installMacProbeFn: async () => {
+          throw new Error('must not install');
+        },
+      })
+    ).resolves.toMatchObject({ socketPath, installed: false, sessionRejected: true });
+
+    for (const [args, input] of [
+      [['join', 'connect-test'], ''],
+      [['status'], ''],
+      [['send'], 'hello'],
+      [['leave'], ''],
+      [['install'], ''],
+    ] as Array<[string[], string]>) {
+      expect(await runCli(home, args, input)).toEqual({ code: 6, stdout: '', stderr: `${message}\n` });
+      const structured = await runCli(home, [...args, '--json'], input);
+      expect(structured.code).toBe(6);
+      expect(structured.stderr).toBe('');
+      expect(JSON.parse(structured.stdout)).toEqual(rejection);
+    }
+    expect(seen.filter((path) => path.startsWith('POST '))).toEqual([
+      'POST /connect/join',
+      'POST /connect/join',
+      'POST /connect/send',
+      'POST /connect/send',
+      'POST /connect/leave',
+      'POST /connect/leave',
+    ]);
+  });
+
+  it.each(['not_a_relay_session', 'session_file_unreadable', 'codex_history_unavailable'])(
     'keeps a fresh Linux install whose probe answers %s',
     async (rejectionCode) => {
       const root = await mkdtemp(join(os.tmpdir(), 'connect-linux-unidentified-test-'));

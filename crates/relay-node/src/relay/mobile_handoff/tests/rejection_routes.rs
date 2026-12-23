@@ -228,7 +228,7 @@ async fn failed_ack_persists_reason_revokes_provisional_control_and_never_falls_
 }
 
 #[tokio::test]
-async fn sdk_messages_reach_the_inbox_with_mobile_continuation_on_or_off() {
+async fn sdk_owners_wait_for_native_input_while_peers_keep_the_inbox() {
     let f = fixture(true).await;
     for (round, enabled) in [true, false, true].into_iter().enumerate() {
         f.core
@@ -243,15 +243,20 @@ async fn sdk_messages_reach_the_inbox_with_mobile_continuation_on_or_off() {
         {
             let mut delivery = f.delivery.clone();
             delivery.id = format!("sdk-{round}-{index}");
-            assert_eq!(
-                f.core
-                    .deliver_session_text(&f.registration, &delivery, "SDK inbox".into(), source)
-                    .await,
-                InjectOutcome::Delivered
-            );
+            let outcome = f
+                .core
+                .deliver_session_text(&f.registration, &delivery, "SDK inbox".into(), source)
+                .await;
+            if source == InputSource::Owner {
+                assert!(
+                    matches!(outcome, InjectOutcome::Refused(reason) if reason.contains("unsupported"))
+                );
+            } else {
+                assert_eq!(outcome, InjectOutcome::Delivered);
+            }
         }
     }
-    assert_eq!(f.inbox.0.lock().unwrap().len(), 9);
+    assert_eq!(f.inbox.0.lock().unwrap().len(), 6);
     assert!(
         !f.core
             .config
@@ -260,4 +265,161 @@ async fn sdk_messages_reach_the_inbox_with_mobile_continuation_on_or_off() {
             .exists()
             || !f.core.mobile_handoff_pending(&f.registration).unwrap()
     );
+}
+
+#[tokio::test]
+async fn mobile_owner_lookup_failure_waits_without_enqueuing_or_permanent_refusal() {
+    let f = fixture(false).await;
+    let (_, _, source) = f
+        .core
+        .session_text(&f.registration, (&f.delivery, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Owner);
+    f._server.set_failing(&["GET /v1/agents/owner"]);
+    assert!(matches!(
+        f.core
+            .deliver_mobile_owner(&f.registration, &f.delivery, "continue")
+            .await,
+        InjectOutcome::Waiting(_)
+    ));
+    assert!(!f.core.mobile_handoff_pending(&f.registration).unwrap());
+    assert!(!f.core.store.read(|s| s.was_refused(&f.delivery.id)));
+    assert!(f.inbox.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn host_owned_owner_dm_takes_the_inbox_and_later_peers_still_work() {
+    for entrypoint in ["sdk-cli", "claude-desktop"] {
+        let f = fixture(true).await;
+        rewrite_entrypoint(&f, entrypoint);
+        let (owner, later) = owner_and_peer(&f, "owner via inbox");
+        f.core.handle_native_fixture(&owner, &f.registration).await;
+        f.core.handle_native_fixture(&later, &f.registration).await;
+        assert_eq!(
+            f._server.delivery_state(&owner.id).unwrap().state,
+            "acked",
+            "{entrypoint}"
+        );
+        assert_eq!(
+            f._server.delivery_state(&later.id).unwrap().state,
+            "acked",
+            "{entrypoint}"
+        );
+        assert!(!f.core.native_input_selected(&f.registration, &owner));
+        let inbox = f.inbox.0.lock().unwrap();
+        assert_eq!(inbox.len(), 2, "{entrypoint}");
+        // A peer's framing, never unattributed owner input.
+        assert!(inbox[0].contains("owner via inbox") && inbox[0] != "owner via inbox");
+        assert!(inbox[1].contains("peer still works"));
+    }
+}
+
+#[tokio::test]
+async fn selected_owner_delivery_never_falls_back_to_the_inbox() {
+    let f = fixture(true).await;
+    let (owner, later) = owner_and_peer(&f, "owner already selected");
+    assert!(f.core.pin_native_input(&f.registration, &owner));
+    f.core.handle_native_fixture(&owner, &f.registration).await;
+    f.core.handle_native_fixture(&later, &f.registration).await;
+    assert_eq!(f._server.delivery_state(&owner.id).unwrap().state, "failed");
+    assert_eq!(f._server.delivery_state(&later.id).unwrap().state, "acked");
+    let inbox = f.inbox.0.lock().unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert!(!inbox[0].contains("owner already selected"));
+}
+
+#[tokio::test]
+async fn a_declared_managed_headless_channel_keeps_the_owner_off_the_inbox() {
+    let f = fixture(true).await;
+    let descriptor = f.core.managed_headless_descriptor_path(&f.registration);
+    std::fs::create_dir_all(descriptor.parent().unwrap()).unwrap();
+    std::fs::write(&descriptor, "{}").unwrap();
+    assert!(f.core.managed_headless_declared(&f.registration));
+    let (owner, _) = owner_and_peer(&f, "owner for the managed channel");
+    f.core.handle_native_fixture(&owner, &f.registration).await;
+    assert_ne!(f._server.delivery_state(&owner.id).unwrap().state, "acked");
+    assert!(f.inbox.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn only_positive_evidence_says_a_host_owns_claude_input() {
+    let table = FakeProcesses::default();
+    let session = |pid: i32, entrypoint: &str| {
+        crate::relay::claude::TerminalSession::decode(
+            json!({
+                "sessionId":"00000000-0000-4000-8000-000000000012","pid":pid,
+                "messagingSocketPath":"/synthetic/claude.sock","kind":"interactive",
+                "entrypoint":entrypoint,"peerProtocol":1
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap()
+    };
+    for (pid, arguments) in [
+        (1, vec!["claude", "--input-format", "stream-json"]),
+        (2, vec!["claude", "--input-format=json"]),
+        (3, vec!["claude", "-p", "hi"]),
+        (4, vec!["claude"]),
+        (5, vec![]),
+    ] {
+        table.insert(
+            pid,
+            FakeProcess {
+                arguments: arguments.into_iter().map(String::from).collect(),
+                ..Default::default()
+            },
+        );
+    }
+    let owns =
+        |pid, entrypoint| crate::relay::claude::host_owns_input(&table, &session(pid, entrypoint));
+    assert!(owns(1, "claude-desktop"));
+    assert!(owns(2, "cli"));
+    assert!(owns(3, "cli"));
+    assert!(!owns(4, "cli"));
+    // An unreadable command line or no terminal is not evidence.
+    assert!(!owns(5, "cli"));
+    assert!(owns(5, "sdk-ts"));
+}
+
+fn rewrite_entrypoint(f: &Fixture, entrypoint: &str) {
+    let local = LocalConfig::from_env(&|_| None, f._home.path());
+    std::fs::write(
+        local.claude.registry().join("4100.json"),
+        json!({
+            "sessionId":f.registration.target.id,"pid":4100,"procStart":100,
+            "messagingSocketPath":"/synthetic/claude.sock","kind":"interactive",
+            "entrypoint":entrypoint,"peerProtocol":1
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+/// The owner's DM and a later teammate's DM, both queued on Relaycast.
+fn owner_and_peer(f: &Fixture, owner_text: &str) -> (Delivery, Delivery) {
+    let peer = f._server.seed_agent("teammate", "agent", json!({}));
+    let (id, message) = f
+        ._server
+        .queue(&f.registration.name, "dm", None, "owner", owner_text);
+    let mut owner = f.delivery.clone();
+    owner.id = id;
+    owner.message_id = message;
+    owner.text = Some(owner_text.into());
+    owner.created_at_ms = Some(1);
+    let (peer_id, peer_message) = f._server.queue(
+        &f.registration.name,
+        "dm",
+        None,
+        "teammate",
+        "peer still works",
+    );
+    let mut later = owner.clone();
+    later.id = peer_id;
+    later.message_id = peer_message;
+    later.sender_id = Some(peer.id);
+    later.sender = Some(peer.name);
+    later.text = Some("peer still works".into());
+    later.created_at_ms = Some(2);
+    (owner, later)
 }

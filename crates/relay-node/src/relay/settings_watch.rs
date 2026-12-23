@@ -34,10 +34,33 @@ pub trait SettingsExtension: Send + Sync + 'static {
         &[]
     }
 
+    /// The saved state behind this extension's list settings, by the
+    /// setting keys it stands for, as kept on disk rather than as `get`
+    /// shows it, so a refused batch can tell what it changed
+    /// ([`SettingsExtension::restore_saved`]). Empty when it keeps none.
+    fn saved(&self) -> Map<String, Value> {
+        Map::new()
+    }
+
+    /// Undoes a refused batch's own changes to the state
+    /// [`SettingsExtension::saved`] returned (`saved`), under the
+    /// extension's own lock and against what it keeps now, so another
+    /// writer's change since is kept; never so that it shares more than it
+    /// does now.
+    fn restore_saved(&self, _saved: &Map<String, Value>) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Gives the extension a way to tell the apps its values changed on
     /// their own (not through `settings.set`): `changed` publishes a
     /// Settings invalidation.
     fn attach(&self, _changed: SettingsChanged) {}
+
+    /// Puts back this build's own hook when another process displaced it,
+    /// on setup and on every rediscovery tick. Writes nothing when the
+    /// hook is current, the person turned it off, or it belongs to another
+    /// build: a build never touches another build's hook.
+    fn reclaim(&self) {}
 
     /// A setup failure that must remain visible to clients connecting after startup.
     fn startup_error(&self) -> Option<String> {
@@ -58,6 +81,18 @@ pub type SettingsChanged = Arc<dyn Fn() + Send + Sync>;
 /// settings extension, given its [`SettingsChanged`].
 pub(crate) fn attach_plugins(core: &Arc<Core>) {
     watch_store_errors(core);
+    // The session directory reads the organization's forced repositories
+    // from the core on every check.
+    let reader = Arc::downgrade(core);
+    core.plugins
+        .sessions
+        .forced_repositories_from(Arc::new(move || {
+            reader
+                .upgrade()
+                .map(|core| core.forced_repositories())
+                .unwrap_or_default()
+        }));
+    core.sync_organization_hold();
     core.refresh_mobile_claude_plugin();
     if let Some(account) = &core.plugins.account {
         account.attach(core);

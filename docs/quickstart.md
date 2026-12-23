@@ -99,10 +99,12 @@ same way `npx skills add` does:
 | Devin       | `devin mcp add`                                 | `.devin/mcp_config.json` | `~/.config/devin/mcp_config.json`  |
 | Cursor      | config file                                     | `.cursor/mcp.json`       | `~/.cursor/mcp.json`               |
 
-Project files name the server portably, since teammates share them:
-`agent-relay mcp` when `agent-relay` is on your PATH, otherwise
-`npx -y agent-relay@<version> mcp`. Global configs use the installed launcher's
-path. A temporary `npx` copy of the CLI is never written.
+When a lasting Relay launcher is on PATH, project files can use `agent-relay mcp`.
+Otherwise, init installs the exact CLI version under Relay's own folder and
+records absolute Node.js and CLI paths. Those paths belong to this machine:
+run `relay init` on every machine that uses a shared project file. Re-running
+init repairs the entry if Node.js has moved. Older saved `npx` entries that
+init owns are replaced; entries it did not add are left in place with a warning.
 
 Claude Code asks you to approve a project `.mcp.json` server the first time it
 opens the folder. Pi reads `.pi/mcp.json` only once you trust the project, which
@@ -171,18 +173,25 @@ second session of the same tool in the same folder gets a short suffix
 agent can still choose its own name with the `register_agent` tool, and
 `RELAY_AGENT_NAME` sets one for every session of a tool.
 
+For Orca on macOS or Windows, see [Codex in native Chat and terminal tabs](harnesses/orca.md)
+to check discovery and idle replies.
+
 ## Across machines (hosted)
 
 On the first machine, run `relay init --hosted`. It creates a hosted
 workspace, named after you and the folder unless you pass `--name`, and prints
-one command. Run that command in the project folder on each other machine; it
-needs only Node.js. It joins the workspace under the name it has there and
-connects that machine's agent tools, the same way `relay init` did on the
-first one:
+one command. On each other machine, start it from a new empty folder or a
+project you trust; it needs only Node.js. Then use the installed command in
+the target project to join the workspace and connect that machine's agent tools:
 
 ```bash
 npx -y agent-relay@next init --url https://armadillo.agentrelay.com --key '<key>'
 ```
+
+`npx` can use packages and npm settings from the current project before Relay starts.
+Install a lasting command with `npm install -g agent-relay@next`. Then switch to the target project and run the installed
+`agent-relay init --scope project --url https://armadillo.agentrelay.com --key '<key>'`
+there to repair that project's agent entries.
 
 With Relay installed, `relay init --url https://armadillo.agentrelay.com --key
 '<key>'` does the same. In Windows Command Prompt, leave out the quotes around
@@ -213,9 +222,8 @@ a private certificate authority, set `NODE_EXTRA_CA_CERTS` to its certificate
 file, and keep it set for every `relay` command (for example in your shell
 profile): the CLI does not save it.
 
-To run coding agents on a node (`agent-relay node up`) against your own server,
-follow the [self-hosting guide](self-hosting/README.md); nodes need extra
-setup today.
+`relay init` also starts the Agent Relay core against your own server; see
+the [self-hosting guide](self-hosting/README.md) for the details.
 
 ## The local server
 

@@ -4,9 +4,9 @@
 discovers the coding-agent sessions running on a computer (Claude Code, Codex,
 Devin, OpenCode, Grok, Pi, Cursor CLI, OpenClaw, Hermes, Muse, …), puts them
 on the relay, and injects Relay messages into them through each harness's own
-native route (hooks, app servers, plugins and sockets, not a PTY). It is
-messaging only. It builds one binary, `agent-relay-node`, which runs as one
-long-lived process per user:
+native route (hooks, app servers, plugins and sockets, not a PTY). It provides
+messaging and native agent spawning. It builds one binary, `agent-relay-node`,
+which runs as one long-lived process per user:
 
 ```sh
 agent-relay-node serve [--socket PATH] [--app-data-dir PATH] [--headless]
@@ -19,6 +19,26 @@ with what they add through its plugins.
 
 - [`docs/relay-core.md`](docs/relay-core.md): the daemon, its bridge
   contract, delivery and the relay-send socket.
+
+For a headless server joining the same Cloud workspace as Desktop, use the
+[account-aware Linux service setup](../../docs/headless-server.md). The
+standalone core has no account sign-in plugin: `serve --headless` alone does
+not turn a CLI Cloud enrollment into a live Desktop spawn target.
+
+## Codex in Orca terminals
+
+Leave Orca's per-tab server enabled. After the first prompt, Relay can
+identify the running Codex terminal by its thread lock and session file.
+If the core cannot find a CLI with `codex queue`, it can use that tab's
+verified Codex executable. Both processes must use the same Codex home
+and SQLite directory. Start with Orca's **System default** account if
+the core uses `~/.codex`. Extra accounts have separate homes.
+
+To check idle delivery, send another session a DM from the tab. Have
+that session reply to the exact sender address and ask for a short
+acknowledgement. Leave the tab idle while Codex polls its queue. This
+check covers local terminals. For Orca's separate native Chat server, see
+[Codex in Orca on macOS and Windows](../../docs/harnesses/orca.md).
 
 ## Layout
 
@@ -56,6 +76,22 @@ contract), `call`, the harness hooks and `connect`. The account methods
 answer `method_not_found`, and the core uses the workspace the `agent-relay`
 CLI selects (`src/relay/workspace/cli.rs`), with no sign-in needed.
 
+## Register the calling session
+
+After the person authorizes joining, a native chat can use the exact probe and
+session socket provided by its core:
+
+```sh
+agent-relay-node register --socket /path/to/relay.sock --name review-bot --description 'Reviews releases'
+```
+
+The core identifies the native chat from the connecting process, not a supplied
+session ID. Its self-registration setting and ownership checks still apply.
+`--mcp agent-relay-sessions` or `--mcp none` optionally declares whether that
+chat has the hosted session tools. Registration takes no raw JSON or stdin.
+Codex's generated allow rule permits this typed command only on the core's own
+socket; generic `socket-request` remains outside those rules.
+
 ## Claude mobile continuation
 
 On macOS and Linux, Claude Code terminal sessions can receive the verified owner's
@@ -65,6 +101,52 @@ ordinary peer inbox instead: their host owns the input and interrupt lifecycle. 
 replace that inbox. A native submission refused after Stop or by a host limit
 is reported without automatic replay; unknown outcomes are never resubmitted.
 Native mobile continuation is unavailable on Windows.
+
+## Explicit native consumption
+
+Native input acceptance remains separate from verified consumption. For
+owner-native Codex inputs accepted through the
+[`delivery.settle_without_read.v1` protocol](https://github.com/AgentWorkforce/relaycast/blob/c1bcf455/docs/delivery-settlement-v1.md), on an
+app-server proxy route with provider-confirmed command and turn metadata, the
+trusted built-in helper's `read <ref> --socket <socket>` is an explicit client
+action: it fetches the complete message, writes and flushes it, then acknowledges
+that action separately. An ordinary GET, socket request, linked reply, generic
+output, queue ACK, heartbeat or native turn acceptance cannot attest consumption.
+
+Core captures the original native ingress's delivery, message, immutable recipient,
+session/turn, account scope and text digest. The helper read must prove the same
+session, exact command, trusted executable and process PID plus kernel start time. A later
+provider-confirmed turn goes in `consume_turn_id`; the original accepted turn is
+unchanged. A private authentication key held only in the running Core protects
+the kept text and original ingress binding from changes; it is discarded when Core stops.
+Older cached messages after a Core restart, stdio adapters, untrusted helpers and
+missing provider turn metadata keep consumption unknown. Previously admitted durable
+consumption events can still retry after restart.
+
+Only after the helper acknowledges complete output does Core durably create one
+stable consume evidence ID and observation time. The settlement loop sends it under
+the original recipient credential after positive capability discovery and confirmation
+of the original native settlement. It retries only that same evidence, never a native
+injection or legacy ACK. A local `consume_queued` response is admission to that outbox;
+the sender's Read state comes from the Engine's canonical snapshot after commit.
+Consumption retries run alongside refusal and acceptance retries, so one slow
+consumption backlog cannot suspend their next global pass. Each workspace's
+writes remain serialized, and each consumption still waits for its own original
+acceptance to be confirmed.
+Terminal retry scans skip busy agent/workspace locks and retain pending outcomes
+for a later pass, so lock contention cannot suspend unrelated workspace work.
+
+Read bindings expire with the kept-message window. Admission is bounded to 1,000
+records, with confirmed records eligible for eviction and unfinished/conflicting
+evidence preserved. Saturation leaves new consumption unknown without blocking delivery.
+Permanent local recipient removal, replacement or final alias release retires its
+Read records without claiming consumption. Compact recipient/session retirement
+keys merge monotonically, so stale writers cannot resurrect those records. A new
+recipient ID or origin can admit new evidence; missing credentials or an offline session
+alone never retire evidence. Unconfirmed evidence for live recipients still counts
+toward the cap.
+This source path needs separate qualification against an isolated actual Engine and
+an owned disposable native session before an end-to-end or SLA claim.
 
 ## Build and test
 
@@ -148,3 +230,34 @@ crates/relay-node/scripts/generate-contract.sh --out /tmp/CoreContract.swift
 
 One core runs per machine: whichever installed it (the relay CLI or a desktop
 app), the apps attach to the running daemon's socket.
+
+## Factory Droid workers
+
+Factory managed messaging currently reports unavailable on macOS and Linux
+and refuses before launching either the helper or Droid. The installed CLI
+inherits user, project and organization MCP configuration; adding a private
+`initialize.mcpServers` entry does not establish that other servers will not
+start. Tool permission checks happen too late to prevent startup registration
+or credential rotation by an inherited server. There is no opt-out or bypass. Existing detached workers are also withheld from
+discovery, caller attribution, reply availability and prompt delivery while
+the hold is active; their records remain usable for ownership checks and cleanup.
+
+The persistent JSON-RPC protocol, delivery journal and identity checks remain
+covered by unit tests for a future verified startup-isolation contract. The
+production proof currently verifies that a disposable sentinel provider is
+never started; it does not claim live messaging works. Windows managed
+messaging is also unavailable. Existing terminal sessions are not adopted.
+
+Factory history acquisition and parsing still belong to RelayHistory's
+`droid` source and are independent of this startup hold. No HOME, global MCP
+configuration, credentials, model preferences or transcript directories are
+changed. A future isolated profile must expose its exact transcript root to
+RelayHistory before it can be enabled; redirecting HOME alone is not a
+supported setup flow.
+
+The native wire contract and an owned read-only inference turn were verified
+with the official, checksum- and signature-verified Droid 1.6.0 runtime.
+Droid 0.148.1 accepted initialization but rejected inference with the same
+valid API key, so that older CLI error does not establish a bad credential.
+This is provider compatibility evidence, not a live Relay MCP roundtrip.
+Relay does not upgrade Droid or change its global settings.

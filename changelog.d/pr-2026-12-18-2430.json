@@ -1,0 +1,10 @@
+{
+  "number": 2430,
+  "title": "fix(cli): validate changed sync entries before printing patches",
+  "author": "DivyamTalwar",
+  "mergedAt": "2026-12-18T14:41:45Z",
+  "mergeCommit": "3342731834fe9c422c265cc83110af8ad41e2e3a",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

@@ -93,20 +93,51 @@ fn bounded(value: &str, limit: usize) -> String {
     result
 }
 fn scrub_text(value: &str, secret: &str) -> String {
+    scrub_text_with(value, secret, crate::relay::cf_access::config())
+}
+
+/// [`scrub_text`] with the Cloudflare Access configuration given.
+fn scrub_text_with(
+    value: &str,
+    secret: &str,
+    access: Option<&crate::relay::cf_access::Config>,
+) -> String {
     let value = if secret.is_empty() {
         value.to_owned()
     } else {
         value.replace(secret, "[redacted]")
+    };
+    // Every request to the site also carries the Cloudflare Access service
+    // token, which an error may echo.
+    let value = match access {
+        Some(access) => access.redact(&value),
+        None => value,
     };
     // Also redact credentials echoed by a service in otherwise unstructured errors.
     value
         .split_inclusive(char::is_whitespace)
         .scan(false, |bearer, word| {
             let lower = word.to_ascii_lowercase();
+            // Where a credential starts in the word, also after punctuation
+            // (`credential=sh_lt_…`, `(rg_…)`), never inside an identifier.
             let hide = *bearer
-                || ["rk_", "at_", "ar_", "sk_", "eyj"]
-                    .iter()
-                    .any(|prefix| lower.trim_start_matches(['\"', '\'']).starts_with(prefix));
+                || crate::relay::harness::diagnostics::credential_in_word(
+                    &lower,
+                    &[
+                        "rk_",
+                        "at_",
+                        "ar_",
+                        "sk_",
+                        "sh_wk_",
+                        "sh_at_",
+                        "sh_lt_",
+                        "rg_",
+                        "rgn_",
+                        "eyj",
+                        "rc_seat_",
+                        "rc_claim_",
+                    ],
+                );
             *bearer = lower.trim() == "bearer";
             Some(if hide {
                 "[redacted] ".to_owned()
@@ -137,6 +168,9 @@ fn scrub(value: &Value, secret: &str, depth: usize) -> Value {
                         "api_key",
                         "apikey",
                         "key_hash",
+                        // A Relay Connect join or create key recovers its
+                        // room bearer when replayed.
+                        "idempotency",
                     ]
                     .iter()
                     .any(|word| lower.contains(word))
@@ -149,6 +183,19 @@ fn scrub(value: &Value, secret: &str, depth: usize) -> Value {
                                 | "code"
                                 | "url"
                                 | "download_url"
+                                // A delegate's quote of its owner, in an
+                                // outgoing approval or Cloud's claims, and the
+                                // attestation carrying it (design §8).
+                                | "quote"
+                                | "owner_approval"
+                                | "attestation"
+                                // The Claude Code on the web session a device
+                                // sign-in names: it is what lets that session
+                                // approve the code, so it is not kept in full.
+                                | "web_session_id"
+                                // A self-hosted Connect guest's claim link
+                                // carries its claim secret.
+                                | "keep_link"
                         );
                     (
                         key.clone(),
@@ -195,6 +242,7 @@ pub struct Capture {
     id: String,
     start: Instant,
     secret: String,
+    private_body: bool,
     finished: bool,
 }
 impl Capture {
@@ -206,13 +254,22 @@ impl Capture {
         let mut log = log().lock().unwrap_or_else(|e| e.into_inner());
         log.sequence += 1;
         let id = format!("{now}-{}", log.sequence);
+        // This inbox is private even in local diagnostics. A failed response
+        // can echo the question in a field or an unstructured excerpt.
+        let private_body = service == "Cloud"
+            && url::Url::parse(url).is_ok_and(|url| url.path().ends_with("/owner-questions"));
+        let endpoint = scrub_text(&endpoint(url), secret);
         let entry = RequestEntry {
             id: id.clone(),
             started_at_ms: now,
             service: service.into(),
             method: method.into(),
-            endpoint: scrub_text(&endpoint(url), secret),
-            request: body(request, secret),
+            endpoint,
+            request: if private_body {
+                "[redacted]".into()
+            } else {
+                body(request, secret)
+            },
             response: "Pending…".into(),
             status: None,
             duration_ms: None,
@@ -231,11 +288,16 @@ impl Capture {
             id,
             start: Instant::now(),
             secret: secret.into(),
+            private_body,
             finished: false,
         }
     }
     pub fn finish(&mut self, status: Option<u16>, failed: bool, response: &Value) {
-        let response = body(response, &self.secret);
+        let response = if self.private_body {
+            "[redacted]".into()
+        } else {
+            body(response, &self.secret)
+        };
         if let Some(entry) = log()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -251,6 +313,7 @@ impl Capture {
         self.finished = true;
     }
 }
+
 impl Drop for Capture {
     fn drop(&mut self) {
         if !self.finished {
@@ -332,12 +395,159 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_service_echo_of_a_node_credential_is_redacted() {
+        let text = scrub_text("refused sh_wk_fixture1234 here", "");
+        assert!(!text.contains("sh_wk_fixture1234"), "{text}");
+        assert!(text.contains("refused"), "{text}");
+    }
+
+    #[test]
     fn a_service_echo_of_an_armadillo_credential_is_redacted() {
         let text = scrub_text("refused ar_ws_secret for ar_ag_secret", "");
         assert!(!text.contains("ar_ws_secret"), "{text}");
         assert!(!text.contains("ar_ag_secret"), "{text}");
     }
+
+    #[test]
+    fn a_service_echo_of_a_relaygate_credential_is_redacted() {
+        let text = scrub_text("refused rg_agent1 rgn_node1 sh_at_device1 here", "");
+        for credential in ["rg_agent1", "rgn_node1", "sh_at_device1"] {
+            assert!(!text.contains(credential), "{text}");
+        }
+        assert!(text.contains("refused"), "{text}");
+    }
+    #[test]
+    fn a_launch_credential_is_redacted_in_text_and_in_an_invoke_frame() {
+        let text = scrub_text("refused sh_lt_fixture_launch here", "");
+        assert!(!text.contains("sh_lt_fixture_launch"), "{text}");
+        assert!(text.contains("refused"), "{text}");
+        // Echoed inside a word: an assignment, punctuation, a quote.
+        let text = scrub_text(
+            "refused launch_credential=sh_lt_fixture_one (sh_lt_fixture_two) \"rg_fixture_three\" created_at_ms=1 org_id=2",
+            "",
+        );
+        for secret in ["sh_lt_fixture_one", "sh_lt_fixture_two", "rg_fixture_three"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        assert!(text.contains("created_at_ms=1"), "{text}");
+        assert!(text.contains("org_id=2"), "{text}");
+        // Coloured by a terminal.
+        let coloured = scrub_text("refused \x1b[31msh_lt_fixture_coloured\x1b[0m", "");
+        assert!(!coloured.contains("sh_lt_fixture_coloured"), "{coloured}");
+        let logged = body(
+            &json!({"error": "refused launch_credential=sh_lt_fixture_launch"}),
+            "",
+        );
+        assert!(!logged.contains("sh_lt_fixture_launch"), "{logged}");
+        let frame = body(
+            &json!({"type": "action.invoke", "action": "spawn:claude",
+                "input": {"name": "a1", "launch_credential": "sh_lt_fixture_launch"}}),
+            "",
+        );
+        assert!(!frame.contains("sh_lt_fixture_launch"), "{frame}");
+        assert!(frame.contains("spawn:claude"), "{frame}");
+    }
+    /// A gate-only desktop's relay-node credential is scrubbed wherever a
+    /// service echoes it, as relaygate's `rg_` tokens are.
+    #[test]
+    fn self_hosted_connect_secrets_never_reach_the_request_log() {
+        let logged = body(
+            &json!({"idempotency_key": "probe-v1-key", "agent_name": "guest",
+                "token": "rc_seat_field", "claim_secret": "rc_claim_field",
+                "keep_link": "https://relay.example/#/connect/x/keep/rc_claim_link",
+                "error": "seat rc_seat_echoed (rc_claim_echoed) refused"}),
+            "",
+        );
+        for secret in [
+            "probe-v1-key",
+            "rc_seat_field",
+            "rc_claim_field",
+            "rc_claim_link",
+            "rc_seat_echoed",
+            "rc_claim_echoed",
+        ] {
+            assert!(!logged.contains(secret), "{logged}");
+        }
+        assert!(logged.contains("guest"), "{logged}");
+    }
+
+    #[test]
+    fn a_relay_node_credential_is_redacted_like_a_gate_token() {
+        let text = scrub_text(
+            "refused token=sh_wk_fixture_one (sh_wk_fixture_two) \"sh_wk_fixture_three\" Bearer sh_wk_fixture_four rg_fixture_five node_name=desk",
+            "",
+        );
+        for secret in [
+            "sh_wk_fixture_one",
+            "sh_wk_fixture_two",
+            "sh_wk_fixture_three",
+            "sh_wk_fixture_four",
+            "rg_fixture_five",
+        ] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        assert!(text.contains("node_name=desk"), "{text}");
+        let coloured = scrub_text("refused \x1b[31msh_wk_fixture_coloured\x1b[0m", "");
+        assert!(!coloured.contains("sh_wk_fixture_coloured"), "{coloured}");
+        let logged = body(
+            &json!({"error": "relay-node credential sh_wk_fixture_echoed refused",
+                "token": "sh_wk_fixture_field", "nodeName": "desk"}),
+            "",
+        );
+        assert!(!logged.contains("sh_wk_fixture"), "{logged}");
+        assert!(logged.contains("desk"), "{logged}");
+    }
     static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn owner_question_diagnostics_keep_status_and_hide_both_bodies() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let long_workspace = "w".repeat(600);
+        for url in [
+            "https://eyj.example.com/cloud/connect/room/owner-questions".to_owned(),
+            format!("https://example.test/cloud/api/v1/workspaces/{long_workspace}/messaging/owner-questions"),
+        ] {
+            let mut capture = Capture::start(
+                "Cloud",
+                "POST",
+                &url,
+                &json!({"question":"private", "agent_token":"private"}),
+                "credential",
+            );
+            capture.finish(Some(502), true, &json!({"excerpt":"private reply"}));
+            let entry = snapshot()
+                .entries
+                .into_iter()
+                .find(|entry| entry.id == capture.id)
+                .unwrap();
+            assert_eq!(entry.status, Some(502));
+            assert_eq!(entry.request, "[redacted]");
+            assert_eq!(entry.response, "[redacted]");
+        }
+    }
+    #[test]
+    fn removes_the_cloudflare_access_token_echoed_in_an_error() {
+        let access = crate::relay::cf_access::Config::load(
+            |name| match name {
+                "AGENT_RELAY_CF_ACCESS_CLIENT_ID" => Some("synthetic-id.access".into()),
+                "AGENT_RELAY_CF_ACCESS_CLIENT_SECRET" => Some("synthetic-cf-secret".into()),
+                _ => None,
+            },
+            |_| unreachable!(),
+            Some("https://relay.example.test"),
+        )
+        .unwrap()
+        .unwrap();
+        let text = scrub_text_with(
+            "denied: token synthetic-cf-secret for synthetic-id.access",
+            "",
+            Some(&access),
+        );
+        assert!(!text.contains("synthetic-cf-secret"), "{text}");
+        assert!(!text.contains("synthetic-id.access"), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+    }
+
     #[test]
     fn removes_secrets_and_bounds_bodies() {
         let rendered = body(
@@ -359,6 +569,32 @@ mod tests {
             "https://localhost/test"
         );
     }
+    #[test]
+    fn delegate_quotes_never_reach_the_request_log() {
+        let rendered = body(
+            &json!({"to": "relay", "owner_approval": {"v": 1, "quote": "yes merge 12"},
+                "verdict": "delegate", "attestation": "eyJhbGciOi.jws.sig",
+                "claims": {"quote": "yes merge 12", "approval_id": "apv_1"}}),
+            "",
+        );
+        for private in ["yes merge 12", "eyJhbGciOi"] {
+            assert!(!rendered.contains(private), "{rendered}");
+        }
+        assert!(rendered.contains("apv_1"), "{rendered}");
+    }
+
+    #[test]
+    fn a_device_start_keeps_its_web_session_out_of_the_log() {
+        let rendered = body(
+            &json!({"client_name": "Agent Relay for Linux", "web_session_id": "cse_01ABCDEFghijkl",
+                "workspace_id": "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b"}),
+            "",
+        );
+        assert!(!rendered.contains("cse_01ABCDEFghijkl"), "{rendered}");
+        assert!(rendered.contains("Agent Relay for Linux"), "{rendered}");
+        assert!(rendered.contains("6f1c2a3b-4d5e"), "{rendered}");
+    }
+
     #[test]
     fn identity_refusals_have_a_specific_status_summary() {
         let entry = RequestEntry {

@@ -9,6 +9,11 @@
 //! by id. Nothing else here names a harness.
 
 use super::*;
+use std::path::{Path, PathBuf};
+
+/// More local history than the wire limit keeps valid older folders available
+/// when newer checkouts are removed.
+const RECENT_FOLDER_HISTORY: usize = 40;
 
 /// Where a spawned agent came from, and the process it runs as.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,11 +27,45 @@ pub struct SpawnOrigin {
     pub invocation_id: String,
     /// The harness's id (`relay::harness`), such as `codex`.
     pub harness: String,
+    /// The approval policy this spawn runs under: the one asked for, or the
+    /// one the node chose when it was omitted. Absent on spawns saved by
+    /// older cores, which continue to use the machine's configured default.
+    #[serde(
+        rename = "approvalProfile",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub approval_profile: Option<crate::relay::spawn::wire::ApprovalProfile>,
+    /// The caller omitted the profile and the node chose `approval_profile`
+    /// (`ApprovalProfile::resolve`). Absent on spawns from older cores.
+    #[serde(
+        rename = "approvalProfileDefaulted",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub approval_profile_defaulted: bool,
+    /// The launch enabled Codex full access for this spawn. A cold resume
+    /// reapplies that policy using this saved value and the worker's folder.
+    #[serde(
+        rename = "codexFullAccess",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub codex_full_access: bool,
     /// The agent that asked for the spawn, as Relaycast recorded it: its
     /// name and immutable id (`spawn::report_back`). A name alone is not
-    /// enough, as another agent can take it later.
+    /// enough, as another agent can take it later. When Cloud invokes the
+    /// spawn for a desktop identity (a person's chat) through a launcher,
+    /// this is that desktop identity, and `launcher` is the invoker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester: Option<SpawnRequester>,
+    /// The participant that invoked the spawn on the requester's behalf
+    /// (Relaycast's `caller_id`/`caller_name`), kept only when it is not the
+    /// requester: Agent Relay Cloud invokes through a per-user launcher.
+    /// Its direct messages count as the requester's. Absent on records from
+    /// before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<SpawnRequester>,
     /// The working folder the agent runs in, as the spawn resolved it (the
     /// request's, or the machine default): what every answer to the spawn
     /// reports as `worker_cwd`. Absent on records from before it was kept.
@@ -64,6 +103,54 @@ pub struct SpawnOrigin {
         skip_serializing_if = "Option::is_none"
     )]
     pub task_unconfirmed: Option<String>,
+    /// Registered at relaygate with its launch's one-time credential (a
+    /// gate-only install): it acts there only with the `rg_` token that
+    /// answered, which is kept in memory alone (`Store::launch_gates`).
+    /// After a restart that token is gone and the credential is spent, so
+    /// the agent acts with no other token and needs a relaunch. Holds no
+    /// secret.
+    #[serde(
+        rename = "gateLaunch",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub gate_launch: bool,
+    /// The agent or orchestrator that spawned this one, for the task tree
+    /// (`spawn::orchestrator`): the spawn's `owner` input when Relaycast's
+    /// recorded requester or launcher is that agent, else the requester.
+    /// Provenance only: it never grants owner input, approvals or release
+    /// (`owner` and `requester` keep those). Absent on records from before
+    /// it was kept, and on spawns with neither an owner nor a requester.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestrator: Option<SpawnOrchestrator>,
+    /// The Relay task this spawn works on (`relay_tasks.id`), as the spawn's
+    /// `task_id` input named it. Absent when none was given.
+    #[serde(rename = "taskID", default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// The login the agent runs under, by its folder's name
+    /// (`.claude-2`): the one the spawn named, or the one the host chose
+    /// (`spawn::account::AccountChooser`). Absent for the default login
+    /// when nobody chose it, and on records from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+}
+
+impl SpawnOrigin {
+    /// The immutable ids of the ones who asked for this spawn: its
+    /// requester and, when another invoked it for them, the launcher. Never
+    /// an empty id; never a name.
+    pub fn asker_ids(&self) -> impl Iterator<Item = &str> {
+        self.requester
+            .iter()
+            .chain(self.launcher.iter())
+            .map(|asker| asker.agent_id.as_str())
+            .filter(|id| !id.is_empty())
+    }
+
+    /// Whether `id` is the requester's or the launcher's immutable id.
+    pub fn asked_by(&self, id: &str) -> bool {
+        self.asker_ids().any(|asker| asker == id)
+    }
 }
 
 /// The agent that asked for a spawn.
@@ -90,6 +177,55 @@ pub struct SpawnOwner {
     pub authority_hash: String,
 }
 
+/// The agent (or orchestrator) that spawned another, as the spawn records
+/// it for the Managers task tree. Each field is optional so a caller can
+/// name itself by any of them; `verified` says the name and id are the ones
+/// Relaycast recorded for the invocation (`spawn::orchestrator::stamp`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnOrchestrator {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(rename = "agentID", default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// The caller's own structured reference to itself. With `verified`, it
+    /// is still only what the vouched agent said of itself.
+    #[serde(rename = "agentRef", default, skip_serializing_if = "Option::is_none")]
+    pub agent_ref: Option<AgentRef>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verified: bool,
+}
+
+/// An agent's structured reference, in the work-groups shape:
+/// `{ session: { source, sessionId }, registrationRef, relayAddress }`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionRef>,
+    #[serde(
+        rename = "registrationRef",
+        alias = "registration_ref",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub registration_ref: Option<String>,
+    #[serde(
+        rename = "relayAddress",
+        alias = "relay_address",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub relay_address: Option<String>,
+}
+
+/// A harness session: where it came from (`codex`, `claude-terminal`, …)
+/// and its id there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRef {
+    pub source: String,
+    #[serde(rename = "sessionId", alias = "session_id")]
+    pub session_id: String,
+}
+
 /// One harness's spawn settings as the person chose them; a missing value
 /// is the harness's default.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +242,48 @@ pub struct HarnessSpawnSettings {
 }
 
 impl Store {
+    /// Keeps a successfully resolved spawn folder as bounded local history.
+    /// Publication remains separately gated by the teammate-spawn setting.
+    pub(crate) fn remember_spawn_folder(&mut self, folder: &str) {
+        let Some(folder) = normalized_absolute(folder) else {
+            return;
+        };
+        self.spawn_recent_folders.retain(|kept| kept != &folder);
+        self.spawn_recent_folders.insert(0, folder);
+        self.spawn_recent_folders.truncate(RECENT_FOLDER_HISTORY);
+    }
+
+    /// Absolute working-folder candidates, newest first. Durable history is
+    /// authoritative; active origins only backfill stores written before the
+    /// history field existed. Filesystem validation happens off the async
+    /// heartbeat task before these are advertised.
+    pub(crate) fn spawn_folder_candidates(&self) -> Vec<String> {
+        let mut folders = Vec::new();
+        let legacy_active = self
+            .registrations
+            .iter()
+            .rev()
+            .filter_map(|registration| registration.spawn.as_ref())
+            .filter_map(|spawn| spawn.worker_cwd.as_deref());
+        for folder in self
+            .spawn_recent_folders
+            .iter()
+            .map(String::as_str)
+            .chain(legacy_active)
+        {
+            let Some(folder) = normalized_absolute(folder) else {
+                continue;
+            };
+            if !folders.contains(&folder) {
+                folders.push(folder);
+                if folders.len() == RECENT_FOLDER_HISTORY {
+                    break;
+                }
+            }
+        }
+        folders
+    }
+
     pub fn accepts_spawns(&self) -> bool {
         self.accept_spawns != Some(false)
     }
@@ -147,9 +325,84 @@ impl Store {
     }
 }
 
+fn normalized_absolute(folder: &str) -> Option<String> {
+    let path = Path::new(folder);
+    if !path.is_absolute() {
+        return None;
+    }
+    let normalized: PathBuf = path.components().collect();
+    normalized.to_str().map(str::to_owned)
+}
+
+/// Both current writers may add or reorder history. Prefer our ordering,
+/// retain their additions, then backfill the common base so an older writer
+/// that omits this field cannot erase it.
+pub(super) fn merge_recent_folders(base: &Store, ours: &Store, theirs: &Store) -> Vec<String> {
+    let mut merged = Vec::new();
+    let mut add = |folders: &[String]| {
+        for folder in folders {
+            if let Some(folder) = normalized_absolute(folder) {
+                if !merged.contains(&folder) {
+                    merged.push(folder);
+                }
+            }
+        }
+    };
+    if ours.spawn_recent_folders != base.spawn_recent_folders {
+        add(&ours.spawn_recent_folders);
+    }
+    if theirs.spawn_recent_folders != base.spawn_recent_folders {
+        add(&theirs.spawn_recent_folders);
+    }
+    add(&base.spawn_recent_folders);
+    merged.truncate(RECENT_FOLDER_HISTORY);
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_absolute_folders_are_normalized_and_kept() {
+        let mut store = Store::default();
+        store.remember_spawn_folder(r"C:\Users\person\code\relay\");
+        assert_eq!(
+            store.spawn_folder_candidates(),
+            [r"C:\Users\person\code\relay"]
+        );
+    }
+
+    #[test]
+    fn a_spawn_keeps_its_launcher_and_records_without_one_still_load() {
+        let who = |name: &str, id: &str| SpawnRequester {
+            name: name.into(),
+            agent_id: id.into(),
+        };
+        let earlier = serde_json::json!({
+            "nodeID": "node", "nodeName": "desk", "invocationID": "inv", "harness": "codex",
+            "requester": {"name": "grokbot", "agentID": "agent_grokbot"}
+        });
+        let mut origin: SpawnOrigin = serde_json::from_value(earlier.clone()).unwrap();
+        assert_eq!(origin.launcher, None);
+        assert_eq!(origin.asker_ids().collect::<Vec<_>>(), ["agent_grokbot"]);
+        // Written back unchanged: no launcher key appears.
+        assert_eq!(serde_json::to_value(&origin).unwrap(), earlier);
+
+        origin.requester = Some(who("person-chat", "agent_chat"));
+        origin.launcher = Some(who("launcher", "agent_launch"));
+        let encoded = serde_json::to_value(&origin).unwrap();
+        assert_eq!(
+            encoded["launcher"],
+            serde_json::json!({"name": "launcher", "agentID": "agent_launch"})
+        );
+        let decoded: SpawnOrigin = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, origin);
+        assert!(decoded.asked_by("agent_chat") && decoded.asked_by("agent_launch"));
+        assert!(!decoded.asked_by("launcher") && !decoded.asked_by("person-chat"));
+        assert!(!decoded.asked_by(""));
+    }
 
     #[test]
     fn codex_and_claude_keep_their_own_fields_and_others_the_map() {

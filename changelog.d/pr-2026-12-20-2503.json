@@ -1,0 +1,10 @@
+{
+  "number": 2503,
+  "title": "docs: let reviewed PRs merge without hold labels",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-20T17:12:47Z",
+  "mergeCommit": "6e50dd228858ce976dfa2641aace70ea43b42ac9",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

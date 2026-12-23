@@ -6,11 +6,18 @@ use std::os::unix::fs::PermissionsExt;
 
 fn request() -> SpawnRequest {
     SpawnRequest {
+        model_options: Default::default(),
+        owner: None,
+        task_id: None,
         invocation_id: "inv/original".into(),
         name: "worker".into(),
         harness: codex::ID,
         task: "private task must not be stored".into(),
         directory: Some("/private/task/directory".into()),
+        fork_from: None,
+        approval_profile: None,
+        launch_credential: None,
+        account: None,
     }
 }
 

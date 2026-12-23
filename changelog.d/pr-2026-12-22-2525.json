@@ -1,0 +1,10 @@
+{
+  "number": 2525,
+  "title": "feat(relay-node): inject MCP-made Relay Connect rooms by adopting the chat's seat from the site's notice",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-22T13:51:51Z",
+  "mergeCommit": "f57fb89a44196c751da25ee5f3eeb41f3729f605",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

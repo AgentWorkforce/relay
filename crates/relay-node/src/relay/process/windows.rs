@@ -1,7 +1,7 @@
 //! The process table on Windows.
 //!
 //! - **pid, parent, start**: the kernel (`K32EnumProcesses`,
-//!   `GetProcessTimes`) and sysinfo's parent pid. Windows never reparents:
+//!   `NtQueryInformationProcess` and `GetProcessTimes`). Windows never reparents:
 //!   a parent that exited leaves its pid free for reuse, so a "parent" that
 //!   started after its child is a stranger and is reported as no parent
 //!   (0), which ends every ancestry walk there.
@@ -10,8 +10,9 @@
 //!   process whose token cannot be read reports `u32::MAX`, which matches
 //!   no one.
 //! - **executable**: `QueryFullProcessImageNameW`, the kernel's image path.
-//! - **arguments, environment, folder**: sysinfo, which reads them from the
-//!   process's PEB (this user's processes only).
+//! - **arguments**: the kernel's command line, split with
+//!   `CommandLineToArgvW`. **Environment and folder** still use sysinfo,
+//!   which reads them from the process's PEB.
 //! - **open files**: the system handle table, each of the process's handles
 //!   duplicated into this one; only disk files are named (`GetFileType`
 //!   first, so a pipe, whose name query can block, is never asked), and
@@ -24,32 +25,33 @@
 use super::*;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStringExt;
-use std::sync::{mpsc, Mutex};
+use std::sync::mpsc;
 use std::time::Duration;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use windows_sys::Wdk::System::Threading::{
+    NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
+};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, FILETIME, HANDLE,
+    CloseHandle, DuplicateHandle, LocalFree, DUPLICATE_SAME_ACCESS, FILETIME, HANDLE,
+    UNICODE_STRING, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
-    MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_LISTEN, TCP_TABLE_OWNER_PID_LISTENER,
+    MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileTime, GetFileType, GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, FILE_TYPE_DISK,
-    VOLUME_NAME_DOS,
+    SYNCHRONIZE, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::ProcessStatus::K32EnumProcesses;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess,
-    QueryFullProcessImageNameW, PROCESS_DUP_HANDLE, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+    WaitForSingleObject, PROCESS_DUP_HANDLE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
 /// How long one walk of a process's open handles may take.
 const OPEN_FILES_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// `GetExitCodeProcess`'s answer for a process that has not exited.
-const STILL_ACTIVE: u32 = windows_sys::Win32::Foundation::STILL_ACTIVE as u32;
 
 /// `OpenProcess`'s error for a pid no process has.
 const ERROR_INVALID_PARAMETER: i32 = windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER as i32;
@@ -58,11 +60,20 @@ const ERROR_INVALID_PARAMETER: i32 = windows_sys::Win32::Foundation::ERROR_INVAL
 /// Unix epoch.
 const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
 
-/// The sysinfo table, kept between reads so each read refreshes only the
-/// process it asks about.
-#[derive(Default)]
-pub struct Cache {
-    system: Mutex<Option<System>>,
+/// Where Antigravity's Windows installer puts it: the one-click per-user
+/// install folder its NSIS script names, `%LOCALAPPDATA%\Programs\antigravity`,
+/// or the same name under Program Files for a machine-wide install.
+fn antigravity_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        roots.push(PathBuf::from(local).join("Programs").join("antigravity"));
+    }
+    for variable in ["ProgramW6432", "ProgramFiles"] {
+        if let Some(programs) = std::env::var_os(variable).filter(|v| !v.is_empty()) {
+            roots.push(PathBuf::from(programs).join("antigravity"));
+        }
+    }
+    roots
 }
 
 /// A handle this module opened, closed on drop.
@@ -97,6 +108,10 @@ fn empty_filetime() -> FILETIME {
 /// When `pid` was created, in microseconds since the Unix epoch.
 fn creation_micros(pid: u32) -> Option<u64> {
     let process = Owned::process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    creation_micros_on(&process)
+}
+
+fn creation_micros_on(process: &Owned) -> Option<u64> {
     let (mut created, mut exited, mut kernel, mut user) = (
         empty_filetime(),
         empty_filetime(),
@@ -114,6 +129,111 @@ fn creation_micros(pid: u32) -> Option<u64> {
         .map(|ticks| ticks / 10)
 }
 
+/// Layout returned by `NtQueryInformationProcess(ProcessBasicInformation)`.
+#[repr(C)]
+struct BasicInformation {
+    exit_status: i32,
+    peb: *mut std::ffi::c_void,
+    affinity_mask: usize,
+    base_priority: i32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+}
+
+fn parent_pid(process: &Owned) -> Option<u32> {
+    // SAFETY: all fields are integers or a nullable pointer.
+    let mut info: BasicInformation = unsafe { std::mem::zeroed() };
+    // SAFETY: the caller owns the handle and the buffer has the required layout and size.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process.0,
+            ProcessBasicInformation,
+            (&mut info as *mut BasicInformation).cast(),
+            std::mem::size_of::<BasicInformation>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if status < 0 {
+        return None;
+    }
+    u32::try_from(info.inherited_from_unique_process_id).ok()
+}
+
+fn command_line_arguments(pid: u32) -> Option<Vec<String>> {
+    let process = Owned::process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let header = std::mem::size_of::<UNICODE_STRING>();
+    let mut needed = 0u32;
+    // SAFETY: a null buffer asks the kernel to report the required size.
+    unsafe {
+        NtQueryInformationProcess(
+            process.0,
+            ProcessCommandLineInformation,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        )
+    };
+    let needed = usize::try_from(needed).ok()?;
+    if needed < header {
+        return None;
+    }
+    // The storage must be aligned for the UNICODE_STRING header.
+    let mut buffer = vec![0u64; needed.div_ceil(std::mem::size_of::<u64>())];
+    // SAFETY: `buffer` holds at least `needed` writable bytes.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process.0,
+            ProcessCommandLineInformation,
+            buffer.as_mut_ptr().cast(),
+            u32::try_from(needed).ok()?,
+            std::ptr::null_mut(),
+        )
+    };
+    if status < 0 {
+        return None;
+    }
+    // SAFETY: the successful kernel query wrote the header into an aligned buffer.
+    let info = unsafe { &*buffer.as_ptr().cast::<UNICODE_STRING>() };
+    let bytes = usize::from(info.Length);
+    if bytes == 0 {
+        return Some(Vec::new());
+    }
+    let offset = (info.Buffer as usize).checked_sub(buffer.as_ptr() as usize)?;
+    if offset < header || offset.checked_add(bytes)? > needed || offset % 2 != 0 || bytes % 2 != 0 {
+        return None;
+    }
+    // SAFETY: the bounds and alignment checks show that the UTF-16 units are in our buffer.
+    let text = unsafe {
+        std::slice::from_raw_parts(
+            buffer.as_ptr().cast::<u8>().add(offset).cast::<u16>(),
+            bytes / 2,
+        )
+    };
+    let terminated: Vec<u16> = text.iter().copied().chain([0]).collect();
+    let mut count = 0i32;
+    // SAFETY: the input is NUL-terminated and count is a valid out pointer.
+    let argv = unsafe { CommandLineToArgvW(terminated.as_ptr(), &mut count) };
+    if argv.is_null() {
+        return None;
+    }
+    // SAFETY: Shell32 returned count NUL-terminated strings in a single allocation.
+    let arguments = unsafe {
+        let strings = std::slice::from_raw_parts(argv, usize::try_from(count).unwrap_or(0));
+        let arguments = strings
+            .iter()
+            .map(|&argument| {
+                let length = (0..).take_while(|&at| *argument.add(at) != 0).count();
+                lossy(&OsString::from_wide(std::slice::from_raw_parts(
+                    argument, length,
+                )))
+            })
+            .collect();
+        LocalFree(argv.cast());
+        arguments
+    };
+    Some(arguments)
+}
+
 fn lossy<S: AsRef<OsStr> + ?Sized>(value: &S) -> String {
     value.as_ref().to_string_lossy().into_owned()
 }
@@ -129,6 +249,31 @@ fn without_verbatim_prefix(path: String) -> PathBuf {
             .map(str::to_string)
             .unwrap_or(path),
     )
+}
+
+/// `codex.exe` in any case: the CLI (npm's native binary, the standalone
+/// install) and the desktop app's bundled copy all have that name.
+fn is_codex_image_name(executable: &Path) -> bool {
+    executable
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.eq_ignore_ascii_case("codex.exe"))
+}
+
+/// Whether `path` is inside a packaged app's install folder,
+/// `<drive>:\Program Files\WindowsApps\<package>\…`, in any case.
+fn in_windows_apps(path: &Path) -> bool {
+    use std::path::Component;
+    let mut parts = path.components().filter_map(|part| match part {
+        Component::Normal(name) => name.to_str(),
+        _ => None,
+    });
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(program), Some(apps), Some(_package))
+            if program.eq_ignore_ascii_case("Program Files")
+                && apps.eq_ignore_ascii_case("WindowsApps")
+    ) && path.is_absolute()
 }
 
 /// The path a disk-file handle names now.
@@ -325,31 +470,30 @@ fn listener_table(family: u16) -> Option<Vec<u64>> {
 }
 
 impl SystemProcesses {
-    /// `read` of sysinfo's view of `pid`, its basic facts and `kind`
-    /// refreshed now (each read asks only for what it uses: the PEB reads
-    /// cost a handle and memory reads).
+    /// sysinfo lists every process even for one PID. Keep this for PEB reads
+    /// and inaccessible processes, without serializing callers behind discovery.
     fn with_info<T>(
-        &self,
         pid: i32,
         kind: ProcessRefreshKind,
         read: impl FnOnce(&sysinfo::Process) -> T,
     ) -> Option<T> {
         let pid = Pid::from_u32(u32::try_from(pid).ok().filter(|pid| *pid > 0)?);
-        let mut system = self
-            .windows
-            .system
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let system = system.get_or_insert_with(System::new);
+        let mut system = System::new();
         system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, kind);
         system.process(pid).map(read)
     }
 
+    /// Whether the kernel's image path for `pid` is `executable`.
+    fn runs(&self, pid: i32, executable: &Path) -> bool {
+        self.executable(pid)
+            .is_some_and(|image| super::windows_signing::same_path(&image, executable))
+    }
+
     /// When `pid` started, in microseconds since the epoch: the kernel's
     /// creation time, else sysinfo's whole seconds.
-    fn start_micros(&self, pid: u32) -> Option<u64> {
+    fn start_micros(pid: u32) -> Option<u64> {
         creation_micros(pid).or_else(|| {
-            self.with_info(pid as i32, ProcessRefreshKind::nothing(), |process| {
+            Self::with_info(pid as i32, ProcessRefreshKind::nothing(), |process| {
                 process.start_time().saturating_mul(1_000_000)
             })
         })
@@ -359,17 +503,25 @@ impl SystemProcesses {
 impl ProcessTable for SystemProcesses {
     fn process(&self, pid: i32) -> Option<ProcessInfo> {
         let raw = u32::try_from(pid).ok().filter(|pid| *pid > 0)?;
-        let start = self.start_micros(raw)?;
-        let parent = self
-            .with_info(pid, ProcessRefreshKind::nothing(), |process| {
-                process.parent().map(|parent| parent.as_u32())
-            })?
-            .unwrap_or(0);
+        // Keep the handle while reading the owner, so the child PID cannot
+        // be recycled between the kernel's ancestry and token queries.
+        let process = Owned::process(raw, PROCESS_QUERY_LIMITED_INFORMATION);
+        let (start, parent) = process
+            .as_ref()
+            .and_then(|process| Some((creation_micros_on(process)?, parent_pid(process)?)))
+            .or_else(|| {
+                Self::with_info(pid, ProcessRefreshKind::nothing(), |process| {
+                    (
+                        process.start_time().saturating_mul(1_000_000),
+                        process.parent().map_or(0, |parent| parent.as_u32()),
+                    )
+                })
+            })?;
         // A parent pid reused by a process that started later is not the
         // parent; neither is one whose start cannot be read.
         let parent = match parent {
             0 => 0,
-            parent => match self.start_micros(parent) {
+            parent => match Self::start_micros(parent) {
                 Some(born) if born <= start && parent != raw => parent as i32,
                 _ => 0,
             },
@@ -400,13 +552,11 @@ impl ProcessTable for SystemProcesses {
         let Some(raw) = u32::try_from(pid).ok().filter(|pid| *pid > 0) else {
             return false;
         };
-        let Some(process) = Owned::process(raw, PROCESS_QUERY_LIMITED_INFORMATION) else {
+        let Some(process) = Owned::process(raw, SYNCHRONIZE) else {
             return false;
         };
-        let mut code = 0u32;
-        // SAFETY: a live process handle and a valid out pointer.
-        let read = unsafe { GetExitCodeProcess(process.0, &mut code) };
-        read != 0 && code != STILL_ACTIVE
+        // SAFETY: the handle grants SYNCHRONIZE. A zero timeout never blocks.
+        unsafe { WaitForSingleObject(process.0, 0) == WAIT_OBJECT_0 }
     }
 
     fn all_pids(&self) -> Vec<i32> {
@@ -457,19 +607,120 @@ impl ProcessTable for SystemProcesses {
     /// a regular file. Unlike Linux, ownership and modes are not checked:
     /// Windows has no mode bits, and a binary inside this person's profile
     /// or Program Files is writable only by them or an administrator.
+    ///
+    /// A Microsoft Store (MSIX) install runs from
+    /// `Program Files\WindowsApps`, whose folders a person may be refused a
+    /// look into; a running image there that cannot be read is still the
+    /// installed package's (only the system writes that folder).
     fn is_trusted_codex(&self, executable: &Path) -> bool {
-        executable
+        is_codex_image_name(executable)
+            && match std::fs::metadata(executable) {
+                Ok(metadata) => metadata.is_file(),
+                Err(error) => {
+                    error.kind() == std::io::ErrorKind::PermissionDenied
+                        && in_windows_apps(executable)
+                }
+            }
+    }
+
+    /// VS Code (`Code.exe`, signed by Microsoft) or the Copilot SDK runtime
+    /// it bundles (signed by GitHub), still the image `pid` runs. See
+    /// `windows_signing` for what this does and does not prove on Windows.
+    fn is_trusted_vscode(&self, pid: i32, executable: &Path) -> bool {
+        self.runs(pid, executable) && self.windows_signatures.trusted_vscode(executable)
+    }
+
+    /// A VS Code install folder: the one holding its signed `Code.exe`.
+    fn is_trusted_vscode_bundle(&self, bundle: &Path) -> bool {
+        self.windows_signatures
+            .trusted_vscode(&bundle.join("Code.exe"))
+    }
+
+    /// The GitHub-signed running image, used only with the exact desktop
+    /// host or versioned CLI path checked by `copilot::desktop`.
+    fn is_trusted_copilot(&self, pid: i32, executable: &Path) -> bool {
+        self.runs(pid, executable) && self.windows_signatures.trusted_copilot(executable)
+    }
+
+    fn is_trusted_copilot_bundle(&self, bundle: &Path) -> bool {
+        crate::relay::paths::home().is_ok_and(|home| {
+            crate::relay::antigravity::proof::windows_key(bundle)
+                == crate::relay::antigravity::proof::windows_key(
+                    &home.join("AppData/Local/Programs/GitHub Copilot"),
+                )
+        }) && self
+            .windows_signatures
+            .trusted_copilot(&bundle.join("github.exe"))
+    }
+
+    /// A copy of this program: unsigned on Windows, so the same file or the
+    /// same bytes as the running core's own executable.
+    fn is_trusted_relay_helper(&self, pid: i32, executable: &Path) -> bool {
+        self.runs(pid, executable) && self.windows_signatures.trusted_helper(executable)
+    }
+
+    fn is_trusted_hook_shell(&self, pid: i32, executable: &Path) -> bool {
+        self.runs(pid, executable) && self.windows_signatures.trusted_shell(executable)
+    }
+
+    /// Antigravity's own `Antigravity.exe` or `language_server.exe`: the
+    /// running image of `pid`, inside Antigravity's install folder, and
+    /// Authenticode-signed by Google LLC.
+    fn is_trusted_antigravity(&self, pid: i32, executable: &Path) -> bool {
+        let named = executable
             .file_name()
             .and_then(OsStr::to_str)
-            .is_some_and(|name| name.eq_ignore_ascii_case("codex.exe"))
-            && std::fs::metadata(executable).is_ok_and(|metadata| metadata.is_file())
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("Antigravity.exe")
+                    || name.eq_ignore_ascii_case("language_server.exe")
+            });
+        named
+            && crate::relay::antigravity::proof::windows_in_install(
+                executable,
+                &antigravity_roots(),
+            )
+            && self.executable(pid).is_some_and(|running| {
+                crate::relay::antigravity::proof::windows_key(&running)
+                    == crate::relay::antigravity::proof::windows_key(executable)
+            })
+            && self.windows_signatures.trusted_antigravity(executable)
+    }
+
+    /// Google's `agy.exe` CLI: the running image of `pid`, at
+    /// `%LOCALAPPDATA%\agy\bin\agy.exe` where Google's installer
+    /// (`install.ps1`) puts it, and Authenticode-signed by Google LLC. The
+    /// signature does not name the program, so the location is what tells
+    /// the CLI from another Google-signed program renamed `agy.exe`. An
+    /// install moved elsewhere with `--dir` is not recognized.
+    fn is_trusted_antigravity_cli(&self, pid: i32, executable: &Path) -> bool {
+        crate::relay::antigravity::proof::cli_named(
+            crate::relay::antigravity::proof::Platform::Windows,
+            executable,
+        ) && std::env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .is_some_and(|local| {
+                crate::relay::antigravity::proof::windows_agy_install(executable, Path::new(&local))
+            })
+            && self.executable(pid).is_some_and(|running| {
+                crate::relay::antigravity::proof::windows_key(&running)
+                    == crate::relay::antigravity::proof::windows_key(executable)
+            })
+            && self.windows_signatures.trusted_antigravity(executable)
+    }
+
+    fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
+        let key = crate::relay::antigravity::proof::windows_key(bundle);
+        antigravity_roots()
+            .iter()
+            .any(|root| crate::relay::antigravity::proof::windows_key(root) == key)
+            && std::fs::symlink_metadata(bundle).is_ok_and(|m| m.is_dir())
     }
 
     fn command_line(&self, pid: i32) -> CommandLine {
         let kind = ProcessRefreshKind::nothing()
             .with_cmd(UpdateKind::Always)
             .with_environ(UpdateKind::Always);
-        self.with_info(pid, kind, |process| CommandLine {
+        Self::with_info(pid, kind, |process| CommandLine {
             arguments: process.cmd().iter().map(|arg| lossy(arg)).collect(),
             environment: (!process.environ().is_empty())
                 .then(|| process.environ().iter().map(|entry| lossy(entry)).collect()),
@@ -478,8 +729,15 @@ impl ProcessTable for SystemProcesses {
     }
 
     fn arguments(&self, pid: i32) -> Vec<String> {
+        if let Some(arguments) = u32::try_from(pid)
+            .ok()
+            .filter(|pid| *pid > 0)
+            .and_then(command_line_arguments)
+        {
+            return arguments;
+        }
         let kind = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
-        self.with_info(pid, kind, |process| {
+        Self::with_info(pid, kind, |process| {
             process.cmd().iter().map(|arg| lossy(arg)).collect()
         })
         .unwrap_or_default()
@@ -510,14 +768,17 @@ impl ProcessTable for SystemProcesses {
 
     fn cwd(&self, pid: i32) -> Option<PathBuf> {
         let kind = ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always);
-        self.with_info(pid, kind, |process| process.cwd().map(Path::to_path_buf))
-            .flatten()
+        Self::with_info(pid, kind, |process| process.cwd().map(Path::to_path_buf)).flatten()
     }
 
     fn owns_tcp_listener(&self, pid: i32, host: &str, port: u16) -> bool {
         let Ok(pid) = u32::try_from(pid) else {
             return false;
         };
+        // GetExtendedTcpTable is queried with OWNER_PID_LISTENER, so every
+        // returned row is a listener. Do not re-filter dwState: Windows 11
+        // can return zero or unrelated states even in this listener-only
+        // table. Ownership and the exact loopback endpoint still must match.
         // The table keeps ports in network byte order in the low 16 bits.
         let port_of = |raw: u32| u16::from_be((raw & 0xffff) as u16);
         match host {
@@ -540,7 +801,6 @@ impl ProcessTable for SystemProcesses {
                 };
                 rows.iter().any(|row| {
                     row.dwOwningPid == pid
-                        && row.dwState == MIB_TCP_STATE_LISTEN as u32
                         && row.dwLocalAddr == loopback
                         && port_of(row.dwLocalPort) == port
                 })
@@ -564,7 +824,6 @@ impl ProcessTable for SystemProcesses {
                 };
                 rows.iter().any(|row| {
                     row.dwOwningPid == pid
-                        && row.dwState == MIB_TCP_STATE_LISTEN as u32
                         && row.ucLocalAddr == loopback
                         && port_of(row.dwLocalPort) == port
                 })
@@ -597,6 +856,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_exited_shell_remains_a_link_in_the_ancestry() {
+        // Child retains a handle after waiting. MSYS2 can likewise leave an
+        // exited shell in the process chain between Claude and its hook.
+        let mut shell = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "exit", "259"])
+            .spawn()
+            .unwrap();
+        let pid = shell.id() as i32;
+        // 259 is also the code Windows reports for an active process.
+        assert_eq!(shell.wait().unwrap().code(), Some(259));
+
+        let table = SystemProcesses::default();
+        assert!(table.zombie(pid));
+        let process = table.process(pid).expect("kernel still holds the shell");
+        assert_eq!(process.parent, std::process::id() as i32);
+        assert_eq!(process.uid, crate::relay::peer::current_uid());
+    }
+
+    #[test]
+    fn loopback_listener_ownership_uses_the_listener_only_table() {
+        use std::net::{TcpListener, TcpStream};
+        let table = SystemProcesses::default();
+        let pid = std::process::id() as i32;
+        for host in ["127.0.0.1", "::1"] {
+            let listener = TcpListener::bind((host, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            assert!(table.owns_tcp_listener(pid, host, port), "{host}:{port}");
+            assert!(!table.owns_tcp_listener(0, host, port));
+            let client = TcpStream::connect((host, port)).unwrap();
+            let (accepted, _) = listener.accept().unwrap();
+            let client_port = client.local_addr().unwrap().port();
+            assert!(!table.owns_tcp_listener(pid, host, client_port));
+            drop(listener);
+            assert!(!table.owns_tcp_listener(pid, host, port));
+            drop((client, accepted));
+        }
+    }
+
+    #[test]
+    fn native_arguments_match_the_existing_windows_parser() {
+        let pid = std::process::id() as i32;
+        let expected = SystemProcesses::with_info(
+            pid,
+            ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+            |process| process.cmd().iter().map(lossy).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let arguments = command_line_arguments(pid as u32).unwrap();
+        assert!(!arguments.is_empty());
+        assert_eq!(arguments, expected);
+    }
+
+    #[test]
     fn verbatim_paths_lose_their_prefix() {
         assert_eq!(
             without_verbatim_prefix(r"\\?\C:\Users\a\.codex\x.lock".into()),
@@ -610,6 +922,164 @@ mod tests {
             without_verbatim_prefix(r"C:\plain".into()),
             PathBuf::from(r"C:\plain")
         );
+    }
+
+    #[test]
+    fn windows_codex_images_are_named_codex_exe_in_any_case() {
+        assert!(is_codex_image_name(Path::new(r"C:\a\codex.exe")));
+        assert!(is_codex_image_name(Path::new(r"C:\a\Codex.EXE")));
+        assert!(!is_codex_image_name(Path::new(r"C:\a\codex.cmd")));
+        assert!(!is_codex_image_name(Path::new(r"C:\a\codex")));
+        assert!(!is_codex_image_name(Path::new(r"C:\a\not-codex.exe")));
+    }
+
+    #[test]
+    fn windows_store_install_folders_are_recognized() {
+        for path in [
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_1.0.0.0_x64__abc\app\resources\codex.exe",
+            r"D:\program files\windowsapps\OpenAI.Codex_1\codex.exe",
+        ] {
+            assert!(in_windows_apps(Path::new(path)), "{path}");
+        }
+        for path in [
+            r"C:\Program Files\OpenAI\codex.exe",
+            r"C:\Users\a\AppData\Local\Program Files\WindowsApps\x\codex.exe",
+            r"Program Files\WindowsApps\x\codex.exe",
+            r"C:\Program Files\WindowsApps",
+        ] {
+            assert!(!in_windows_apps(Path::new(path)), "{path}");
+        }
+        // A missing file outside the store folder is never trusted.
+        let table = SystemProcesses::default();
+        assert!(!table.is_trusted_codex(Path::new(r"C:\nowhere\codex.exe")));
+    }
+
+    const FAKE_CODEX_LOCK: &str = "RELAY_TEST_FAKE_CODEX_LOCK";
+    const FAKE_CODEX_THREAD: &str = "01A0E91E-DA81-7632-8367-789D27AF58BD";
+
+    /// relay#2239: a real process image named `codex.exe` (this test binary,
+    /// copied under a mixed-case folder with a space) holding a Codex writer
+    /// lock is found by the handle scan, trusted, owned by this person, and
+    /// its thread reported open and live.
+    #[test]
+    fn windows_a_codex_exe_holding_a_writer_lock_is_seen() {
+        if let Some(lock) = std::env::var_os(FAKE_CODEX_LOCK) {
+            // Release the handle before the process exits, as a retained
+            // app-server does when its last subscriber unloads the thread.
+            let lock = PathBuf::from(lock);
+            let mut held = Some(
+                std::fs::File::options()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(&lock)
+                    .unwrap(),
+            );
+            let folder = lock.parent().unwrap();
+            let _witness = std::fs::File::create(folder.join("held-witness")).unwrap();
+            std::fs::write(folder.join("ready"), b"").unwrap();
+            let stop = folder.join("stop");
+            let deadline = std::time::Instant::now() + Duration::from_secs(120);
+            while !stop.exists() && std::time::Instant::now() < deadline {
+                if held.is_some() && folder.join("release").exists() {
+                    drop(held.take());
+                    std::fs::write(folder.join("released"), b"").unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            return;
+        }
+        let scratch = tempfile::tempdir().unwrap();
+        let bin = scratch.path().join(r"Fake Codex\Bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let image = bin.join("CODEX.EXE");
+        std::fs::copy(std::env::current_exe().unwrap(), &image).unwrap();
+        let locks = scratch.path().join(r".codex\Thread-Writer-Locks");
+        std::fs::create_dir_all(&locks).unwrap();
+        let lock = locks.join(format!("{FAKE_CODEX_THREAD}.Lock"));
+        let mut child = std::process::Command::new(&image)
+            .args([
+                "--exact",
+                "relay::process::windows::tests::windows_a_codex_exe_holding_a_writer_lock_is_seen",
+                "--test-threads=1",
+            ])
+            .env(FAKE_CODEX_LOCK, &lock)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !locks.join("ready").exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fake codex never started"
+            );
+            assert!(child.try_wait().unwrap().is_none(), "fake codex exited");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid = child.id() as i32;
+        let table = SystemProcesses::default();
+        let uid = crate::relay::peer::current_uid();
+        let thread = FAKE_CODEX_THREAD.to_lowercase();
+        // The kernel reports final long paths; a temp folder can be handed
+        // out in its 8.3 short form (`RUNNER~1`), so compare final paths.
+        let fin = |path: &Path| {
+            without_verbatim_prefix(lossy(std::fs::canonicalize(path).unwrap().as_os_str()))
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let executable = table.executable(pid).expect("image path");
+            assert!(
+                !executable.to_string_lossy().starts_with(r"\\?\"),
+                "{executable:?}"
+            );
+            assert!(fin(&executable)
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&fin(&image).to_string_lossy()));
+            assert!(table.is_trusted_codex(&executable));
+            assert_eq!(table.process(pid).map(|info| info.uid), Some(uid));
+            let open = table.open_files(pid);
+            let expected = fin(&lock);
+            assert!(
+                open.iter().any(|path| path
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&expected.to_string_lossy())),
+                "{open:?} has no {expected:?}"
+            );
+            assert_eq!(
+                crate::relay::process::codex_locked_threads(&table, pid),
+                std::collections::BTreeSet::from([thread.clone()])
+            );
+            assert!(crate::relay::codex::processes::open_threads(&table, uid).contains(&thread));
+            assert!(crate::relay::codex::processes::thread_is_live(
+                &table, uid, &thread
+            ));
+            std::fs::write(locks.join("release"), b"").unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while !locks.join("released").exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "writer did not unload"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(table.process(pid).is_some(), "the host stays alive");
+            assert!(lock.exists(), "the on-disk lock can remain after unload");
+            let files = table.open_files(pid);
+            assert!(
+                files
+                    .iter()
+                    .any(|file| file.file_name().is_some_and(|name| name == "held-witness")),
+                "the handle scan still sees the child's other held file"
+            );
+            assert!(files
+                .iter()
+                .all(|file| crate::relay::process::codex_thread_of_lock(file).is_none()));
+        }));
+        std::fs::write(locks.join("stop"), b"").unwrap();
+        let _ = child.wait();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     #[test]

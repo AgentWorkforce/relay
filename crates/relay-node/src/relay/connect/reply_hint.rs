@@ -1,7 +1,7 @@
 //! The reply line a Relay Connect message carries, so the guest answers in
 //! its room over this core's session socket.
 
-use crate::relay::outbound::{probe_client, query_encode, shell_quote};
+use crate::relay::outbound::{curl_hint, probe_client, query_encode};
 use crate::relay::store::SessionKind;
 use std::path::Path;
 
@@ -13,8 +13,12 @@ pub(super) fn connect_reply_hint(
     kind: SessionKind,
     needs_probe: bool,
 ) -> Option<String> {
-    connect_reply_line(socket, sender, kind, needs_probe)
-        .map(|line| format!("{line}\n{}", crate::relay::hosted_mcp::ROUTE_LINE))
+    connect_reply_line(socket, sender, kind, needs_probe).map(|line| {
+        crate::relay::hosted_mcp::with_socket_shell_guidance(
+            format!("{line}\n{}", crate::relay::hosted_mcp::ROUTE_LINE),
+            kind,
+        )
+    })
 }
 
 pub(super) fn connect_reply_line(
@@ -26,12 +30,15 @@ pub(super) fn connect_reply_line(
     let socket = socket.to_str()?;
     let request_path = format!("/connect/send?to={}", query_encode(sender));
     // macOS hides the environment of /usr/bin/curl from KERN_PROCARGS2.
-    // Use the probe executable so an app-server command keeps its thread ID.
+    // Use the probe executable so an app-server command keeps its thread ID,
+    // and a Cursor editor tool its `CURSOR_CONVERSATION_ID`.
     // On Windows the socket is a named pipe curl cannot reach, so every
     // session gets the probe client.
     // Claude Code's permission rules from Agent Relay allow the probe's
     // client (`outbound::prefers_probe_client`); curl only when it is unknown.
-    let required = cfg!(windows) || (kind == SessionKind::Codex && probe_client(needs_probe));
+    let required = cfg!(windows)
+        || (matches!(kind, SessionKind::Codex | SessionKind::CursorCli)
+            && probe_client(needs_probe));
     if required || crate::relay::outbound::prefers_probe_client(kind) {
         let reply = crate::relay::session_cli::SessionCommand::ConnectSend {
             to: Some(sender.to_string()),
@@ -55,12 +62,5 @@ pub(super) fn connect_reply_line(
         "--data-binary",
         "@-",
     ];
-    Some(format!(
-        "[reply: {}]",
-        parts
-            .iter()
-            .map(|part| shell_quote(part))
-            .collect::<Vec<_>>()
-            .join(" ")
-    ))
+    Some(format!("[reply: {}]", curl_hint(&parts, kind)))
 }

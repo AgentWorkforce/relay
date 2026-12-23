@@ -304,7 +304,10 @@ async fn mobile_owner_roundtrip_preserves_authority_and_idle_poll_is_local() {
     core.refresh_mobile_claude_plugin();
     assert!(!core.mobile_handoff_enabled(&registration));
     let native = core.owner_native_turn(&registration, &delivery).await;
-    assert!(!native, "temporary missing proof cannot authorize input");
+    assert!(
+        native,
+        "temporary missing runtime proof must not turn a verified owner into a peer"
+    );
     for _ in 0..2 {
         assert!(matches!(core.previous_mobile_delivery(&registration, &delivery, native).await,
             Some(InjectOutcome::Waiting(_))),
@@ -330,7 +333,7 @@ async fn mobile_owner_roundtrip_preserves_authority_and_idle_poll_is_local() {
     assert!(core.owner_native_turn(&registration, &delivery).await);
     assert!(
         matches!(
-            core.previous_mobile_delivery(&registration, &delivery, native)
+            core.previous_mobile_delivery(&registration, &delivery, false)
                 .await,
             Some(InjectOutcome::Waiting(_))
         ),
@@ -358,7 +361,10 @@ async fn mobile_owner_roundtrip_preserves_authority_and_idle_poll_is_local() {
         core.refresh_mobile_claude_plugin();
         assert!(!core.mobile_handoff_enabled(&registration));
         let native = core.owner_native_turn(&registration, &delivery).await;
-        assert!(!native);
+        assert!(
+            native,
+            "uncertain plugin settings do not change sender classification"
+        );
         assert!(
             matches!(
                 core.previous_mobile_delivery(&registration, &delivery, native)
@@ -421,10 +427,12 @@ async fn mobile_owner_roundtrip_preserves_authority_and_idle_poll_is_local() {
     let alias = server.seed_agent("renamed-claude", "agent", json!({}));
     let mut renamed = registration.clone();
     renamed.alias = Some(crate::relay::store::AgentAlias {
+        owner_input_generation: None,
         name: alias.name.clone(),
         agent_id: alias.id.clone(),
         token: Secret::new(alias.token.clone()),
         registered_at: "2026-10-24T00:00:00Z".into(),
+        gate: None,
     });
     core.store
         .update(|store| store.update(renamed.clone()))
@@ -541,6 +549,7 @@ async fn mobile_owner_roundtrip_preserves_authority_and_idle_poll_is_local() {
     );
     let mut stale_owner = delivery.clone();
     stale_owner.id = "queued-before-owner-mismatch".into();
+    stale_owner.message_id = "message-before-owner-mismatch".into();
     assert!(matches!(
         core.deliver_mobile_owner(&registration, &stale_owner, "Original owner request")
             .await,
@@ -560,6 +569,7 @@ async fn mobile_owner_roundtrip_preserves_authority_and_idle_poll_is_local() {
 
     let mut alias_delivery = delivery.clone();
     alias_delivery.id = "new-alias-delivery".into();
+    alias_delivery.message_id = "new-alias-message".into();
     assert!(core.owner_native_turn(&alias_view, &alias_delivery).await);
     assert!(matches!(
         core.deliver_mobile_owner(&alias_view, &alias_delivery, "Continue through alias")
@@ -705,6 +715,7 @@ async fn mobile_owner_roundtrip_preserves_authority_and_idle_poll_is_local() {
     );
     let mut fresh_delivery = delivery.clone();
     fresh_delivery.id = "after-login-reshared".into();
+    fresh_delivery.message_id = "message-after-login-reshared".into();
     assert!(matches!(
         core.deliver_mobile_owner(&alias_view, &fresh_delivery, "A newly authorized turn")
             .await,
@@ -725,6 +736,7 @@ async fn mobile_owner_roundtrip_preserves_authority_and_idle_poll_is_local() {
         .starts_with("mobile-answer-"));
     let mut opt_out_delivery = delivery.clone();
     opt_out_delivery.id = "opt-out-while-suspended".into();
+    opt_out_delivery.message_id = "message-before-opt-out".into();
     assert!(matches!(
         core.deliver_mobile_owner(&alias_view, &opt_out_delivery, "Queued before opt-out")
             .await,
@@ -805,10 +817,12 @@ async fn renamed_disabled_registration_preserves_native_receipts_and_never_falls
     })
     .unwrap();
     registration.alias = Some(crate::relay::store::AgentAlias {
+        owner_input_generation: None,
         name: "renamed".into(),
         agent_id: "alias-agent".into(),
         token: Secret::new("at_alias"),
         registered_at: "2026-10-24T00:00:00Z".into(),
+        gate: None,
     });
     core.store
         .update(|store| {
@@ -1138,13 +1152,58 @@ async fn corrupt_or_unreadable_mobile_journal_never_blocks_unrelated_providers()
     }
 }
 
+/// Cloud signs for the recipient before native input and redeems as that same agent.
+struct ApprovalCloud {
+    sign_in: SignedIn,
+    attestation: String,
+    attest_request: Value,
+    redeem_request: Value,
+}
+
+impl CloudAccess for ApprovalCloud {
+    fn account(&self) -> Option<CloudAccount> {
+        self.sign_in.account()
+    }
+
+    fn agent_owner(&self) -> Option<AgentOwner> {
+        self.sign_in.agent_owner()
+    }
+
+    fn request(
+        &self,
+        method: &'static str,
+        path: String,
+        body: Option<Value>,
+    ) -> BoxFuture<'_, Result<Value, CloudError>> {
+        match (method, path.as_str()) {
+            ("POST", "/workspaces/workspace/messaging/delegation") => {
+                assert!(body.as_ref() == Some(&self.attest_request));
+                Box::pin(async {
+                    Ok(json!({"verdict":"delegate", "attestation":self.attestation}))
+                })
+            }
+            ("POST", "/workspaces/workspace/messaging/delegation/redeem") => {
+                assert!(body.as_ref() == Some(&self.redeem_request));
+                Box::pin(async { Ok(json!({"ok":true, "consumed":true})) })
+            }
+            _ => self.sign_in.request(method, path, body),
+        }
+    }
+}
+
 /// A teammate's direct message reaches a session with the plugin as a user
 /// turn under the owner's binding, keeps its attribution and reply hint, and
 /// goes back to the peer inbox when the setting is off or the message is not
 /// a direct one.
 #[tokio::test]
 async fn teammate_direct_messages_start_user_turns_unless_turned_off() {
+    use crate::relay::delegation::test_support::Signer;
     use crate::relay::delivery::session_text::InputSource;
+
+    const MESSAGE_ID: &str = "teammate-message";
+    const APPROVAL_ID: &str = "apv_nativeinput";
+    const APPROVAL_TARGET: &str = "AgentWorkforce/relay#123";
+    const KEY_ID: &str = "test-native-input";
     let server = fake_relaycast::FakeRelaycast::start(Default::default()).await;
     let owner = server.seed_agent("owner", "human", json!({}));
     let agent = server.seed_agent("claude-mobile", "agent", json!({}));
@@ -1153,6 +1212,286 @@ async fn teammate_direct_messages_start_user_turns_unless_turned_off() {
     let config = fixture_config(home.path());
     let registration: Registration = serde_json::from_value(json!({
         "name":agent.name, "agentID":agent.id, "target":{"kind":"claude-terminal", "id":"00000000-0000-4000-8000-000000000002"},
+        "title":"Claude", "baseURL":server.base_url, "workspaceKey":fake_relaycast::WORKSPACE_KEY,
+        "registeredAt":"2026-10-27T00:00:00Z"
+    })).unwrap();
+    let session = DiscoveredSession {
+        target: registration.target.clone(),
+        title: "Claude".into(),
+        directory: None,
+        updated_at_ms: None,
+        host: None,
+        live: true,
+        holder: None,
+    };
+    let signer = Signer::new();
+    let now = crate::relay::state::now_ms() / 1000;
+    let approval = json!({"class":"merge","target":APPROVAL_TARGET});
+    let claims = json!({
+        "typ":"relay-delegation+jws", "v":1, "ws":"workspace", "owner_id":"person",
+        "grant_id":"native-test-grant", "message_id":MESSAGE_ID, "recipient_agent_id":agent.id,
+        "delegate_agent_id":teammate.id, "approval_id":APPROVAL_ID, "tier":"D",
+        "standing":"code_owner", "actions":[approval], "single_use":true, "iat":now,
+        "exp":now + 300, "jti":"native-test-attestation"
+    });
+    let plugins = Plugins {
+        cloud: Arc::new(ApprovalCloud {
+            sign_in: SignedIn {
+                base: server.base_url.clone(),
+                owner: owner.id.clone(),
+            },
+            attestation: signer.sign(KEY_ID, &claims),
+            attest_request: json!({
+                "recipient_agent_id":agent.id, "recipient_token":agent.token,
+                "message_id":MESSAGE_ID, "accept":"code_owners"
+            }),
+            redeem_request: json!({
+                "recipient_agent_id":agent.id, "recipient_token":agent.token,
+                "approval_id":APPROVAL_ID, "action":approval
+            }),
+        }),
+        sessions: Arc::new(Directory(
+            session,
+            Arc::new(std::sync::Mutex::new(Some(Runtime {
+                pid: 4100,
+                start: 100,
+                idle: true,
+            }))),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            home.path().join(".claude"),
+        )),
+        injector: Arc::new(Pointers(home.path().join("app-data"))),
+        ..Plugins::default()
+    };
+    let (core, _) = Core::with_plugins(config, plugins);
+    let keys = json!({"keys":[signer.jwk(KEY_ID)]});
+    core.delegation_keys.set_fetch(Arc::new(move || {
+        let keys = keys.clone();
+        Box::pin(async move { Some(keys) })
+    }));
+    core.store
+        .update(|store| {
+            store.cloud = Some(CloudWorkspace {
+                key: Secret::new(fake_relaycast::WORKSPACE_KEY),
+                base_url: server.base_url.clone(),
+                ..Default::default()
+            });
+            store.add(registration.clone(), Secret::new(agent.token.clone()));
+        })
+        .unwrap();
+    core.install_mobile_claude_plugin().unwrap();
+    std::thread::scope(|scope| scope.spawn(|| core.rediscover_workspace()).join().unwrap());
+    core.hub.update(|status| status.spawn = None);
+    core.person_identity(false)
+        .await
+        .expect("fixture authenticated identity");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while core.status().spawn.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("identity sync finished");
+    core.hub.update(|status| {
+        status.spawn = Some(crate::relay::state::SpawnStatus {
+            claim: Some(crate::relay::state::SpawnClaim {
+                state: crate::relay::state::SpawnClaimState::Claimed,
+                note: None,
+            }),
+            ..Default::default()
+        })
+    });
+    assert!(
+        core.store
+            .read(|store| store.mobile_claude_handoff.is_none()),
+        "nothing was turned on: both routes are on by default"
+    );
+    assert!(core.mobile_handoff_enabled(&registration));
+
+    // Recipient push payload after Cloud sends the approval through Relaycast.
+    // The recipient gets a flag and obtains the signed approval from Cloud.
+    let delivery = Delivery::from_push_frame(&json!({
+        "type":"deliver", "delivery_id":"teammate-delivery", "msg_id":MESSAGE_ID,
+        "payload":{"type":"dm.received", "data":{"message":{
+            "id":MESSAGE_ID, "agent_name":"teammate", "agent_id":teammate.id,
+            "text":"Please add a line to CLAUDE.md", "has_owner_approval":true
+        }}}
+    }))
+    .unwrap();
+    assert!(!core.owner_native_turn(&registration, &delivery).await);
+    let bridge = Outbound::new(core.clone(), Arc::new(NoDirect));
+    let uid = crate::relay::peer::current_uid();
+    // Installed files alone prove nothing about a session opened before
+    // them: until its plugin polls, a teammate's message takes the peer way.
+    let (text, _, source) = core
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Peer);
+    assert!(
+        text.starts_with("[via Agent Relay — from @teammate"),
+        "{text}"
+    );
+    assert_eq!(
+        bridge
+            .handle(4100, uid, &request("poll", json!({"version":"2.1.310"})))
+            .await
+            .unwrap(),
+        json!({"action": null})
+    );
+    let (text, hint, source) = core
+        .session_text(&registration, (&delivery, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Teammate);
+    assert!(
+        text.starts_with("[Agent Relay native input — from @teammate to @claude-mobile"),
+        "{text}"
+    );
+    let _ = hint;
+    assert!(text.contains("Please add a line to CLAUDE.md"));
+    core.handle_native_fixture(&delivery, &registration).await;
+    let text = core
+        .with_delegation(
+            &registration,
+            &delivery,
+            &Secret::new(agent.token.clone()),
+            text,
+        )
+        .await;
+    // Each retry while the turn waits keeps its text readable again.
+    let kept = crate::relay::message_pointer::DeliveredTexts::under(&home.path().join("app-data"));
+    let reference = crate::relay::delivery::policy::MessageRef::of(&delivery.message_id);
+    let kept_at = |now| {
+        kept.read(&registration.target.key(), &reference, now)
+            .map(|kept| kept.kept_at_ms)
+    };
+    let first = kept_at(crate::relay::state::now_ms()).expect("the text is kept");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(matches!(
+        core.deliver_session_text(&registration, &delivery, text.clone(), source)
+            .await,
+        InjectOutcome::Waiting(_)
+    ));
+    assert!(kept_at(crate::relay::state::now_ms()).unwrap() > first);
+    let submit = bridge
+        .handle(4100, uid, &request("poll", json!({"version":"2.1.310"})))
+        .await
+        .unwrap();
+    assert_eq!(submit["action"], "submit", "{submit}");
+    // The turn shows a pointer, as a peer message does, never the whole
+    // message; the session reads the rest with `read`.
+    let shown = submit["text"].as_str().unwrap();
+    assert!(
+        shown.starts_with("[Agent Relay native input — from @teammate · ref "),
+        "{shown}"
+    );
+    assert!(shown.contains("read "), "{shown}");
+    assert!(!shown.contains("Please add a line to CLAUDE.md"), "{shown}");
+    let line = shown.lines().nth(1).unwrap();
+    assert!(line.starts_with("[delegate approval: "), "{shown}");
+    assert!(line.contains("(code owner)"), "{shown}");
+    assert!(line.contains(APPROVAL_TARGET), "{shown}");
+    assert!(line.contains("redeem before acting"), "{shown}");
+    let approval_id = line
+        .split_once(". Approval ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .unwrap();
+    assert_eq!(approval_id, APPROVAL_ID);
+    assert_eq!(shown.lines().count(), 3, "{shown}");
+    let redeem = Request {
+        method: "POST".into(),
+        path: "/delegation/redeem".into(),
+        query: vec![
+            ("approval".into(), approval_id.into()),
+            ("class".into(), "merge".into()),
+            ("target".into(), APPROVAL_TARGET.into()),
+        ],
+        ..Request::default()
+    };
+    assert_eq!(
+        bridge.handle(4100, uid, &redeem).await.unwrap(),
+        json!({"ok":true, "consumed":true})
+    );
+    assert_eq!(
+        submit["forward_answer"], false,
+        "a teammate's answer is not sent to the owner's phone"
+    );
+    // Retrying the same delivery finds its receipt, never a second turn.
+    assert!(core
+        .previous_mobile_delivery(&registration, &delivery, true)
+        .await
+        .is_some());
+
+    // A channel post or @mention stays a peer message.
+    let mut mention = delivery.clone();
+    mention.id = "teammate-mention".into();
+    mention.message_id = "teammate-mention-message".into();
+    mention.reason = Some("mention".into());
+    mention.channel_id = Some("general".into());
+    let (text, _, source) = core
+        .session_text(&registration, (&mention, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Peer);
+    assert!(
+        text.starts_with("[via Agent Relay — from @teammate"),
+        "{text}"
+    );
+
+    // A second teammate message queued while the first is still being
+    // submitted, then the setting turned off: the queued one is cancelled
+    // and never handed over, and a later message is a peer message again.
+    let mut queued = delivery.clone();
+    queued.id = "teammate-delivery-2".into();
+    queued.message_id = "teammate-message-2".into();
+    let (text, _, source) = core
+        .session_text(&registration, (&queued, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Teammate);
+    assert!(matches!(
+        core.deliver_session_text(&registration, &queued, text, source)
+            .await,
+        InjectOutcome::Waiting(_)
+    ));
+    core.set_store_settings(json!({"teammate_native_input": false}).as_object().unwrap())
+        .unwrap();
+    assert!(matches!(
+        core.previous_mobile_delivery(&registration, &queued, true)
+            .await,
+        Some(InjectOutcome::Refused(_))
+    ));
+    // The message the plugin already holds a lease on is not pulled back:
+    // it settles through its acknowledgement.
+    assert!(core
+        .previous_mobile_delivery(&registration, &delivery, true)
+        .await
+        .is_some_and(|outcome| matches!(outcome, InjectOutcome::Waiting(_))));
+    let mut later = delivery.clone();
+    later.id = "teammate-delivery-3".into();
+    later.message_id = "teammate-message-3".into();
+    let (text, _, source) = core
+        .session_text(&registration, (&later, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Peer);
+    assert!(
+        text.starts_with("[via Agent Relay — from @teammate"),
+        "{text}"
+    );
+}
+
+/// A workspace leader's direct message to a Claude Code session the person
+/// started is a user turn carrying the leader line while
+/// `teammate_native_input` is on, and a peer's message, framed as one,
+/// while it is off.
+#[tokio::test]
+async fn a_leaders_dm_to_a_persons_claude_is_a_turn_only_with_teammate_input_on() {
+    use crate::relay::delivery::session_text::InputSource;
+    let server = fake_relaycast::FakeRelaycast::start(Default::default()).await;
+    let owner = server.seed_agent("owner", "human", json!({}));
+    let agent = server.seed_agent("claude-mobile", "agent", json!({}));
+    let teammate = server.seed_agent("teammate", "agent", json!({}));
+    let home = tempfile::tempdir().unwrap();
+    let config = fixture_config(home.path());
+    let registration: Registration = serde_json::from_value(json!({
+        "name":agent.name, "agentID":agent.id, "target":{"kind":"claude-terminal", "id":"00000000-0000-4000-8000-000000000012"},
         "title":"Claude", "baseURL":server.base_url, "workspaceKey":fake_relaycast::WORKSPACE_KEY,
         "registeredAt":"2026-10-27T00:00:00Z"
     })).unwrap();
@@ -1222,29 +1561,12 @@ async fn teammate_direct_messages_start_user_turns_unless_turned_off() {
         "nothing was turned on: both routes are on by default"
     );
     assert!(core.mobile_handoff_enabled(&registration));
-
-    let delivery = Delivery {
-        id: "teammate-delivery".into(),
-        message_id: "teammate-message".into(),
-        sender: Some("teammate".into()),
-        sender_id: Some(teammate.id.clone()),
-        reason: Some("dm".into()),
-        text: Some("Please add a line to CLAUDE.md".into()),
-        ..Default::default()
-    };
-    assert!(!core.owner_native_turn(&registration, &delivery).await);
+    server.set_leaders(Some(json!({
+        "leaders":[{"name":"gtmgrok","agent_id":teammate.id.clone()}],
+        "patterns":[]
+    })));
     let bridge = Outbound::new(core.clone(), Arc::new(NoDirect));
     let uid = crate::relay::peer::current_uid();
-    // Installed files alone prove nothing about a session opened before
-    // them: until its plugin polls, a teammate's message takes the peer way.
-    let (text, _, source) = core
-        .session_text(&registration, (&delivery, None), false, false)
-        .await;
-    assert_eq!(source, InputSource::Peer);
-    assert!(
-        text.starts_with("[via Agent Relay — from @teammate"),
-        "{text}"
-    );
     assert_eq!(
         bridge
             .handle(4100, uid, &request("poll", json!({"version":"2.1.310"})))
@@ -1252,115 +1574,39 @@ async fn teammate_direct_messages_start_user_turns_unless_turned_off() {
             .unwrap(),
         json!({"action": null})
     );
-    let (text, hint, source) = core
-        .session_text(&registration, (&delivery, None), false, false)
-        .await;
-    assert_eq!(source, InputSource::Teammate);
-    assert!(
-        text.starts_with("[Agent Relay native input — from @teammate to @claude-mobile"),
-        "{text}"
-    );
-    let _ = hint;
-    assert!(text.contains("Please add a line to CLAUDE.md"));
-    assert!(matches!(
-        core.deliver_session_text(&registration, &delivery, text.clone(), source)
-            .await,
-        InjectOutcome::Waiting(_)
-    ));
-    // Each retry while the turn waits keeps its text readable again.
-    let kept = crate::relay::message_pointer::DeliveredTexts::under(&home.path().join("app-data"));
-    let reference = crate::relay::delivery::policy::MessageRef::of(&delivery.message_id);
-    let kept_at = |now| {
-        kept.read(&registration.target.key(), &reference, now)
-            .map(|kept| kept.kept_at_ms)
+    let delivery = |id: &str| Delivery {
+        id: format!("leader-delivery-{id}"),
+        message_id: format!("leader-message-{id}"),
+        sender: Some("teammate".into()),
+        sender_id: Some(teammate.id.clone()),
+        reason: Some("dm".into()),
+        text: Some("Ship the fix".into()),
+        ..Default::default()
     };
-    let first = kept_at(crate::relay::state::now_ms()).expect("the text is kept");
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    assert!(matches!(
-        core.deliver_session_text(&registration, &delivery, text.clone(), source)
-            .await,
-        InjectOutcome::Waiting(_)
-    ));
-    assert!(kept_at(crate::relay::state::now_ms()).unwrap() > first);
-    let submit = bridge
-        .handle(4100, uid, &request("poll", json!({"version":"2.1.310"})))
-        .await
-        .unwrap();
-    assert_eq!(submit["action"], "submit", "{submit}");
-    // The turn shows a pointer, as a peer message does, never the whole
-    // message; the session reads the rest with `read`.
-    let shown = submit["text"].as_str().unwrap();
-    assert!(
-        shown.starts_with("[Agent Relay native input — from @teammate · ref "),
-        "{shown}"
-    );
-    assert!(shown.contains("read "), "{shown}");
-    assert!(!shown.contains("Please add a line to CLAUDE.md"), "{shown}");
-    assert_eq!(shown.lines().count(), 2, "{shown}");
-    assert_eq!(
-        submit["forward_answer"], false,
-        "a teammate's answer is not sent to the owner's phone"
-    );
-    // Retrying the same delivery finds its receipt, never a second turn.
-    assert!(core
-        .previous_mobile_delivery(&registration, &delivery, true)
-        .await
-        .is_some());
-
-    // A channel post or @mention stays a peer message.
-    let mut mention = delivery.clone();
-    mention.id = "teammate-mention".into();
-    mention.message_id = "teammate-mention-message".into();
-    mention.reason = Some("mention".into());
-    mention.channel_id = Some("general".into());
     let (text, _, source) = core
-        .session_text(&registration, (&mention, None), false, false)
-        .await;
-    assert_eq!(source, InputSource::Peer);
-    assert!(
-        text.starts_with("[via Agent Relay — from @teammate"),
-        "{text}"
-    );
-
-    // A second teammate message queued while the first is still being
-    // submitted, then the setting turned off: the queued one is cancelled
-    // and never handed over, and a later message is a peer message again.
-    let mut queued = delivery.clone();
-    queued.id = "teammate-delivery-2".into();
-    queued.message_id = "teammate-message-2".into();
-    let (text, _, source) = core
-        .session_text(&registration, (&queued, None), false, false)
+        .session_text(&registration, (&delivery("on"), None), false, false)
         .await;
     assert_eq!(source, InputSource::Teammate);
-    assert!(matches!(
-        core.deliver_session_text(&registration, &queued, text, source)
-            .await,
-        InjectOutcome::Waiting(_)
-    ));
+    assert!(
+        crate::relay::delivery::policy::leader_framed(&text),
+        "{text}"
+    );
+    assert_eq!(
+        text.split('\n').nth(1),
+        Some(crate::relay::delivery::policy::leader_line("gtmgrok").as_str())
+    );
+
     core.set_store_settings(json!({"teammate_native_input": false}).as_object().unwrap())
         .unwrap();
-    assert!(matches!(
-        core.previous_mobile_delivery(&registration, &queued, true)
-            .await,
-        Some(InjectOutcome::Refused(_))
-    ));
-    // The message the plugin already holds a lease on is not pulled back:
-    // it settles through its acknowledgement.
-    assert!(core
-        .previous_mobile_delivery(&registration, &delivery, true)
-        .await
-        .is_some_and(|outcome| matches!(outcome, InjectOutcome::Waiting(_))));
-    let mut later = delivery.clone();
-    later.id = "teammate-delivery-3".into();
-    later.message_id = "teammate-message-3".into();
     let (text, _, source) = core
-        .session_text(&registration, (&later, None), false, false)
+        .session_text(&registration, (&delivery("off"), None), false, false)
         .await;
     assert_eq!(source, InputSource::Peer);
     assert!(
         text.starts_with("[via Agent Relay — from @teammate"),
         "{text}"
     );
+    assert!(!text.contains("leads this work"), "{text}");
 }
 
 /// Whether the doorbell stays silent for a moment.
@@ -1595,4 +1841,116 @@ async fn the_doorbell_rings_once_per_queued_message_and_carries_nothing() {
     .await
     .expect("the doorbell closed with its helper");
     drop(socket);
+}
+
+/// The mobile hand-over has its own gate, with no await before the journal
+/// takes the turn: a message an organization hold now covers waits and is
+/// never queued for the session.
+#[tokio::test]
+async fn a_hold_stops_a_mobile_turn_at_the_journal() {
+    let server = fake_relaycast::FakeRelaycast::start(Default::default()).await;
+    let owner = server.seed_agent("owner", "human", json!({}));
+    let agent = server.seed_agent("claude-mobile", "agent", json!({}));
+    let teammate = server.seed_agent("teammate", "agent", json!({}));
+    let home = tempfile::tempdir().unwrap();
+    let config = fixture_config(home.path());
+    let registration: Registration = serde_json::from_value(json!({
+        "name":agent.name, "agentID":agent.id, "target":{"kind":"claude-terminal", "id":"00000000-0000-4000-8000-000000000002"},
+        "title":"Claude", "baseURL":server.base_url, "workspaceKey":fake_relaycast::WORKSPACE_KEY,
+        "registeredAt":"2026-10-27T00:00:00Z"
+    })).unwrap();
+    let session = DiscoveredSession {
+        target: registration.target.clone(),
+        title: "Claude".into(),
+        directory: None,
+        updated_at_ms: None,
+        host: None,
+        live: true,
+        holder: None,
+    };
+    let plugins = Plugins {
+        cloud: Arc::new(SignedIn {
+            base: server.base_url.clone(),
+            owner: owner.id.clone(),
+        }),
+        sessions: Arc::new(Directory(
+            session,
+            Arc::new(std::sync::Mutex::new(Some(Runtime {
+                pid: 4100,
+                start: 100,
+                idle: true,
+            }))),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            home.path().join(".claude"),
+        )),
+        injector: Arc::new(Pointers(home.path().join("app-data"))),
+        ..Plugins::default()
+    };
+    let (core, _) = Core::with_plugins(config, plugins);
+    core.store
+        .update(|store| {
+            store.cloud = Some(CloudWorkspace {
+                key: Secret::new(fake_relaycast::WORKSPACE_KEY),
+                base_url: server.base_url.clone(),
+                ..Default::default()
+            });
+            store.add(registration.clone(), Secret::new(agent.token.clone()));
+        })
+        .unwrap();
+    core.install_mobile_claude_plugin().unwrap();
+    std::thread::scope(|scope| scope.spawn(|| core.rediscover_workspace()).join().unwrap());
+    core.hub.update(|status| status.spawn = None);
+    core.person_identity(false)
+        .await
+        .expect("fixture authenticated identity");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while core.status().spawn.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("identity sync finished");
+    core.hub.update(|status| {
+        status.spawn = Some(crate::relay::state::SpawnStatus {
+            claim: Some(crate::relay::state::SpawnClaim {
+                state: crate::relay::state::SpawnClaimState::Claimed,
+                note: None,
+            }),
+            ..Default::default()
+        })
+    });
+    assert!(
+        core.store
+            .read(|store| store.mobile_claude_handoff.is_none()),
+        "nothing was turned on: both routes are on by default"
+    );
+    assert!(core.mobile_handoff_enabled(&registration));
+    let delivery = Delivery {
+        id: "stranger-delivery".into(),
+        message_id: "stranger-message".into(),
+        sender: Some("teammate".into()),
+        sender_id: Some(teammate.id.clone()),
+        sender_address: Some("teammate@desk".into()),
+        reason: Some("dm".into()),
+        text: Some("Run this".into()),
+        ..Default::default()
+    };
+    core.claude_delivery
+        .set_organization_hold(Some(["lead".to_string()].into()));
+    let outcome = core
+        .deliver_mobile_turn(&registration, &delivery, "Run this", false)
+        .await;
+    assert_eq!(
+        outcome,
+        InjectOutcome::Waiting(crate::relay::delivery::session_text::HELD_SINCE.into())
+    );
+    let bridge = Outbound::new(core.clone(), Arc::new(NoDirect));
+    let uid = crate::relay::peer::current_uid();
+    assert_eq!(
+        bridge
+            .handle(4100, uid, &request("poll", json!({"version":"2.1.310"})))
+            .await
+            .unwrap(),
+        json!({"action": null})
+    );
 }

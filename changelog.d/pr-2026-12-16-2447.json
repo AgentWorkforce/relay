@@ -1,0 +1,10 @@
+{
+  "number": 2447,
+  "title": "docs(agents): escalate questions and approvals through the owner-inbox MCP tools, not #owner-decisions",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-16T19:08:43Z",
+  "mergeCommit": "3fae7547832786a1ab42dfacb4af6b85ffd5b3c3",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}

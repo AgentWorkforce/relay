@@ -131,20 +131,22 @@ impl Core {
         let error = if !ended {
             super::SpawnError::from(failure.code()).redacted()
         } else {
+            // As the launch's own answer: only a harness that is not here
+            // is refused for good; one that did not start is `spawn_failed`.
             match &failure {
-                LaunchFailure::Launch(
-                    LaunchError::Unavailable(reason) | LaunchError::Failed(reason),
-                ) => super::SpawnError::Failure(Box::new(super::SpawnFailure {
-                    code: super::wire::HARNESS_UNAVAILABLE,
-                    message: crate::relay::harness::diagnostics::redact(reason),
-                    node: in_flight.intent.node_name.clone(),
-                    harness: Some(in_flight.intent.harness),
-                    active: None,
-                    reserved: None,
-                    max: None,
-                    observed_at: super::lifecycle::iso(chrono::Utc::now()),
-                    retryable: false,
-                })),
+                LaunchFailure::Launch(LaunchError::Unavailable(reason)) => {
+                    super::SpawnError::Failure(Box::new(super::SpawnFailure {
+                        code: super::wire::HARNESS_UNAVAILABLE,
+                        message: crate::relay::harness::diagnostics::redact(reason),
+                        node: in_flight.intent.node_name.clone(),
+                        harness: Some(in_flight.intent.harness),
+                        active: None,
+                        reserved: None,
+                        max: None,
+                        observed_at: super::lifecycle::iso(chrono::Utc::now()),
+                        retryable: false,
+                    }))
+                }
                 _ => super::SpawnError::from(failure.code()).redacted(),
             }
         };
@@ -155,11 +157,18 @@ impl Core {
             error.text()
         ));
         let request = super::SpawnRequest {
+            model_options: Default::default(),
+            owner: None,
+            task_id: None,
             invocation_id: in_flight.intent.invocation_id.clone(),
             name: in_flight.intent.name.clone(),
             harness: in_flight.intent.harness,
             task: String::new(),
             directory: None,
+            fork_from: None,
+            approval_profile: in_flight.intent.approval_profile,
+            launch_credential: None,
+            account: None,
         };
         let saved = self.workspace().is_some_and(|workspace| {
             super::Scope::workspace(&workspace)

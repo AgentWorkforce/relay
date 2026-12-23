@@ -1,0 +1,10 @@
+{
+  "number": 2390,
+  "title": "fix(relay-node): no per-command prompts to the machine owner from agent spawns",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-15T12:33:23Z",
+  "mergeCommit": "8c309222a4d4eb91876c7f13713f1340fc404000",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

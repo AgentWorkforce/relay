@@ -31,6 +31,24 @@ impl LocalSessions {
             _ => None,
         }
     }
+
+    /// [`crate::relay::sessions::SessionDirectory::route_accepts`]: a
+    /// Pi-style registration follows its pin's successor chain.
+    pub(super) fn live_route_accepts(
+        &self,
+        registration: &crate::relay::store::Registration,
+    ) -> bool {
+        if let Some(extension) = self.config.extension(registration.target.kind) {
+            return crate::relay::pi::accepts_live(
+                extension,
+                &*self.table,
+                self.config.uid,
+                registration,
+            );
+        }
+        self.live_route_binding(&registration.target)
+            .is_some_and(|live| registration.route_binding.as_deref() == Some(live.as_str()))
+    }
 }
 
 impl LocalInjector {
@@ -52,6 +70,16 @@ impl LocalInjector {
             | SessionKind::OpenCodeOpen
             | SessionKind::GrokOpen
             | SessionKind::Grok => true,
+            // So are a Cursor editor conversation's tools, by
+            // `CURSOR_CONVERSATION_ID`. A Cursor CLI session's are named by
+            // the `cursor-agent` holding it, which curl reaches as well.
+            SessionKind::CursorCli => cursor_cli::held(
+                &self.config.cursor,
+                &*self.table,
+                self.config.uid,
+                &target.id,
+            )
+            .is_none(),
             _ => false,
         }
     }

@@ -7,8 +7,10 @@
 //! resent.
 
 mod proof;
+mod rpc;
 use proof::leader_proves;
 pub(crate) use proof::verify_title_binding;
+use rpc::{recv_event, request_id, response, write_request};
 
 #[cfg(unix)]
 use super::platform::UnixStream;
@@ -20,7 +22,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -107,7 +109,18 @@ impl Authority for ExistingLeaderAuthority {
 
 /// Whether argv is a `grok agent leader` process's.
 pub(crate) fn is_leader(arguments: &[String]) -> bool {
-    arguments.windows(2).any(|pair| pair == ["agent", "leader"])
+    arguments.iter().enumerate().any(|(index, arg)| {
+        if arg != "agent" {
+            return false;
+        }
+        let mut rest = &arguments[index + 1..];
+        for flag in ["--model", "--reasoning-effort"] {
+            if rest.len() >= 2 && rest[0] == flag && !rest[1].starts_with('-') {
+                rest = &rest[2..];
+            }
+        }
+        rest.first().is_some_and(|word| word == "leader")
+    })
 }
 
 /// The socket of a `grok agent leader` process: the one its argv names, or
@@ -312,6 +325,15 @@ fn socket_peer_matches(_binding: &Binding) -> bool {
 
 pub trait AcpTransport: Send + Sync {
     fn prompt(&self, binding: &Binding, text: &str, timeout: Duration) -> Outcome;
+    fn prompt_checked(
+        &self,
+        _binding: &Binding,
+        _text: &str,
+        _timeout: Duration,
+        _admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Outcome {
+        Outcome::Refused(Failure::UnsupportedRoute)
+    }
 }
 
 pub struct GrokAdapter {
@@ -346,17 +368,34 @@ impl Adapter for GrokAdapter {
     }
 
     fn inject(&self, request: &Request<'_>, _command_id: &str) -> Outcome {
-        if request.binding.provider != Provider::Grok
-            || request.binding.transport != Transport::Acp
-            || request.binding.workspace_id != self.workspace_id
-            || request.binding.owner_id != self.owner_id
-            || request.binding.owner_uid != self.owner_uid
-            || !self.authority.verify(request.binding)
-        {
+        if !self.binding_is_current(request.binding) {
             return Outcome::Refused(Failure::IdentityMismatch);
         }
         self.transport
             .prompt(request.binding, request.text, request.timeout)
+    }
+    fn inject_checked(
+        &self,
+        request: &Request<'_>,
+        _command_id: &str,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Outcome {
+        if !self.binding_is_current(request.binding) {
+            return Outcome::Refused(Failure::IdentityMismatch);
+        }
+        self.transport
+            .prompt_checked(request.binding, request.text, request.timeout, admit)
+    }
+}
+
+impl GrokAdapter {
+    fn binding_is_current(&self, binding: &Binding) -> bool {
+        binding.provider == Provider::Grok
+            && binding.transport == Transport::Acp
+            && binding.workspace_id == self.workspace_id
+            && binding.owner_id == self.owner_id
+            && binding.owner_uid == self.owner_uid
+            && self.authority.verify(binding)
     }
 }
 
@@ -480,14 +519,27 @@ impl LeaderClient {
         params: Value,
         deadline: Instant,
     ) -> Option<Result<Value, ()>> {
+        self.call(method, params, deadline)
+            .map(|answer| answer.map_err(|_| ()))
+    }
+
+    /// `request`, keeping the JSON-RPC error code of a refusal, where the
+    /// leader gave one: a fork tells an unknown method from a missing
+    /// session by it.
+    pub(crate) fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Option<Result<Value, Option<i64>>> {
         if Instant::now() >= deadline {
             return None;
         }
         let Some(id) = request_id() else {
-            return Some(Err(()));
+            return Some(Err(None));
         };
         if !write_request(&mut self.stdin, &id, method, params) {
-            return Some(Err(()));
+            return Some(Err(None));
         }
         response(&self.receiver, deadline, &id)
     }
@@ -511,6 +563,8 @@ enum Event {
         id: String,
         result: Option<Value>,
         error: bool,
+        /// The error's JSON-RPC code, when it has one.
+        code: Option<i64>,
     },
     Consumed {
         prompt_id: String,
@@ -591,6 +645,7 @@ fn decode_event(line: &str) -> Event {
             id: id.to_owned(),
             result: value.get("result").cloned(),
             error: value.get("error").is_some(),
+            code: value["error"]["code"].as_i64(),
         };
     }
     let update_kind = text_at(
@@ -670,44 +725,6 @@ fn decode_event(line: &str) -> Event {
         }
     }
     Event::Other
-}
-
-fn request_id() -> Option<String> {
-    let mut bytes = [0u8; 16];
-    getrandom::getrandom(&mut bytes).ok()?;
-    Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
-}
-
-fn write_request(stdin: &mut impl Write, id: &str, method: &str, params: Value) -> bool {
-    let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-    serde_json::to_writer(&mut *stdin, &request).is_ok()
-        && stdin.write_all(b"\n").is_ok()
-        && stdin.flush().is_ok()
-}
-
-fn recv_event(receiver: &mpsc::Receiver<Event>, deadline: Instant) -> Option<Event> {
-    loop {
-        let left = deadline.checked_duration_since(Instant::now())?;
-        match receiver.recv_timeout(left).ok()? {
-            Event::Ignored | Event::Other => continue,
-            event => return Some(event),
-        }
-    }
-}
-
-fn response(
-    receiver: &mpsc::Receiver<Event>,
-    deadline: Instant,
-    expected: &str,
-) -> Option<Result<Value, ()>> {
-    loop {
-        match recv_event(receiver, deadline)? {
-            Event::Response { id, result, error } if id == expected => {
-                return Some(if error { Err(()) } else { result.ok_or(()) });
-            }
-            _ => continue,
-        }
-    }
 }
 
 const MAX_PROMPT_EVIDENCE: usize = 64;
@@ -794,7 +811,9 @@ impl PromptEvidence {
                     .or_default()
                     .push((stop_reason, model_id));
             }
-            Event::Response { id, result, error } if id == rpc_id => {
+            Event::Response {
+                id, result, error, ..
+            } if id == rpc_id => {
                 let Some(result) = result.filter(|_| !error) else {
                     return Err(Failure::ProviderRefused);
                 };
@@ -872,6 +891,15 @@ impl Drop for ChildGuard {
 
 impl AcpTransport for SystemAcpTransport {
     fn prompt(&self, binding: &Binding, text: &str, timeout: Duration) -> Outcome {
+        self.prompt_checked(binding, text, timeout, &|| true)
+    }
+    fn prompt_checked(
+        &self,
+        binding: &Binding,
+        text: &str,
+        timeout: Duration,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Outcome {
         if !self.authority.verify(binding) {
             return Outcome::Refused(Failure::IdentityMismatch);
         }
@@ -895,7 +923,13 @@ impl AcpTransport for SystemAcpTransport {
         if !self.authority.verify(binding) {
             return Outcome::Refused(Failure::IdentityMismatch);
         }
-        client.prompt(&binding.session_id, &binding.model_id, text, deadline)
+        client.prompt_checked(
+            &binding.session_id,
+            &binding.model_id,
+            text,
+            deadline,
+            admit,
+        )
     }
 }
 
@@ -908,6 +942,16 @@ impl LeaderClient {
         model: &str,
         text: &str,
         deadline: Instant,
+    ) -> Outcome {
+        self.prompt_checked(session, model, text, deadline, &|| true)
+    }
+    pub(crate) fn prompt_checked(
+        &mut self,
+        session: &str,
+        model: &str,
+        text: &str,
+        deadline: Instant,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> Outcome {
         // Prompts the leader already holds for this session cannot be ours.
         let mut known_before_send = HashSet::new();
@@ -923,6 +967,18 @@ impl LeaderClient {
             return Outcome::Retry(Failure::EndpointUnavailable);
         };
         let params = json!({"sessionId": session, "prompt": [{"type":"text","text":text}]});
+        if let Err(outcome) = admit.check() {
+            return match outcome {
+                crate::relay::inject::InjectOutcome::Waiting(_)
+                | crate::relay::inject::InjectOutcome::WaitingForTurn(_) => {
+                    Outcome::Waiting(Failure::AuthenticationUnavailable)
+                }
+                crate::relay::inject::InjectOutcome::Retry(_) => {
+                    Outcome::Retry(Failure::AuthenticationUnavailable)
+                }
+                _ => Outcome::Refused(Failure::IdentityMismatch),
+            };
+        }
         if !write_request(&mut self.stdin, &prompt_rpc_id, "session/prompt", params) {
             return Outcome::InDoubt(Failure::PriorAttemptUncertain);
         }
@@ -1554,6 +1610,7 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
                         }
                     })),
                     error: false,
+                    code: None,
                 },
                 "rpc-missing-tokens",
                 "grok-4.7",
@@ -1607,6 +1664,7 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"_meta":{{"sessionId":"01a0fd4c-3
                         }
                     })),
                     error: false,
+                    code: None,
                 },
                 "rpc-request-2",
                 "grok-4.7",

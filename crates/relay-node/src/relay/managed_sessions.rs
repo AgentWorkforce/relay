@@ -21,7 +21,6 @@ use crate::relay::process::{ProcessInfo, ProcessTable};
 use crate::relay::sessions::DiscoveredSession;
 use crate::relay::store::{random_hex, SessionKind, Target};
 use crate::relay::{opencode_existing, opencode_serve};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
@@ -341,6 +340,10 @@ impl Record {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SealedRecord {
+    // Older cores deserialize only the original fields before verifying
+    // digest. Keep that checksum stable and seal the extension separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    options_digest: Option<String>,
     record: Record,
     digest: String,
 }
@@ -629,24 +632,18 @@ impl ManagedSessions {
         body: impl FnOnce(&mut Vec<SealedRecord>) -> std::io::Result<T>,
     ) -> std::io::Result<T> {
         self.prepare_root()?;
-        let lock = private_open(&self.root.join("bindings.lock"), false)?;
-        lock.lock_exclusive()?;
+        let _lock = crate::platform::fs::lock_exclusive(&self.root.join("bindings.lock"))?;
         let mut records = self.read_sealed_or_quarantine()?;
-        let result = body(&mut records);
-        FileExt::unlock(&lock)?;
-        result
+        body(&mut records)
     }
 
     fn read_records(&self) -> std::io::Result<Vec<Record>> {
         self.prepare_root()?;
-        let lock = private_open(&self.root.join("bindings.lock"), false)?;
-        lock.lock_exclusive()?;
-        let records = self.read_sealed_or_quarantine();
-        FileExt::unlock(&lock)?;
-        records?
+        let _lock = crate::platform::fs::lock_exclusive(&self.root.join("bindings.lock"))?;
+        self.read_sealed_or_quarantine()?
             .into_iter()
             .map(|sealed| {
-                if digest(&sealed.record)? == sealed.digest {
+                if sealed.valid()? {
                     Ok(sealed.record)
                 } else {
                     Err(std::io::Error::new(
@@ -750,7 +747,7 @@ fn decode_registry(bytes: &[u8]) -> std::io::Result<Vec<SealedRecord>> {
         ));
     }
     for sealed in &registry.records {
-        if digest(&sealed.record)? != sealed.digest {
+        if !sealed.valid()? {
             return Err(std::io::Error::new(
                 ErrorKind::InvalidData,
                 "managed session binding digest mismatch",
@@ -786,9 +783,31 @@ fn legacy_bindings(bytes: &[u8]) -> Vec<ManagedBinding> {
         .collect()
 }
 
+fn checksums(record: &Record) -> std::io::Result<(String, Option<String>)> {
+    if let ManagedBinding::OpenCode(binding) = &record.binding {
+        if !binding.model_options.omitted() {
+            let mut legacy = record.clone();
+            if let ManagedBinding::OpenCode(old) = &mut legacy.binding {
+                old.model_options = Default::default();
+            }
+            return Ok((digest(&legacy)?, Some(digest(record)?)));
+        }
+    }
+    Ok((digest(record)?, None))
+}
+
+impl SealedRecord {
+    fn valid(&self) -> std::io::Result<bool> {
+        let (base, options) = checksums(&self.record)?;
+        Ok(base == self.digest && options == self.options_digest)
+    }
+}
+
 fn seal(record: Record) -> std::io::Result<SealedRecord> {
+    let (digest, options_digest) = checksums(&record)?;
     Ok(SealedRecord {
-        digest: digest(&record)?,
+        digest,
+        options_digest,
         record,
     })
 }
@@ -909,7 +928,7 @@ impl SystemManagedRuntime {
 
     fn environment(&self, executable: &Path) -> BTreeMap<String, String> {
         let base: BTreeMap<String, String> = std::env::vars().collect();
-        match &self.agent_environment {
+        crate::relay::workspace::without_workspace_key_env(match &self.agent_environment {
             Some(environment) => environment(
                 &executable
                     .file_name()
@@ -918,7 +937,7 @@ impl SystemManagedRuntime {
                 base,
             ),
             None => base,
-        }
+        })
     }
 
     fn process(&self, pid: i32, expected_uid: u32) -> Option<ProcessInfo> {
@@ -1200,6 +1219,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn model_options_keep_the_previous_registry_checksum_and_detect_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let mut record = Record {
+            binding: binding(root.path()),
+            spawned: true,
+        };
+        let old = digest(&record).unwrap();
+        let ManagedBinding::OpenCode(b) = &mut record.binding else {
+            panic!()
+        };
+        b.model_options.model = Some("p/m".into());
+        let mut sealed = seal(record).unwrap();
+        assert_eq!(old, sealed.digest);
+        assert!(sealed.valid().unwrap());
+        let ManagedBinding::OpenCode(b) = &mut sealed.record.binding else {
+            panic!()
+        };
+        b.model_options.model = Some("p/other".into());
+        assert!(!sealed.valid().unwrap());
+    }
+
     fn binding(root: &Path) -> ManagedBinding {
         ManagedBinding::OpenCode(opencode_existing::Binding {
             relay_workspace_id: "rw_exact".into(),
@@ -1212,6 +1253,7 @@ mod tests {
             executable: root.join("opencode"),
             directory: root.join("project"),
             project_id: "project_exact".into(),
+            model_options: Default::default(),
             opencode_workspace_id: Some("workspace_exact".into()),
             credential_reference: format!("probe:opencode:{}", "a".repeat(64)),
         })
@@ -1583,6 +1625,9 @@ mod tests {
                     }
                     Err(error) => panic!("{error}"),
                 };
+                // On macOS an accepted stream inherits the listener's
+                // non-blocking mode; read it blocking, with the timeout.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
