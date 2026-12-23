@@ -83,14 +83,11 @@ impl Receipt {
     /// Claims the message, durably, for one hand-over. `None` when another
     /// has it.
     pub fn begin(&self) -> io::Result<Option<Entry>> {
-        let created: Vec<&Path> = self
-            .directory
-            .ancestors()
-            .take_while(|directory| !directory.is_dir())
-            .collect();
         pfs::create_private_dir_all(&self.directory)?;
-        // A new directory outlives a crash only once its parent is synced.
-        for parent in created.iter().filter_map(|directory| directory.parent()) {
+        // This creates up to two directories (`plugins_with`), and one outlives
+        // a crash only once its parent is synced. Done every time: an earlier
+        // try may have created them and failed here.
+        for parent in self.directory.ancestors().skip(1).take(2) {
             pfs::sync_dir(parent)?;
         }
         self.prune();
