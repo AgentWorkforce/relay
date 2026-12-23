@@ -377,8 +377,16 @@ impl SessionDirectory for LocalSessions {
                     .cloned(),
             );
         }
-        let aside = targets.iter().filter(|t| t.kind == SessionKind::Aside);
-        present.extend(aside.filter(|t| self.find_session(t).is_some()).cloned());
+        let (aside, uid) = (&self.config.aside, self.config.uid);
+        present.extend(
+            targets
+                .iter()
+                .filter(|t| {
+                    t.kind == SessionKind::Aside
+                        && crate::relay::aside::present(aside, &*self.table, uid, &t.id)
+                })
+                .cloned(),
+        );
         present
     }
 

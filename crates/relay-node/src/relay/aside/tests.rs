@@ -216,7 +216,11 @@ fn only_chats_the_person_started_are_listed_and_only_while_aside_runs() {
         HashSet::from(["archived-chat".to_string()])
     );
 
+    let on_relay = |id: &str| present(&world.config, &world.table, UID, id);
+    assert!(on_relay(CHAT));
+    assert!(!on_relay("archived-chat") && !on_relay("gone-chat"));
     world.table.remove(DAEMON);
+    assert!(!present(&world.config, &world.table, UID, CHAT));
     assert_eq!(world.discovered(), Some(Vec::new()));
     assert_eq!(world.runs(), 0, "listing runs nothing");
 }
@@ -264,6 +268,10 @@ fn a_changed_schema_is_unknown_rather_than_empty() {
         .execute_batch("ALTER TABLE sessions RENAME COLUMN incognito TO private")
         .unwrap();
     assert_eq!(world.discovered(), None);
+    assert!(
+        present(&world.config, &world.table, UID, CHAT),
+        "a chat on the relay does not end because it cannot be read"
+    );
     assert!(matches!(world.send(), InjectOutcome::Waiting(_)));
     assert_eq!(world.runs(), 0);
 }

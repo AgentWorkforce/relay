@@ -319,6 +319,17 @@ pub fn session(
     (chat.personal && !chat.archived).then(|| listed(chat))
 }
 
+/// Whether the chat `id`, already on the relay, is still there: Aside runs,
+/// and its record does not say the chat is gone, archived or not the
+/// person's. One that cannot be read now is not gone; its messages wait.
+pub fn present(config: &AsideConfig, table: &dyn ProcessTable, uid: u32, id: &str) -> bool {
+    is_session_id(id)
+        && running(config, table, uid)
+        && find(config, id).map_or(true, |found| {
+            found.is_some_and(|(_, _, chat)| chat.personal && !chat.archived)
+        })
+}
+
 /// The ones of `ids` the person archived in Aside.
 pub fn archived_ids(config: &AsideConfig, ids: &[&str]) -> HashSet<String> {
     ids.iter()

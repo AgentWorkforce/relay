@@ -83,7 +83,16 @@ impl Receipt {
     /// Claims the message, durably, for one hand-over. `None` when another
     /// has it.
     pub fn begin(&self) -> io::Result<Option<Entry>> {
+        let created: Vec<&Path> = self
+            .directory
+            .ancestors()
+            .take_while(|directory| !directory.is_dir())
+            .collect();
         pfs::create_private_dir_all(&self.directory)?;
+        // A new directory outlives a crash only once its parent is synced.
+        for parent in created.iter().filter_map(|directory| directory.parent()) {
+            pfs::sync_dir(parent)?;
+        }
         self.prune();
         let entry = Entry {
             state: State::Pending,

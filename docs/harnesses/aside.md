@@ -30,8 +30,9 @@ The message still passes through Aside's own permission mode for that chat.
 
 Aside's daemon keeps each account's chats in `~/.aside/u/<n>/state.db`. The core
 reads `sessions` and `session_turns` there read-only and never writes under
-`~/.aside`. Columns it does not find make the state unknown: the list keeps its
-last rows, a delivery waits, and no answer is sent.
+`~/.aside`. While that state cannot be read, or lacks a column the core needs,
+it is unknown, not empty: no chat is offered to add, a chat already on the relay
+stays on it, a delivery waits, and no answer is sent.
 
 Chats are live while this user's Aside daemon runs. The daemon is recognised by
 the kernel's executable path (under

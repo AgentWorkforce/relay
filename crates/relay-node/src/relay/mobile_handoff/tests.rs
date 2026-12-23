@@ -1729,6 +1729,18 @@ async fn the_doorbell_rings_once_per_queued_message_and_carries_nothing() {
     let mut door = crate::relay::transport::CoreStream::connect(&socket_path)
         .await
         .unwrap();
+    // A request that claims an Aside chat never gets this session's doorbell.
+    door.write_all(
+        b"GET /claude/mobile-handoff/watch HTTP/1.1\r\nHost: relay\r\nX-Relay-Aside-Session: yowN_0123-abcdeF\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut refused = String::new();
+    read_until(&mut door, &mut refused, "aside_route_not_allowed").await;
+    assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+    let mut door = crate::relay::transport::CoreStream::connect(&socket_path)
+        .await
+        .unwrap();
     door.write_all(b"GET /claude/mobile-handoff/watch HTTP/1.1\r\nHost: relay\r\n\r\n")
         .await
         .unwrap();
