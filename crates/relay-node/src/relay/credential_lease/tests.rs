@@ -1035,6 +1035,13 @@ async fn a_revoke_answer_that_confirms_nothing_is_not_success() {
         (json!(false), json!("not_found"))
     );
     f.broker
+        .answer(200, json!({"ok": false, "code": "already_revoked"}));
+    let coded = f
+        .core
+        .revoke_credential_lease(&f.registration, &f.token, "cls_lease1")
+        .await;
+    assert_eq!(coded["reason"], "already_revoked");
+    f.broker
         .answer(200, json!({"ok": true, "revoked_at": iso_in(0)}));
     let confirmed = f
         .core
