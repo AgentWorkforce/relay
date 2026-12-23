@@ -71,15 +71,27 @@ const SKEW_MS: i64 = 60_000;
 /// How often held leases are checked for expiry and refresh.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(15);
 
-/// Where a credential's variables may point, per provider: each name must
-/// start with one of its provider's prefixes, so a broker can never hand a
-/// session `PATH`, `LD_PRELOAD` or another variable that changes what runs.
-fn env_prefixes(provider: &str) -> &'static [&'static str] {
+/// The variables a credential may set, per provider: exact names, each a
+/// token or an account identifier, so a broker can never hand a session
+/// `PATH`, `LD_PRELOAD`, `CLOUDSDK_PYTHON` or any other variable that
+/// changes what runs or where a credential is sent. Adding one is a
+/// contract change.
+pub fn env_names(provider: &str) -> &'static [&'static str] {
     match provider {
-        "gcp" => &["GOOGLE_", "CLOUDSDK_", "GCP_"],
-        "cloudflare" => &["CLOUDFLARE_", "CF_"],
-        "azure" => &["AZURE_", "ARM_"],
-        "posthog" => &["POSTHOG_"],
+        "gcp" => &[
+            "GOOGLE_OAUTH_ACCESS_TOKEN",
+            "CLOUDSDK_AUTH_ACCESS_TOKEN",
+            "GOOGLE_CLOUD_PROJECT",
+            "CLOUDSDK_CORE_PROJECT",
+        ],
+        "cloudflare" => &["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"],
+        "azure" => &[
+            "AZURE_ACCESS_TOKEN",
+            "AZURE_TENANT_ID",
+            "AZURE_SUBSCRIPTION_ID",
+            "AZURE_CLIENT_ID",
+        ],
+        "posthog" => &["POSTHOG_PERSONAL_API_KEY", "POSTHOG_PROJECT_ID"],
         _ => &[],
     }
 }
@@ -303,16 +315,10 @@ impl Credential {
         if vars.is_empty() || vars.len() > MAX_ENV_VARS {
             return None;
         }
-        let prefixes = env_prefixes(provider);
+        let allowed = env_names(provider);
         let mut env = Vec::with_capacity(vars.len());
         for (name, secret) in vars {
-            let name_ok = name.len() <= 128
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-                && prefixes
-                    .iter()
-                    .any(|prefix| name.len() > prefix.len() && name.starts_with(prefix));
+            let name_ok = allowed.contains(&name.as_str());
             let secret = secret.as_str()?;
             let value_ok = !secret.is_empty()
                 && secret.len() <= MAX_ENV_VALUE
@@ -430,18 +436,29 @@ impl Minted {
     }
 }
 
-/// An approval link, passed on only when it is a plain https URL (http on
-/// a loopback host, for a local Control).
+/// An approval link, passed on only when it parses as an https URL (http
+/// whose host really is loopback, for a local Control), with no user
+/// information that could disguise its host.
 fn approve_url(value: &str) -> Option<String> {
-    let plain = value.len() <= MAX_URL && !value.chars().any(|c| c.is_control() || c == ' ');
-    let loopback = ["http://127.0.0.1", "http://localhost", "http://[::1]"]
-        .iter()
-        .any(|origin| {
-            value
-                .strip_prefix(origin)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
-        });
-    (plain && (value.starts_with("https://") || loopback)).then(|| value.to_string())
+    if value.len() > MAX_URL || value.chars().any(|c| c.is_control() || c == ' ') {
+        return None;
+    }
+    let url = url::Url::parse(value).ok()?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let loopback = matches!(
+        url.host(),
+        Some(url::Host::Domain("localhost"))
+            | Some(url::Host::Ipv4(std::net::Ipv4Addr::LOCALHOST))
+            | Some(url::Host::Ipv6(std::net::Ipv6Addr::LOCALHOST))
+    );
+    let allowed = match url.scheme() {
+        "https" => url.host().is_some(),
+        "http" => loopback,
+        _ => false,
+    };
+    allowed.then(|| value.to_string())
 }
 
 /// Who asks the broker for a lease: the seam a workload access token
@@ -520,6 +537,9 @@ impl Held {
 pub struct Leases {
     held: Mutex<HashMap<(String, Target), Held>>,
     sweeping: AtomicBool,
+    /// Set (under the lock) when the core stops: nothing is held after it,
+    /// even a lease whose mint was in flight.
+    closed: AtomicBool,
 }
 
 impl std::fmt::Debug for Leases {
@@ -582,11 +602,16 @@ impl Leases {
         Some(issued_value(entry, true))
     }
 
-    fn insert(&self, agent_id: &str, held: Held) -> Value {
+    /// Holds `held`, unless the core has stopped (then it is dropped and
+    /// zeroed, and `None` is returned).
+    fn insert(&self, agent_id: &str, held: Held) -> Option<Value> {
+        let mut leases = self.lock();
+        if self.closed.load(Ordering::SeqCst) {
+            return None;
+        }
         let value = issued_value(&held, false);
-        self.lock()
-            .insert((agent_id.to_string(), held.lease.target.clone()), held);
-        value
+        leases.insert((agent_id.to_string(), held.lease.target.clone()), held);
+        Some(value)
     }
 
     /// Puts `held` in place of `agent_id`'s lease `replacing`, only while
@@ -594,6 +619,9 @@ impl Leases {
     /// brought back, and `held` is handed back instead.
     fn replace(&self, agent_id: &str, replacing: &str, held: Held) -> Result<Value, Held> {
         let mut leases = self.lock();
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(held);
+        }
         let key = (agent_id.to_string(), held.lease.target.clone());
         match leases.get(&key) {
             Some(current) if current.lease.lease_id == replacing => {
@@ -658,6 +686,13 @@ impl Leases {
     /// Drops every lease, zeroing each credential.
     pub fn clear(&self) {
         self.lock().clear();
+    }
+
+    /// Drops every lease and holds none from now on: the core is stopping.
+    pub fn close(&self) {
+        let mut leases = self.lock();
+        self.closed.store(true, Ordering::SeqCst);
+        leases.clear();
     }
 }
 
@@ -814,7 +849,10 @@ impl Core {
                     crate::relay::state::now_ms(),
                 );
                 let value = match replacing {
-                    None => self.credential_leases.insert(&registration.agent_id, held),
+                    None => match self.credential_leases.insert(&registration.agent_id, held) {
+                        Some(value) => value,
+                        None => return refused("unavailable", "stopping"),
+                    },
                     Some(old) => {
                         match self
                             .credential_leases
@@ -990,7 +1028,7 @@ impl Core {
                 let Some(core) = weak.upgrade() else { return };
                 let mut stop = core.shutdown_requested();
                 if core.stopping() {
-                    core.credential_leases.clear();
+                    core.credential_leases.close();
                     core.credential_leases
                         .sweeping
                         .store(false, Ordering::SeqCst);

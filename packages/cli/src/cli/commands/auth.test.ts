@@ -1,7 +1,7 @@
 import { Command } from 'commander';
 import { describe, expect, it, vi } from 'vitest';
 
-import { registerAuthCommands, type AuthDependencies } from './auth.js';
+import { leaseArguments, registerAuthCommands, type AuthDependencies } from './auth.js';
 
 class Exit extends Error {
   constructor(readonly code: number) {
@@ -86,5 +86,25 @@ describe('relay auth lease', () => {
     });
     expect(await exitCode(program, ['auth', 'lease', '--list'])).toBe(1);
     expect(run).not.toHaveBeenCalled();
+  });
+
+  it('keeps a leading end-of-options marker', async () => {
+    const { program, run } = harness();
+    await exitCode(program, ['auth', 'lease', '--', '--revoke', 'cl_1']);
+    expect(run).toHaveBeenCalledWith('/opt/relay/bin/agent-relay-node', [
+      'auth',
+      'lease',
+      '--',
+      '--revoke',
+      'cl_1',
+    ]);
+  });
+
+  it('reads the arguments after auth lease from the raw list', () => {
+    expect(leaseArguments(['node', 'relay', '--json', 'auth', 'lease', '--', '-x'], ['-x'])).toEqual([
+      '--',
+      '-x',
+    ]);
+    expect(leaseArguments([], ['--list'])).toEqual(['--list']);
   });
 });

@@ -11,9 +11,11 @@
 //!
 //! The credential goes to standard output only (shell `export` lines, or
 //! JSON with `--format json`) and nowhere else: never a file, never standard
-//! error. When the owner must approve first, nothing is printed to standard
-//! output, the approval link goes to standard error and the exit status is
-//! 3, so `eval "$(…)"` never runs anything else.
+//! error. When the owner must approve first, the approval link goes to
+//! standard error and the exit status is 3. In the default `env` format
+//! nothing is printed to standard output then, so `eval "$(…)"` never runs
+//! anything else. With `--format json` the answer (with its approval_ref,
+//! and no credential) is printed for scripts to read.
 
 use super::relay_commands::SessionSocket;
 use crate::relay::credential_lease::{is_plain_id, Target, MAX_TTL_SECS, MIN_TTL_SECS};
@@ -143,8 +145,18 @@ impl Lease {
 }
 
 /// `value` in single quotes for a POSIX shell.
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', r#"'\''"#))
+/// `value` in single quotes for a POSIX shell, appended to `out` (no
+/// intermediate copy of a secret).
+fn push_shell_quoted(out: &mut String, value: &str) {
+    out.push('\'');
+    for c in value.chars() {
+        if c == '\'' {
+            out.push_str(r#"'\''"#);
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\'');
 }
 
 /// What a lease answer prints: standard output, standard error and the exit
@@ -183,7 +195,11 @@ pub(super) fn print_lease(answer: &Value, format: Format) -> Result<Printed> {
                             ));
                         }
                         let value = value.as_str().unwrap_or_default();
-                        out.push_str(&format!("export {name}={}\n", shell_quote(value)));
+                        out.push_str("export ");
+                        out.push_str(name);
+                        out.push('=');
+                        push_shell_quoted(&mut out, value);
+                        out.push('\n');
                     }
                     out
                 }

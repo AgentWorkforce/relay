@@ -156,6 +156,9 @@ fn an_issued_answer_is_for_the_target_asked_with_provider_variables_only() {
     for env in [
         json!({"PATH": "/tmp/evil"}),
         json!({"LD_PRELOAD": "/tmp/evil.so"}),
+        json!({"CLOUDSDK_PYTHON": "/tmp/evil"}),
+        json!({"CLOUDSDK_GSUTIL_PYTHON": "/tmp/evil"}),
+        json!({"GOOGLE_APPLICATION_CREDENTIALS": "/tmp/key.json"}),
         json!({"CLOUDFLARE_API_TOKEN": "x"}),
         json!({"GOOGLE_": "x"}),
         json!({"google_token": "x"}),
@@ -201,6 +204,10 @@ fn approvals_refusals_and_outages_are_told_apart() {
         "http://agentrelay.com/approve",
         "https://a.test/x y",
         "http://localhost.evil.test/",
+        "http://localhost:80@evil.test/approve",
+        "http://127.0.0.1@evil.test/approve",
+        "https://user:pass@agentrelay.com/approve",
+        "file:///etc/passwd",
     ] {
         let Minted::ApprovalRequired { approve_url, .. } = minted(
             200,
@@ -696,4 +703,35 @@ async fn a_lease_is_never_handed_out_under_another_sign_in() {
         .store(8, std::sync::atomic::Ordering::SeqCst);
     f.core.sweep_leases().await;
     assert!(f.core.credential_leases.is_empty());
+}
+
+#[tokio::test]
+async fn nothing_is_held_once_the_core_has_stopped() {
+    let f = fixture(true);
+    f.core.stop().await;
+    // A mint whose answer arrives after the stop is not held.
+    f.broker.answer(200, issued("gcp:prod:readonly", 900, true));
+    let answer = f
+        .core
+        .lease_credential(&f.registration, &f.token, &request("gcp:prod:readonly"))
+        .await;
+    assert_eq!(
+        answer,
+        json!({"ok": false, "status": "unavailable", "reason": "stopping"})
+    );
+    assert!(f.core.credential_leases.is_empty());
+}
+
+#[test]
+fn each_provider_names_only_token_and_account_variables() {
+    for provider in PROVIDERS {
+        let names = env_names(provider);
+        assert!(!names.is_empty(), "{provider}");
+        for name in names {
+            assert!(
+                !name.contains("PYTHON") && !name.contains("PATH") && !name.contains("HOST"),
+                "{name}"
+            );
+        }
+    }
 }

@@ -645,7 +645,7 @@ impl Core {
     /// Stops every push channel and tells clients the daemon is going.
     pub async fn stop(&self) {
         // Leased provider credentials never outlive the core.
-        self.credential_leases.clear();
+        self.credential_leases.close();
         self.hub.shutting_down();
         self.push.lock().await.stop().await;
         self.stop_spawn_node().await;

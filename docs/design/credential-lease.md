@@ -67,11 +67,20 @@ revokes it at the broker.
   They are freed when the request ends but not zeroed. The guarantee is
   that no copy is kept, written to disk or logged, and that the held copy
   is zeroed when it lapses.
-- A credential's variable names must start with a prefix for its provider
-  (gcp `GOOGLE_`/`CLOUDSDK_`/`GCP_`, cloudflare `CLOUDFLARE_`/`CF_`, azure
-  `AZURE_`/`ARM_`, posthog `POSTHOG_`). Values may not contain control
-  characters. This means a broker answer can never set `PATH`,
-  `LD_PRELOAD` or similar variables through `eval`.
+- A credential may set only these exact variables, each a token or an
+  account identifier. Adding one is a contract change.
+  - gcp: `GOOGLE_OAUTH_ACCESS_TOKEN`, `CLOUDSDK_AUTH_ACCESS_TOKEN`,
+    `GOOGLE_CLOUD_PROJECT`, `CLOUDSDK_CORE_PROJECT`
+  - cloudflare: `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`
+  - azure: `AZURE_ACCESS_TOKEN`, `AZURE_TENANT_ID`,
+    `AZURE_SUBSCRIPTION_ID`, `AZURE_CLIENT_ID`
+  - posthog: `POSTHOG_PERSONAL_API_KEY`, `POSTHOG_PROJECT_ID`
+
+  Values may not contain control characters, and a credential carries at
+  most 16 variables. This means a broker answer can never set `PATH`,
+  `LD_PRELOAD`, `CLOUDSDK_PYTHON`, a host, or any other variable that changes
+  what runs or where a credential goes, through `eval`.
+
 - None of the lease commands are in the Codex sandbox allowlist
   (`session_cli::ALLOWED_SUBCOMMANDS`). A relayed message cannot get a
   sandboxed session to lease a credential without a person allowing the
@@ -145,8 +154,8 @@ requests, failed authentication (401) and outages (5xx).
 The node rejects an `issued` answer for a different target, one that has
 already expired, one that expires more than 12 hours out (plus one minute of
 skew), and one whose credential fails the variable rules above. An
-`approve_url` is passed on only if it is plain `https` (or `http` on a
-loopback host).
+`approve_url` is passed on only if it parses as `https`, or as `http` whose
+host is loopback, with no user information in the URL.
 
 ### List: `POST /workspaces/{ws}/credential-leases/list`
 

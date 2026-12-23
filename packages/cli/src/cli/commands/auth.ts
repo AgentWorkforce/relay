@@ -22,6 +22,9 @@ import { findDesktopProbe, InvalidDesktopProbeError } from '../lib/desktop-prese
 import { defaultExit } from '../lib/exit.js';
 import { RELAY_NODE_PATH_ENV, getCanonicalRelayNodePath, isUsableBinary } from '../lib/install-paths.js';
 
+/** The `process.exit` wrapper: `defaultExit` in production, a mock in tests. */
+export type ExitFn = (code: number) => never;
+
 export interface AuthDependencies {
   /** The explicit core binary (`AGENT_RELAY_NODE_PATH`), else the canonical slot. */
   relayNodePath: () => string;
@@ -33,7 +36,7 @@ export interface AuthDependencies {
   /** Runs `file args` with inherited standard streams; its exit status. */
   run: (file: string, args: string[]) => number;
   error: (...args: unknown[]) => void;
-  exit: (code: number) => never;
+  exit: ExitFn;
 }
 
 function defaultDependencies(): AuthDependencies {
@@ -72,6 +75,25 @@ export function coreBinary(deps: AuthDependencies): string | null {
   return deps.desktopProbe();
 }
 
+/**
+ * The arguments typed after `auth lease`, exactly: Commander drops a
+ * leading `--` from the parsed ones, so they are read from the raw argument
+ * list when it holds `auth lease`, else the parsed ones are used.
+ * @param raw - The root command's raw arguments.
+ * @param parsed - The arguments Commander passed to the action.
+ * @returns The arguments to hand to the core after `auth lease`.
+ */
+export function leaseArguments(raw: readonly string[], parsed: readonly string[]): string[] {
+  const at = raw.findIndex((word, i) => word === 'auth' && raw[i + 1] === 'lease');
+  return at >= 0 ? raw.slice(at + 2) : [...parsed];
+}
+
+/**
+ * Registers `relay auth lease`, which hands off to the Agent Relay core.
+ * @param program - The root CLI program.
+ * @param overrides - Dependencies to replace, such as test doubles.
+ * @returns Nothing.
+ */
 export function registerAuthCommands(program: Command, overrides: Partial<AuthDependencies> = {}): void {
   const deps = { ...defaultDependencies(), ...overrides };
   const auth = program.command('auth').description('Short-lived provider credentials for this session');
@@ -84,7 +106,7 @@ export function registerAuthCommands(program: Command, overrides: Partial<AuthDe
     .allowUnknownOption()
     .allowExcessArguments()
     .argument('[args...]', 'Arguments for agent-relay-node auth lease (see --help)')
-    .action((args: string[] = []) => {
+    .action((args: string[] = [], _options: unknown, command: Command) => {
       const binary = coreBinary(deps);
       if (!binary) {
         deps.error(
@@ -93,6 +115,9 @@ export function registerAuthCommands(program: Command, overrides: Partial<AuthDe
         deps.exit(1);
         return;
       }
-      deps.exit(deps.run(binary, ['auth', 'lease', ...args]));
+      let root: Command = command;
+      while (root.parent) root = root.parent;
+      const raw = (root as unknown as { rawArgs?: string[] }).rawArgs ?? [];
+      deps.exit(deps.run(binary, ['auth', 'lease', ...leaseArguments(raw, args)]));
     });
 }
