@@ -44,6 +44,20 @@ fn safe_bash_commands_are_visible_without_forwarding_secrets_or_other_inputs() {
     assert!(also_safe
         .description
         .contains("```\ngit status --short\n```"));
+    for (index, command) in DISPLAYABLE_COMMANDS.iter().enumerate() {
+        assert!(command.is_ascii() && !command.contains('`'));
+        assert!(command.chars().all(|c| !c.is_control()));
+        assert_eq!(
+            crate::relay::harness::diagnostics::redact(command),
+            *command
+        );
+        let notice = tool(
+            session,
+            &format!("allowlisted-{index}"),
+            json!({"tool_name": "Bash", "input": {"command": command}}),
+        );
+        assert!(notice.description.contains(&format!("```\n{command}\n```")));
+    }
     let piped = tool(
         session,
         "1",
@@ -63,6 +77,9 @@ fn safe_bash_commands_are_visible_without_forwarding_secrets_or_other_inputs() {
             "printf ghp_literal | gh auth login --with-token".to_string(),
         ),
         ("unknown-secret", "echo arbitrary-private-value".to_string()),
+        ("trailing-space", "git status --short ".to_string()),
+        ("double-space", "git  status".to_string()),
+        ("extra-argument", "npm test -- --x".to_string()),
         ("newline", "cargo test\nrm -rf /".to_string()),
         ("bidi", "cargo test \u{202e} hidden".to_string()),
         ("word-joiner", "cargo \u{2060}test --lib".to_string()),

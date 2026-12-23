@@ -25,6 +25,20 @@ const REQUEST_TTL: Duration = Duration::from_secs(300);
 /// Tools that only change files in Claude's folder.
 const FILE_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 
+/// Exact commands whose text carries no caller-supplied arguments.
+const DISPLAYABLE_COMMANDS: &[&str] = &[
+    "pwd",
+    "git status",
+    "git status --short",
+    "git diff --check",
+    "cargo test --lib",
+    "cargo fmt --check",
+    "npm test",
+    "npm run lint",
+    "npm run typecheck",
+    "npm run build",
+];
+
 /// Choice labels fixed and harmless enough to show over Relaycast.
 const SAFE_LABELS: [&str; 10] = [
     "install", "cancel", "allow", "deny", "approve", "reject", "yes", "no", "continue", "stop",
@@ -138,18 +152,6 @@ fn bash_description(input: &Value) -> String {
     // These exact commands carry no user-supplied arguments. Do not replace
     // this with a redactor-only check: an arbitrary shell literal may be a
     // credential that Relay does not recognize or have in its environment.
-    const DISPLAYABLE_COMMANDS: &[&str] = &[
-        "pwd",
-        "git status",
-        "git status --short",
-        "git diff --check",
-        "cargo test --lib",
-        "cargo fmt --check",
-        "npm test",
-        "npm run lint",
-        "npm run typecheck",
-        "npm run build",
-    ];
     let Some(command) = input["command"].as_str() else {
         return WITHHELD.into();
     };
