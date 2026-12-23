@@ -703,9 +703,9 @@ fn parse_answer_with(text: &str, tidy: fn(&str) -> String) -> Option<(String, St
 pub struct Answer {
     pub values: Vec<String>,
     pub shown: String,
-    /// `shown` with its chosen options by number alone, where it has
-    /// words beside them: what `answer_line` gives the session where the
-    /// full line would not fit.
+    /// `shown` with its chosen options by number alone (and any words
+    /// typed beside them as they are), where it chose options: what
+    /// `answer_line` gives the session where the full line would not fit.
     pub brief: Option<String>,
 }
 
@@ -806,8 +806,16 @@ fn resolve_one(
     Ok(Answer {
         values,
         shown,
-        brief: None,
+        brief: Some(numbered(chosen.iter().copied())),
     })
+}
+
+/// Chosen option `numbers` (counted from 1) as `brief` gives them.
+pub fn numbered(numbers: impl Iterator<Item = usize>) -> String {
+    numbers
+        .map(|number| number.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// What `answer_line` adds where even its shortest form does not fit, so

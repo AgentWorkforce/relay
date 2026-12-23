@@ -4862,3 +4862,45 @@ fn a_long_session_line_keeps_every_question_s_typed_words() {
         &line[line.len() - 120..]
     );
 }
+
+#[test]
+fn a_choice_only_answer_with_long_labels_gives_way_to_a_later_condition() {
+    let ask = |header: &str, labels: Vec<String>| Question {
+        id: String::new(),
+        header: header.into(),
+        text: String::new(),
+        options: labels
+            .into_iter()
+            .map(|label| Choice {
+                label,
+                description: String::new(),
+            })
+            .collect(),
+        multi: true,
+        free: true,
+    };
+    let labels: Vec<String> = (0..10).map(|n| format!("{n}{}", "L".repeat(189))).collect();
+    let first = ask("First", labels.clone());
+    let second = ask("Second", vec!["go".into(), "stop".into()]);
+    let questions = [first.clone(), second.clone()];
+    // First: all ten long labels by number (as text::resolve gives them).
+    let all = (1..=10)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let chose = text::resolve(std::slice::from_ref(&first), &all).unwrap();
+    assert_eq!(
+        chose[0].brief.as_deref(),
+        Some("1, 2, 3, 4, 5, 6, 7, 8, 9, 10")
+    );
+    let words = format!("{} only after a backup", "w".repeat(2_280));
+    let typed = Answer {
+        values: vec!["go".into(), words.clone()],
+        shown: format!("1. go, {words}"),
+        brief: Some(format!("1, {words}")),
+    };
+    let line = text::answer_line("q0123abcd", &questions, &[chose[0].clone(), typed]);
+    assert!(!line.ends_with(text::CUT_NOTE));
+    assert!(line.starts_with("[Answer to question q0123abcd] First: 1, 2, 3"));
+    assert!(line.ends_with("only after a backup"));
+}

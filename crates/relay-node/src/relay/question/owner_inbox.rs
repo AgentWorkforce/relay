@@ -16,7 +16,7 @@
 //! two options read as yes and no (approve/deny, allow/deny), whose ids are
 //! `yes` and `no` so the apps can show them as a swipe.
 
-use super::text::{Answer, Choice, Question};
+use super::text::{numbered, Answer, Choice, Question};
 use crate::relay::store::SessionKind;
 use serde_json::{json, Map, Value};
 
@@ -405,7 +405,10 @@ fn answered(question: &Question, view: &Value) -> Option<Answer> {
             .map(|(index, label)| format!("{}. {label}", index + 1))
             .collect::<Vec<_>>()
             .join(", ");
-        let mut brief = None;
+        // The choices by number alone, from the ids chosen (never from
+        // labels, which two options may share), for a line too long to
+        // name them.
+        let mut brief = numbered(chosen.iter().map(|index| index + 1));
         // Words typed beside the choices (`allow_other` with `multi_select`)
         // are part of the answer: a condition such as "only after a backup"
         // must reach the session, not be dropped for the labels.
@@ -417,22 +420,14 @@ fn answered(question: &Question, view: &Value) -> Option<Answer> {
             if let Some(other) = typed_beside(view, &held, &values) {
                 let other = cut(&other, MAX_QUESTION);
                 shown = format!("{shown}, {other}");
-                // The choices by number alone, from the ids chosen (never
-                // from labels, which two options may share), for a line
-                // too long to name them.
-                let numbers = chosen
-                    .iter()
-                    .map(|index| (index + 1).to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                brief = Some(format!("{numbers}, {other}"));
+                brief = format!("{brief}, {other}");
                 values.push(other);
             }
         }
         return Some(Answer {
             values,
             shown,
-            brief,
+            brief: Some(brief),
         });
     }
     let words = view["answer"].as_str().unwrap_or_default().trim();
@@ -470,7 +465,7 @@ fn answered(question: &Question, view: &Value) -> Option<Answer> {
             return Some(Answer {
                 values,
                 shown,
-                brief: None,
+                brief: Some(numbered(chosen.iter().copied())),
             });
         }
     }
@@ -484,7 +479,7 @@ fn answered(question: &Question, view: &Value) -> Option<Answer> {
         return Some(Answer {
             shown: format!("{}. {label}", index + 1),
             values: vec![label],
-            brief: None,
+            brief: Some((index + 1).to_string()),
         });
     }
     if !question.free && !question.options.is_empty() {
@@ -717,7 +712,7 @@ mod tests {
             Status::Answered(Answer {
                 values: vec!["No".into()],
                 shown: "2. No".into(),
-                brief: None
+                brief: Some("2".into())
             })
         );
         // #466's single choice id alone is read too.
@@ -727,7 +722,7 @@ mod tests {
             Status::Answered(Answer {
                 values: vec!["Yes".into()],
                 shown: "1. Yes".into(),
-                brief: None
+                brief: Some("1".into())
             })
         );
     }
@@ -741,7 +736,7 @@ mod tests {
             Status::Answered(Answer {
                 values: vec!["c".into(), "a".into()],
                 shown: "3. c, 1. a".into(),
-                brief: None
+                brief: Some("3, 1".into())
             })
         );
         let single = question(&["a", "b", "c"], false, false);
@@ -791,7 +786,7 @@ mod tests {
             Status::Answered(Answer {
                 values: vec!["Deploy".into(), "Notify".into()],
                 shown: "1. Deploy, 3. Notify".into(),
-                brief: None
+                brief: Some("1, 3".into())
             })
         );
         // A question that takes no words takes none beside its choices.
@@ -801,7 +796,7 @@ mod tests {
             Status::Answered(Answer {
                 values: vec!["Deploy".into(), "Notify".into()],
                 shown: "1. Deploy, 3. Notify".into(),
-                brief: None
+                brief: Some("1, 3".into())
             })
         );
     }
@@ -873,7 +868,7 @@ mod tests {
             Status::Answered(Answer {
                 values: vec!["b".into()],
                 shown: "2. b".into(),
-                brief: None
+                brief: Some("2".into())
             })
         );
     }
