@@ -54,6 +54,10 @@ pub const MIN_TTL_SECS: u64 = 60;
 /// hour). The broker clamps further, to its rule's `max_ttl_seconds`.
 pub const MAX_TTL_SECS: u64 = 60 * 60;
 
+/// The longest a listed lease may run, in seconds: a broker may hold leases
+/// longer than this node asks for (Control's cap is 12 hours).
+const LISTED_LEASE_MAX_SECS: u64 = 12 * 60 * 60;
+
 /// The wire contract version every broker request carries as `v`.
 pub const CONTRACT_VERSION: u64 = 1;
 /// The lease asked for when the session names no TTL, in seconds.
@@ -266,8 +270,14 @@ impl LeaseInfo {
         })
     }
 
-    /// Reads the broker's lease object, which must be for `target`.
-    fn from_broker(value: &Value, target: &Target, now_ms: i64) -> Option<LeaseInfo> {
+    /// Reads the broker's lease object, which must be for `target` and
+    /// expire within `longest_secs` (plus skew) of `now_ms`.
+    fn from_broker(
+        value: &Value,
+        target: &Target,
+        longest_secs: u64,
+        now_ms: i64,
+    ) -> Option<LeaseInfo> {
         let text = |key: &str| value[key].as_str().map(str::to_string);
         let lease_id = text("lease_id").filter(|id| is_plain_id(id))?;
         // The broker answers for the target asked for, never another.
@@ -276,7 +286,7 @@ impl LeaseInfo {
         }
         let expires_at = text("expires_at")?;
         let expires_at_ms = crate::parse_iso_ms(&expires_at)?;
-        let longest = now_ms + (MAX_TTL_SECS as i64) * 1000 + SKEW_MS;
+        let longest = now_ms + (longest_secs as i64) * 1000 + SKEW_MS;
         if expires_at_ms <= now_ms || expires_at_ms > longest {
             return None;
         }
@@ -292,9 +302,11 @@ impl LeaseInfo {
             // Issued without an owner approval (under a pre-approved rule or
             // grant), a lease can be minted again without asking; a broker
             // may also say so outright.
+            // Only an explicit `"approval_id": null` says so: a missing field
+            // proves nothing.
             refreshable: value["refreshable"]
                 .as_bool()
-                .unwrap_or(value["approval_id"].is_null()),
+                .unwrap_or(value.get("approval_id") == Some(&Value::Null)),
             approval_id: text("approval_id").filter(|id| is_plain_id(id)),
         })
     }
@@ -420,7 +432,7 @@ impl Minted {
         };
         match body["status"].as_str() {
             Some("issued") if success => {
-                let lease = LeaseInfo::from_broker(&body["lease"], target, now_ms);
+                let lease = LeaseInfo::from_broker(&body["lease"], target, MAX_TTL_SECS, now_ms);
                 let credential = Credential::from_broker(&body["credential"], &target.provider);
                 match (lease, credential) {
                     (Some(lease), Some(credential)) => Minted::Issued { lease, credential },
@@ -747,6 +759,27 @@ fn issued_value(held: &Held, cached: bool) -> Value {
     })
 }
 
+/// Whether `id` is an owner approval's own id (`apv_…`), redeemable as it is.
+fn is_approval_ref(id: &str) -> bool {
+    crate::relay::delegation::is_approval_id(id)
+}
+
+/// The machine an address host names, as the brokers read it (Cloud's
+/// `addressMachine`): lowercased, a trailing `-<15–20 digits>` (a
+/// registration's snowflake id) dropped.
+pub fn address_machine(host: &str) -> String {
+    let host = host.to_lowercase();
+    if let Some((stem, suffix)) = host.rsplit_once('-') {
+        if (15..=20).contains(&suffix.len())
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+            && !stem.is_empty()
+        {
+            return stem.to_string();
+        }
+    }
+    host
+}
+
 /// A broker answer's own object: Control's `{"data":{…}}` unwrapped, Cloud's
 /// bare body as it is.
 fn unwrap_data(body: &Value) -> &Value {
@@ -763,8 +796,11 @@ fn refused(status: &str, reason: &str) -> Value {
 
 impl Core {
     /// This computer's node name, as a lease's `machine`.
-    fn lease_machine(&self) -> String {
-        crate::relay::spawn::node_name(&self.machine_prefix)
+    /// The machine `registration`'s agent is on, as the broker derives it
+    /// from the agent's proven address: the address's host, lowercased,
+    /// without a per-registration numeric suffix (`desk-2564…` → `desk`).
+    fn lease_machine(&self, registration: &Registration) -> String {
+        address_machine(&registration.machine_address(&self.machine_prefix))
     }
 
     /// The sign-in a lease would be issued under now, if any.
@@ -863,7 +899,7 @@ impl Core {
             token,
         };
         let mut body = caller.fields();
-        body.insert("machine_id".into(), json!(self.lease_machine()));
+        body.insert("machine_id".into(), json!(self.lease_machine(registration)));
         body.insert("target".into(), json!(request.target.to_string()));
         body.insert("ttl_seconds".into(), json!(request.ttl_seconds));
         if let Some(approval) = &request.approval_ref {
@@ -946,9 +982,13 @@ impl Core {
                     "{target} for {} needs owner approval {approval_ref}",
                     registration.agent_id
                 ));
+                // An approval request id (`apq_…`) is not an approval: it is
+                // redeemable only once approved, by the approval's own id
+                // (`apv_…`), unless the broker resolves request ids itself.
                 json!({"ok": false, "status": "approval_required",
-                    "approval_ref": approval_ref, "approve_url": approve_url,
-                    "expires_at": expires_at})
+                    "approval_request_id": approval_ref,
+                    "approval_ref": is_approval_ref(&approval_ref).then_some(&approval_ref),
+                    "approve_url": approve_url, "expires_at": expires_at})
             }
             Minted::Pending { approval_ref } => {
                 json!({"ok": false, "status": "pending", "approval_ref": approval_ref})
@@ -1014,6 +1054,7 @@ impl Core {
                                 LeaseInfo::from_broker(
                                     lease,
                                     &target,
+                                    LISTED_LEASE_MAX_SECS,
                                     crate::relay::state::now_ms(),
                                 )
                                 .map(|lease| lease.to_value())
@@ -1055,6 +1096,25 @@ impl Core {
             None => Err(CloudError::SignedOut),
         };
         match answer {
+            // A 2xx that refuses outright, or is not a revoke answer at all,
+            // is no confirmation.
+            Ok(answer)
+                if (200..300).contains(&answer.status)
+                    && unwrap_data(&answer.body)["ok"] == false =>
+            {
+                let reason = unwrap_data(&answer.body)["reason"]
+                    .as_str()
+                    .filter(|reason| is_code(reason))
+                    .unwrap_or("refused");
+                json!({"ok": false, "dropped": dropped, "status": "denied", "reason": reason})
+            }
+            Ok(answer)
+                if (200..300).contains(&answer.status)
+                    && !unwrap_data(&answer.body)["lease"].is_object()
+                    && unwrap_data(&answer.body)["ok"] != true =>
+            {
+                json!({"ok": false, "dropped": dropped, "status": "unavailable", "reason": "invalid_broker_answer"})
+            }
             // `{"v":1,"lease":{…},"upstream_revoked":…}`, or Control's
             // `{"data":{"lease":{…}}}`.
             Ok(answer) if (200..300).contains(&answer.status) => {

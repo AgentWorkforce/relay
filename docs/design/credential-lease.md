@@ -134,7 +134,9 @@ The node keeps this behind one seam (`credential_lease::Caller`).
 ```
 
 The schema is strict: no other fields. `machine_id` is advisory; the broker
-uses the proven address host and refuses a mismatch (`wrong_machine`).
+uses the proven address host and refuses a mismatch (`wrong_machine`). The
+node derives it the same way from the session's own address: the host,
+lowercased, with a trailing `-<15–20 digits>` registration id dropped.
 `approval_ref` is sent only on the retry after an owner approval.
 
 Answers:
@@ -173,8 +175,11 @@ Answers:
   mint it again near expiry when the session asked for `--refresh`.
 
 - `202` `{"v": 1, "status": "approval_required", "approval_request_id": "apq_…", "approve_url": "https://…", "expires_at": "…"}`.
-  The CLI shows the link and exits 3. Once the owner approves, run the
-  command again with `--approval-ref` and the approval id.
+  The CLI shows the link and exits 3. The socket answer carries
+  `approval_request_id`, plus `approval_ref` only when the broker returned
+  an approval's own id (`apv_…`). An `apq_…` request id is not presented as
+  redeemable: once the owner approves, retry with `--approval-ref` and the
+  approval's `apv_` id. Control also resolves `--approval-ref apq_…` itself.
 - `403` (or `400` for `invalid_target`) `{"v": 1, "status": "denied", "reason": …}`.
   Reasons: `not_enabled`, `not_delegate`, `out_of_scope`, `wrong_machine`,
   `ttl_exceeded`, `tier_o_required`, `no_approval`, `expired`, `revoked`,

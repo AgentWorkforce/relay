@@ -464,7 +464,7 @@ async fn a_lease_is_asked_for_as_the_sessions_agent_and_then_held() {
     assert_eq!(calls[0].0, "/workspaces/cloud-workspace/credential-leases");
     assert_eq!(
         calls[0].1,
-        json!({"v": 1, "agent_id": AGENT, "agent_token": "at_worker", "machine_id": "test-desk-desktop",
+        json!({"v": 1, "agent_id": AGENT, "agent_token": "at_worker", "machine_id": "test-desk-agent_worker",
             "target": "gcp:prod:readonly", "ttl_seconds": 900})
     );
     // Asked again while fresh: held, without asking the broker.
@@ -521,7 +521,8 @@ async fn an_owner_approval_is_surfaced_then_redeemed() {
         .await;
     assert_eq!(
         asked,
-        json!({"ok": false, "status": "approval_required", "approval_ref": "apv_7Q2abcdEF",
+        json!({"ok": false, "status": "approval_required", "approval_request_id": "apv_7Q2abcdEF",
+            "approval_ref": "apv_7Q2abcdEF",
             "approve_url": "https://agentrelay.test/approve/apv_7Q2abcdEF", "expires_at": null})
     );
     assert!(f.core.credential_leases.is_empty());
@@ -974,4 +975,96 @@ async fn revoke_reads_cloud_and_control_answers() {
         .revoke_credential_lease(&f.registration, &f.token, "cls_lease2")
         .await;
     assert_eq!(enveloped["ok"], true);
+}
+
+#[test]
+fn the_machine_is_read_from_the_address_as_the_broker_reads_it() {
+    assert_eq!(
+        address_machine("finn-mac-mini-256200386404040704"),
+        "finn-mac-mini"
+    );
+    assert_eq!(address_machine("Linuyc-Desktop"), "linuyc-desktop");
+    assert_eq!(address_machine("desk-agent_worker"), "desk-agent_worker");
+    assert_eq!(
+        address_machine("desk-12345"),
+        "desk-12345",
+        "too short for a snowflake"
+    );
+    assert_eq!(address_machine("256200386404040704"), "256200386404040704");
+}
+
+#[tokio::test]
+async fn an_approval_request_id_is_not_offered_as_redeemable() {
+    let f = fixture(true);
+    f.broker.answer(
+        202,
+        json!({"v": 1, "status": "approval_required", "approval_request_id": "apq_9Zx8Yw7Vu6",
+            "approve_url": "https://agentrelay.test/approvals/apq_9Zx8Yw7Vu6", "expires_at": iso_in(600)}),
+    );
+    let asked = f
+        .core
+        .lease_credential(&f.registration, &f.token, &request("gcp:prod:write"))
+        .await;
+    assert_eq!(asked["approval_request_id"], "apq_9Zx8Yw7Vu6");
+    assert_eq!(asked["approval_ref"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_revoke_answer_that_confirms_nothing_is_not_success() {
+    let f = fixture(true);
+    for body in [Value::Null, json!({}), json!({"v": 1}), json!({"data": {}})] {
+        f.broker.answer(200, body.clone());
+        let answer = f
+            .core
+            .revoke_credential_lease(&f.registration, &f.token, "cls_lease1")
+            .await;
+        assert_eq!(
+            (answer["ok"].clone(), answer["reason"].clone()),
+            (json!(false), json!("invalid_broker_answer")),
+            "{body}"
+        );
+    }
+    f.broker
+        .answer(200, json!({"ok": false, "reason": "not_found"}));
+    let refused = f
+        .core
+        .revoke_credential_lease(&f.registration, &f.token, "cls_lease1")
+        .await;
+    assert_eq!(
+        (refused["ok"].clone(), refused["reason"].clone()),
+        (json!(false), json!("not_found"))
+    );
+    f.broker
+        .answer(200, json!({"ok": true, "revoked_at": iso_in(0)}));
+    let confirmed = f
+        .core
+        .revoke_credential_lease(&f.registration, &f.token, "cls_lease1")
+        .await;
+    assert_eq!(confirmed["ok"], true);
+}
+
+#[tokio::test]
+async fn a_listed_lease_may_run_longer_than_this_node_asks() {
+    let f = fixture(true);
+    let mut long = issued("gcp:prod:readonly", 6 * 3600, true)["lease"].clone();
+    long["lease_id"] = json!("cls_longlease1");
+    f.broker.answer(200, json!({"data": {"leases": [long]}}));
+    let listed = f
+        .core
+        .list_credential_leases(&f.registration, &f.token)
+        .await;
+    assert_eq!(listed["broker"][0]["lease_id"], "cls_longlease1");
+}
+
+#[test]
+fn only_an_explicit_null_approval_makes_a_lease_refreshable() {
+    let target = gcp();
+    let mut answer = issued("gcp:prod:readonly", 900, true);
+    let lease = answer["lease"].as_object_mut().unwrap();
+    lease.remove("refreshable");
+    lease.remove("approval_id");
+    let Minted::Issued { lease, .. } = Minted::from_answer(201, &answer, &target, now()) else {
+        panic!("not issued");
+    };
+    assert!(!lease.refreshable, "no approval_id field proves nothing");
 }
