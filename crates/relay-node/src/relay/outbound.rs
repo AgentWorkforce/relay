@@ -37,6 +37,7 @@ use crate::relay::connect_presence::RosterEntry;
 use crate::relay::daemon::Core;
 use crate::relay::links::Endpoint;
 use crate::relay::peer::current_uid;
+use crate::relay::process::ProcessInfo;
 use crate::relay::protocol::{ErrorKind, RpcError};
 use crate::relay::sdk_gaps;
 use crate::relay::sessions::{CallerMiss, DiscoveredSession, UnreadableSessionFile};
@@ -641,25 +642,42 @@ impl Outbound {
             return Err(OutboundError::not_this_user());
         }
         let give_up = tokio::time::Instant::now() + caller::WAIT;
+        let has_token = SEND_TOKEN
+            .try_with(|token| token.is_some())
+            .unwrap_or(false);
+        let original = if has_token {
+            let directory = self.core.plugins.sessions.clone();
+            tokio::task::spawn_blocking(move || directory.caller_process(pid))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         match caller_session(&self.core, pid).await {
             Ok(session) => Ok(session),
             Err(CallerMiss::Unreadable(file)) => Err(OutboundError::session_file_unreadable(&file)),
-            Err(CallerMiss::CodexHistoryUnavailable) => match self.token_caller(pid).await {
+            Err(CallerMiss::CodexHistoryUnavailable) => match self.token_caller(original).await {
                 Some(session) => Ok(session),
                 None => Err(OutboundError::codex_history_unavailable()),
             },
-            Err(CallerMiss::Unattributed) => match self.token_caller(pid).await {
+            Err(CallerMiss::Unattributed) => match self.token_caller(original).await {
                 Some(session) => Ok(session),
                 None => Err(OutboundError::not_a_session()),
             },
-            // The token is not tried again after the wait: it is checked
-            // against `pid`, which may be another process's by then.
-            Err(CallerMiss::Contested(contest)) => match self.token_caller(pid).await {
-                Some(session) => Ok(session),
-                None => caller::settled(&self.core.plugins.sessions, *contest, give_up)
-                    .await
-                    .map_err(|_| OutboundError::not_a_session()),
-            },
+            // The token is not tried again after the wait. A token-bearing
+            // request whose caller changed during the first look is refused.
+            Err(CallerMiss::Contested(contest)) => {
+                if has_token && original != Some(contest.caller) {
+                    return Err(OutboundError::not_a_session());
+                }
+                match self.token_caller(original).await {
+                    Some(session) => Ok(session),
+                    None => caller::settled(&self.core.plugins.sessions, *contest, give_up)
+                        .await
+                        .map_err(|_| OutboundError::not_a_session()),
+                }
+            }
             Err(CallerMiss::NotASession) => Err(OutboundError::not_a_session()),
         }
     }
@@ -670,7 +688,8 @@ impl Outbound {
     /// only for the registration the token was minted for, and only when
     /// that session is one the caller's own host process holds
     /// (`SessionDirectory::caller_among_held`). Anything else names nobody.
-    async fn token_caller(&self, pid: i32) -> Option<DiscoveredSession> {
+    async fn token_caller(&self, original: Option<ProcessInfo>) -> Option<DiscoveredSession> {
+        let original = original?;
         let token = SEND_TOKEN.try_with(Clone::clone).ok().flatten()?;
         if !crate::relay::session_tokens::well_formed(&token)
             || !self.core.store.read(|store| store.session_send_tokens_on())
@@ -686,7 +705,7 @@ impl Outbound {
             return None;
         }
         let directory = self.core.plugins.sessions.clone();
-        tokio::task::spawn_blocking(move || directory.caller_among_held(pid, &target))
+        tokio::task::spawn_blocking(move || directory.caller_among_held(original, &target))
             .await
             .ok()
             .flatten()

@@ -3741,26 +3741,36 @@ mod tests {
         assert_eq!(
             world
                 .sessions
-                .caller_among_held(410, &held(THREAD))
+                .caller_among_held(world.table.process(410).unwrap(), &held(THREAD))
                 .map(|row| row.target),
             Some(held(THREAD))
         );
         assert_eq!(
             world
                 .sessions
-                .caller_among_held(410, &held(second))
+                .caller_among_held(world.table.process(410).unwrap(), &held(second))
                 .map(|row| row.target),
             Some(held(second))
         );
+        let original = world.table.process(410).unwrap();
+        world.table.insert(410, process(400, 141));
+        assert!(world
+            .sessions
+            .caller_among_held(original, &held(THREAD))
+            .is_none());
+        world.table.insert(410, process(400, 140));
         // A chat this app-server does not hold, or a session of another kind.
         let elsewhere = "019a0000-0000-7000-8000-0000000000b3";
         assert!(world
             .sessions
-            .caller_among_held(410, &held(elsewhere))
+            .caller_among_held(world.table.process(410).unwrap(), &held(elsewhere))
             .is_none());
         assert!(world
             .sessions
-            .caller_among_held(410, &Target::new(SessionKind::ClaudeTerminal, CLAUDE))
+            .caller_among_held(
+                world.table.process(410).unwrap(),
+                &Target::new(SessionKind::ClaudeTerminal, CLAUDE)
+            )
             .is_none());
         // One chat: not a host of several sessions, so a token picks
         // nothing (its tools carry `CODEX_THREAD_ID`, which the lock proves).
@@ -3775,7 +3785,7 @@ mod tests {
         );
         assert!(world
             .sessions
-            .caller_among_held(410, &held(THREAD))
+            .caller_among_held(world.table.process(410).unwrap(), &held(THREAD))
             .is_none());
         // A CLI Codex is not a multi-session host.
         world.table.insert(
@@ -3789,7 +3799,7 @@ mod tests {
         );
         assert!(world
             .sessions
-            .caller_among_held(410, &held(second))
+            .caller_among_held(world.table.process(410).unwrap(), &held(second))
             .is_none());
     }
 
@@ -4296,7 +4306,7 @@ mod tests {
         assert_eq!(
             world
                 .sessions
-                .caller_among_held(410, &codex(THREAD))
+                .caller_among_held(world.table.process(410).unwrap(), &codex(THREAD))
                 .unwrap()
                 .target,
             codex(THREAD),
@@ -4304,7 +4314,10 @@ mod tests {
         );
         assert!(world
             .sessions
-            .caller_among_held(410, &codex("019a0000-0000-7000-8000-0000000000ff"))
+            .caller_among_held(
+                world.table.process(410).unwrap(),
+                &codex("019a0000-0000-7000-8000-0000000000ff")
+            )
             .is_none());
         // A sibling lock appearing during vouch's wait must produce the
         // same actionable refusal as one present at the first observation.
@@ -4468,7 +4481,10 @@ mod tests {
         for id in [thread, other] {
             assert!(world
                 .sessions
-                .caller_among_held(630, &Target::new(SessionKind::Codex, id))
+                .caller_among_held(
+                    world.table.process(630).unwrap(),
+                    &Target::new(SessionKind::Codex, id)
+                )
                 .is_none());
         }
     }
@@ -8009,14 +8025,17 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
         // holds, and nothing else.
         for id in [held, other] {
             assert_eq!(
-                two.caller_among_held(680, &Target::new(SessionKind::OpenCodeOpen, id))
-                    .map(|row| row.target),
+                two.caller_among_held(
+                    world.table.process(680).unwrap(),
+                    &Target::new(SessionKind::OpenCodeOpen, id)
+                )
+                .map(|row| row.target),
                 Some(Target::new(SessionKind::OpenCodeOpen, id))
             );
         }
         assert!(two
             .caller_among_held(
-                680,
+                world.table.process(680).unwrap(),
                 &Target::new(SessionKind::OpenCodeOpen, "ses_notheld00000000")
             )
             .is_none());
