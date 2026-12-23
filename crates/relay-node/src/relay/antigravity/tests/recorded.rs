@@ -391,3 +391,125 @@ fn the_longest_valid_numbers_are_read() {
     record(&config, SID_B, &[(2, (metadata, task))]);
     assert_eq!(named(&config, &table).as_deref(), Some(SID_A));
 }
+
+const PROBE: &str = r#"powershell -File "C:\Users\Jo Doe\p.ps1" one"#;
+
+/// The command line of the PowerShell that Antigravity 2.43.0 starts for
+/// `PROBE`.
+fn powershell() -> String {
+    let command = PROBE.replace('"', r#"\""#);
+    format!(
+        "C:\\windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -Command \"try {{ \
+         $OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+         [Console]::OutputEncoding = $OutputEncoding }} catch {{}}; {command}\""
+    )
+}
+
+fn named_on_windows(
+    config: &AntigravityConfig,
+    table: &FakeProcesses,
+    line: &str,
+) -> Option<String> {
+    let program = r"c:\windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+    named_by_windows_program(config, table, program, line)
+}
+
+fn named_by_windows_program(
+    config: &AntigravityConfig,
+    table: &FakeProcesses,
+    program: &str,
+    line: &str,
+) -> Option<String> {
+    let mut shell = table.process_record(102).unwrap();
+    shell.executable = Some(program.into());
+    shell.arguments = proof::windows_argv(line);
+    table.insert(102, shell);
+    let host = table.process(table.process(102).unwrap().parent).unwrap();
+    caller::identify_on(
+        proof::Platform::Windows,
+        config,
+        table,
+        501,
+        102,
+        host,
+        table.process(102),
+    )
+}
+
+#[test]
+fn a_windows_shell_names_the_only_chat_that_had_something_to_start() {
+    let home = tempfile::tempdir().unwrap();
+    let rows = [prompt(50), response(1, 60, &["sleep 600"])];
+    let (config, table) = beside(home.path(), &rows);
+    write_rows(&config, SID_A, &[prompt(80), response(1, 85, &[PROBE])]);
+    // Antigravity took a while to allow it, as its record shows.
+    record(&config, SID_A, &[(2, step(PROBE, &[88], None))]);
+    let named = |line: &str| named_on_windows(&config, &table, line);
+
+    record(&config, SID_B, &[(2, step("sleep 600", &[61], Some(66)))]);
+    assert_eq!(named(&powershell()).as_deref(), Some(SID_A));
+
+    // What a shell shows is its own to change, so it names no other chat.
+    for line in [
+        powershell().replace("one", "two"),
+        powershell().replace("catch {}; ", ""),
+        PROBE.to_owned(),
+        "cmd /d /v:off /c %_AGY_CMD%".to_owned(),
+        format!("cmd /s /c \"{PROBE}\""),
+        String::new(),
+    ] {
+        assert_eq!(named(&line), None, "{line}");
+    }
+
+    // A hook, MCP server or sidecar can be given any arguments.
+    for program in [
+        r"C:\Users\Jo Doe\.gemini\pose.exe",
+        r"C:\Users\Jo Doe\System32\WindowsPowerShell\v1.0\powershell.exe",
+        r"C:\Windows\System32\cmd.exe",
+    ] {
+        let named = named_by_windows_program(&config, &table, program, &powershell());
+        assert_eq!(named, None, "{program}");
+    }
+
+    // The sibling's command still waits, or runs in front.
+    record(&config, SID_B, &[(2, step("sleep 600", &[61], None))]);
+    assert_eq!(named(&powershell()), None);
+    // Both chats recorded the same command, but one had started its own.
+    write_rows(&config, SID_B, &[prompt(50), response(1, 60, &[PROBE])]);
+    record(&config, SID_B, &[(2, step(PROBE, &[61], Some(66)))]);
+    assert_eq!(named(&powershell()).as_deref(), Some(SID_A));
+}
+
+/// A chat's own command counts, so one that shows another chat's names none.
+#[test]
+fn a_windows_shell_cannot_pose_as_another_chats() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, table) = beside(home.path(), &[]);
+    write_rows(&config, SID_A, &[prompt(80), response(1, 85, &["ls"])]);
+    record(&config, SID_A, &[(2, step("ls", &[99], None))]);
+    write_rows(&config, SID_B, &[prompt(50), response(1, 60, &[PROBE])]);
+    for (running, background) in [(61, Some(66)), (61, None), (103, None)] {
+        record(&config, SID_B, &[(2, step(PROBE, &[running], background))]);
+        assert_eq!(named_on_windows(&config, &table, &powershell()), None);
+    }
+}
+
+/// How `agy` starts its shells on Windows has not been measured.
+#[test]
+fn a_windows_shell_of_the_cli_names_no_chat_while_several_are_held() {
+    let home = tempfile::tempdir().unwrap();
+    let (_, desktop) = runtime_running(home.path(), &[], WHOAMI);
+    let (config, mut table, agy) = setup_fake_cli(home.path(), &[SID_A, SID_B], &[]);
+    table.clock = desktop.clock;
+    let mut shell = desktop.process_record(102).unwrap();
+    shell.parent = agy;
+    table.insert(102, shell);
+    let path = config
+        .brain_of(Host::Cli)
+        .join(SID_A)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let rows = [prompt(80), response(1, 85, &[PROBE])];
+    std::fs::write(&path, rows.map(|row| format!("{row}\n")).concat()).unwrap();
+    assert_eq!(named_on_windows(&config, &table, &powershell()), None);
+}
