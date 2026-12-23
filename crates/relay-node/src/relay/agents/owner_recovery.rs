@@ -7,7 +7,20 @@ use crate::relay::sdk_gaps;
 use crate::relay::state::{Level, Verification};
 use crate::relay::store::{Registration, SessionKind, Store};
 use crate::relay::workspace::{Secret, Workspace};
+use relaycast::RelayError;
 use serde_json::{json, Value};
+
+/// How one attempt ended.
+enum Recovery {
+    /// Relaycast names the registered owner after this attempt.
+    Recovered,
+    /// Nothing to recover, or Relaycast refused: another try with the same
+    /// registration and account changes nothing. A sign-in or a reopened
+    /// chat starts a new attempt.
+    Settled,
+    /// Nothing was decided: signed out, unverified, paused or out of reach.
+    Pending,
+}
 
 impl Core {
     pub(super) async fn recover_codex_owners(&self) {
@@ -34,27 +47,67 @@ impl Core {
         let Some(core) = self.arc() else { return };
         let registration = registration.clone();
         tokio::spawn(async move {
-            if core.recover_codex_owner(&registration).await.is_some() {
+            if core.recover_codex_owner(&registration).await {
                 core.agents_changed();
             }
         });
     }
 
+    /// Starts another attempt for every recovery an earlier one left
+    /// undecided. Each leaves the list here and returns to it if it is
+    /// undecided again, so a slow attempt is never started twice.
+    pub(super) fn retry_codex_owners(&self) {
+        let pending = std::mem::take(
+            &mut *self
+                .codex_recovery_pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for name in pending {
+            let registration = self.store.read(|s| s.registration_named(&name).cloned());
+            if let Some(registration) = registration {
+                self.recover_codex_owner_soon(&registration);
+            }
+        }
+    }
+
+    /// Whether the owner was recovered; an undecided attempt is kept for
+    /// [`Core::retry_codex_owners`].
+    async fn recover_codex_owner(&self, registration: &Registration) -> bool {
+        match self.try_recover_codex_owner(registration).await {
+            Recovery::Recovered => true,
+            Recovery::Settled => false,
+            Recovery::Pending => {
+                self.codex_recovery_pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(registration.name.clone());
+                false
+            }
+        }
+    }
+
     /// The token proves the exact agent and its address. The historical
     /// owner, independent of the token, must match the current account.
     /// Relaycast checks the row and its owner again in the same update.
-    async fn recover_codex_owner(&self, registration: &Registration) -> Option<()> {
-        let account = self.plugins.cloud.account()?;
+    async fn try_recover_codex_owner(&self, registration: &Registration) -> Recovery {
+        let Some(account) = self.plugins.cloud.account() else {
+            return Recovery::Pending;
+        };
         let generation = self.plugins.cloud.identity_sync_generation();
-        let workspace = self.workspace()?;
-        let workspace_id = workspace.workspace_id.as_deref()?;
+        let Some(workspace) = self.workspace() else {
+            return Recovery::Pending;
+        };
+        let Some(workspace_id) = workspace.workspace_id.as_deref() else {
+            return Recovery::Pending;
+        };
         let status = self.status().workspace;
         if status.verification != Verification::Verified
             || status.workspace_id.as_deref() != Some(workspace_id)
             || status.base_url.as_deref() != Some(workspace.base_url.as_str())
             || !self.plugins.cloud.may_sync_identities()
         {
-            return None;
+            return Recovery::Pending;
         }
         let roster_lock = self.roster_locks.get(&registration.name);
         let _publishing = roster_lock.lock().await;
@@ -69,28 +122,40 @@ impl Core {
                 Some((owner.clone(), token.clone()))
             })
         };
-        let (owner, token) = candidate()?;
+        let Some((owner, token)) = candidate() else {
+            return Recovery::Settled;
+        };
         let scope = self.relaycast_scope(&workspace.base_url, &workspace.key);
         if !self.relaycast_poll_allowed(&scope) {
-            return None;
+            return Recovery::Pending;
         }
-        let agent = sdk_gaps::http(&workspace.base_url, &token).ok()?;
+        let Ok(agent) = sdk_gaps::http(&workspace.base_url, &token) else {
+            return Recovery::Settled;
+        };
         let result = agent.get::<Value>("/v1/agent", None, None).await;
         self.observe_relaycast_result(&scope, &result);
-        let record = result.ok()?;
+        let record = match result {
+            Ok(record) => record,
+            Err(error) => return after(&error),
+        };
         let address = registration.direct_address(&self.machine_prefix);
-        if !owner_missing(&record, registration, &address, &owner)
-            || !self.relaycast_write_allowed(&scope)
+        if !owner_missing(&record, registration, &address, &owner) {
+            return Recovery::Settled;
+        }
+        if !self.relaycast_write_allowed(&scope)
             || self.workspace().as_ref() != Some(&workspace)
             || self.plugins.cloud.account().as_ref() != Some(&account)
             || self.plugins.cloud.identity_sync_generation() != generation
             || !self.plugins.cloud.may_sync_identities()
             || candidate().as_ref() != Some(&(owner.clone(), token))
         {
-            return None;
+            // Changed while Relaycast was asked: the next pass starts over.
+            return Recovery::Pending;
         }
 
-        let client = sdk_gaps::workspace_http(&workspace).ok()?;
+        let Ok(client) = sdk_gaps::workspace_http(&workspace) else {
+            return Recovery::Settled;
+        };
         let result = client
             .post::<Value>(
                 &format!(
@@ -109,18 +174,41 @@ impl Core {
             )
             .await;
         self.observe_relaycast_write_result(&scope, &result);
-        let receipt = result.ok()?;
+        let receipt = match result {
+            Ok(receipt) => receipt,
+            Err(error) => return after(&error),
+        };
         if receipt["agent_id"].as_str() != Some(registration.agent_id.as_str()) {
-            return None;
+            return Recovery::Settled;
         }
-        if receipt["recovered"].as_bool()? {
-            receipt["audit_id"].as_str().filter(|id| !id.is_empty())?;
-            self.hub.activity(
-                Level::Info,
-                format!("Restored the registered owner of @{}.", registration.name),
-            );
+        match receipt["recovered"].as_bool() {
+            Some(true)
+                if receipt["audit_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty()) =>
+            {
+                self.hub.activity(
+                    Level::Info,
+                    format!("Restored the registered owner of @{}.", registration.name),
+                );
+                Recovery::Recovered
+            }
+            Some(false) => Recovery::Recovered,
+            _ => Recovery::Settled,
         }
-        Some(())
+    }
+}
+
+/// A refusal stands until something here changes. An outage, a rate limit
+/// or an unreadable answer decided nothing.
+fn after(error: &RelayError) -> Recovery {
+    match error {
+        RelayError::Api { status, .. }
+            if (400..500).contains(status) && !matches!(status, 408 | 425 | 429) =>
+        {
+            Recovery::Settled
+        }
+        _ => Recovery::Pending,
     }
 }
 

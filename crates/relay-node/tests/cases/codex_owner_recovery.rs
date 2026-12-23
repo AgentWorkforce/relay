@@ -98,6 +98,68 @@ async fn discovery_recovers_a_retained_codex_chat_that_reopens_after_sign_in() {
     harness.stop().await;
 }
 
+/// One discovery pass, which a renamed chat makes due.
+async fn discover(harness: &Harness, title: &str) {
+    harness.sessions.0.lock().unwrap()[0].title = title.into();
+    harness.core.poll_once().await;
+}
+
+#[tokio::test]
+async fn a_recovery_that_failed_is_tried_again_on_later_discovery_passes() {
+    let harness = incumbent().await;
+    let original = harness.fake.agent(NAME).unwrap();
+
+    // The lookup fails, then the recovery itself: neither is final.
+    harness.fake.set_failing(&["GET /v1/agent"]);
+    harness.core.credit_agents().await;
+    assert!(!harness.fake.calls("GET", "/v1/agent").is_empty());
+    assert!(harness.fake.calls("POST", RECOVER).is_empty());
+    harness.fake.set_failing(&[&format!("POST {RECOVER}")]);
+    discover(&harness, "second pass").await;
+    eventually("recovery attempted", || {
+        !harness.fake.calls("POST", RECOVER).is_empty()
+    })
+    .await;
+    // Waits for the attempt above, then fails to the end once more.
+    harness.core.credit_agents().await;
+    assert!(harness.fake.agent(NAME).unwrap().metadata["owner_hash"].is_null());
+
+    harness.fake.set_failing(&[]);
+    let mut pass = 0;
+    while harness.fake.agent(NAME).unwrap().metadata["owner_hash"] != identity_hash("user-1") {
+        pass += 1;
+        assert!(pass < 50, "the failed recovery was never retried");
+        discover(&harness, &format!("later pass {pass}")).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(harness.fake.agent(NAME).unwrap().id, original.id);
+
+    // Settled: later passes leave Relaycast alone.
+    let attempts = harness.fake.calls("POST", RECOVER).len();
+    discover(&harness, "settled").await;
+    discover(&harness, "still settled").await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(harness.fake.calls("POST", RECOVER).len(), attempts);
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn a_refused_recovery_is_not_repeated_until_something_changes() {
+    let harness = incumbent().await;
+    harness.fake.set_api_error(
+        &format!("POST {RECOVER}"),
+        Some((409, "desktop_owner_conflict")),
+    );
+    harness.core.credit_agents().await;
+    assert_eq!(harness.fake.calls("POST", RECOVER).len(), 1);
+
+    discover(&harness, "second pass").await;
+    discover(&harness, "third pass").await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(harness.fake.calls("POST", RECOVER).len(), 1);
+    harness.stop().await;
+}
+
 #[tokio::test]
 async fn refuses_unproven_or_conflicting_owner_and_mismatched_machine_or_workspace() {
     let harness = incumbent().await;

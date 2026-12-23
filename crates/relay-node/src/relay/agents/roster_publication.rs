@@ -191,6 +191,7 @@ impl Core {
                 .collect();
             (due, reopened_codex)
         })?;
+        self.retry_codex_owners();
         for row in &reopened_codex {
             self.recover_codex_owner_soon(row);
         }
