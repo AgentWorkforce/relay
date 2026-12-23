@@ -19,8 +19,9 @@ turns in that chat, and its answer goes back. The code is
 its CLI, which drives a browser on another computer, so there is no local chat to
 list or wake.
 
-**Windows.** Nothing here has run against a real Aside for Windows; the unit
-tests use a fake process table, database and CLI. What it rests on:
+**Windows.** Nothing here has run against a real Aside for Windows. CI runs a
+delivery there through a fake `aside.exe`, with a fake process table and
+database. What it rests on:
 
 | Fact                                                                                                  | Source                                                                |
 | ----------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |

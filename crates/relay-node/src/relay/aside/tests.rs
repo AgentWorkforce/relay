@@ -42,19 +42,7 @@ fn world_on(platform: Platform) -> World {
     std::fs::create_dir_all(&account).unwrap();
     std::fs::create_dir_all(home.path().join("bin")).unwrap();
     let db = Connection::open(account.join("state.db")).unwrap();
-    db.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_id TEXT, title TEXT NOT NULL,
-           trigger TEXT, status TEXT NOT NULL DEFAULT 'idle', browser_binding TEXT,
-           queued_messages TEXT NOT NULL DEFAULT '[]', steering_messages TEXT NOT NULL DEFAULT '[]',
-           incognito INTEGER NOT NULL DEFAULT 0, ephemeral INTEGER NOT NULL DEFAULT 0,
-           archived_at INTEGER, updated_at INTEGER NOT NULL DEFAULT 1797978840);
-         CREATE TABLE session_turns (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT,
-           user_message TEXT NOT NULL, final_assistant_message TEXT, started_at INTEGER NOT NULL,
-           finished_at INTEGER, aborted_at INTEGER, steering_messages TEXT NOT NULL DEFAULT '[]',
-           trailing_messages TEXT NOT NULL DEFAULT '[]');",
-    )
-    .unwrap();
+    db.execute_batch(super::program_tests::SCHEMA).unwrap();
     let world = World {
         table: FakeProcesses::default(),
         log: home.path().join("log"),

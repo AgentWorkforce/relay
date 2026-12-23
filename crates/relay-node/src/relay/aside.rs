@@ -52,6 +52,8 @@ mod bridge;
 mod journal;
 mod opener;
 mod platform;
+#[cfg(test)]
+mod program_tests;
 #[cfg(all(test, unix))]
 mod tests;
 
