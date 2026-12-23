@@ -313,6 +313,8 @@ fn held_leases_are_swept_when_expired_and_due_when_kept_fresh() {
 struct FakeBroker {
     signed_in: bool,
     generation: std::sync::atomic::AtomicU64,
+    /// A new sign-in lands while each request is out.
+    sign_in_during_request: std::sync::atomic::AtomicBool,
     calls: Mutex<Vec<(String, Value)>>,
     answers: Mutex<Vec<Answer>>,
 }
@@ -360,6 +362,13 @@ impl CloudAccess for FakeBroker {
         assert_eq!(account.workspace_id, WS);
         assert_eq!(method, "POST");
         self.calls.lock().unwrap().push((path, body));
+        if self
+            .sign_in_during_request
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         let answer = {
             let mut answers = self.answers.lock().unwrap();
             (!answers.is_empty()).then(|| answers.remove(0))
@@ -734,4 +743,62 @@ fn each_provider_names_only_token_and_account_variables() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn a_lease_issued_while_the_sign_in_changed_is_not_handed_out() {
+    let f = fixture(true);
+    f.broker
+        .sign_in_during_request
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    f.broker.answer(200, issued("gcp:prod:readonly", 900, true));
+    let answer = f
+        .core
+        .lease_credential(&f.registration, &f.token, &request("gcp:prod:readonly"))
+        .await;
+    assert_eq!(
+        answer,
+        json!({"ok": false, "status": "unavailable", "reason": "sign_in_changed"})
+    );
+    assert!(f.core.credential_leases.is_empty());
+}
+
+#[tokio::test]
+async fn a_kept_fresh_opt_in_survives_a_replacement_without_it() {
+    let f = fixture(true);
+    // Granted 40 s: due (within its last 20 s) once 20 s have passed.
+    f.broker.answer(200, issued("gcp:prod:readonly", 40, true));
+    let mut keep = request("gcp:prod:readonly");
+    keep.refresh = true;
+    keep.ttl_seconds = 60;
+    f.core
+        .lease_credential(&f.registration, &f.token, &keep)
+        .await;
+    // A later mint for the same target without --refresh (as when the held
+    // one is due) keeps the opt-in.
+    let mut renewed = issued("gcp:prod:readonly", 900, true);
+    renewed["lease"]["lease_id"] = json!("cl_lease2");
+    f.broker.answer(200, renewed);
+    let answer = f
+        .core
+        .mint_lease(
+            &f.registration,
+            &f.token,
+            &request("gcp:prod:readonly"),
+            None,
+        )
+        .await;
+    assert_eq!(answer["keep_fresh"], true);
+    // Not across a sign-in change: that entry is dropped first.
+    f.broker
+        .generation
+        .store(3, std::sync::atomic::Ordering::SeqCst);
+    let mut other = issued("gcp:prod:readonly", 900, true);
+    other["lease"]["lease_id"] = json!("cl_lease3");
+    f.broker.answer(200, other);
+    let answer = f
+        .core
+        .lease_credential(&f.registration, &f.token, &request("gcp:prod:readonly"))
+        .await;
+    assert_eq!(answer["keep_fresh"], false);
 }

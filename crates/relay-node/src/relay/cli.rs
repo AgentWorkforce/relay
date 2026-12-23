@@ -1086,6 +1086,41 @@ pub(crate) fn socket_response_with_peer(
     timeout: Duration,
     headers: &[(&str, &str)],
 ) -> Result<(u16, Vec<u8>, crate::relay::peer::PeerCredentials)> {
+    socket_exchange_reading(socket, method, path, body, timeout, headers, false)
+        .map(|(status, body, peer)| (status, body.to_vec(), peer))
+}
+
+/// The longest answer the session socket client reads.
+const SOCKET_READ_LIMIT: usize = 4 * 1024 * 1024;
+
+/// One request whose answer may carry a secret (a leased credential): the
+/// read buffer is reserved at its full bound up front, so it never moves
+/// and leaves an unzeroed copy behind, and the answer is returned in place,
+/// zeroed when dropped.
+pub(crate) fn socket_response_sensitive(
+    socket: &Path,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<(u16, zeroize::Zeroizing<Vec<u8>>)> {
+    socket_exchange_reading(socket, method, path, body, timeout, &[], true)
+        .map(|(status, body, _)| (status, body))
+}
+
+fn socket_exchange_reading(
+    socket: &Path,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    timeout: Duration,
+    headers: &[(&str, &str)],
+    sensitive: bool,
+) -> Result<(
+    u16,
+    zeroize::Zeroizing<Vec<u8>>,
+    crate::relay::peer::PeerCredentials,
+)> {
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| timeout_error(method, path, timeout))?;
@@ -1132,15 +1167,19 @@ pub(crate) fn socket_response_with_peer(
     write!(stream, "Connection: close\r\n\r\n").map_err(on_timeout)?;
     stream.write_all(body).map_err(on_timeout)?;
     // Zeroed when dropped: an answer may carry a leased credential.
-    let mut response = zeroize::Zeroizing::new(Vec::new());
+    let mut response = zeroize::Zeroizing::new(if sensitive {
+        Vec::with_capacity(SOCKET_READ_LIMIT + 1)
+    } else {
+        Vec::new()
+    });
     (&mut stream)
-        .take(4 * 1024 * 1024 + 1)
+        .take(SOCKET_READ_LIMIT as u64 + 1)
         .read_to_end(&mut response)
         .map_err(on_timeout)?;
     if Instant::now() >= deadline {
         return Err(timeout_error(method, path, timeout).into());
     }
-    if response.len() > 4 * 1024 * 1024 {
+    if response.len() > SOCKET_READ_LIMIT {
         return Err(SafeError("The session socket response was too large.".into()).into());
     }
     let split = response
@@ -1153,7 +1192,9 @@ pub(crate) fn socket_response_with_peer(
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|status| status.parse::<u16>().ok())
         .ok_or_else(|| SafeError("The session socket returned an unreadable status.".into()))?;
-    Ok((status, response[split + 4..].to_vec(), peer))
+    // In place: the head is drained without reallocating.
+    response.drain(..split + 4);
+    Ok((status, response, peer))
 }
 
 #[cfg(test)]

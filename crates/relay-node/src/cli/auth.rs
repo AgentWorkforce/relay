@@ -331,15 +331,14 @@ fn run_lease(lease: &Lease) -> Result<i32> {
     let call = lease.call()?;
     let socket = lease.socket.resolve()?;
     let body = serde_json::to_vec(&call.body)?;
-    let (status, response) = crate::relay::cli::socket_response(
+    // The answer may hold the credential: read in place, zeroed once printed.
+    let (status, response) = crate::relay::cli::socket_response_sensitive(
         &socket,
         call.method,
         &call.path,
         &body,
         crate::relay::cli::SOCKET_TIMEOUT,
     )?;
-    // The answer may hold the credential: zeroed once printed.
-    let response = Zeroizing::new(response);
     if !(200..300).contains(&status) {
         return Err(socket_refusal(status, &response));
     }

@@ -604,13 +604,19 @@ impl Leases {
 
     /// Holds `held`, unless the core has stopped (then it is dropped and
     /// zeroed, and `None` is returned).
-    fn insert(&self, agent_id: &str, held: Held) -> Option<Value> {
+    /// A kept-fresh opt-in on the lease it replaces, under the same sign-in,
+    /// carries over: a later request without `refresh` never undoes it.
+    fn insert(&self, agent_id: &str, mut held: Held) -> Option<Value> {
         let mut leases = self.lock();
         if self.closed.load(Ordering::SeqCst) {
             return None;
         }
+        let key = (agent_id.to_string(), held.lease.target.clone());
+        if let Some(old) = leases.get(&key) {
+            held.refresh |= old.refresh && old.binding == held.binding;
+        }
         let value = issued_value(&held, false);
-        leases.insert((agent_id.to_string(), held.lease.target.clone()), held);
+        leases.insert(key, held);
         Some(value)
     }
 
@@ -749,22 +755,29 @@ impl Core {
 
     /// One broker call as `caller`, pinned to the account and sign-in that
     /// authorized it, since the body carries the agent's token.
+    ///
+    /// The request goes out only as `binding`, the snapshot the caller took
+    /// (and stores with what it holds), never one read again here.
     async fn lease_broker(
         &self,
+        binding: &Binding,
         method: &'static str,
         path: &str,
         body: Value,
     ) -> Result<crate::relay::cloud_http::Answer, CloudError> {
-        let cloud = &self.plugins.cloud;
-        let generation = cloud.identity_sync_generation();
-        let account = cloud.account().ok_or(CloudError::SignedOut)?;
         let path = format!(
             "/workspaces/{}/credential-leases{path}",
-            segment(&account.workspace_id)
+            segment(&binding.account.workspace_id)
         );
-        cloud
-            .request_for_account(&account, generation, method, path, body)
+        self.plugins
+            .cloud
+            .request_for_account(&binding.account, binding.generation, method, path, body)
             .await
+    }
+
+    /// Whether the sign-in is still `binding`.
+    fn still_bound(&self, binding: &Binding) -> bool {
+        self.lease_binding().as_ref() == Some(binding)
     }
 
     /// Asks the broker for `request` as `registration`'s agent: the held
@@ -822,7 +835,10 @@ impl Core {
             body.insert("approval_ref".into(), json!(approval));
         }
         let target = request.target.to_string();
-        let minted = match self.lease_broker("POST", "", Value::Object(body)).await {
+        let minted = match self
+            .lease_broker(&binding, "POST", "", Value::Object(body))
+            .await
+        {
             Ok(answer) => Minted::from_answer(
                 answer.status,
                 &answer.body,
@@ -835,6 +851,16 @@ impl Core {
             Err(_) => Minted::unavailable("broker_unavailable"),
         };
         match minted {
+            // Issued under a sign-in that has since changed: never held or
+            // handed to the session (the other account's broker lease lapses
+            // on its own; this sign-in cannot revoke it).
+            Minted::Issued { lease, .. } if !self.still_bound(&binding) => {
+                log(format_args!(
+                    "{} for {target} dropped: the sign-in changed while it was issued",
+                    lease.lease_id
+                ));
+                refused("unavailable", "sign_in_changed")
+            }
             Minted::Issued { lease, credential } => {
                 log(format_args!(
                     "issued {} for {target} to {} until {}",
@@ -926,10 +952,14 @@ impl Core {
                 token,
             };
             // A POST: the agent's token never rides in a URL.
-            match self
-                .lease_broker("POST", "/list", Value::Object(caller.fields()))
-                .await
-            {
+            let answer = match self.lease_binding() {
+                Some(binding) => Some(
+                    self.lease_broker(&binding, "POST", "/list", Value::Object(caller.fields()))
+                        .await,
+                ),
+                None => None,
+            };
+            match answer.unwrap_or(Err(CloudError::SignedOut)) {
                 Ok(answer) if (200..300).contains(&answer.status) => answer.body["leases"]
                     .as_array()
                     .map(|leases| {
@@ -974,9 +1004,13 @@ impl Core {
             token,
         };
         let path = format!("/{}/revoke", segment(lease_id));
-        let answer = self
-            .lease_broker("POST", &path, Value::Object(caller.fields()))
-            .await;
+        let answer = match self.lease_binding() {
+            Some(binding) => {
+                self.lease_broker(&binding, "POST", &path, Value::Object(caller.fields()))
+                    .await
+            }
+            None => Err(CloudError::SignedOut),
+        };
         match answer {
             Ok(answer) if (200..300).contains(&answer.status) && answer.body["ok"] == true => {
                 log(format_args!("revoked {lease_id}"));
