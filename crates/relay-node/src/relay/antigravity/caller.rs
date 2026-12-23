@@ -14,10 +14,11 @@
 //! another chat recorded. What `exec` cannot change is when the kernel started
 //! the process. Antigravity dates each model response, and starts a response's
 //! commands before the next one, so the process belongs to a chat that had
-//! something to start at that moment. A caller is named only when exactly one
-//! chat did, and its command ends in the program now running. A chat's own
+//! something to start at that moment. When exactly one chat did, it is the
+//! caller if its command ends in the program now running. A chat's own
 //! `run_command` and workflows always count, so what they start hides behind no
-//! other chat. A hook or MCP server is not in the transcript; it is told apart
+//! other chat, until Antigravity's own record (`recorded`) shows the command
+//! started at another time. A hook or MCP server is not in the transcript; it is told apart
 //! by having no terminal, which one written to deceive can give itself.
 //!
 //! On Windows the tool command runs inside the shell that would be its
@@ -32,6 +33,8 @@ use crate::relay::store::is_uuid;
 use serde_json::Value;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+
+mod recorded;
 
 const TAIL_BYTES: u64 = 256 * 1024;
 const SCAN_CHUNK_BYTES: usize = 64 * 1024;
@@ -89,7 +92,7 @@ pub(super) fn identify_on(
         Some(script) => chat_of_shell(config, kind, &held, &script, started)?,
         None => {
             let open = proof::held(config, table, host.pid, uid);
-            let sid = chat_of_replaced_shell(config, table, kind, open, child.pid, started?)?;
+            let sid = chat_of_replaced_shell(config, table, kind, open, &held, child, started?)?;
             held.contains(&sid).then_some(sid)?
         }
     };
@@ -114,9 +117,10 @@ fn chat_of_shell(
     let mut uncertain = false;
     let mut scan_budget = MAX_CALLER_SCAN_BYTES;
     for sid in held {
-        let running = Running::Shell(script);
-        match launches(config, host, sid, &running, started, &mut scan_budget) {
-            Some(found) if found.matched => matches.push(sid.clone()),
+        match launches(config, host, sid, started, false, &mut scan_budget) {
+            Some(found) if found.commands.iter().any(|c| c.recorded == script) => {
+                matches.push(sid.clone());
+            }
             Some(_) => {}
             None => uncertain = true,
         }
@@ -127,43 +131,43 @@ fn chat_of_shell(
     matches.pop()
 }
 
-/// The one chat that can have started `pid`, a tool process whose shell
+/// The one chat that can have started `tool`, a tool process whose shell
 /// replaced itself with its last command. `None` when several chats, or a
-/// chat whose transcript cannot be read, may have started it.
+/// chat whose transcript cannot be read, may have started it. `held` are the
+/// chats whose database the runtime has open.
 fn chat_of_replaced_shell(
     config: &AntigravityConfig,
     table: &dyn ProcessTable,
     host: Host,
     open: Vec<String>,
-    pid: i32,
+    held: &[String],
+    tool: ProcessInfo,
     started: i64,
 ) -> Option<String> {
     // `run_command` gives its shell a terminal. Hooks and MCP servers, which
     // the runtime also starts itself and no transcript records, have pipes.
-    if !table.has_terminal(pid) {
+    if !table.has_terminal(tool.pid) {
         return None;
     }
-    let arguments = table.arguments(pid);
+    let arguments = table.arguments(tool.pid);
     if arguments.is_empty() {
         return None;
     }
-    let running = Running::Program(&arguments);
     let mut scan_budget = MAX_CALLER_SCAN_BYTES;
-    let mut only: Option<(String, bool)> = None;
-    for sid in chats_since(config, host, open, started)? {
-        let found = launches(
-            config,
-            host,
-            &sid,
-            &running,
-            Some(started),
-            &mut scan_budget,
-        )?;
-        if found.possible && only.replace((sid, found.matched)).is_some() {
+    let mut only: Option<(String, Launches)> = None;
+    for sid in chats_since(config, host, &open, started)? {
+        let mut found = launches(config, host, &sid, Some(started), true, &mut scan_budget)?;
+        // `held` also counts the CLI's presence locks, which say nothing about
+        // the database.
+        if host == Host::Desktop && held.contains(&sid) {
+            recorded::keep_startable(config, host, &sid, &mut found.commands, started);
+        }
+        if found.possible() && only.replace((sid, found)).is_some() {
             return None;
         }
     }
-    only.filter(|(_, matched)| *matched).map(|(sid, _)| sid)
+    only.filter(|(_, found)| found.commands.iter().any(|c| c.became(&arguments)))
+        .map(|(sid, _)| sid)
 }
 
 /// Every chat that may have started a process at `started`: those `open` in
@@ -172,10 +176,10 @@ fn chat_of_replaced_shell(
 fn chats_since(
     config: &AntigravityConfig,
     host: Host,
-    open: Vec<String>,
+    open: &[String],
     started: i64,
 ) -> Option<Vec<String>> {
-    let mut chats = open;
+    let mut chats = open.to_vec();
     for entry in std::fs::read_dir(config.brain_of(host)).ok()? {
         let name = entry.ok()?.file_name();
         let Some(sid) = name.to_str().filter(|name| is_uuid(name)) else {
@@ -254,25 +258,6 @@ pub(super) fn transcript_path(config: &AntigravityConfig, sid: &str) -> Option<P
     }
 }
 
-/// What runs in a tool process the runtime started.
-enum Running<'a> {
-    /// A shell, with the script it was given.
-    Shell(&'a str),
-    /// The program a shell replaced itself with, by its arguments.
-    Program(&'a [String]),
-}
-
-impl Running<'_> {
-    fn came_from(&self, recorded: &str) -> bool {
-        match self {
-            Running::Shell(script) => recorded == *script,
-            Running::Program(arguments) => {
-                last_command(recorded).is_some_and(|words| words == *arguments)
-            }
-        }
-    }
-}
-
 /// Marks a redirection the shell acts on, to tell it from quoted text.
 const REDIRECTS: char = '\u{1}';
 
@@ -345,20 +330,44 @@ fn says_exited(content: &str) -> bool {
     })
 }
 
-/// What a chat's transcript says about one tool process.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// A `run_command` that has not exited.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Command {
+    step: Option<i64>,
+    recorded: String,
+    /// When its response began, and when the next one did.
+    response: Option<i64>,
+    next_response: Option<i64>,
+}
+
+impl Command {
+    /// Whether a shell given this command can have replaced itself with the
+    /// program whose arguments are `arguments`.
+    fn became(&self, arguments: &[String]) -> bool {
+        last_command(&self.recorded).is_some_and(|words| words == *arguments)
+    }
+}
+
+/// What a chat had to start when a tool process started.
+#[derive(Debug, Default)]
 struct Launches {
-    /// The chat had something to start when the process started.
-    possible: bool,
-    /// A command it had to start then is what the process runs.
-    matched: bool,
+    commands: Vec<Command>,
+    /// Something else that can start a process, or a number of them.
+    other: bool,
+}
+
+impl Launches {
+    fn possible(&self) -> bool {
+        self.other || !self.commands.is_empty()
+    }
 }
 
 /// Reads a transcript's rows newest first, for the commands that can have
 /// started one process.
-struct LaunchScan<'a> {
-    running: &'a Running<'a>,
+struct LaunchScan {
     started: Option<i64>,
+    /// Whether a response without a time leaves the answer unknown.
+    dated: bool,
     /// When the model response after the row being read began: by then the
     /// commands of the response before it had started. None at the newest.
     next_response: Option<i64>,
@@ -370,7 +379,7 @@ struct LaunchScan<'a> {
     found: Launches,
 }
 
-impl LaunchScan<'_> {
+impl LaunchScan {
     /// Reads one row. True once no older row can matter, None when the row
     /// leaves that unknown.
     fn row(&mut self, line: &[u8]) -> Option<bool> {
@@ -406,7 +415,7 @@ impl LaunchScan<'_> {
             .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
             .map(|at| at.timestamp_millis());
         if began.is_none() {
-            if matches!(self.running, Running::Program(_)) {
+            if self.dated {
                 return None;
             }
             self.untimed = true;
@@ -422,27 +431,37 @@ impl LaunchScan<'_> {
             if !in_time {
                 continue;
             }
-            let ended = step
-                .and_then(|step| step.checked_add(index))
-                .and_then(|step| self.ended.iter().find(|(ended, _)| *ended == step));
-            // The process runs now, so a command that exited is not it. A
-            // workflow may leave processes behind; any other tool may run a
-            // hook, which ends before its step does.
+            let step = step.and_then(|step| step.checked_add(index));
+            let ended = step.and_then(|step| self.ended.iter().find(|(ended, _)| *ended == step));
+            // The process runs now, so a command that exited is not it, though
+            // the terminal it asked to keep may be. A workflow may leave
+            // processes behind; any other tool may run a hook, which ends
+            // before its step does.
+            let exited = ended.is_some_and(|(_, exited)| *exited);
+            let keeps_terminal = !matches!(
+                call["args"]["RunPersistent"],
+                Value::Null | Value::Bool(false)
+            );
             let over = match call["name"].as_str() {
-                Some("run_command") => ended.is_some_and(|(_, exited)| *exited),
+                Some("run_command") => exited && !keeps_terminal,
                 Some("run_workflow") => false,
                 _ => ended.is_some(),
             };
             if over {
                 continue;
             }
-            self.found.possible = true;
-            if call["name"].as_str() != Some("run_command") {
-                continue;
+            let recorded = (call["name"].as_str() == Some("run_command") && !exited)
+                .then(|| call["args"]["CommandLine"].as_str())
+                .flatten();
+            match recorded {
+                Some(recorded) => self.found.commands.push(Command {
+                    step,
+                    recorded: recorded.to_owned(),
+                    response: began,
+                    next_response: self.next_response,
+                }),
+                None => self.found.other = true,
             }
-            self.found.matched |= call["args"]["CommandLine"]
-                .as_str()
-                .is_some_and(|recorded| self.running.came_from(recorded));
         }
         self.ended.clear();
         self.next_response = began;
@@ -451,8 +470,8 @@ impl LaunchScan<'_> {
     }
 }
 
-/// Which commands of `sid` can have started the process that is `running`,
-/// started at `started` when that is known. Scan backward without a fixed
+/// What `sid` had to start at `started`, or in its current turn when that is
+/// not known. `dated` says whether rows must have times. Scan backward without a fixed
 /// tail window: a sibling may produce much more than 256 KiB of tool output
 /// before the next call, and a short tail is not evidence that its command
 /// did not match. Keep only one bounded row in memory and a shared byte
@@ -462,8 +481,8 @@ fn launches(
     config: &AntigravityConfig,
     host: Host,
     sid: &str,
-    running: &Running,
     started: Option<i64>,
+    dated: bool,
     scan_budget: &mut u64,
 ) -> Option<Launches> {
     let path = match transcript_file(config, host, sid) {
@@ -479,8 +498,8 @@ fn launches(
     let mut fragments: Vec<Vec<u8>> = Vec::new();
     let mut fragment_bytes = 0usize;
     let mut scan = LaunchScan {
-        running,
         started,
+        dated,
         next_response: None,
         ended: Vec::new(),
         untimed: false,
@@ -770,8 +789,7 @@ mod scan_tests {
         )
         .unwrap();
         let mut budget = 512 * 1024;
-        let running = Running::Shell("whoami");
-        assert!(launches(&config, Host::Desktop, sid, &running, None, &mut budget).is_none());
+        assert!(launches(&config, Host::Desktop, sid, None, false, &mut budget).is_none());
     }
 
     #[test]

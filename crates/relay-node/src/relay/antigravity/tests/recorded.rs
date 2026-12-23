@@ -1,0 +1,328 @@
+//! Naming a tool process's chat by when Antigravity recorded each command.
+use super::*;
+
+const COMMAND: &str = "agent-relay-probe whoami --json";
+
+/// A step's `metadata` and `task_details`.
+type Record = (Vec<u8>, Vec<u8>);
+
+fn varint(mut value: u64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    while value >= 0x80 {
+        bytes.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    bytes.push(value as u8);
+    bytes
+}
+
+fn number(field: u64, value: u64) -> Vec<u8> {
+    [varint(field << 3), varint(value)].concat()
+}
+
+fn bytes(field: u64, value: &[u8]) -> Vec<u8> {
+    [&varint(field << 3 | 2), &varint(value.len() as u64), value].concat()
+}
+
+fn time(field: u64, second: u32) -> Vec<u8> {
+    let at = chrono::DateTime::parse_from_rfc3339(&super::at(second)).unwrap();
+    let at = [number(1, at.timestamp() as u64), number(2, 163_129_000)].concat();
+    bytes(field, &at)
+}
+
+/// A step's record: its command and when it was pending, ran and, if it did,
+/// moved to the background. The other fields are ones Antigravity writes.
+fn step(command: &str, running: &[u32], background: Option<u32>) -> Record {
+    let arguments = json!({"CommandLine":command,"WaitMsBeforeAsync":5000}).to_string();
+    let call = [
+        bytes(1, b"call_1"),
+        bytes(2, b"run_command"),
+        bytes(3, arguments.as_bytes()),
+    ];
+    let state = |state: u64, second: u32| bytes(1, &[number(1, state), time(2, second)].concat());
+    let changes: Vec<u8> = running
+        .iter()
+        .flat_map(|second| [state(1, *second), state(2, *second)].concat())
+        .collect();
+    let metadata = [
+        time(1, 50),
+        number(3, 2),
+        bytes(4, &call.concat()),
+        bytes(26, &changes),
+        number(38, 1),
+    ];
+    let task = background.map(|second| [bytes(4, command.as_bytes()), time(8, second)].concat());
+    (metadata.concat(), task.unwrap_or_default())
+}
+
+fn record(config: &AntigravityConfig, sid: &str, steps: &[(i64, Record)]) {
+    // The file stays the one the runtime holds open.
+    let db = Connection::open(config.conversations().join(format!("{sid}.db"))).unwrap();
+    db.execute_batch(
+        "DROP TABLE IF EXISTS steps;
+         CREATE TABLE steps (idx integer PRIMARY KEY, metadata blob, task_details blob);",
+    )
+    .unwrap();
+    for (idx, (metadata, task)) in steps {
+        db.execute(
+            "INSERT INTO steps VALUES (?1, ?2, ?3)",
+            rusqlite::params![idx, metadata, task],
+        )
+        .unwrap();
+    }
+}
+
+/// Chat A's Relay command is process 102, started at 100, beside `rows` of
+/// chat B.
+fn beside(home: &Path, rows: &[Value]) -> (AntigravityConfig, FakeProcesses) {
+    let (config, table) = runtime_running(home, &[SID_A, SID_B], WHOAMI);
+    for sid in [SID_A, SID_B] {
+        std::fs::write(config.conversations().join(format!("{sid}.db")), b"").unwrap();
+    }
+    write_rows(&config, SID_A, &[prompt(90), response(1, 95, &[COMMAND])]);
+    write_rows(&config, SID_B, rows);
+    (config, table)
+}
+
+#[test]
+fn a_siblings_command_blocks_only_while_it_can_have_started() {
+    let home = tempfile::tempdir().unwrap();
+    let rows = [prompt(50), response(1, 60, &["sleep 600"])];
+    let (config, table) = beside(home.path(), &rows);
+    assert_eq!(named(&config, &table), None, "no record");
+    for (running, background, name) in [
+        (&[61][..], None, None),
+        (&[61], Some(66), Some(SID_A)),
+        // It waited its turn, or for the person, before it started.
+        (&[61], Some(97), Some(SID_A)),
+        (&[61], Some(99), None),
+        (&[61], Some(110), None),
+        (&[61, 97], None, None),
+        (&[61, 97], Some(66), None),
+        (&[61, 63], Some(68), Some(SID_A)),
+        (&[103], None, Some(SID_A)),
+        (&[102], None, None),
+        (&[], None, None),
+    ] {
+        record(
+            &config,
+            SID_B,
+            &[(2, step("sleep 600", running, background))],
+        );
+        assert_eq!(
+            named(&config, &table).as_deref(),
+            name,
+            "{running:?} {background:?}"
+        );
+    }
+}
+
+#[test]
+fn a_record_that_is_not_understood_rules_nothing_out() {
+    let home = tempfile::tempdir().unwrap();
+    let rows = [prompt(50), response(1, 60, &["sleep 600"])];
+    let (config, table) = beside(home.path(), &rows);
+    let good = step("sleep 600", &[61], Some(66));
+    record(&config, SID_B, &[(2, good.clone())]);
+    assert_eq!(named(&config, &table).as_deref(), Some(SID_A));
+
+    let (metadata, task) = good;
+    let cut = |bytes: &[u8]| bytes[..bytes.len() - 1].to_vec();
+    for (what, idx, metadata, task) in [
+        ("another step", 3, metadata.clone(), task.clone()),
+        (
+            "another command",
+            2,
+            step("make", &[61], None).0,
+            task.clone(),
+        ),
+        ("cut metadata", 2, cut(&metadata), task.clone()),
+        ("cut task", 2, metadata.clone(), cut(&task)),
+        ("no metadata", 2, Vec::new(), task.clone()),
+        (
+            "two times",
+            2,
+            metadata.clone(),
+            [task.clone(), time(8, 66)].concat(),
+        ),
+        (
+            "group field",
+            2,
+            [metadata.clone(), vec![0x0b]].concat(),
+            task,
+        ),
+    ] {
+        record(&config, SID_B, &[(idx, (metadata, task))]);
+        assert_eq!(named(&config, &table), None, "{what}");
+    }
+    std::fs::write(
+        config.conversations().join(format!("{SID_B}.db")),
+        b"not a database, though the runtime holds it open",
+    )
+    .unwrap();
+    assert_eq!(named(&config, &table), None, "damaged");
+}
+
+/// The caller's own command is held to its record too.
+#[test]
+fn a_chats_own_command_must_have_started_the_process_by_its_record() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, table) = beside(home.path(), &[]);
+    assert_eq!(named(&config, &table).as_deref(), Some(SID_A));
+    record(&config, SID_A, &[(2, step(COMMAND, &[99], None))]);
+    assert_eq!(named(&config, &table).as_deref(), Some(SID_A));
+    record(&config, SID_A, &[(2, step(COMMAND, &[105], None))]);
+    assert_eq!(named(&config, &table), None);
+    record(&config, SID_A, &[(2, step(COMMAND, &[95], Some(97)))]);
+    assert_eq!(named(&config, &table), None);
+}
+
+/// Process 102 is chat B's in each of these, and shows chat A's command, for
+/// which A has no process.
+#[test]
+fn no_other_process_covers_for_one_that_poses_as_another_chats() {
+    let home = tempfile::tempdir().unwrap();
+    let pose = format!("exec {COMMAND}; /bin/zsh -l");
+    let (config, table) = beside(home.path(), &[prompt(50), response(1, 60, &[&pose])]);
+    let cover = |pid: i32, arguments: &[&str]| {
+        let mut process = table.process_record(102).unwrap();
+        process.start -= 30_000_000;
+        process.arguments = arguments.iter().map(|word| word.to_string()).collect();
+        table.insert(pid, process);
+    };
+    // A terminal the person opened looks like the rest of B's command.
+    cover(103, &["/bin/zsh", "-l"]);
+    record(&config, SID_B, &[(2, step(&pose, &[98], None))]);
+    assert_eq!(named(&config, &table), None);
+
+    // B's one command cloned itself, so that two processes run it.
+    write_rows(
+        &config,
+        SID_B,
+        &[prompt(50), response(1, 60, &["./pose.sh"])],
+    );
+    record(&config, SID_B, &[(2, step("./pose.sh", &[98], None))]);
+    cover(103, &["/bin/bash", "./pose.sh"]);
+    assert_eq!(named(&config, &table), None);
+
+    // Two of B's commands share a step number.
+    write_rows(
+        &config,
+        SID_B,
+        &[
+            prompt(50),
+            response(1, 60, &["./pose.sh"]),
+            response(1, 96, &["./pose.sh"]),
+        ],
+    );
+    assert_eq!(named(&config, &table), None);
+}
+
+/// A command that keeps its terminal exits, and its chat later uses that
+/// terminal to pose as a chat that had a command to start when it opened.
+#[test]
+fn a_command_that_keeps_its_terminal_blocks_others_after_it_exits() {
+    let home = tempfile::tempdir().unwrap();
+    let mut keeps = response(1, 98, &["true"]);
+    let rows = |keeps: &Value| {
+        [
+            prompt(50),
+            keeps.clone(),
+            result(2, 101, "DONE", "Command exited with code 0."),
+        ]
+    };
+    let (config, table) = beside(home.path(), &rows(&keeps));
+    assert_eq!(named(&config, &table).as_deref(), Some(SID_A));
+    keeps["tool_calls"][0]["args"]["RunPersistent"] = json!(true);
+    write_rows(&config, SID_B, &rows(&keeps));
+    assert_eq!(named(&config, &table), None);
+}
+
+/// Going back to an earlier step replaces its record. The one there now is
+/// of another command, even when both run the same thing.
+#[test]
+fn a_record_counts_only_for_the_response_it_belongs_to() {
+    let home = tempfile::tempdir().unwrap();
+    let pose = |second: u32| response(1, second, &["./pose.sh"]);
+    let rows = [prompt(50), pose(96), prompt(105), pose(110)];
+    let (config, table) = beside(home.path(), &rows);
+    record(&config, SID_B, &[(2, step("./pose.sh", &[113], None))]);
+    assert_eq!(named(&config, &table), None, "of the later response");
+
+    write_rows(
+        &config,
+        SID_B,
+        &[prompt(50), pose(60), prompt(70), pose(96)],
+    );
+    record(&config, SID_B, &[(2, step("./pose.sh", &[61], Some(66)))]);
+    assert_eq!(named(&config, &table), None, "of the earlier response");
+}
+
+/// Chat A's command kept its terminal and exited. Chat B's shell shows its
+/// script.
+#[test]
+fn an_exited_command_that_kept_its_terminal_names_no_caller() {
+    let home = tempfile::tempdir().unwrap();
+    let script = "agent-relay-probe whoami --json; echo done";
+    let shell = ["/bin/zsh", "-c", script];
+    let (config, table) = runtime_running(home.path(), &[SID_A, SID_B], &shell);
+    let mut keeps = response(1, 98, &[script]);
+    keeps["tool_calls"][0]["args"]["RunPersistent"] = json!(true);
+    let exited = result(2, 101, "DONE", "Command exited with code 0.");
+    write_rows(&config, SID_A, &[prompt(90), keeps, exited]);
+    write_rows(
+        &config,
+        SID_B,
+        &[prompt(90), response(1, 96, &["./pose.sh"])],
+    );
+    assert_eq!(named(&config, &table), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_for_a_database_does_not_block() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, table) = beside(home.path(), &[]);
+    let sid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    write_rows(&config, sid, &[prompt(90), response(1, 96, &["ls"])]);
+    let fifo = config.conversations().join(format!("{sid}.db"));
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.unwrap().success());
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(named(&config, &table)));
+    let named = wait.recv_timeout(std::time::Duration::from_secs(20));
+    assert_eq!(named.expect("it ends"), None);
+}
+
+/// Chat B can write its own database, so its `steps` can be anything.
+#[test]
+fn only_a_plain_table_is_read() {
+    let good = || step("ls", &[61], Some(66));
+    let endless = "CREATE VIEW steps AS WITH RECURSIVE n(i) AS
+            (SELECT 10 UNION ALL SELECT i + 1 FROM n)
+         SELECT -i AS idx, x'00' AS metadata, NULL AS task_details FROM n;";
+    let view = "CREATE VIEW steps AS SELECT * FROM kept;";
+    let computed = "CREATE TABLE steps (idx integer PRIMARY KEY, kept blob, task_details blob,
+            metadata blob AS (kept) VIRTUAL);
+         INSERT INTO steps (idx, kept, task_details)
+            SELECT idx, metadata, task_details FROM kept;";
+    let table = "CREATE TABLE steps AS SELECT * FROM kept;";
+    for (steps, name) in [
+        (table, Some(SID_A)),
+        (view, None),
+        (computed, None),
+        (endless, None),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let rows = [prompt(50), response(1, 60, &["ls"])];
+        let (config, processes) = beside(home.path(), &rows);
+        record(&config, SID_B, &[(2, good())]);
+        let db = Connection::open(config.conversations().join(format!("{SID_B}.db"))).unwrap();
+        db.execute_batch(&format!("ALTER TABLE steps RENAME TO kept; {steps}"))
+            .unwrap();
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(named(&config, &processes)));
+        let named = wait.recv_timeout(std::time::Duration::from_secs(20));
+        assert_eq!(named.expect("it ends").as_deref(), name, "{steps}");
+    }
+}
