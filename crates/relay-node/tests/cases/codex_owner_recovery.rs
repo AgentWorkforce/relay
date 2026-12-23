@@ -161,6 +161,23 @@ async fn a_refused_recovery_is_not_repeated_until_something_changes() {
 }
 
 #[tokio::test]
+async fn a_refused_agent_token_leaves_the_workspace_verified() {
+    let harness = incumbent().await;
+    let mut client = harness.client().await;
+    client.ok("workspace.verify", json!({})).await;
+    harness
+        .fake
+        .set_api_error("GET /v1/agent", Some((401, "agent_token_invalid")));
+
+    harness.core.credit_agents().await;
+    assert_eq!(harness.fake.calls("GET", "/v1/agent").len(), 1);
+    assert!(harness.fake.calls("POST", RECOVER).is_empty());
+    let status = client.ok("status.get", json!({})).await;
+    assert_eq!(status["workspace"]["verification"], "verified", "{status}");
+    harness.stop().await;
+}
+
+#[tokio::test]
 async fn refuses_unproven_or_conflicting_owner_and_mismatched_machine_or_workspace() {
     let harness = incumbent().await;
     let cloud = harness.cloud.as_ref().unwrap();

@@ -3,6 +3,7 @@
 
 use crate::relay::cloud_session::{AgentOwner, CloudAccount};
 use crate::relay::daemon::Core;
+use crate::relay::node_credential::rejects_credential;
 use crate::relay::sdk_gaps;
 use crate::relay::state::{Level, Verification};
 use crate::relay::store::{Registration, SessionKind, Store};
@@ -133,7 +134,11 @@ impl Core {
             return Recovery::Settled;
         };
         let result = agent.get::<Value>("/v1/agent", None, None).await;
-        self.observe_relaycast_result(&scope, &result);
+        // A refused agent token says nothing about the workspace key, which
+        // `observe_relaycast_result` would have checked again for it.
+        if !result.as_ref().is_err_and(rejects_credential) {
+            self.observe_relaycast_result(&scope, &result);
+        }
         let record = match result {
             Ok(record) => record,
             Err(error) => return after(&error),
