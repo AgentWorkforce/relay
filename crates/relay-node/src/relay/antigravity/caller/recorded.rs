@@ -76,7 +76,7 @@ fn launch_times(record: &Connection, command: &Command) -> Option<(i64, Option<i
     let (metadata, task): (Vec<u8>, Option<Vec<u8>>) = record
         .query_row(
             "SELECT metadata, task_details FROM steps WHERE idx = ?1 \
-             AND length(metadata) <= ?2 AND length(coalesce(task_details, '')) <= ?2",
+             AND length(metadata) <= ?2 AND (task_details IS NULL OR length(task_details) <= ?2)",
             [command.step?, MAX_RECORD_BYTES],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -121,7 +121,8 @@ fn launch_times(record: &Connection, command: &Command) -> Option<(i64, Option<i
 fn epoch_ms(timestamp: &[u8]) -> Option<i64> {
     let timestamp = Message::read(timestamp)?;
     let seconds = i64::try_from(timestamp.number(1)?).ok()?;
-    let nanos = i64::try_from(timestamp.number(2).unwrap_or(0)).ok()?;
+    let nanos = timestamp.number(2).unwrap_or(0);
+    let nanos = i64::try_from(nanos).ok().filter(|n| *n < 1_000_000_000)?;
     seconds.checked_mul(1_000)?.checked_add(nanos / 1_000_000)
 }
 
@@ -185,6 +186,10 @@ fn varint(bytes: &mut &[u8]) -> Option<u64> {
     let mut value = 0u64;
     for shift in (0..64).step_by(7) {
         let byte = take(bytes, 1)?[0];
+        // Only one bit is left for the tenth byte.
+        if shift == 63 && byte > 1 {
+            return None;
+        }
         value |= u64::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
             return Some(value);

@@ -128,6 +128,12 @@ fn a_record_that_is_not_understood_rules_nothing_out() {
 
     let (metadata, task) = good;
     let cut = |bytes: &[u8]| bytes[..bytes.len() - 1].to_vec();
+    let at = chrono::DateTime::parse_from_rfc3339(&super::at(66)).unwrap();
+    let seconds = number(1, at.timestamp() as u64);
+    let long_second = bytes(8, &[seconds.clone(), number(2, 1_000_000_000)].concat());
+    let mut too_large = varint(2 << 3);
+    too_large.extend([[0x80; 9].as_slice(), &[2]].concat());
+    let too_large = bytes(8, &[seconds, too_large].concat());
     for (what, idx, metadata, task) in [
         ("another step", 3, metadata.clone(), task.clone()),
         (
@@ -139,6 +145,8 @@ fn a_record_that_is_not_understood_rules_nothing_out() {
         ("cut metadata", 2, cut(&metadata), task.clone()),
         ("cut task", 2, metadata.clone(), cut(&task)),
         ("no metadata", 2, Vec::new(), task.clone()),
+        ("a second of 100", 2, metadata.clone(), long_second),
+        ("too large a number", 2, metadata.clone(), too_large),
         (
             "two times",
             2,
@@ -280,7 +288,7 @@ fn an_exited_command_that_kept_its_terminal_names_no_caller() {
 
 #[cfg(unix)]
 #[test]
-fn a_fifo_for_a_database_does_not_block() {
+fn a_database_the_runtime_does_not_hold_is_not_opened() {
     let home = tempfile::tempdir().unwrap();
     let (config, table) = beside(home.path(), &[]);
     let sid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
