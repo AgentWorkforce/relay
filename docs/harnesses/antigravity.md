@@ -82,9 +82,9 @@ named by the shell's start time, as for a replaced shell: one chat alone had
 something to start then, and the shell is Windows' own PowerShell and shows
 exactly the command that chat recorded. A step counts as running from before
 Antigravity allows it, about 10 seconds in the runs measured and longer if a
-person has to approve it, and another chat's command blocks an answer for that
-time. A `cmd` shell or the `agy` CLI is named only while the runtime holds a
-single chat.
+person has to approve it, and another chat's command blocks an answer from then
+until it exits or moves to the background. A `cmd` or PowerShell 7 (`pwsh`)
+shell or the `agy` CLI is named only while the runtime holds a single chat.
 
 Anything less certain is refused with `not_a_relay_session`: for a replaced shell,
 two chats with something to start at the same moment, such as another chat's
@@ -106,10 +106,12 @@ These need a claim signed by Antigravity's runtime to close:
 - A hook, MCP server or sidecar is in no transcript. One written to deceive can open a
   terminal for itself and `exec` with the arguments of a command another chat
   is starting at that moment.
-- On Windows no terminal tells a hook, MCP server or sidecar apart, and a
-  program can start another as a child of Antigravity's runtime. A PowerShell
-  started either way can show the command another chat is starting, for as long
-  as that command waits to be allowed.
+- On Windows no terminal tells a hook, MCP server or sidecar apart, and any
+  program of the same user can start another as a child of Antigravity's
+  runtime. A PowerShell started either way that shows a command another chat is
+  starting is taken for that chat, and can use Agent Relay as it. This is
+  possible from when that command is recorded as running until it exits or moves
+  to the background.
 - A chat's transcript and database are files its own commands can write. One
   that removes or redates its commands there hides them from these rules.
 - On Linux a process can start another as its parent's child (`clone` with
