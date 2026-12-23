@@ -116,7 +116,7 @@
           "timeoutSeconds": 180,
           "requiredCommands": ["node"],
           "evidence": "integration",
-          "coversCategories": ["init"]
+          "coversCategories": ["init", "core", "core-delivery"]
         },
         {
           "id": "cursor-delivery",

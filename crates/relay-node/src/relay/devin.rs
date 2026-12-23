@@ -852,6 +852,10 @@ pub struct DevinSettings {
     config: DevinConfig,
     command: String,
     lock: std::sync::Mutex<()>,
+    /// Whether reclaim puts the question hook in where Devin has run and
+    /// nobody turned Devin on (`Self::reclaim`). Off for a core `relay init`
+    /// manages: it writes only to the tools the person chose (`--tools`).
+    question_hook_unasked: bool,
 }
 
 impl DevinSettings {
@@ -860,7 +864,16 @@ impl DevinSettings {
             config: config.clone(),
             command,
             lock: std::sync::Mutex::new(()),
+            question_hook_unasked: true,
         }
+    }
+
+    /// `unasked` false (a core `relay init` manages) leaves Devin's
+    /// `config.json` alone until `devin_direct_delivery` is turned on, the
+    /// way the other tools' hooks wait for theirs.
+    pub fn with_question_hook_unasked(mut self, unasked: bool) -> DevinSettings {
+        self.question_hook_unasked = unasked;
+        self
     }
 
     /// The hook command for `executable`.
@@ -1100,7 +1113,9 @@ impl DevinSettings {
     ///
     /// The question hook stays when the delivery hooks are turned off: it
     /// only asks, and a question whose answer could not reach its session
-    /// is asked in Devin as usual (`Core::answer_reaches`).
+    /// is asked in Devin as usual (`Core::answer_reaches`). A core `relay
+    /// init` manages takes it out with them, so `relay init --uninstall`
+    /// leaves no hook of its own behind.
     fn edit(&self, enable: bool) -> Result<(), String> {
         let _held = self
             .lock
@@ -1111,12 +1126,14 @@ impl DevinSettings {
         self.take_out(&mut object);
         if enable {
             self.install_into(&mut object)?;
-        } else if let Some(hooks) = object
-            .entry("hooks")
-            .or_insert_with(|| serde_json::json!({}))
-            .as_object_mut()
-        {
-            self.add_question_hook(hooks);
+        } else if self.question_hook_unasked {
+            if let Some(hooks) = object
+                .entry("hooks")
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+            {
+                self.add_question_hook(hooks);
+            }
         }
         self.write_object(&object)
     }
@@ -1132,6 +1149,11 @@ impl DevinSettings {
         // Read again under the lock: another Agent Relay may have put its
         // question hook in, or turned its hooks on, since the check.
         if !self.missing_question_hook() {
+            return Ok(());
+        }
+        // Delivery may have been turned off since reclaim looked; on a core
+        // `relay init` manages, the question hook then stays out.
+        if !self.question_hook_unasked && !self.hook_enabled() {
             return Ok(());
         }
         let mut object = self.read_object()?;
@@ -1244,9 +1266,14 @@ impl crate::relay::agents::SettingsExtension for DevinSettings {
     /// or a Devin it spawned, answered through its ACP host). The rest are
     /// put back as they were, the person's own entries untouched. Delivery
     /// hooks turned off stay off.
+    ///
+    /// A core `relay init` manages writes it only while this build's
+    /// delivery hooks are on: `relay init --tools` leaves a tool it did not
+    /// select as it found it.
     fn reclaim(&self) {
         if self.installed()
             && platform::unsupported(DEVIN).is_none()
+            && (self.question_hook_unasked || self.hook_enabled())
             && self.missing_question_hook()
         {
             let _ = self.add_question_hook_to_file();
@@ -1992,6 +2019,54 @@ mod tests {
         let never = config_at(elsewhere.path());
         self::settings(&never).reclaim();
         assert!(!never.config_file().exists());
+    }
+
+    /// A core `relay init` manages writes Devin's config only once Devin is
+    /// chosen: `relay init --tools claude` on a computer where Devin has run
+    /// leaves `~/.config/devin` as it was. Turned on, the question hook comes
+    /// with the delivery hooks and reclaim keeps it there.
+    #[test]
+    fn a_cli_managed_core_leaves_devin_alone_until_it_is_chosen() {
+        use crate::relay::agents::SettingsExtension;
+        let temp = tempfile::tempdir().unwrap();
+        let config = config(temp.path());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let settings = settings(&config).with_question_hook_unasked(false);
+        settings.reclaim();
+        assert!(!config.config_file().exists(), "reclaim wrote config.json");
+        assert_eq!(settings.get()[SETTING], serde_json::Value::Bool(false));
+
+        settings
+            .set(SETTING, &serde_json::json!(true))
+            .unwrap()
+            .unwrap();
+        let read = || -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(config.config_file()).unwrap()).unwrap()
+        };
+        // Another process took the question hook out: reclaim puts it back.
+        let mut file = read();
+        let groups = file["hooks"][QUESTION_EVENT].as_array_mut().unwrap();
+        groups.retain(|group| !settings.is_a_question_hook(group));
+        std::fs::write(config.config_file(), file.to_string()).unwrap();
+        assert!(settings.missing_question_hook());
+        settings.reclaim();
+        assert!(!settings.missing_question_hook());
+        // Turned off, every hook of this build's goes, the question hook
+        // too, and reclaim does not bring it back.
+        settings
+            .set(SETTING, &serde_json::json!(false))
+            .unwrap()
+            .unwrap();
+        settings.reclaim();
+        assert!(!std::fs::read_to_string(config.config_file())
+            .unwrap()
+            .contains(HOOK_SUBCOMMAND));
+        // A reclaim that saw delivery on before it was turned off rechecks
+        // under the lock and writes nothing.
+        settings.add_question_hook_to_file().unwrap();
+        assert!(!std::fs::read_to_string(config.config_file())
+            .unwrap()
+            .contains(HOOK_SUBCOMMAND));
     }
 
     /// Reclaim adds the question hook in place: the person's own hooks and
