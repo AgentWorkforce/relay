@@ -152,12 +152,24 @@ fn bash_description(input: &Value) -> String {
     // These exact commands carry no user-supplied arguments. Do not replace
     // this with a redactor-only check: an arbitrary shell literal may be a
     // credential that Relay does not recognize or have in its environment.
-    let Some(command) = input["command"].as_str() else {
+    let Some(fields) = input.as_object() else {
+        return WITHHELD.into();
+    };
+    let Some(command) = fields.get("command").and_then(Value::as_str) else {
         return WITHHELD.into();
     };
     // The notice travels through Relaycast, including to configured agents.
-    // A partial or redacted command would not describe what approval permits.
-    if !DISPLAYABLE_COMMANDS.contains(&command)
+    // A partial or redacted command, or hidden execution options, would not
+    // describe what approval permits. Unknown keys also fail closed, including
+    // any future sandbox-bypass option.
+    if fields
+        .iter()
+        .any(|(key, value)| match key.as_str() {
+            "command" => false,
+            "description" => !value.is_string(),
+            _ => true,
+        })
+        || !DISPLAYABLE_COMMANDS.contains(&command)
         || command.chars().any(|c| {
             c.is_control()
                 || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' | '\u{e0001}'..='\u{e007f}')
