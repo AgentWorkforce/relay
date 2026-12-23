@@ -25,7 +25,9 @@
 //! rewrite the command line its shell shows, so that proves nothing alone
 //! either. The shell's start is the kernel's, so the same rule applies: only
 //! one chat had something to start then, and the shell shows its command. A
-//! `cmd` shell, whose command is in a variable, names no chat.
+//! `cmd` shell, whose command is in a variable, names no chat. The shell must
+//! be Windows' own PowerShell, so that a hook, MCP server or sidecar cannot be
+//! any program that is given another chat's command as its arguments.
 use super::{proof, AntigravityConfig, Host};
 use crate::relay::claude::clear::start_epoch_ms;
 use crate::relay::process::{ProcessInfo, ProcessTable};
@@ -91,7 +93,10 @@ pub(super) fn identify_on(
             .filter(|sid| held.contains(sid))
     };
     let chosen = if platform == proof::Platform::Windows {
-        if kind == Host::Cli {
+        let shell = table.executable(child.pid)?;
+        let powershell = proof::windows_powershell()?;
+        // How the CLI starts its shells on Windows has not been measured.
+        if kind == Host::Cli || !proof::same_path(platform, &shell, &powershell) {
             return None;
         }
         let arguments = table.arguments(child.pid);

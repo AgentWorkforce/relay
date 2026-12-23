@@ -79,10 +79,12 @@ whoami'` does. The arguments left are not proof, since any chat's shell can
 On Windows the PowerShell that ran the command stays its parent, but the
 command can rewrite what that shell shows. So the desktop app's caller is
 named by the shell's start time, as for a replaced shell: one chat alone had
-something to start then, and the shell shows exactly the command that chat
-recorded. A step counts as running while it waits for the person's approval, so
-another chat's command that waits blocks an answer. A `cmd` shell or
-the `agy` CLI is named only while the runtime holds a single chat.
+something to start then, and the shell is Windows' own PowerShell and shows
+exactly the command that chat recorded. A step counts as running from before
+Antigravity allows it, about 10 seconds in the runs measured and longer if a
+person has to approve it, and another chat's command blocks an answer for that
+time. A `cmd` shell or the `agy` CLI is named only while the runtime holds a
+single chat.
 
 Anything less certain is refused with `not_a_relay_session`: for a replaced shell,
 two chats with something to start at the same moment, such as another chat's
@@ -101,12 +103,13 @@ These need a claim signed by Antigravity's runtime to close:
   another chat's if that chat recorded exactly that script in a response that
   had begun, and whose next response had not, when the shell started. Refusing
   every such overlap would refuse chats that work side by side.
-- A hook or MCP server is in no transcript. One written to deceive can open a
+- A hook, MCP server or sidecar is in no transcript. One written to deceive can open a
   terminal for itself and `exec` with the arguments of a command another chat
   is starting at that moment.
-- On Windows no terminal tells a hook or MCP server apart, and a program can
-  start another as a child of Antigravity's runtime. Either can show the
-  command another chat is starting at that moment.
+- On Windows no terminal tells a hook, MCP server or sidecar apart, and a
+  program can start another as a child of Antigravity's runtime. A PowerShell
+  started either way can show the command another chat is starting, for as long
+  as that command waits to be allowed.
 - A chat's transcript and database are files its own commands can write. One
   that removes or redates its commands there hides them from these rules.
 - On Linux a process can start another as its parent's child (`clone` with
