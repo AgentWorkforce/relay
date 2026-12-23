@@ -286,6 +286,7 @@ describe('importProductSurface', () => {
   function fallbackDeps(overrides: Partial<Parameters<typeof importProductSurface>[1]> = {}) {
     return {
       isStandalone: () => false,
+      importSpecifier: vi.fn(async () => ({ createRelayCliSurface: () => fakeSurface() })),
       provision: vi.fn(async () => '/unused'),
       importFromStore: vi.fn(async () => ({ createRelayCliSurface: () => fakeSurface() })),
       ...overrides,
@@ -298,11 +299,11 @@ describe('importProductSurface', () => {
     });
   }
 
-  it('returns the resolved module without provisioning anything', async () => {
+  it('returns the resolved module without provisioning in the npm distribution', async () => {
     // The npm distribution's only path. Nothing may be installed, created, or
     // even checked for when the specifier resolves.
     const module = { createRelayCliSurface: () => fakeSurface() };
-    const deps = fallbackDeps({ isStandalone: () => true, importSpecifier: async () => module });
+    const deps = fallbackDeps({ isStandalone: () => false, importSpecifier: async () => module });
 
     await expect(importProductSurface('@relayfile/sdk/relay-cli', deps)).resolves.toBe(module);
     expect(deps.provision).not.toHaveBeenCalled();
@@ -313,9 +314,9 @@ describe('importProductSurface', () => {
     const stored = { createRelayCliSurface: () => fakeSurface() };
     const deps = fallbackDeps({
       isStandalone: () => true,
-      importSpecifier: async () => {
+      importSpecifier: vi.fn(async () => {
         throw notFound('@relayfile/sdk');
-      },
+      }),
       provision: vi.fn(async () => '/store/relayfile-sdk-0.10.64-abcd1234'),
       importFromStore: vi.fn(async () => stored),
     });
@@ -326,6 +327,7 @@ describe('importProductSurface', () => {
       '/store/relayfile-sdk-0.10.64-abcd1234',
       '@relayfile/sdk/relay-cli'
     );
+    expect(deps.importSpecifier).not.toHaveBeenCalled();
   });
 
   it('leaves the npm distribution alone when the import fails there', async () => {
@@ -359,19 +361,18 @@ describe('importProductSurface', () => {
     expect(deps.provision).not.toHaveBeenCalled();
   });
 
-  it('does not provision when the package resolved and then threw', async () => {
-    // The package is present; a second copy of it would throw identically, and
-    // installing one would hide the error that actually needs reading.
+  it('does not mask an error from the installed package', async () => {
     const error = new Error('surface module threw while evaluating');
     const deps = fallbackDeps({
       isStandalone: () => true,
-      importSpecifier: async () => {
+      importFromStore: async () => {
         throw error;
       },
     });
 
     await expect(importProductSurface('@relayfile/sdk/relay-cli', deps)).rejects.toBe(error);
-    expect(deps.provision).not.toHaveBeenCalled();
+    expect(deps.provision).toHaveBeenCalled();
+    expect(deps.importSpecifier).not.toHaveBeenCalled();
   });
 
   it('still resolves a specifier outside the table', async () => {

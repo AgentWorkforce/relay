@@ -26,7 +26,9 @@ mod macos_args_bench;
 mod macos_signing;
 mod snapshot;
 pub(crate) use codex_hook::{has_unambiguous_codex_hook_writer, with_codex_hook_rollout};
-pub(crate) use codex_runtime::{codex_runtime_proofs, trusted_codex_host, CodexRuntimeProof};
+pub(crate) use codex_runtime::{
+    codex_runtime_proofs, lock_in_home, trusted_codex_host, CodexRuntimeProof,
+};
 pub use command_line::CommandLine;
 pub use fake::{FakeProcess, FakeProcesses};
 pub use snapshot::ProcessSnapshot;
@@ -89,6 +91,8 @@ pub trait ProcessTable: Send + Sync {
         None
     }
     fn process(&self, pid: i32) -> Option<ProcessInfo>;
+    #[cfg(test)]
+    fn after_first_caller_read(&self) {}
     /// Whether the kernel positively reports that `pid` no longer exists.
     /// A failed or incomplete process lookup is not evidence of death.
     fn process_gone(&self, _pid: i32) -> bool {
@@ -495,7 +499,7 @@ pub fn codex_selection_is_ambiguous(table: &dyn ProcessTable, pid: i32, uid: u32
 enum RolloutProof {
     /// `session_meta` for this thread with no parent and no subagent spawn.
     Root,
-    /// `thread_source: subagent`, and both parent fields name this parent.
+    /// A subagent or guardian review with consistent parent metadata.
     Subagent(String),
 }
 
@@ -518,9 +522,9 @@ pub(crate) fn rollout_thread_of_path(path: &Path) -> Option<String> {
 /// How the first record of an open rollout describes `thread`.
 ///
 /// Anything that is not a small `session_meta` for that exact thread is
-/// `None`. A subagent record whose two parent fields disagree is `None`, so
-/// it cannot explain an extra lock. The conversation after the first record
-/// is never read.
+/// `None`. A child record with inconsistent parent or source metadata is
+/// `None`, so it cannot explain an extra lock. The conversation after the
+/// first record is never read.
 fn rollout_proof(path: &Path, thread: &str) -> Option<RolloutProof> {
     const MAX_HEADER: u64 = 128 * 1024;
     let file = std::fs::File::open(path).ok()?;
@@ -547,13 +551,18 @@ fn rollout_proof(path: &Path, thread: &str) -> Option<RolloutProof> {
         .pointer("/source/subagent/thread_spawn/parent_thread_id")
         .and_then(|value| value.as_str())
         .map(|value| value.to_lowercase());
-    let subagent = payload
+    let thread_source = payload
         .get("thread_source")
-        .and_then(|value| value.as_str())
-        == Some("subagent");
-    if subagent {
+        .and_then(|value| value.as_str());
+    if matches!(thread_source, Some("subagent" | "guardian_review")) {
         let parent = recorded_parent.filter(|parent| crate::relay::store::is_uuid(parent))?;
-        if spawn_parent.as_ref() != Some(&parent) || parent == thread {
+        // Codex records a guardian review's parent only in session_meta.
+        let consistent_source = if thread_source == Some("guardian_review") {
+            payload.get("source") == Some(&serde_json::json!({"subagent": {"other": "guardian"}}))
+        } else {
+            spawn_parent.as_ref() == Some(&parent)
+        };
+        if !consistent_source || parent == thread {
             return None;
         }
         return Some(RolloutProof::Subagent(parent));
@@ -2150,6 +2159,102 @@ mod tests {
             codex_caller_thread(&table, 200, UID).as_deref(),
             Some(OTHER)
         );
+    }
+
+    #[test]
+    fn a_root_tool_child_keeps_its_thread_with_guardian_review_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_rollout = write_rollout(dir.path(), THREAD, &root_header(THREAD));
+        born_after(&root_rollout);
+        let child_rollout = write_rollout(dir.path(), OTHER, &subagent_header(OTHER, THREAD));
+        let guardian_rollout = rollout_path(dir.path(), CHILD);
+        let table = table();
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&100)
+            .unwrap()
+            .open_files = vec![
+            lock(THREAD),
+            lock(OTHER),
+            lock(CHILD),
+            root_rollout,
+            child_rollout,
+            guardian_rollout.clone(),
+        ];
+        let guardian_source = serde_json::json!({"subagent": {"other": "guardian"}});
+        for (thread_source, parent, source, expected) in [
+            (
+                "guardian_review",
+                Some(THREAD),
+                guardian_source.clone(),
+                CodexTag::Named(THREAD.into()),
+            ),
+            (
+                "guardian_review",
+                Some(OTHER),
+                guardian_source.clone(),
+                CodexTag::Named(THREAD.into()),
+            ),
+            (
+                "guardian_review",
+                None,
+                guardian_source.clone(),
+                CodexTag::Nobody,
+            ),
+            (
+                "guardian_review",
+                Some(CHILD),
+                guardian_source.clone(),
+                CodexTag::Nobody,
+            ),
+            (
+                "subagent",
+                Some(THREAD),
+                guardian_source.clone(),
+                CodexTag::Nobody,
+            ),
+            (
+                "user",
+                Some(THREAD),
+                guardian_source.clone(),
+                CodexTag::Nobody,
+            ),
+            (
+                "guardian_review",
+                Some(THREAD),
+                serde_json::json!({"subagent": {"other": "unrelated"}}),
+                CodexTag::Nobody,
+            ),
+            (
+                "guardian_review",
+                Some(THREAD),
+                serde_json::json!({"subagent": {"other": "guardian", "thread_spawn": {"parent_thread_id": THREAD}}}),
+                CodexTag::Nobody,
+            ),
+        ] {
+            let header = serde_json::json!({
+                "type": "session_meta",
+                "payload": {
+                    "id": CHILD,
+                    "parent_thread_id": parent,
+                    "thread_source": thread_source,
+                    "source": source,
+                }
+            });
+            std::fs::write(&guardian_rollout, format!("{header}\n")).unwrap();
+            set_env(&table, 200, THREAD);
+            assert_eq!(codex_tagged_caller(&table, 200, UID), expected, "{header}");
+            for claimed in [OTHER, CHILD] {
+                set_env(&table, 200, claimed);
+                assert_eq!(
+                    codex_tagged_caller(&table, 200, UID),
+                    CodexTag::Nobody,
+                    "{header}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -62,15 +62,16 @@ pub fn plugins_for(
     plugins_with_options(config, agent_environment, profile, true, Default::default())
 }
 
-/// `plugins_for`; `install_pi_at_start` false (a core `relay init`
-/// manages) leaves Pi's folder alone until `pi_extension` is turned on.
+/// `plugins_for`; `install_unasked` false (a core `relay init`
+/// manages) leaves Pi's folder alone until `pi_extension` is turned on,
+/// and Devin's `config.json` until `devin_direct_delivery` is.
 /// `sources` are what the build knows about sessions beyond this computer's
 /// discovery.
 pub fn plugins_with_options(
     config: &Config,
     agent_environment: Option<claude::AgentEnvironment>,
     profile: Option<ClientProfile>,
-    install_pi_at_start: bool,
+    install_unasked: bool,
     sources: crate::relay::session_sources::SessionSources,
 ) -> Plugins {
     let build = outbound::Build::of(&config.app_data_dir);
@@ -119,7 +120,7 @@ pub fn plugins_with_options(
     }
     // Pi's and OMP's extension is one file every build would share, so a
     // profile build never writes it, not even at start.
-    let install_pi_at_start = install_pi_at_start && !matches!(build, outbound::Build::Profile(_));
+    let install_pi_at_start = install_unasked && !matches!(build, outbound::Build::Profile(_));
     let pi_setup = Arc::new(crate::relay::pi::setup::PiSetup::new(
         &local.pi,
         install_pi_at_start,
@@ -192,12 +193,15 @@ pub fn plugins_with_options(
     }
     // Devin's lifecycle hooks in ~/.config/devin/config.json drain the
     // inbox deliveries stage into the conversation — the managed route in.
-    let devin_settings = Arc::new(devin::DevinSettings::new(
-        &local.devin,
-        devin::DevinSettings::command_for(
-            &std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-relay-node")),
-        ),
-    ));
+    let devin_settings = Arc::new(
+        devin::DevinSettings::new(
+            &local.devin,
+            devin::DevinSettings::command_for(
+                &std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-relay-node")),
+            ),
+        )
+        .with_question_hook_unasked(install_unasked),
+    );
     // Agent Relay's Antigravity hooks in ~/.gemini/config/hooks.json hand
     // staged messages to the session at its next tool call or turn end. An
     // installed copy is brought up to date off the start path in production.
@@ -244,6 +248,11 @@ pub fn plugins_with_options(
     if production {
         let _ = opencode_settings.refresh_plugin();
     }
+    local.spawn_logs = Some(
+        config
+            .app_data_dir
+            .join(crate::relay::spawn::launch::SPAWN_LOGS),
+    );
     local.opencode_open_journal = local.opencode_open.then(|| {
         config
             .app_data_dir
@@ -284,6 +293,13 @@ pub fn plugins_with_options(
     } else {
         crate::relay::hook_program::stable(&probe, &config.app_data_dir)
     };
+    // Each other shared Codex home's own hook inbox, its running-turn claims
+    // kept apart from the default home's (`stop_hook::HomeHooks`).
+    let home_hooks = Arc::new(codex::stop_hook::HomeHooks::new(
+        local.codex.home.clone(),
+        stop_hook_inbox.clone(),
+        Some(config.app_data_dir.clone()),
+    ));
     let stop_hook_settings = Arc::new(
         codex::stop_hook::CodexStopHookSettings::new(
             local.codex.home.clone(),
@@ -300,7 +316,9 @@ pub fn plugins_with_options(
             socket: relay_send_socket.clone(),
         })
         .with_state_dir(config.app_data_dir.clone())
-        .with_probe_alias(probe_alias.clone()),
+        .with_probe_alias(probe_alias.clone())
+        // And in every other shared Codex home, removed from one unshared.
+        .with_other_homes(local.codex_homes.clone(), home_hooks.clone()),
     );
     if !development {
         let stop_hook_settings = stop_hook_settings.clone();
@@ -347,6 +365,7 @@ pub fn plugins_with_options(
     let harnesses = crate::relay::harness::HarnessContext {
         environment: agent_environment.clone(),
         antigravity: Some(local.antigravity.clone()),
+        opencode_owner_socket: Some(relay_send_socket.clone()),
         ..crate::relay::harness::HarnessContext::system(
             client_env,
             client_home,
@@ -380,6 +399,9 @@ pub fn plugins_with_options(
             client_home,
         ))
     });
+    // Which shared Codex home each thread was last proven in, one record for
+    // delivery and the session directory (`codex_homes`).
+    let codex_home_index = super::CodexHomeIndex::default();
     Plugins {
         injector: Arc::new(
             LocalInjector::new(
@@ -388,28 +410,45 @@ pub fn plugins_with_options(
                 CodexRouter::new(routes).with_stop_hook(stop_hook_inbox.clone()),
                 serving.clone(),
             )
+            .with_codex_home_index(codex_home_index.clone())
+            .with_codex_home_hooks(home_hooks.clone())
             .with_managed(managed.clone())
             .with_agent_environment(agent_environment),
         ),
         sessions: Arc::new(
             LocalSessions::new(local.clone(), table.clone())
+                .with_codex_home_index(codex_home_index)
                 .with_scans(scans.clone())
                 .with_codex_hook(stop_hook_inbox.clone())
                 .with_managed(managed),
         ),
         settings: {
+            // The Codex homes watched (`codex_dirs`), kept in this client's
+            // relay home; delivery reads them through `LocalConfig`.
+            let codex_homes = Arc::new(crate::relay::codex_dirs::CodexHomeSettings::from_env(
+                &env,
+                client_home,
+            ));
             let mut extensions: Vec<Arc<dyn crate::relay::agents::SettingsExtension>> =
                 if development {
                     // Agent Relay Dev leaves shared user-level hook settings
-                    // (Devin, Cursor, Antigravity, etc.) to the production build.
+                    // (Devin, Cursor, Antigravity, etc.) to the production
+                    // build, and the Codex homes, kept in the shared relay
+                    // home, too.
                     vec![settings.clone()]
                 } else if !production {
                     // A profile build's own hooks, marked with its session
                     // socket (`hook_owner`); nothing every build shares.
-                    vec![settings.clone(), stop_hook_settings, session_hook_settings]
+                    vec![
+                        settings.clone(),
+                        codex_homes,
+                        stop_hook_settings,
+                        session_hook_settings,
+                    ]
                 } else {
                     vec![
                         settings.clone(),
+                        codex_homes,
                         pi_setup,
                         omp_setup,
                         grok_settings,
@@ -435,6 +474,7 @@ pub fn plugins_with_options(
         },
         trusted: Some(trusted),
         codex_stop_hook: Some(stop_hook_inbox),
+        codex_home_hooks: Some(home_hooks),
         relay_send: Some(RelaySend {
             socket: relay_send_socket,
             pointer: outbound::pointer_path(&config.home, &config.app_data_dir),

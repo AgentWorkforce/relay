@@ -1,8 +1,10 @@
 use super::*;
 use crate::relay::process::{FakeProcess, FakeProcesses, OpenedFile, ProcessTable};
 use rusqlite::Connection;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::path::PathBuf;
+
+mod recorded;
 
 const SID_A: &str = "7f657d11-b145-477f-a76b-28408ec8cbb1";
 const SID_B: &str = "4f04c545-3849-430c-9e4c-1baea9db8405";
@@ -117,7 +119,7 @@ fn hook_launcher(
     }
     let command = settings::installed_command(config, event).expect("managed hook installed");
     let pid = 9000
-        + ["start", "pre", "post", "stop"]
+        + ["start", "pre", "post", "stop", "question"]
             .iter()
             .position(|e| *e == event)
             .unwrap() as i32;
@@ -210,7 +212,7 @@ fn profile_sidecar_targets_its_own_core_and_refresh_respects_off() {
     let settings = AntigravitySettings::new(&config, helper_at("agent-relay-probe"));
     settings.set_enabled(true).unwrap();
     assert!(settings.enabled());
-    for event in ["start", "pre", "post", "stop"] {
+    for event in ["start", "pre", "post", "stop", "question"] {
         let command = super::settings::installed_command(&config, event).unwrap();
         assert!(command.ends_with(&format!(
             "antigravity-hook --event {event} --profile=-wakeqa"
@@ -277,6 +279,17 @@ fn failed_sidecar_setup_rolls_back_only_a_new_hook() {
 fn single_held_conversation_identifies_caller_and_discovers_title() {
     let home = tempfile::tempdir().unwrap();
     let (config, table, ls_pid) = setup_fake_antigravity(home.path(), &[SID_A]);
+    let logs = config.brain().join(SID_A).join(".system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(
+        logs.join("transcript_full.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"source":"USER_EXPLICIT","type":"USER_INPUT"}),
+            json!({"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"agent-relay-probe whoami"}}]}),
+        ),
+    )
+    .unwrap();
     let conn = Connection::open(config.summaries_db()).unwrap();
     conn.execute_batch(&format!(
         "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', workspace_uris TEXT NOT NULL DEFAULT '[]', parent_conversation_id TEXT NOT NULL DEFAULT '');
@@ -318,6 +331,44 @@ fn single_held_conversation_identifies_caller_and_discovers_title() {
         assert_eq!(found[0].title, "Antigravity Relay Chat");
         assert_eq!(found[0].directory.as_deref(), Some("/work/relay"));
     }
+}
+
+#[test]
+fn one_visible_desktop_database_does_not_claim_another_chats_shell() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, ls_pid) = setup_fake_antigravity(home.path(), &[SID_A]);
+    let logs = config.brain().join(SID_A).join(".system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(
+        logs.join("transcript_full.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"source":"USER_EXPLICIT","type":"USER_INPUT"}),
+            json!({"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 120; echo Adone"}}]}),
+        ),
+    )
+    .unwrap();
+    table.insert(
+        102,
+        FakeProcess {
+            parent: ls_pid,
+            uid: 501,
+            start: 30,
+            executable: Some(PathBuf::from("/bin/zsh")),
+            arguments: vec!["zsh".into(), "-c".into(), "sleep 90; echo Bdone".into()],
+            ..Default::default()
+        },
+    );
+    assert!(caller::identify_on(
+        proof::Platform::MacOs,
+        &config,
+        &table,
+        501,
+        102,
+        table.process(ls_pid).unwrap(),
+        table.process(102),
+    )
+    .is_none());
 }
 
 #[test]
@@ -367,6 +418,379 @@ fn multiple_held_conversations_witness_caller_from_active_turn_transcript() {
 }
 
 #[test]
+fn long_sibling_turn_does_not_hide_its_command_witness() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, table, ls_pid) = setup_fake_antigravity(home.path(), &[SID_A, SID_B]);
+    let cmd = "agent-relay-probe whoami --json";
+    let logs_a = config.brain().join(SID_A).join(".system_generated/logs");
+    let logs_b = config.brain().join(SID_B).join(".system_generated/logs");
+    std::fs::create_dir_all(&logs_a).unwrap();
+    std::fs::create_dir_all(&logs_b).unwrap();
+    std::fs::write(
+        logs_a.join("transcript_full.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"source":"USER_EXPLICIT","type":"USER_INPUT"}),
+            json!({"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":cmd}}]}),
+        ),
+    )
+    .unwrap();
+    let sibling = logs_b.join("transcript_full.jsonl");
+    let large_result = json!({"type":"TOOL_RESULT","content":"x".repeat(700 * 1024)});
+    std::fs::write(
+        &sibling,
+        format!(
+            "{}\n{}\n{}\n",
+            json!({"source":"USER_EXPLICIT","type":"USER_INPUT"}),
+            json!({"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 90"}}]}),
+            large_result,
+        ),
+    )
+    .unwrap();
+    table.insert(
+        102,
+        FakeProcess {
+            parent: ls_pid,
+            uid: 501,
+            start: 30,
+            executable: Some(PathBuf::from("/bin/zsh")),
+            arguments: vec!["zsh".into(), "-c".into(), cmd.into()],
+            ..Default::default()
+        },
+    );
+    let host = table.process(ls_pid).unwrap();
+    let child = table.process(102);
+    assert_eq!(
+        caller::identify_on(
+            proof::Platform::MacOs,
+            &config,
+            &table,
+            501,
+            102,
+            host.clone(),
+            child.clone()
+        )
+        .as_deref(),
+        Some(SID_A),
+    );
+
+    // A matching command before the large result still makes attribution
+    // ambiguous, even though that witness lies outside the old 256 KiB tail.
+    std::fs::write(
+        &sibling,
+        format!(
+            "{}\n{}\n{}\n",
+            json!({"source":"USER_EXPLICIT","type":"USER_INPUT"}),
+            json!({"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":cmd}}]}),
+            large_result,
+        ),
+    )
+    .unwrap();
+    assert!(caller::identify_on(
+        proof::Platform::MacOs,
+        &config,
+        &table,
+        501,
+        102,
+        host,
+        child,
+    )
+    .is_none());
+}
+
+/// A desktop runtime whose tool process 102 is `arguments` in a terminal,
+/// started `STARTED` seconds into the day the transcript rows are dated.
+const STARTED: u32 = 100;
+
+fn at(second: u32) -> String {
+    format!("2026-12-22T00:{:02}:{:02}Z", second / 60, second % 60)
+}
+
+fn runtime_running(
+    home: &Path,
+    held: &[&str],
+    arguments: &[&str],
+) -> (AntigravityConfig, FakeProcesses) {
+    let (config, mut table, ls_pid) = setup_fake_antigravity(home, held);
+    table.clock = Some(crate::relay::process::StartClock::Micros);
+    let day = chrono::DateTime::parse_from_rfc3339(&at(0)).unwrap();
+    table.insert(
+        102,
+        FakeProcess {
+            parent: ls_pid,
+            uid: 501,
+            start: (day.timestamp() as u64 + u64::from(STARTED)) * 1_000_000 + 400_000,
+            executable: Some(PathBuf::from("/usr/local/bin/tool")),
+            arguments: arguments.iter().map(|word| word.to_string()).collect(),
+            has_terminal: true,
+            ..Default::default()
+        },
+    );
+    (config, table)
+}
+
+fn transcript_path(config: &AntigravityConfig, sid: &str) -> PathBuf {
+    let logs = config.brain().join(sid).join(".system_generated/logs");
+    logs.join("transcript_full.jsonl")
+}
+
+fn write_rows(config: &AntigravityConfig, sid: &str, rows: &[Value]) {
+    let path = transcript_path(config, sid);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    std::fs::write(path, text).unwrap();
+}
+
+fn prompt(second: u32) -> Value {
+    json!({"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":at(second)})
+}
+
+/// The model response at `step`, begun at `second`, that runs `commands`.
+fn response(step: i64, second: u32, commands: &[&str]) -> Value {
+    let calls: Vec<Value> = commands
+        .iter()
+        .map(|command| json!({"name":"run_command","args":{"CommandLine":command}}))
+        .collect();
+    json!({"step_index":step,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE",
+        "created_at":at(second),"tool_calls":calls})
+}
+
+fn result(step: i64, second: u32, status: &str, outcome: &str) -> Value {
+    json!({"step_index":step,"source":"MODEL","type":"GENERIC","status":status,"created_at":at(second),
+        "content":format!("Created At: {0}\nCompleted At: {0}\n{outcome}\n", at(second))})
+}
+
+fn named(config: &AntigravityConfig, table: &FakeProcesses) -> Option<String> {
+    caller::identify_on(
+        proof::Platform::MacOs,
+        config,
+        table,
+        501,
+        102,
+        table.process(101).unwrap(),
+        table.process(102),
+    )
+}
+
+const WHOAMI: &[&str] = &["agent-relay-probe", "whoami", "--json"];
+
+#[test]
+fn a_command_that_replaced_its_shell_names_the_chat_that_started_it() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, table) = runtime_running(home.path(), &[SID_A, SID_B], WHOAMI);
+    for command in [
+        "agent-relay-probe whoami --json",
+        "sleep 60; agent-relay-probe whoami --json 2>&1",
+    ] {
+        write_rows(&config, SID_A, &[prompt(90), response(1, 95, &[command])]);
+        // The sibling's own command went to the background before this one
+        // started and still runs, and another has exited.
+        write_rows(
+            &config,
+            SID_B,
+            &[
+                prompt(50),
+                response(1, 60, &["sleep 600"]),
+                result(2, 62, "RUNNING", "Tool is running as a background task"),
+                response(3, 97, &["agent-relay-probe whoami --json"]),
+                result(4, 98, "DONE", "Command exited with code 0."),
+            ],
+        );
+        assert_eq!(named(&config, &table).as_deref(), Some(SID_A), "{command}");
+    }
+}
+
+#[test]
+fn a_replaced_shell_is_nobodys_when_another_chat_may_have_started_it() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, table) = runtime_running(home.path(), &[SID_A, SID_B], WHOAMI);
+    let command = "agent-relay-probe whoami --json";
+    write_rows(&config, SID_A, &[prompt(90), response(1, 95, &[command])]);
+
+    // The sibling ran `exec agent-relay-probe whoami --json` to pass as this
+    // chat. Whatever it recorded, it had a command to start then.
+    for sibling in ["exec $0", "ls", command] {
+        write_rows(&config, SID_B, &[prompt(90), response(1, 96, &[sibling])]);
+        assert_eq!(named(&config, &table), None, "{sibling}");
+    }
+    // Only the sibling had one: its process is not this chat's either.
+    write_rows(
+        &config,
+        SID_A,
+        &[
+            prompt(10),
+            response(1, 20, &[command]),
+            result(2, 21, "DONE", "Command exited with code 0."),
+            response(3, 30, &[]),
+        ],
+    );
+    write_rows(&config, SID_B, &[prompt(90), response(1, 96, &["exec $0"])]);
+    assert_eq!(named(&config, &table), None);
+}
+
+#[test]
+fn a_replaced_shell_counts_chats_whose_database_is_closed() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, table) = runtime_running(home.path(), &[SID_A], WHOAMI);
+    let command = "agent-relay-probe whoami --json";
+    write_rows(&config, SID_A, &[prompt(90), response(1, 95, &[command])]);
+    assert_eq!(named(&config, &table).as_deref(), Some(SID_A));
+
+    write_rows(&config, SID_B, &[prompt(90), response(1, 95, &["exec $0"])]);
+    assert_eq!(named(&config, &table), None);
+
+    // The only chat that can have started it is not one the runtime holds.
+    write_rows(&config, SID_A, &[prompt(90), response(1, 95, &[])]);
+    write_rows(&config, SID_B, &[prompt(90), response(1, 95, &[command])]);
+    assert_eq!(named(&config, &table), None);
+
+    // A sibling whose transcript cannot be read may have.
+    write_rows(&config, SID_A, &[prompt(90), response(1, 95, &[command])]);
+    let sibling = transcript_path(&config, SID_B);
+    write_rows(&config, SID_B, &[prompt(10), response(1, 20, &[])]);
+    assert_eq!(named(&config, &table).as_deref(), Some(SID_A));
+    std::fs::write(&sibling, "{ not json\n").unwrap();
+    assert_eq!(named(&config, &table), None);
+
+    // One last written before the process started cannot have started it, and
+    // is not read at all.
+    let day = chrono::DateTime::parse_from_rfc3339(&at(0)).unwrap();
+    let before = std::time::UNIX_EPOCH
+        + std::time::Duration::from_secs(day.timestamp() as u64 + u64::from(STARTED) - 5);
+    let file = std::fs::File::options().write(true).open(&sibling).unwrap();
+    file.set_modified(before).unwrap();
+    assert_eq!(named(&config, &table).as_deref(), Some(SID_A));
+}
+
+#[test]
+fn a_replaced_shell_counts_everything_a_sibling_may_have_started() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, table) = runtime_running(home.path(), &[SID_A, SID_B], WHOAMI);
+    let command = "agent-relay-probe whoami --json";
+    write_rows(&config, SID_A, &[prompt(90), response(1, 95, &[command])]);
+    let tool = |name: &str, outcome: Option<Value>| {
+        let mut call = response(1, 95, &[]);
+        call["tool_calls"] = json!([{"name":name,"args":{}}]);
+        let mut rows = vec![prompt(90), call];
+        rows.extend(outcome);
+        write_rows(&config, SID_B, &rows);
+        named(&config, &table)
+    };
+    let done = || Some(result(2, 98, "DONE", "ok"));
+    // A workflow runs code, and may leave it running. Any other tool can run
+    // a hook, until its step ends.
+    assert_eq!(tool("run_workflow", None), None);
+    assert_eq!(tool("run_workflow", done()), None);
+    assert_eq!(tool("read_file", None), None);
+    assert_eq!(tool("read_file", done()).as_deref(), Some(SID_A));
+
+    // A command has ended only once its result says it exited.
+    let truncated =
+        "The tool's output was truncated due to being too long.\n\nHere is a preview:\n";
+    for (outcome, named) in [
+        ("Command exited with code 0.".to_owned(), Some(SID_A)),
+        (
+            format!("{truncated}Command exited with code 0."),
+            Some(SID_A),
+        ),
+        ("Command sent to the background".to_owned(), None),
+    ] {
+        assert_eq!(
+            tool("run_command", Some(result(2, 98, "DONE", &outcome))).as_deref(),
+            named,
+            "{outcome}"
+        );
+    }
+}
+
+#[test]
+fn a_replaced_shell_needs_a_terminal_and_times() {
+    let home = tempfile::tempdir().unwrap();
+    let (config, mut table) = runtime_running(home.path(), &[SID_A], WHOAMI);
+    let command = "agent-relay-probe whoami --json";
+    write_rows(&config, SID_A, &[prompt(90), response(1, 95, &[command])]);
+    assert_eq!(named(&config, &table).as_deref(), Some(SID_A));
+
+    // A hook or MCP server the runtime started has no terminal.
+    let tool = table.process_record(102).unwrap();
+    let mut hook = tool.clone();
+    hook.has_terminal = false;
+    table.insert(102, hook);
+    assert_eq!(named(&config, &table), None);
+    table.insert(102, tool);
+
+    let mut undated = response(1, 95, &[command]);
+    undated.as_object_mut().unwrap().remove("created_at");
+    write_rows(&config, SID_A, &[prompt(90), undated]);
+    assert_eq!(named(&config, &table), None);
+
+    write_rows(&config, SID_A, &[prompt(90), response(1, 110, &[command])]);
+    assert_eq!(named(&config, &table), None, "recorded after it started");
+
+    write_rows(&config, SID_A, &[prompt(90), response(1, 95, &[command])]);
+    table.clock = None;
+    if !cfg!(target_os = "linux") {
+        assert_eq!(named(&config, &table), None, "no start time");
+    }
+}
+
+#[test]
+fn a_shell_showing_another_chats_command_must_have_started_with_it() {
+    let home = tempfile::tempdir().unwrap();
+    let command = "agent-relay-probe whoami --json; echo done";
+    let (config, table) =
+        runtime_running(home.path(), &[SID_A, SID_B], &["/bin/zsh", "-c", command]);
+    // A hook rewrote the sibling's command, or its shell replaced itself, to
+    // show what this chat recorded a minute earlier.
+    write_rows(&config, SID_B, &[prompt(90), response(1, 96, &["ls"])]);
+    write_rows(
+        &config,
+        SID_A,
+        &[
+            prompt(10),
+            response(1, 20, &[command]),
+            result(2, 21, "DONE", "Command exited with code 0."),
+            response(3, 30, &["sleep 600"]),
+        ],
+    );
+    assert_eq!(named(&config, &table), None);
+
+    // Nor when that command left no word of its end: only its time tells.
+    let earlier = |next| {
+        [
+            prompt(10),
+            response(1, 20, &[command]),
+            response(3, next, &[]),
+        ]
+    };
+    write_rows(&config, SID_A, &earlier(97));
+    assert_eq!(named(&config, &table), None);
+    write_rows(&config, SID_A, &earlier(99));
+    assert_eq!(named(&config, &table).as_deref(), Some(SID_A));
+    write_rows(&config, SID_A, &[prompt(90), response(1, 103, &[command])]);
+    assert_eq!(named(&config, &table), None);
+    write_rows(&config, SID_A, &[prompt(90), response(1, 102, &[command])]);
+    assert_eq!(named(&config, &table).as_deref(), Some(SID_A));
+    write_rows(&config, SID_A, &earlier(30));
+
+    // Two chats that ran the same command at different times are told apart,
+    // and a new message does not take a running command from its chat.
+    write_rows(
+        &config,
+        SID_B,
+        &[
+            prompt(90),
+            response(1, 96, &[command]),
+            result(2, 99, "RUNNING", "Tool is running as a background task"),
+            response(3, 106, &[]),
+            prompt(105),
+            response(5, 120, &[]),
+        ],
+    );
+    assert_eq!(named(&config, &table).as_deref(), Some(SID_B));
+}
+
+#[test]
 fn hook_delivery_claims_offers_and_settles_from_transcript() {
     if !proof::SUPPORTED {
         return;
@@ -407,6 +831,42 @@ fn hook_delivery_claims_offers_and_settles_from_transcript() {
         outcome,
         crate::relay::inject::InjectOutcome::Waiting(_)
     ));
+    // The question hook, proven like the others, takes no relay message:
+    // the core takes the question over after the proof. Its event from the
+    // stop hook's process is refused.
+    let question_helper = table.executable(200).unwrap();
+    table.insert(
+        201,
+        FakeProcess {
+            parent: hook_launcher(proof::PLATFORM, &config, &table, ls_pid, "question"),
+            uid: 501,
+            start: 41,
+            executable: Some(question_helper),
+            arguments: vec![
+                "agent-relay-probe".into(),
+                "antigravity-hook".into(),
+                "--event".into(),
+                "question".into(),
+            ],
+            cwd: Some(config.config_dir.clone()),
+            ..Default::default()
+        },
+    );
+    let question = json!({
+        "conversationId": SID_A,
+        "relayEvent": "question",
+        "relayBinding": binding,
+        "cwd": "/work/relay",
+        "toolCall": {"name": "ask_question", "args": {"questions": []}},
+    });
+    assert_eq!(
+        hook_answer(&config, &table, 501, 201, &question, &|| true),
+        Some(json!({}))
+    );
+    assert_eq!(
+        hook_answer(&config, &table, 501, 200, &question, &|| true),
+        None
+    );
     let payload = json!({
         "conversationId": SID_A,
         "relayEvent": "stop",
@@ -504,6 +964,17 @@ fn ambiguous_caller_fails_closed_even_when_env_var_is_set() {
 fn an_idle_desktop_chat_beside_a_running_one_leaves_its_commands_unambiguous() {
     let home = tempfile::tempdir().unwrap();
     let (config, table, ls_pid) = setup_fake_antigravity(home.path(), &[SID_A]);
+    let logs = config.brain().join(SID_A).join(".system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(
+        logs.join("transcript_full.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"source":"USER_EXPLICIT","type":"USER_INPUT"}),
+            json!({"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"agent-relay-probe whoami"}}]}),
+        ),
+    )
+    .unwrap();
     let presence = config.presence_of(Host::Desktop).unwrap();
     std::fs::create_dir_all(&presence).unwrap();
     let lock = presence.join(format!("{SID_B}.lock"));
@@ -1987,6 +2458,37 @@ fn settings_extension_refresh_and_legacy_dev_cleanup() {
     let refreshed: serde_json::Value =
         serde_json::from_slice(&std::fs::read(cfg.hooks_file()).unwrap()).unwrap();
     assert_eq!(refreshed["agent-relay"]["Stop"][0]["timeout"], json!(10));
+    // The question hook: a PreToolUse group for `ask_question` alone, its
+    // command the helper's `--event question`, with time for the question.
+    let question = &refreshed["agent-relay"][settings::QUESTION_EVENT][0];
+    assert_eq!(question["matcher"], "^ask_question$");
+    assert_eq!(question["hooks"][0]["timeout"], json!(30));
+    assert_eq!(
+        question["hooks"][0]["command"],
+        json!(settings::hook_command(
+            proof::PLATFORM,
+            &helper_at("new-helper"),
+            settings::QUESTION_FLAG,
+            false
+        ))
+    );
+    assert_eq!(
+        settings::installed_command(&cfg, settings::QUESTION_FLAG).as_deref(),
+        question["hooks"][0]["command"].as_str()
+    );
+    // An install from before the question hook is brought up to date.
+    let mut older = refreshed.clone();
+    older["agent-relay"]
+        .as_object_mut()
+        .unwrap()
+        .remove(settings::QUESTION_EVENT);
+    std::fs::write(cfg.hooks_file(), serde_json::to_vec_pretty(&older).unwrap()).unwrap();
+    assert!(!updated.enabled());
+    updated.refresh().unwrap();
+    assert!(updated.enabled());
+    let upgraded: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(cfg.hooks_file()).unwrap()).unwrap();
+    assert_eq!(upgraded, refreshed);
 
     // Add a legacy owned `"agent-relay-dev"` entry beside `"agent-relay"` and
     // verify disabling cleans up both while preserving user entries.

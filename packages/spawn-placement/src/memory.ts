@@ -4,6 +4,7 @@
  */
 
 import { harnessNeed, type MemoryPolicy, type NodeKind } from './policy.js';
+import type { HarnessUsage } from './usage.js';
 
 /** What a node reported about its memory in one heartbeat (`metadata.live`). */
 export interface MemorySample {
@@ -36,6 +37,8 @@ export interface PlacementCandidate {
   nodeFloorBytes?: number | null;
   /** This control plane's own launches to the node that the sample cannot reflect yet. */
   pendingLaunches?: number;
+  /** Subscription usage by harness (`parseHarnessUsage`); only the requested harness's entry counts. */
+  usage?: Record<string, HarnessUsage>;
 }
 
 export type MemoryTier = 'ample' | 'ok' | 'tight' | 'low' | 'unknown';

@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 /// One leader to start.
 #[derive(Clone, Copy, Debug)]
 pub struct LeaderStart<'a> {
+    pub options: &'a crate::relay::spawn::wire::ModelOptions,
     pub executable: &'a Path,
     pub socket: &'a Path,
     /// Its working folder: the agent's, which Grok's workspace sandbox
@@ -36,6 +37,7 @@ pub struct LeaderStart<'a> {
 /// The session to open on a started leader.
 #[derive(Clone, Copy, Debug)]
 pub struct SessionOpen<'a> {
+    pub options: &'a crate::relay::spawn::wire::ModelOptions,
     pub executable: &'a Path,
     pub socket: &'a Path,
     pub directory: &'a Path,
@@ -115,19 +117,30 @@ pub trait LeaderRuntime: Send + Sync {
 /// never replacing itself with an update while it hosts the agent (a new
 /// leader would be a new process, taken for the agent's end), and not
 /// connecting to grok.com's relay unless a remote client asks for it.
-pub fn leader_arguments(socket: &Path) -> Vec<OsString> {
-    [
-        "agent",
-        "leader",
-        "--no-exit-on-disconnect",
-        "--no-auto-update",
-        "--relay-on-demand",
-        "--leader-socket",
-    ]
-    .map(OsString::from)
-    .into_iter()
-    .chain(std::iter::once(socket.as_os_str().to_owned()))
-    .collect()
+pub fn leader_arguments(
+    socket: &Path,
+    options: &crate::relay::spawn::wire::ModelOptions,
+) -> Vec<OsString> {
+    let mut args = vec![OsString::from("agent")];
+    args.extend(
+        options
+            .flags("--reasoning-effort")
+            .into_iter()
+            .map(OsString::from),
+    );
+    args.extend(
+        [
+            "leader",
+            "--no-exit-on-disconnect",
+            "--no-auto-update",
+            "--relay-on-demand",
+            "--leader-socket",
+        ]
+        .map(OsString::from)
+        .into_iter()
+        .chain(std::iter::once(socket.as_os_str().to_owned())),
+    );
+    args
 }
 
 /// Grok on this computer.
@@ -138,7 +151,7 @@ impl LeaderRuntime for SystemLeaders {
         crate::relay::detach::start(
             scope,
             leader.executable,
-            &leader_arguments(leader.socket),
+            &leader_arguments(leader.socket, leader.options),
             leader.log,
             leader.directory,
             leader.environment,
@@ -158,6 +171,7 @@ impl LeaderRuntime for SystemLeaders {
         let initialized = answer(client.initialize(Instant::now() + open.timeout))?;
         let (model_id, agent_version) =
             leader_identity(&initialized).ok_or("its leader speaks another ACP version")?;
+        check_options(&initialized, &model_id, open.options)?;
         let session_id = match open.fork {
             Some(source) => super::fork::copy(&mut client, source, open.directory, open.timeout)?,
             None => new_session(&mut client, open)?,
@@ -190,6 +204,34 @@ impl LeaderRuntime for SystemLeaders {
         }
         Ok((opened, outcome))
     }
+}
+
+// Some versions accept flags in the wrong argument position and silently
+// use defaults. Verify the leader before opening or copying any session.
+pub(super) fn check_options(
+    initialized: &serde_json::Value,
+    model_id: &str,
+    options: &crate::relay::spawn::wire::ModelOptions,
+) -> Result<(), &'static str> {
+    if options
+        .model
+        .as_deref()
+        .is_some_and(|model| model != model_id)
+    {
+        return Err("Grok did not select the requested model");
+    }
+    if let Some(effort) = &options.reasoning_effort {
+        let state = initialized["_meta"]
+            .get("modelState")
+            .unwrap_or(&initialized["modelState"]);
+        let model = state["availableModels"]
+            .as_array()
+            .and_then(|models| models.iter().find(|item| item["modelId"] == model_id));
+        if !model.is_some_and(|item| item["_meta"]["reasoningEffort"] == effort.as_str()) {
+            return Err("Grok did not confirm the requested reasoning effort");
+        }
+    }
+    Ok(())
 }
 
 /// A new, empty session in the agent's folder.

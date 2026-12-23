@@ -1,7 +1,8 @@
-// Pins the safety properties of the approval-gated fast path: it can only be
-// dispatched by hand, starts with read-only permissions, nothing runs until
-// the fast-path environment (Khaliq's approval) passes, and it never saves
-// into a cache that normal CI or release workflows restore.
+// Pins the safety properties of the owner-instructed fast path: it can only be
+// dispatched by hand, starts with read-only permissions, requires the owner's
+// recorded instruction and checks it in the first job before anything else
+// runs, uses no GitHub environment, and it never saves into a cache that
+// normal CI or release workflows restore.
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
@@ -11,7 +12,9 @@ import { parse } from 'yaml';
 const file = path.resolve(__dirname, '../../.github/workflows/fast-path.yml');
 const text = readFileSync(file, 'utf8');
 const workflow = parse(text) as {
-  on: Record<string, unknown>;
+  on: {
+    workflow_dispatch: { inputs: Record<string, { required?: boolean; type?: string }> };
+  };
   permissions: Record<string, string>;
   concurrency: { group: string; 'cancel-in-progress': boolean };
   jobs: Record<
@@ -35,9 +38,24 @@ describe('fast-path workflow', () => {
     expect(workflow.permissions).toEqual({ contents: 'read' });
   });
 
-  it('puts the fast-path environment on the first job only', () => {
-    expect(workflow.jobs[gate].environment).toBe('fast-path');
-    for (const name of jobNames.slice(1)) expect(workflow.jobs[name].environment, name).toBeUndefined();
+  it('uses no GitHub environment', () => {
+    for (const name of jobNames) expect(workflow.jobs[name].environment, name).toBeUndefined();
+  });
+
+  it('requires the owner instruction and checks it first, without interpolating it into a script', () => {
+    const input = workflow.on.workflow_dispatch.inputs.owner_instruction;
+    expect(input).toMatchObject({ required: true, type: 'string' });
+    const first = workflow.jobs[gate].steps?.[0] ?? {};
+    expect(first.env?.OWNER_INSTRUCTION).toBe('${{ inputs.owner_instruction }}');
+    expect(String(first.run)).toContain('OWNER_INSTRUCTION');
+    expect(String(first.run)).toContain('GITHUB_STEP_SUMMARY');
+    for (const [name, job] of Object.entries(workflow.jobs)) {
+      for (const step of job.steps ?? []) {
+        expect(String(step.run ?? ''), `${name}: inputs.owner_instruction in run`).not.toContain(
+          'inputs.owner_instruction'
+        );
+      }
+    }
   });
 
   it('makes every other job need the gate, directly or transitively', () => {
@@ -53,7 +71,7 @@ describe('fast-path workflow', () => {
     for (const name of jobNames.slice(1)) expect(reaches(name), `${name} can run before approval`).toBe(true);
   });
 
-  it('never lets one dispatch cancel another that waits for approval', () => {
+  it('never lets one dispatch cancel another', () => {
     expect(workflow.concurrency.group).toContain('github.run_id');
     expect(workflow.concurrency['cancel-in-progress']).toBe(false);
   });

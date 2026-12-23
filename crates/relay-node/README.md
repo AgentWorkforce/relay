@@ -25,6 +25,21 @@ For a headless server joining the same Cloud workspace as Desktop, use the
 standalone core has no account sign-in plugin: `serve --headless` alone does
 not turn a CLI Cloud enrollment into a live Desktop spawn target.
 
+## Codex in Orca terminals
+
+Leave Orca's per-tab server enabled. After the first prompt, Relay can
+identify the running Codex terminal by its thread lock and session file.
+If the core cannot find a CLI with `codex queue`, it can use that tab's
+verified Codex executable. Both processes must use the same Codex home
+and SQLite directory. Start with Orca's **System default** account if
+the core uses `~/.codex`. Extra accounts have separate homes.
+
+To check idle delivery, send another session a DM from the tab. Have
+that session reply to the exact sender address and ask for a short
+acknowledgement. Leave the tab idle while Codex polls its queue. This
+check covers local terminals. For Orca's separate native Chat server, see
+[Codex in Orca on macOS and Windows](../../docs/harnesses/orca.md).
+
 ## Layout
 
 This crate is its **own Cargo workspace** with its own `Cargo.lock`. It is not

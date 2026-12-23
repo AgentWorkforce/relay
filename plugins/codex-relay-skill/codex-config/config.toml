@@ -3,7 +3,6 @@
 # Enable the hooks engine (required for auto-connect, inbox polling, stop guard)
 features.codex_hooks = true
 
-[mcp_servers.agent-relay]
-command = "npx"
-args = ["-y", "agent-relay", "mcp"]
-env = { RELAY_API_KEY = "", RELAY_BASE_URL = "https://cast.agentrelay.com", RELAY_AGENT_TYPE = "agent" }
+# Run scripts/setup.sh after installing a lasting Agent Relay CLI. The script
+# writes an absolute MCP command for this machine; project files must not
+# start npx automatically.

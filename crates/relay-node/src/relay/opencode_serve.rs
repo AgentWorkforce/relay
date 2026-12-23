@@ -59,6 +59,7 @@ impl Served {
             executable: executable.to_path_buf(),
             directory: directory.to_path_buf(),
             project_id: "pending-readback".into(),
+            model_options: Default::default(),
             opencode_workspace_id: None,
             credential_reference: String::new(),
         };

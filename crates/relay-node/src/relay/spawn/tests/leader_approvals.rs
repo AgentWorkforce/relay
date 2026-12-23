@@ -22,7 +22,7 @@ use crate::relay::workspace::Secret;
 use futures_util::future::BoxFuture;
 
 #[path = "../../../../tests/support/fake_relaycast.rs"]
-mod fake_relaycast;
+pub(super) mod fake_relaycast;
 
 use fake_relaycast::{FakeRelaycast, WORKSPACE_KEY};
 
@@ -61,15 +61,15 @@ impl crate::relay::cloud_session::CloudAccess for SignedIn {
     }
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     _home: tempfile::TempDir,
-    server: FakeRelaycast,
-    core: Arc<Core>,
+    pub(super) server: FakeRelaycast,
+    pub(super) core: Arc<Core>,
     spawner: Arc<FakeSpawner>,
-    owner: fake_relaycast::Agent,
-    requester: fake_relaycast::Agent,
+    pub(super) owner: fake_relaycast::Agent,
+    pub(super) requester: fake_relaycast::Agent,
     lead: fake_relaycast::Agent,
-    child: fake_relaycast::Agent,
+    pub(super) child: fake_relaycast::Agent,
 }
 
 /// A signed-in core with an account whose computer is claimed by the
@@ -158,14 +158,14 @@ async fn fixture_with(dead: bool, account: bool) -> Fixture {
     }
 }
 
-async fn fixture() -> Fixture {
+pub(super) async fn fixture() -> Fixture {
     fixture_with(false, true).await
 }
 
 impl Fixture {
     /// Approvals from workspace leaders, from the spawning agent, and
     /// native input from it, as the machine owner set them.
-    fn set(&self, leaders: Option<bool>, requester: Option<bool>, native: Option<bool>) {
+    pub(super) fn set(&self, leaders: Option<bool>, requester: Option<bool>, native: Option<bool>) {
         self.core
             .store
             .update(|store| {
@@ -177,7 +177,7 @@ impl Fixture {
     }
 
     /// `c1`, spawned here by `grokbot` with `harness` on `session`, and saved.
-    fn spawned(&self, harness: &str, session: &str) -> Registration {
+    pub(super) fn spawned(&self, harness: &str, session: &str) -> Registration {
         let kind = if harness == "claude" {
             "claude-terminal"
         } else {
@@ -208,7 +208,7 @@ impl Fixture {
         registration
     }
 
-    fn token(&self) -> Secret {
+    pub(super) fn token(&self) -> Secret {
         Secret::new(self.child.token.clone())
     }
 
@@ -219,7 +219,7 @@ impl Fixture {
     }
 
     /// The approval DMs sent so far: (recipient, text, idempotency key).
-    fn approval_dms(&self) -> Vec<(String, String, String)> {
+    pub(super) fn approval_dms(&self) -> Vec<(String, String, String)> {
         self.server
             .calls("POST", "/v1/dm")
             .into_iter()
@@ -250,7 +250,7 @@ fn dm_from(id: &str, name: &str, sender_id: &str, text: &str) -> Delivery {
     }
 }
 
-fn claude_request(session: &str, request_id: &str) -> requests::Notice {
+pub(super) fn claude_request(session: &str, request_id: &str) -> requests::Notice {
     let request = json!({"type": "control_request", "request_id": request_id, "request": {
         "subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"}}});
     claude_registered(session, &request)
@@ -270,7 +270,7 @@ fn claude_registered(session: &str, request: &Value) -> requests::Notice {
         .unwrap()
 }
 
-fn codex_request(thread: &str, id: u64) -> codex_drive::Notice {
+pub(super) fn codex_request(thread: &str, id: u64) -> codex_drive::Notice {
     codex_opened(
         thread,
         json!({"id": id, "method": "item/commandExecution/requestApproval",
@@ -2101,17 +2101,24 @@ async fn a_known_requester_receives_full_access_approvals_when_allowed() {
     assert_eq!(f.approval_dms()[0].0, f.requester.name);
     assert!(codex_drive::unforwarded(THREAD).is_empty());
 
+    // With approvals from the spawning agent turned off, the machine owner
+    // asked for them: the owner is sent it, not left to expire unanswered.
     f.set(None, Some(false), None);
     let second = codex_request(THREAD, 902);
     f.core
         .forward_to_owner(&registration, &f.token(), &second)
         .await;
-    assert_eq!(f.approval_dms().len(), 1);
-    assert_eq!(codex_drive::unforwarded(THREAD).len(), 1);
+    assert_eq!(f.approval_dms().len(), 2);
+    assert_eq!(f.approval_dms()[1].0, f.owner.name);
+    assert!(codex_drive::unforwarded(THREAD).is_empty());
 }
 
+/// A requester lookup that fails is tried again later, never sent to the
+/// owner. A requester whose name Relaycast now gives another agent is gone:
+/// it can never answer, so the owner is sent it rather than the request
+/// expiring unanswered, and the name's new holder never is.
 #[tokio::test]
-async fn a_requester_lookup_failure_or_mismatch_never_sends_an_owner_copy() {
+async fn a_requester_lookup_failure_waits_and_a_gone_requester_falls_back_to_the_owner() {
     let f = fixture().await;
     const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd0f2";
     let mut registration = f.spawned("codex", THREAD);
@@ -2126,19 +2133,18 @@ async fn a_requester_lookup_failure_or_mismatch_never_sends_an_owner_copy() {
     assert_eq!(codex_drive::unforwarded(THREAD).len(), 1);
 
     f.server.set_api_error(&lookup, None);
-    registration
-        .spawn
+    let mut gone = registration.clone();
+    gone.spawn
         .as_mut()
         .unwrap()
         .requester
         .as_mut()
         .unwrap()
         .agent_id = "previous-requester-id".into();
-    f.core
-        .forward_to_owner(&registration, &f.token(), &notice)
-        .await;
-    assert!(f.approval_dms().is_empty());
-    assert_eq!(codex_drive::unforwarded(THREAD).len(), 1);
+    f.core.forward_to_owner(&gone, &f.token(), &notice).await;
+    assert_eq!(f.approval_dms().len(), 1);
+    assert_eq!(f.approval_dms()[0].0, f.owner.name);
+    assert!(codex_drive::unforwarded(THREAD).is_empty());
 
     registration
         .spawn
@@ -2148,11 +2154,12 @@ async fn a_requester_lookup_failure_or_mismatch_never_sends_an_owner_copy() {
         .as_mut()
         .unwrap()
         .agent_id = f.requester.id.clone();
+    let next = codex_request(THREAD, 905);
     f.core
-        .forward_to_owner(&registration, &f.token(), &notice)
+        .forward_to_owner(&registration, &f.token(), &next)
         .await;
-    assert_eq!(f.approval_dms().len(), 1);
-    assert_eq!(f.approval_dms()[0].0, f.requester.name);
+    assert_eq!(f.approval_dms().len(), 2);
+    assert_eq!(f.approval_dms()[1].0, f.requester.name);
     assert!(codex_drive::unforwarded(THREAD).is_empty());
 }
 

@@ -41,6 +41,7 @@ import fs from 'node:fs';
 import type { ClientRequest, IncomingMessage } from 'node:http';
 
 import WsWebSocket from 'ws';
+import { localEnvPair } from './local-env.js';
 
 export const CLIENT_ID_ENV = 'AGENT_RELAY_CF_ACCESS_CLIENT_ID';
 export const CLIENT_SECRET_ENV = 'AGENT_RELAY_CF_ACCESS_CLIENT_SECRET';
@@ -266,7 +267,13 @@ export class CfAccessConfig {
    * @returns The configuration, or `undefined` when no token is set.
    */
   static load(options: CfAccessLoadOptions): CfAccessConfig | undefined {
-    const get = (name: string): string | undefined => nonBlank(options.env[name]);
+    const pair = localEnvPair(ORIGINS_ENV, options.env);
+    const get = (name: string): string | undefined =>
+      nonBlank(
+        name === ORIGINS_ENV
+          ? (pair?.address ?? options.env[name])
+          : (pair?.credentials[name] ?? options.env[name])
+      );
     const id = get(CLIENT_ID_ENV);
     const secret = readSecret(get(CLIENT_SECRET_ENV), get(CLIENT_SECRET_FILE_ENV), options.readFile);
     if (id === undefined && secret === undefined) return undefined;

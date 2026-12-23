@@ -667,6 +667,7 @@ fn another_sessions_name_is_never_displaced() {
 fn pending_cleanups_are_recorded_once() {
     let mut store = Store::default();
     let cleanup = PendingCleanup {
+        agent_id: None,
         kind: CleanupKind::Channel,
         name: "agent-events-1".into(),
         base_url: DEFAULT_BASE_URL.into(),
@@ -675,12 +676,36 @@ fn pending_cleanups_are_recorded_once() {
     store.add_pending_cleanup(cleanup.clone());
     store.add_pending_cleanup(cleanup);
     store.add_pending_cleanup(PendingCleanup {
+        agent_id: None,
         kind: CleanupKind::Agent,
         name: "old-name".into(),
         base_url: DEFAULT_BASE_URL.into(),
         workspace_key: token("rk_live_k"),
     });
     assert_eq!(store.pending_cleanups.unwrap().len(), 2);
+}
+
+#[test]
+fn relink_cleanup_identity_survives_serialization() {
+    let cleanup = PendingCleanup {
+        agent_id: Some("created-by-relink".into()),
+        kind: CleanupKind::Agent,
+        name: "reused-name".into(),
+        base_url: DEFAULT_BASE_URL.into(),
+        workspace_key: token("rk_live_k"),
+    };
+    let mut json = serde_json::to_value(&cleanup).unwrap();
+    assert_eq!(
+        serde_json::from_value::<PendingCleanup>(json.clone()).unwrap(),
+        cleanup
+    );
+    json.as_object_mut().unwrap().remove("agentID");
+    assert_eq!(
+        serde_json::from_value::<PendingCleanup>(json)
+            .unwrap()
+            .agent_id,
+        None
+    );
 }
 
 // testSelfRegistrationMarkerAndOptOutRoundTrip,
@@ -1421,6 +1446,7 @@ fn a_merge_never_queues_a_kept_agent_for_removal() {
     let mut theirs = base.clone();
     for name in ["agent", "old-name"] {
         theirs.add_pending_cleanup(PendingCleanup {
+            agent_id: None,
             kind: CleanupKind::Agent,
             name: name.into(),
             base_url: DEFAULT_BASE_URL.into(),
@@ -2394,12 +2420,14 @@ fn rotate_workspace_key_rewrites_saved_copies_for_the_origin() {
     other_key.workspace_key = Some(Secret::new("rk_live_elsewhere"));
     store.registrations = vec![rotated, other_origin, other_key];
     store.add_pending_cleanup(PendingCleanup {
+        agent_id: None,
         kind: CleanupKind::Agent,
         name: "stale".into(),
         base_url: DEFAULT_BASE_URL.into(),
         workspace_key: Secret::new("rk_live_old"),
     });
     store.add_pending_cleanup(PendingCleanup {
+        agent_id: None,
         kind: CleanupKind::Channel,
         name: "untouched".into(),
         base_url: DEFAULT_BASE_URL.into(),
@@ -2903,6 +2931,20 @@ fn thread_parents_are_thread_replies_and_channel_posts_are_refused() {
         ReplyBinding::Thread
     );
     assert_eq!(route.destination(), "parent_conversation");
+
+    // With the address known, from the push itself or a mention's queue
+    // entry: others read the thread, so an exact address is refused too.
+    for (id, reason) in [("m4", "thread-reply"), ("m5", "mention")] {
+        let mut addressed = delivery(id, reason);
+        addressed.channel_id = Some("ch_1".into());
+        addressed.sender_address = Some("alice@node-2".into());
+        store.record_reply_route_for("a1", &addressed);
+        let route = store.reply_route("a1", id).unwrap();
+        let at = |address: &str| route.binding(&Endpoint::Address(address.into()));
+        assert_eq!(at("alice@node-2"), ReplyBinding::SharedThread, "{reason}");
+        assert_eq!(at("alice@node-3"), ReplyBinding::Mismatched, "{reason}");
+        assert!(addressed.in_shared_thread());
+    }
 
     // A thread reply inside a DM conversation is a DM candidate.
     let mut dm_thread = dm_from_alice("m7", Some("dmch_alice_me"));

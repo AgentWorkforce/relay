@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { RelayCast, type SessionMessagesResult } from '@relaycast/sdk';
 
 import { buildReplayContextPrompt, buildReplayTimeline } from './replay.js';
+import { readSetting } from './read-setting.js';
 import { buildContextPrompt, determineResumeMode } from './resume.js';
 import type {
   ReplayConversationResult,
@@ -123,13 +124,13 @@ export class SessionClient {
     // null/undefined, so every option and env fallback here goes through
     // trimOrUndefined first.
     this.#baseUrl = normalizeBaseUrl(
-      trimOrUndefined(options.baseUrl) ?? trimOrUndefined(process.env.RELAYHISTORY_URL)
+      trimOrUndefined(options.baseUrl) ?? readSetting(process.env.RELAYHISTORY_URL)
     );
     this.#token =
       trimOrUndefined(options.token) ??
-      trimOrUndefined(process.env.RELAYHISTORY_TOKEN) ??
-      trimOrUndefined(process.env.RELAYHISTORY_ACCESS_TOKEN) ??
-      trimOrUndefined(process.env.RELAY_AGENT_TOKEN);
+      readSetting(process.env.RELAYHISTORY_TOKEN) ??
+      readSetting(process.env.RELAYHISTORY_ACCESS_TOKEN) ??
+      readSetting(process.env.RELAY_AGENT_TOKEN);
     this.#cli =
       sessionCli(trimOrUndefined(options.cli)) ?? sessionCli(trimOrUndefined(process.env.RELAY_SESSION_CLI));
     this.#node =
@@ -143,10 +144,10 @@ export class SessionClient {
     this.#timeoutMs = normalizeTimeoutMs(options.timeoutMs);
     const workspaceKey =
       trimOrUndefined(options.workspaceKey) ??
-      trimOrUndefined(process.env.RELAY_WORKSPACE_KEY) ??
-      trimOrUndefined(process.env.AGENT_RELAY_WORKSPACE_KEY);
+      readSetting(process.env.RELAY_WORKSPACE_KEY) ??
+      readSetting(process.env.AGENT_RELAY_WORKSPACE_KEY);
     const relaycastBaseUrl =
-      trimOrUndefined(options.relaycastBaseUrl) ?? trimOrUndefined(process.env.RELAY_BASE_URL);
+      trimOrUndefined(options.relaycastBaseUrl) ?? readSetting(process.env.RELAY_BASE_URL);
     this.#relaycast =
       options.relaycast === null
         ? undefined

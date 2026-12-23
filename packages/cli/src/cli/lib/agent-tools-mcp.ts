@@ -432,10 +432,37 @@ export function isEphemeralPath(file: string): boolean {
   );
 }
 
-/** `agent-relay` on PATH, skipping the temporary bin directory npx puts first on PATH. */
-function stableOnPath(env: NodeJS.ProcessEnv): string | undefined {
-  const dirs = (env.PATH ?? '').split(path.delimiter).filter((dir) => dir && !isEphemeralPath(`${dir}/`));
-  return findOnPath('agent-relay', { ...env, PATH: dirs.join(path.delimiter) });
+/** A project or any parent may put its own package scripts ahead of installed programs. */
+export function projectPackagePath(file: string, projectRoot: string): boolean {
+  const resolved = path.resolve(file);
+  for (let folder = realpath(projectRoot) ?? path.resolve(projectRoot); ; folder = path.dirname(folder)) {
+    const relative = path.relative(path.join(folder, 'node_modules'), resolved);
+    if (
+      relative === '' ||
+      (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+    ) {
+      return true;
+    }
+    const parent = path.dirname(folder);
+    if (parent === folder) return false;
+  }
+}
+
+/** `agent-relay` on PATH, ignoring project and temporary launchers. */
+function stableOnPath(ctx: ToolContext): string | undefined {
+  const dirs = (ctx.env.PATH ?? '')
+    .split(path.delimiter)
+    .filter(
+      (dir) => dir && !isEphemeralPath(`${dir}/`) && !/(^|[\\/])node_modules[\\/]\.bin[\\/]?$/i.test(dir)
+    );
+  for (const dir of dirs) {
+    const found = findOnPath('agent-relay', { ...ctx.env, PATH: dir });
+    if (!found) continue;
+    const target = realpath(found);
+    if (!target || isEphemeralPath(target) || projectPackagePath(target, ctx.projectRoot)) continue;
+    return found;
+  }
+  return undefined;
 }
 
 /** A usable npm version string, or undefined for unknown/dev builds. */
@@ -521,7 +548,7 @@ export function resolveMcpLaunch(inputs: LaunchInputs): McpLaunch {
     path.join(ctx.home, '.agentworkforce', 'relay', 'bin'),
   ];
   const launcher = launcherDirs.map((dir) => path.join(dir, binary)).find(isExecutable);
-  const onPath = stableOnPath(ctx.env);
+  const onPath = stableOnPath(ctx);
 
   const standalone = isBun && isBundledBunEntrypointPath(script);
   const running = standalone ? execPath : script;
@@ -889,6 +916,18 @@ function sameEntry(existing: ExistingEntry, launch: McpLaunch, env: Record<strin
   );
 }
 
+function oldTemporaryEntry(existing: ExistingEntry): boolean {
+  const command = path.basename(existing.command ?? '').toLowerCase();
+  const wrapped = /^cmd(?:\.exe)?$/.test(command) && /^\/c$/i.test(existing.args?.[0] ?? '');
+  const runner = wrapped ? path.basename(existing.args?.[1] ?? '').toLowerCase() : command;
+  const args = wrapped ? existing.args?.slice(2) : existing.args;
+  return (
+    /^(npx|bunx)(?:\.cmd|\.exe)?$/.test(runner) ||
+    (/^npm(?:\.cmd|\.exe)?$/.test(runner) && ['exec', 'x'].includes(args?.[0] ?? '')) ||
+    (/^(pnpm|yarn)(?:\.cmd|\.exe)?$/.test(runner) && args?.[0] === 'dlx')
+  );
+}
+
 /**
  * Replace `file` atomically, keeping its permission bits (a new file gets
  * `fallbackMode`). The temporary file is in the same directory so the rename
@@ -1004,11 +1043,19 @@ export function installTool(target: ToolTarget, launch: McpLaunch, op: ToolOpera
       return {
         ...base,
         status: 'kept',
-        message: `${file} already has an "${MCP_SERVER_NAME}" server that relay init did not add; it was left as is.`,
+        message:
+          `${file} already has an "${MCP_SERVER_NAME}" server that relay init did not add; it was left as is.` +
+          (oldTemporaryEntry(existing)
+            ? ' Its saved temporary package command should be replaced with a lasting Relay install.'
+            : ''),
       };
     }
     if (existing && sameEntry(existing, launch, env)) return { ...base, status: 'unchanged' };
     const status = existing ? 'updated' : 'installed';
+    const message =
+      existing && oldTemporaryEntry(existing)
+        ? 'Replaced an older saved temporary package launch with a lasting Relay install.'
+        : undefined;
 
     const binary = op.useToolCli === false ? undefined : findOnPath(target.binary, op.ctx.env);
     const cliArgs = binary ? target.cliAdd?.(op.scope, launch, env) : undefined;
@@ -1024,11 +1071,11 @@ export function installTool(target: ToolTarget, launch: McpLaunch, op: ToolOpera
         },
       });
       const written = run.status === 0 ? readEntry(target, file) : undefined;
-      if (written && sameEntry(written, launch, env)) return { ...base, status, method: 'cli' };
+      if (written && sameEntry(written, launch, env)) return { ...base, status, method: 'cli', message };
       // The CLI failed, or wrote somewhere else: fall back to the file itself.
     }
     writeEntryFile(target, op.scope, file, launch, env);
-    return { ...base, status, method: 'file' };
+    return { ...base, status, method: 'file', message };
   } catch (error) {
     return { ...base, status: 'failed', message: describeError(error) };
   }
@@ -1045,11 +1092,20 @@ export function uninstallTool(target: ToolTarget, op: ToolOperation): ToolResult
       return {
         ...base,
         status: 'kept',
-        message: `The "${MCP_SERVER_NAME}" server in ${file} was not added by relay init; it was left as is.`,
+        message:
+          `The "${MCP_SERVER_NAME}" server in ${file} was not added by relay init; it was left as is.` +
+          (oldTemporaryEntry(existing)
+            ? ' Its saved temporary package command should be replaced with a lasting Relay install.'
+            : ''),
       };
     }
     removeEntryFile(target, file, true);
-    return { ...base, status: 'removed', method: 'file' };
+    return {
+      ...base,
+      status: 'removed',
+      method: 'file',
+      message: oldTemporaryEntry(existing) ? 'Removed an older saved temporary package launch.' : undefined,
+    };
   } catch (error) {
     return { ...base, status: 'failed', message: describeError(error) };
   }

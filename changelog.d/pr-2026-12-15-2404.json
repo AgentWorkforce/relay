@@ -1,0 +1,10 @@
+{
+  "number": 2404,
+  "title": "Fix VS Code Copilot runtime detection for @microsoft on macOS",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-15T20:38:03Z",
+  "mergeCommit": "9b3f1d3d33d38409435072341300712b77605484",
+  "section": "Changed",
+  "severity": "Patch",
+  "visible": true
+}
