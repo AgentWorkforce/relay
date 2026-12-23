@@ -18,11 +18,17 @@ import { spawnSync } from 'node:child_process';
 
 import type { Command } from 'commander';
 
+import { findDesktopProbe, InvalidDesktopProbeError } from '../lib/desktop-presence.js';
+import { defaultExit } from '../lib/exit.js';
 import { RELAY_NODE_PATH_ENV, getCanonicalRelayNodePath, isUsableBinary } from '../lib/install-paths.js';
 
 export interface AuthDependencies {
-  /** The core binary: `AGENT_RELAY_NODE_PATH`, else the canonical slot. */
+  /** The explicit core binary (`AGENT_RELAY_NODE_PATH`), else the canonical slot. */
   relayNodePath: () => string;
+  /** Whether `relayNodePath` named the binary explicitly (never replaced by a fallback). */
+  relayNodeExplicit: () => boolean;
+  /** The Agent Relay desktop app's own helper, the same core under another name, or null. */
+  desktopProbe: () => string | null;
   isUsable: (file: string) => boolean;
   /** Runs `file args` with inherited standard streams; its exit status. */
   run: (file: string, args: string[]) => number;
@@ -33,6 +39,15 @@ export interface AuthDependencies {
 function defaultDependencies(): AuthDependencies {
   return {
     relayNodePath: () => process.env[RELAY_NODE_PATH_ENV]?.trim() || getCanonicalRelayNodePath(),
+    relayNodeExplicit: () => Boolean(process.env[RELAY_NODE_PATH_ENV]?.trim()),
+    desktopProbe: () => {
+      try {
+        return findDesktopProbe();
+      } catch (error) {
+        if (error instanceof InvalidDesktopProbeError) return null;
+        throw error;
+      }
+    },
     isUsable: isUsableBinary,
     run: (file, args) => {
       const result = spawnSync(file, args, { stdio: 'inherit' });
@@ -40,8 +55,21 @@ function defaultDependencies(): AuthDependencies {
       return result.status ?? 1;
     },
     error: (...args) => console.error(...args),
-    exit: (code) => process.exit(code),
+    exit: defaultExit,
   };
+}
+
+/**
+ * The core to run: an explicit `AGENT_RELAY_NODE_PATH` (only that), else the
+ * CLI's own core in its canonical slot, else the desktop app's helper
+ * (`relay init` attaches to a running desktop core without installing its
+ * own). Null when none is runnable.
+ */
+export function coreBinary(deps: AuthDependencies): string | null {
+  const binary = deps.relayNodePath();
+  if (deps.isUsable(binary)) return binary;
+  if (deps.relayNodeExplicit()) return null;
+  return deps.desktopProbe();
 }
 
 export function registerAuthCommands(program: Command, overrides: Partial<AuthDependencies> = {}): void {
@@ -57,10 +85,10 @@ export function registerAuthCommands(program: Command, overrides: Partial<AuthDe
     .allowExcessArguments()
     .argument('[args...]', 'Arguments for agent-relay-node auth lease (see --help)')
     .action((args: string[] = []) => {
-      const binary = deps.relayNodePath();
-      if (!deps.isUsable(binary)) {
+      const binary = coreBinary(deps);
+      if (!binary) {
         deps.error(
-          `The Agent Relay core is not installed at ${binary}. Run \`relay init\`, or set ${RELAY_NODE_PATH_ENV}.`
+          `The Agent Relay core is not installed at ${deps.relayNodePath()} and no Agent Relay desktop app was found. Run \`relay init\`, or set ${RELAY_NODE_PATH_ENV}.`
         );
         deps.exit(1);
         return;

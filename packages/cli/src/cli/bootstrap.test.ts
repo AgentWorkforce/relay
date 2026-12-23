@@ -60,6 +60,7 @@ const expectedLeafCommands = [
   'delegates revoke',
   'delegates revoke-all',
   'delegates claim',
+  'auth lease',
   'cloud integration catalog',
   'cloud integration connections',
   'cloud integration connect',

@@ -13,8 +13,12 @@
 //!
 //! The credential is a short list of environment variables. It lives only
 //! in this process's memory ([`Leases`]): never in the store, a file, a log
-//! line or a diagnostic, and each value is zeroed when its lease is dropped,
-//! expires, is revoked or the core stops. A lease the broker marks
+//! line or a diagnostic. Each held value is zeroed when its lease is
+//! dropped, expires, is revoked, the sign-in changes or the core stops.
+//! Transient copies on the way out (the broker's HTTP body, the JSON written
+//! to the session socket) are freed when the request ends, not zeroed. A
+//! lease is bound to the sign-in that issued it and never handed out under
+//! another. A lease the broker marks
 //! `refreshable` (issued under a pre-approved rule, without an owner
 //! approval) and that the session asked to keep fresh is minted again
 //! shortly before it expires, while the core runs.
@@ -29,7 +33,7 @@
 //! relay-control#443) replaces both when it exists, without changing the
 //! routes or the cache.
 
-use crate::relay::cloud_session::{segment, CloudError};
+use crate::relay::cloud_session::{segment, CloudAccount, CloudError};
 use crate::relay::daemon::Core;
 use crate::relay::outbound::OutboundError;
 use crate::relay::store::Registration;
@@ -465,8 +469,49 @@ struct Held {
     credential: Credential,
     /// The agent name to mint again as, when kept fresh.
     agent_name: String,
+    /// The TTL asked for, asked for again on renewal.
     ttl_seconds: u64,
+    /// How long the broker granted, which may be shorter than asked: what
+    /// freshness and renewal are timed by.
+    lifetime_ms: i64,
     refresh: bool,
+    /// The sign-in it was issued under: never handed out under another.
+    binding: Binding,
+}
+
+/// The account and sign-in generation a lease was issued under. A sign-out,
+/// another account or a new sign-in makes the lease unusable here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Binding {
+    account: CloudAccount,
+    generation: u64,
+}
+
+impl Held {
+    fn new(
+        lease: LeaseInfo,
+        credential: Credential,
+        agent_name: String,
+        request: &LeaseRequest,
+        binding: Binding,
+        now_ms: i64,
+    ) -> Held {
+        let lifetime_ms = (lease.expires_at_ms - now_ms).max(1);
+        Held {
+            lease,
+            credential,
+            agent_name,
+            ttl_seconds: request.ttl_seconds,
+            lifetime_ms,
+            refresh: request.refresh,
+            binding,
+        }
+    }
+
+    /// Whether it is within its renewal margin of expiry at `now_ms`.
+    fn due(&self, now_ms: i64) -> bool {
+        self.lease.expires_at_ms - now_ms <= refresh_margin_ms(self.lifetime_ms)
+    }
 }
 
 /// The leases this core holds, in memory only, by agent id and target.
@@ -483,10 +528,11 @@ impl std::fmt::Debug for Leases {
     }
 }
 
-/// How long before expiry a lease is minted again: a fifth of its life,
-/// at least 30 seconds.
-fn refresh_margin_ms(ttl_seconds: u64) -> i64 {
-    ((ttl_seconds as i64) * 1000 / 5).max(30_000)
+/// How long before expiry a lease of `lifetime_ms` is minted again: a fifth
+/// of its granted life, at least 30 seconds, and never more than half of it,
+/// so a short grant is not due the moment it is issued.
+fn refresh_margin_ms(lifetime_ms: i64) -> i64 {
+    (lifetime_ms / 5).max(30_000.min(lifetime_ms / 2))
 }
 
 impl Leases {
@@ -505,12 +551,35 @@ impl Leases {
     }
 
     /// The held lease of `agent_id` for `target` with more than its refresh
-    /// margin left, as the socket answers it.
-    fn fresh(&self, agent_id: &str, target: &Target, now_ms: i64) -> Option<Value> {
-        let held = self.lock();
-        let entry = held.get(&(agent_id.to_string(), target.clone()))?;
-        let left = entry.lease.expires_at_ms - now_ms;
-        (left > refresh_margin_ms(entry.ttl_seconds)).then(|| issued_value(entry, true))
+    /// margin left, as the socket answers it. Asked with `refresh`, a
+    /// refreshable lease is kept fresh from now on (an opt-in, never undone
+    /// by a later request without it).
+    /// One issued under another sign-in than `current` is dropped instead.
+    fn fresh(
+        &self,
+        agent_id: &str,
+        target: &Target,
+        refresh: bool,
+        current: Option<&Binding>,
+        now_ms: i64,
+    ) -> Option<Value> {
+        let mut held = self.lock();
+        let key = (agent_id.to_string(), target.clone());
+        if held
+            .get(&key)
+            .is_some_and(|entry| current != Some(&entry.binding))
+        {
+            held.remove(&key);
+            return None;
+        }
+        let entry = held.get_mut(&key)?;
+        if entry.due(now_ms) {
+            return None;
+        }
+        if refresh && entry.lease.refreshable {
+            entry.refresh = true;
+        }
+        Some(issued_value(entry, true))
     }
 
     fn insert(&self, agent_id: &str, held: Held) -> Value {
@@ -518,6 +587,22 @@ impl Leases {
         self.lock()
             .insert((agent_id.to_string(), held.lease.target.clone()), held);
         value
+    }
+
+    /// Puts `held` in place of `agent_id`'s lease `replacing`, only while
+    /// that lease is still held: one revoked or replaced meanwhile is not
+    /// brought back, and `held` is handed back instead.
+    fn replace(&self, agent_id: &str, replacing: &str, held: Held) -> Result<Value, Held> {
+        let mut leases = self.lock();
+        let key = (agent_id.to_string(), held.lease.target.clone());
+        match leases.get(&key) {
+            Some(current) if current.lease.lease_id == replacing => {
+                let value = issued_value(&held, false);
+                leases.insert(key, held);
+                Ok(value)
+            }
+            _ => Err(held),
+        }
     }
 
     /// The leases `agent_id` holds, without credentials.
@@ -547,28 +632,25 @@ impl Leases {
         before != held.len()
     }
 
-    /// Drops every expired lease; the ones left to mint again (agent id,
-    /// agent name, request).
-    fn sweep(&self, now_ms: i64) -> Vec<(String, String, LeaseRequest)> {
+    /// Drops every expired lease and every one issued under another sign-in
+    /// than `current`; the ones left to mint again.
+    fn sweep(&self, current: Option<&Binding>, now_ms: i64) -> Vec<Renewal> {
         let mut held = self.lock();
-        held.retain(|_, entry| entry.lease.expires_at_ms > now_ms);
+        held.retain(|_, entry| {
+            entry.lease.expires_at_ms > now_ms && current == Some(&entry.binding)
+        });
         held.iter()
-            .filter(|(_, entry)| {
-                entry.refresh
-                    && entry.lease.refreshable
-                    && entry.lease.expires_at_ms - now_ms <= refresh_margin_ms(entry.ttl_seconds)
-            })
-            .map(|((agent_id, target), entry)| {
-                (
-                    agent_id.clone(),
-                    entry.agent_name.clone(),
-                    LeaseRequest {
-                        target: target.clone(),
-                        ttl_seconds: entry.ttl_seconds,
-                        approval_ref: None,
-                        refresh: true,
-                    },
-                )
+            .filter(|(_, entry)| entry.refresh && entry.lease.refreshable && entry.due(now_ms))
+            .map(|((agent_id, target), entry)| Renewal {
+                agent_id: agent_id.clone(),
+                agent_name: entry.agent_name.clone(),
+                replacing: entry.lease.lease_id.clone(),
+                request: LeaseRequest {
+                    target: target.clone(),
+                    ttl_seconds: entry.ttl_seconds,
+                    approval_ref: None,
+                    refresh: true,
+                },
             })
             .collect()
     }
@@ -577,6 +659,15 @@ impl Leases {
     pub fn clear(&self) {
         self.lock().clear();
     }
+}
+
+/// A kept-fresh lease due to be minted again.
+struct Renewal {
+    agent_id: String,
+    agent_name: String,
+    /// The lease the new one replaces, only while it is still held.
+    replacing: String,
+    request: LeaseRequest,
 }
 
 fn issued_value(held: &Held, cached: bool) -> Value {
@@ -598,6 +689,16 @@ impl Core {
     /// This computer's node name, as a lease's `machine`.
     fn lease_machine(&self) -> String {
         crate::relay::spawn::node_name(&self.machine_prefix)
+    }
+
+    /// The sign-in a lease would be issued under now, if any.
+    pub(crate) fn lease_binding(&self) -> Option<Binding> {
+        let cloud = &self.plugins.cloud;
+        let generation = cloud.identity_sync_generation();
+        Some(Binding {
+            account: cloud.account()?,
+            generation,
+        })
     }
 
     /// Why leases cannot be asked for here, if they cannot.
@@ -643,16 +744,37 @@ impl Core {
         let now = crate::relay::state::now_ms();
         // A redeem always goes to the broker, so a decided approval is used.
         if request.approval_ref.is_none() {
-            if let Some(held) =
-                self.credential_leases
-                    .fresh(&registration.agent_id, &request.target, now)
-            {
+            if let Some(held) = self.credential_leases.fresh(
+                &registration.agent_id,
+                &request.target,
+                request.refresh,
+                self.lease_binding().as_ref(),
+                now,
+            ) {
                 return held;
             }
         }
+        self.mint_lease(registration, token, request, None).await
+    }
+
+    /// Mints `request` at the broker as `registration`'s agent and holds
+    /// it. A renewal names the lease it `replacing`: when that lease was
+    /// revoked or replaced while the broker answered, the new one is not
+    /// held and is revoked at the broker straight away.
+    async fn mint_lease(
+        &self,
+        registration: &Registration,
+        token: &Secret,
+        request: &LeaseRequest,
+        replacing: Option<&str>,
+    ) -> Value {
         if let Some(reason) = self.leases_unavailable() {
             return refused("unavailable", reason);
         }
+        // Taken before asking: the request is pinned to this sign-in.
+        let Some(binding) = self.lease_binding() else {
+            return refused("unavailable", "signed_out");
+        };
         let caller = Caller {
             agent_id: &registration.agent_id,
             token,
@@ -683,16 +805,36 @@ impl Core {
                     "issued {} for {target} to {} until {}",
                     lease.lease_id, registration.agent_id, lease.expires_at
                 ));
-                let value = self.credential_leases.insert(
-                    &registration.agent_id,
-                    Held {
-                        lease,
-                        credential,
-                        agent_name: registration.name.clone(),
-                        ttl_seconds: request.ttl_seconds,
-                        refresh: request.refresh,
-                    },
+                let held = Held::new(
+                    lease,
+                    credential,
+                    registration.name.clone(),
+                    request,
+                    binding,
+                    crate::relay::state::now_ms(),
                 );
+                let value = match replacing {
+                    None => self.credential_leases.insert(&registration.agent_id, held),
+                    Some(old) => {
+                        match self
+                            .credential_leases
+                            .replace(&registration.agent_id, old, held)
+                        {
+                            Ok(value) => value,
+                            Err(orphan) => {
+                                // Dropped (and zeroed) here; not left live there.
+                                let lease_id = orphan.lease.lease_id.clone();
+                                drop(orphan);
+                                log(format_args!(
+                                    "{old} went while renewing; revoking its replacement {lease_id}"
+                                ));
+                                self.revoke_credential_lease(registration, token, &lease_id)
+                                    .await;
+                                return refused("denied", "lease_revoked");
+                            }
+                        }
+                    }
+                };
                 self.start_lease_sweep();
                 value
             }
@@ -880,15 +1022,24 @@ impl Core {
     /// minted again as their agent. One that cannot be minted again stays
     /// until it expires.
     pub(crate) async fn sweep_leases(&self) {
-        let due = self.credential_leases.sweep(crate::relay::state::now_ms());
-        for (agent_id, agent_name, request) in due {
-            let Some((registration, token)) = self.agent_credential(&agent_name) else {
+        let due = self
+            .credential_leases
+            .sweep(self.lease_binding().as_ref(), crate::relay::state::now_ms());
+        for renewal in due {
+            let Some((registration, token)) = self.agent_credential(&renewal.agent_name) else {
                 continue;
             };
-            if registration.agent_id != agent_id {
+            if registration.agent_id != renewal.agent_id {
                 continue;
             }
-            let _ = self.lease_credential(&registration, &token, &request).await;
+            let _ = self
+                .mint_lease(
+                    &registration,
+                    &token,
+                    &renewal.request,
+                    Some(&renewal.replacing),
+                )
+                .await;
         }
     }
 }

@@ -53,10 +53,20 @@ revokes it at the broker.
   `(agent id, target)`. They are never written to the store, files, logs or
   diagnostics. Diagnostics name the lease id, target, agent id and expiry,
   nothing more.
-- Each value is held in `zeroize::Zeroizing` and zeroed when its lease is
-  dropped: on expiry, revoke, replacement, or core stop (`Core::stop`
-  clears the cache, and so does the sweep when it sees shutdown).
-- The CLI zeroes its copy of the socket answer after printing.
+- Each held value is in `zeroize::Zeroizing` and zeroed when its lease is
+  dropped: on expiry, revoke, replacement, a sign-in change, or core stop
+  (`Core::stop` clears the cache, and so does the sweep when it sees
+  shutdown).
+- A held lease is bound to the account and sign-in generation that issued
+  it. After a sign-out, an account change or a new sign-in, it is dropped
+  instead of being handed out.
+- The CLI zeroes the raw socket answer, its read buffer and every string of
+  the decoded answer once it has printed.
+- Zeroing is best effort on the response path. The broker's HTTP body and
+  the JSON the core writes to the session socket are ordinary buffers.
+  They are freed when the request ends but not zeroed. The guarantee is
+  that no copy is kept, written to disk or logged, and that the held copy
+  is zeroed when it lapses.
 - A credential's variable names must start with a prefix for its provider
   (gcp `GOOGLE_`/`CLOUDSDK_`/`GCP_`, cloudflare `CLOUDFLARE_`/`CF_`, azure
   `AZURE_`/`ARM_`, posthog `POSTHOG_`). Values may not contain control

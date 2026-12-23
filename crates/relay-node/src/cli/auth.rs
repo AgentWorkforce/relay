@@ -21,7 +21,7 @@ use crate::relay::daemon::SafeError;
 use anyhow::Result;
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{json, Value};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The exit status when the owner must approve (or has not decided yet).
 pub const APPROVAL_EXIT: i32 = 3;
@@ -246,8 +246,72 @@ fn socket_refusal(status: u16, body: &[u8]) -> anyhow::Error {
     }
 }
 
+/// A decoded answer whose strings are zeroed when it is dropped: the
+/// credential's values among them.
+pub(super) struct Wiped(pub Value);
+
+impl Drop for Wiped {
+    fn drop(&mut self) {
+        fn wipe(value: &mut Value) {
+            match value {
+                Value::String(text) => text.zeroize(),
+                Value::Array(items) => items.iter_mut().for_each(wipe),
+                Value::Object(fields) => fields.values_mut().for_each(wipe),
+                _ => {}
+            }
+        }
+        wipe(&mut self.0);
+    }
+}
+
+/// The route's own answer from a handled request's envelope,
+/// `{"ok":true,"data":…}`.
+pub(super) fn route_answer(body: &[u8]) -> Result<Wiped> {
+    let unexpected = || refuse("Agent Relay answered with something unexpected.");
+    let mut envelope = Wiped(serde_json::from_slice(body).map_err(|_| unexpected())?);
+    if envelope.0["ok"] != true {
+        return Err(unexpected());
+    }
+    match envelope.0.get_mut("data").map(Value::take) {
+        Some(data @ Value::Object(_)) => Ok(Wiped(data)),
+        _ => Err(unexpected()),
+    }
+}
+
+/// What `--list` or `--revoke` prints, and an error when a revoke did not
+/// revoke (refused or not asked), so a script never takes it for success.
+pub(super) fn print_management(answer: &Value, revoke: bool) -> (String, Option<anyhow::Error>) {
+    let out = format!("{answer:#}\n");
+    if revoke && answer["ok"] != true {
+        let reason = answer["reason"].as_str().unwrap_or("refused");
+        let dropped = if answer["dropped"] == true {
+            " It was dropped from this computer's memory."
+        } else {
+            ""
+        };
+        return (
+            out,
+            Some(refuse(format!(
+                "The credential broker did not revoke this lease: {reason}.{dropped}"
+            ))),
+        );
+    }
+    (out, None)
+}
+
 pub fn run(command: Command) -> Result<()> {
     let Command::Lease(lease) = command;
+    let exit = run_lease(&lease)?;
+    if exit != 0 {
+        std::process::exit(exit);
+    }
+    Ok(())
+}
+
+/// Runs `lease`; its exit status. Every copy of the answer is dropped (and
+/// zeroed) before this returns.
+fn run_lease(lease: &Lease) -> Result<i32> {
+    use std::io::Write;
     let call = lease.call()?;
     let socket = lease.socket.resolve()?;
     let body = serde_json::to_vec(&call.body)?;
@@ -263,21 +327,17 @@ pub fn run(command: Command) -> Result<()> {
     if !(200..300).contains(&status) {
         return Err(socket_refusal(status, &response));
     }
-    let answer: Value = serde_json::from_slice(&response)
-        .map_err(|_| refuse("Agent Relay answered with something unexpected."))?;
+    let answer = route_answer(&response)?;
     if lease.list || lease.revoke.is_some() {
-        println!("{answer:#}");
-        return Ok(());
+        let (out, failed) = print_management(&answer.0, lease.revoke.is_some());
+        std::io::stdout().write_all(out.as_bytes())?;
+        return failed.map_or(Ok(0), Err);
     }
-    let printed = print_lease(&answer, lease.format)?;
-    use std::io::Write;
+    let printed = print_lease(&answer.0, lease.format)?;
     std::io::stdout().write_all(printed.stdout.as_bytes())?;
     std::io::stdout().flush()?;
     eprintln!("{}", printed.stderr);
-    if printed.exit != 0 {
-        std::process::exit(printed.exit);
-    }
-    Ok(())
+    Ok(printed.exit)
 }
 
 #[cfg(test)]
@@ -423,5 +483,41 @@ mod tests {
         let denied = json!({"ok": false, "status": "denied", "reason": "no_matching_rule"});
         let error = print_lease(&denied, Format::Env).unwrap_err();
         assert!(error.to_string().contains("no_matching_rule"));
+    }
+
+    #[test]
+    fn the_route_answer_is_read_from_the_socket_envelope() {
+        let wrap = |data: Value| serde_json::to_vec(&json!({"ok": true, "data": data})).unwrap();
+        let answer = route_answer(&wrap(issued())).unwrap();
+        assert_eq!(print_lease(&answer.0, Format::Env).unwrap().exit, 0);
+        let approval = json!({"ok": false, "status": "approval_required",
+            "approval_ref": "apv_7Q2abcdEF", "approve_url": null});
+        let answer = route_answer(&wrap(approval)).unwrap();
+        assert_eq!(
+            print_lease(&answer.0, Format::Env).unwrap().exit,
+            APPROVAL_EXIT
+        );
+        // The route's answer itself, or a refused envelope, is not one.
+        assert!(route_answer(&serde_json::to_vec(&issued()).unwrap()).is_err());
+        assert!(route_answer(br#"{"ok":false,"error":{"code":"x","message":"m"}}"#).is_err());
+        assert!(route_answer(br#"{"ok":true,"data":"text"}"#).is_err());
+        assert!(route_answer(b"not json").is_err());
+    }
+
+    #[test]
+    fn a_revoke_the_broker_refused_fails() {
+        let (out, failed) = print_management(&json!({"ok": true, "dropped": true}), true);
+        assert!(failed.is_none());
+        assert!(out.contains("dropped"));
+        let refused =
+            json!({"ok": false, "dropped": true, "status": "denied", "reason": "not_found"});
+        let (_, failed) = print_management(&refused, true);
+        let message = failed.unwrap().to_string();
+        assert!(message.contains("not_found"), "{message}");
+        assert!(message.contains("dropped"), "{message}");
+        // A list is never a failure.
+        assert!(print_management(&json!({"ok": true, "held": []}), false)
+            .1
+            .is_none());
     }
 }

@@ -1131,7 +1131,8 @@ pub(crate) fn socket_response_with_peer(
     }
     write!(stream, "Connection: close\r\n\r\n").map_err(on_timeout)?;
     stream.write_all(body).map_err(on_timeout)?;
-    let mut response = Vec::new();
+    // Zeroed when dropped: an answer may carry a leased credential.
+    let mut response = zeroize::Zeroizing::new(Vec::new());
     (&mut stream)
         .take(4 * 1024 * 1024 + 1)
         .read_to_end(&mut response)

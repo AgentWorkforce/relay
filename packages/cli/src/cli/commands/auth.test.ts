@@ -14,6 +14,8 @@ function harness(overrides: Partial<AuthDependencies> = {}) {
   const error = vi.fn();
   const deps: Partial<AuthDependencies> = {
     relayNodePath: () => '/opt/relay/bin/agent-relay-node',
+    relayNodeExplicit: () => false,
+    desktopProbe: () => null,
     isUsable: () => true,
     run,
     error,
@@ -64,5 +66,25 @@ describe('relay auth lease', () => {
     expect(await exitCode(program, ['auth', 'lease', '--list'])).toBe(1);
     expect(run).not.toHaveBeenCalled();
     expect(String(error.mock.calls[0][0])).toContain('/opt/relay/bin/agent-relay-node');
+  });
+
+  it("falls back to the desktop app's helper when the CLI installed no core", async () => {
+    const probe = '/home/me/.local/lib/agent-relay/usr/lib/agent-relay/agent-relay-probe';
+    const { program, run } = harness({
+      isUsable: (file) => file === probe,
+      desktopProbe: () => probe,
+    });
+    expect(await exitCode(program, ['auth', 'lease', '--list'])).toBe(0);
+    expect(run).toHaveBeenCalledWith(probe, ['auth', 'lease', '--list']);
+  });
+
+  it('never replaces an explicit AGENT_RELAY_NODE_PATH with another binary', async () => {
+    const { program, run } = harness({
+      isUsable: () => false,
+      relayNodeExplicit: () => true,
+      desktopProbe: () => '/elsewhere/agent-relay-probe',
+    });
+    expect(await exitCode(program, ['auth', 'lease', '--list'])).toBe(1);
+    expect(run).not.toHaveBeenCalled();
   });
 });

@@ -23,6 +23,17 @@ fn iso_in(seconds: i64) -> String {
     crate::relay::cloud_session::iso(now() + seconds * 1000)
 }
 
+fn binding() -> Binding {
+    Binding {
+        account: CloudAccount {
+            site_url: "https://agentrelay.test".into(),
+            workspace_id: WS.into(),
+            user_id: Some("hum_owner".into()),
+        },
+        generation: 0,
+    }
+}
+
 fn gcp() -> Target {
     Target::parse("gcp:prod:readonly").unwrap()
 }
@@ -255,27 +266,29 @@ fn held_leases_are_swept_when_expired_and_due_when_kept_fresh() {
         ) else {
             panic!()
         };
+        let asked = LeaseRequest {
+            target: target.clone(),
+            ttl_seconds: 60,
+            approval_ref: None,
+            refresh,
+        };
         leases.insert(
             AGENT,
-            Held {
-                lease,
-                credential,
-                agent_name: "worker".into(),
-                ttl_seconds: 60,
-                refresh,
-            },
+            Held::new(lease, credential, "worker".into(), &asked, binding(), now()),
         );
     };
     hold("gcp:prod:readonly", 20, true, true);
     hold("gcp:prod:write", 20, false, true);
     hold("gcp:staging:readonly", 20, true, false);
     hold("cloudflare:prod:deploy", 3600, true, true);
-    let due = leases.sweep(now());
+    // Granted 20 s: due in its last 10 s (half, as a fifth is under 30 s).
+    assert!(leases.sweep(Some(&binding()), now()).is_empty());
+    let due = leases.sweep(Some(&binding()), now() + 11_000);
     assert_eq!(due.len(), 1);
-    assert_eq!(due[0].2.target.to_string(), "gcp:prod:readonly");
-    assert_eq!(due[0].1, "worker");
+    assert_eq!(due[0].request.target.to_string(), "gcp:prod:readonly");
+    assert_eq!(due[0].agent_name, "worker");
     // A minute on, the short ones are gone.
-    let later = leases.sweep(now() + 61_000);
+    let later = leases.sweep(Some(&binding()), now() + 61_000);
     assert!(later.is_empty());
     assert_eq!(leases.len(), 1);
     // Listed without its credential.
@@ -292,6 +305,7 @@ fn held_leases_are_swept_when_expired_and_due_when_kept_fresh() {
 #[derive(Default)]
 struct FakeBroker {
     signed_in: bool,
+    generation: std::sync::atomic::AtomicU64,
     calls: Mutex<Vec<(String, Value)>>,
     answers: Mutex<Vec<Answer>>,
 }
@@ -316,6 +330,9 @@ impl CloudAccess for FakeBroker {
     }
     fn agent_owner(&self) -> Option<AgentOwner> {
         None
+    }
+    fn identity_sync_generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn request(
         &self,
@@ -546,5 +563,137 @@ async fn a_lease_without_a_session_to_mint_again_lapses_and_stop_clears_all() {
     assert_eq!(f.calls().len(), 1);
     assert_eq!(f.core.credential_leases.len(), 1);
     f.core.stop().await;
+    assert!(f.core.credential_leases.is_empty());
+}
+
+#[tokio::test]
+async fn refresh_asked_on_a_held_lease_keeps_it_fresh_without_minting() {
+    let f = fixture(true);
+    f.broker.answer(200, issued("gcp:prod:readonly", 900, true));
+    let plain = f
+        .core
+        .lease_credential(&f.registration, &f.token, &request("gcp:prod:readonly"))
+        .await;
+    assert_eq!(plain["keep_fresh"], false);
+    let mut keep = request("gcp:prod:readonly");
+    keep.refresh = true;
+    let held = f
+        .core
+        .lease_credential(&f.registration, &f.token, &keep)
+        .await;
+    assert_eq!(
+        (held["cached"].clone(), held["keep_fresh"].clone()),
+        (json!(true), json!(true))
+    );
+    assert_eq!(f.calls().len(), 1, "opting in mints nothing");
+    // A later request without --refresh does not undo it.
+    let again = f
+        .core
+        .lease_credential(&f.registration, &f.token, &request("gcp:prod:readonly"))
+        .await;
+    assert_eq!(again["keep_fresh"], true);
+}
+
+#[tokio::test]
+async fn a_lease_granted_shorter_than_asked_is_timed_by_its_grant() {
+    let f = fixture(true);
+    // Asked for an hour, granted ten minutes.
+    f.broker.answer(200, issued("gcp:prod:readonly", 600, true));
+    let mut keep = request("gcp:prod:readonly");
+    keep.ttl_seconds = 3600;
+    keep.refresh = true;
+    f.core
+        .lease_credential(&f.registration, &f.token, &keep)
+        .await;
+    // Not due straight away (a margin from the asked TTL, 720 s, would be).
+    assert!(f
+        .core
+        .credential_leases
+        .sweep(Some(&binding()), now())
+        .is_empty());
+    let second = f
+        .core
+        .lease_credential(&f.registration, &f.token, &keep)
+        .await;
+    assert_eq!(second["cached"], true);
+    // Due in its last fifth, asking again for the TTL first asked.
+    let due = f
+        .core
+        .credential_leases
+        .sweep(Some(&binding()), now() + 481_000);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].request.ttl_seconds, 3600);
+    assert_eq!(due[0].replacing, "cl_lease1");
+    assert_eq!(refresh_margin_ms(20_000), 10_000, "never more than half");
+}
+
+#[tokio::test]
+async fn a_renewal_of_a_lease_revoked_meanwhile_is_revoked_not_held() {
+    let f = fixture(true);
+    let mut keep = request("gcp:prod:readonly");
+    keep.refresh = true;
+    // The renewal's answer arrives after the lease it replaces went.
+    let mut renewed = issued("gcp:prod:readonly", 900, true);
+    renewed["lease"]["lease_id"] = json!("cl_lease2");
+    f.broker.answer(200, renewed);
+    f.broker
+        .answer(200, json!({"ok": true, "revoked_at": iso_in(0)}));
+    let answer = f
+        .core
+        .mint_lease(&f.registration, &f.token, &keep, Some("cl_lease1"))
+        .await;
+    assert_eq!(
+        answer,
+        json!({"ok": false, "status": "denied", "reason": "lease_revoked"})
+    );
+    assert!(f.core.credential_leases.is_empty());
+    let calls = f.calls();
+    assert_eq!(
+        calls[1].0,
+        "/workspaces/cloud-workspace/credential-leases/cl_lease2/revoke"
+    );
+    // While the replaced lease is still held, the renewal takes its place.
+    f.broker.answer(200, issued("gcp:prod:readonly", 900, true));
+    f.core
+        .lease_credential(&f.registration, &f.token, &keep)
+        .await;
+    let mut renewed = issued("gcp:prod:readonly", 900, true);
+    renewed["lease"]["lease_id"] = json!("cl_lease2");
+    f.broker.answer(200, renewed);
+    let answer = f
+        .core
+        .mint_lease(&f.registration, &f.token, &keep, Some("cl_lease1"))
+        .await;
+    assert_eq!(answer["lease"]["lease_id"], "cl_lease2");
+    assert_eq!(f.core.credential_leases.len(), 1);
+}
+
+#[tokio::test]
+async fn a_lease_is_never_handed_out_under_another_sign_in() {
+    let f = fixture(true);
+    f.broker.answer(200, issued("gcp:prod:readonly", 900, true));
+    f.core
+        .lease_credential(&f.registration, &f.token, &request("gcp:prod:readonly"))
+        .await;
+    assert_eq!(f.core.credential_leases.len(), 1);
+    // A new sign-in: the held lease is dropped and a new one asked for.
+    f.broker
+        .generation
+        .store(7, std::sync::atomic::Ordering::SeqCst);
+    let mut renewed = issued("gcp:prod:readonly", 900, true);
+    renewed["lease"]["lease_id"] = json!("cl_lease2");
+    f.broker.answer(200, renewed);
+    let answer = f
+        .core
+        .lease_credential(&f.registration, &f.token, &request("gcp:prod:readonly"))
+        .await;
+    assert_eq!(answer["cached"], false);
+    assert_eq!(answer["lease"]["lease_id"], "cl_lease2");
+    assert_eq!(f.calls().len(), 2);
+    // A sweep under yet another sign-in drops it.
+    f.broker
+        .generation
+        .store(8, std::sync::atomic::Ordering::SeqCst);
+    f.core.sweep_leases().await;
     assert!(f.core.credential_leases.is_empty());
 }
