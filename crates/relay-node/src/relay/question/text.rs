@@ -810,12 +810,22 @@ fn resolve_one(
     })
 }
 
-/// Chosen option `numbers` (counted from 1) as `brief` gives them.
+/// Chosen option `numbers` (counted from 1) as `brief` gives them:
+/// "option 2" or "options 1, 3", so no number reads as typed words.
 pub fn numbered(numbers: impl Iterator<Item = usize>) -> String {
-    numbers
-        .map(|number| number.to_string())
-        .collect::<Vec<_>>()
-        .join(", ")
+    let numbers: Vec<String> = numbers.map(|number| number.to_string()).collect();
+    let word = if numbers.len() == 1 {
+        "option"
+    } else {
+        "options"
+    };
+    format!("{word} {}", numbers.join(", "))
+}
+
+/// `brief` with the words typed beside its choices, marked as typed so
+/// they never read as more choices.
+pub fn with_typed(brief: &str, words: &str) -> String {
+    format!("{brief}; typed: {words}")
 }
 
 /// What `answer_line` adds where even its shortest form does not fit, so

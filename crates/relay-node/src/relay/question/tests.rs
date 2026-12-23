@@ -4824,14 +4824,10 @@ fn a_long_session_line_keeps_every_question_s_typed_words() {
             .chain([words.to_string()])
             .collect::<Vec<_>>()
             .join(", "),
-        brief: Some(
-            labels
-                .iter()
-                .map(|(number, _)| number.to_string())
-                .chain([words.to_string()])
-                .collect::<Vec<_>>()
-                .join(", "),
-        ),
+        brief: Some(text::with_typed(
+            &text::numbered(labels.iter().map(|(number, _)| *number)),
+            words,
+        )),
     };
     let long = format!("{} keep the logs", "y".repeat(3_980));
     let answers = [
@@ -4840,8 +4836,8 @@ fn a_long_session_line_keeps_every_question_s_typed_words() {
     ];
     let questions = [first.clone(), second.clone()];
     let line = text::answer_line("q0123abcd", &questions, &answers);
-    assert!(line.contains(&format!("First: 1, 2, {long}")));
-    assert!(line.ends_with("Second: 1, only after a backup"));
+    assert!(line.contains(&format!("First: options 1, 2; typed: {long}")));
+    assert!(line.ends_with("Second: option 1; typed: only after a backup"));
     // A line that fits keeps its labels.
     let short = [mixed(&[(2, &"d".to_string())], "now")];
     assert_eq!(
@@ -4891,16 +4887,16 @@ fn a_choice_only_answer_with_long_labels_gives_way_to_a_later_condition() {
     let chose = text::resolve(std::slice::from_ref(&first), &all).unwrap();
     assert_eq!(
         chose[0].brief.as_deref(),
-        Some("1, 2, 3, 4, 5, 6, 7, 8, 9, 10")
+        Some("options 1, 2, 3, 4, 5, 6, 7, 8, 9, 10")
     );
     let words = format!("{} only after a backup", "w".repeat(2_280));
     let typed = Answer {
         values: vec!["go".into(), words.clone()],
         shown: format!("1. go, {words}"),
-        brief: Some(format!("1, {words}")),
+        brief: Some(text::with_typed("option 1", &words)),
     };
     let line = text::answer_line("q0123abcd", &questions, &[chose[0].clone(), typed]);
     assert!(!line.ends_with(text::CUT_NOTE));
-    assert!(line.starts_with("[Answer to question q0123abcd] First: 1, 2, 3"));
+    assert!(line.starts_with("[Answer to question q0123abcd] First: options 1, 2, 3"));
     assert!(line.ends_with("only after a backup"));
 }

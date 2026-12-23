@@ -16,7 +16,7 @@
 //! two options read as yes and no (approve/deny, allow/deny), whose ids are
 //! `yes` and `no` so the apps can show them as a swipe.
 
-use super::text::{numbered, Answer, Choice, Question};
+use super::text::{numbered, with_typed, Answer, Choice, Question};
 use crate::relay::store::SessionKind;
 use serde_json::{json, Map, Value};
 
@@ -420,7 +420,7 @@ fn answered(question: &Question, view: &Value) -> Option<Answer> {
             if let Some(other) = typed_beside(view, &held, &values) {
                 let other = cut(&other, MAX_QUESTION);
                 shown = format!("{shown}, {other}");
-                brief = format!("{brief}, {other}");
+                brief = with_typed(&brief, &other);
                 values.push(other);
             }
         }
@@ -479,7 +479,7 @@ fn answered(question: &Question, view: &Value) -> Option<Answer> {
         return Some(Answer {
             shown: format!("{}. {label}", index + 1),
             values: vec![label],
-            brief: Some((index + 1).to_string()),
+            brief: Some(numbered(std::iter::once(index + 1))),
         });
     }
     if !question.free && !question.options.is_empty() {
@@ -712,7 +712,7 @@ mod tests {
             Status::Answered(Answer {
                 values: vec!["No".into()],
                 shown: "2. No".into(),
-                brief: Some("2".into())
+                brief: Some("option 2".into())
             })
         );
         // #466's single choice id alone is read too.
@@ -722,7 +722,7 @@ mod tests {
             Status::Answered(Answer {
                 values: vec!["Yes".into()],
                 shown: "1. Yes".into(),
-                brief: Some("1".into())
+                brief: Some("option 1".into())
             })
         );
     }
@@ -736,7 +736,7 @@ mod tests {
             Status::Answered(Answer {
                 values: vec!["c".into(), "a".into()],
                 shown: "3. c, 1. a".into(),
-                brief: Some("3, 1".into())
+                brief: Some("options 3, 1".into())
             })
         );
         let single = question(&["a", "b", "c"], false, false);
@@ -755,7 +755,7 @@ mod tests {
                 "only after a backup".into(),
             ],
             shown: "1. Deploy, 3. Notify, only after a backup".into(),
-            brief: Some("1, 3, only after a backup".into()),
+            brief: Some("options 1, 3; typed: only after a backup".into()),
         });
         // The words come in `other`, as Cloud and relay-control send them.
         let view = json!({"status": "answered", "choice_ids": ["o1", "o3"],
@@ -775,7 +775,7 @@ mod tests {
             Status::Answered(Answer {
                 values: vec![long.clone(), "Notify".into(), "only after a backup".into()],
                 shown: format!("1. {long}, 2. Notify, only after a backup"),
-                brief: Some("1, 2, only after a backup".into()),
+                brief: Some("options 1, 2; typed: only after a backup".into()),
             })
         );
         // Choices alone stay the choices.
@@ -786,7 +786,7 @@ mod tests {
             Status::Answered(Answer {
                 values: vec!["Deploy".into(), "Notify".into()],
                 shown: "1. Deploy, 3. Notify".into(),
-                brief: Some("1, 3".into())
+                brief: Some("options 1, 3".into())
             })
         );
         // A question that takes no words takes none beside its choices.
@@ -796,7 +796,7 @@ mod tests {
             Status::Answered(Answer {
                 values: vec!["Deploy".into(), "Notify".into()],
                 shown: "1. Deploy, 3. Notify".into(),
-                brief: Some("1, 3".into())
+                brief: Some("options 1, 3".into())
             })
         );
     }
@@ -818,7 +818,7 @@ mod tests {
             super::super::text::answer_line("q0123abcd", std::slice::from_ref(&mixed), &[answer]);
         assert_eq!(
             line,
-            format!("[Answer to question q0123abcd] 1, 2, {other}")
+            format!("[Answer to question q0123abcd] options 1, 2; typed: {other}")
         );
     }
 
@@ -829,8 +829,21 @@ mod tests {
         let Status::Answered(answer) = status(&twins, &view) else {
             panic!("answered");
         };
-        assert_eq!(answer.brief.as_deref(), Some("2, Same"));
+        assert_eq!(answer.brief.as_deref(), Some("option 2; typed: Same"));
         assert_eq!(answer.values, vec!["Same".to_string(), "Same".to_string()]);
+    }
+
+    #[test]
+    fn a_typed_number_never_reads_as_a_choice_in_the_short_form() {
+        let pick = question(&["a", "b", "c"], true, true);
+        let two = json!({"status": "answered", "choice_ids": ["o1", "o2"]});
+        let typed = json!({"status": "answered", "choice_ids": ["o1"], "other": "2"});
+        let brief = |view| match status(&pick, &view) {
+            Status::Answered(answer) => answer.brief.unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(brief(two), "options 1, 2");
+        assert_eq!(brief(typed), "option 1; typed: 2");
     }
 
     #[test]
@@ -868,7 +881,7 @@ mod tests {
             Status::Answered(Answer {
                 values: vec!["b".into()],
                 shown: "2. b".into(),
-                brief: Some("2".into())
+                brief: Some("option 2".into())
             })
         );
     }
