@@ -36,6 +36,7 @@ impl LocalInjector {
             .with_harness(sessions::DroidHarness::new(shared.clone()))
             .with_harness(sessions::CopilotHarness::new(shared.clone()))
             .with_harness(sessions::AntigravityHarness::new(shared.clone()))
+            .with_harness(sessions::AsideHarness::new(shared.clone()))
             .with_harness(sessions::PiExtensionHarness::new(
                 SessionKind::Pi,
                 shared.clone(),
@@ -54,7 +55,7 @@ impl LocalInjector {
     }
 
     /// Delivers `payload` through the single [`MessagingHarness`] matching
-    /// `target`, avoiding building all 19 harnesses on every send.
+    /// `target`, avoiding building all 20 harnesses on every send.
     ///
     /// Native payloads request `FramingPolicy::PreferNonPeer`: runtimes with a
     /// native channel (like `claude-spawned`) honor `payload.is_native()` and
@@ -102,6 +103,7 @@ impl LocalInjector {
             SessionKind::Antigravity => {
                 sessions::AntigravityHarness::new(shared).deliver(target, &message)
             }
+            SessionKind::Aside => sessions::AsideHarness::new(shared).deliver(target, &message),
             kind @ (SessionKind::Pi | SessionKind::Omp) => {
                 sessions::PiExtensionHarness::new(kind, shared).deliver(target, &message)
             }

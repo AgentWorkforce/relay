@@ -19,7 +19,7 @@ use QuestionCoverageState::{Covered, NotApplicable, NotCovered, Partial};
 const TERMINAL_EXTENSION: QuestionCoverageState = if cfg!(windows) { NotCovered } else { Covered };
 
 /// Every kind of session, in the order the table lists them.
-pub const KINDS: [SessionKind; 17] = [
+pub const KINDS: [SessionKind; 18] = [
     SessionKind::ClaudeTerminal,
     SessionKind::ClaudeCloud,
     SessionKind::Codex,
@@ -37,6 +37,7 @@ pub const KINDS: [SessionKind; 17] = [
     SessionKind::OpenClaw,
     SessionKind::Hermes,
     SessionKind::Antigravity,
+    SessionKind::Aside,
 ];
 
 /// One kind's row: its name as people know it, its state and why.
@@ -95,6 +96,12 @@ proven end to end in VS Code or the Copilot app.",
             "ask_question, through Agent Relay's Antigravity hooks (antigravity_direct_delivery), \
 in the agy CLI. Its hook contract and arguments are read from agy 1.6.1 itself; not yet proven \
 in a live session, and the desktop app may not run tool hooks.",
+        ),
+        SessionKind::Aside => row(
+            "Aside",
+            NotCovered,
+            "Aside asks its questions in its own browser window, and runs no hook Agent Relay \
+could take them over with.",
         ),
         SessionKind::OpenCode => row(
             "OpenCode",
@@ -246,6 +253,7 @@ mod tests {
             SessionKind::OpenClaw => 14,
             SessionKind::Hermes => 15,
             SessionKind::Antigravity => 16,
+            SessionKind::Aside => 17,
         }
     }
 

@@ -42,6 +42,10 @@ fn own_opt_in(settings: &ActivationSettings, kind: SessionKind) -> Option<bool> 
     match kind {
         SessionKind::Pi | SessionKind::Omp => Some(settings.pi),
         SessionKind::OpenCodeOpen => Some(settings.opencode),
+        // No setting puts an Aside chat on the relay: only the person does,
+        // chat by chat, because a message there acts with that chat's
+        // signed-in browser (`relay::aside`).
+        SessionKind::Aside => Some(false),
         _ => None,
     }
 }
@@ -73,6 +77,18 @@ mod tests {
         assert!(!auto_activates_by_default(SessionKind::Codex));
         assert!(!auto_activates_by_default(SessionKind::ClaudeTerminal));
         assert!(!auto_activates_by_default(SessionKind::OpenCodeOpen));
+    }
+
+    #[test]
+    fn an_aside_chat_never_activates_by_itself() {
+        for auto_activate in [None, Some(false), Some(true)] {
+            let settings = ActivationSettings {
+                auto_activate,
+                pi: true,
+                opencode: true,
+            };
+            assert!(!activation_applies(&settings, SessionKind::Aside));
+        }
     }
 
     fn setting(auto_activate: Option<bool>) -> ActivationSettings {

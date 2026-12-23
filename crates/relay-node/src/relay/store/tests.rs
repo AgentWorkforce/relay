@@ -512,6 +512,7 @@ fn upload_keys_match_the_uploaders_session_keys() {
         Some(format!("antigravity:{THREAD}"))
     );
     for kind in [
+        SessionKind::Aside,
         SessionKind::OpenClaw,
         SessionKind::Hermes,
         SessionKind::Pi,

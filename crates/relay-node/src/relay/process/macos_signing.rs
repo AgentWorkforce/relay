@@ -66,6 +66,19 @@ impl SignatureCache {
                 .trusted(path, identity, |p| verify_signature(p, GOOGLE_CLI))
     }
 
+    /// Aside's daemon: validly signed by Aside's developer as that daemon,
+    /// owned by root or this user and writable by no one else. Aside unpacks
+    /// it under `~/Library/Application Support`, never an app folder; the
+    /// caller checks that path (`relay::aside`).
+    pub(super) fn trusted_aside(&self, path: &Path) -> bool {
+        let uid = crate::relay::peer::current_uid();
+        std::fs::metadata(path)
+            .is_ok_and(|m| m.is_file() && (m.uid() == 0 || m.uid() == uid) && m.mode() & 0o022 == 0)
+            && self
+                .0
+                .trusted(path, identity, |p| verify_signature(p, ASIDE_DAEMON))
+    }
+
     /// Google Antigravity: an installed app file validly signed by Google
     /// (team `EQHXZ8M8AV`).
     pub(super) fn trusted_antigravity(&self, path: &Path) -> bool {
@@ -142,6 +155,14 @@ const GOOGLE: &str = "anchor apple generic and certificate leaf[subject.OU] = \"
 /// already implies.
 const GOOGLE_CLI: &str =
     "anchor apple generic and identifier \"cli\" and certificate leaf[subject.OU] = \"EQHXZ8M8AV\"";
+
+const ASIDE_DAEMON: &str =
+    "anchor apple generic and identifier \"at.studio.AsideBrowser.daemon\" and certificate leaf[subject.OU] = \"8CPD4K4TBB\"";
+
+/// Bind the daemon's validation to the live process.
+pub(super) fn trusted_aside_process(pid: i32) -> bool {
+    trusted_process(pid, ASIDE_DAEMON)
+}
 
 pub(super) fn trusted_antigravity_process(pid: i32) -> bool {
     trusted_process(pid, GOOGLE)

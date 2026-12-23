@@ -179,6 +179,9 @@ impl ProcessTable for ProcessSnapshot {
     fn is_trusted_antigravity(&self, pid: i32, executable: &Path) -> bool {
         self.inner.is_trusted_antigravity(pid, executable)
     }
+    fn is_trusted_aside_daemon(&self, pid: i32, executable: &Path) -> bool {
+        self.inner.is_trusted_aside_daemon(pid, executable)
+    }
     fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
         self.inner.is_trusted_antigravity_bundle(bundle)
     }

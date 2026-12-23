@@ -107,6 +107,8 @@ pub struct LocalConfig {
     pub cursor: CursorConfig,
     pub copilot: crate::relay::copilot::CopilotConfig,
     pub antigravity: crate::relay::antigravity::AntigravityConfig,
+    /// Aside's state, CLI and daemon, and this core's delivery journal for it.
+    pub aside: crate::relay::aside::AsideConfig,
     /// What the build knows about sessions beyond this computer's discovery.
     pub sources: crate::relay::session_sources::SessionSources,
     /// The person's local OpenClaw Gateway and this core's state for it;
@@ -169,6 +171,7 @@ impl LocalConfig {
             cursor: CursorConfig::from_env(env, home),
             copilot: crate::relay::copilot::CopilotConfig::from_env(env, home),
             antigravity: crate::relay::antigravity::AntigravityConfig::from_env(env, home),
+            aside: crate::relay::aside::AsideConfig::from_env(env, home),
             sources: Default::default(),
             openclaw: None,
             hermes: None,
@@ -664,6 +667,12 @@ impl LocalSessions {
             // one, and the caller learns which file to look at.
             if let Some(file) = claude.unreadable.iter().find(|f| own && f.pid == current) {
                 return Err(CallerMiss::Unreadable(file.clone()));
+            }
+            // Aside's daemon runs every chat of the person's, so nothing in
+            // the kernel says which one a process under it serves: it is no
+            // one chat, and never the person.
+            if own && crate::relay::aside::is_daemon(table, current) {
+                return Err(CallerMiss::Unattributed);
             }
             if own && lock_held::unattributed_runtime(table, current, stop_at_grok_leaders) {
                 return Err(CallerMiss::Unattributed);
@@ -1481,6 +1490,9 @@ impl LocalInjector {
                     .is_some_and(|session| session.can_reply())
             }
             SessionKind::ClaudeCloud | SessionKind::Copilot => false,
+            // An Aside chat's own shell is sandboxed away from the socket;
+            // its final answer is read back instead (`final_answer`).
+            SessionKind::Aside => false,
             SessionKind::Antigravity => crate::relay::antigravity::session(
                 &self.config.antigravity,
                 &*self.table,
@@ -2392,6 +2404,9 @@ impl Injector for LocalInjector {
             SessionKind::Copilot => {
                 crate::relay::copilot::final_answer(&self.config.copilot, &target.id, message_ref)
             }
+            SessionKind::Aside => {
+                crate::relay::aside::final_answer(&self.config.aside, &target.id, message_ref)
+            }
             SessionKind::Antigravity => crate::relay::antigravity::final_answer(
                 &self.config.antigravity,
                 &target.id,
@@ -2536,6 +2551,7 @@ mod runtime_registration;
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
+    mod aside;
     mod automatic_admission;
     mod codex_homes;
     mod pi_caller;
@@ -2813,6 +2829,7 @@ mod tests {
             opencode_open_journal: None,
             devin: DevinConfig::from_env(&|_| None, home),
             cursor: CursorConfig::from_env(&|_| None, home),
+            aside: crate::relay::aside::AsideConfig::from_env(&|_| None, home),
             copilot: crate::relay::copilot::CopilotConfig::from_env(&|_| None, home),
             antigravity: crate::relay::antigravity::AntigravityConfig::from_env(&|_| None, home),
             sources: Default::default(),

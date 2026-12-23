@@ -4219,10 +4219,15 @@ public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Send
     /// `language_server`, reached through lifecycle hooks in
     /// `~/.gemini/config/hooks.json` (`relay::antigravity`).
     case antigravity
+    /// A chat a person started in the Aside browser, held by Aside's local
+    /// daemon and reached through its CLI's `session queue`
+    /// (`relay::aside`). It joins only when the person turns it on: a
+    /// message there acts with the chat's signed-in browser.
+    case aside
     /// A value this build does not know, as the core sent it.
     case unknown(String)
 
-    public static let allCases: [SessionKind] = [.droid, .pi, .omp, .codex, .claudeTerminal, .claudeCloud, .grok, .grokOpen, .opencode, .museOpen, .opencodeOpen, .devin, .cursorCli, .copilot, .openclaw, .hermes, .antigravity]
+    public static let allCases: [SessionKind] = [.droid, .pi, .omp, .codex, .claudeTerminal, .claudeCloud, .grok, .grokOpen, .opencode, .museOpen, .opencodeOpen, .devin, .cursorCli, .copilot, .openclaw, .hermes, .antigravity, .aside]
 
     public init(rawValue: String) {
         switch rawValue {
@@ -4243,6 +4248,7 @@ public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Send
         case "openclaw": self = .openclaw
         case "hermes": self = .hermes
         case "antigravity": self = .antigravity
+        case "aside": self = .aside
         default: self = .unknown(rawValue)
         }
     }
@@ -4266,6 +4272,7 @@ public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Send
         case .openclaw: return "openclaw"
         case .hermes: return "hermes"
         case .antigravity: return "antigravity"
+        case .aside: return "aside"
         case .unknown(let value): return value
         }
     }

@@ -1019,6 +1019,12 @@ agents into its session (through the `Injector`) and settles it:
   the store before it is sent, with a stable idempotency key, and a socket
   send claims it first; either way there is never a second answer. Provider
   events and webhook posts never get one.
+- Aside chats (`relay::aside`, kind `aside`, macOS): messages go through
+  `aside session queue` with a receipt written first, and are settled by
+  their reference in Aside's own state. A message acts with the chat's
+  signed-in browser profile, so an Aside chat never joins by itself,
+  whatever `auto_activate` says; the person adds it.
+  [Aside chats](../../../docs/harnesses/aside.md) has the rules.
 
 ## Plug-in points
 
@@ -1269,6 +1275,7 @@ agent and restarts one whose origin, token or machine address changed.
 | `relay::process`                                           | The kernel's process table (`/proc`; `libproc`, `KERN_PROCARGS2` and code signatures on macOS) and the Codex caller rules                                                                                                 |
 | `relay::codex`                                             | Codex threads, rollouts, `codex queue`, the app-server proxy, the desktop app's IPC socket, the injection router                                                                                                          |
 | `relay::claude`                                            | Claude Code's session registry, peer inbox, Claude app sessions and `claude --print --cloud`, transcripts                                                                                                                 |
+| `relay::aside`                                             | Aside chats: Aside's state read-only, `aside session queue`, its receipts and final answers                                                                                                                               |
 | `relay::local`                                             | `LocalSessions`, `LocalInjector` and the plugins `serve` runs with                                                                                                                                                  |
 | `relay::local_methods`                                     | `sessions.list`, `fleet.list`, `fleet.release`, the sessions/fleet watcher                                                                                                                                                |
 | `relay::outbound`                                          | The relay-send socket and its routes                                                                                                                                                                                      |

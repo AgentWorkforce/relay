@@ -335,6 +335,9 @@ impl LocalSessions {
                 &*self.scans,
                 self.config.uid,
             )?,
+            SessionPartition::Aside => {
+                crate::relay::aside::discover(&self.config.aside, &*self.scans, self.config.uid)?
+            }
             SessionPartition::CursorCli => {
                 cursor_cli::discover(&self.config.cursor, &*self.scans, self.config.uid)
             }

@@ -225,6 +225,7 @@ impl SessionDirectory for LocalSessions {
             SessionPartition::CursorCli,
             SessionPartition::Copilot,
             SessionPartition::Antigravity,
+            SessionPartition::Aside,
             SessionPartition::OpenClaw,
             SessionPartition::Hermes,
         ]
@@ -416,6 +417,8 @@ impl SessionDirectory for LocalSessions {
         );
         let opencode = of_kind(&[SessionKind::OpenCode, SessionKind::OpenCodeOpen]);
         let opencode = crate::relay::opencode::archived_ids(&self.config.opencode, opencode);
+        let aside =
+            crate::relay::aside::archived_ids(&self.config.aside, &of_kind(&[SessionKind::Aside]));
         // A Claude app session's archive is learned from the send it
         // refuses; the other kinds have no archive.
         targets
@@ -423,6 +426,7 @@ impl SessionDirectory for LocalSessions {
             .filter(|target| match target.kind {
                 SessionKind::Codex => codex.contains(&target.id),
                 SessionKind::OpenCode | SessionKind::OpenCodeOpen => opencode.contains(&target.id),
+                SessionKind::Aside => aside.contains(&target.id),
                 _ => false,
             })
             .cloned()
@@ -618,6 +622,7 @@ fn fallback_title(kind: SessionKind) -> &'static str {
         SessionKind::CursorCli => "Cursor CLI session",
         SessionKind::Copilot => "Copilot chat",
         SessionKind::Antigravity => "Antigravity session",
+        SessionKind::Aside => "Aside chat",
         SessionKind::OpenClaw => "OpenClaw agent",
         SessionKind::Hermes => "Hermes",
         SessionKind::Pi => "Pi session",
@@ -702,6 +707,12 @@ impl LocalSessions {
             ),
             SessionKind::Antigravity => crate::relay::antigravity::session(
                 &self.config.antigravity,
+                &*self.table,
+                self.config.uid,
+                &target.id,
+            ),
+            SessionKind::Aside => crate::relay::aside::session(
+                &self.config.aside,
                 &*self.table,
                 self.config.uid,
                 &target.id,
@@ -886,6 +897,10 @@ impl LocalSessions {
                 // proof; like Codex, it joins only with the opt-in.
                 SessionKind::CursorCli | SessionKind::Copilot | SessionKind::Antigravity => true,
                 SessionKind::OpenClaw | SessionKind::Hermes => false,
+                // Never by itself: a message in an Aside chat acts with that
+                // chat's signed-in browser, so only the person puts one on
+                // the relay (`relay::aside`).
+                SessionKind::Aside => false,
             }
         }
     }

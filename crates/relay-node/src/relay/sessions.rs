@@ -110,6 +110,7 @@ pub enum SessionPartition {
     CursorCli,
     Copilot,
     Antigravity,
+    Aside,
     OpenClaw,
     Hermes,
 }
@@ -128,6 +129,7 @@ impl SessionPartition {
             SessionKind::CursorCli => Self::CursorCli,
             SessionKind::Copilot => Self::Copilot,
             SessionKind::Antigravity => Self::Antigravity,
+            SessionKind::Aside => Self::Aside,
             SessionKind::OpenClaw => Self::OpenClaw,
             SessionKind::Hermes => Self::Hermes,
         }

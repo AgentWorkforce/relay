@@ -78,6 +78,7 @@ impl LocalSessions {
                         )
                         || crate::relay::muse::is_muse_process(table, current)
                         || devin::is_devin_process(table, current)
+                        || crate::relay::aside::is_daemon(table, current)
                         || cursor_cli::is_cursor_process(table, current)
                         || crate::relay::hook_agents::is_copilot_process(table, current)
                         || super::pi_caller::is_holder(&self.config, table, current)
