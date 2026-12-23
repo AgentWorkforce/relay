@@ -24,13 +24,14 @@ const MAX_RECORD_BYTES: i64 = 1024 * 1024;
 const MAX_READ_TIME: Duration = Duration::from_millis(250);
 
 /// Drops those of `commands` that the record of `sid` shows cannot have
-/// started a process at `started`.
+/// started a process at `started`, when the two may differ by `slack`.
 pub(super) fn keep_startable(
     config: &AntigravityConfig,
     host: Host,
     sid: &str,
     commands: &mut Vec<Command>,
     started: i64,
+    slack: i64,
 ) {
     if commands.is_empty() {
         return;
@@ -53,8 +54,8 @@ pub(super) fn keep_startable(
     commands.retain(|command| {
         let times = (!late()).then(|| launch_times(&record, command)).flatten();
         times.is_none_or(|(running, background)| {
-            running - LAUNCH_SLACK_MS <= started
-                && background.is_none_or(|background| started <= background + LAUNCH_SLACK_MS)
+            running - slack <= started
+                && background.is_none_or(|background| started <= background + slack)
         })
     });
 }

@@ -40,6 +40,8 @@ pub struct FakeProcesses {
     pub executable_sequence: std::sync::Mutex<HashMap<i32, Vec<PathBuf>>>,
     /// Native open-file observations that change while identity is checked.
     pub opened_files_sequence: std::sync::Mutex<HashMap<i32, Vec<Vec<OpenedFile>>>>,
+    /// Replaces the caller after an ancestry walk first reads it.
+    pub replace_after_first_caller_read: std::sync::Mutex<Option<(i32, FakeProcess)>>,
     pub trusted_vscode_bundles: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_vscode: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_copilot: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
@@ -112,6 +114,12 @@ impl ProcessTable for FakeProcesses {
             uid: p.uid,
             start: p.start,
         })
+    }
+    #[cfg(test)]
+    fn after_first_caller_read(&self) {
+        if let Some((pid, process)) = self.replace_after_first_caller_read.lock().unwrap().take() {
+            self.insert(pid, process);
+        }
     }
     fn all_pids(&self) -> Vec<i32> {
         let mut pids: Vec<i32> = self.processes.lock().unwrap().keys().copied().collect();

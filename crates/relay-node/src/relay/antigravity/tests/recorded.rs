@@ -1,5 +1,6 @@
 //! Naming a tool process's chat by when Antigravity recorded each command.
 use super::*;
+use crate::relay::process::StartClock;
 
 const COMMAND: &str = "agent-relay-probe whoami --json";
 
@@ -25,24 +26,41 @@ fn bytes(field: u64, value: &[u8]) -> Vec<u8> {
 }
 
 fn time(field: u64, second: u32) -> Vec<u8> {
-    let at = chrono::DateTime::parse_from_rfc3339(&super::at(second)).unwrap();
-    let at = [number(1, at.timestamp() as u64), number(2, 163_129_000)].concat();
+    time_ms(field, u64::from(second) * 1_000 + 163)
+}
+
+/// `ms` after the day began, and a little.
+fn time_ms(field: u64, ms: u64) -> Vec<u8> {
+    let day = chrono::DateTime::parse_from_rfc3339(&super::at(0)).unwrap();
+    let nanos = ms % 1_000 * 1_000_000 + 129_000;
+    let at = [
+        number(1, day.timestamp() as u64 + ms / 1_000),
+        number(2, nanos),
+    ]
+    .concat();
     bytes(field, &at)
 }
 
 /// A step's record: its command and when it was pending, ran and, if it did,
 /// moved to the background. The other fields are ones Antigravity writes.
 fn step(command: &str, running: &[u32], background: Option<u32>) -> Record {
+    let ms = |second: &u32| u64::from(*second) * 1_000 + 163;
+    let running: Vec<u64> = running.iter().map(ms).collect();
+    step_ms(command, &running, background.as_ref().map(ms))
+}
+
+/// `step`, with its times in milliseconds.
+fn step_ms(command: &str, running: &[u64], background: Option<u64>) -> Record {
     let arguments = json!({"CommandLine":command,"WaitMsBeforeAsync":5000}).to_string();
     let call = [
         bytes(1, b"call_1"),
         bytes(2, b"run_command"),
         bytes(3, arguments.as_bytes()),
     ];
-    let state = |state: u64, second: u32| bytes(1, &[number(1, state), time(2, second)].concat());
+    let state = |state: u64, at: u64| bytes(1, &[number(1, state), time_ms(2, at)].concat());
     let changes: Vec<u8> = running
         .iter()
-        .flat_map(|second| [state(1, *second), state(2, *second)].concat())
+        .flat_map(|at| [state(1, *at), state(2, *at)].concat())
         .collect();
     let metadata = [
         time(1, 50),
@@ -51,7 +69,7 @@ fn step(command: &str, running: &[u32], background: Option<u32>) -> Record {
         bytes(26, &changes),
         number(38, 1),
     ];
-    let task = background.map(|second| [bytes(4, command.as_bytes()), time(8, second)].concat());
+    let task = background.map(|at| [bytes(4, command.as_bytes()), time_ms(8, at)].concat());
     (metadata.concat(), task.unwrap_or_default())
 }
 
@@ -95,13 +113,15 @@ fn a_siblings_command_blocks_only_while_it_can_have_started() {
         (&[61], Some(66), Some(SID_A)),
         // It waited its turn, or for the person, before it started.
         (&[61], Some(97), Some(SID_A)),
-        (&[61], Some(99), None),
+        (&[61], Some(99), Some(SID_A)),
+        (&[61], Some(101), None),
         (&[61], Some(110), None),
         (&[61, 97], None, None),
         (&[61, 97], Some(66), None),
         (&[61, 63], Some(68), Some(SID_A)),
         (&[103], None, Some(SID_A)),
-        (&[102], None, None),
+        (&[101], None, Some(SID_A)),
+        (&[100], None, None),
         (&[], None, None),
     ] {
         record(
@@ -115,6 +135,289 @@ fn a_siblings_command_blocks_only_while_it_can_have_started() {
             "{running:?} {background:?}"
         );
     }
+}
+
+/// What is said of A's command, which started at 100.400, by a system whose
+/// processes `clock` times, while B's record of the same command is `times`.
+/// Contested between both chats.
+fn both() -> caller::Miss {
+    let mut chats = vec![SID_A.to_owned(), SID_B.to_owned()];
+    chats.sort();
+    caller::Miss::Contested(chats)
+}
+
+fn beside_the_same(clock: StartClock, times: (u64, Option<u64>)) -> Result<String, caller::Miss> {
+    let home = tempfile::tempdir().unwrap();
+    let rows = [prompt(94), response(1, 95, &[COMMAND])];
+    let (config, mut table) = beside(home.path(), &rows);
+    table.clock = Some(clock);
+    record(&config, SID_A, &[(2, step_ms(COMMAND, &[100_380], None))]);
+    record(
+        &config,
+        SID_B,
+        &[(2, step_ms(COMMAND, &[times.0], times.1))],
+    );
+    let host = table.process(101).unwrap();
+    let child = table.process(102);
+    caller::name_on(
+        proof::Platform::MacOs,
+        &config,
+        &table,
+        501,
+        host,
+        child,
+        &[],
+    )
+}
+
+#[test]
+fn chats_that_start_the_same_command_moments_apart_are_told_apart_on_macos() {
+    let a = || Ok(SID_A.to_owned());
+    let contested = || Err(both());
+    for (running, background, on_macos) in [
+        // The two starts measured in the refusal this is for were 224 ms apart.
+        (100_604, None, a()),
+        (100_501, None, a()),
+        // Too close to tell, or B's was there first.
+        (100_490, None, contested()),
+        (100_400, None, contested()),
+        (100_200, None, contested()),
+        // It had moved to the background before A's started.
+        (95_000, Some(100_200), a()),
+        (95_000, Some(100_350), contested()),
+    ] {
+        let times = (running, background);
+        assert_eq!(
+            beside_the_same(StartClock::Micros, times),
+            on_macos,
+            "{times:?}"
+        );
+        assert_eq!(
+            beside_the_same(StartClock::Windows, times),
+            contested(),
+            "{times:?}"
+        );
+    }
+    assert_eq!(beside_the_same(StartClock::Windows, (102_500, None)), a());
+}
+
+#[test]
+fn a_contested_command_is_named_once_the_other_ends() {
+    let home = tempfile::tempdir().unwrap();
+    let rows = [prompt(94), response(1, 95, &[COMMAND])];
+    let (config, table) = beside(home.path(), &rows);
+    record(&config, SID_B, &[(2, step_ms(COMMAND, &[100_200], None))]);
+    let name = || {
+        let (host, child) = (table.process(101).unwrap(), table.process(102));
+        caller::name_on(
+            proof::Platform::MacOs,
+            &config,
+            &table,
+            501,
+            host,
+            child,
+            &[],
+        )
+    };
+    assert_eq!(name(), Err(both()));
+    let ended = result(2, 101, "DONE", "Command exited with code 0.");
+    write_rows(
+        &config,
+        SID_B,
+        &[prompt(94), response(1, 95, &[COMMAND]), ended],
+    );
+    assert_eq!(name().as_deref(), Ok(SID_A));
+    // Waiting gives no chat a command that it did not record.
+    let other = [prompt(94), response(1, 95, &["sleep 600"])];
+    write_rows(&config, SID_A, &other);
+    write_rows(&config, SID_B, &other);
+    assert_eq!(name(), Err(caller::Miss::Unproven));
+    // One that cannot be read is not something to wait for.
+    std::fs::write(transcript_path(&config, SID_B), b"{\n").unwrap();
+    assert_eq!(name(), Err(caller::Miss::Unproven));
+}
+
+/// Closes `sid`, last written well before the command under test started.
+fn close(config: &AntigravityConfig, table: &FakeProcesses, sid: &str) {
+    let written = chrono::DateTime::parse_from_rfc3339(&at(95)).unwrap();
+    let path = transcript_path(config, sid);
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(written.into()).unwrap();
+    let mut runtime = table.process_record(101).unwrap();
+    let open = runtime.opened_files.as_mut().unwrap();
+    open.retain(|file| !file.path.ends_with(format!("{sid}.db")));
+    table.insert(101, runtime);
+}
+
+/// The caller's own chat may be closed while its command runs. A look that
+/// follows a contested one still counts it, so it never names the other chat.
+#[test]
+fn a_chat_closed_since_a_contested_look_still_counts() {
+    let home = tempfile::tempdir().unwrap();
+    let rows = [prompt(94), response(1, 95, &[COMMAND])];
+    let (config, table) = beside(home.path(), &rows);
+    write_rows(&config, SID_A, &rows);
+    let look = |contested: &[String]| {
+        let (host, child) = (table.process(101).unwrap(), table.process(102));
+        let platform = proof::Platform::MacOs;
+        caller::name_on(platform, &config, &table, 501, host, child, contested)
+    };
+    let Err(caller::Miss::Contested(chats)) = look(&[]) else {
+        panic!("not contested");
+    };
+
+    close(&config, &table, SID_A);
+    let path = transcript_path(&config, SID_A);
+    assert_eq!(look(&[]).as_deref(), Ok(SID_B), "a first look misses it");
+    assert_eq!(look(&chats), Err(both()));
+
+    // Its own transcript can still rule it out, and only if it can be read.
+    let ended = result(2, 96, "DONE", "Command exited with code 0.");
+    write_rows(&config, SID_A, &[rows[0].clone(), rows[1].clone(), ended]);
+    assert_eq!(look(&chats).as_deref(), Ok(SID_B));
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(look(&chats), Err(caller::Miss::Unproven));
+}
+
+/// A contested chat that is deleted is not forgotten by a look that is still
+/// contested between others.
+#[test]
+fn a_chat_deleted_while_others_are_contested_is_not_forgotten() {
+    const SID_C: &str = "0b9c6a52-31d4-4c3e-9a57-5e0c1d2e3f40";
+    let home = tempfile::tempdir().unwrap();
+    let (config, table) = runtime_running(home.path(), &[SID_A, SID_B, SID_C], WHOAMI);
+    let rows = [prompt(94), response(1, 95, &[COMMAND])];
+    let ended = result(2, 96, "DONE", "Command exited with code 0.");
+    let ended = [rows[0].clone(), rows[1].clone(), ended];
+    for sid in [SID_A, SID_B, SID_C] {
+        std::fs::write(config.conversations().join(format!("{sid}.db")), b"").unwrap();
+        write_rows(&config, sid, &rows);
+    }
+    let look = |contested: &[String]| {
+        let (host, child) = (table.process(101).unwrap(), table.process(102));
+        let platform = proof::Platform::MacOs;
+        caller::name_on(platform, &config, &table, 501, host, child, contested)
+    };
+    let chats = |miss| match miss {
+        Err(caller::Miss::Contested(chats)) => chats,
+        other => panic!("{other:?}"),
+    };
+    let first = chats(look(&[]));
+    assert_eq!(first.len(), 3);
+    // One that is ruled out is still looked at again.
+    write_rows(&config, SID_C, &ended);
+    let second = chats(look(&first));
+    assert_eq!(second, first);
+
+    std::fs::remove_file(transcript_path(&config, SID_A)).unwrap();
+    assert_eq!(look(&second), Err(caller::Miss::Unproven));
+    write_rows(&config, SID_C, &rows);
+    assert_eq!(look(&second), Err(caller::Miss::Unproven));
+}
+
+/// The same through the directory the daemon asks.
+#[cfg(not(windows))]
+#[test]
+fn a_contested_caller_is_looked_up_again_by_what_the_first_look_proved() {
+    use crate::relay::local::{LocalConfig, LocalSessions};
+    use crate::relay::sessions::{CallerMiss, SessionDirectory};
+    let home = tempfile::tempdir().unwrap();
+    let rows = [prompt(94), response(1, 95, &[COMMAND])];
+    let (config, table) = beside(home.path(), &rows);
+    write_rows(&config, SID_A, &rows);
+    // The caller is a program that the command started.
+    let mut caller = table.process_record(102).unwrap();
+    caller.parent = 102;
+    caller.start += 1;
+    table.insert(103, caller.clone());
+    let table = std::sync::Arc::new(table);
+    let mut local = LocalConfig::from_env(&|_| None, home.path());
+    local.uid = 501;
+    let sessions = LocalSessions::new(local, table.clone());
+    let Err(CallerMiss::Contested(contest)) = sessions.caller(103) else {
+        panic!("not contested");
+    };
+    close(&config, &table, SID_A);
+    assert_eq!(
+        sessions.caller_again(&contest),
+        Err(CallerMiss::Contested(contest.clone()))
+    );
+
+    let ended = result(2, 96, "DONE", "Command exited with code 0.");
+    write_rows(&config, SID_A, &[rows[0].clone(), rows[1].clone(), ended]);
+    let named = sessions.caller_again(&contest).unwrap();
+    assert_eq!(named.target.id, SID_B);
+
+    // A command can become a shell that shows another chat's script.
+    let command = table.process_record(102).unwrap();
+    let mut shell = command.clone();
+    shell.executable = Some("/bin/zsh".into());
+    shell.arguments = ["/bin/zsh", "-c", COMMAND].map(str::to_owned).to_vec();
+    table.insert(102, shell);
+    assert_eq!(sessions.caller(103).unwrap().target.id, SID_B);
+    assert_eq!(
+        sessions.caller_again(&contest),
+        Err(CallerMiss::Unattributed)
+    );
+    table.insert(102, command);
+
+    // Its pid now belongs to another process.
+    caller.start += 1;
+    table.insert(103, caller);
+    assert_eq!(
+        sessions.caller_again(&contest),
+        Err(CallerMiss::Unattributed)
+    );
+}
+
+/// A pid reused after the first ancestry read, while the look scans chats, cannot
+/// become the identity saved for the contested socket peer.
+#[cfg(not(windows))]
+#[test]
+fn a_contested_first_look_keeps_the_caller_seen_before_scanning() {
+    use crate::relay::local::{LocalConfig, LocalSessions};
+    use crate::relay::sessions::{CallerMiss, SessionDirectory};
+    let home = tempfile::tempdir().unwrap();
+    let rows = [prompt(94), response(1, 95, &[COMMAND])];
+    let (config, table) = beside(home.path(), &rows);
+    write_rows(&config, SID_A, &rows);
+    let mut caller = table.process_record(102).unwrap();
+    caller.parent = 102;
+    caller.start += 1;
+    table.insert(103, caller.clone());
+    let table = std::sync::Arc::new(table);
+    let mut local = LocalConfig::from_env(&|_| None, home.path());
+    local.uid = 501;
+    let sessions = LocalSessions::new(local, table.clone());
+
+    let Err(CallerMiss::Contested(unchanged)) = sessions.caller(103) else {
+        panic!("unchanged caller was not contested");
+    };
+    let ended = result(2, 96, "DONE", "Command exited with code 0.");
+    write_rows(
+        &config,
+        SID_A,
+        &[rows[0].clone(), rows[1].clone(), ended.clone()],
+    );
+    assert_eq!(sessions.caller_again(&unchanged).unwrap().target.id, SID_B);
+
+    write_rows(&config, SID_A, &rows);
+    let original = table.process(103).unwrap();
+    caller.start += 1;
+    table
+        .replace_after_first_caller_read
+        .lock()
+        .unwrap()
+        .replace((103, caller));
+    let Err(CallerMiss::Contested(reused)) = sessions.caller(103) else {
+        panic!("reused caller was not contested");
+    };
+    assert_eq!(reused.caller, original);
+    write_rows(&config, SID_A, &[rows[0].clone(), rows[1].clone(), ended]);
+    assert_eq!(
+        sessions.caller_again(&reused),
+        Err(CallerMiss::Unattributed)
+    );
 }
 
 #[test]
@@ -420,20 +723,46 @@ fn named_by_windows_program(
     program: &str,
     line: &str,
 ) -> Option<String> {
+    said_of_windows_program(config, table, program, line).ok()
+}
+
+fn said_of_windows_program(
+    config: &AntigravityConfig,
+    table: &FakeProcesses,
+    program: &str,
+    line: &str,
+) -> Result<String, caller::Miss> {
     let mut shell = table.process_record(102).unwrap();
     shell.executable = Some(program.into());
     shell.arguments = proof::windows_argv(line);
     table.insert(102, shell);
     let host = table.process(table.process(102).unwrap().parent).unwrap();
-    caller::identify_on(
+    let child = table.process(102);
+    caller::name_on(
         proof::Platform::Windows,
         config,
         table,
         501,
-        102,
         host,
-        table.process(102),
+        child,
+        &[],
     )
+}
+
+/// On Windows the only chat held is named without its start being checked, so
+/// a caller refused beside another chat must not be looked up again: its own
+/// chat may be closed by then.
+#[test]
+fn a_contested_command_is_not_looked_up_again_on_windows() {
+    let home = tempfile::tempdir().unwrap();
+    let rows = [prompt(94), response(1, 95, &[PROBE])];
+    let (config, table) = beside(home.path(), &rows);
+    write_rows(&config, SID_A, &rows);
+    let program = r"C:\windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+    assert_eq!(
+        said_of_windows_program(&config, &table, program, &powershell()),
+        Err(caller::Miss::Unproven)
+    );
 }
 
 #[test]
@@ -495,6 +824,51 @@ fn a_windows_shell_cannot_pose_as_another_chats() {
 }
 
 /// How `agy` starts its shells on Windows has not been measured.
+/// The `agy` CLI also names the only chat held without checking its start.
+#[test]
+fn a_contested_command_is_not_looked_up_again_under_the_cli() {
+    let home = tempfile::tempdir().unwrap();
+    let (_, desktop) = runtime_running(home.path(), &[], WHOAMI);
+    let (config, mut table, agy) = setup_fake_cli(home.path(), &[SID_A, SID_B], &[]);
+    table.clock = desktop.clock;
+    let mut process = desktop.process_record(102).unwrap();
+    process.parent = agy;
+    table.insert(102, process);
+    let write = |sid: &str, command: &str| {
+        let path = config
+            .brain_of(Host::Cli)
+            .join(sid)
+            .join(".system_generated/logs/transcript_full.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rows = [prompt(94), response(1, 95, &[command])];
+        std::fs::write(&path, rows.map(|row| format!("{row}\n")).concat()).unwrap();
+    };
+    let name = || {
+        let (host, child) = (table.process(agy).unwrap(), table.process(102));
+        caller::name_on(
+            proof::Platform::MacOs,
+            &config,
+            &table,
+            501,
+            host,
+            child,
+            &[],
+        )
+    };
+    write(SID_A, COMMAND);
+    write(SID_B, COMMAND);
+    assert_eq!(name(), Err(caller::Miss::Unproven));
+    // It was the other chat that stood in the way.
+    let ended = result(2, 96, "DONE", "Command exited with code 0.");
+    let path = config
+        .brain_of(Host::Cli)
+        .join(SID_B)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    let rows = [prompt(94), response(1, 95, &[COMMAND]), ended];
+    std::fs::write(&path, rows.map(|row| format!("{row}\n")).concat()).unwrap();
+    assert_eq!(name().as_deref(), Ok(SID_A));
+}
+
 #[test]
 fn a_windows_shell_of_the_cli_names_no_chat_while_several_are_held() {
     let home = tempfile::tempdir().unwrap();

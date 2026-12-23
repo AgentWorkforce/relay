@@ -4440,6 +4440,20 @@ async fn whoami_names_the_caller_registered_or_not() {
     h.stop().await;
 }
 
+/// A caller that several sessions may have started is looked up again, and
+/// named only by a later look.
+#[tokio::test]
+async fn a_contested_caller_is_named_once_only_one_session_can_have_started_it() {
+    let h = Harness::start().await;
+    let whoami = || h.call(IN_CODEX, "GET", "/whoami", Value::Null);
+    h.sessions.contest(IN_CODEX, 3);
+    assert_eq!(whoami().await.unwrap()["session_id"], CODEX);
+    // More than can be ruled out in the time there is.
+    h.sessions.contest(IN_CODEX, 1_000);
+    assert_eq!(code(whoami().await), (403, "not_a_relay_session".into()));
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn typed_registration_keeps_peer_identity_and_self_registration_guards() {
     use agent_relay_node::relay::session_cli::SessionCommand;
@@ -7690,6 +7704,22 @@ async fn a_send_token_names_only_a_session_its_callers_host_holds() {
         };
         async move { harness.call_text(pid, "POST", &path, "hello").await }
     };
+    let reused = |pid: i32, token: String| {
+        let sessions = &h.sessions;
+        let send = &send;
+        async move {
+            let (entered, resume) = sessions.hold_caller(pid);
+            let (result, ()) = tokio::join!(send(pid, Some(token)), async {
+                tokio::task::spawn_blocking(move || entered.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                sessions.replace_process(pid);
+                resume.send(()).unwrap();
+            });
+            result
+        }
+    };
     // Without a token, or with a wrong one, the tool is nobody.
     assert_eq!(
         send(under_x, None).await.unwrap_err().code,
@@ -7711,6 +7741,11 @@ async fn a_send_token_names_only_a_session_its_callers_host_holds() {
     assert_eq!(sent["from"], "codex-api");
     let sent = send(under_x, Some(second.clone())).await.unwrap();
     assert_eq!(sent["from"], "codex-web");
+    // The token cannot name the process that got this pid during caller lookup.
+    assert_eq!(
+        reused(under_x, first.clone()).await.unwrap_err().code,
+        "not_a_relay_session"
+    );
 
     // An observed missing-history refusal keeps this same opt-in, host-scoped
     // token path. It does not enable tokens or infer a session on its own.
@@ -7727,6 +7762,22 @@ async fn a_send_token_names_only_a_session_its_callers_host_holds() {
     assert_eq!(
         send(under_x, Some(first.clone())).await.unwrap()["from"],
         "codex-api"
+    );
+    assert_eq!(
+        reused(under_x, first.clone()).await.unwrap_err().code,
+        "codex_history_unavailable"
+    );
+    h.sessions.15.lock().unwrap().remove(&under_x);
+
+    // A contested caller's token names it before any wait would.
+    h.sessions.contest(under_x, 1_000);
+    assert_eq!(
+        send(under_x, Some(first.clone())).await.unwrap()["from"],
+        "codex-api"
+    );
+    assert_eq!(
+        reused(under_x, first.clone()).await.unwrap_err().code,
+        "not_a_relay_session"
     );
     h.sessions.15.lock().unwrap().remove(&under_x);
 
