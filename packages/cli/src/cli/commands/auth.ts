@@ -66,7 +66,9 @@ function defaultDependencies(): AuthDependencies {
  * The core to run: an explicit `AGENT_RELAY_NODE_PATH` (only that), else the
  * CLI's own core in its canonical slot, else the desktop app's helper
  * (`relay init` attaches to a running desktop core without installing its
- * own). Null when none is runnable.
+ * own).
+ * @param deps - Where the binaries are and whether one is runnable.
+ * @returns The binary to run, or null when none is runnable.
  */
 export function coreBinary(deps: AuthDependencies): string | null {
   const binary = deps.relayNodePath();
