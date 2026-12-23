@@ -250,7 +250,14 @@ impl Core {
                 // A gate agent patches its own status with its own token.
                 let roster_status = self.roster_status(&registration, &name);
                 let published = self
-                    .publish_at_gate(&registration, &name, None, None, roster_status)
+                    .publish_at_gate(
+                        &registration,
+                        &name,
+                        self.agent_owner().as_ref(),
+                        None,
+                        None,
+                        roster_status,
+                    )
                     .await;
                 if published.is_ok() {
                     self.presence_confirmed(&name, status);

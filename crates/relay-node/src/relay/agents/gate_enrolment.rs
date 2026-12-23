@@ -772,7 +772,8 @@ impl Core {
 
     /// Tells relaygate what gate agent `registration` is (`PATCH
     /// /v1/agent` with its own token): the session metadata a workspace-key
-    /// install sends with its register, plus `extra` and its status. Each
+    /// install sends with its register, `owner` included, plus `extra` and
+    /// its status. Each
     /// of its names patches itself (relaygate lets an agent change itself
     /// only): an alias with its own token, naming the agent it is an alias
     /// of. A name it does not hold answers `Ok` with nothing sent. A token
@@ -782,6 +783,7 @@ impl Core {
         &self,
         registration: &Registration,
         name: &str,
+        owner: Option<&AgentOwner>,
         description: Option<&str>,
         extra: Option<Map<String, Value>>,
         status: &str,
@@ -810,12 +812,11 @@ impl Core {
                 "relaygate asked to wait before the next update".into(),
             ));
         }
-        let owner = self.agent_owner();
         let mut metadata = self.metadata(
             &registration.target,
             &registration.title,
             description,
-            owner.as_ref(),
+            owner,
         );
         if name != registration.name {
             metadata.insert("alias_of".into(), Value::String(registration.name.clone()));
@@ -855,17 +856,20 @@ impl Core {
         })
     }
 
-    /// Publishes a new gate agent's session metadata. One that fails is
+    /// Publishes a new gate agent's session metadata, naming the `owner` it
+    /// was registered for even if the account has changed since. One that
+    /// fails is
     /// queued with the name markers, which publish it again.
     pub(super) async fn publish_gate_registration(
         &self,
         registration: &Registration,
+        owner: Option<&AgentOwner>,
         description: Option<&str>,
     ) {
         let name = registration.name.clone();
         let status = self.roster_status(registration, &name);
         let published = self
-            .publish_at_gate(registration, &name, description, None, status)
+            .publish_at_gate(registration, &name, owner, description, None, status)
             .await;
         if published.is_err() {
             let _ = self.store.remember(|s| {

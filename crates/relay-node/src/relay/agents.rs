@@ -383,12 +383,14 @@ impl Core {
     /// owner. Wait for that workspace's account binding before creating an
     /// agent: sign-in can make the workspace available before its owner is
     /// attached. A later sign-in cannot prove who created an ownerless agent.
+    /// A build that can never attach an owner (the standalone daemon with a
+    /// saved workspace key) registers with the key alone instead of waiting.
     fn codex_registration_owner(
         &self,
         workspace: &workspace::Workspace,
     ) -> Result<Option<AgentOwner>, RpcError> {
         let owner = self.agent_owner();
-        if !workspace.source.is_cloud() {
+        if !workspace.source.is_cloud() || !self.plugins.cloud.can_attach_owner() {
             return Ok(owner);
         }
         let cloud = self.store.read(|store| store.cloud.clone());
@@ -1246,7 +1248,7 @@ impl Core {
                 if registration.gate.is_some() {
                     self.forget_gate_renewal(&registration.name);
                     // relaygate's register takes no metadata: it follows.
-                    self.publish_gate_registration(&registration, description)
+                    self.publish_gate_registration(&registration, owner.as_ref(), description)
                         .await;
                 }
                 Ok(registration)

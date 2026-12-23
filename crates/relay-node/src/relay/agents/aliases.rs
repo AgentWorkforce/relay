@@ -406,7 +406,14 @@ impl Core {
             // A gate agent patches itself with its own token; `key` is
             // unused (it has none).
             let published = self
-                .publish_at_gate(&registration, name, None, Some(metadata), status)
+                .publish_at_gate(
+                    &registration,
+                    name,
+                    self.agent_owner().as_ref(),
+                    None,
+                    Some(metadata),
+                    status,
+                )
                 .await;
             (published, false)
         } else {
