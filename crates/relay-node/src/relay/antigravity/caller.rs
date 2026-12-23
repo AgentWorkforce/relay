@@ -50,9 +50,9 @@ const LAUNCH_SLACK_MS: i64 = 2_000;
 const RECORD_SLACK_MS: i64 = 100;
 
 /// Why no chat is named.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Miss {
-    /// Several chats had something to start when the process started, one of
+    /// These chats had something to start when the process started, one of
     /// them its command. That can end while the process still runs: another
     /// chat's command finishes, moves to the background, or gets the record
     /// that shows it started later.
@@ -60,22 +60,33 @@ pub enum Miss {
     /// Only the desktop app on macOS and Linux says this. Elsewhere a chat is
     /// named without this proof while it is the only one held, so looking again
     /// after the caller's own chat was closed could name the other.
-    Contested,
+    Contested(Vec<String>),
     /// Nothing that waiting would change.
     Unproven,
 }
 
 /// Identify which held Antigravity conversation started the tool process `pid`
 /// under the trusted `language_server` `host` (with `direct_child` being the
-/// process directly spawned by `host`, e.g. `zsh -c <command>`).
+/// process directly spawned by `host`, e.g. `zsh -c <command>`). `contested`
+/// are the chats an earlier look at the same process found it contested
+/// between: they count even if closed since.
 pub fn name(
     config: &AntigravityConfig,
     table: &dyn ProcessTable,
     uid: u32,
     host: ProcessInfo,
     direct_child: Option<ProcessInfo>,
+    contested: &[String],
 ) -> Result<String, Miss> {
-    name_on(proof::PLATFORM, config, table, uid, host, direct_child)
+    name_on(
+        proof::PLATFORM,
+        config,
+        table,
+        uid,
+        host,
+        direct_child,
+        contested,
+    )
 }
 
 /// `name` without the reason it names nobody.
@@ -102,7 +113,7 @@ pub(super) fn identify_on(
     host: ProcessInfo,
     direct_child: Option<ProcessInfo>,
 ) -> Option<String> {
-    name_on(platform, config, table, uid, host, direct_child).ok()
+    name_on(platform, config, table, uid, host, direct_child, &[]).ok()
 }
 
 /// `name` with the shell rules of `platform`.
@@ -113,6 +124,7 @@ pub(super) fn name_on(
     uid: u32,
     host: ProcessInfo,
     direct_child: Option<ProcessInfo>,
+    contested: &[String],
 ) -> Result<String, Miss> {
     let (runtime, kind) = proof::host(table, host.pid, uid).ok_or(Miss::Unproven)?;
     if runtime != host {
@@ -134,11 +146,22 @@ pub(super) fn name_on(
     let child = direct_child.ok_or(Miss::Unproven)?;
     let started = start_epoch_ms(table.start_clock(), &child);
     let only_chat = |is_its: &dyn Fn(&Command) -> bool| {
-        let open = proof::held(config, table, host.pid, uid);
+        let mut open = proof::held(config, table, host.pid, uid);
+        open.extend_from_slice(contested);
         let slack = record_slack_ms(table.start_clock());
         let started = started.ok_or(Miss::Unproven)?;
         only_chat_to_start(config, kind, open, &held, started, slack, is_its)
-            .and_then(|sid| held.contains(&sid).then_some(sid).ok_or(Miss::Unproven))
+            .and_then(|sid| {
+                // A chat whose transcript is gone had nothing to start as far
+                // as this look can tell, but an earlier one saw that it did.
+                let readable = contested.iter().all(|sid| {
+                    let transcript = transcript_file(config, kind, sid);
+                    matches!(transcript, TranscriptFile::Readable(_))
+                });
+                (readable && held.contains(&sid))
+                    .then_some(sid)
+                    .ok_or(Miss::Unproven)
+            })
             .map_err(|miss| match (platform, kind) {
                 (proof::Platform::Windows, _) | (_, Host::Cli) => Miss::Unproven,
                 _ => miss,
@@ -214,8 +237,9 @@ fn chat_of_shell(
 /// The one chat that can have started a process at `started`, if `is_its`
 /// holds for one of the commands it had to start. `Miss::Contested` when
 /// several chats may have and it holds for one of them, `Miss::Unproven` when it
-/// holds for none or a chat whose transcript cannot be read may have. `held`
-/// are the chats whose database the runtime has open.
+/// holds for none or a chat whose transcript cannot be read may have. `open`
+/// are chats to consider whatever their transcripts' age, `held` those whose
+/// database the runtime has open.
 fn only_chat_to_start(
     config: &AntigravityConfig,
     host: Host,
@@ -249,9 +273,10 @@ fn only_chat_to_start(
     if !possible.iter().any(|(_, its)| *its) {
         return Err(Miss::Unproven);
     }
-    match possible.pop() {
-        Some((sid, _)) if possible.is_empty() => Ok(sid),
-        _ => Err(Miss::Contested),
+    let mut chats: Vec<String> = possible.into_iter().map(|(sid, _)| sid).collect();
+    match chats.len() {
+        1 => Ok(chats.remove(0)),
+        _ => Err(Miss::Contested(chats)),
     }
 }
 

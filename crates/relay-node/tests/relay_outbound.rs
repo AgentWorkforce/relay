@@ -4445,15 +4445,21 @@ async fn whoami_names_the_caller_registered_or_not() {
 #[tokio::test]
 async fn a_contested_caller_is_named_once_only_one_session_can_have_started_it() {
     use agent_relay_node::relay::process::ProcessInfo;
-    use agent_relay_node::relay::sessions::CallerMiss;
+    use agent_relay_node::relay::sessions::{CallerMiss, Contest};
     let h = Harness::start().await;
     let contested = |start| {
-        CallerMiss::Contested(ProcessInfo {
+        let caller = ProcessInfo {
             pid: IN_CODEX,
             parent: 1,
             uid: 501,
             start,
-        })
+        };
+        CallerMiss::Contested(Box::new(Contest {
+            caller,
+            host: caller,
+            child: caller,
+            sessions: vec![CODEX.into(), CLAUDE.into()],
+        }))
     };
     let misses = &h.sessions.15;
     let whoami = || h.call(IN_CODEX, "GET", "/whoami", Value::Null);

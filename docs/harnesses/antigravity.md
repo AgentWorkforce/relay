@@ -81,8 +81,9 @@ whoami'` does. The arguments left are not proof, since any chat's shell can
 In the desktop app on macOS and Linux, while several chats may have started a
 process that replaced its shell, Agent Relay looks again for up to 3 seconds
 before it refuses: the other command may end or move to the background. Every
-look proves the caller anew, and it must still be the same process. Agent Relay
-does not look again on Windows or under the `agy` CLI, where a chat that is the
+look proves the caller anew: it must still be the same process, and a chat that
+may have started it still counts if it was closed meanwhile. Agent Relay does
+not look again on Windows or under the `agy` CLI, where a chat that is the
 only one held is named without this proof, and the caller's own chat may have
 been closed in the meantime.
 

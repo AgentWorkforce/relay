@@ -87,9 +87,10 @@ pub enum CallerMiss {
     /// the person must treat it as a session, not as the person.
     Unattributed,
     /// `Unattributed`, but only because several of the agent's sessions were
-    /// starting a command when the caller, this process, started. The same
-    /// lookup can name the session a moment later, while it still runs.
-    Contested(ProcessInfo),
+    /// starting a command when the caller started.
+    /// `SessionDirectory::caller_again` can name the session a moment later,
+    /// while the caller still runs.
+    Contested(Box<Contest>),
     /// A trusted shared Codex host holds a chat without a rollout or a
     /// durable record. It is still an agent caller, never the person; no
     /// chat can be named without proof that the missing runtime stopped.
@@ -97,6 +98,19 @@ pub enum CallerMiss {
     /// The nearest session around the caller is running, but its own
     /// registry file does not parse.
     Unreadable(UnreadableSessionFile),
+}
+
+/// What a lookup proved about a caller that several of an agent's sessions may
+/// have started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Contest {
+    pub caller: ProcessInfo,
+    /// The agent process that holds the sessions.
+    pub host: ProcessInfo,
+    /// What `host` started: the caller, or its ancestor.
+    pub child: ProcessInfo,
+    /// The ids of the sessions that may have started it.
+    pub sessions: Vec<String>,
 }
 
 /// Independent presentation discovery domains. A completed domain replaces only
@@ -393,10 +407,12 @@ pub trait SessionDirectory: Send + Sync + 'static {
         Err(CallerMiss::NotASession)
     }
 
-    /// Whether `pid` is still the process `caller`, rather than one that was
-    /// given its number since. May block.
-    fn is_still(&self, _pid: i32, _caller: &ProcessInfo) -> bool {
-        false
+    /// The session of a caller that was `CallerMiss::Contested`, looked up
+    /// again. The sessions it was contested between still count, even closed
+    /// since, and a caller that has ended names none, though its pid may by
+    /// then be another's. May block.
+    fn caller_again(&self, _contest: &Contest) -> Result<DiscoveredSession, CallerMiss> {
+        Err(CallerMiss::Unattributed)
     }
 
     /// The session `claimed`, when `caller(pid)` names none only because

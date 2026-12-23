@@ -642,11 +642,11 @@ impl Outbound {
         }
         let give_up = tokio::time::Instant::now() + caller::WAIT;
         let mut found = caller_session(&self.core, pid).await;
-        if let Err(CallerMiss::Contested(caller)) = &found {
+        if let Err(CallerMiss::Contested(contest)) = &found {
             if let Some(session) = self.token_caller(pid).await {
                 return Ok(session);
             }
-            found = caller::settled(&self.core.plugins.sessions, pid, *caller, give_up).await;
+            found = caller::settled(&self.core.plugins.sessions, contest, give_up).await;
         }
         match found {
             Ok(session) => Ok(session),

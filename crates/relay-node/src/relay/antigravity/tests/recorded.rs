@@ -139,6 +139,13 @@ fn a_siblings_command_blocks_only_while_it_can_have_started() {
 
 /// What is said of A's command, which started at 100.400, by a system whose
 /// processes `clock` times, while B's record of the same command is `times`.
+/// Contested between both chats.
+fn both() -> caller::Miss {
+    let mut chats = vec![SID_A.to_owned(), SID_B.to_owned()];
+    chats.sort();
+    caller::Miss::Contested(chats)
+}
+
 fn beside_the_same(clock: StartClock, times: (u64, Option<u64>)) -> Result<String, caller::Miss> {
     let home = tempfile::tempdir().unwrap();
     let rows = [prompt(94), response(1, 95, &[COMMAND])];
@@ -152,24 +159,32 @@ fn beside_the_same(clock: StartClock, times: (u64, Option<u64>)) -> Result<Strin
     );
     let host = table.process(101).unwrap();
     let child = table.process(102);
-    caller::name_on(proof::Platform::MacOs, &config, &table, 501, host, child)
+    caller::name_on(
+        proof::Platform::MacOs,
+        &config,
+        &table,
+        501,
+        host,
+        child,
+        &[],
+    )
 }
 
 #[test]
 fn chats_that_start_the_same_command_moments_apart_are_told_apart_on_macos() {
-    use caller::Miss::Contested;
     let a = || Ok(SID_A.to_owned());
+    let contested = || Err(both());
     for (running, background, on_macos) in [
         // The two starts measured in the refusal this is for were 224 ms apart.
         (100_604, None, a()),
         (100_501, None, a()),
         // Too close to tell, or B's was there first.
-        (100_490, None, Err(Contested)),
-        (100_400, None, Err(Contested)),
-        (100_200, None, Err(Contested)),
+        (100_490, None, contested()),
+        (100_400, None, contested()),
+        (100_200, None, contested()),
         // It had moved to the background before A's started.
         (95_000, Some(100_200), a()),
-        (95_000, Some(100_350), Err(Contested)),
+        (95_000, Some(100_350), contested()),
     ] {
         let times = (running, background);
         assert_eq!(
@@ -179,7 +194,7 @@ fn chats_that_start_the_same_command_moments_apart_are_told_apart_on_macos() {
         );
         assert_eq!(
             beside_the_same(StartClock::Windows, times),
-            Err(Contested),
+            contested(),
             "{times:?}"
         );
     }
@@ -194,9 +209,17 @@ fn a_contested_command_is_named_once_the_other_ends() {
     record(&config, SID_B, &[(2, step_ms(COMMAND, &[100_200], None))]);
     let name = || {
         let (host, child) = (table.process(101).unwrap(), table.process(102));
-        caller::name_on(proof::Platform::MacOs, &config, &table, 501, host, child)
+        caller::name_on(
+            proof::Platform::MacOs,
+            &config,
+            &table,
+            501,
+            host,
+            child,
+            &[],
+        )
     };
-    assert_eq!(name(), Err(caller::Miss::Contested));
+    assert_eq!(name(), Err(both()));
     let ended = result(2, 101, "DONE", "Command exited with code 0.");
     write_rows(
         &config,
@@ -212,6 +235,43 @@ fn a_contested_command_is_named_once_the_other_ends() {
     // One that cannot be read is not something to wait for.
     std::fs::write(transcript_path(&config, SID_B), b"{\n").unwrap();
     assert_eq!(name(), Err(caller::Miss::Unproven));
+}
+
+/// The caller's own chat may be closed while its command runs. A look that
+/// follows a contested one still counts it, so it never names the other chat.
+#[test]
+fn a_chat_closed_since_a_contested_look_still_counts() {
+    let home = tempfile::tempdir().unwrap();
+    let rows = [prompt(94), response(1, 95, &[COMMAND])];
+    let (config, table) = beside(home.path(), &rows);
+    write_rows(&config, SID_A, &rows);
+    let look = |contested: &[String]| {
+        let (host, child) = (table.process(101).unwrap(), table.process(102));
+        let platform = proof::Platform::MacOs;
+        caller::name_on(platform, &config, &table, 501, host, child, contested)
+    };
+    let Err(caller::Miss::Contested(chats)) = look(&[]) else {
+        panic!("not contested");
+    };
+
+    // A's chat closes, last written well before its command started.
+    let path = transcript_path(&config, SID_A);
+    let written = chrono::DateTime::parse_from_rfc3339(&at(95)).unwrap();
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(written.into()).unwrap();
+    let mut runtime = table.process_record(101).unwrap();
+    let open = runtime.opened_files.as_mut().unwrap();
+    open.retain(|file| !file.path.ends_with(format!("{SID_A}.db")));
+    table.insert(101, runtime);
+    assert_eq!(look(&[]).as_deref(), Ok(SID_B), "a first look misses it");
+    assert_eq!(look(&chats), Err(both()));
+
+    // Its own transcript can still rule it out, and only if it can be read.
+    let ended = result(2, 96, "DONE", "Command exited with code 0.");
+    write_rows(&config, SID_A, &[rows[0].clone(), rows[1].clone(), ended]);
+    assert_eq!(look(&chats).as_deref(), Ok(SID_B));
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(look(&chats), Err(caller::Miss::Unproven));
 }
 
 #[test]
@@ -532,7 +592,15 @@ fn said_of_windows_program(
     table.insert(102, shell);
     let host = table.process(table.process(102).unwrap().parent).unwrap();
     let child = table.process(102);
-    caller::name_on(proof::Platform::Windows, config, table, 501, host, child)
+    caller::name_on(
+        proof::Platform::Windows,
+        config,
+        table,
+        501,
+        host,
+        child,
+        &[],
+    )
 }
 
 /// On Windows the only chat held is named without its start being checked, so
@@ -631,7 +699,15 @@ fn a_contested_command_is_not_looked_up_again_under_the_cli() {
     };
     let name = || {
         let (host, child) = (table.process(agy).unwrap(), table.process(102));
-        caller::name_on(proof::Platform::MacOs, &config, &table, 501, host, child)
+        caller::name_on(
+            proof::Platform::MacOs,
+            &config,
+            &table,
+            501,
+            host,
+            child,
+            &[],
+        )
     };
     write(SID_A, COMMAND);
     write(SID_B, COMMAND);

@@ -30,10 +30,11 @@ use crate::relay::opencode_existing;
 use crate::relay::outbound::{self, RelaySend, ServingPath};
 use crate::relay::process::{
     claude_start_matches, codex_locked_threads, codex_process_vouches_for_thread, resume_argument,
-    ProcessSnapshot, ProcessTable, SystemProcesses, MAX_ANCESTRY,
+    ProcessInfo, ProcessSnapshot, ProcessTable, SystemProcesses, MAX_ANCESTRY,
 };
 use crate::relay::sessions::{
-    CallerMiss, DiscoveredSession, SessionDirectory, SessionPartition, UnreadableSessionFile,
+    CallerMiss, Contest, DiscoveredSession, SessionDirectory, SessionPartition,
+    UnreadableSessionFile,
 };
 use crate::relay::store::{is_uuid, SessionKind, Target};
 use crate::relay::workspace;
@@ -619,6 +620,33 @@ impl LocalSessions {
         }
     }
 
+    /// The Antigravity chat that started `child`, which `caller` is or runs
+    /// under, in the runtime `host`. `contested` as in
+    /// `antigravity::caller::name`.
+    fn antigravity_caller(
+        &self,
+        caller: Option<ProcessInfo>,
+        host: ProcessInfo,
+        child: Option<ProcessInfo>,
+        contested: &[String],
+    ) -> Result<Target, CallerMiss> {
+        use crate::relay::antigravity::caller::{name, Miss};
+        let (config, uid) = (&self.config.antigravity, self.config.uid);
+        name(config, &*self.table, uid, host, child, contested)
+            .map(|id| Target::new(SessionKind::Antigravity, id))
+            .map_err(|miss| match (miss, caller, child) {
+                (Miss::Contested(sessions), Some(caller), Some(child)) => {
+                    CallerMiss::Contested(Box::new(Contest {
+                        caller,
+                        host,
+                        child,
+                        sessions,
+                    }))
+                }
+                _ => CallerMiss::Unattributed,
+            })
+    }
+
     /// The walk up the caller's ancestry that `caller_target` ends with when
     /// no session tag decides: the nearest agent process of this user's
     /// names the session, or the caller is `CallerMiss::Unattributed`.
@@ -703,13 +731,7 @@ impl LocalSessions {
             }
             if own && crate::relay::antigravity::proof::is_antigravity_process(table, current, uid)
             {
-                use crate::relay::antigravity::caller::{self, Miss};
-                return caller::name(&self.config.antigravity, table, uid, process, below)
-                    .map(|id| Target::new(SessionKind::Antigravity, id))
-                    .map_err(|miss| match (miss, table.process(pid)) {
-                        (Miss::Contested, Some(caller)) => CallerMiss::Contested(caller),
-                        _ => CallerMiss::Unattributed,
-                    });
+                return self.antigravity_caller(table.process(pid), process, below, &[]);
             }
             if let Some(caller) = lock_held::caller(&self.config, table, pid, current, process) {
                 return caller;

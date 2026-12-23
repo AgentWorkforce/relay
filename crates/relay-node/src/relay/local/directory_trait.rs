@@ -1,6 +1,5 @@
 //! Session discovery and kernel-authenticated caller operations.
 use super::*;
-use crate::relay::process::ProcessInfo;
 mod mobile_claude_roots;
 mod session_activity;
 
@@ -456,8 +455,16 @@ impl SessionDirectory for LocalSessions {
         Ok(self.caller_row(target))
     }
 
-    fn is_still(&self, pid: i32, caller: &ProcessInfo) -> bool {
-        self.table.process(pid).as_ref() == Some(caller)
+    fn caller_again(&self, contest: &Contest) -> Result<DiscoveredSession, CallerMiss> {
+        let (caller, child) = (contest.caller, Some(contest.child));
+        let found = self
+            .antigravity_caller(Some(caller), contest.host, child, &contest.sessions)
+            .map(|target| self.caller_row(target));
+        // Still the same caller once its row is read.
+        match self.table.process(caller.pid) == Some(caller) {
+            true => found,
+            false => Err(CallerMiss::Unattributed),
+        }
     }
 
     fn caller_among_held(&self, pid: i32, claimed: &Target) -> Option<DiscoveredSession> {
