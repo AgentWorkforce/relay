@@ -6864,6 +6864,8 @@ async fn a_gate_registration_publishes_the_owner_it_was_enrolled_for() {
     let h = gate_harness(true).await;
     let mut client = h.client().await;
     client.ok("status.get", json!({})).await;
+    h.fake
+        .set_api_error("PATCH /v1/agent", Some((500, "internal_error")));
     let release = h.fake.hold("POST /v1/register");
     let registering = tokio::spawn(async move {
         client
@@ -6884,8 +6886,26 @@ async fn a_gate_registration_publishes_the_owner_it_was_enrolled_for() {
 
     let agent = h.fake.agent("codex-api").unwrap();
     assert_eq!(h.store()["agentOwners"][&agent.id]["user_id"], "user-1");
-    let patches = h.fake.calls("PATCH", "/v1/agent");
-    assert_eq!(patches[0].body["metadata"]["cloud_user_id"], "user-1");
+    // The first publication failed: its retry and a later presence update
+    // name the same owner, not the person signed in by then.
+    let pending = || {
+        h.store()["pendingNameMarkers"]
+            .as_array()
+            .is_some_and(|names| !names.is_empty())
+    };
+    assert!(pending());
+    h.fake.set_api_error("PATCH /v1/agent", None);
+    eventually("metadata published again", || !pending()).await;
+    let published = h.fake.calls("PATCH", "/v1/agent").len();
+    h.sessions.0.lock().unwrap()[0].live = false;
+    h.core.poll_once().await;
+    eventually("presence published", || {
+        h.fake.calls("PATCH", "/v1/agent").len() > published
+    })
+    .await;
+    for patch in h.fake.calls("PATCH", "/v1/agent") {
+        assert_eq!(patch.body["metadata"]["cloud_user_id"], "user-1");
+    }
     h.stop().await;
 }
 

@@ -374,6 +374,13 @@ impl Core {
         self.plugins.cloud.agent_owner()
     }
 
+    /// Whom `registration` was made for, whoever is signed in now. `None`
+    /// when it was not recorded, which leaves published owner fields alone.
+    pub(super) fn registered_owner(&self, registration: &Registration) -> Option<AgentOwner> {
+        self.store
+            .read(|store| store.agent_owners.get(&registration.agent_id).cloned())
+    }
+
     /// Account changes never transfer ownership of an existing agent.
     pub async fn credit_agents(&self) {
         self.agents_changed();
@@ -1248,7 +1255,7 @@ impl Core {
                 if registration.gate.is_some() {
                     self.forget_gate_renewal(&registration.name);
                     // relaygate's register takes no metadata: it follows.
-                    self.publish_gate_registration(&registration, owner.as_ref(), description)
+                    self.publish_gate_registration(&registration, description)
                         .await;
                 }
                 Ok(registration)

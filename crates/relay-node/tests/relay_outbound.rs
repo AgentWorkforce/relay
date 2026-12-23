@@ -279,6 +279,53 @@ async fn socket_owner_questions_use_the_calling_registration_and_private_cloud_i
     h.stop().await;
 }
 
+/// An owner saved before their Cloud workspace was attached names no
+/// workspace. The same person may still ask; nobody else may.
+#[tokio::test]
+async fn an_owner_saved_without_a_workspace_can_still_ask_owner_questions() {
+    let cloud = Arc::new(support::bridge::FakeCloud::new("test-owner"));
+    let h = Harness::start_inner(true, false, true, false, Some(cloud.clone())).await;
+    h.register(IN_CODEX, json!({"name":"test-codex","mcp":"none"}))
+        .await;
+    let agent = h.fake.agent("test-codex").unwrap();
+    let cloud_path = "/workspaces/50587328-441d-4acb-b8f3-dbe1b3c5de99/messaging/owner-questions";
+    cloud.answer(
+        "POST",
+        cloud_path,
+        Ok(json!({"request_id": "huq_native01", "status": "pending", "severity": "normal"})),
+    );
+    let ask = "/owner/questions?severity=normal&idempotency_key=scope";
+    let saved = |user: &str, workspace: Option<&str>| {
+        h.core
+            .store
+            .update(|store| {
+                let owner = store.agent_owners.get_mut(&agent.id).unwrap();
+                owner.user_id = user.into();
+                owner.workspace_id = workspace.map(str::to_owned);
+            })
+            .unwrap();
+    };
+
+    saved("test-owner", None);
+    let result = h
+        .call_text(IN_CODEX, "POST", ask, "Which scope?")
+        .await
+        .unwrap();
+    assert_eq!(result["request_id"], "huq_native01");
+
+    for (user, workspace) in [
+        ("other-owner", None),
+        ("test-owner", Some("other-workspace")),
+    ] {
+        saved(user, workspace);
+        assert_eq!(
+            code(h.call_text(IN_CODEX, "POST", ask, "Which scope?").await),
+            (403, "owner_inbox_unavailable".into())
+        );
+    }
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn workspace_owner_questions_forward_only_the_retry_after_cloud_sent() {
     use agent_relay_node::relay::cloud_http::Answer;

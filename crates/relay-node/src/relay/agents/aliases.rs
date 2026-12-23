@@ -286,9 +286,7 @@ impl Core {
         let workspace = self.relaycast_scope(base, key);
         // An alias sends for this registration. A later sign-in does not
         // establish ownership of the session or any new name it uses.
-        let owner = self
-            .store
-            .read(|store| store.agent_owners.get(&registration.agent_id).cloned());
+        let owner = self.registered_owner(registration);
         let mut metadata = self.metadata(
             &registration.target,
             &registration.title,
@@ -406,14 +404,7 @@ impl Core {
             // A gate agent patches itself with its own token; `key` is
             // unused (it has none).
             let published = self
-                .publish_at_gate(
-                    &registration,
-                    name,
-                    self.agent_owner().as_ref(),
-                    None,
-                    Some(metadata),
-                    status,
-                )
+                .publish_at_gate(&registration, name, None, Some(metadata), status)
                 .await;
             (published, false)
         } else {
