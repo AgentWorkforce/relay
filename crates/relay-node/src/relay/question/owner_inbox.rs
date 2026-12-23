@@ -338,14 +338,15 @@ pub fn status(question: &Question, answer: &Value) -> Status {
 
 /// The words an owner typed beside the choices `labels` in `view`: its
 /// `other` field, or, from a server that does not send `other`, whatever
-/// its `answer` (the labels and the typed words joined with `", "`) carries
-/// after the labels.
+/// its `answer` (the labels as filed, so cut to `MAX_LABEL`, and the typed
+/// words, joined with `", "`) carries after the labels.
 fn typed_beside(view: &Value, labels: &[String]) -> Option<String> {
     let other = match view["other"].as_str() {
         Some(other) => other.trim().to_string(),
         None => {
             let answer = view["answer"].as_str().unwrap_or_default().trim();
-            let prefix = format!("{}, ", labels.join(", "));
+            let filed: Vec<String> = labels.iter().map(|label| cut(label, MAX_LABEL)).collect();
+            let prefix = format!("{}, ", filed.join(", "));
             answer.strip_prefix(&prefix)?.trim().to_string()
         }
     };
@@ -726,6 +727,18 @@ mod tests {
         let older = json!({"status": "answered", "choice_ids": ["o1", "o3"],
             "answer": "Deploy, Notify, only after a backup"});
         assert_eq!(status(&mixed, &older), expected);
+        // A long label is filed cut, and the answer names it as filed.
+        let long = "L".repeat(MAX_LABEL + 50);
+        let lengthy = question(&[long.as_str(), "Notify"], true, true);
+        let filed = format!("{}, Notify, only after a backup", cut(&long, MAX_LABEL));
+        let cut_view = json!({"status": "answered", "choice_ids": ["o1", "o2"], "answer": filed});
+        assert_eq!(
+            status(&lengthy, &cut_view),
+            Status::Answered(Answer {
+                values: vec![long.clone(), "Notify".into(), "only after a backup".into()],
+                shown: format!("1. {long}, 2. Notify, only after a backup"),
+            })
+        );
         // Choices alone stay the choices.
         let plain = json!({"status": "answered", "choice_ids": ["o1", "o3"],
             "answer": "Deploy, Notify", "other": null});
