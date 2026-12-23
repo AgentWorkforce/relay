@@ -16,7 +16,7 @@
 //! two options read as yes and no (approve/deny, allow/deny), whose ids are
 //! `yes` and `no` so the apps can show them as a swipe.
 
-use super::text::{Answer, Choice, Question};
+use super::text::{self, Answer, Choice, Question};
 use crate::relay::store::SessionKind;
 use serde_json::{json, Map, Value};
 
@@ -336,16 +336,31 @@ pub fn status(question: &Question, answer: &Value) -> Status {
     }
 }
 
-/// The words an owner typed beside the choices `labels` in `view`: its
-/// `other` field, or, from a server that does not send `other`, whatever
-/// its `answer` (the labels as filed, so cut to `MAX_LABEL`, and the typed
-/// words, joined with `", "`) carries after the labels.
-fn typed_beside(view: &Value, labels: &[String]) -> Option<String> {
+/// The words an owner typed beside the choices `ids` (labelled `labels`)
+/// in `view`: its `other` field, or, from a server that does not send
+/// `other`, whatever its `answer` (the labels as the server holds them and
+/// the typed words, joined with `", "`) carries after the labels. The
+/// server's labels come from the view's own `choices` where it returns
+/// them (they may be normalized beyond what was sent), and otherwise are
+/// the labels as filed, cut to `MAX_LABEL`.
+fn typed_beside(view: &Value, ids: &[String], labels: &[String]) -> Option<String> {
     let other = match view["other"].as_str() {
         Some(other) => other.trim().to_string(),
         None => {
             let answer = view["answer"].as_str().unwrap_or_default().trim();
-            let filed: Vec<String> = labels.iter().map(|label| cut(label, MAX_LABEL)).collect();
+            let held = |id: &String| {
+                view["choices"]
+                    .as_array()?
+                    .iter()
+                    .find(|choice| choice["id"].as_str() == Some(id.as_str()))?["label"]
+                    .as_str()
+                    .map(str::to_string)
+            };
+            let filed: Vec<String> = ids
+                .iter()
+                .zip(labels)
+                .map(|(id, label)| held(id).unwrap_or_else(|| cut(label, MAX_LABEL)))
+                .collect();
             let prefix = format!("{}, ", filed.join(", "));
             answer.strip_prefix(&prefix)?.trim().to_string()
         }
@@ -394,9 +409,27 @@ fn answered(question: &Question, view: &Value) -> Option<Answer> {
         // are part of the answer: a condition such as "only after a backup"
         // must reach the session, not be dropped for the labels.
         if question.free && question.multi {
-            if let Some(other) = typed_beside(view, &values) {
+            let held: Vec<String> = chosen
+                .iter()
+                .map(|&index| choice_id(question, index))
+                .collect();
+            if let Some(other) = typed_beside(view, &held, &values) {
                 let other = cut(&other, MAX_QUESTION);
-                shown = format!("{shown}, {other}");
+                // The session's line is cut at `MAX_ANSWER`: where the
+                // labels and the words together would pass it, the choices
+                // go by number alone, so the words (a condition often comes
+                // last) are never what is cut.
+                let full = format!("{shown}, {other}");
+                shown = if full.chars().count() <= text::MAX_ANSWER {
+                    full
+                } else {
+                    let numbers = chosen
+                        .iter()
+                        .map(|index| (index + 1).to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{numbers}, {other}")
+                };
                 values.push(other);
             }
         }
@@ -758,6 +791,41 @@ mod tests {
                 shown: "1. Deploy, 3. Notify".into(),
             })
         );
+    }
+
+    #[test]
+    fn a_long_condition_survives_the_session_line() {
+        let a = "A".repeat(100);
+        let b = "B".repeat(100);
+        let mixed = question(&[a.as_str(), b.as_str(), "c"], true, true);
+        let other = format!("{} only after a backup", "x".repeat(MAX_QUESTION - 20));
+        let other = cut(&other, MAX_QUESTION);
+        assert!(other.ends_with("only after a backup"));
+        let view = json!({"status": "answered", "choice_ids": ["o1", "o2"], "other": other});
+        let Status::Answered(answer) = status(&mixed, &view) else {
+            panic!("answered");
+        };
+        assert_eq!(answer.values, vec![a.clone(), b.clone(), other.clone()]);
+        assert_eq!(answer.shown, format!("1, 2, {other}"));
+        let line = text::answer_line("q0123abcd", std::slice::from_ref(&mixed), &[answer]);
+        assert!(
+            line.ends_with("only after a backup"),
+            "{}",
+            &line[line.len() - 40..]
+        );
+    }
+
+    #[test]
+    fn the_fallback_reads_the_labels_the_server_holds() {
+        // The server trims a leading U+FEFF that Rust's trim keeps.
+        let mixed = question(&["\u{feff}Deploy", "Notify"], true, true);
+        let view = json!({"status": "answered", "choice_ids": ["o1"],
+            "choices": [{"id": "o1", "label": "Deploy"}, {"id": "o2", "label": "Notify"}],
+            "answer": "Deploy, only after a backup"});
+        let Status::Answered(answer) = status(&mixed, &view) else {
+            panic!("answered");
+        };
+        assert_eq!(answer.values.last().unwrap(), "only after a backup");
     }
 
     #[test]
