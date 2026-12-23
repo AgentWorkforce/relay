@@ -682,6 +682,10 @@ impl LocalSessions {
             // past; only a session of this user's can be the caller's.
             let process = table.process(current).ok_or_else(|| outside(under_codex))?;
             let caller = *caller.get_or_insert(process);
+            #[cfg(test)]
+            if current == pid {
+                table.after_first_caller_read();
+            }
             let own = process.uid == uid;
             if let Some(found) = own
                 .then(|| self.claude_caller(claude, process, below.as_ref()))

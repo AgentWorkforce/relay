@@ -370,6 +370,56 @@ fn a_contested_caller_is_looked_up_again_by_what_the_first_look_proved() {
     );
 }
 
+/// A pid reused after the first ancestry read, while the look scans chats, cannot
+/// become the identity saved for the contested socket peer.
+#[cfg(not(windows))]
+#[test]
+fn a_contested_first_look_keeps_the_caller_seen_before_scanning() {
+    use crate::relay::local::{LocalConfig, LocalSessions};
+    use crate::relay::sessions::{CallerMiss, SessionDirectory};
+    let home = tempfile::tempdir().unwrap();
+    let rows = [prompt(94), response(1, 95, &[COMMAND])];
+    let (config, table) = beside(home.path(), &rows);
+    write_rows(&config, SID_A, &rows);
+    let mut caller = table.process_record(102).unwrap();
+    caller.parent = 102;
+    caller.start += 1;
+    table.insert(103, caller.clone());
+    let table = std::sync::Arc::new(table);
+    let mut local = LocalConfig::from_env(&|_| None, home.path());
+    local.uid = 501;
+    let sessions = LocalSessions::new(local, table.clone());
+
+    let Err(CallerMiss::Contested(unchanged)) = sessions.caller(103) else {
+        panic!("unchanged caller was not contested");
+    };
+    let ended = result(2, 96, "DONE", "Command exited with code 0.");
+    write_rows(
+        &config,
+        SID_A,
+        &[rows[0].clone(), rows[1].clone(), ended.clone()],
+    );
+    assert_eq!(sessions.caller_again(&unchanged).unwrap().target.id, SID_B);
+
+    write_rows(&config, SID_A, &rows);
+    let original = table.process(103).unwrap();
+    caller.start += 1;
+    table
+        .replace_after_first_caller_read
+        .lock()
+        .unwrap()
+        .replace((103, caller));
+    let Err(CallerMiss::Contested(reused)) = sessions.caller(103) else {
+        panic!("reused caller was not contested");
+    };
+    assert_eq!(reused.caller, original);
+    write_rows(&config, SID_A, &[rows[0].clone(), rows[1].clone(), ended]);
+    assert_eq!(
+        sessions.caller_again(&reused),
+        Err(CallerMiss::Unattributed)
+    );
+}
+
 #[test]
 fn a_record_that_is_not_understood_rules_nothing_out() {
     let home = tempfile::tempdir().unwrap();
