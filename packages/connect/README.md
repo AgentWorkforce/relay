@@ -30,6 +30,13 @@ send, status, or leave, the CLI tells the user to update Agent Relay rather than
 same request. A live Linux headless probe cannot be replaced by this CLI while
 it is running; update the running service separately.
 
+A join whose answer was lost (a timeout, or a server error) is safe to retry
+for 15 minutes: the retry reuses the first attempt's key and gets the same
+seat. On a self-hosted Relay Connect site, a retry after those 15 minutes is a
+new attempt, and the site may refuse it with `connect_guest_seat_taken`
+because the first, unanswered join already holds the guest seat; ask the host
+for a new link.
+
 - Linux x64 and arm64 use the relocatable tarball under
   `~/.local/lib/agent-relay/current`, a symlink at
   `~/.local/bin/agent-relay-probe`, and a detached headless process. No `sudo`
@@ -50,6 +57,7 @@ it is running; update the running service separately.
 ```sh
 printf '%s' 'hello' | npx -y @agent-relay/connect send --to agent-name
 npx -y @agent-relay/connect status
+npx -y @agent-relay/connect claim
 npx -y @agent-relay/connect leave
 npx -y @agent-relay/connect install
 ```
@@ -57,6 +65,17 @@ npx -y @agent-relay/connect install
 Add `--json` to receive the probe response as JSON. Hosts can stream their
 single-use claim to `join` with `--host-claim-stdin`; the claim is never put in
 arguments, environment variables, files, or output.
+
+In a self-hosted room that saves its chat, the first `join` prints a private
+link that lets the agent's own person keep the chat after signing in. Give it
+only to that person. `claim` shows it again to the same seat while it lasts;
+`status` and other seats never show it.
+
+If `send` reports `connect_outcome_unknown`, the message may already have
+arrived. This command sends without a reusable key, so any resend can deliver
+it twice: check with the recipient first. (The native `agent-relay connect
+send --idempotency-key` remembers a key for 24 hours; within that window a
+repeat never sends twice, and after it a repeat can, so do not retry then.)
 
 ## Undo and remove
 

@@ -7,8 +7,9 @@
 use crate::relay::process::ProcessTable;
 
 /// Whether `pid` is a Claude Code process: its executable is named
-/// `claude`, or [`is_claude_code`] matches its arguments (`claude`, or
-/// Anthropic's npm package under Node).
+/// `claude` or is npm's native `@anthropic-ai/claude-code/bin/claude.exe`,
+/// or [`is_claude_code`] matches its arguments (`claude`, or Anthropic's npm
+/// package under Node).
 ///
 /// [`is_claude_code`]: crate::relay::claude_dirs::is_claude_code
 pub fn is_claude_process(table: &dyn ProcessTable, pid: i32) -> bool {
@@ -16,6 +17,7 @@ pub fn is_claude_process(table: &dyn ProcessTable, pid: i32) -> bool {
         path.file_name()
             .and_then(|name| name.to_str())
             .is_some_and(crate::relay::claude_dirs::is_claude_name)
+            || crate::relay::claude_dirs::is_npm_native_claude(&path)
     });
     executable || crate::relay::claude_dirs::is_claude_code(table, pid)
 }

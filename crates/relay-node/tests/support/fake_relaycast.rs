@@ -11,7 +11,7 @@
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -185,6 +185,8 @@ pub struct FakeFile {
 struct World {
     agents: BTreeMap<String, Agent>,
     next: u32,
+    native_settlement: bool,
+    native_receipts: BTreeMap<(String, String, String), Value>,
     /// Queue items by agent name.
     deliveries: BTreeMap<String, Vec<QueuedDelivery>>,
     /// Channel name → (id, member names).
@@ -210,6 +212,9 @@ struct World {
     gate: Gate,
     /// `GET /v1/workspace/leaders`'s data, once set; 404 before.
     leaders: Option<Value>,
+    /// `GET /v1/actions/spawn/invocations/<id>`'s data, by invocation id;
+    /// 404 for any other.
+    invocations: HashMap<String, Value>,
 }
 
 /// What the fake relaygate keeps: each enrolled name's recovery proof and
@@ -251,6 +256,9 @@ struct Shared {
     api_errors: BTreeMap<String, (u16, String)>,
     /// The `Retry-After` every error from `api_errors` carries, if any.
     api_retry_after: Option<String>,
+    /// Test-only Cloud answer for the post-send Skip voice attestation route.
+    voice_attestation: Option<Value>,
+    drop_responses: std::collections::BTreeSet<String>,
 }
 
 enum SocketCommand {
@@ -272,6 +280,14 @@ impl Drop for FakeRelaycast {
 }
 
 impl FakeRelaycast {
+    pub fn drop_responses(&self, request: &str, drop: bool) {
+        let mut shared = self.shared.lock().unwrap();
+        if drop {
+            shared.drop_responses.insert(request.into());
+        } else {
+            shared.drop_responses.remove(request);
+        }
+    }
     pub async fn start(behaviour: Behaviour) -> FakeRelaycast {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -329,6 +345,10 @@ impl FakeRelaycast {
 
     pub fn requests(&self) -> Vec<Recorded> {
         self.shared.lock().unwrap().requests.clone()
+    }
+
+    pub fn set_voice_attestation(&self, response: Value) {
+        self.shared.lock().unwrap().voice_attestation = Some(response);
     }
 
     /// Requests to `method path`.
@@ -465,6 +485,15 @@ impl FakeRelaycast {
         self.queue(recipient, "dm", None, sender, text)
     }
 
+    /// [`FakeRelaycast::send_dm`] carrying its 1:1 conversation's channel
+    /// (`dmch_<key>` for conversation `dm_<key>`), as Relaycast's queue does:
+    /// what a reply beneath it is checked against (relay#2331).
+    pub fn send_private_dm(&self, sender: &str, recipient: &str, text: &str) -> (String, String) {
+        let conversation = conversation_id(sender, recipient);
+        let channel = format!("dmch_{}", &conversation["dm_".len()..]);
+        self.queue(recipient, "dm", Some(&channel), sender, text)
+    }
+
     /// Queues DMs from `sender` to `recipient` together, so no fetch sees
     /// only some of them; returns each `(delivery id, message id)` in order.
     pub fn send_dms(&self, sender: &str, recipient: &str, texts: &[&str]) -> Vec<(String, String)> {
@@ -584,6 +613,10 @@ impl FakeRelaycast {
         (id, message.id)
     }
 
+    pub fn set_native_settlement(&self, enabled: bool) {
+        self.shared.lock().unwrap().world.native_settlement = enabled;
+    }
+
     pub fn delivery_state(&self, id: &str) -> Option<QueuedDelivery> {
         let shared = self.shared.lock().unwrap();
         shared
@@ -634,6 +667,19 @@ impl FakeRelaycast {
             .expect("delivery exists");
         delivery.item["channel_id"] = Value::Null;
         delivery.item["message"]["channel_id"] = Value::Null;
+    }
+
+    /// Keep the raw queue row but make it undecodable as a delivery.
+    pub fn clear_delivery_message_id(&self, id: &str) {
+        let mut shared = self.shared.lock().unwrap();
+        let delivery = shared
+            .world
+            .deliveries
+            .values_mut()
+            .flatten()
+            .find(|delivery| delivery.item["id"] == id)
+            .expect("delivery exists");
+        delivery.item["message_id"] = Value::Null;
     }
 
     /// Removes Relaycast's authenticated sender attribution from a queued
@@ -744,6 +790,16 @@ impl FakeRelaycast {
         self.shared.lock().unwrap().world.agents.remove(name);
     }
 
+    /// What `GET /v1/actions/spawn/invocations/<id>` answers as its data,
+    /// with the workspace key; `None` answers 404.
+    pub fn set_invocation(&self, id: &str, data: Option<Value>) {
+        let invocations = &mut self.shared.lock().unwrap().world.invocations;
+        match data {
+            Some(data) => invocations.insert(id.to_string(), data),
+            None => invocations.remove(id),
+        };
+    }
+
     /// What `GET /v1/workspace/leaders` answers as its data, with the
     /// workspace key; `None` answers 404, as an engine without leaders.
     pub fn set_leaders(&self, data: Option<Value>) {
@@ -783,6 +839,13 @@ impl FakeRelaycast {
     /// answer was lost on the way back.
     pub fn lose_gate_register_replies(&self, lose: bool) {
         self.shared.lock().unwrap().world.gate.lose_register_replies = lose;
+    }
+
+    /// Invalidates the old fixture token without changing the agent's identity.
+    pub fn expire_agent_token(&self, name: &str) {
+        let mut shared = self.shared.lock().unwrap();
+        let agent = shared.world.agents.get_mut(name).unwrap();
+        agent.token.push_str("-rotated");
     }
 
     /// Expires `name`'s current `rg_` token now, as if its lifetime ran out.
@@ -1224,7 +1287,7 @@ async fn http(
     if let Some(mut hold) = hold {
         let _ = hold.wait_for(|released| *released).await;
     }
-    let (status, payload, retry_after) = {
+    let (status, payload, retry_after, drop_response) = {
         let mut shared = shared.lock().unwrap();
         let retry_after = shared
             .api_errors
@@ -1245,8 +1308,16 @@ async fn http(
             body: body.clone(),
         });
         let (status, payload) = route(&mut shared, &method, &path, &query, &bearer, &body);
-        (status, payload, retry_after)
+        (
+            status,
+            payload,
+            retry_after,
+            shared.drop_responses.contains(&request),
+        )
     };
+    if drop_response {
+        return;
+    }
     let retry_after = retry_after
         .map(|value| format!("Retry-After: {value}\r\n"))
         .unwrap_or_default();
@@ -1325,7 +1396,33 @@ fn route(
         return error(401, "relaygate_unauthenticated");
     }
     let caller = world.agents.values().find(|a| a.token == bearer).cloned();
+    if method == "POST"
+        && segments.as_slice()
+            == [
+                "cloud",
+                "api",
+                "v1",
+                "workspaces",
+                "workspace",
+                "messaging",
+                "voice-attestation",
+            ]
+    {
+        return match (caller, shared.voice_attestation.as_ref()) {
+            (Some(_), Some(response)) => (200, response.clone()),
+            _ => error(403, "voice_not_authorized"),
+        };
+    }
     match (method, segments.as_slice()) {
+        ("GET", ["v1", "actions", "spawn", "invocations", _]) if !workspace_key => {
+            error(401, "unauthorized")
+        }
+        ("GET", ["v1", "actions", "spawn", "invocations", id]) => {
+            match shared.world.invocations.get(*id) {
+                Some(data) => ok(data.clone()),
+                None => error(404, "not_found"),
+            }
+        }
         ("GET", ["v1", "workspace", "leaders"]) if !workspace_key => error(401, "unauthorized"),
         ("GET", ["v1", "workspace", "leaders"]) => match &shared.world.leaders {
             Some(data) => ok(data.clone()),
@@ -1442,6 +1539,16 @@ fn route(
                 "status": "online", "persona": null, "metadata": agent.metadata}),
             )
         }
+        ("POST", ["v1", "agents", "release-exact"]) if workspace_key => {
+            let name = body["name"].as_str().unwrap_or_default();
+            let expected = body["expected_agent_id"].as_str().unwrap_or_default();
+            if world.agents.get(name).is_some_and(|agent| agent.id != expected) {
+                return error(409, "agent_identity_mismatch");
+            }
+            world.agents.remove(name);
+            ok(json!({ "invocation_id": format!("release-{expected}"), "action_name": "release",
+                "status": "completed", "input": body, "created_at": CREATED_AT }))
+        }
         ("DELETE", ["v1", "agents", name]) if workspace_key => {
             if world.undeletable.iter().any(|n| n == name) {
                 return error(503, "unavailable");
@@ -1503,6 +1610,51 @@ fn route(
                 .map(|d| d.item.clone())
                 .collect();
             ok(json!(items))
+        }
+        ("GET", ["v1", "deliveries", "capabilities"]) if world.native_settlement && caller.is_some() => {
+            ok(json!({"capabilities": ["delivery.settle_without_read.v1"]}))
+        }
+        ("POST", ["v1", "deliveries", id, action @ ("settle" | "consume")]) if world.native_settlement => {
+            let Some(recipient) = caller else {
+                return error(401, "unauthorized");
+            };
+            let kind = if *action == "settle" { "native_accepted" } else { "explicit_consume" };
+            if body["kind"] != kind { return error(400, "invalid_evidence"); }
+            let Some(delivery) = world
+                .deliveries
+                .get_mut(&recipient.name)
+                .into_iter()
+                .flatten()
+                .find(|delivery| delivery.item["id"] == *id)
+            else {
+                return error(404, "delivery_not_found");
+            };
+            if delivery.item["message_id"] != body["message_id"] {
+                return error(404, "delivery_not_found");
+            }
+            let key = (recipient.id.clone(), id.to_string(), kind.to_string());
+            if let Some(existing) = world.native_receipts.get(&key) {
+                let mut saved_payload = existing.clone();
+                for key in ["delivery_id", "recipient_agent_id", "recorded_at"] {
+                    saved_payload.as_object_mut().unwrap().remove(key);
+                }
+                let same = saved_payload == *body;
+                return if same { ok(existing.clone()) } else { error(409, "evidence_conflict") };
+            }
+            if *action == "consume" {
+                let original = world.native_receipts.get(&(recipient.id.clone(), id.to_string(), "native_accepted".into()));
+                let Some(original) = original else { return error(409, "settlement_required"); };
+                if ["adapter", "session_id", "turn_id"].iter().any(|key| original[*key] != body[*key]) {
+                    return error(409, "evidence_conflict");
+                }
+            }
+            delivery.state = "settled".into();
+            let mut record = body.clone();
+            record["delivery_id"] = json!(id);
+            record["recipient_agent_id"] = json!(recipient.id);
+            record["recorded_at"] = json!(CREATED_AT);
+            world.native_receipts.insert(key, record.clone());
+            ok(record)
         }
         // Served as relaygate serves it; recorded, never acted on.
         ("POST", ["v1", "deliveries", _, "defer"]) if caller.is_some() => {
@@ -1874,6 +2026,27 @@ fn route(
                     "status": file.status, "download_url": blob_url(&shared.base_url, &file.id)})),
                 None => error(404, "file_not_found"),
             }
+        }
+        ("GET", ["v1", "messages", id, "deliveries"]) => {
+            let Some(sender) = caller else {
+                return error(401, "unauthorized");
+            };
+            let Some(message) = world
+                .messages
+                .iter()
+                .find(|m| m.id == *id && m.sender == sender.name)
+            else {
+                return error(404, "message_not_found");
+            };
+            let deliveries: Vec<_> = world
+                .deliveries
+                .get(&message.recipient)
+                .into_iter()
+                .flatten()
+                .filter(|d| d.item["message_id"].as_str() == Some(*id))
+                .map(|d| json!({"id": d.item["id"], "state": d.state}))
+                .collect();
+            ok(json!({"message_id": id, "deliveries": deliveries}))
         }
         ("GET", ["v1", "messages", id]) => match world.messages.iter().find(|m| m.id == *id) {
             Some(message) => ok(message_json(world, message, true)),

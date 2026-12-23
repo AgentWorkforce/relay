@@ -224,6 +224,7 @@ impl Core {
     ) -> Result<AgentAlias, RpcError> {
         let (issued, enrolment) = self.enrol_at_gate(&registration.base_url, alias).await?;
         Ok(AgentAlias {
+            owner_input_generation: None,
             name: alias.to_owned(),
             agent_id: issued.agent_id,
             token: issued.token,

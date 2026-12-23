@@ -8,8 +8,10 @@ import {
   memoryRefusal,
   MemoryPolicyError,
   parseBytes,
+  parseHarnessUsage,
   parseMemoryPolicy,
   rankCandidates,
+  type HarnessUsage,
   type PlacementCandidate,
 } from './index.js';
 import { GOLDEN_FIXTURES, type GoldenFixture } from './fixtures.js';
@@ -173,6 +175,174 @@ describe('rankCandidates', () => {
       ['codex-only', false],
       ['claude-low', false],
     ]);
+  });
+});
+
+describe('harness usage', () => {
+  const roomy: PlacementCandidate = {
+    ...base,
+    memory: { ...base.memory!, availableBytes: 40 * GIB, totalBytes: 64 * GIB },
+  };
+  const reading = (used: number, extra: Partial<HarnessUsage> = {}): HarnessUsage => ({
+    used_percent: used,
+    windows: [{ window: 'weekly', used_percent: used, resets_at: '2026-11-20T00:00:00Z' }],
+    exhausted: used === 100,
+    limited_until: null,
+    observed_at: '2026-11-19T12:00:00Z',
+    ...extra,
+  });
+  const ids = (ranked: ReturnType<typeof rankCandidates>) =>
+    ranked.map((entry) => [entry.candidate.id, entry.admissible]);
+
+  for (const mode of ['off', 'rank'] as const) {
+    const policy = parseMemoryPolicy({ mode });
+
+    it(`${mode}: an exhausted subscription until later is not admissible and ranks last`, () => {
+      const exhausted = reading(100, { limited_until: '2026-11-19T13:00:00Z' });
+      const ranked = rankCandidates(
+        [
+          { ...roomy, id: 'used-up', usage: { claude: exhausted } },
+          { ...roomy, id: 'no-room', maxAgents: 1, activeAgents: 1 },
+          { ...roomy, id: 'fresh' },
+        ],
+        { harness: 'claude', policy, now }
+      );
+      expect(ids(ranked)).toEqual([
+        ['fresh', true],
+        ['no-room', false],
+        ['used-up', false],
+      ]);
+      expect(ranked.map((entry) => entry.limited)).toEqual([false, false, true]);
+      // No limited_until: limited until a reading says otherwise.
+      const open = rankCandidates([{ ...roomy, usage: { claude: reading(100) } }], {
+        harness: 'claude',
+        policy,
+        now,
+      });
+      expect(open[0]).toMatchObject({ admissible: false, limited: true });
+    });
+
+    it(`${mode}: a limit that has passed is admissible`, () => {
+      const passed = reading(100, { limited_until: '2026-11-19T12:00:05Z' });
+      const ranked = rankCandidates([{ ...roomy, usage: { claude: passed } }], {
+        harness: 'claude',
+        policy,
+        now,
+      });
+      expect(ranked[0]).toMatchObject({ admissible: true, limited: false });
+    });
+
+    it(`${mode}: lower use ranks first, unknown counts as 0%, other harnesses are ignored`, () => {
+      const ranked = rankCandidates(
+        [
+          { ...roomy, id: 'high', usage: { claude: reading(80) } },
+          { ...roomy, id: 'codex-out', usage: { codex: reading(100), claude: reading(30) } },
+          { ...roomy, id: 'unknown', usage: { codex: reading(100) } },
+          { ...roomy, id: 'low', usage: { claude: reading(10) } },
+        ],
+        { harness: 'claude', policy, now }
+      );
+      expect(ids(ranked)).toEqual([
+        ['unknown', true],
+        ['low', true],
+        ['codex-out', true],
+        ['high', true],
+      ]);
+    });
+  }
+
+  it('leaves the order alone without usage or a named harness', () => {
+    const policy = parseMemoryPolicy({ mode: 'rank' });
+    const candidates = [
+      { ...roomy, id: 'a', usage: { claude: reading(100) } },
+      { ...roomy, id: 'b' },
+    ];
+    expect(ids(rankCandidates(candidates, { harness: null, policy, now }))).toEqual([
+      ['a', true],
+      ['b', true],
+    ]);
+  });
+
+  it('parses what relay-node sends and drops what it never would', () => {
+    const sent = {
+      observed_at: '2026-11-30T09:00:00Z',
+      source: 'claude-oauth-usage',
+      plan: 'max',
+      account: 'acct_1',
+      used_percent: 100,
+      exhausted: true,
+      limited_until: '2026-11-30T20:00:00Z',
+      windows: [
+        { window: 'five_hour', used_percent: 12, resets_at: '2026-11-30T12:00:00Z' },
+        { window: 'weekly', used_percent: 100, resets_at: '2026-11-30T20:00:00Z', window_minutes: 10080 },
+      ],
+    };
+    const ok = {
+      used_percent: 12,
+      exhausted: false,
+      limited_until: null,
+      observed_at: sent.observed_at,
+      windows: [{ window: 'weekly', used_percent: 12, resets_at: null }],
+    };
+    const windows = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({ window: `w${i}`, used_percent: 1, resets_at: null }));
+    const bad: unknown[] = [
+      null,
+      'full',
+      [],
+      { ...ok, used_percent: 100.1 },
+      { ...ok, used_percent: -1 },
+      { ...ok, used_percent: Number.NaN },
+      { ...ok, used_percent: '12' },
+      { ...ok, exhausted: 'false' },
+      { ...ok, exhausted: true },
+      { ...ok, limited_until: '2026-11-30T20:00:00Z' },
+      { ...ok, observed_at: undefined },
+      { ...ok, observed_at: '2026-11-30T09:00:00.000Z' },
+      { ...ok, observed_at: '2026-11-30T09:00:00+00:00' },
+      { ...ok, observed_at: '2026-02-30T09:00:00Z' },
+      { ...ok, plan: 'p'.repeat(65) },
+      { ...ok, plan: ' max' },
+      { ...ok, plan: 7 },
+      { ...ok, windows: [] },
+      { ...ok, windows: windows(7) },
+      { ...ok, windows: [{ window: '', used_percent: 1, resets_at: null }] },
+      { ...ok, windows: [{ window: 'w'.repeat(65), used_percent: 1, resets_at: null }] },
+      { ...ok, windows: [{ window: 'weekly', used_percent: 101, resets_at: null }] },
+      { ...ok, windows: [{ window: 'weekly', used_percent: 1, resets_at: 'tomorrow' }] },
+      { ...ok, windows: [null] },
+    ];
+    const parsed = parseHarnessUsage({
+      claude: sent,
+      codex: ok,
+      ...Object.fromEntries(bad.map((value, i) => [`bad${i}`, value])),
+      '': ok,
+    });
+    expect(parsed).toEqual({
+      claude: {
+        observed_at: sent.observed_at,
+        plan: 'max',
+        used_percent: 100,
+        exhausted: true,
+        limited_until: sent.limited_until,
+        windows: [
+          { window: 'five_hour', used_percent: 12, resets_at: '2026-11-30T12:00:00Z' },
+          { window: 'weekly', used_percent: 100, resets_at: '2026-11-30T20:00:00Z' },
+        ],
+      },
+      codex: ok,
+    });
+    expect(
+      parseHarnessUsage({ ok: { ...ok, windows: windows(6), plan: 'é'.repeat(64) } })?.ok?.windows
+    ).toHaveLength(6);
+    expect(parseHarnessUsage(JSON.parse(`{"__proto__": ${JSON.stringify(ok)}}`))).toEqual({
+      ['__proto__']: ok,
+    });
+    expect(Object.getPrototypeOf(parseHarnessUsage(JSON.parse(`{"__proto__": ${JSON.stringify(ok)}}`)))).toBe(
+      Object.prototype
+    );
+    for (const value of [undefined, null, [], 'x', { claude: null }])
+      expect(parseHarnessUsage(value)).toBeUndefined();
   });
 });
 

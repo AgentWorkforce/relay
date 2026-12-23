@@ -1,0 +1,89 @@
+{
+  "id": "traj_n005eg8fq59s",
+  "version": 1,
+  "task": {
+    "title": "Implement the T386 explicit helper-read producer source",
+    "source": {
+      "system": "github",
+      "id": "2344",
+      "url": "https://github.com/AgentWorkforce/relay/issues/2344"
+    }
+  },
+  "status": "completed",
+  "startedAt": "2026-12-05T08:23:53.923Z",
+  "completedAt": "2026-12-05T08:27:22.767Z",
+  "agents": [
+    {
+      "name": "layered-owner-two",
+      "role": "lead",
+      "joinedAt": "2026-12-05T08:23:53.963Z"
+    }
+  ],
+  "chapters": [
+    {
+      "id": "chap_13x3336n3cwq",
+      "title": "Initial work",
+      "agentName": "layered-owner-two",
+      "startedAt": "2026-12-05T08:23:53.963Z",
+      "endedAt": "2026-12-05T08:27:22.767Z",
+      "events": [
+        {
+          "ts": 1796459054735,
+          "type": "decision",
+          "content": "Use a separate trusted helper read acknowledgment with provider-confirmed consuming turn and a durable outbox: Use a separate trusted helper read acknowledgment with provider-confirmed consuming turn and a durable outbox",
+          "raw": {
+            "question": "Use a separate trusted helper read acknowledgment with provider-confirmed consuming turn and a durable outbox",
+            "chosen": "Use a separate trusted helper read acknowledgment with provider-confirmed consuming turn and a durable outbox",
+            "alternatives": [],
+            "reasoning": "The original producer owner confirmed that no source or accepted runtime task exists. Root took source custody on main 19f7558. This trajectory starts retrospectively after implementation and initial fixture checks, before the first commit. Engine c1bcf455 requires a separate explicit action; native acceptance, GET, generic output and replies cannot supply it. Same-process seals bind original ingress plus text; the helper acknowledges only after complete output and flush. Exact evidence retries preserve identity and original scope after restart. Actual Engine/native qualification and iPad cases remain pending; no runtime intake success or live clearance is claimed."
+          },
+          "significance": "high"
+        }
+      ]
+    }
+  ],
+  "retrospective": {
+    "summary": "Completed the source implementation and local fixture phase for issue 2344 on commit 963c032ca: explicit trusted helper read, provider-confirmed consuming turn, sealed original ingress and text, strict durable consumption admission, stable original-scope retry and failure recovery. Mac regression run: 201 passed; focused run: 35 passed. No-default-features cargo check passed with two unused-import warnings in untouched harness/grok.rs. Linux image-proof test added but awaits Linux CI. Review, normal CI, an isolated actual Engine plus owned disposable native session, sender reconnect/foreign-sender proof, and iPad Accepted/Read cases remain pending. This source-phase completion does not complete T386, claim runtime task acceptance, or authorize a release/deploy.",
+    "approach": "Used Engine c1bcf455 contract and route source; tested real Core and HTTP loopback with commit-then-lost-response fault and recipient store/Core reopen. Current provider/kernel proof is required for new reads; already-admitted evidence can retry after restart. GET, native acceptance, replies and generic output cannot create a read assertion. Kept unsupported states unknown, no shared-service or credential changes.",
+    "confidence": 0.85
+  },
+  "commits": [
+    "963c032ca"
+  ],
+  "filesChanged": [
+    ".agentworkforce/trajectories/t386-native-consume-source-20261205/active/traj_n005eg8fq59s/trajectory.json",
+    "CHANGELOG.md",
+    "crates/relay-node/README.md",
+    "crates/relay-node/src/relay.rs",
+    "crates/relay-node/src/relay/cli.rs",
+    "crates/relay-node/src/relay/codex/app_server/watch.rs",
+    "crates/relay-node/src/relay/codex/app_server/watch/tests.rs",
+    "crates/relay-node/src/relay/delivery.rs",
+    "crates/relay-node/src/relay/local.rs",
+    "crates/relay-node/src/relay/local/directory_trait.rs",
+    "crates/relay-node/src/relay/local/native_read.rs",
+    "crates/relay-node/src/relay/message_pointer.rs",
+    "crates/relay-node/src/relay/native_consumption.rs",
+    "crates/relay-node/src/relay/native_continuation.rs",
+    "crates/relay-node/src/relay/native_continuation/tests.rs",
+    "crates/relay-node/src/relay/native_continuation/tests/explicit_consume.rs",
+    "crates/relay-node/src/relay/outbound.rs",
+    "crates/relay-node/src/relay/outbound/fetch.rs",
+    "crates/relay-node/src/relay/outbound/session_routes.rs",
+    "crates/relay-node/src/relay/process.rs",
+    "crates/relay-node/src/relay/process/linux.rs",
+    "crates/relay-node/src/relay/process/snapshot.rs",
+    "crates/relay-node/src/relay/sdk_gaps.rs",
+    "crates/relay-node/src/relay/sessions.rs",
+    "crates/relay-node/src/relay/store.rs",
+    "crates/relay-node/src/relay/store/merge.rs",
+    "crates/relay-node/tests/support/fake_relaycast.rs"
+  ],
+  "projectId": "AgentWorkforce/relay",
+  "tags": [],
+  "_trace": {
+    "startRef": "19f7558d3981759c9f243cdfcac9fd95c83b74a1",
+    "endRef": "963c032caaa654f4565364eb56c1779ba2b5c057",
+    "traceId": "2b89f1d3-cc8f-4ae0-ad6b-4226a6e0dbea"
+  }
+}

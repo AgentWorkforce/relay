@@ -111,7 +111,7 @@ impl Core {
                 node_name(&self.machine_prefix),
             )
         };
-        let harnesses = self.plugins.spawner.available();
+        let harnesses = self.plugins.spawner.offered();
         if harnesses.is_empty() {
             return Err(Some(
                 "No agent command line Agent Relay can spawn is installed on this computer.".into(),
@@ -127,6 +127,7 @@ impl Core {
             harnesses,
             repositories: settings.repositories,
             desktop_credential,
+            chosen_name: settings.node_name,
         })
     }
 
@@ -186,6 +187,7 @@ impl Core {
                 return;
             }
         }
+        self.clear_subscription_usage();
         if let Some(node) = running.take() {
             node.stop().await;
         }
@@ -213,6 +215,7 @@ impl Core {
     }
 
     pub(crate) async fn stop_spawn_node(&self) {
+        self.clear_subscription_usage();
         if let Some(node) = self.spawn_node.lock().await.take() {
             node.stop().await;
         }
@@ -244,6 +247,79 @@ impl Core {
                 }
             }
         });
+    }
+
+    /// Each offered harness's subscription usage from the host's snapshot
+    /// (`spawn::usage`), in its bounded wire form. Read from memory, so it
+    /// never holds a heartbeat up; a harness the host has nothing for is
+    /// left out rather than reported as unused.
+    fn subscription_usage(
+        &self,
+        harnesses: &[HarnessId],
+        now: chrono::DateTime<Utc>,
+    ) -> std::collections::BTreeMap<&'static str, Value> {
+        let Some(source) = &self.plugins.subscription_usage else {
+            return Default::default();
+        };
+        self.store.read(|store| {
+            let settings = super::settings::SpawnSettings::of(store);
+            let offered: Vec<_> = harnesses
+                .iter()
+                .copied()
+                .filter(|id| {
+                    settings.accept
+                        && settings.share_usage
+                        && settings.billing(*id) != super::wire::Billing::Api
+                })
+                .collect();
+            source.set_offered(&offered);
+            offered
+                .into_iter()
+                .filter_map(|harness| {
+                    let usage = source.usage(harness)?.to_json(now)?;
+                    Some((harness.name(), usage))
+                })
+                .collect()
+        })
+    }
+
+    pub(crate) fn clear_subscription_usage(&self) {
+        if let Some(source) = &self.plugins.subscription_usage {
+            source.set_offered(&[]);
+        }
+    }
+
+    /// Keep version probes off the node connection. Initially advertise
+    /// model-only support and publish another heartbeat when that changes.
+    fn advertised_effort(&self, harness: HarnessId) -> bool {
+        if harness != crate::relay::harness::devin::ID {
+            return true;
+        }
+        let ledger = self.ledger();
+        let mut state = ledger.lock();
+        let cached = state.devin_effort;
+        if state.probing_devin {
+            return cached;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return cached;
+        };
+        state.probing_devin = true;
+        drop(state);
+        let spawner = self.plugins.spawner.clone();
+        runtime.spawn(async move {
+            let supported = tokio::task::spawn_blocking(move || spawner.supports_effort(harness))
+                .await
+                .unwrap_or(false);
+            let mut state = ledger.lock();
+            state.probing_devin = false;
+            if state.devin_effort != supported {
+                state.devin_effort = supported;
+                drop(state);
+                ledger.changed.notify_one();
+            }
+        });
+        cached
     }
 
     /// What the node says about itself now: the configured facts, and the
@@ -306,9 +382,16 @@ impl Core {
                 harnesses: harnesses
                     .iter()
                     .map(|harness| HarnessConfigured {
+                        supports_effort: self.advertised_effort(*harness),
                         harness: *harness,
                         billing: settings.billing(*harness),
                         full_access: settings.full_access(*harness),
+                        accounts: super::account::offered(
+                            self.plugins.spawner.as_ref(),
+                            *harness,
+                            crate::relay::paths::home().ok().as_deref(),
+                        ),
+                        default_login: self.plugins.spawner.is_available(*harness),
                     })
                     .collect(),
             },
@@ -319,6 +402,7 @@ impl Core {
                 resources: resources::sample(),
                 agents,
                 reclaimed,
+                usage: self.subscription_usage(harnesses, now),
             },
         }
     }
@@ -397,6 +481,9 @@ impl NodeHost for CoreHost {
             return;
         };
         let state = status.state;
+        if state != SpawnState::Live {
+            core.clear_subscription_usage();
+        }
         {
             let ledger = core.ledger();
             let mut ledger = ledger.lock();
@@ -451,6 +538,7 @@ impl NodeHost for CoreHost {
                     resources: resources::Resources::default(),
                     agents: Vec::new(),
                     reclaimed: Vec::new(),
+                    usage: Default::default(),
                 },
             },
         }

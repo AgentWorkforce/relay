@@ -80,6 +80,42 @@ impl Outbound {
         query: &[(String, String)],
     ) -> Result<Value, OutboundError> {
         let (session, registration, token) = self.authorize(pid, uid).await?;
+        if let Some((_, message_id)) = query.iter().find(|(key, _)| key == "sent_message_id") {
+            if !crate::relay::delivery::policy::is_plain_id(message_id) {
+                return Err(OutboundError::new(
+                    400,
+                    "invalid_message_id",
+                    "Use a sent message ID.",
+                ));
+            }
+            let path = format!("/v1/messages/{message_id}/deliveries");
+            let aliases = registration.alias_credential().into_iter();
+            let retired = registration.retired_credentials();
+            let original = std::iter::once((registration.clone(), token));
+            let credentials = aliases.chain(original).chain(retired);
+            let mut not_found = None;
+            let mut auth_rejected = None;
+            for (sender, token) in credentials {
+                let http = crate::relay::sdk_gaps::http(&sender.base_url, &token)
+                    .map_err(|error| OutboundError::relaycast(&error))?;
+                match http.get(&path, None, None).await {
+                    Ok(snapshot) => return Ok(snapshot),
+                    Err(error) if error.is_auth_rejection() => {
+                        auth_rejected.get_or_insert_with(|| OutboundError::relaycast(&error));
+                    }
+                    Err(error) => {
+                        let error = OutboundError::relaycast(&error);
+                        if error.status != 404 {
+                            return Err(error);
+                        }
+                        not_found.get_or_insert(error);
+                    }
+                }
+            }
+            return Err(not_found
+                .or(auth_rejected)
+                .expect("the original credential is always tried"));
+        }
         let kept = DeliveredTexts::under(&self.core.config.app_data_dir);
         let record = message_pointer::lookup(&kept, &session.target.key(), query, now_ms())
             .map_err(|(status, code, message)| OutboundError::new(status, code, message))?;
@@ -93,6 +129,92 @@ impl Outbound {
             }
             false => None,
         };
-        Ok(message_pointer::render(&record, rechecked.as_ref()))
+        let mut rendered = message_pointer::render(&record, rechecked.as_ref());
+        if self.core.has_native_read_binding(&registration, &record) {
+            if let Some(turn) = self
+                .native_read_turn(pid, &session.target, &record.message_ref)
+                .await
+            {
+                if let Some(ticket) = self.core.native_read_ticket(&registration, &record, &turn) {
+                    rendered["consume_ticket"] = json!(ticket);
+                }
+            }
+        }
+        Ok(rendered)
+    }
+
+    async fn native_read_turn(
+        &self,
+        pid: i32,
+        target: &crate::relay::store::Target,
+        message_ref: &str,
+    ) -> Option<crate::relay::native_consumption::ReadTurn> {
+        let sessions = self.core.plugins.sessions.clone();
+        let helper = probe_executable()?;
+        let target = target.clone();
+        let message_ref = message_ref.to_owned();
+        tokio::task::spawn_blocking(move || {
+            sessions.native_read_turn(pid, &target, &message_ref, &helper)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    pub(super) async fn consume_message(
+        &self,
+        pid: i32,
+        uid: u32,
+        fields: &Value,
+    ) -> Result<Value, OutboundError> {
+        let denied = || {
+            OutboundError::new(
+                409,
+                "consume_unverified",
+                "No verified helper read is available for this message.",
+            )
+        };
+        if !fields.as_object().is_some_and(|fields| {
+            fields.len() == 2
+                && fields
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "ref" | "ticket"))
+        }) {
+            return Err(denied());
+        }
+        let (Some(message_ref), Some(ticket)) = (fields["ref"].as_str(), fields["ticket"].as_str())
+        else {
+            return Err(denied());
+        };
+        if message_ref.len() != 12
+            || !message_ref.bytes().all(|b| b.is_ascii_hexdigit())
+            || ticket.len() != 64
+        {
+            return Err(denied());
+        }
+        let (session, registration, _) = self.authorize(pid, uid).await?;
+        let turn = self
+            .native_read_turn(pid, &session.target, message_ref)
+            .await
+            .ok_or_else(denied)?;
+        let kept = DeliveredTexts::under(&self.core.config.app_data_dir)
+            .read(&session.target.key(), message_ref, now_ms())
+            .ok_or_else(denied)?;
+        let admitted = self
+            .core
+            .acknowledge_native_read(&registration, &kept, &turn, ticket)
+            .map_err(|_| {
+                OutboundError::new(
+                    503,
+                    "consume_save_unavailable",
+                    "Message consumption could not be saved; retry the read command.",
+                )
+            })?;
+        if !admitted {
+            return Err(denied());
+        }
+        // Local durable admission is not the sender's Read projection. The
+        // ordinary settlement loop submits this exact event to the Engine.
+        Ok(json!({"consume_queued": true}))
     }
 }

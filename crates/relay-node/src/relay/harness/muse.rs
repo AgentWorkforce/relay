@@ -243,6 +243,7 @@ impl MuseAdapter {
             "--".into(),
         ];
         args.extend(mcp::arguments(
+            &launch.model_options,
             &launch.text,
             launch.full_access,
             &helper,
@@ -330,6 +331,7 @@ impl SpawnFacet for MuseAdapter {
             let executable = self.executable.as_deref().unwrap_or(Path::new("muse"));
             let helper = std::env::current_exe().unwrap_or_default();
             let args = mcp::arguments(
+                &launch.model_options,
                 "[task omitted]",
                 launch.full_access,
                 &helper,

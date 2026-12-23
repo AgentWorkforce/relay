@@ -2576,6 +2576,203 @@ async fn a_replaced_name_is_released_after_a_day_and_retried_until_gone() {
     h.stop().await;
 }
 
+/// Renames a session A -> B -> C -> D, each time by its current name, as a
+/// session renaming itself does.
+async fn rename_through_three_hops(client: &mut Client) {
+    for (from, to) in [("hop-a", "hop-b"), ("hop-b", "hop-c"), ("hop-c", "hop-d")] {
+        let renamed = client
+            .ok("agents.rename", json!({"name": from, "new_name": to}))
+            .await;
+        assert_eq!(renamed["name"], to);
+    }
+}
+
+/// Every name that reaches the session forwards a DM from `alice` into it.
+async fn each_forwards(h: &Harness, names: &[&str], round: &str) {
+    for name in names {
+        let text = format!("{round} to {name}");
+        let (delivery, _) = h.fake.send_dm("alice", name, &text);
+        eventually(&format!("@{name} forwards ({round})"), || {
+            delivered(&h.fake, &delivery).as_deref() == Some("acked")
+        })
+        .await;
+        assert!(
+            h.injector.injected().iter().any(|i| i.text.contains(&text)),
+            "@{name} did not reach the session ({round})"
+        );
+    }
+}
+
+// Multi-hop guarantee: after A -> B -> C -> D, every alias Relaycast holds
+// names the root registration (`alias_of == "hop-a"`), never the hop it
+// replaced, both at registration and in its published marker.
+#[tokio::test]
+async fn every_alias_of_a_multi_hop_rename_names_the_root_registration() {
+    let h = Harness::start(|_| {}).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("hop-a")).await;
+    rename_through_three_hops(&mut client).await;
+
+    for alias in ["hop-b", "hop-c", "hop-d"] {
+        let registered: Vec<_> = h
+            .fake
+            .calls("POST", "/v1/agents")
+            .into_iter()
+            .filter(|r| r.body["name"] == alias)
+            .collect();
+        assert_eq!(registered.len(), 1, "@{alias} registered once");
+        assert_eq!(
+            registered[0].body["metadata"]["alias_of"], "hop-a",
+            "@{alias} registered as an alias of the root"
+        );
+        assert_eq!(
+            h.fake.agent(alias).unwrap().metadata["alias_of"],
+            "hop-a",
+            "@{alias} names the root"
+        );
+    }
+    // The root is no one's alias.
+    assert!(h
+        .fake
+        .agent("hop-a")
+        .unwrap()
+        .metadata
+        .get("alias_of")
+        .is_none());
+    let store = h.store();
+    assert_eq!(store["registrations"][0]["name"], "hop-a");
+    assert_eq!(store["registrations"][0]["alias"]["name"], "hop-d");
+    h.stop().await;
+}
+
+// The same guarantee for a gate agent, whose aliases enrol at relaygate and
+// publish `alias_of` with their own tokens.
+#[tokio::test]
+async fn every_alias_of_a_multi_hop_gate_rename_names_the_root_registration() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    h.register(&mut client, "codex", CODEX, Some("hop-a")).await;
+    rename_through_three_hops(&mut client).await;
+
+    for alias in ["hop-b", "hop-c", "hop-d"] {
+        eventually(&format!("@{alias} publishes its root"), || {
+            h.fake
+                .agent(alias)
+                .is_some_and(|agent| agent.metadata.get("alias_of").is_some())
+        })
+        .await;
+        assert_eq!(
+            h.fake.agent(alias).unwrap().metadata["alias_of"],
+            "hop-a",
+            "@{alias} names the root"
+        );
+    }
+    assert!(h
+        .fake
+        .agent("hop-a")
+        .unwrap()
+        .metadata
+        .get("alias_of")
+        .is_none());
+    h.stop().await;
+}
+
+// Multi-hop guarantee: the root name resolves and forwards across every hop
+// and after the replaced aliases' `RETIRED_FORWARDING` has passed. Expiry
+// releases only the replaced aliases (B, C); the root and the current alias
+// are released when the agent leaves the relay.
+#[tokio::test]
+async fn the_root_name_forwards_across_every_hop_until_the_agent_leaves() {
+    let h = Harness::start(|_| {}).await;
+    let mut client = h.client().await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.register(&mut client, "codex", CODEX, Some("hop-a")).await;
+
+    // Not yet released: after each hop the root and every name so far
+    // forward into the session.
+    let mut names = vec!["hop-a"];
+    for (from, to) in [("hop-a", "hop-b"), ("hop-b", "hop-c"), ("hop-c", "hop-d")] {
+        client
+            .ok("agents.rename", json!({"name": from, "new_name": to}))
+            .await;
+        names.push(to);
+        each_forwards(&h, &names, &format!("after @{to}")).await;
+        assert_eq!(
+            h.fake.agent("hop-a").unwrap().metadata["renamed_to"],
+            to,
+            "the root points at the current name"
+        );
+    }
+    let store = h.store();
+    let retired: Vec<&str> = store["registrations"][0]["retiredAliases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["alias"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(retired.len(), 2);
+    assert!(retired.contains(&"hop-b") && retired.contains(&"hop-c"));
+
+    // Expiry: the replaced aliases are released after their day; the root
+    // and the current alias are not.
+    a_day_passes(&h, &mut client).await;
+    eventually("replaced aliases released", || {
+        h.fake.agent("hop-b").is_none() && h.fake.agent("hop-c").is_none()
+    })
+    .await;
+    eventually("no longer retired", || {
+        h.store()["registrations"][0]
+            .get("retiredAliases")
+            .is_none()
+    })
+    .await;
+    assert!(h.fake.agent("hop-a").is_some(), "the root outlives expiry");
+    let store = h.store();
+    assert_eq!(store["registrations"][0]["name"], "hop-a");
+    assert_eq!(store["registrations"][0]["alias"]["name"], "hop-d");
+    each_forwards(&h, &["hop-a", "hop-d"], "after expiry").await;
+    let resolved = client
+        .ok(
+            "agents.rename",
+            json!({"name": "hop-a", "new_name": "hop-d"}),
+        )
+        .await;
+    assert_eq!(resolved["name"], "hop-d", "the root still resolves");
+
+    // Leave: the root and the current alias are released together.
+    client
+        .ok("agents.unregister", json!({"name": "hop-a"}))
+        .await;
+    for name in ["hop-a", "hop-b", "hop-c", "hop-d"] {
+        assert!(h.fake.agent(name).is_none(), "@{name} released on leave");
+    }
+    assert!(h.store()["registrations"]
+        .as_array()
+        .is_none_or(Vec::is_empty));
+    h.stop().await;
+}
+
+// Leaving before any replaced alias expires releases the root and every
+// alias, replaced or current, at once.
+#[tokio::test]
+async fn leaving_mid_forwarding_releases_the_root_and_every_hop() {
+    let h = Harness::start(|_| {}).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("hop-a")).await;
+    rename_through_three_hops(&mut client).await;
+    for name in ["hop-a", "hop-b", "hop-c", "hop-d"] {
+        assert!(h.fake.agent(name).is_some(), "@{name} still forwarding");
+    }
+    client
+        .ok("agents.unregister", json!({"name": "hop-a"}))
+        .await;
+    for name in ["hop-a", "hop-b", "hop-c", "hop-d"] {
+        assert!(h.fake.agent(name).is_none(), "@{name} released on leave");
+    }
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn a_pending_cleanup_never_removes_a_name_registered_meanwhile() {
     let h = Harness::start(|_| {}).await;
@@ -2824,11 +3021,20 @@ async fn a_session_that_can_reply_itself_is_told_how_and_gets_no_automatic_answe
     let text = &h.injector.injected()[0].text;
     assert!(
         text.contains(&format!(
-            "\n[reply: curl relay] to=- address={} reply_to={message}\n{}\n\nhi",
+            "\n[reply: curl relay] to=- address={} reply_to={message}\n{}\n",
             alice.address,
             agent_relay_node::relay::hosted_mcp::ROUTE_LINE
         )),
         "{text}"
+    );
+    assert!(
+        text.contains("\n\nhi\n[end of Agent Relay message"),
+        "{text}"
+    );
+    let (header, _) = text.split_once("\n\n").unwrap();
+    assert_eq!(
+        header.contains("shell set to /bin/bash and login set to false"),
+        cfg!(target_os = "macos")
     );
     let store = h.store();
     assert_eq!(store["replyRoutes"][0]["messageID"], message);
@@ -2886,11 +3092,16 @@ async fn a_host_note_follows_the_reply_hint_before_the_message() {
     let text = &h.injector.injected()[0].text;
     assert!(
         text.contains(&format!(
-            "reply_to={message}\n{}\n[conductor: quote it]\n\nhi",
+            "reply_to={message}\n{}\n",
             agent_relay_node::relay::hosted_mcp::ROUTE_LINE
         )),
         "{text}"
     );
+    let route = text
+        .find(agent_relay_node::relay::hosted_mcp::ROUTE_LINE)
+        .unwrap();
+    let note = text.find("[conductor: quote it]\n\nhi").unwrap();
+    assert!(route < note, "{text}");
     // Without a reply hint the note still precedes the message.
     *h.injector.hint.lock().unwrap() = None;
     let (delivery, _) = h.fake.send_dm("alice", "codex-api", "again");
@@ -3156,9 +3367,9 @@ async fn settings_round_trip_and_refuse_unknown_keys() {
             "question_escalation": "on", "question_escalation_inbox": "",
             "question_escalation_status": agent_relay_node::relay::question::coverage::status_text(),
             "question_escalation_coverage": agent_relay_node::relay::question::coverage::value(),
-            "accept_spawns": true, "spawn_max_agents": 0,
+            "accept_spawns": true, "spawn_max_agents": 0, "spawn_node_name": "",
             "spawn_full_access_codex": true, "spawn_full_access_claude": true,
-            "spawn_allow_teammates": false, "spawn_native_input": true, "spawn_requester_approvals": true, "spawn_leader_approvals": false, "delegated_approvals_from": "code_owners", "spawn_delegate_approvals": true,
+            "spawn_allow_teammates": false, "spawn_native_input": true, "spawn_requester_approvals": true, "spawn_leader_approvals": false, "spawn_share_usage": true, "delegated_approvals_from": "code_owners", "spawn_delegate_approvals": true,
             "spawn_billing_codex": "unspecified", "spawn_billing_claude": "unspecified",
             "spawn_repositories": [],
             "spawn_harnesses": {
@@ -3169,6 +3380,7 @@ async fn settings_round_trip_and_refuse_unknown_keys() {
                 "muse": {"full_access": false, "billing": "unspecified"},
                 "devin": {"full_access": false, "billing": "unspecified"},
                 "droid": {"billing": "unspecified"},
+                "agy": {"full_access": true, "billing": "unspecified"},
             },
         })
     );

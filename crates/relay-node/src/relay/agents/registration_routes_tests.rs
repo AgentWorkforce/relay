@@ -401,3 +401,511 @@ mod cli_login {
         }
     }
 }
+
+#[tokio::test]
+async fn new_registration_returns_the_persisted_native_instance_generation() {
+    let (_directory, failures, _fake, core, _temp) = activate(None).await;
+    assert!(failures.is_empty());
+    let target = OpenGrok::row().target;
+    let saved_agent = core
+        .store
+        .read(|store| store.registration_for(&target).unwrap().clone());
+    core.store
+        .update(|store| {
+            store
+                .retired_owner_inputs
+                .get_or_insert_with(Default::default)
+                .insert("recipient-v2:legacy-history".into());
+        })
+        .unwrap();
+    let workspace = core.workspace().unwrap();
+    let competing = core
+        .create_registration(
+            &OpenGrok::row(),
+            "round3-competing-registration",
+            None,
+            false,
+            false,
+            &workspace,
+            Some(REFERENCE.into()),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(competing.data.kind, crate::relay::protocol::ErrorKind::Busy);
+    assert_eq!(
+        core.store
+            .read(|store| store.registration_for(&target).unwrap().agent_id.clone()),
+        saved_agent.agent_id
+    );
+    let mut distinct_session = OpenGrok::row();
+    distinct_session.target.id = "01a190ab-f370-7331-9f9b-5a99d6fecfdb".into();
+    let returned = core
+        .create_registration(
+            &distinct_session,
+            "round3-persisted-generation",
+            None,
+            false,
+            false,
+            &workspace,
+            Some(REFERENCE.into()),
+            None,
+        )
+        .await
+        .unwrap();
+    let saved = core
+        .store
+        .read(|store| store.registration_named(&returned.name).unwrap().clone());
+    assert!(returned.owner_input_generation.is_some());
+    assert_eq!(
+        returned.owner_input_generation,
+        saved.owner_input_generation
+    );
+}
+
+#[tokio::test]
+async fn a_live_codex_session_can_relink_after_a_plane_move() {
+    relink_plane_move(false).await;
+}
+
+#[tokio::test]
+async fn relink_uses_the_renamed_chat_name_when_the_original_is_taken() {
+    relink_plane_move(true).await;
+}
+
+struct RelinkFleet {
+    owned: Mutex<Result<bool, String>>,
+}
+impl SessionDirectory for RelinkFleet {
+    fn sessions(&self) -> Vec<DiscoveredSession> {
+        Vec::new()
+    }
+    fn fleet_owned(&self, _target: &Target) -> Result<bool, String> {
+        self.owned.lock().unwrap().clone()
+    }
+}
+
+async fn relink_plane_move(renamed_same_origin: bool) {
+    struct StagingSignIn;
+    const WORKSPACE: &str = "c6f63f49-89fa-4364-8345-5abb6811f006";
+    impl CloudAccess for StagingSignIn {
+        fn account(&self) -> Option<CloudAccount> {
+            Some(CloudAccount {
+                site_url: "https://api.public-staging.agentrelay.com".into(),
+                workspace_id: WORKSPACE.into(),
+                user_id: Some("staging-owner".into()),
+            })
+        }
+
+        fn agent_owner(&self) -> Option<AgentOwner> {
+            Some(AgentOwner {
+                user_id: "staging-owner".into(),
+                workspace_id: Some(WORKSPACE.into()),
+            })
+        }
+
+        fn request(
+            &self,
+            _: &'static str,
+            _: String,
+            _: Option<Value>,
+        ) -> BoxFuture<'_, Result<Value, CloudError>> {
+            Box::pin(async { Err(CloudError::SignedOut) })
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let staging = fake_relaycast::FakeRelaycast::start(Default::default()).await;
+    let old = fake_relaycast::FakeRelaycast::start(Default::default()).await;
+    let home = temp.path();
+    let data = home.join("app-data");
+    let directory = Arc::new(RelinkFleet {
+        owned: Mutex::new(Ok(false)),
+    });
+    fake_relaycast::sign_in_store(&data, fake_relaycast::WORKSPACE_KEY, &staging.base_url);
+    let (core, _signals) = Core::with_plugins(
+        Config {
+            paths: CorePaths::for_socket(home.join("core.sock")).unwrap(),
+            home: home.into(),
+            app_data_dir: data,
+            env: Default::default(),
+            version: "test".into(),
+            host_name: "Staging agent".into(),
+            rediscover_every: Duration::from_secs(3600),
+            push_timing: Default::default(),
+            delivery_timing: Default::default(),
+        },
+        Plugins {
+            cloud: Arc::new(StagingSignIn),
+            sessions: directory.clone(),
+            ..Default::default()
+        },
+    );
+    let session = DiscoveredSession {
+        target: Target::new(SessionKind::Codex, SESSION),
+        ..OpenGrok::row()
+    };
+    let mut registration: crate::relay::store::Registration =
+        serde_json::from_value(serde_json::json!({
+            "name": "layered-relink",
+            "agentID": "previous-registration",
+            "target": &session.target,
+            "title": "Layered lead",
+            "baseURL": &old.base_url,
+            "workspaceKey": "rk_live_old",
+            "registeredAt": "2026-12-10T00:00:00Z",
+        }))
+        .unwrap();
+    let expected_name = if renamed_same_origin {
+        "renamed-relink"
+    } else {
+        "layered-relink"
+    };
+    if renamed_same_origin {
+        registration.base_url = staging.base_url.clone();
+        staging.seed_agent("layered-relink", "agent", serde_json::json!({}));
+        registration.alias = Some(
+            serde_json::from_value(serde_json::json!({
+                "name": expected_name, "agentID": "old-alias-id", "token": "old-alias-token",
+                "registeredAt": "2026-12-10T00:00:00Z",
+            }))
+            .unwrap(),
+        );
+    }
+    registration.mcp = Some("none".into());
+    registration.reply_with_final_answer = Some(false);
+    core.store
+        .update(|store| {
+            store.cloud.as_mut().unwrap().account_workspace_id = Some(WORKSPACE.into());
+            assert!(store.add(registration, Secret::new("old-test-agent-token")));
+        })
+        .unwrap();
+    core.rediscover_workspace();
+    core.hub.update(|status| {
+        status.workspace.verification = crate::relay::state::Verification::Verified;
+        status.workspace.checked_at_ms = Some(crate::relay::state::now_ms());
+    });
+
+    let stale = core
+        .register_session(&session, Some(expected_name), None, true)
+        .await
+        .unwrap();
+    assert!(stale.already_registered);
+    assert!(staging
+        .calls("POST", "/v1/agents")
+        .iter()
+        .all(|call| call.body["name"] != "layered-relink"));
+
+    assert!(core
+        .relink_session(&session, "00000000-0000-4000-8000-000000000001")
+        .await
+        .is_err());
+    // The relink path applies the same fail-closed fleet proof as creation.
+    for result in [Ok(true), Err("fleet unavailable".to_owned())] {
+        *directory.owned.lock().unwrap() = result;
+        assert!(core.relink_session(&session, WORKSPACE).await.is_err());
+    }
+    *directory.owned.lock().unwrap() = Ok(false);
+    let mut integration =
+        crate::relay::store::Integration::new("github", "AgentWorkforce/relay#2457", WORKSPACE);
+    integration.subscription_id = Some("old-provider-subscription".into());
+    core.store
+        .update_latest(|store| {
+            store
+                .registrations
+                .iter_mut()
+                .find(|row| row.target == session.target)
+                .unwrap()
+                .integrations = Some(vec![integration.clone()]);
+        })
+        .unwrap();
+    assert!(core.relink_session(&session, WORKSPACE).await.is_err());
+    assert!(staging.calls("POST", "/v1/agents").is_empty());
+    core.store
+        .update_latest(|store| {
+            let saved = store
+                .registrations
+                .iter_mut()
+                .find(|row| row.target == session.target)
+                .unwrap();
+            assert_eq!(
+                saved.integrations.as_deref(),
+                Some([integration.clone()].as_slice())
+            );
+            saved.integrations = None;
+        })
+        .unwrap();
+    let webhook: crate::relay::store::Webhook = serde_json::from_value(serde_json::json!({
+        "id": "old-hook", "url": "https://old.example/hook", "token": "old-hook-token",
+        "channelName": "hook-old", "channelID": "old-channel",
+    }))
+    .unwrap();
+    core.store
+        .update_latest(|store| {
+            store
+                .registrations
+                .iter_mut()
+                .find(|row| row.target == session.target)
+                .unwrap()
+                .webhook = Some(webhook.clone());
+        })
+        .unwrap();
+    assert!(core.relink_session(&session, WORKSPACE).await.is_err());
+    assert!(staging.calls("POST", "/v1/agents").is_empty());
+    core.store
+        .update_latest(|store| {
+            let saved = store
+                .registrations
+                .iter_mut()
+                .find(|row| row.target == session.target)
+                .unwrap();
+            assert_eq!(saved.webhook, Some(webhook.clone()));
+            saved.webhook = None;
+        })
+        .unwrap();
+
+    // Change both preferences while Relaycast registration is in flight.
+    let held = staging.hold("POST /v1/agents");
+    let uppercase_workspace = WORKSPACE.to_ascii_uppercase();
+    let relink = core.relink_session(&session, &uppercase_workspace);
+    let change_preferences = async {
+        staging
+            .wait_for("held registration", |relay| {
+                relay.held("POST /v1/agents") > 0
+            })
+            .await;
+        core.store
+            .update_latest(|store| {
+                let saved = store
+                    .registrations
+                    .iter_mut()
+                    .find(|row| row.target == session.target)
+                    .unwrap();
+                saved.mcp = Some("agent-relay-sessions".into());
+                saved.reply_with_final_answer = Some(!renamed_same_origin);
+            })
+            .unwrap();
+        held.send(true).unwrap();
+    };
+    let (linked, ()) = tokio::join!(relink, change_preferences);
+    let linked = linked.unwrap();
+    assert_eq!(linked.name, expected_name);
+    assert!(!linked.already_registered);
+    let now = core
+        .store
+        .read(|store| store.registration_for(&session.target).cloned().unwrap());
+    assert_ne!(now.agent_id, "previous-registration");
+    assert_eq!(now.mcp.as_deref(), Some("agent-relay-sessions"));
+    assert_eq!(now.reply_with_final_answer, Some(!renamed_same_origin));
+    assert_eq!(now.base_url, staging.base_url);
+    assert_eq!(
+        core.store
+            .read(|store| store.agent_owners.get(&now.agent_id).cloned()),
+        Some(AgentOwner {
+            user_id: "staging-owner".into(),
+            workspace_id: Some(WORKSPACE.into()),
+        })
+    );
+    assert!(old.calls("POST", "/v1/agents").is_empty());
+    assert!(old.calls("DELETE", "/v1/agents/layered-relink").is_empty());
+
+    assert!(
+        core.relink_session(&session, WORKSPACE)
+            .await
+            .unwrap()
+            .already_registered
+    );
+    assert_eq!(
+        staging
+            .calls("POST", "/v1/agents")
+            .iter()
+            .filter(|call| call.body["name"] == expected_name)
+            .count(),
+        1
+    );
+
+    // An already-registered renamed chat reports the canonical MCP address.
+    core.store.update_latest(|store| {
+        let saved = store.registrations.iter_mut().find(|row| row.target == session.target).unwrap();
+        saved.alias = Some(serde_json::from_value(serde_json::json!({
+            "name": "latest-visible-name", "agentID": "latest-alias-id", "token": "latest-alias-token",
+            "registeredAt": "2026-12-15T00:00:00Z",
+        })).unwrap());
+    }).unwrap();
+    let existing = core.relink_session(&session, WORKSPACE).await.unwrap();
+    assert!(existing.already_registered);
+    assert_eq!(existing.name, "latest-visible-name");
+    assert_eq!(existing.address, now.link_address(&core.machine_prefix));
+
+    // A roster proof repairs only the caller's key, never siblings or cleanup.
+    let displaced = Secret::new("rk_live_displaced");
+    core.store
+        .update_latest(|store| {
+            let current = store
+                .registrations
+                .iter_mut()
+                .find(|row| row.target == session.target)
+                .unwrap();
+            current.workspace_key = Some(displaced.clone());
+            let mut sibling = current.clone();
+            sibling.name = "key-sibling".into();
+            sibling.alias = None;
+            sibling.agent_id = "key-sibling-id".into();
+            sibling.target =
+                Target::new(SessionKind::Codex, "00000000-0000-4000-8000-0000000000ee");
+            assert!(store.add(sibling, Secret::new("sibling-token")));
+            store.add_pending_cleanup(crate::relay::store::PendingCleanup {
+                agent_id: None,
+                kind: crate::relay::store::CleanupKind::Channel,
+                name: "old-channel".into(),
+                base_url: staging.base_url.clone(),
+                workspace_key: displaced.clone(),
+            });
+        })
+        .unwrap();
+    assert!(
+        core.relink_session(&session, &uppercase_workspace)
+            .await
+            .unwrap()
+            .already_registered
+    );
+    core.store.read(|store| {
+        assert_eq!(
+            store
+                .registration_for(&session.target)
+                .unwrap()
+                .workspace_key,
+            Some(Secret::new(fake_relaycast::WORKSPACE_KEY))
+        );
+        assert_eq!(
+            store
+                .registration_named("key-sibling")
+                .unwrap()
+                .workspace_key,
+            Some(displaced.clone())
+        );
+        assert!(store
+            .pending_cleanups
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|row| row.workspace_key == displaced));
+    });
+
+    // Reconciliation during the final roster wait must not return success.
+    let get = format!("GET /v1/agents/{expected_name}");
+    let held_before = staging.held(&get);
+    let release = staging.hold(&get);
+    let relink = core.relink_session(&session, WORKSPACE);
+    let archive = async {
+        staging
+            .wait_for("held roster check", |relay| relay.held(&get) > held_before)
+            .await;
+        core.store
+            .update_latest(|store| {
+                store
+                    .registrations
+                    .iter_mut()
+                    .find(|row| row.target == session.target)
+                    .unwrap()
+                    .archived_at = Some("2026-12-15T00:00:00Z".into());
+            })
+            .unwrap();
+        release.send(true).unwrap();
+    };
+    let (result, ()) = tokio::join!(relink, archive);
+    assert!(result.is_err());
+
+    // A failed save must clean the newly minted ID despite a stale row with
+    // the same name, URL and key. Exercise both immediate and retried cleanup.
+    core.store
+        .update_latest(|store| {
+            let saved = store
+                .registrations
+                .iter_mut()
+                .find(|row| row.target == session.target)
+                .unwrap();
+            saved.archived_at = None;
+            saved.alias = None;
+            store.pending_cleanups = None;
+        })
+        .unwrap();
+    staging.forget_agent(expected_name);
+    let post = "POST /v1/agents";
+    let held_before = staging.held(post);
+    let release = staging.hold(post);
+    let delete = "POST /v1/agents/release-exact";
+    if renamed_same_origin {
+        staging.set_api_error(delete, Some((403, "forbidden")));
+    }
+    let relink = core.relink_session(&session, WORKSPACE);
+    let fail_save = async {
+        staging
+            .wait_for("held replacement", |relay| relay.held(post) > held_before)
+            .await;
+        core.store
+            .update_latest(|store| {
+                let saved = store
+                    .registrations
+                    .iter_mut()
+                    .find(|row| row.target == session.target)
+                    .unwrap();
+                if renamed_same_origin {
+                    // Keep the stale row active: a merge must not discard the
+                    // new agent's cleanup merely because this name is retained.
+                    saved.webhook = Some(webhook.clone());
+                } else {
+                    saved.integrations = Some(vec![integration.clone()]);
+                }
+            })
+            .unwrap();
+        release.send(true).unwrap();
+    };
+    let (result, ()) = tokio::join!(relink, fail_save);
+    assert!(result.is_err());
+    core.store.read(|store| {
+        let saved = store.registration_for(&session.target).unwrap();
+        if renamed_same_origin {
+            assert_eq!(saved.webhook, Some(webhook.clone()));
+        } else {
+            assert_eq!(
+                saved.integrations.as_deref(),
+                Some([integration.clone()].as_slice())
+            );
+        }
+    });
+    if renamed_same_origin {
+        let minted = staging.agent(expected_name).unwrap();
+        core.store.read(|store| {
+            assert_eq!(
+                store.pending_cleanups.as_ref().unwrap()[0]
+                    .agent_id
+                    .as_deref(),
+                Some(minted.id.as_str())
+            )
+        });
+        staging.set_api_error(delete, None);
+        core.retry_pending_cleanups().await;
+    }
+    assert!(staging.agent(expected_name).is_none());
+    assert!(core.store.read(|store| store
+        .pending_cleanups
+        .as_ref()
+        .is_none_or(|rows| rows.is_empty())));
+
+    // A retry never deletes a different remote agent that reused the name.
+    let later = staging.seed_agent(expected_name, "agent", serde_json::json!({}));
+    core.store
+        .update_latest(|store| {
+            store.add_pending_cleanup(crate::relay::store::PendingCleanup {
+                agent_id: Some("failed-registration-id".into()),
+                kind: crate::relay::store::CleanupKind::Agent,
+                name: expected_name.into(),
+                base_url: staging.base_url.clone(),
+                workspace_key: Secret::new(fake_relaycast::WORKSPACE_KEY),
+            })
+        })
+        .unwrap();
+    core.retry_pending_cleanups().await;
+    assert_eq!(staging.agent(expected_name).unwrap().id, later.id);
+}

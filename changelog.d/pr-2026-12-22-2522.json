@@ -1,0 +1,10 @@
+{
+  "number": 2522,
+  "title": "feat(relay-node): apply model and reasoning options across native spawn harnesses",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-22T05:43:00Z",
+  "mergeCommit": "a543a6984a0906110a87e6abc6ef95cac4f3104a",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

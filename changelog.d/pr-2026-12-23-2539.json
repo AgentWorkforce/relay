@@ -1,0 +1,10 @@
+{
+  "number": 2539,
+  "title": "fix(relay-node): tell apart Antigravity chats that start a command moments apart",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-23T19:24:51Z",
+  "mergeCommit": "9375598936fab1a02f66a87b320c8cadd59bd596",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

@@ -1,12 +1,21 @@
 import type { Command } from 'commander';
-import { InvalidArgumentError } from 'commander';
 import { resolveActiveWorkspace } from '@agent-relay/cloud';
+import { readSetting } from '@agent-relay/session';
 
 import { shellWord } from '../lib/agent-registration.js';
+import { parsePositiveInteger } from '../lib/integer-options.js';
 import { maskSecret } from '../lib/redact.js';
 import { desktopPresent } from '../lib/desktop-presence.js';
+import { explicitUrlOption } from '../lib/explicit-url-option.js';
 import { printJson, runSdk, withSdkDefaults, type SdkCommandDeps } from '../lib/sdk-command.js';
 import { readWorkspaceStore, setWorkspaceKey } from '../lib/workspace-store.js';
+import { createdWorkspaceFailure } from '../lib/workspace-key-recovery.js';
+import {
+  localEnvCredentialMatches,
+  localEnvCredentials,
+  localEnvValue,
+  warnIgnoredLocalAddress,
+} from '../lib/local-env.js';
 import {
   assertOriginBindingsWritable,
   configuredBaseUrl,
@@ -48,9 +57,26 @@ function reportClearedEnrollment(
  * do not know where the key belongs and leave it unbound.
  */
 function bindKeyToConfiguredServer(key: string): void {
-  if (process.env.RELAY_BASE_URL !== undefined) {
-    guardCredentialOrigin(key, process.env.RELAY_BASE_URL);
+  const projectAddress = localEnvValue('RELAY_BASE_URL');
+  if (projectAddress && !localEnvCredentialMatches('RELAY_BASE_URL', key)) {
+    // This positional key is independent of the project connection. Store it
+    // without adopting the project's address.
+    return;
   }
+  const launchAddress = readSetting(process.env.RELAY_BASE_URL);
+  const configured = projectAddress ?? launchAddress;
+  if (configured !== undefined) {
+    guardCredentialOrigin(key, configured, process.env, projectAddress ? 'project' : 'explicit');
+  }
+}
+
+function joinedKeyOverride(key: string): string | undefined {
+  const project = localEnvCredentials('RELAY_BASE_URL');
+  for (const name of ['RELAY_WORKSPACE_KEY', 'AGENT_RELAY_WORKSPACE_KEY', 'RELAY_API_KEY']) {
+    const selected = readSetting(process.env[name]) ?? readSetting(project[name]);
+    if (selected) return selected === key.trim() ? undefined : name;
+  }
+  return undefined;
 }
 
 /**
@@ -59,22 +85,20 @@ function bindKeyToConfiguredServer(key: string): void {
  * `--key` alone joins. A bound key is never pointed anywhere else.
  */
 function joinServerFlag(key: string): string {
-  const configured = process.env.RELAY_BASE_URL?.trim() || boundOrigin(key);
-  if (!configured) return '';
+  const projectAddress = localEnvValue('RELAY_BASE_URL');
+  const launchAddress = readSetting(process.env.RELAY_BASE_URL);
+  const configured = projectAddress ?? launchAddress;
+  const selected = configured
+    ? guardCredentialOrigin(key, configured, process.env, projectAddress ? 'project' : 'explicit')
+    : boundOrigin(key);
+  const baseUrl = selected?.trim();
+  if (!baseUrl) return '';
   try {
-    if (new URL(configured).origin === UNBOUND_CREDENTIAL_ORIGIN) return '';
+    if (new URL(baseUrl).origin === UNBOUND_CREDENTIAL_ORIGIN) return '';
   } catch {
     // Not a URL: shown as given, for the person to correct.
   }
-  return `--url ${shellWord(configured)} `;
-}
-
-function parsePositiveInteger(value: string): number {
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isInteger(parsed) || parsed <= 0) {
-    throw new InvalidArgumentError('Expected a positive integer.');
-  }
-  return parsed;
+  return `--url ${shellWord(baseUrl)} `;
 }
 
 export function registerWorkspaceCommands(
@@ -87,7 +111,7 @@ export function registerWorkspaceCommands(
   group
     .command('active')
     .description('Show the active canonical cloud workspace')
-    .option('--api-url <url>', 'Cloud API base URL')
+    .option('--api-url <url>', 'Cloud API base URL', (value) => explicitUrlOption(value, '--api-url')!)
     .option('--json', 'Output the active workspace as JSON (keys masked unless --reveal-secrets)')
     .option('--reveal-secrets', 'Include raw workspace keys in --json output')
     .option(
@@ -142,7 +166,12 @@ export function registerWorkspaceCommands(
     .action(async (name: string, o: Record<string, unknown>) => {
       await runSdk(deps, async () => {
         const workspaceName = validateWorkspaceSessionName(name);
-        const explicitBaseUrl = (o.baseUrl as string | undefined) ?? process.env.RELAY_BASE_URL?.trim();
+        const localAddress = localEnvValue('RELAY_BASE_URL');
+        if (localAddress && o.baseUrl === undefined) warnIgnoredLocalAddress('RELAY_BASE_URL');
+        const launchAddress = readSetting(process.env.RELAY_BASE_URL);
+        const explicitBaseUrl =
+          explicitUrlOption(o.baseUrl as string | undefined, '--base-url') ??
+          (localAddress ? undefined : launchAddress);
         const desktop = !explicitBaseUrl && (await (overrides.desktopPresent ?? desktopPresent)());
         const requestedBaseUrl =
           explicitBaseUrl || (desktop ? UNBOUND_CREDENTIAL_ORIGIN : DEFAULT_HOSTED_ORIGIN);
@@ -159,14 +188,25 @@ export function registerWorkspaceCommands(
         // cannot be bound afterwards would be lost or sent to the wrong server.
         if (baseUrl) assertOriginBindingsWritable(baseUrl);
         const relay = await deps.createWorkspace(workspaceName, requestedBaseUrl?.trim());
-        if (relay.workspaceKey && baseUrl) {
-          // The server that minted this key is the only one it may be sent to.
-          guardCredentialOrigin(relay.workspaceKey, baseUrl);
+        let previousActive: string | undefined;
+        let persisted: ReturnType<typeof persistWorkspaceSession>;
+        try {
+          if (relay.workspaceKey && baseUrl) {
+            // The server that minted this key is the only one it may be sent to.
+            guardCredentialOrigin(relay.workspaceKey, baseUrl, process.env, 'minted');
+          }
+          previousActive = readWorkspaceStore().active;
+          persisted = relay.workspaceKey
+            ? persistWorkspaceSession({ name: workspaceName, workspaceKey: relay.workspaceKey })
+            : {};
+        } catch (error) {
+          if (!relay.workspaceKey) throw error;
+          throw createdWorkspaceFailure(error, {
+            name: workspaceName,
+            workspaceKey: relay.workspaceKey,
+            baseUrl: requestedBaseUrl,
+          });
         }
-        const previousActive = readWorkspaceStore().active;
-        const persisted = relay.workspaceKey
-          ? persistWorkspaceSession({ name: workspaceName, workspaceKey: relay.workspaceKey })
-          : {};
         if (relay.workspaceKey && previousActive && previousActive !== workspaceName) {
           deps.error(`⚠  Active workspace changed: ${previousActive} → ${workspaceName}`);
           deps.error('   Restore with: agent-relay workspace restore');
@@ -243,6 +283,13 @@ export function registerWorkspaceCommands(
     .argument('<key>', 'Workspace key')
     .action(async (name: string, key: string) => {
       await runSdk(deps, async () => {
+        const override = joinedKeyOverride(key);
+        if (override) {
+          throw new Error(
+            `${override} still selects another workspace. Remove or update it in the launch environment ` +
+              'or project .env before joining this workspace.'
+          );
+        }
         bindKeyToConfiguredServer(key);
         // Read before anything changes, so a bindings file that cannot be
         // read stops the join instead of interrupting it.

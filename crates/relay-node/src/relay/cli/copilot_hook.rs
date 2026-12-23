@@ -1,4 +1,4 @@
-use super::{session_hook_socket, socket_response};
+use super::socket_response;
 use crate::relay::copilot::{stop_wait, CopilotConfig};
 use anyhow::Result;
 use serde::{
@@ -17,35 +17,31 @@ pub fn copilot_hook(development: bool, event: &str) -> Result<()> {
         std::io::stdout().write_all(b"{}\n")?;
         return Ok(());
     };
+    let Some(target) = crate::relay::session_socket::provider_hook_target(development) else {
+        return Ok(());
+    };
+    let Some(socket) = target.socket.as_deref() else {
+        return Ok(());
+    };
     if value["relayEvent"] == "stop" && value["stopReason"] == "end_turn" {
-        let stamp = super::paths::home().ok().and_then(|home| {
-            let config = CopilotConfig::from_env(&|key| std::env::var(key).ok(), &home);
+        let stamp = (|| {
+            let config = CopilotConfig::from_env(&|key| target.env(key), &target.home);
             let sid = value["sessionId"].as_str()?;
             match value["timestamp"].as_u64() {
                 Some(timestamp) => stop_wait::started_snapshot(&config, sid, timestamp),
                 None => stop_wait::snapshot(&config, sid),
             }
-        });
+        })();
         if let Some(stamp) = stamp {
             value["relayJournal"] = stamp;
         }
     }
     let input = serde_json::to_vec(&value)?;
-    let Some(socket) = session_hook_socket(
-        None,
-        &if development {
-            crate::relay::outbound::Build::Development
-        } else {
-            crate::relay::outbound::Build::Production
-        },
-    ) else {
-        return Ok(());
-    };
     let wait = waits(&value);
     let until = std::time::Instant::now() + Duration::from_secs(if wait { 3540 } else { 0 });
     loop {
         let response = socket_response(
-            &socket,
+            socket,
             "POST",
             "/copilot/hook",
             &input,
@@ -271,6 +267,22 @@ mod tests {
         relay["toolName"] = json!("agentrelay-send_relay_message");
         relay["toolArgs"] = json!("{}");
         assert!(input(serde_json::to_vec(&relay).unwrap().as_slice(), "before").is_none());
+    }
+
+    /// The Copilot CLI 1.0.112's own `preToolUse` input for `ask_user` (its
+    /// `elicitation` form, captured live) is forwarded whole.
+    #[test]
+    fn before_forwards_the_cli_form_ask_user() {
+        for fixture in [
+            include_str!("../fixtures/questions/copilot-1.0.112-pre-tool-use-ask-user.json"),
+            include_str!("../fixtures/questions/copilot-1.0.112-pre-tool-use-ask-user-form.json"),
+        ] {
+            let payload = serde_json::from_str::<Value>(fixture).unwrap()["input"].clone();
+            let value = input(serde_json::to_vec(&payload).unwrap().as_slice(), "before").unwrap();
+            assert_eq!(value["toolName"], "ask_user");
+            assert_eq!(value["toolArgs"], payload["toolArgs"]);
+            assert_eq!(value["sessionId"], payload["sessionId"]);
+        }
     }
 
     #[test]

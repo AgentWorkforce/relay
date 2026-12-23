@@ -441,3 +441,72 @@ fn a_cancelled_offer_is_withdrawn() {
         serde_json::json!({})
     );
 }
+
+#[test]
+fn native_consumption_receipt_continuation_finishes_untaken_hook_after_router_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    fake.live.store(true, Ordering::SeqCst);
+    fake.busy.store(true, Ordering::SeqCst);
+    let (router, inbox, clock) = restarted(&fake, dir.path());
+    assert!(matches!(
+        router.inject_with(THREAD, "receipt-offer", TEXT, &|| None),
+        InjectOutcome::WaitingForTurn(_)
+    ));
+    assert_eq!(inbox.turns().claimed("receipt-offer"), Claimed::Offered);
+    drop(router);
+    drop(inbox);
+    fake.busy.store(false, Ordering::SeqCst);
+    *fake.app_server.lock().unwrap() = Some(Ok(true));
+    let turns = TurnInbox::open(dir.path().join(turn_hook::RECORD))
+        .with_clock(move || clock.load(Ordering::SeqCst));
+    let inbox = Arc::new(StopHookInbox::with_turns(turns));
+    inbox.set_ready(true);
+    let router = CodexRouter::new(fake.clone()).with_stop_hook(inbox);
+    let _ = router.continue_input_handoff(THREAD, "receipt-offer", TEXT, &|| None, false);
+    assert_eq!(
+        count(&fake.app_sends),
+        0,
+        "an admission hold permits observation only"
+    );
+    assert_eq!(
+        router.continue_input_handoff(THREAD, "receipt-offer", TEXT, &|| None, true),
+        InjectOutcome::Delivered
+    );
+    let _ = router.continue_input_handoff(THREAD, "receipt-offer", TEXT, &|| None, true);
+    assert_eq!(count(&fake.app_sends), 1);
+    assert_eq!(count(&fake.queue_sends), 0);
+}
+
+#[test]
+fn native_consumption_receipt_continuation_never_resends_taken_or_unknown_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    fake.live.store(true, Ordering::SeqCst);
+    fake.busy.store(true, Ordering::SeqCst);
+    let (router, inbox, _clock) = restarted(&fake, dir.path());
+    assert!(matches!(
+        router.inject_with(THREAD, "receipt-taken", TEXT, &|| None),
+        InjectOutcome::WaitingForTurn(_)
+    ));
+    let _ = inbox.turns().answer(THREAD, HookEvent::PostToolUse);
+    fake.busy.store(false, Ordering::SeqCst);
+    *fake.app_server.lock().unwrap() = Some(Ok(true));
+    let _ = router.continue_input_handoff(THREAD, "receipt-taken", TEXT, &|| None, true);
+    let _ = router.continue_input_handoff(THREAD, "receipt-uncertain", TEXT, &|| None, true);
+    assert_eq!(count(&fake.app_sends), 0);
+    assert_eq!(count(&fake.queue_sends), 0);
+}
+
+#[test]
+fn native_consumption_receipt_continuation_observes_pointer_delivery_without_full_input() {
+    let fake = Fake::new();
+    fake.recorded.store(true, Ordering::SeqCst);
+    let router = CodexRouter::new(fake.clone());
+    assert_eq!(
+        router.continue_input_handoff(THREAD, "pointer", TEXT, &|| None, false),
+        InjectOutcome::Delivered
+    );
+    assert_eq!(count(&fake.app_sends), 0);
+    assert_eq!(count(&fake.queue_sends), 0);
+}

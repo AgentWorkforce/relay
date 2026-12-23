@@ -1,0 +1,33 @@
+{
+  "_source": "Captured 2026-12-21 from a real OpenCode 1.18.31 (opencode serve, throwaway XDG directories, the free opencode/big-pickle model): the input and output a V1 plugin's tool.execute.before hook is given for the question tool, as written by a plugin loaded from <config>/opencode/plugins. Throwing from the hook refused the tool before its dialog existed (GET /question stayed empty); the tool part ended status error with the thrown message, which the model read and went on.",
+  "hook": "tool.execute.before",
+  "input": {
+    "tool": "question",
+    "sessionID": "ses_d65f42afdffewqiPJNiZZ3cQ6t",
+    "callID": "80beec99-69dd-430e-a0ef-be5b18f57701"
+  },
+  "output": {
+    "args": {
+      "questions": [
+        {
+          "question": "Which test framework should we use?",
+          "header": "Framework",
+          "options": [
+            {
+              "label": "Vitest (fast, ESM native)",
+              "description": "Fast test runner with native ESM support and Vite integration"
+            },
+            {
+              "label": "Jest (mature)",
+              "description": "Mature, widely-used testing framework with large ecosystem"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "refused_tool_part": {
+    "status": "error",
+    "error": "Sent to @inbox over Agent Relay as question q1234abcd; keep working on what does not depend on it."
+  }
+}
