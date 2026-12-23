@@ -215,8 +215,21 @@ async fn maintain(core: Arc<Core>) {
         let config = core.config();
         let env = |key: &str| config.env.get(key).cloned();
         let codex = crate::relay::codex::CodexConfig::from_env(&env, &config.home);
+        // Every shared Codex home's queue, as relay messages are handed to
+        // other homes' threads too (`local::codex_homes`).
+        let homes = crate::relay::codex_dirs::CodexHomes::from_env(
+            &env,
+            &config.home,
+            &crate::relay::workspace::relay_home(&env, &config.home),
+        );
         let _ = tokio::task::spawn_blocking(move || {
-            crate::relay::codex::cleanup_expired_queue(&codex, crate::relay::state::now_ms())
+            let now = crate::relay::state::now_ms();
+            crate::relay::codex::cleanup_expired_queue(&codex, now);
+            for (home, other) in homes.shared_configs(&codex) {
+                if home != codex.home {
+                    crate::relay::codex::cleanup_expired_queue(&other, now);
+                }
+            }
         })
         .await;
         tokio::time::sleep(WATCH_EVERY).await;

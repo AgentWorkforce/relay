@@ -1,0 +1,10 @@
+{
+  "number": 2512,
+  "title": "feat(relay-node): host and join self-hosted Relay Connect rooms",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-21T17:37:08Z",
+  "mergeCommit": "c2c0dac7cc7ae2a8f3a928872691e99d1defd0c8",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

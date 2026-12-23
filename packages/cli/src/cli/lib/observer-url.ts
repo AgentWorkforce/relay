@@ -8,6 +8,9 @@
  * land in browser history, referrer headers, and proxy logs.
  */
 
+import { readSetting } from '@agent-relay/session';
+import { explicitUrlOption } from './explicit-url-option.js';
+
 /** Where the hosted observer dashboard lives. */
 export const DEFAULT_OBSERVER_URL = 'https://agentrelay.com/observer';
 
@@ -27,7 +30,10 @@ export function resolveObserverBaseUrl(
   explicit: string | undefined,
   env: NodeJS.ProcessEnv = process.env
 ): string {
-  const value = explicit?.trim() || env.RELAY_OBSERVER_URL?.trim() || DEFAULT_OBSERVER_URL;
+  const value =
+    explicitUrlOption(explicit, '--observer-url') ??
+    readSetting(env.RELAY_OBSERVER_URL) ??
+    DEFAULT_OBSERVER_URL;
   let parsed: URL;
   try {
     // Fail here rather than emitting a malformed link the caller only discovers

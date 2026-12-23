@@ -1,0 +1,10 @@
+{
+  "number": 2506,
+  "title": "fix(core-bridge): send spawn.invoke task_id to match relay-node's contract",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-20T21:38:41Z",
+  "mergeCommit": "1297ccf7df4dd6cf9bc9066384737b6d03e06f5c",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

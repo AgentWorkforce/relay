@@ -1,0 +1,32 @@
+{
+  "_source": "Antigravity CLI agy 1.6.1 (Linux x64, 2026-12-21). NOT captured live (agy was not signed in): the PreToolUse stdin is assembled from the hooks reference embedded in the agy binary (its 'Hook Spec Fields' section: common fields conversationId, workspacePaths, transcriptPath, artifactDirectoryPath, modelName, lastUserInput, hookEventName, cwd, rootConversationId; tool events add toolCall {id, name, args} and stepIdx; camelCase protojson) and antigravity.google/docs/hooks, read 2026-12-21. The tool name ask_question is CORTEX_STEP_TYPE_ASK_QUESTION lowercased without its prefix; its arguments {questions: [{question, options: [string] (2 or more), is_multi_select?}]} are from the tool's schema tags in the binary and the docs' tool list. A deny is {\"decision\": \"deny\", \"reason\"} with exit 0. Values are synthetic.",
+  "input": {
+    "conversationId": "0f3c2a91-7b5e-4d0a-9c1e-2b6f8a4d3e10",
+    "rootConversationId": "0f3c2a91-7b5e-4d0a-9c1e-2b6f8a4d3e10",
+    "workspacePaths": ["/work/project"],
+    "transcriptPath": "/home/user/.gemini/antigravity-cli/brain/0f3c2a91-7b5e-4d0a-9c1e-2b6f8a4d3e10/transcript.jsonl",
+    "artifactDirectoryPath": "/home/user/.gemini/antigravity-cli/brain/0f3c2a91-7b5e-4d0a-9c1e-2b6f8a4d3e10",
+    "modelName": "gemini-test",
+    "lastUserInput": "Add a cache to the service",
+    "hookEventName": "PreToolUse",
+    "cwd": "/work/project",
+    "stepIdx": 7,
+    "toolCall": {
+      "id": "call_ask_1",
+      "name": "ask_question",
+      "args": {
+        "questions": [
+          {
+            "question": "Which cache should the service use?",
+            "options": ["Redis", "In-memory"]
+          },
+          {
+            "question": "Which endpoints should be cached?",
+            "options": ["GET /items", "GET /users", "GET /orders"],
+            "is_multi_select": true
+          }
+        ]
+      }
+    }
+  }
+}

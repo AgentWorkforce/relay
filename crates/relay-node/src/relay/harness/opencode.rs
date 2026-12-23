@@ -21,7 +21,8 @@
 //! unfinished.
 //!
 //! Nobody answers a spawned agent's prompts, so its session's permission
-//! rules never ask (`permission_rules`). OpenCode loads the person's own
+//! rules never ask (`permission_rules`); its questions go to the question
+//! inbox instead, or get no answer and the agent goes on. OpenCode loads the person's own
 //! configuration, MCP servers included, as Codex and Claude do.
 
 mod detect;
@@ -68,7 +69,7 @@ pub const DESCRIPTOR: Descriptor = Descriptor {
     id: ID,
     label: "OpenCode",
     full_access: Some(FullAccess {
-        detail: "Spawned OpenCode runs with every permission set to allow. Off lets it read and edit files in its folder and refuses everything else, shell commands included.",
+        detail: "Spawned OpenCode runs with every permission set to allow. Off allows file work in its folder and questions in the owner's Agent Relay inbox.",
         default: true,
     }),
     billing: true,
@@ -99,9 +100,13 @@ const CONFINED: [&str; 7] = [
 /// A spawned session's permission rules (`POST /session`'s `permission`).
 /// OpenCode applies the last rule that matches and a session's rules after
 /// the person's configuration, so these decide. None asks: with full access
-/// everything is allowed; without, what `CONFINED` names is and the rest is
-/// refused, environment files included as OpenCode's own defaults guard
-/// them. Its question tool waits for the person, so it is never offered.
+/// everything is allowed; without, what `CONFINED` names and the two bounded
+/// Agent Relay inbox tools are, and the rest is refused, environment files
+/// included as OpenCode's own defaults guard them. Its question tool is
+/// allowed: Agent Relay reads each question from the server and hands it to
+/// the question inbox, whose answer is the tool's result, and answers one it
+/// cannot hand over with no answer, so a question never waits on a dialog
+/// nobody watches (`question::poll_opencode_questions`).
 pub fn permission_rules(full_access: bool) -> Value {
     let rule = |permission: &str, pattern: &str, action: &str| json!({"permission": permission, "pattern": pattern, "action": action});
     let mut rules = if full_access {
@@ -117,10 +122,12 @@ pub fn permission_rules(full_access: bool) -> Value {
             rule("read", "*.env", "deny"),
             rule("read", "*.env.*", "deny"),
             rule("read", "*.env.example", "allow"),
+            rule("ask_owner_question", "*", "allow"),
+            rule("get_owner_question", "*", "allow"),
         ]);
         rules
     };
-    rules.push(rule("question", "*", "deny"));
+    rules.push(rule("question", "*", "allow"));
     Value::Array(rules)
 }
 
@@ -201,6 +208,7 @@ impl OpenCodeAdapter {
                 logs: cx.spawn_logs(),
                 journal: managed.journal("opencode"),
                 opencode: opencode.clone(),
+                owner_socket: cx.opencode_owner_socket.clone(),
             }),
             managed,
             table: cx.table.clone(),
@@ -316,7 +324,7 @@ impl SpawnFacet for OpenCodeAdapter {
         let directory = std::fs::canonicalize(&launch.directory).map_err(|error| {
             LaunchError::Failed(format!("{}: {error}", launch.directory.display()))
         })?;
-        let binding = self
+        let mut binding = self
             .server
             .start(&ServerStart {
                 executable,
@@ -326,6 +334,7 @@ impl SpawnFacet for OpenCodeAdapter {
                 rules: permission_rules(launch.full_access),
             })
             .map_err(|error| LaunchError::Failed(format!("OpenCode could not start: {error}")))?;
+        binding.model_options = launch.model_options.clone();
         let target = Target::new(SessionKind::OpenCode, binding.session_id.clone());
         let process = SpawnedProcess {
             pid: binding.server_pid,
@@ -437,6 +446,8 @@ mod windows_tests {
             environment: None,
             systemd_run: None,
             t3_code: None,
+            antigravity: None,
+            opencode_owner_socket: None,
         };
         let adapter = OpenCodeAdapter::new(&cx);
         let sentence = "OpenCode is not available on Windows.".to_string();

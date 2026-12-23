@@ -44,6 +44,7 @@
 
 use crate::relay::delivery::policy::{Delivery, MessageRef};
 use crate::relay::links::Endpoint;
+pub use crate::relay::owner_input::Intent as OwnerInputIntent;
 use crate::relay::workspace::{Secret, DEFAULT_BASE_URL};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -179,6 +180,10 @@ impl Webhook {
 /// One session made reachable: the Relaycast agent that stands for it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Registration {
+    /// Local native-input instance. Assigned on registration, retained on
+    /// renewal, and never an authority grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_input_generation: Option<String>,
     pub name: String,
     #[serde(rename = "agentID")]
     pub agent_id: String,
@@ -513,6 +518,10 @@ pub struct ArchivedSession {
 /// A Relaycast leftover whose removal failed, retried until it is gone.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PendingCleanup {
+    /// A rollback may remove only this exact remote agent, never a later
+    /// registration that reuses its name. Absent on legacy name cleanups.
+    #[serde(rename = "agentID", default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     pub kind: CleanupKind,
     pub name: String,
     #[serde(rename = "baseURL")]
@@ -799,6 +808,10 @@ pub enum ReplyBinding {
     /// (mention, thread reply). The reply goes to that thread, which others
     /// read: allowed as a thread reply, never reported as direct.
     Thread,
+    /// The parent came from the requested exact address, in a channel thread
+    /// that others read: refused, however the address was learned. An exact
+    /// address asks for one agent, and the reply would reach them all.
+    SharedThread,
     /// No sender was recorded (a parent saved before destinations were
     /// kept, or a delivery that named none): refused, fail closed.
     Unrecorded,
@@ -841,7 +854,7 @@ impl ReplyRoute {
     }
 
     /// The DM conversation channel, when the parent is in one.
-    fn dm_channel(&self) -> Option<&str> {
+    pub(crate) fn dm_channel(&self) -> Option<&str> {
         self.channel_id
             .as_deref()
             .filter(|c| c.starts_with(crate::relay::spawn::drive::ONE_TO_ONE_DM_CHANNEL))
@@ -893,7 +906,10 @@ impl ReplyRoute {
             || (self.kind.as_deref() == Some("thread-reply") && self.dm_channel().is_some());
         if !in_dm {
             return match self.kind.as_deref() {
-                Some("mention") | Some("thread-reply") => ReplyBinding::Thread,
+                Some("mention") | Some("thread-reply") => match endpoint {
+                    Endpoint::Name(_) => ReplyBinding::Thread,
+                    Endpoint::Address(_) => ReplyBinding::SharedThread,
+                },
                 _ => ReplyBinding::Unverifiable,
             };
         }
@@ -1195,6 +1211,12 @@ pub struct Store {
         skip_serializing_if = "Option::is_none"
     )]
     pub pending_native_settlements: Option<Vec<PendingNativeSettlement>>,
+    /// Native selection is not authority and cannot be downgraded on retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_input_intents: Option<Vec<OwnerInputIntent>>,
+    /// Monotone retirement keys: stale writers cannot resurrect native pins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_owner_inputs: Option<BTreeSet<String>>,
     /// Explicit helper-read bindings and their durable consumption outbox.
     /// An omitted journal cannot create consumption evidence for old deliveries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1203,6 +1225,15 @@ pub struct Store {
     /// so stale writers cannot resurrect retired outbox rows or consume cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retired_native_reads: Option<BTreeSet<String>>,
+    /// Codex threads explicitly taken off the relay (lowercase thread id to
+    /// retirement time in ms): automatic activation leaves them off until
+    /// they show new activity (`store::retired_threads`).
+    #[serde(
+        rename = "retiredCodexThreads",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub retired_codex_threads: BTreeMap<String, i64>,
     /// Append-only host observations. Merge preserves history present in any snapshot.
     /// An offline rewrite that removes this field can erase history; an absent
     /// journal cannot authorize acceptance.
@@ -1278,6 +1309,8 @@ mod activation_failures;
 mod archives;
 pub mod ingress_records;
 mod merge_helpers;
+mod retired_threads;
+pub use retired_threads::{RETIRED_KEEP_MS, RETIRED_SETTLE_MS};
 
 /// A workspace-key rotation whose saved-copy rewrite has not landed: the
 /// superseded key, the origin it was found at, and the workspace id the
@@ -1373,12 +1406,35 @@ impl Store {
     /// Adds `registration`, replacing only the same session's earlier one.
     /// Refused (false) when another session holds the name.
     pub fn add(&mut self, registration: Registration, token: Secret) -> bool {
+        self.add_registration(registration, token, true)
+    }
+
+    /// The old aliases belong to a displaced relay. Let their presence expire
+    /// without sending any cleanup to that relay.
+    pub(super) fn add_relinked(&mut self, registration: Registration, token: Secret) -> bool {
+        self.add_registration(registration, token, false)
+    }
+
+    fn add_registration(
+        &mut self,
+        mut registration: Registration,
+        token: Secret,
+        clean_aliases: bool,
+    ) -> bool {
         if self
             .name_holder(&registration.name, &registration.target)
             .is_some()
         {
             return false;
         }
+        // Registered again: the thread is no longer retired.
+        self.clear_retired_thread(&registration.target);
+        registration.reconcile_owner_input_generations(
+            self.registrations.iter().find(|r| {
+                r.agent_id == registration.agent_id && r.base_url == registration.base_url
+            }),
+            self.retired_owner_inputs.as_ref(),
+        );
         let replaced: Vec<String> = self
             .registrations
             .iter()
@@ -1391,7 +1447,7 @@ impl Store {
             .filter(|r| r.target == registration.target)
             .cloned()
             .collect();
-        for old in replaced_registrations {
+        for old in &replaced_registrations {
             self.retire_replaced_native_reads(&old, std::slice::from_ref(&registration));
         }
         let retired: Vec<String> = self
@@ -1408,7 +1464,9 @@ impl Store {
         for name in &replaced {
             self.tokens.remove(name);
         }
-        self.queue_replaced_aliases(&registration);
+        if clean_aliases {
+            self.queue_replaced_aliases(&registration);
+        }
         self.registrations
             .retain(|r| r.target != registration.target);
         self.forget_activation_blocker(&registration.target.key());
@@ -1421,18 +1479,30 @@ impl Store {
         }
         self.tokens.insert(registration.name.clone(), token);
         self.registrations.push(registration);
+        self.retire_displaced_owner_input_registrations(&replaced_registrations);
         true
     }
 
     /// Replaces a registration in place, by name.
-    pub fn update(&mut self, registration: Registration) {
+    pub fn update(&mut self, mut registration: Registration) {
+        let prior = self
+            .registrations
+            .iter()
+            .filter(|r| r.name == registration.name)
+            .cloned()
+            .collect::<Vec<_>>();
         if let Some(existing) = self
             .registrations
             .iter_mut()
             .find(|r| r.name == registration.name)
         {
+            registration.reconcile_owner_input_generations(
+                Some(existing),
+                self.retired_owner_inputs.as_ref(),
+            );
             *existing = registration;
         }
+        self.retire_displaced_owner_input_registrations(&prior);
     }
 
     pub fn remove(&mut self, name: &str) {
@@ -1444,6 +1514,9 @@ impl Store {
             .collect();
         for registration in removed {
             self.retire_native_read_recipients(&registration, &registration.agent_ids());
+            for id in registration.agent_ids() {
+                self.retire_owner_input_recipient(&registration.base_url, &id);
+            }
         }
         let retired: Vec<String> = self
             .registrations
@@ -1492,18 +1565,34 @@ impl Store {
     }
 
     pub fn was_injected(&self, delivery_id: &str) -> bool {
+        if self.native_input_terminal(delivery_id)
+            == Some(crate::relay::owner_input::NativeTerminal::Injected)
+        {
+            return true;
+        }
         self.injected_delivery_ids
             .iter()
             .any(|id| id == delivery_id)
     }
 
     pub fn was_in_doubt(&self, delivery_id: &str) -> bool {
+        if self
+            .native_input_terminal(delivery_id)
+            .is_some_and(|terminal| terminal >= crate::relay::owner_input::NativeTerminal::InDoubt)
+        {
+            return true;
+        }
         self.in_doubt_delivery_ids
             .iter()
             .any(|id| id == delivery_id)
     }
 
     pub fn was_refused(&self, delivery_id: &str) -> bool {
+        if self.native_input_terminal(delivery_id)
+            == Some(crate::relay::owner_input::NativeTerminal::Refused)
+        {
+            return true;
+        }
         self.refused_delivery_ids.iter().any(|id| id == delivery_id)
             || self
                 .injected_delivery_ids
@@ -1558,6 +1647,10 @@ impl Store {
     }
 
     pub fn record_injected(&mut self, delivery_id: &str) {
+        self.record_owner_input_terminal(
+            delivery_id,
+            crate::relay::owner_input::NativeTerminal::Injected,
+        );
         if !self
             .injected_delivery_ids
             .iter()
@@ -1571,6 +1664,10 @@ impl Store {
     pub fn record_in_doubt(&mut self, delivery_id: &str) {
         self.record_injected(delivery_id);
         remember(&mut self.in_doubt_delivery_ids, delivery_id);
+        self.record_owner_input_terminal(
+            delivery_id,
+            crate::relay::owner_input::NativeTerminal::InDoubt,
+        );
     }
 
     pub fn record_refused(&mut self, delivery_id: &str) {
@@ -1578,6 +1675,10 @@ impl Store {
         // A plain ID protects older injectors; a versioned local marker in
         // the same established field keeps restart settlement fail-only.
         self.record_in_doubt(delivery_id);
+        self.record_owner_input_terminal(
+            delivery_id,
+            crate::relay::owner_input::NativeTerminal::Refused,
+        );
     }
 
     /// Independent windows: 1,000 ordinary injections and 1,000 refusals
@@ -2408,7 +2509,7 @@ mod merge;
 mod settings_extras;
 pub use settings_extras::SettingsExtras;
 pub mod spawn;
-pub use spawn::{SpawnOrigin, SpawnOwner, SpawnRequester};
+pub use spawn::{AgentRef, SessionRef, SpawnOrchestrator, SpawnOrigin, SpawnOwner, SpawnRequester};
 
 // MARK: The file
 
@@ -2548,10 +2649,25 @@ impl StoreFile {
                     })
                 }
             };
+            file.check_owner_input_capacity(&merged)?;
             file.write(&merged)?;
             file.baseline = merged.clone();
             Ok(merged)
         })
+    }
+
+    fn check_owner_input_capacity(&self, store: &Store) -> Result<(), StoreError> {
+        if store
+            .owner_input_intents
+            .as_ref()
+            .is_some_and(|pins| pins.len() > REMEMBERED_DELIVERIES)
+        {
+            return Err(StoreError::Write {
+                path: self.path.clone(),
+                reason: "The unresolved native input journal is full; no pins were evicted.".into(),
+            });
+        }
+        Ok(())
     }
 
     fn read(&self) -> Contents {
@@ -2699,7 +2815,7 @@ impl HandleState {
 
     fn saved(&mut self, saved: Store) {
         // A save adopts what other processes wrote, this setting included.
-        crate::relay::codex::compact::set_enabled(saved.hides_relay_messages());
+        crate::relay::codex::compact::adopt(saved.hides_relay_messages());
         crate::relay::session_tokens::set_enabled(saved.session_send_tokens_on());
         // The launch registrations are never saved: they stay as they are.
         let launch_gates = std::mem::take(&mut self.store.launch_gates);

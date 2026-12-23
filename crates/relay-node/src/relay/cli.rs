@@ -215,6 +215,26 @@ This is not a setup problem; the core is still running. Try again shortly.",
     ))
 }
 
+/// What to say when the session socket cannot be reached. A refused
+/// connection (`PermissionDenied`) is not a missing core: an agent's sandbox
+/// refuses it that way, Codex's whenever a command is not one its Agent
+/// Relay rules can read, as is a socket that belongs to another user.
+/// Saying "unavailable" there sent agents to report a dead core.
+fn connect_error(error: &std::io::Error, method: &str, path: &str, timeout: Duration) -> SafeError {
+    if timed_out(error) {
+        timeout_error(method, path, timeout)
+    } else if error.kind() == std::io::ErrorKind::PermissionDenied {
+        SafeError(format!(
+            "Access to Agent Relay's session socket was refused; the core may still be running. \
+Either the agent's sandbox refused the command, or the socket belongs to another user. In a \
+sandbox: {}",
+            crate::relay::hosted_mcp::QUOTING_RULE
+        ))
+    } else {
+        SafeError("Agent Relay's session socket is unavailable.".into())
+    }
+}
+
 /// How long a subscription may take. The core waits up to five minutes for
 /// a person to connect the provider in the browser
 /// (`integrations::CONNECT_WAIT`), then makes several cloud requests; a
@@ -316,9 +336,24 @@ pub(crate) fn other_builds_hint(directory: &Path, build: &Build) -> Option<Strin
 const STOP_HOOK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long it waits at SessionStart, where the core may first put the
-/// session on the relay (`outbound::codex_hook`); within the hook's own
-/// ten-second limit in `hooks.json`.
-const SESSION_START_TIMEOUT: Duration = Duration::from_secs(8);
+/// session on the relay (`outbound::codex_hook`): Codex's limit for the hook
+/// (`codex::stop_hook::HOOK_TIMEOUT_SECS`) less [`hook_start_margin`], so a
+/// slow start never gets the hook stopped while it waits.
+pub(crate) const SESSION_START_TIMEOUT: Duration = session_start_timeout(cfg!(windows));
+
+/// The part of Codex's hook limit kept back for everything around the
+/// SessionStart request: Codex starting the hook (through `cmd.exe` on
+/// Windows, where starting a process is slower, and more so after a
+/// compaction), reading its input, finding the socket and writing the answer.
+pub(crate) const fn hook_start_margin(windows: bool) -> Duration {
+    Duration::from_secs(if windows { 4 } else { 2 })
+}
+
+/// [`SESSION_START_TIMEOUT`] on Windows (`true`) or elsewhere.
+pub(crate) const fn session_start_timeout(windows: bool) -> Duration {
+    Duration::from_secs(crate::relay::codex::stop_hook::HOOK_TIMEOUT_SECS)
+        .saturating_sub(hook_start_margin(windows))
+}
 
 /// Agent Relay's Codex hook (`codex::stop_hook`), run after each tool call
 /// (PostToolUse), as a turn ends (Stop), as a session starts (SessionStart)
@@ -335,8 +370,37 @@ const SESSION_START_TIMEOUT: Duration = Duration::from_secs(8);
 pub fn codex_stop_hook(socket: Option<&Path>, build: &Build) -> Result<()> {
     let mut input = Vec::new();
     let _ = std::io::stdin().take(4 << 20).read_to_end(&mut input);
-    let (answer, receipt) = (|| -> Result<(Value, Option<(std::path::PathBuf, Vec<u8>)>)> {
-        let hook: Value = serde_json::from_slice(&input)?;
+    let (answer, receipt) = codex_hook_answer(&input, socket, build, SESSION_START_TIMEOUT);
+    let mut stdout = std::io::stdout();
+    write_codex_hook_answer(&mut stdout, &answer, || {
+        if let Some((socket, body)) = receipt {
+            // Output is already flushed; acknowledgement cannot replace it
+            // with {} or extend the normal hook budget substantially.
+            let _ = socket_response(
+                &socket,
+                "POST",
+                "/codex/stop-hook",
+                &body,
+                Duration::from_millis(250),
+            );
+        }
+    })
+}
+
+/// The core's socket and the body to acknowledge a startup answer with.
+type StartupReceipt = (std::path::PathBuf, Vec<u8>);
+
+/// The answer [`codex_stop_hook`] prints for the hook's `input`, and the
+/// startup receipt to acknowledge once it is printed: `{}` for any failure,
+/// a SessionStart that took longer than `session_start` included.
+fn codex_hook_answer(
+    input: &[u8],
+    socket: Option<&Path>,
+    build: &Build,
+    session_start: Duration,
+) -> (Value, Option<StartupReceipt>) {
+    (|| -> Result<(Value, Option<StartupReceipt>)> {
+        let hook: Value = serde_json::from_slice(input)?;
         let question = hook["hook_event_name"] == crate::relay::codex::stop_hook::QUESTION_EVENT;
         let mut body = json!({
             "session_id": hook["session_id"],
@@ -345,17 +409,28 @@ pub fn codex_stop_hook(socket: Option<&Path>, build: &Build) -> Result<()> {
             "stop_hook_active": hook["stop_hook_active"],
             "cwd": hook["cwd"],
         });
+        // The Codex home this hook runs in, whose inbox answers it
+        // (`codex::stop_hook::HomeHooks`).
+        let codex_home = codex_hook_home();
+        if let Some(home) = &codex_home {
+            body["codex_home"] = json!(home);
+        }
         // The question hook: the tool and the question, which the core
         // hands to question escalation.
         if question {
             body["tool_name"] = hook["tool_name"].clone();
             body["tool_input"] = hook["tool_input"].clone();
         }
+        // Why the session started (startup, resume, clear or compact): the
+        // core restores the reply guidance a compaction dropped.
+        if hook["hook_event_name"] == "SessionStart" && hook["source"].is_string() {
+            body["source"] = hook["source"].clone();
+        }
         let body = serde_json::to_vec(&body)?;
         let timeout = if question {
             QUESTION_HOOK_WAIT
         } else if hook["hook_event_name"] == "SessionStart" {
-            SESSION_START_TIMEOUT
+            session_start
         } else {
             STOP_HOOK_TIMEOUT
         };
@@ -373,8 +448,12 @@ pub fn codex_stop_hook(socket: Option<&Path>, build: &Build) -> Result<()> {
             .and_then(|object| object.remove("relayIdentityReceipt"))
             .and_then(|value| value.as_str().map(str::to_string))
             .map(|receipt| {
-                let body = serde_json::to_vec(&json!({"session_id":hook["session_id"],
-                    "hook_event_name":"RelayIdentityReceipt", "receipt":receipt}))?;
+                let mut body = json!({"session_id":hook["session_id"],
+                    "hook_event_name":"RelayIdentityReceipt", "receipt":receipt});
+                if let Some(home) = &codex_home {
+                    body["codex_home"] = json!(home);
+                }
+                let body = serde_json::to_vec(&body)?;
                 Ok::<_, anyhow::Error>((socket, body))
             })
             .transpose()?;
@@ -382,21 +461,21 @@ pub fn codex_stop_hook(socket: Option<&Path>, build: &Build) -> Result<()> {
     })()
     .ok()
     .filter(|(answer, _)| answer.is_object())
-    .unwrap_or_else(|| (json!({}), None));
-    let mut stdout = std::io::stdout();
-    write_codex_hook_answer(&mut stdout, &answer, || {
-        if let Some((socket, body)) = receipt {
-            // Output is already flushed; acknowledgement cannot replace it
-            // with {} or extend the normal hook budget substantially.
-            let _ = socket_response(
-                &socket,
-                "POST",
-                "/codex/stop-hook",
-                &body,
-                Duration::from_millis(250),
-            );
-        }
-    })
+    .unwrap_or_else(|| (json!({}), None))
+}
+
+/// What the hook reports when Codex cannot be given its answer.
+pub(crate) const CODEX_HOOK_WRITE_FAILED: &str = "Agent Relay hook could not write its answer to \
+    Codex (the hook was stopped or its output closed).";
+
+/// The Codex home Codex runs this hook in, as Codex picks it: its
+/// `CODEX_HOME`, else `~/.codex`. Named even when it is `~/.codex`, as the
+/// core's own default may be another home (its own `CODEX_HOME`).
+fn codex_hook_home() -> Option<String> {
+    let env = |key: &str| std::env::var(key).ok();
+    let home = crate::relay::codex::default_home(&env, &paths::home().ok()?);
+    let home = std::fs::canonicalize(&home).unwrap_or(home);
+    Some(home.to_string_lossy().into_owned())
 }
 
 /// Flush context to the host before acknowledging the startup response.
@@ -405,9 +484,12 @@ fn write_codex_hook_answer(
     answer: &Value,
     acknowledge: impl FnOnce(),
 ) -> Result<()> {
-    stdout.write_all(&serde_json::to_vec(answer)?)?;
-    stdout.write_all(b"\n")?;
-    stdout.flush()?;
+    let mut line = serde_json::to_vec(answer)?;
+    line.push(b'\n');
+    stdout
+        .write_all(&line)
+        .and_then(|()| stdout.flush())
+        .map_err(|_| SafeError(CODEX_HOOK_WRITE_FAILED.into()))?;
     acknowledge();
     Ok(())
 }
@@ -594,10 +676,18 @@ pub fn claude_question_hook(socket: Option<&Path>, build: &Build) -> Result<()> 
 /// can never break the session it observes. `--dev` selects Agent Relay
 /// Dev's session socket (and drains an unmigrated legacy `inbox-dev.d` if
 /// present, without reading production's `inbox.d`).
-pub fn devin_hook(development: bool) -> Result<()> {
+///
+/// `question` is the question hook (`devin-hook --question`): it hands
+/// `ask_user_question` over and never drains the inbox. A plain
+/// `devin-hook` at PreToolUse, the question hook of an earlier build, hands
+/// it over too.
+pub fn devin_hook(development: bool, question: bool) -> Result<()> {
     let mut input = Vec::new();
     let _ = std::io::stdin().take(4 << 20).read_to_end(&mut input);
     let payload = serde_json::from_slice::<Value>(&input).unwrap_or_else(|_| json!({}));
+    if question && payload["hook_event_name"] != crate::relay::devin::QUESTION_EVENT {
+        return Ok(());
+    }
     let home = match paths::home() {
         Ok(home) => home,
         Err(_) => return Ok(()),
@@ -983,6 +1073,54 @@ fn socket_response_with(
     timeout: Duration,
     headers: &[(&str, &str)],
 ) -> Result<(u16, Vec<u8>)> {
+    socket_response_with_peer(socket, method, path, body, timeout, headers)
+        .map(|(status, body, _)| (status, body))
+}
+
+/// Returns the peer verified on this exchange for callers that need its PID.
+pub(crate) fn socket_response_with_peer(
+    socket: &Path,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    timeout: Duration,
+    headers: &[(&str, &str)],
+) -> Result<(u16, Vec<u8>, crate::relay::peer::PeerCredentials)> {
+    socket_exchange_reading(socket, method, path, body, timeout, headers, false)
+        .map(|(status, body, peer)| (status, body.to_vec(), peer))
+}
+
+/// The longest answer the session socket client reads.
+const SOCKET_READ_LIMIT: usize = 4 * 1024 * 1024;
+
+/// One request whose answer may carry a secret (a leased credential): the
+/// read buffer is reserved at its full bound up front, so it never moves
+/// and leaves an unzeroed copy behind, and the answer is returned in place,
+/// zeroed when dropped.
+pub(crate) fn socket_response_sensitive(
+    socket: &Path,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<(u16, zeroize::Zeroizing<Vec<u8>>)> {
+    socket_exchange_reading(socket, method, path, body, timeout, &[], true)
+        .map(|(status, body, _)| (status, body))
+}
+
+fn socket_exchange_reading(
+    socket: &Path,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    timeout: Duration,
+    headers: &[(&str, &str)],
+    sensitive: bool,
+) -> Result<(
+    u16,
+    zeroize::Zeroizing<Vec<u8>>,
+    crate::relay::peer::PeerCredentials,
+)> {
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| timeout_error(method, path, timeout))?;
@@ -993,19 +1131,15 @@ fn socket_response_with(
             error.into()
         }
     };
-    let mut stream = BlockingCoreStream::connect_until(socket, deadline).map_err(|error| {
-        if timed_out(&error) {
-            timeout_error(method, path, timeout)
-        } else {
-            SafeError("Agent Relay's session socket is unavailable.".into())
-        }
-    })?;
-    if stream.peer_credentials().map(|peer| peer.uid).ok() != Some(current_uid()) {
-        return Err(SafeError(
-            "The session socket is not served by your own Agent Relay core.".into(),
-        )
-        .into());
-    }
+    let mut stream = BlockingCoreStream::connect_until(socket, deadline)
+        .map_err(|error| connect_error(&error, method, path, timeout))?;
+    let peer = stream
+        .peer_credentials()
+        .ok()
+        .filter(|peer| peer.uid == current_uid())
+        .ok_or_else(|| {
+            SafeError("The session socket is not served by your own Agent Relay core.".into())
+        })?;
     let content_type = if matches!(
         path,
         "/register"
@@ -1032,15 +1166,20 @@ fn socket_response_with(
     }
     write!(stream, "Connection: close\r\n\r\n").map_err(on_timeout)?;
     stream.write_all(body).map_err(on_timeout)?;
-    let mut response = Vec::new();
+    // Zeroed when dropped: an answer may carry a leased credential.
+    let mut response = zeroize::Zeroizing::new(if sensitive {
+        Vec::with_capacity(SOCKET_READ_LIMIT + 1)
+    } else {
+        Vec::new()
+    });
     (&mut stream)
-        .take(4 * 1024 * 1024 + 1)
+        .take(SOCKET_READ_LIMIT as u64 + 1)
         .read_to_end(&mut response)
         .map_err(on_timeout)?;
     if Instant::now() >= deadline {
         return Err(timeout_error(method, path, timeout).into());
     }
-    if response.len() > 4 * 1024 * 1024 {
+    if response.len() > SOCKET_READ_LIMIT {
         return Err(SafeError("The session socket response was too large.".into()).into());
     }
     let split = response
@@ -1053,12 +1192,78 @@ fn socket_response_with(
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|status| status.parse::<u16>().ok())
         .ok_or_else(|| SafeError("The session socket returned an unreadable status.".into()))?;
-    Ok((status, response[split + 4..].to_vec()))
+    // In place: the head is drained without reallocating.
+    response.drain(..split + 4);
+    Ok((status, response, peer))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A Codex worker's send was refused by its sandbox (EPERM) and the probe
+    // said the socket was unavailable, so the worker reported a dead core.
+    #[test]
+    fn a_refused_socket_is_not_reported_as_unavailable() {
+        let wait = Duration::from_secs(5);
+        let refused = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let text = connect_error(&refused, "POST", "/send?to=a", wait).0;
+        assert!(text.starts_with("Access to Agent Relay's session socket was refused"));
+        assert!(text.contains("the core may still be running"));
+        assert!(text.contains(crate::relay::hosted_mcp::QUOTING_RULE));
+        assert!(!text.contains("unavailable"));
+
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::ConnectionRefused,
+        ] {
+            let text = connect_error(&kind.into(), "POST", "/send", wait).0;
+            assert_eq!(
+                text, "Agent Relay's session socket is unavailable.",
+                "{kind:?}"
+            );
+        }
+        let late = connect_error(
+            &std::io::ErrorKind::TimedOut.into(),
+            "POST",
+            "/send?to=a",
+            wait,
+        )
+        .0;
+        assert!(late.starts_with("Agent Relay did not answer POST /send within 5 seconds."));
+    }
+
+    /// Codex's question hook with no core to reach prints `{}`, which Codex
+    /// takes as allow: the question shows in its dialog, never lost.
+    #[test]
+    fn the_codex_question_hook_lets_the_dialog_show_when_the_core_is_unreachable() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "fixtures/questions/codex-0.154-pre-tool-use-request-user-input.json"
+        ))
+        .unwrap();
+        let input = serde_json::to_vec(&fixture["input"]).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("no-core.sock");
+        let not_a_socket = temp.path().join("plain-file.sock");
+        std::fs::write(&not_a_socket, b"").unwrap();
+        for socket in [&missing, &not_a_socket] {
+            let (answer, receipt) = codex_hook_answer(
+                &input,
+                Some(socket),
+                &Build::Production,
+                SESSION_START_TIMEOUT,
+            );
+            assert_eq!(answer, json!({}), "{}", socket.display());
+            assert!(receipt.is_none());
+        }
+        let (answer, _) = codex_hook_answer(
+            b"not json",
+            Some(&missing),
+            &Build::Production,
+            SESSION_START_TIMEOUT,
+        );
+        assert_eq!(answer, json!({}));
+    }
 
     /// Failed writes/flushes must leave startup fallback available.
     #[test]
@@ -1097,6 +1302,123 @@ mod tests {
                 });
             assert_eq!(result.is_ok(), !fail_write && !fail_flush);
             assert_eq!(acknowledged, result.is_ok());
+            // cs#30: a hook whose output is gone says so, not "check your
+            // connection" (`cli::main`'s generic line).
+            if let Err(error) = result {
+                assert_eq!(
+                    error.downcast_ref::<SafeError>().unwrap().0,
+                    CODEX_HOOK_WRITE_FAILED
+                );
+            }
+        }
+        assert_eq!(
+            CODEX_HOOK_WRITE_FAILED,
+            "Agent Relay hook could not write its answer to Codex (the hook was stopped or its \
+             output closed)."
+        );
+    }
+
+    /// cs#30: the whole SessionStart hook run stays within Codex's limit for
+    /// it, with room for `cmd.exe` and the process start on Windows; other
+    /// platforms keep their eight seconds.
+    #[test]
+    fn the_session_start_wait_stays_within_codex_hook_limit() {
+        let limit = Duration::from_secs(crate::relay::codex::stop_hook::HOOK_TIMEOUT_SECS);
+        for windows in [true, false] {
+            let wait = session_start_timeout(windows);
+            assert!(!wait.is_zero(), "windows={windows}");
+            assert!(
+                wait + hook_start_margin(windows) <= limit,
+                "windows={windows}"
+            );
+        }
+        assert!(hook_start_margin(true) >= Duration::from_secs(4));
+        assert_eq!(session_start_timeout(true), Duration::from_secs(6));
+        assert_eq!(session_start_timeout(false), Duration::from_secs(8));
+        assert_eq!(SESSION_START_TIMEOUT, session_start_timeout(cfg!(windows)));
+    }
+
+    /// cs#30: a core that does not answer a SessionStart within the wait
+    /// gets `{}` printed, and the hook succeeds (exit 0), so Codex goes on.
+    #[test]
+    fn a_session_start_past_its_wait_prints_an_empty_answer() {
+        let (_directory, socket, held) = serve_once(|stream| async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            drop(stream);
+        });
+        let input = serde_json::to_vec(
+            &json!({"session_id": "019a0000-0000-7000-8000-000000000001",
+            "hook_event_name": "SessionStart", "source": "compact", "cwd": "/w"}),
+        )
+        .unwrap();
+        let started = Instant::now();
+        let (answer, receipt) = codex_hook_answer(
+            &input,
+            Some(&socket),
+            &Build::Production,
+            Duration::from_millis(200),
+        );
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        assert_eq!(answer, json!({}));
+        assert!(receipt.is_none());
+        let mut output = Vec::new();
+        write_codex_hook_answer(&mut output, &answer, || {}).unwrap();
+        assert_eq!(output, b"{}\n");
+        held.join().unwrap();
+    }
+
+    /// A SessionStart names its source to the core, which restores the
+    /// reply guidance after a compaction; other events send no source.
+    #[test]
+    fn the_session_start_source_reaches_the_core() {
+        for (event, source) in [("SessionStart", Some("compact")), ("Stop", None)] {
+            let (_directory, socket, served) = serve_once(|stream| async move {
+                let (read, mut write) = stream.into_split();
+                let mut reader = tokio::io::BufReader::new(read);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    if let Some(value) = line.strip_prefix("Content-Length: ") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body)
+                    .await
+                    .unwrap();
+                let answer = br#"{"ok":true,"data":{}}"#;
+                write
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                            answer.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                write.write_all(answer).await.unwrap();
+                serde_json::from_slice::<Value>(&body).unwrap()
+            });
+            let input = serde_json::to_vec(
+                &json!({"session_id": "019a0000-0000-7000-8000-000000000001",
+                "hook_event_name": event, "source": "compact"}),
+            )
+            .unwrap();
+            let (answer, _) = codex_hook_answer(
+                &input,
+                Some(&socket),
+                &Build::Production,
+                Duration::from_secs(5),
+            );
+            assert_eq!(answer, json!({}));
+            let sent = served.join().unwrap();
+            assert_eq!(sent["hook_event_name"], event);
+            assert_eq!(sent["source"].as_str(), source, "{event}");
         }
     }
 
@@ -1702,7 +2024,9 @@ mod tests {
     }
 }
 
-mod antigravity_hook;
+pub(crate) mod antigravity_hook;
 pub use antigravity_hook::antigravity_hook;
+mod antigravity_sidecar;
+pub use antigravity_sidecar::antigravity_sidecar;
 mod copilot_hook;
 pub use copilot_hook::copilot_hook;

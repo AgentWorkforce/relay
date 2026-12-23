@@ -86,6 +86,7 @@ impl CodexDiscoveryCache {
 
 impl LocalSessions {
     pub fn new(config: LocalConfig, table: Arc<dyn ProcessTable>) -> LocalSessions {
+        let codex_home_index = CodexHomeIndex::for_config(&config);
         LocalSessions {
             config,
             scans: table.clone(),
@@ -93,7 +94,9 @@ impl LocalSessions {
             fleet_owned: Default::default(),
             forced_repositories: Default::default(),
             codex_threads: Default::default(),
+            codex_other_threads: Default::default(),
             codex_loaded: Default::default(),
+            codex_home_index,
             codex_hook: None,
             managed: None,
             openclaw: Default::default(),
@@ -118,10 +121,12 @@ impl LocalSessions {
                 if partition != SessionPartition::Codex {
                     return Vec::new();
                 }
-                self.codex_threads
+                let retained = self
+                    .codex_threads
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
-                    .retained()
+                    .retained();
+                self.retained_codex_sessions(retained)
             })
         })
     }
@@ -163,6 +168,10 @@ impl LocalSessions {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .renamed(session_id, &title);
+        self.codex_other_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .renamed(session_id, &title);
         Ok(title)
     }
 
@@ -193,7 +202,13 @@ impl LocalSessions {
                 };
             }
         }
-        crate::relay::session_titles::capability(&self.config, &*self.table, source, session_id)
+        crate::relay::session_titles::capability(
+            &self.config,
+            &self.codex_home_index,
+            &*self.table,
+            source,
+            session_id,
+        )
     }
 
     pub(super) fn set_native_title(
@@ -206,6 +221,7 @@ impl LocalSessions {
             return self.set_codex_title(session_id, || {
                 crate::relay::session_titles::set(
                     &self.config,
+                    &self.codex_home_index,
                     &*self.table,
                     source,
                     session_id,
@@ -229,7 +245,14 @@ impl LocalSessions {
                 );
             }
         }
-        crate::relay::session_titles::set(&self.config, &*self.table, source, session_id, title)
+        crate::relay::session_titles::set(
+            &self.config,
+            &self.codex_home_index,
+            &*self.table,
+            source,
+            session_id,
+            title,
+        )
     }
 
     pub(super) fn discovered_sessions(&self) -> Vec<DiscoveredSession> {
@@ -336,7 +359,20 @@ impl LocalSessions {
         Some(found)
     }
 
+    /// Every shared Codex home's threads (`codex_homes_sessions`). Each
+    /// pass is also the background look at running Codex processes that
+    /// remembers a home known only from one's `CODEX_HOME`: it is listed in
+    /// Settings, unshared until the person turns it on.
     fn codex_sessions(&self) -> Option<Vec<DiscoveredSession>> {
+        self.config
+            .codex_homes
+            .remember_running(&*self.scans, &self.config.codex.home);
+        let default = self.default_codex_sessions();
+        self.codex_homes_sessions(default)
+    }
+
+    /// The default Codex home's threads, as before other homes.
+    fn default_codex_sessions(&self) -> Option<Vec<DiscoveredSession>> {
         let revision = self
             .codex_threads
             .lock()
@@ -350,13 +386,18 @@ impl LocalSessions {
         )
         .map(|mut rows| {
             let hook_ready = self.codex_hook.as_ref().is_some_and(|hook| hook.is_ready());
-            for (mut session, proof) in self.codex_runtime_sessions() {
-                // Runtime presence alone does not promise delivery. The
-                // trusted hook is a route into the next running turn, and
-                // the current proof still binds the root user chat, its
-                // owner, process incarnation, writer lock and rollout.
-                session.live = hook_ready
-                    && proof.current(&*self.table, self.config.uid, &self.config.codex.home);
+            for (mut session, proof) in self.codex_runtime_sessions_in(&self.config.codex) {
+                // A root chat can fall outside the recent page while its
+                // terminal (e.g. Orca's per-tab Codex) still drains the queue.
+                // Other runtime-only chats need the trusted turn hook.
+                let home = &self.config.codex.home;
+                session.live = if hook_ready {
+                    proof.current(&*self.table, self.config.uid, home)
+                } else {
+                    proof
+                        .terminal_executable(&*self.table, self.config.uid, home)
+                        .is_some()
+                };
                 if let Some(row) = rows.iter_mut().find(|row| row.target == session.target) {
                     row.live |= session.live;
                 } else {

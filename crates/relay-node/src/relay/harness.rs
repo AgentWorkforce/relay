@@ -13,9 +13,12 @@
 //! behind `messaging::MessagingHarness`.
 //!
 //! Adding a harness is one module here and one line in `BUILTINS`; nothing
-//! else names harnesses. The apps render the per-harness settings from the
+//! else names harnesses. The one exception is `HarnessContext::antigravity`:
+//! a spawned `agy` shares the core's Antigravity hook inbox with the
+//! Antigravity hooks, so the core hands it to the context. The apps render the per-harness settings from the
 //! descriptors the core publishes (`SpawnStatus::harness_descriptors`).
 
+pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod devin;
@@ -57,6 +60,7 @@ static BUILTINS: &[Builtin] = &[
     muse::BUILTIN,
     devin::BUILTIN,
     droid::BUILTIN,
+    agy::BUILTIN,
 ];
 
 /// Harnesses known by id but offered only where a build of the core opts in
@@ -185,6 +189,14 @@ pub struct HarnessContext {
     /// The T3 Code access a build of the core installed (`t3::install`):
     /// with it, and only with it, the registry has a T3 Code adapter.
     pub t3_code: Option<Arc<dyn t3::T3CodeAccess>>,
+    /// The core's Antigravity hook inbox, which a spawned `agy` claims each
+    /// message from before writing it to its input (`agy`). `None` when
+    /// this context was not given the inbox (`HarnessContext::system` gives
+    /// none; the core's own context does): a spawned `agy` then writes each
+    /// message to its input without claiming it from the hooks first.
+    pub antigravity: Option<crate::relay::antigravity::AntigravityConfig>,
+    /// The core's session socket for OpenCode's managed owner-inbox tools.
+    pub opencode_owner_socket: Option<PathBuf>,
 }
 
 impl HarnessContext {
@@ -205,6 +217,8 @@ impl HarnessContext {
             environment: None,
             systemd_run: crate::relay::spawn::launch::systemd_run(&lookup, &|path| path.exists()),
             t3_code: t3::installed(),
+            antigravity: None,
+            opencode_owner_socket: None,
         }
     }
 
@@ -272,6 +286,11 @@ pub(crate) fn await_ended<F: SpawnFacet + ?Sized>(
 /// Starting agents headless and watching them: the per-harness half of the
 /// spawn module's `Spawner` and `Observe`. Every method may block.
 pub trait SpawnFacet: Send + Sync {
+    /// Some older installs can select a model but have no effort control.
+    fn supports_effort(&self) -> bool {
+        true
+    }
+
     /// Whether `target`, a session a spawn saved, is one this harness
     /// started: alive, stop and observe are asked of the facet that owns it.
     fn owns(&self, target: &Target) -> bool;
@@ -282,6 +301,20 @@ pub trait SpawnFacet: Send + Sync {
     /// agent as a copy of it (`Launch::fork`). Blocking.
     fn fork_directory(&self, _target: &Target) -> Option<PathBuf> {
         None
+    }
+    /// Every login folder this harness watches, shared or not, for a spawn
+    /// to run under (`Launch::account`); `None` when it has no logins to
+    /// choose between, so a spawn naming one is refused.
+    fn accounts(&self) -> Option<Vec<crate::relay::spawn::account::SpawnAccount>> {
+        None
+    }
+    /// Whether it can start an agent under `account`, a folder
+    /// [`Self::accounts`] lists as shared, even though its default login
+    /// cannot host one (`HarnessAdapter::detect` is not `Installed::Yes`).
+    /// Blocking: it reads the folder. `false` whenever that cannot be
+    /// confirmed, so a spawn is never admitted on a guess.
+    fn spawnable_in(&self, _account: &std::path::Path) -> bool {
+        false
     }
     /// The session and process of a spawn a restart interrupted, from what
     /// its intent recorded.
@@ -306,10 +339,29 @@ pub trait SpawnFacet: Send + Sync {
     fn deliver(&self, _target: &Target, _message: &Message) -> Option<InjectOutcome> {
         None
     }
+    fn observe_native_receipt(&self, _target: &Target, _message_id: &str) -> Option<InjectOutcome> {
+        None
+    }
+    /// Carry the owner's last-admission verdict through harness preflight.
+    /// Facets that wait on a writer override this and check after that wait.
+    fn deliver_checked(
+        &self,
+        target: &Target,
+        message: &Message,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        let _ = (target, message, admit);
+        Some(InjectOutcome::Refused(
+            "This harness has no guarded native owner route.".into(),
+        ))
+    }
     /// Whether a message may reach `target`'s agent as its own user turn,
     /// over a channel of its harness (`Message::native`).
     fn native_input(&self, _target: &Target) -> bool {
         false
+    }
+    fn owner_native_supported(&self, target: &Target) -> bool {
+        self.native_input(target)
     }
     /// Takes up `target`'s pending permission requests and writes the
     /// answers due, where its harness's channel carries them: `Some(false)`
@@ -447,7 +499,8 @@ mod tests {
                 grok::ID,
                 muse::ID,
                 devin::ID,
-                droid::ID
+                droid::ID,
+                agy::ID
             ]
         );
         assert_eq!(HarnessId::from_name("codex"), Some(codex::ID));
@@ -457,6 +510,9 @@ mod tests {
         assert_eq!(opencode::ID.label(), "OpenCode");
         assert_eq!(HarnessId::from_name("grok"), Some(grok::ID));
         assert_eq!(grok::ID.capability(), "spawn:grok");
+        assert_eq!(HarnessId::from_name("agy"), Some(agy::ID));
+        assert_eq!(agy::ID.capability(), "spawn:agy");
+        assert_eq!(agy::ID.label(), "Antigravity CLI");
         assert_eq!(HarnessId::from_name("Codex"), None);
         assert_eq!(HarnessId::from_name("aider"), None);
         assert_eq!(codex::ID.capability(), "spawn:codex");
@@ -502,11 +558,11 @@ mod tests {
             serde_json::to_value(published()).unwrap(),
             serde_json::json!([
                 {"id": "codex", "label": "Codex", "billing": true,
-                 "full_access": {"detail": "Full access removes the sandbox for spawned Codex. Approval requests can be answered remotely; off keeps Codex in its workspace folder.", "default_on": true}},
+                 "full_access": {"detail": "Full access lets spawned Codex run outside the sandbox and use shell commands and MCP tools without approval prompts. Off uses the workspace sandbox, and its approval prompts go to the agent that spawned it, or to you if that agent cannot answer them.", "default_on": true}},
                 {"id": "claude", "label": "Claude", "billing": true,
-                 "full_access": {"detail": "Spawned Claude runs with --dangerously-skip-permissions. Off lets it edit files; anything else that would ask can be answered remotely.", "default_on": true}},
+                 "full_access": {"detail": "Spawned Claude runs with --dangerously-skip-permissions. Off lets it edit files; anything else that would ask goes to the agent that spawned it, or to you if that agent cannot answer it.", "default_on": true}},
                 {"id": "opencode", "label": "OpenCode", "billing": true,
-                 "full_access": {"detail": "Spawned OpenCode runs with every permission set to allow. Off lets it read and edit files in its folder and refuses everything else, shell commands included.", "default_on": true}},
+                 "full_access": {"detail": "Spawned OpenCode runs with every permission set to allow. Off allows file work in its folder and questions in the owner's Agent Relay inbox.", "default_on": true}},
                 {"id": "grok", "label": "Grok", "billing": true,
                  "full_access": {"detail": "Spawned Grok runs with --always-approve and without its sandbox. Off runs it in Grok's workspace sandbox, which keeps it to its workspace folder.", "default_on": true}},
                 {"id": "muse", "label": "Muse Code", "billing": true,
@@ -514,6 +570,8 @@ mod tests {
                 {"id": "devin", "label": "Devin", "billing": true,
                  "full_access": {"detail": "Spawned Devin uses dangerous permission mode. Off uses accept-edits and permits only the private Agent Relay send tool; other approval requests are refused.", "default_on": false}},
                 {"id": "droid", "label": "Factory Droid", "billing": true},
+                {"id": "agy", "label": "Antigravity CLI", "billing": true,
+                 "full_access": {"detail": "Spawned agy runs with --dangerously-skip-permissions. Off uses its accept-edits mode, which lets it edit files; anything else that would ask for approval cannot be answered remotely.", "default_on": true}},
             ])
         );
     }
@@ -548,6 +606,8 @@ mod tests {
         assert_eq!(owner(SessionKind::Grok), Some(grok::ID));
         assert_eq!(owner(SessionKind::GrokOpen), None);
         assert_eq!(owner(SessionKind::MuseOpen), Some(muse::ID));
+        // Antigravity chats are agy's only once it started them.
+        assert_eq!(owner(SessionKind::Antigravity), None);
         assert!(registry
             .spawner_of(&Target::new(SessionKind::Devin, "d"))
             .is_none());

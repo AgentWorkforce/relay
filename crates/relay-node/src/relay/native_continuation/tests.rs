@@ -17,13 +17,42 @@ mod fake_relaycast;
 
 #[cfg(unix)]
 mod explicit_consume;
+#[cfg(unix)]
+mod owner_input;
 
 struct SignedIn {
     base: String,
     owner: String,
     user: Mutex<Option<String>>,
+    owner_input: Mutex<Option<crate::relay::cloud_session::OwnerInputAttestation>>,
+    owner_input_pending: AtomicBool,
+    owner_input_verdict: Mutex<Option<crate::relay::cloud_session::OwnerInputVerdict>>,
+    user_after_owner_input: Mutex<Option<String>>,
 }
 impl CloudAccess for SignedIn {
+    fn attest_owner_input(
+        &self,
+        _: crate::relay::cloud_session::OwnerInputBinding,
+    ) -> BoxFuture<'_, crate::relay::cloud_session::OwnerInputVerdict> {
+        Box::pin(async {
+            if self.owner_input_pending.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            if let Some(user) = self.user_after_owner_input.lock().unwrap().take() {
+                *self.user.lock().unwrap() = Some(user);
+            }
+            if let Some(verdict) = self.owner_input_verdict.lock().unwrap().clone() {
+                return verdict;
+            }
+            use crate::relay::cloud_session::OwnerInputVerdict;
+            self.owner_input
+                .lock()
+                .unwrap()
+                .clone()
+                .map(OwnerInputVerdict::Verified)
+                .unwrap_or(OwnerInputVerdict::NotOwner)
+        })
+    }
     fn agent_owner(&self) -> Option<crate::relay::cloud_session::AgentOwner> {
         None
     }
@@ -87,24 +116,87 @@ impl Drop for BlockFixtureStore {
 
 #[derive(Default)]
 struct Native {
+    attempts: std::sync::atomic::AtomicUsize,
     ready: AtomicBool,
     receipts: AtomicBool,
     busy: AtomicBool,
     refused_message: Mutex<Option<String>>,
     allowed_peer: Mutex<Option<String>>,
+    peer_attempts: std::sync::atomic::AtomicUsize,
+    peer_save_fault: Mutex<Option<std::path::PathBuf>>,
+    peer_journal_fault: Mutex<Option<std::path::PathBuf>>,
+    peer_outcome: Mutex<Option<InjectOutcome>>,
+    handoff_delivered: AtomicBool,
+    handoff_probes: std::sync::atomic::AtomicUsize,
+    input_turn: Mutex<Option<String>>,
+    input_store_snapshot: Mutex<Option<crate::relay::inject::InputStore>>,
+    required_input_store: Mutex<Option<crate::relay::inject::InputStore>>,
     busy_save_fault: Mutex<Option<std::path::PathBuf>>,
     store_block: Mutex<Option<BlockFixtureStore>>,
     reserved: AtomicBool,
     probe: Mutex<Option<Arc<Probe>>>,
     calls: Mutex<Vec<(String, String)>>,
+    origins: Mutex<Vec<(Option<String>, Option<String>, String, String)>>,
     fast_routes: Mutex<Vec<bool>>,
 }
 impl Injector for Native {
+    fn input_store(&self, _: &Target, _: &str) -> Option<crate::relay::inject::InputStore> {
+        self.input_store_snapshot.lock().unwrap().clone()
+    }
+    fn progress_input_handoff(
+        &self,
+        _: &Target,
+        message: &str,
+        _: &str,
+        _: Option<&crate::relay::inject::InputStore>,
+        _: bool,
+    ) -> Option<InjectOutcome> {
+        self.handoff_probes.fetch_add(1, Ordering::SeqCst);
+        (self.allowed_peer.lock().unwrap().as_deref() == Some(message)
+            && self.handoff_delivered.load(Ordering::SeqCst))
+        .then_some(InjectOutcome::Delivered)
+    }
     fn inject(&self, _: &Target, message_id: &str, _: &str) -> InjectOutcome {
         if self.allowed_peer.lock().unwrap().as_deref() == Some(message_id) {
-            return InjectOutcome::Delivered;
+            self.peer_attempts.fetch_add(1, Ordering::SeqCst);
+            if let Some(path) = self.peer_save_fault.lock().unwrap().take() {
+                *self.store_block.lock().unwrap() = Some(BlockFixtureStore::new(path));
+            }
+            if let Some(root) = self.peer_journal_fault.lock().unwrap().take() {
+                crate::platform::fs::set_mode(&root, 0o500).unwrap();
+            }
+            return self
+                .peer_outcome
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(InjectOutcome::Delivered);
         }
         panic!("unexpected peer input for fixture message {message_id}")
+    }
+    fn consumed_input(&self, _: &Target, message_id: &str, _: &str) -> Option<String> {
+        if self.allowed_peer.lock().unwrap().as_deref() != Some(message_id) {
+            return None;
+        }
+        self.input_turn.lock().unwrap().clone()
+    }
+    fn consumed_input_in_store(
+        &self,
+        target: &Target,
+        message: &str,
+        text: &str,
+        store: Option<&crate::relay::inject::InputStore>,
+    ) -> Option<String> {
+        if self
+            .required_input_store
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|expected| Some(expected) != store)
+        {
+            return None;
+        }
+        self.consumed_input(target, message, text)
     }
     fn final_answer(&self, _: &Target, _: &str) -> Option<String> {
         None
@@ -134,7 +226,7 @@ impl Injector for Native {
         registration: &Registration,
         route: &DeliveryRoute<'_>,
         text: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
         accepted: &(dyn Fn(crate::relay::codex::TurnReceipt) + Send + Sync),
     ) -> InjectOutcome {
         if self.busy.load(Ordering::SeqCst) {
@@ -165,11 +257,12 @@ impl Injector for Native {
         _: &Registration,
         route: &DeliveryRoute<'_>,
         text: &str,
-        admit: &(dyn Fn() -> bool + Send + Sync),
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> InjectOutcome {
         assert!(route.native);
-        if !admit() {
-            return InjectOutcome::Refused("authority changed".into());
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        if let Err(outcome) = admit.check() {
+            return outcome;
         }
         if !self.ready.load(Ordering::SeqCst) {
             return if self.reserved.load(Ordering::SeqCst) {
@@ -182,6 +275,12 @@ impl Injector for Native {
             .lock()
             .unwrap()
             .push((route.message_id.into(), text.into()));
+        self.origins.lock().unwrap().push((
+            route.sender_id.map(str::to_string),
+            route.sender_address.map(str::to_string),
+            route.delivery_id.into(),
+            route.message_id.into(),
+        ));
         self.fast_routes
             .lock()
             .unwrap()
@@ -236,6 +335,10 @@ async fn fixture_with_poll(kind: &str, cadence: Option<Duration>) -> Fixture {
         base: server.base_url.clone(),
         owner: owner.id.clone(),
         user: Mutex::new(Some("person".into())),
+        owner_input: Mutex::new(None),
+        owner_input_pending: AtomicBool::new(false),
+        owner_input_verdict: Mutex::new(None),
+        user_after_owner_input: Mutex::new(None),
     });
     let mut config = config(home.path());
     if let Some(cadence) = cadence {
@@ -357,6 +460,7 @@ async fn cloud_attestation_for_renamed_alias_enables_fast_on_canonical_native_se
                 .find(|item| item.agent_id == registration.agent_id)
                 .unwrap();
             original.alias = Some(crate::relay::store::AgentAlias {
+                owner_input_generation: None,
                 name: alias.name.clone(),
                 agent_id: alias.id.clone(),
                 token: Secret::new(alias.token.clone()),
@@ -977,8 +1081,8 @@ async fn native_settlement_terminal_before_submission(opt_out: bool) {
     }
 
     if opt_out {
-        // The background drain may route the later message as soon as the original fails.
-        *native.allowed_peer.lock().unwrap() = Some(later_message);
+        // Disabling native continuation must not send the owner's later
+        // message through the peer injector. That route panics in this fixture.
         core.store
             .update(|store| store.mobile_native_continuation = Some(false))
             .unwrap();
@@ -1011,7 +1115,7 @@ async fn native_settlement_terminal_before_submission(opt_out: bool) {
             .is_empty());
     }
 
-    let expected = if opt_out { "acked" } else { "settled" };
+    let expected = if opt_out { "failed" } else { "settled" };
     tokio::time::timeout(Duration::from_secs(10), async {
         while server.delivery_state(&later_id).unwrap().state == "queued" {
             core.handle_native_fixture(&later, &registration).await;
@@ -1021,6 +1125,12 @@ async fn native_settlement_terminal_before_submission(opt_out: bool) {
     .await
     .unwrap();
     assert_eq!(server.delivery_state(&later_id).unwrap().state, expected);
+    if opt_out {
+        assert!(native.calls.lock().unwrap().is_empty());
+        assert!(server
+            .calls("POST", &format!("/v1/deliveries/{later_id}/ack"))
+            .is_empty());
+    }
 }
 
 #[cfg(unix)]

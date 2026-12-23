@@ -34,6 +34,12 @@ pub struct Shortfall {
     pub error: io::Error,
 }
 
+#[derive(Debug)]
+pub enum CheckedWriteError<E> {
+    Write(Shortfall),
+    Admission(E),
+}
+
 impl DeadlineWriter {
     pub fn new(mut target: impl Write + Send + 'static) -> DeadlineWriter {
         let (requests, work) = mpsc::channel::<Vec<u8>>();
@@ -118,16 +124,36 @@ impl DeadlineWriter {
         start: Instant,
         finish: Instant,
     ) -> Result<(), Shortfall> {
-        let unsent = |error| Shortfall {
-            written: 0,
-            in_doubt: false,
-            error,
+        self.write_counted_checked(bytes, start, finish, &|| {
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .map_err(|error| match error {
+            CheckedWriteError::Write(shortfall) => shortfall,
+            CheckedWriteError::Admission(never) => match never {},
+        })
+    }
+
+    pub fn write_counted_checked<E>(
+        &mut self,
+        bytes: &[u8],
+        start: Instant,
+        finish: Instant,
+        admit: &dyn Fn() -> Result<(), E>,
+    ) -> Result<(), CheckedWriteError<E>> {
+        let unsent = |error| {
+            CheckedWriteError::Write(Shortfall {
+                written: 0,
+                in_doubt: false,
+                error,
+            })
         };
         if self.pending {
             self.wait(start).map_err(unsent)?;
         }
+        admit().map_err(CheckedWriteError::Admission)?;
         self.begin(bytes).map_err(unsent)?;
         self.finish_counted(start, finish)
+            .map_err(CheckedWriteError::Write)
     }
 
     fn begin(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -278,5 +304,36 @@ mod tests {
         assert_eq!(shortfall.error.kind(), ErrorKind::TimedOut);
         assert_eq!((shortfall.written, shortfall.in_doubt), (5, true));
         assert!(started.elapsed() >= Duration::from_millis(300));
+    }
+    #[test]
+    fn admission_is_checked_after_a_prior_write_finishes_without_sending_new_bytes() {
+        let (mut writer, gate, got, blocked) = stuck(0);
+        let _release = ReleaseOnDrop(gate.clone());
+        writer.begin(b"prior\n").unwrap();
+        blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+        let authority = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let current = authority.clone();
+        let releaser = std::thread::spawn(move || {
+            current.store(false, Ordering::SeqCst);
+            release(&gate);
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let result = writer.write_counted_checked(b"expired\n", deadline, deadline, &|| {
+            if authority.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err("proof expired")
+            }
+        });
+        releaser.join().unwrap();
+        assert!(matches!(
+            result,
+            Err(CheckedWriteError::Admission("proof expired"))
+        ));
+        assert_eq!(got.lock().unwrap().as_slice(), b"prior\n");
+        writer
+            .write_counted_checked(b"fresh\n", deadline, deadline, &|| Ok::<_, &str>(()))
+            .unwrap();
+        assert_eq!(got.lock().unwrap().as_slice(), b"prior\nfresh\n");
     }
 }

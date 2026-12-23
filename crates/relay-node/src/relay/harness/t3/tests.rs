@@ -404,6 +404,8 @@ fn launch_in(directory: &Path) -> Launch {
         message_id: crate::relay::store::random_uuid(),
         session_id: crate::relay::store::random_uuid(),
         fork: None,
+        account: None,
+        model_options: Default::default(),
     }
 }
 
@@ -424,6 +426,7 @@ fn message<'a>(delivery_id: &'a str) -> Message<'a> {
         message_id: "msg-1",
         text: "hello from relay",
         native: false,
+        codex_full_access_cwd: None,
     }
 }
 
@@ -864,11 +867,16 @@ fn a_restart_finds_only_threads_it_recorded() {
     let world = world();
     let (request, launched, _) = launch(&world).unwrap();
     let intent = |target: Option<Target>| Intent {
+        orchestrator: None,
+        task_id: None,
+        account: None,
         invocation_id: "inv_t1".into(),
         gate_launch: false,
         name: "reviewer".into(),
         harness: ID,
         approval_profile: None,
+        approval_profile_defaulted: false,
+        codex_full_access: false,
         node_id: "node_desktop_1".into(),
         node_name: "desktop".into(),
         title: "Review".into(),

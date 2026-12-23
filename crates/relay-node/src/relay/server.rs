@@ -492,9 +492,14 @@ pub async fn call_from(
             "Agent Relay core is stopping.",
         ));
     }
-    if crate::relay::person_guard::PERSON_CONTROL_METHODS.contains(&name) {
+    let approved_end_id = if name == method::AgentsEnd::NAME {
+        crate::relay::person_guard::admit_agent_end(core, context, &raw).await?
+    } else if crate::relay::person_guard::PERSON_CONTROL_METHODS.contains(&name) {
         crate::relay::person_guard::admit_person_control(core, context).await?;
-    }
+        None
+    } else {
+        None
+    };
     if core.plugins.account.is_none() && needs_account(core, name) {
         return Err(no_such_method());
     }
@@ -522,13 +527,18 @@ pub async fn call_from(
             answer::<method::WorkspaceVerify, _>(raw, |_| core.verify_workspace()).await
         }
         _ => {
-            let answer = match methods::call(core, context, name, raw.clone()).await {
-                Some(answer) => Some(answer),
-                None => match local_methods::call_from(core, context, name, raw.clone()).await {
+            let answer =
+                match methods::call(core, context, name, raw.clone(), approved_end_id.as_deref())
+                    .await
+                {
                     Some(answer) => Some(answer),
-                    None => extension_call(core, context, name, raw).await,
-                },
-            };
+                    None => {
+                        match local_methods::call_from(core, context, name, raw.clone()).await {
+                            Some(answer) => Some(answer),
+                            None => extension_call(core, context, name, raw).await,
+                        }
+                    }
+                };
             answer.unwrap_or_else(|| Err(no_such_method()))
         }
     }

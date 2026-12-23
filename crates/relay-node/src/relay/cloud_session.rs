@@ -24,6 +24,45 @@ pub struct CloudAccount {
     pub user_id: Option<String>,
 }
 
+/// Exact message/session binding for a server-verified owner-operated bot.
+/// This is an internal account-adapter seam, never a wire input accepted
+/// from an agent. The adapter must obtain it from authenticated platform
+/// state, not names, provider metadata, roster descriptions or message text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerInputBinding {
+    pub workspace_id: String,
+    pub owner_user_id: String,
+    pub sender_agent_id: String,
+    pub recipient_agent_id: String,
+    pub session_id: String,
+    pub message_id: String,
+}
+
+/// A short-lived positive platform verdict for exactly `binding`.
+/// No approval, permission answer or publishing entitlement is granted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerInputAttestation {
+    pub binding: OwnerInputBinding,
+    pub expires_at_ms: i64,
+}
+
+/// An authenticated platform verdict for one exact owner-input binding.
+/// Transport, decoding and validation failures are never a negative verdict.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnerInputVerdict {
+    Verified(OwnerInputAttestation),
+    /// The platform proved there is no current or historical owner-bot root.
+    NotOwner,
+    /// The platform rejected this message/binding or its owner-root eligibility.
+    Refused,
+    /// A verdict could not be established. Retry without submitting input.
+    Unavailable,
+    /// This account adapter deliberately implements no bot classification.
+    /// Fresh messages retain legacy peer handling; a prior native selection
+    /// still waits. Never use this for a failed or malformed lookup.
+    Unsupported,
+}
+
 /// The attached install's person and workspace, whom session agents are
 /// registered for. Relaycast credits an agent's messages to
 /// `cloud_user_id`; `owner_hash` groups agents under people on the roster.
@@ -76,9 +115,14 @@ pub enum CloudError {
     Status {
         status: u16,
         message: Option<String>,
+        /// Cloud's machine-readable error code, if it sent one.
+        code: Option<String>,
     },
     /// Cloud could not be reached, or answered with something unreadable.
     Unreachable,
+    /// Cloudflare Access in front of the site turned the request away; the
+    /// message says what to set ([`crate::relay::cf_access`]).
+    AccessBlocked(String),
     /// The workspace is gate-only (a 403 whose error is `gate_only`): the
     /// call is not made there, and agents and the person message through
     /// relaygate instead. `relaygate_url` is the gate the answer named
@@ -102,6 +146,7 @@ impl std::fmt::Display for CloudError {
                 )
             }
             CloudError::Unreachable => f.write_str("Agent Relay could not be reached."),
+            CloudError::AccessBlocked(message) => f.write_str(message),
             CloudError::GateOnly { .. } => {
                 f.write_str("This workspace is gate-only: messaging goes through relaygate.")
             }
@@ -111,6 +156,15 @@ impl std::fmt::Display for CloudError {
 
 impl std::error::Error for CloudError {}
 
+impl From<cloud_http::Unreachable> for CloudError {
+    fn from(error: cloud_http::Unreachable) -> CloudError {
+        match error.access_blocked() {
+            Some(message) => CloudError::AccessBlocked(message.to_string()),
+            None => CloudError::Unreachable,
+        }
+    }
+}
+
 pub trait CloudAccess: Send + Sync + 'static {
     /// The signed-in account, or `None`.
     fn account(&self) -> Option<CloudAccount>;
@@ -118,6 +172,19 @@ pub trait CloudAccess: Send + Sync + 'static {
     /// Whom session agents are registered for: the attached install's
     /// person, or `None` while no install is attached.
     fn agent_owner(&self) -> Option<AgentOwner>;
+
+    /// Attests that the stored message's immutable sender is an active
+    /// owner-operated bot subscribed by this exact owner in this workspace.
+    /// Implementations must verify the stored message and recipient/session
+    /// against the platform binding. Errors, timeout and malformed responses
+    /// are Unavailable, never NotOwner or Unsupported. Only an authenticated
+    /// negative verdict is NotOwner; an exact denial is Refused. Older account
+    /// adapters explicitly return Unsupported, preserving fresh peer handling
+    /// but never downgrading an existing native selection. No verdict grants
+    /// approval, and sender labels or caller-supplied assertions are not proof.
+    fn attest_owner_input(&self, _binding: OwnerInputBinding) -> BoxFuture<'_, OwnerInputVerdict> {
+        Box::pin(async { OwnerInputVerdict::Unsupported })
+    }
 
     /// Whether the desktop identity sync may hand this computer's agent
     /// tokens to Cloud with the session `request` would use now: not when
@@ -150,6 +217,45 @@ pub trait CloudAccess: Send + Sync + 'static {
     /// session renewed as `request` would renew it. `None` when signed out.
     fn credential(&self, _refused: Option<Secret>) -> BoxFuture<'_, Option<(String, Secret)>> {
         Box::pin(async { None })
+    }
+
+    /// Sends a body containing a registration credential only as the exact
+    /// account and sign-in generation that authorized it. Keeps the HTTP
+    /// status and response metadata for the bound caller.
+    fn request_for_account<'a>(
+        &'a self,
+        account: &'a CloudAccount,
+        generation: u64,
+        method: &'static str,
+        path: String,
+        body: Value,
+    ) -> BoxFuture<'a, Result<Answer, CloudError>> {
+        Box::pin(async move {
+            let still_bound = || {
+                self.account().as_ref() == Some(account)
+                    && self.may_sync_identities()
+                    && self.identity_sync_generation() == generation
+            };
+            if !still_bound() {
+                return Err(CloudError::Rejected);
+            }
+            let (site, bearer) = self.credential(None).await.ok_or(CloudError::Rejected)?;
+            if site != account.site_url || !still_bound() {
+                return Err(CloudError::Rejected);
+            }
+            let reply = api_answer(&site, &bearer, method, &path, Some(body.clone())).await?;
+            if reply.status != 401 || !still_bound() {
+                return Ok(reply);
+            }
+            let (site, bearer) = self
+                .credential(Some(bearer))
+                .await
+                .ok_or(CloudError::Rejected)?;
+            if site != account.site_url || !still_bound() {
+                return Err(CloudError::Rejected);
+            }
+            api_answer(&site, &bearer, method, &path, Some(body)).await
+        })
     }
 
     /// The desktop's sign-in session bearer (`sh_at_…`), refreshed by the
@@ -267,6 +373,10 @@ pub fn status_error(answer: &Answer) -> CloudError {
     CloudError::Status {
         status: answer.status,
         message: (answer.status < 500).then(|| answer.message()).flatten(),
+        code: answer.body["code"]
+            .as_str()
+            .or(answer.body["error"]["code"].as_str())
+            .map(str::to_string),
     }
 }
 
@@ -288,20 +398,29 @@ pub async fn api(
     path: &str,
     body: Option<Value>,
 ) -> Result<Value, CloudError> {
-    let answer = cloud_http::send(
+    let answer = api_answer(site_url, bearer, method, path, body).await?;
+    if answer.ok() {
+        Ok(answer.body)
+    } else {
+        Err(status_error(&answer))
+    }
+}
+
+async fn api_answer(
+    site_url: &str,
+    bearer: &Secret,
+    method: &'static str,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Answer, CloudError> {
+    Ok(cloud_http::send(
         method,
         format!("{}{path}", api_base(site_url)),
         Some(bearer.expose().to_string()),
         body,
         timeout_for(path),
     )
-    .await
-    .map_err(|_| CloudError::Unreachable)?;
-    if answer.ok() {
-        Ok(answer.body)
-    } else {
-        Err(status_error(&answer))
-    }
+    .await?)
 }
 
 /// Trades the refresh token for a new session. Cloud rotates the refresh
@@ -320,8 +439,7 @@ pub async fn refresh(session: &CloudSession) -> Result<CloudSession, CloudError>
         Some(json!({ "refreshToken": refresh.expose() })),
         REQUEST_TIMEOUT,
     )
-    .await
-    .map_err(|_| CloudError::Unreachable)?;
+    .await?;
     if !answer.ok() {
         // Only a refused refresh token ends the session; a rate limit, a
         // timeout or an outage leaves it for a later try.
@@ -378,6 +496,7 @@ pub async fn whoami_with_analytics(
 ) -> Result<Identity, CloudError> {
     let url = format!("{}/auth/whoami", api_base(site_url));
     let bearer = bearer.clone();
+    let blocked_url = url.clone();
     let answer = tokio::task::spawn_blocking(move || {
         let headers = if analytics_enabled {
             vec![("X-Agent-Relay-Analytics", "enabled")]
@@ -395,7 +514,7 @@ pub async fn whoami_with_analytics(
     })
     .await
     .map_err(|_| CloudError::Unreachable)?
-    .map_err(|_| CloudError::Unreachable)?;
+    .map_err(|error| CloudError::from(cloud_http::Unreachable::from_raw(&blocked_url, error)))?;
     if !answer.ok() {
         return Err(status_error(&answer));
     }
@@ -417,6 +536,7 @@ pub fn identity_from_whoami(value: Value) -> Result<Identity, CloudError> {
     let user_id = string(user, "id").ok_or(CloudError::Status {
         status: 200,
         message: Some("Agent Relay did not say who is signed in.".into()),
+        code: None,
     })?;
     Ok(Identity {
         user_id,
@@ -447,12 +567,70 @@ pub fn identity_from_whoami(value: Value) -> Result<Identity, CloudError> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn private_request_rejects_a_sign_in_change_while_holding_its_credential() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        struct ChangingCredential {
+            account: CloudAccount,
+            generation: AtomicU64,
+        }
+        impl CloudAccess for ChangingCredential {
+            fn account(&self) -> Option<CloudAccount> {
+                Some(self.account.clone())
+            }
+            fn agent_owner(&self) -> Option<AgentOwner> {
+                None
+            }
+            fn identity_sync_generation(&self) -> u64 {
+                self.generation.load(Ordering::SeqCst)
+            }
+            fn request(
+                &self,
+                _: &'static str,
+                _: String,
+                _: Option<Value>,
+            ) -> BoxFuture<'_, Result<Value, CloudError>> {
+                panic!("a private request must never use an unpinned credential")
+            }
+            fn credential(&self, _: Option<Secret>) -> BoxFuture<'_, Option<(String, Secret)>> {
+                Box::pin(async move {
+                    self.generation.fetch_add(1, Ordering::SeqCst);
+                    Some((self.account.site_url.clone(), Secret::new("fixture-bearer")))
+                })
+            }
+        }
+        let cloud = ChangingCredential {
+            account: CloudAccount {
+                site_url: "http://127.0.0.1:1".into(),
+                workspace_id: "workspace".into(),
+                user_id: Some("owner".into()),
+            },
+            generation: AtomicU64::new(1),
+        };
+        assert_eq!(
+            cloud
+                .request_for_account(
+                    &cloud.account,
+                    1,
+                    "POST",
+                    "/owner-questions".into(),
+                    json!({"request_id": "huq_fixture01"}),
+                )
+                .await,
+            Err(CloudError::Rejected)
+        );
+    }
+
     /// Control's gate-only refusal is told apart from any other 403, in
     /// its flat shape (the messaging identity route) and as an envelope;
     /// the gate it names is kept only when it is a valid origin.
     #[test]
     fn a_gate_only_refusal_names_its_gate() {
-        let answer = |status: u16, body: Value| Answer { status, body };
+        let answer = |status: u16, body: Value| Answer {
+            status,
+            body,
+            retry_after_secs: None,
+        };
         let flat = answer(
             403,
             json!({"error": "gate_only", "message": "Use relaygate",
@@ -488,6 +666,13 @@ mod tests {
             status_error(&denied),
             CloudError::Status { status: 403, .. }
         ));
+        let coded = answer(
+            403,
+            json!({"code": "desktop_proof_required", "error": "Forbidden"}),
+        );
+        assert!(matches!(status_error(&coded), CloudError::Status {
+            status: 403, code: Some(code), ..
+        } if code == "desktop_proof_required"));
         let other = answer(409, json!({"error": "gate_only"}));
         assert!(matches!(
             status_error(&other),

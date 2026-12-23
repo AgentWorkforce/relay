@@ -51,6 +51,23 @@ pub(super) enum ActivationAttempt {
 }
 
 impl Core {
+    /// [`Core::auto_activate_session`] for a test outside this module: one
+    /// automatic registration of `candidate`, bypassing the pass's own
+    /// filters, so the registration's own guards can be tested alone.
+    #[cfg(test)]
+    pub(crate) async fn auto_activate_for_test(
+        &self,
+        candidate: &AutomaticCandidate,
+    ) -> Result<(), String> {
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        match self.auto_activate_session(candidate, &now).await {
+            ActivationAttempt::Attempted(result) => result,
+            ActivationAttempt::Paused(message) | ActivationAttempt::StoreFailed(message) => {
+                Err(message)
+            }
+        }
+    }
+
     /// One auto-activation attempt: the write-pause check, the durable
     /// admission record, then the registration itself — refunding the
     /// admission when the fleet was never reached.

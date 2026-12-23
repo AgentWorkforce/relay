@@ -1,5 +1,5 @@
 //! Live Antigravity session discovery and hook-authenticated state updates.
-use super::{proof, AntigravityConfig};
+use super::{proof, AntigravityConfig, Host};
 use crate::relay::process::{ProcessInfo, ProcessTable};
 use crate::relay::sessions::DiscoveredSession;
 use crate::relay::store::{is_uuid, SessionKind, Target};
@@ -54,6 +54,15 @@ fn parse_summary_timestamp_ms(raw: &str) -> Option<i64> {
         .map(|dt| dt.timestamp_millis())
 }
 
+/// Whether `read_record` failed because the record could not be parsed as a
+/// record (not JSON, or JSON of another shape), as opposed to the file not
+/// being readable (which can also be `InvalidData`).
+pub(super) fn malformed(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.is::<serde_json::Error>())
+}
+
 fn read_record(config: &AntigravityConfig, sid: &str) -> io::Result<Option<Record>> {
     if !is_uuid(sid) {
         return Ok(None);
@@ -67,8 +76,8 @@ fn read_record(config: &AntigravityConfig, sid: &str) -> io::Result<Option<Recor
     }
 }
 
-fn read_summaries(config: &AntigravityConfig) -> Option<HashMap<String, Summary>> {
-    let db = config.summaries_db();
+fn read_summaries(config: &AntigravityConfig, host: Host) -> Option<HashMap<String, Summary>> {
+    let db = config.summaries_db_of(host);
     match std::fs::metadata(&db) {
         Ok(meta) if meta.is_file() => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Some(HashMap::new()),
@@ -113,8 +122,8 @@ fn read_summaries(config: &AntigravityConfig) -> Option<HashMap<String, Summary>
 /// metadata cannot be inspected) and cannot be read (fail closed so subagents
 /// are not exposed), `Some(None)` if the DB is absent or no row exists for
 /// `sid`, or `Some(Some(summary))` if found.
-fn read_summary(config: &AntigravityConfig, sid: &str) -> Option<Option<Summary>> {
-    let db = config.summaries_db();
+fn read_summary(config: &AntigravityConfig, host: Host, sid: &str) -> Option<Option<Summary>> {
+    let db = config.summaries_db_of(host);
     match std::fs::metadata(&db) {
         Ok(meta) if meta.is_file() => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Some(None),
@@ -143,17 +152,27 @@ fn read_summary(config: &AntigravityConfig, sid: &str) -> Option<Option<Summary>
     ))
 }
 
-/// Collect child subagent conversation IDs recorded under any live parent's
-/// `<brain>/<sid>/.system_generated/subagents/*.json` directory.
+/// Collect child subagent conversation IDs recorded under any of `host`'s
+/// live parents' `<brain>/<sid>/.system_generated/subagents/*.json`
+/// directories, in that host's brain folder. A subagent runs in its parent's
+/// host, so the IDs classify only that host's conversations.
 /// Returns `None` if an existing subagents directory or entry cannot be read,
-/// so discovery fails closed rather than exposing an unclassified subagent.
-fn subagent_ids(config: &AntigravityConfig, live_sids: &[String]) -> Option<HashSet<String>> {
+/// so that host's discovery fails closed rather than exposing an
+/// unclassified subagent.
+fn subagent_ids<'a>(
+    config: &AntigravityConfig,
+    host: Host,
+    parents: impl IntoIterator<Item = &'a str>,
+) -> Option<HashSet<String>> {
     let mut children = HashSet::new();
-    for sid in live_sids {
+    for sid in parents {
         if !is_uuid(sid) {
             continue;
         }
-        let dir = config.brain().join(sid).join(".system_generated/subagents");
+        let dir = config
+            .brain_of(host)
+            .join(sid)
+            .join(".system_generated/subagents");
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
@@ -244,7 +263,12 @@ pub(super) fn decode_file_uri_on(platform: proof::Platform, uri: &str) -> Option
     Some(windows.replace('/', "\\"))
 }
 
-fn build_row(sid: &str, summary: Option<&Summary>, record: Option<&Record>) -> DiscoveredSession {
+fn build_row(
+    host: Host,
+    sid: &str,
+    summary: Option<&Summary>,
+    record: Option<&Record>,
+) -> DiscoveredSession {
     let title = summary
         .and_then(|s| s.title.clone())
         .or_else(|| record.and_then(|r| non_blank(&r.title)))
@@ -257,19 +281,24 @@ fn build_row(sid: &str, summary: Option<&Summary>, record: Option<&Record>) -> D
         title,
         directory,
         updated_at_ms: summary.and_then(|s| s.updated_at_ms),
-        host: Some("Antigravity".into()),
+        host: Some(host.label().into()),
         live: true,
         holder: None,
     }
 }
 
-/// Whether the conversation's database is still in `<conversations>`:
-/// deleting a conversation removes it. `None` when that cannot be told.
+/// Whether the conversation's database is still in the desktop app's
+/// `<conversations>`: deleting a conversation removes it. `None` when that
+/// cannot be told.
 fn conversation_on_disk(config: &AntigravityConfig, sid: &str) -> Option<bool> {
     if !is_uuid(sid) {
         return Some(false);
     }
-    match std::fs::metadata(config.conversations().join(format!("{sid}.db"))) {
+    match std::fs::metadata(
+        config
+            .conversations_of(Host::Desktop)
+            .join(format!("{sid}.db")),
+    ) {
         Ok(meta) => Some(meta.is_file()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Some(false),
         Err(_) => None,
@@ -300,42 +329,60 @@ fn recorded_sids(config: &AntigravityConfig) -> Option<Vec<String>> {
     Some(sids)
 }
 
-/// Every live Antigravity conversation of `uid` and the trusted
-/// `language_server` it lives in, subagents not yet removed.
+/// Every live Antigravity conversation of `uid`, the trusted runtime it
+/// lives in and that runtime's host, subagents not yet removed.
 ///
-/// `language_server` holds `<conversations>/<uuid>.db` open only while a
-/// turn runs, so a conversation is live while either:
-/// - a running runtime holds its database open; or
-/// - its hook record names a runtime that is still running (same pid and
-///   start time) and its database is still on disk.
+/// A conversation is live while a running runtime holds it (`proof::held`).
 ///
-/// The second keeps an open conversation live between turns. It ends when
-/// Antigravity quits (the runtime is gone, or a new one has another start
-/// time) or the conversation is deleted.
+/// The desktop app's `language_server` holds `<conversations>/<uuid>.db`
+/// open only while a turn runs. From 2.38 it also holds the conversation's
+/// presence lock while it is open, which `proof::held` counts; for earlier
+/// versions, which keep no lock, a desktop conversation is also live while
+/// its hook record names a desktop runtime that is still running (same pid
+/// and start time) and its database is still on disk. That keeps an open
+/// conversation live between turns. It ends when Antigravity quits (the
+/// runtime is gone, or a new one has another start time) or the conversation
+/// is deleted.
+///
+/// The CLI needs no record: it holds a conversation's presence lock for as
+/// long as the conversation is open in it, turn or no turn, so a CLI
+/// conversation is live exactly while its `agy` holds it and goes offline
+/// when `agy` exits or leaves it.
+///
+/// A conversation is withheld when its UUID does not resolve to the host
+/// that holds it (`AntigravityConfig::host_of_conversation`): one whose
+/// database is in both hosts' folders, or whose folders cannot be read,
+/// could not have its transcript read for receipts and final answers. A
+/// withheld conversation is not offered, but it is still a parent whose
+/// subagent sidecars classify its children (`Live::parents`), so a child
+/// named only there is not offered as a chat of its own.
 ///
 /// `None` when the hook records or a conversation database cannot be read,
 /// so callers fail closed and keep what they had.
-fn live_entries(
-    config: &AntigravityConfig,
-    table: &dyn ProcessTable,
-    uid: u32,
-) -> Option<Vec<(ProcessInfo, String)>> {
+fn live_entries(config: &AntigravityConfig, table: &dyn ProcessTable, uid: u32) -> Option<Live> {
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
-    let mut runtimes = Vec::new();
+    let mut withheld = Vec::new();
+    let mut desktops = Vec::new();
     for pid in table.all_pids() {
-        let Some(runtime) = proof::runtime(table, pid, uid) else {
+        let Some((runtime, host)) = proof::host(table, pid, uid) else {
             continue;
         };
-        runtimes.push(runtime);
-        for sid in proof::held(config, table, runtime.pid, uid) {
+        if host == Host::Desktop {
+            desktops.push(runtime);
+        }
+        for sid in proof::held_by(config, table, runtime, host, uid) {
+            if config.host_of_conversation(&sid) != Some(host) {
+                withheld.push((host, sid));
+                continue;
+            }
             if seen.insert(sid.clone()) {
-                entries.push((runtime, sid));
+                entries.push((runtime, host, sid));
             }
         }
     }
-    if runtimes.is_empty() {
-        return Some(entries);
+    if desktops.is_empty() {
+        return Some(Live { entries, withheld });
     }
     for sid in recorded_sids(config)? {
         if seen.contains(&sid) || !conversation_on_disk(config, &sid)? {
@@ -345,22 +392,56 @@ fn live_entries(
             Ok(Some(record)) => record,
             // Removed since the folder was listed, or not a record at all.
             Ok(None) => continue,
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => continue,
+            Err(error) if malformed(&error) => continue,
+            // An unreadable record fails closed, like an unreadable folder.
             Err(_) => return None,
         };
-        if let Some(runtime) = runtimes
+        let Some(runtime) = desktops
             .iter()
             .find(|rt| rt.pid == record.pid && rt.start == record.start)
-        {
-            seen.insert(sid.clone());
-            entries.push((*runtime, sid));
+        else {
+            continue;
+        };
+        if config.host_of_conversation(&sid) != Some(Host::Desktop) {
+            withheld.push((Host::Desktop, sid));
+            continue;
         }
+        seen.insert(sid.clone());
+        entries.push((*runtime, Host::Desktop, sid));
     }
-    Some(entries)
+    Some(Live { entries, withheld })
+}
+
+/// What `live_entries` found: the conversations that can be offered, and
+/// the live ones withheld from that.
+struct Live {
+    entries: Vec<(ProcessInfo, Host, String)>,
+    withheld: Vec<(Host, String)>,
+}
+
+impl Live {
+    /// Every live conversation of `host`, withheld ones included: the
+    /// parents whose subagent sidecars classify that host's children.
+    fn parents(&self, host: Host) -> impl Iterator<Item = &str> {
+        let offered = self.entries.iter().map(|(_, h, sid)| (*h, sid));
+        let withheld = self.withheld.iter().map(|(h, sid)| (*h, sid));
+        offered
+            .chain(withheld)
+            .filter(move |(h, _)| *h == host)
+            .map(|(_, sid)| sid.as_str())
+    }
 }
 
 /// Discover every live non-subagent Antigravity conversation of `uid` (see
 /// `live_entries`).
+///
+/// Each host is classified on its own, and only a host with a live chat has
+/// its summaries read. When a host's summaries database or a subagent
+/// sidecar of one of its chats cannot be read, that host's chats are left
+/// out (fail closed, so no unclassified subagent shows) while the other
+/// host's chats are still returned. When no host with a live chat can be
+/// classified, the whole pass is `None`, so the caller keeps what it had
+/// rather than dropping every chat over a read that may only be locked.
 pub fn discover(
     config: &AntigravityConfig,
     table: &dyn ProcessTable,
@@ -369,12 +450,28 @@ pub fn discover(
     if !proof::SUPPORTED {
         return Some(Vec::new());
     }
-    let summaries = read_summaries(config)?;
-    let entries = live_entries(config, table, uid)?;
-    let live_sids: Vec<String> = entries.iter().map(|(_, sid)| sid.clone()).collect();
-    let children = subagent_ids(config, &live_sids)?;
+    let live = live_entries(config, table, uid)?;
+    let mut classified = HashMap::new();
+    let mut failed = false;
+    for host in [Host::Desktop, Host::Cli] {
+        if !live.entries.iter().any(|(_, h, _)| *h == host) {
+            continue;
+        }
+        match read_summaries(config, host).zip(subagent_ids(config, host, live.parents(host))) {
+            Some(classes) => {
+                classified.insert(host, classes);
+            }
+            None => failed = true,
+        }
+    }
+    if failed && classified.is_empty() {
+        return None;
+    }
     let mut sessions = Vec::new();
-    for (runtime, sid) in entries {
+    for (runtime, host, sid) in live.entries {
+        let Some((summaries, children)) = classified.get(&host) else {
+            continue;
+        };
         if children.contains(&sid) {
             continue;
         }
@@ -383,7 +480,7 @@ pub fn discover(
             continue;
         }
         let record = fresh_record(config, &sid, runtime);
-        sessions.push(build_row(&sid, summary, record.as_ref()));
+        sessions.push(build_row(host, &sid, summary, record.as_ref()));
     }
     Some(sessions)
 }
@@ -399,21 +496,21 @@ pub fn session(
     if !proof::SUPPORTED || !is_uuid(sid) {
         return None;
     }
-    let entries = live_entries(config, table, uid)?;
-    let runtime = entries
+    let live = live_entries(config, table, uid)?;
+    let (runtime, host) = live
+        .entries
         .iter()
-        .find(|(_, id)| id == sid)
-        .map(|(runtime, _)| *runtime)?;
-    let live_sids: Vec<String> = entries.into_iter().map(|(_, sid)| sid).collect();
-    if subagent_ids(config, &live_sids)?.contains(sid) {
+        .find(|(_, _, id)| id == sid)
+        .map(|(runtime, host, _)| (*runtime, *host))?;
+    if subagent_ids(config, host, live.parents(host))?.contains(sid) {
         return None;
     }
-    let summary = read_summary(config, sid)?;
+    let summary = read_summary(config, host, sid)?;
     if summary.as_ref().is_some_and(|s| s.is_subagent) {
         return None;
     }
     let record = fresh_record(config, sid, runtime);
-    Some(build_row(sid, summary.as_ref(), record.as_ref()))
+    Some(build_row(host, sid, summary.as_ref(), record.as_ref()))
 }
 
 fn record_lock(config: &AntigravityConfig, sid: &str) -> io::Result<std::fs::File> {
@@ -465,7 +562,12 @@ fn observe(
     crate::platform::fs::write_atomic(&config.state().join(format!("{sid}.json")), &bytes).ok()
 }
 
-fn transcript_path_belongs_to_sid(config: &AntigravityConfig, sid: &str, raw: &str) -> bool {
+fn transcript_path_belongs_to_sid(
+    config: &AntigravityConfig,
+    host: Host,
+    sid: &str,
+    raw: &str,
+) -> bool {
     let path = Path::new(raw);
     if !path.is_absolute()
         || path
@@ -474,8 +576,8 @@ fn transcript_path_belongs_to_sid(config: &AntigravityConfig, sid: &str, raw: &s
     {
         return false;
     }
-    let lexical_brain = config.brain().join(sid);
-    let resolved_brain = std::fs::canonicalize(config.brain())
+    let lexical_brain = config.brain_of(host).join(sid);
+    let resolved_brain = std::fs::canonicalize(config.brain_of(host))
         .map(|b| b.join(sid))
         .unwrap_or_else(|_| lexical_brain.clone());
     let candidates = [lexical_brain, resolved_brain];
@@ -502,13 +604,8 @@ pub fn hook_answer(
 ) -> Option<Value> {
     let table = table.uncached().unwrap_or(table);
     let sid = payload["conversationId"].as_str().filter(|s| is_uuid(s))?;
-    if let Some(transcript_path) = payload["transcriptPath"].as_str().filter(|s| !s.is_empty()) {
-        if !transcript_path_belongs_to_sid(config, sid, transcript_path) {
-            return None;
-        }
-    }
     let event = payload["relayEvent"].as_str()?;
-    if !matches!(event, "start" | "pre" | "post" | "stop") || !config.enabled() {
+    if !matches!(event, "start" | "pre" | "post" | "stop" | "question") || !config.enabled() {
         return None;
     }
     let hook = table.process(pid).filter(|p| p.uid == uid)?;
@@ -516,6 +613,12 @@ pub fn hook_answer(
         return None;
     }
     let runtime = proof::hook_runtime(config, table, pid, uid, event)?;
+    let (_, host) = proof::host(table, runtime.pid, uid).filter(|(rt, _)| *rt == runtime)?;
+    if let Some(transcript_path) = payload["transcriptPath"].as_str().filter(|s| !s.is_empty()) {
+        if !transcript_path_belongs_to_sid(config, host, sid, transcript_path) {
+            return None;
+        }
+    }
     if !proof::hook_environment_ok(config, table, pid, sid) {
         return None;
     }
@@ -526,7 +629,8 @@ pub fn hook_answer(
     if held.len() > 1 {
         let helper = config.helper();
         if held.iter().any(|other| {
-            other != sid && super::caller::inflight_hook_invocation(config, other, &helper, event)
+            other != sid
+                && super::caller::inflight_hook_invocation(config, host, other, &helper, event)
         }) {
             return None;
         }
@@ -535,7 +639,20 @@ pub fn hook_answer(
         return None;
     }
     observe(config, sid, runtime, payload)?;
-    take_answer(config, payload, sid, event, still_current)
+    let claim_deadline_ms = payload["relayClaimDeadlineMs"].as_u64();
+    let still_waiting = || {
+        still_current()
+            && table.process(pid) == Some(hook)
+            && !table.zombie(pid)
+            && table.process(runtime.pid) == Some(runtime)
+            && !table.zombie(runtime.pid)
+            && claim_deadline_ms.is_none_or(|deadline| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .is_ok_and(|now| now.as_millis() <= u128::from(deadline))
+            })
+    };
+    take_answer(config, payload, sid, event, still_current, &still_waiting)
 }
 
 fn take_answer(
@@ -544,35 +661,61 @@ fn take_answer(
     sid: &str,
     event: &str,
     still_current: &(dyn Fn() -> bool + Sync),
+    still_waiting: &dyn Fn() -> bool,
 ) -> Option<Value> {
     if !still_current() {
         return None;
     }
-    if event == "start" {
+    // The question hook only proves its caller here: the core takes the
+    // question over (`Outbound::antigravity_question`), and no relay
+    // message is handed to it.
+    if event == "start" || event == "question" {
         return Some(json!({}));
     }
     if event == "stop" && payload["terminationReason"].as_str() != Some("NO_TOOL_CALL") {
         return Some(json!({"relayWait": false}));
     }
-    let Some(binding) = payload["relayBinding"].as_str().filter(|s| !s.is_empty()) else {
-        return Some(if event == "stop" {
+    // The relay registration's thread first, then the Relay Connect room's.
+    let registration = payload["relayBinding"].as_str().filter(|s| !s.is_empty());
+    // Only a registered conversation, or one in a Connect room, waits for
+    // messages; any other only takes what is already waiting.
+    let member = payload["relayConnectMember"] == true;
+    let waits = registration.is_some() || member;
+    // Outside a room the Connect thread is read only when something waits
+    // on it, so other hooks never touch the claims journal for it.
+    let connect = payload["relayConnectBinding"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .filter(|binding| member || config.inbox.has_offered(&format!("{sid}:{binding}")));
+    let idle = || {
+        if event == "stop" && !waits {
             json!({"relayWait": false})
         } else {
             json!({})
-        });
+        }
     };
-    let thread = format!("{sid}:{binding}");
+    let bindings: Vec<&str> = registration.into_iter().chain(connect).collect();
+    if bindings.is_empty() {
+        return Some(idle());
+    }
     let kind = if event == "stop" {
         crate::relay::codex::turn_hook::HookEvent::Stop
     } else {
         crate::relay::codex::turn_hook::HookEvent::PostToolUse
     };
-    // Re-check workspace/generation immediately before claiming so we never
-    // consume an offer and then reject it upstream.
-    if !still_current() {
-        return None;
-    }
-    let answer = config.inbox.answer(&thread, kind);
+    // Re-check workspace, generation and hook liveness under the journal
+    // lock. A blocked server task may run after its socket client exits.
+    let Some(answer) = bindings
+        .iter()
+        .map(|binding| {
+            config
+                .inbox
+                .answer_if(&format!("{sid}:{binding}"), kind, still_waiting)
+        })
+        .find(|answer| answer.as_object().is_some_and(|o| !o.is_empty()))
+    else {
+        return Some(idle());
+    };
     if event == "stop" {
         let Some(reason) = answer["reason"].as_str().filter(|s| !s.is_empty()) else {
             return Some(json!({}));

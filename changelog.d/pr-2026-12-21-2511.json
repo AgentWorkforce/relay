@@ -1,0 +1,10 @@
+{
+  "number": 2511,
+  "title": "feat(relay-node): accept an optional source on SessionOverviewParams",
+  "author": "miyaontherelay",
+  "mergedAt": "2026-12-21T14:06:38Z",
+  "mergeCommit": "699d5ad617f7462ec2f249ffd270957c1fb4d3c0",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

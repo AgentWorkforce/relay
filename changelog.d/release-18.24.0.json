@@ -1,0 +1,157 @@
+{
+  "version": "18.24.0",
+  "startedAt": "2026-12-18T05:31:25Z",
+  "source": "fd714cf26ef38b8ba26545721e36a505fad82495",
+  "pullRequests": [
+    {
+      "number": 2445,
+      "title": "fix(cli): explain delegate scope refusals for list and claim",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-17T21:58:13Z",
+      "mergeCommit": "d4d9bb4d7d032acad566323afd44d7f31ba76381",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2447,
+      "title": "docs(agents): escalate questions and approvals through the owner-inbox MCP tools, not #owner-decisions",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-16T19:08:43Z",
+      "mergeCommit": "3fae7547832786a1ab42dfacb4af6b85ffd5b3c3",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2457,
+      "title": "fix(relay-node): relink Desktop chats after a workspace move",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-16T05:32:03Z",
+      "mergeCommit": "258e080d9fcc87f780c48a1034867524cfacc893",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2459,
+      "title": "fix(relay-node): recognize Windows T3 chats through npm wrappers",
+      "author": "kjgbot",
+      "mergedAt": "2026-12-16T13:27:18Z",
+      "mergeCommit": "2c48fc015bf35bcf9a55a7eae89fa3edabb154d2",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2460,
+      "title": "feat(core): produce read receipts from exact Codex input events",
+      "author": "kjgbot",
+      "mergedAt": "2026-12-16T19:08:46Z",
+      "mergeCommit": "12e1c398a52a4a50a350ec4b943d23216640a2f7",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2461,
+      "title": "Spawner authority: spawned sessions follow their verified spawner (non-irreversible actions) + fix reply_target_unverified",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-16T15:59:58Z",
+      "mergeCommit": "2c41bf45b0a8319d679ce2ee6c0c63b670a9cd90",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2462,
+      "title": "feat(delegation): accept the push action class",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-16T15:19:08Z",
+      "mergeCommit": "0165dc28e88e5cd4e7e9ebbc33fc4eb627a21671",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2466,
+      "title": "fix(relay-node): route verified Windows Codex app chats through queue",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-16T16:51:59Z",
+      "mergeCommit": "7986ff870d1b08f18754dd56bc12d7d90e27b8c4",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2469,
+      "title": "fix(relay-node): route Copilot profile hooks to their own socket",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-16T20:15:50Z",
+      "mergeCommit": "845a9217fff5f3542ebf2c39f11a7d9f772df7b0",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2471,
+      "title": "fix(relay-node): launch Windows Copilot hooks directly",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-16T20:11:53Z",
+      "mergeCommit": "861fae2fe93eb1b90a040eafb42a250cea0f7e39",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2476,
+      "title": "ci(relay-node): upload the Windows x64 release binary from PR CI",
+      "author": "agent-relay-code[bot]",
+      "mergedAt": "2026-12-17T09:26:51Z",
+      "mergeCommit": "d33b11efa6bd858dd34a61a8798612bc18fe1c7b",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2477,
+      "title": "ci(fast-path): run on the owner's recorded instruction, not an environment",
+      "author": "agent-relay-code[bot]",
+      "mergedAt": "2026-12-17T09:26:55Z",
+      "mergeCommit": "85d31f916d552c57dad39a8c72f5fa59a0d9b2be",
+      "section": "Changed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2478,
+      "title": "feat(spawn-placement): rank and admit targets by harness subscription usage",
+      "author": "agent-relay-code[bot]",
+      "mergedAt": "2026-12-17T09:26:44Z",
+      "mergeCommit": "41ae8807df70fa1b80db13ff6caa749559d95bbd",
+      "section": "Added",
+      "severity": "Minor",
+      "visible": true
+    },
+    {
+      "number": 2481,
+      "title": "fix(cli): start Relay independently of the current project's files",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-17T20:57:47Z",
+      "mergeCommit": "2d3eb53eeb1d43c93011d9828e03b8655d56c87e",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    },
+    {
+      "number": 2482,
+      "title": "fix(cli): keep selected connections and workspace setup consistent",
+      "author": "khaliqgant",
+      "mergedAt": "2026-12-18T05:31:03Z",
+      "mergeCommit": "fd714cf26ef38b8ba26545721e36a505fad82495",
+      "section": "Fixed",
+      "severity": "Patch",
+      "visible": true
+    }
+  ]
+}

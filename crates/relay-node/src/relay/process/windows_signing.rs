@@ -182,11 +182,18 @@ fn same_contents(left: &Path, right: &Path) -> bool {
 pub struct SignatureCache {
     vscode: super::signature_cache::Cache<Identity>,
     runtime: super::signature_cache::Cache<Identity>,
+    copilot: super::signature_cache::Cache<Identity>,
     helper: super::signature_cache::Cache<Identity>,
     antigravity: super::signature_cache::Cache<Identity>,
 }
 
 impl SignatureCache {
+    /// GitHub Copilot's app and its downloaded, version-pinned CLI.
+    pub(super) fn trusted_copilot(&self, path: &Path) -> bool {
+        self.copilot
+            .trusted(path, identity, |path| signed_by(path, &[GITHUB]))
+    }
+
     /// VS Code's own executable, signed by Microsoft, or its bundled Copilot
     /// SDK runtime, signed by GitHub.
     pub(super) fn trusted_vscode(&self, path: &Path) -> bool {
@@ -270,6 +277,7 @@ mod tests {
         std::fs::write(&path, b"MZ not a program").unwrap();
         assert!(!signed_by(&path, &[MICROSOFT, GITHUB]));
         assert!(!SignatureCache::default().trusted_vscode(&path));
+        assert!(!SignatureCache::default().trusted_copilot(&path));
         assert!(!signed_by(&dir.path().join("missing.exe"), &[MICROSOFT]));
     }
 

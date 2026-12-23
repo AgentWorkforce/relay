@@ -6,6 +6,9 @@
 //! reads it to stay out of a busy thread, to settle a handoff (a message is
 //! delivered once its turn is recorded) and to find the final answer.
 
+mod input_receipt;
+pub(crate) use input_receipt::consumed_input;
+
 use super::threads;
 use super::CodexConfig;
 use crate::relay::delivery::policy::MessageRef;
@@ -76,6 +79,14 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle)
+}
+
+/// T3 records its tool-origin notice before the message it queued. Only
+/// remove that exact leading notice; quoted or embedded frames are not
+/// evidence that a Relay message became this turn's input.
+fn without_t3_tool_notice(text: &str) -> &str {
+    text.strip_prefix("[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n")
+        .unwrap_or(text)
 }
 
 /// Which file a path names now: its device and inode on Unix. Windows has
@@ -252,6 +263,7 @@ impl RolloutSummary {
                     .into_iter()
                     .flatten()
                     .filter_map(|content| content["text"].as_str())
+                    .map(without_t3_tool_notice)
                     .find_map(MessageRef::in_text);
                 // Only the message that started the turn says the turn was not
                 // a hidden one; steering into a hidden turn keeps its match.
@@ -309,6 +321,7 @@ impl RolloutSummary {
             .into_iter()
             .flatten()
             .filter_map(|content| content["text"].as_str())
+            .map(without_t3_tool_notice)
             .filter(|text| {
                 text.starts_with("[via Agent Relay") || text.starts_with("[Relay Connect")
             })
@@ -645,6 +658,42 @@ mod tests {
             summary.relay_turns.contains("turn-9"),
             "a queued message's own turn"
         );
+    }
+
+    #[test]
+    fn a_t3_tool_message_is_recorded_despite_its_leading_notice() {
+        let reference = MessageRef::of("t3-message");
+        let framed = format!("[via Agent Relay — from Alice · ref {reference}]\n\nhello");
+        let notice = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n";
+        for (prefix, recorded) in [
+            (notice.to_string(), true),
+            (format!("quoted: {notice}"), false),
+            (format!("{notice}{notice}"), false),
+        ] {
+            let message = format!("{prefix}{framed}");
+            let lines = [
+                started("t3-turn"),
+                serde_json::json!({"type":"response_item","payload":{
+                    "type":"message","role":"user","content":[{"type":"input_text","text":message}]
+                }}).to_string(),
+                serde_json::json!({"type":"event_msg","payload":{
+                    "type":"item_completed","turn_id":"t3-turn","item":{
+                        "type":"UserMessage","client_id":"t3-client","content":[{"type":"text","text":message}]
+                    }
+                }}).to_string(),
+                completed("t3-turn", "received"),
+            ];
+            let summary = RolloutSummary::parse(lines.join("\n").as_bytes());
+            assert_eq!(
+                summary.turn_by_message_ref.contains_key(&reference),
+                recorded
+            );
+            assert!(summary.hidden_refs.is_empty());
+            if recorded {
+                assert_eq!(summary.turn_for("t3-message"), Some("t3-turn"));
+                assert_eq!(summary.reply_to(&reference), Some("received"));
+            }
+        }
     }
 
     /// A hidden delivery's history item, as `thread/inject_items` or a
