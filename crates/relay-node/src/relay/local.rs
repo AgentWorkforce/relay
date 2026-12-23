@@ -703,16 +703,13 @@ impl LocalSessions {
             }
             if own && crate::relay::antigravity::proof::is_antigravity_process(table, current, uid)
             {
-                return crate::relay::antigravity::caller::identify(
-                    &self.config.antigravity,
-                    table,
-                    uid,
-                    pid,
-                    process,
-                    below,
-                )
-                .map(|id| Target::new(SessionKind::Antigravity, id))
-                .ok_or(CallerMiss::Unattributed);
+                use crate::relay::antigravity::caller::{self, Miss};
+                return caller::name(&self.config.antigravity, table, uid, process, below)
+                    .map(|id| Target::new(SessionKind::Antigravity, id))
+                    .map_err(|miss| match miss {
+                        Miss::Contested => CallerMiss::Contested,
+                        Miss::Unproven => CallerMiss::Unattributed,
+                    });
             }
             if let Some(caller) = lock_held::caller(&self.config, table, pid, current, process) {
                 return caller;

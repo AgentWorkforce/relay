@@ -57,6 +57,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod caller;
 pub mod channels;
 mod connect_send;
 mod credential_lease;
@@ -76,6 +77,7 @@ pub(crate) mod send_trace;
 mod session_routes;
 mod settings;
 mod socket_path;
+pub(crate) use caller::caller_session;
 use connect_send::ConnectSendKey;
 pub use hints::shell_quote;
 pub(crate) use hints::{
@@ -638,17 +640,26 @@ impl Outbound {
         if uid != self.uid {
             return Err(OutboundError::not_this_user());
         }
-        match caller_session(&self.core, pid).await {
+        let mut found = caller_session(&self.core, pid).await;
+        if found == Err(CallerMiss::Contested) {
+            if let Some(session) = self.token_caller(pid).await {
+                return Ok(session);
+            }
+            found = caller::settled(&self.core.plugins.sessions, pid).await;
+        }
+        match found {
             Ok(session) => Ok(session),
             Err(CallerMiss::Unreadable(file)) => Err(OutboundError::session_file_unreadable(&file)),
             Err(CallerMiss::CodexHistoryUnavailable) => match self.token_caller(pid).await {
                 Some(session) => Ok(session),
                 None => Err(OutboundError::codex_history_unavailable()),
             },
-            Err(CallerMiss::Unattributed) => match self.token_caller(pid).await {
-                Some(session) => Ok(session),
-                None => Err(OutboundError::not_a_session()),
-            },
+            Err(CallerMiss::Unattributed | CallerMiss::Contested) => {
+                match self.token_caller(pid).await {
+                    Some(session) => Ok(session),
+                    None => Err(OutboundError::not_a_session()),
+                }
+            }
             Err(CallerMiss::NotASession) => Err(OutboundError::not_a_session()),
         }
     }
@@ -2862,18 +2873,6 @@ impl Outbound {
         self.admit(&session.target.key())?;
         self.setup.handle(&session, route, request).await
     }
-}
-
-/// The supported live session the process `pid` runs inside, as the
-/// session directory walks up to it. The relay-send socket names its caller
-/// with this, and the bridge uses it to keep sessions from sending as the
-/// person (`relay::person_guard`). A walk that could not finish names no
-/// session.
-pub(crate) async fn caller_session(core: &Core, pid: i32) -> Result<DiscoveredSession, CallerMiss> {
-    let directory = core.plugins.sessions.clone();
-    tokio::task::spawn_blocking(move || directory.caller(pid))
-        .await
-        .unwrap_or(Err(CallerMiss::NotASession))
 }
 
 tokio::task_local! {

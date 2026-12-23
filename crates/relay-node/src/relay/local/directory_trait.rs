@@ -462,7 +462,9 @@ impl SessionDirectory for LocalSessions {
         if self.openclaw_caller(pid).is_some()
             || !matches!(
                 self.caller(pid),
-                Err(CallerMiss::Unattributed | CallerMiss::CodexHistoryUnavailable)
+                Err(CallerMiss::Unattributed
+                    | CallerMiss::Contested
+                    | CallerMiss::CodexHistoryUnavailable)
             )
         {
             return None;

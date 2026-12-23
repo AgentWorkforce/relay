@@ -1,5 +1,6 @@
 //! Naming a tool process's chat by when Antigravity recorded each command.
 use super::*;
+use crate::relay::process::StartClock;
 
 const COMMAND: &str = "agent-relay-probe whoami --json";
 
@@ -25,24 +26,41 @@ fn bytes(field: u64, value: &[u8]) -> Vec<u8> {
 }
 
 fn time(field: u64, second: u32) -> Vec<u8> {
-    let at = chrono::DateTime::parse_from_rfc3339(&super::at(second)).unwrap();
-    let at = [number(1, at.timestamp() as u64), number(2, 163_129_000)].concat();
+    time_ms(field, u64::from(second) * 1_000 + 163)
+}
+
+/// `ms` after the day began, and a little.
+fn time_ms(field: u64, ms: u64) -> Vec<u8> {
+    let day = chrono::DateTime::parse_from_rfc3339(&super::at(0)).unwrap();
+    let nanos = ms % 1_000 * 1_000_000 + 129_000;
+    let at = [
+        number(1, day.timestamp() as u64 + ms / 1_000),
+        number(2, nanos),
+    ]
+    .concat();
     bytes(field, &at)
 }
 
 /// A step's record: its command and when it was pending, ran and, if it did,
 /// moved to the background. The other fields are ones Antigravity writes.
 fn step(command: &str, running: &[u32], background: Option<u32>) -> Record {
+    let ms = |second: &u32| u64::from(*second) * 1_000 + 163;
+    let running: Vec<u64> = running.iter().map(ms).collect();
+    step_ms(command, &running, background.as_ref().map(ms))
+}
+
+/// `step`, with its times in milliseconds.
+fn step_ms(command: &str, running: &[u64], background: Option<u64>) -> Record {
     let arguments = json!({"CommandLine":command,"WaitMsBeforeAsync":5000}).to_string();
     let call = [
         bytes(1, b"call_1"),
         bytes(2, b"run_command"),
         bytes(3, arguments.as_bytes()),
     ];
-    let state = |state: u64, second: u32| bytes(1, &[number(1, state), time(2, second)].concat());
+    let state = |state: u64, at: u64| bytes(1, &[number(1, state), time_ms(2, at)].concat());
     let changes: Vec<u8> = running
         .iter()
-        .flat_map(|second| [state(1, *second), state(2, *second)].concat())
+        .flat_map(|at| [state(1, *at), state(2, *at)].concat())
         .collect();
     let metadata = [
         time(1, 50),
@@ -51,7 +69,7 @@ fn step(command: &str, running: &[u32], background: Option<u32>) -> Record {
         bytes(26, &changes),
         number(38, 1),
     ];
-    let task = background.map(|second| [bytes(4, command.as_bytes()), time(8, second)].concat());
+    let task = background.map(|at| [bytes(4, command.as_bytes()), time_ms(8, at)].concat());
     (metadata.concat(), task.unwrap_or_default())
 }
 
@@ -95,13 +113,15 @@ fn a_siblings_command_blocks_only_while_it_can_have_started() {
         (&[61], Some(66), Some(SID_A)),
         // It waited its turn, or for the person, before it started.
         (&[61], Some(97), Some(SID_A)),
-        (&[61], Some(99), None),
+        (&[61], Some(99), Some(SID_A)),
+        (&[61], Some(101), None),
         (&[61], Some(110), None),
         (&[61, 97], None, None),
         (&[61, 97], Some(66), None),
         (&[61, 63], Some(68), Some(SID_A)),
         (&[103], None, Some(SID_A)),
-        (&[102], None, None),
+        (&[101], None, Some(SID_A)),
+        (&[100], None, None),
         (&[], None, None),
     ] {
         record(
@@ -115,6 +135,78 @@ fn a_siblings_command_blocks_only_while_it_can_have_started() {
             "{running:?} {background:?}"
         );
     }
+}
+
+/// What is said of A's command, which started at 100.400, by a system whose
+/// processes `clock` times, while B's record of the same command is `times`.
+fn beside_the_same(clock: StartClock, times: (u64, Option<u64>)) -> Result<String, caller::Miss> {
+    let home = tempfile::tempdir().unwrap();
+    let rows = [prompt(94), response(1, 95, &[COMMAND])];
+    let (config, mut table) = beside(home.path(), &rows);
+    table.clock = Some(clock);
+    record(&config, SID_A, &[(2, step_ms(COMMAND, &[100_380], None))]);
+    record(
+        &config,
+        SID_B,
+        &[(2, step_ms(COMMAND, &[times.0], times.1))],
+    );
+    let host = table.process(101).unwrap();
+    let child = table.process(102);
+    caller::name_on(proof::Platform::MacOs, &config, &table, 501, host, child)
+}
+
+#[test]
+fn chats_that_start_the_same_command_moments_apart_are_told_apart_on_macos() {
+    use caller::Miss::Contested;
+    let a = || Ok(SID_A.to_owned());
+    for (running, background, on_macos) in [
+        // The two starts measured in the refusal this is for were 224 ms apart.
+        (100_604, None, a()),
+        (100_501, None, a()),
+        // Too close to tell, or B's was there first.
+        (100_490, None, Err(Contested)),
+        (100_400, None, Err(Contested)),
+        (100_200, None, Err(Contested)),
+        // It had moved to the background before A's started.
+        (95_000, Some(100_200), a()),
+        (95_000, Some(100_350), Err(Contested)),
+    ] {
+        let times = (running, background);
+        assert_eq!(
+            beside_the_same(StartClock::Micros, times),
+            on_macos,
+            "{times:?}"
+        );
+        assert_eq!(
+            beside_the_same(StartClock::Windows, times),
+            Err(Contested),
+            "{times:?}"
+        );
+    }
+    assert_eq!(beside_the_same(StartClock::Windows, (102_500, None)), a());
+}
+
+#[test]
+fn a_contested_command_is_named_once_the_other_ends() {
+    let home = tempfile::tempdir().unwrap();
+    let rows = [prompt(94), response(1, 95, &[COMMAND])];
+    let (config, table) = beside(home.path(), &rows);
+    record(&config, SID_B, &[(2, step_ms(COMMAND, &[100_200], None))]);
+    let name = || {
+        let (host, child) = (table.process(101).unwrap(), table.process(102));
+        caller::name_on(proof::Platform::MacOs, &config, &table, 501, host, child)
+    };
+    assert_eq!(name(), Err(caller::Miss::Contested));
+    let ended = result(2, 101, "DONE", "Command exited with code 0.");
+    write_rows(
+        &config,
+        SID_B,
+        &[prompt(94), response(1, 95, &[COMMAND]), ended],
+    );
+    assert_eq!(name().as_deref(), Ok(SID_A));
+    // One that cannot be read is not something to wait for.
+    std::fs::write(transcript_path(&config, SID_B), b"{\n").unwrap();
+    assert_eq!(name(), Err(caller::Miss::Unproven));
 }
 
 #[test]

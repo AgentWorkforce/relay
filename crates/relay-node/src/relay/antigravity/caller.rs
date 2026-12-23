@@ -30,7 +30,7 @@
 //! any program that is given another chat's command as its arguments.
 use super::{proof, AntigravityConfig, Host};
 use crate::relay::claude::clear::start_epoch_ms;
-use crate::relay::process::{ProcessInfo, ProcessTable};
+use crate::relay::process::{ProcessInfo, ProcessTable, StartClock};
 use crate::relay::store::is_uuid;
 use serde_json::Value;
 use std::io::{Read, Seek, SeekFrom};
@@ -45,10 +45,36 @@ const MAX_CALLER_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 /// How far a process's start may lie outside the times its transcript gives.
 /// Both those and Linux's boot time are in whole seconds.
 const LAUNCH_SLACK_MS: i64 = 2_000;
+/// The same for the times in a chat's database, on macOS. Those are finer than
+/// a millisecond and read from the clock the kernel stamps a process with.
+const RECORD_SLACK_MS: i64 = 100;
+
+/// Why no chat is named.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Miss {
+    /// Several chats had something to start when the process started. That can
+    /// end while the process still runs: a command finishes, moves to the
+    /// background, or gets the record that shows it started later.
+    Contested,
+    /// Nothing that waiting would change.
+    Unproven,
+}
 
 /// Identify which held Antigravity conversation started the tool process `pid`
 /// under the trusted `language_server` `host` (with `direct_child` being the
 /// process directly spawned by `host`, e.g. `zsh -c <command>`).
+pub fn name(
+    config: &AntigravityConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+    host: ProcessInfo,
+    direct_child: Option<ProcessInfo>,
+) -> Result<String, Miss> {
+    name_on(proof::PLATFORM, config, table, uid, host, direct_child)
+}
+
+/// `name` without the reason it names nobody.
+#[cfg(test)]
 pub fn identify(
     config: &AntigravityConfig,
     table: &dyn ProcessTable,
@@ -61,6 +87,7 @@ pub fn identify(
 }
 
 /// `identify` with the shell rules of `platform`.
+#[cfg(test)]
 pub(super) fn identify_on(
     platform: proof::Platform,
     config: &AntigravityConfig,
@@ -70,47 +97,63 @@ pub(super) fn identify_on(
     host: ProcessInfo,
     direct_child: Option<ProcessInfo>,
 ) -> Option<String> {
-    let (runtime, kind) = proof::host(table, host.pid, uid)?;
+    name_on(platform, config, table, uid, host, direct_child).ok()
+}
+
+/// `name` with the shell rules of `platform`.
+pub(super) fn name_on(
+    platform: proof::Platform,
+    config: &AntigravityConfig,
+    table: &dyn ProcessTable,
+    uid: u32,
+    host: ProcessInfo,
+    direct_child: Option<ProcessInfo>,
+) -> Result<String, Miss> {
+    let (runtime, kind) = proof::host(table, host.pid, uid).ok_or(Miss::Unproven)?;
     if runtime != host {
-        return None;
+        return Err(Miss::Unproven);
     }
     let held = proof::attributable(config, table, host.pid, uid);
     if held.is_empty() {
-        return None;
+        return Err(Miss::Unproven);
     }
     // A desktop runtime can briefly close one chat's database while that
     // chat's shell still runs. The remaining open database alone must not
     // identify the other chat's command. Unix shells have a transcript
     // witness even when only one database is visible.
     if held.len() == 1 && (platform == proof::Platform::Windows || kind == Host::Cli) {
-        return (table.process(host.pid) == Some(host)).then(|| held[0].clone());
+        return (table.process(host.pid) == Some(host))
+            .then(|| held[0].clone())
+            .ok_or(Miss::Unproven);
     }
-    let child = direct_child?;
+    let child = direct_child.ok_or(Miss::Unproven)?;
     let started = start_epoch_ms(table.start_clock(), &child);
     let only_chat = |is_its: &dyn Fn(&Command) -> bool| {
         let open = proof::held(config, table, host.pid, uid);
-        only_chat_to_start(config, kind, open, &held, started?, is_its)
-            .filter(|sid| held.contains(sid))
+        let slack = record_slack_ms(table.start_clock());
+        let started = started.ok_or(Miss::Unproven)?;
+        only_chat_to_start(config, kind, open, &held, started, slack, is_its)
+            .and_then(|sid| held.contains(&sid).then_some(sid).ok_or(Miss::Unproven))
     };
     let chosen = if platform == proof::Platform::Windows {
-        let shell = table.executable(child.pid)?;
-        let powershell = proof::windows_powershell()?;
+        let shell = table.executable(child.pid).ok_or(Miss::Unproven)?;
+        let powershell = proof::windows_powershell().ok_or(Miss::Unproven)?;
         // How the CLI starts its shells on Windows has not been measured.
         if kind == Host::Cli || !proof::same_path(platform, &shell, &powershell) {
-            return None;
+            return Err(Miss::Unproven);
         }
         let arguments = table.arguments(child.pid);
-        let script = powershell_command(&arguments)?;
+        let script = powershell_command(&arguments).ok_or(Miss::Unproven)?;
         only_chat(&|command| command.recorded == script)?
     } else if let Some(script) = shell_command(table, child.pid) {
-        chat_of_shell(config, kind, &held, &script, started)?
+        chat_of_shell(config, kind, &held, &script, started).ok_or(Miss::Unproven)?
     } else {
         // `run_command` gives its shell a terminal. Hooks and MCP servers,
         // which the runtime also starts itself and no transcript records,
         // have pipes.
         let arguments = table.arguments(child.pid);
         if arguments.is_empty() || !table.has_terminal(child.pid) {
-            return None;
+            return Err(Miss::Unproven);
         }
         only_chat(&|command| command.became(&arguments))?
     };
@@ -119,7 +162,17 @@ pub(super) fn identify_on(
         && proof::attributable(config, table, host.pid, uid)
             .iter()
             .any(|sid| sid == &chosen);
-    still_same.then_some(chosen)
+    still_same.then_some(chosen).ok_or(Miss::Unproven)
+}
+
+/// How far a process's start may lie outside the times a chat's database gives.
+fn record_slack_ms(clock: StartClock) -> i64 {
+    match clock {
+        StartClock::Micros => RECORD_SLACK_MS,
+        // Linux gives its boot time in whole seconds. On Windows no
+        // difference this small has been measured to be safe.
+        StartClock::Ticks | StartClock::Windows => LAUNCH_SLACK_MS,
+    }
 }
 
 /// The one chat of `held` that recorded exactly `script`, the command line of
@@ -150,32 +203,44 @@ fn chat_of_shell(
 }
 
 /// The one chat that can have started a process at `started`, if `is_its`
-/// holds for one of the commands it had to start. `None` when several chats,
-/// or a chat whose transcript cannot be read, may have started it. `held` are
-/// the chats whose database the runtime has open.
+/// holds for one of the commands it had to start. `Miss::Contested` when
+/// several chats may have, `Miss::Unproven` when a chat whose transcript cannot
+/// be read may have. `held` are the chats whose database the runtime has open.
 fn only_chat_to_start(
     config: &AntigravityConfig,
     host: Host,
     open: Vec<String>,
     held: &[String],
     started: i64,
+    record_slack: i64,
     is_its: &dyn Fn(&Command) -> bool,
-) -> Option<String> {
+) -> Result<String, Miss> {
     let mut scan_budget = MAX_CALLER_SCAN_BYTES;
     let mut only: Option<(String, Launches)> = None;
-    for sid in chats_since(config, host, &open, started)? {
-        let mut found = launches(config, host, &sid, Some(started), true, &mut scan_budget)?;
+    let mut contested = false;
+    for sid in chats_since(config, host, &open, started).ok_or(Miss::Unproven)? {
+        let mut found = launches(config, host, &sid, Some(started), true, &mut scan_budget)
+            .ok_or(Miss::Unproven)?;
         // `held` also counts the CLI's presence locks, which say nothing about
         // the database.
         if host == Host::Desktop && held.contains(&sid) {
-            recorded::keep_startable(config, host, &sid, &mut found.commands, started);
+            recorded::keep_startable(
+                config,
+                host,
+                &sid,
+                &mut found.commands,
+                started,
+                record_slack,
+            );
         }
-        if found.possible() && only.replace((sid, found)).is_some() {
-            return None;
-        }
+        contested |= found.possible() && only.replace((sid, found)).is_some();
+    }
+    if contested {
+        return Err(Miss::Contested);
     }
     only.filter(|(_, found)| found.commands.iter().any(is_its))
         .map(|(sid, _)| sid)
+        .ok_or(Miss::Unproven)
 }
 
 /// Every chat that may have started a process at `started`: those `open` in
