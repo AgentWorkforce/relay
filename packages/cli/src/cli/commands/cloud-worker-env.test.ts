@@ -44,3 +44,20 @@ describe('buildWorkerRuntimeEnv Relayfile settings', () => {
     expect(env.RELAY_API_KEY).toBe('rk_live_secret');
   });
 });
+
+describe('buildWorkerRuntimeEnv Cloudflare Access token', () => {
+  it("passes the host's token to the assignment, which runs this CLI again", () => {
+    const env = buildWorkerRuntimeEnv(base, {
+      env: {
+        BASE_ENV: 'kept',
+        AGENT_RELAY_CF_ACCESS_CLIENT_ID: 'synthetic-id.access',
+        AGENT_RELAY_CF_ACCESS_CLIENT_SECRET: 'synthetic-secret',
+        AGENT_RELAY_CF_ACCESS_ORIGINS: 'https://api.example.test',
+      },
+    } as unknown as CloudWorkerDependencies);
+    expect(env.BASE_ENV).toBe('kept');
+    expect(env.AGENT_RELAY_CF_ACCESS_CLIENT_ID).toBe('synthetic-id.access');
+    expect(env.AGENT_RELAY_CF_ACCESS_CLIENT_SECRET).toBe('synthetic-secret');
+    expect(env.AGENT_RELAY_CF_ACCESS_ORIGINS).toBe('https://api.example.test');
+  });
+});

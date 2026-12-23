@@ -1,0 +1,10 @@
+{
+  "number": 2518,
+  "title": "feat(relay-node): support per-agent model and reasoning effort for MCP spawns",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-22T02:50:15Z",
+  "mergeCommit": "6d93548ae255c98493b4bce2f2329489b911597f",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

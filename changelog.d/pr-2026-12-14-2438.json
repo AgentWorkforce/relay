@@ -1,0 +1,10 @@
+{
+  "number": 2438,
+  "title": "fix(relay-node): socket-request survives Git Bash path rewriting on Windows (customer-success #12)",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-14T19:14:54Z",
+  "mergeCommit": "def6d62789ffe9c32a6e487ffaa8b0bda41d8515",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

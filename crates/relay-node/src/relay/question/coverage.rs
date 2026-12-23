@@ -14,6 +14,10 @@ use serde_json::{Map, Value};
 
 use QuestionCoverageState::{Covered, NotApplicable, NotCovered, Partial};
 
+/// A terminal OpenCode's plugin and the Pi and omp extensions reach the core
+/// over its Unix socket, which Windows does not have.
+const TERMINAL_EXTENSION: QuestionCoverageState = if cfg!(windows) { NotCovered } else { Covered };
+
 /// Every kind of session, in the order the table lists them.
 pub const KINDS: [SessionKind; 17] = [
     SessionKind::ClaudeTerminal,
@@ -68,7 +72,8 @@ Code hook does not run.",
             Partial,
             "Questions Codex 0.135 or later asks with request_user_input (Plan mode), in a \
 terminal Codex and in sessions Agent Relay starts, through Agent Relay's Codex hook \
-(codex_stop_hook). An older Codex asks in its dialog. Not verified yet in the Codex app.",
+(codex_stop_hook); its payload and refusal checked live in Codex 0.170 and 0.179. An older \
+Codex asks in its dialog. Not verified yet in the Codex app.",
         ),
         SessionKind::CursorCli => row(
             "Cursor CLI",
@@ -79,54 +84,69 @@ so no Cursor hook can take it over.",
         SessionKind::Copilot => row(
             "Copilot",
             Partial,
-            "ask_user, through Agent Relay's Copilot hooks (VS Code on macOS). Its argument names \
-are from Copilot's user-input handler, not yet checked against the hook's own payload or in a \
-live session.",
+            "ask_user, in both its question and form shapes, through Agent Relay's Copilot hooks \
+(VS Code and the GitHub Copilot app on macOS and Windows). Its hook payload and refusal are \
+checked live in the Copilot CLI 1.0.112, whose sessions Agent Relay does not yet take; not yet \
+proven end to end in VS Code or the Copilot app.",
         ),
         SessionKind::Antigravity => row(
             "Antigravity",
-            NotCovered,
-            "Not yet: Agent Relay's Antigravity hooks deliver messages but do not take over \
-ask_question tool calls.",
+            Partial,
+            "ask_question, through Agent Relay's Antigravity hooks (antigravity_direct_delivery), \
+in the agy CLI. Its hook contract and arguments are read from agy 1.6.1 itself; not yet proven \
+in a live session, and the desktop app may not run tool hooks.",
         ),
         SessionKind::OpenCode => row(
             "OpenCode",
-            NotCovered,
-            "Not yet: Agent Relay does not read the question events of the OpenCode server it \
-runs.",
+            Covered,
+            "OpenCode's question tool, on a server Agent Relay runs: read from the server, sent \
+to the inbox, and the inbox's answer is the tool's result. An agent Agent Relay spawned waits \
+for it, and gets no answer and goes on when it cannot be sent, is turned off or expires; in a \
+person's session the question also stays in OpenCode's dialog and the first answer wins.",
         ),
         SessionKind::OpenCodeOpen => row(
             "OpenCode",
-            NotCovered,
-            "Not yet: Agent Relay's OpenCode plugin does not hand questions over.",
+            TERMINAL_EXTENSION,
+            "OpenCode's question tool, in an OpenCode run in a terminal, through Agent Relay's \
+OpenCode plugin (opencode_plugin), before OpenCode shows its dialog. Not on Windows.",
         ),
         SessionKind::Grok | SessionKind::GrokOpen => row(
             "Grok",
-            NotCovered,
-            "Not yet: Agent Relay's Claude Code hook may reach Grok's ask_user_question, but that \
-Grok runs it for that tool and honours its refusal is not yet proven, so Grok asks as usual.",
+            Partial,
+            "ask_user_question, through Agent Relay's Claude Code hook, which Grok runs from \
+~/.claude/settings.json for its own tool: proven live with Grok 1.0.116 in its terminal and over \
+ACP (grok agent stdio, as Agent Relay runs it), where Grok honours the hook's refusal and \
+keeps working. The route is tested with those payloads. The answer goes back as a new prompt \
+through Agent Relay's usual delivery to Grok, not yet proven for an answer in a live session.",
         ),
         SessionKind::Devin => row(
             "Devin",
             Partial,
-            "ask_user_question, through Agent Relay's Devin hooks (devin_direct_delivery), which \
-are off until turned on; not where Devin's config holds a PreToolUse value that is not a list. \
-Its argument names are read from the Devin CLI itself; not yet proven in a live session.",
+            "ask_user_question, through Agent Relay's Devin question hook, which goes in wherever \
+Devin has run: in sessions Agent Relay starts, and in others while its Devin hooks \
+(devin_direct_delivery) are on. Its argument names are read from the Devin CLI itself; not yet \
+proven in a live session.",
         ),
         SessionKind::Droid => row(
             "Droid",
             NotCovered,
-            "Not yet: Agent Relay answers droid.ask_user as unsupported, so Droid asks as usual.",
+            "Not yet: Agent Relay starts no Droid sessions until inherited MCP server startup can \
+be isolated, and does not take over terminal Droid sessions, so Droid asks with its own AskUser \
+as usual.",
         ),
         SessionKind::Pi => row(
             "Pi",
-            NotCovered,
-            "Not yet. Pi has no built-in ask tool; a question tool comes from an extension.",
+            TERMINAL_EXTENSION,
+            "Pi has no ask tool of its own: through Agent Relay's Pi extension (pi_extension), \
+the ask_user_question of @juicesharp/rpiv-ask-user-question, the ask_user of pi-ask-user and \
+the question tool of Pi's own example, or the extension's own ask_user_question where none is \
+loaded. Not on Windows.",
         ),
         SessionKind::Omp => row(
             "Oh My Pi",
-            NotCovered,
-            "Not yet: Agent Relay's extension does not hand omp's ask tool over.",
+            TERMINAL_EXTENSION,
+            "omp's ask tool, and the Pi question tools above when omp loads them, through Agent \
+Relay's Oh My Pi extension (pi_extension). Not on Windows.",
         ),
         SessionKind::MuseOpen => row(
             "Muse",
@@ -235,6 +255,13 @@ mod tests {
             assert_eq!(place(*kind), i, "{kind:?}");
             let row = row(*kind);
             assert!(!row.label.is_empty() && !row.reason.is_empty());
+            // Text a person reads: no stray continuation or line break.
+            for text in [row.label, row.reason] {
+                assert!(
+                    !text.contains('\\') && !text.contains('\n') && !text.contains("  "),
+                    "{kind:?}: {text}"
+                );
+            }
         }
         let value = value();
         let map = value.as_object().unwrap();
@@ -252,6 +279,14 @@ mod tests {
         let value = value();
         let state = |kind: SessionKind| value[kind.as_str()]["state"].clone();
         assert_eq!(state(SessionKind::ClaudeTerminal), "covered");
+        for kind in [
+            SessionKind::OpenCode,
+            SessionKind::OpenCodeOpen,
+            SessionKind::Pi,
+            SessionKind::Omp,
+        ] {
+            assert_eq!(state(kind), "covered", "{kind:?}");
+        }
         assert_eq!(state(SessionKind::Codex), "partial");
         assert_eq!(state(SessionKind::ClaudeCloud), "not_covered");
         for kind in [
@@ -273,9 +308,12 @@ mod tests {
     #[test]
     fn the_status_text_is_written_from_the_table() {
         let text = status_text();
-        assert!(text.starts_with("Available for Claude Code."), "{text}");
         assert!(
-            text.contains("Partly available for Codex, Copilot, Devin."),
+            text.starts_with("Available for Claude Code, OpenCode, Pi, Oh My Pi."),
+            "{text}"
+        );
+        assert!(
+            text.contains("Partly available for Codex, Copilot, Grok, Devin, Antigravity."),
             "{text}"
         );
         assert!(

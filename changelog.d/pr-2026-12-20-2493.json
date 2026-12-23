@@ -1,0 +1,10 @@
+{
+  "number": 2493,
+  "title": "feat(core): choose the Claude or Codex account for a spawn",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-20T00:43:28Z",
+  "mergeCommit": "91bd2ac556e5dbc460decefa2dfbfb55bad400a0",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

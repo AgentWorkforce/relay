@@ -340,6 +340,10 @@ impl Record {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SealedRecord {
+    // Older cores deserialize only the original fields before verifying
+    // digest. Keep that checksum stable and seal the extension separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    options_digest: Option<String>,
     record: Record,
     digest: String,
 }
@@ -639,7 +643,7 @@ impl ManagedSessions {
         self.read_sealed_or_quarantine()?
             .into_iter()
             .map(|sealed| {
-                if digest(&sealed.record)? == sealed.digest {
+                if sealed.valid()? {
                     Ok(sealed.record)
                 } else {
                     Err(std::io::Error::new(
@@ -743,7 +747,7 @@ fn decode_registry(bytes: &[u8]) -> std::io::Result<Vec<SealedRecord>> {
         ));
     }
     for sealed in &registry.records {
-        if digest(&sealed.record)? != sealed.digest {
+        if !sealed.valid()? {
             return Err(std::io::Error::new(
                 ErrorKind::InvalidData,
                 "managed session binding digest mismatch",
@@ -779,9 +783,31 @@ fn legacy_bindings(bytes: &[u8]) -> Vec<ManagedBinding> {
         .collect()
 }
 
+fn checksums(record: &Record) -> std::io::Result<(String, Option<String>)> {
+    if let ManagedBinding::OpenCode(binding) = &record.binding {
+        if !binding.model_options.omitted() {
+            let mut legacy = record.clone();
+            if let ManagedBinding::OpenCode(old) = &mut legacy.binding {
+                old.model_options = Default::default();
+            }
+            return Ok((digest(&legacy)?, Some(digest(record)?)));
+        }
+    }
+    Ok((digest(record)?, None))
+}
+
+impl SealedRecord {
+    fn valid(&self) -> std::io::Result<bool> {
+        let (base, options) = checksums(&self.record)?;
+        Ok(base == self.digest && options == self.options_digest)
+    }
+}
+
 fn seal(record: Record) -> std::io::Result<SealedRecord> {
+    let (digest, options_digest) = checksums(&record)?;
     Ok(SealedRecord {
-        digest: digest(&record)?,
+        digest,
+        options_digest,
         record,
     })
 }
@@ -1193,6 +1219,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn model_options_keep_the_previous_registry_checksum_and_detect_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let mut record = Record {
+            binding: binding(root.path()),
+            spawned: true,
+        };
+        let old = digest(&record).unwrap();
+        let ManagedBinding::OpenCode(b) = &mut record.binding else {
+            panic!()
+        };
+        b.model_options.model = Some("p/m".into());
+        let mut sealed = seal(record).unwrap();
+        assert_eq!(old, sealed.digest);
+        assert!(sealed.valid().unwrap());
+        let ManagedBinding::OpenCode(b) = &mut sealed.record.binding else {
+            panic!()
+        };
+        b.model_options.model = Some("p/other".into());
+        assert!(!sealed.valid().unwrap());
+    }
+
     fn binding(root: &Path) -> ManagedBinding {
         ManagedBinding::OpenCode(opencode_existing::Binding {
             relay_workspace_id: "rw_exact".into(),
@@ -1205,6 +1253,7 @@ mod tests {
             executable: root.join("opencode"),
             directory: root.join("project"),
             project_id: "project_exact".into(),
+            model_options: Default::default(),
             opencode_workspace_id: Some("workspace_exact".into()),
             credential_reference: format!("probe:opencode:{}", "a".repeat(64)),
         })

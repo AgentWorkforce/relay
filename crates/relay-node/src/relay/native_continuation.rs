@@ -27,6 +27,14 @@ pub(crate) fn eligible(registration: &Registration) -> bool {
             .is_none_or(|spawn| spawn.taken_over_at.is_some()))
 }
 
+pub(crate) fn active_managed_spawn(registration: &Registration) -> bool {
+    registration.target.kind == SessionKind::OpenCode
+        && registration
+            .spawn
+            .as_ref()
+            .is_some_and(|spawn| spawn.taken_over_at.is_none())
+}
+
 impl Core {
     pub(crate) fn native_continuation_account(&self) -> Option<CloudAccount> {
         self.plugins
@@ -95,6 +103,9 @@ impl Core {
         let Some(registration) = self.native_continuation_registration(registration) else {
             return false;
         };
+        if self.owner_route_absent(&registration).await {
+            return false;
+        }
         let injector = self.plugins.injector.clone();
         let Some(core) = self.arc() else {
             return false;
@@ -153,6 +164,66 @@ impl Core {
             && self.native_continuation_registration(registration).as_ref() == Some(&canonical)
     }
 
+    /// An incumbent managed spawn owns a native route independently of
+    /// the person's mobile-continuation and new-spawn settings.
+    pub(crate) async fn deliver_managed_spawn_owner(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+        text: String,
+    ) -> InjectOutcome {
+        let authority = match self
+            .native_input_authority_checked(registration, delivery)
+            .await
+        {
+            Ok(authority) => authority,
+            Err(failure) => return failure.outcome(),
+        };
+        let Some(core) = self.arc() else {
+            return InjectOutcome::Waiting("Agent Relay is stopping.".into());
+        };
+        let registration = registration.clone();
+        let delivery = delivery.clone();
+        let injector = self.plugins.injector.clone();
+        tokio::task::spawn_blocking(move || {
+            let admit = crate::relay::inject::CheckedAdmission(|| {
+                authority
+                    .check(&core, &registration)
+                    .map_err(|failure| failure.outcome())?;
+                if !core.native_managed_binding_current(&registration)
+                    || !core.store.read(|store| {
+                        store
+                            .credential_for_agent_id(&registration.agent_id)
+                            .is_some_and(|(current, _)| active_managed_spawn(&current))
+                    })
+                {
+                    return Err(InjectOutcome::Refused(
+                        "The managed spawn's native binding changed.".into(),
+                    ));
+                }
+                Ok(())
+            });
+            if let Err(outcome) = crate::relay::inject::NativeAdmission::check(&admit) {
+                return outcome;
+            }
+            if let Some(held) = core.hand_over_held(&registration, &delivery) {
+                return held;
+            }
+            injector.inject_native(
+                &registration,
+                &DeliveryRoute::of(&delivery).require_native(),
+                &text,
+                &admit,
+            )
+        })
+        .await
+        .unwrap_or_else(|_| {
+            InjectOutcome::InDoubt(
+                "Native spawn hand-over stopped unexpectedly; it will not be replayed.".into(),
+            )
+        })
+    }
+
     pub(crate) async fn deliver_native_continuation(
         &self,
         registration: &Registration,
@@ -170,8 +241,14 @@ impl Core {
         let Some((_, owner)) = self.verified_owner(&canonical).await else {
             return InjectOutcome::Waiting("Waiting to verify the signed-in machine owner.".into());
         };
-        if !direct_from(delivery, Some(&owner))
-            || !self.native_account_current(&account)
+        let authority = match self
+            .native_input_authority_checked(registration, delivery)
+            .await
+        {
+            Ok(authority) => authority,
+            Err(failure) => return failure.outcome(),
+        };
+        if !self.native_account_current(&account)
             || self.native_continuation_registration(registration).as_ref() != Some(&canonical)
         {
             return InjectOutcome::Refused(
@@ -282,6 +359,9 @@ impl Core {
             delivery.message_id.clone(),
         );
         let outcome = tokio::task::spawn_blocking(move || {
+            if let Err(failure) = authority.check(&core, &authority.recipient) {
+                return failure.outcome();
+            }
             if !core.native_account_current(&account)
                 || core.native_continuation_registration(&canonical).as_ref() != Some(&canonical)
                 || !core.native_managed_binding_current(&canonical)
@@ -297,14 +377,23 @@ impl Core {
             // Adapter revalidates its pinned runtime and durable receipt. It
             // must never fall back to a different route or peer submission.
             let route = DeliveryRoute::of(&delivery)
-                .native(true)
+                .require_native()
                 .voice_fast_until(voice_fast_until);
-            let admit = || {
-                core.native_managed_binding_current(&canonical)
-                    && core.native_account_current(&account)
-                    && core.native_continuation_registration(&canonical).as_ref()
-                        == Some(&canonical)
-            };
+            let admit = crate::relay::inject::CheckedAdmission(|| {
+                authority
+                    .check(&core, &authority.recipient)
+                    .map_err(|failure| failure.outcome())?;
+                if !core.native_managed_binding_current(&canonical)
+                    || !core.native_account_current(&account)
+                    || core.native_continuation_registration(&canonical).as_ref()
+                        != Some(&canonical)
+                {
+                    return Err(InjectOutcome::Refused(
+                        "Native continuation authority changed.".into(),
+                    ));
+                }
+                Ok(())
+            });
             if !settlement {
                 return injector.inject_native(&canonical, &route, &text, &admit);
             }
@@ -328,6 +417,17 @@ impl Core {
                 );
             }
             let saved = std::sync::atomic::AtomicBool::new(false);
+            // Exact native input for an optional later helper read. Keeping
+            // text is not consumption; a cache failure leaves Read unknown.
+            let read_ref =
+                crate::relay::message_pointer::DeliveredTexts::under(&core.config.app_data_dir)
+                    .keep(
+                        &canonical.target.key(),
+                        &delivery.message_id,
+                        &text,
+                        crate::relay::state::now_ms(),
+                    )
+                    .ok();
             let accepted = |receipt: crate::relay::codex::TurnReceipt| {
                 if receipt.thread_id != canonical.target.id
                     || receipt.client_message_id != delivery.message_id
@@ -347,9 +447,24 @@ impl Core {
                     observed_at: chrono::Utc::now()
                         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 });
+                let binding = read_ref.clone().and_then(|message_ref| {
+                    crate::relay::native_consumption::ReadBinding::from_acceptance(
+                        &attempt,
+                        &account,
+                        message_ref,
+                        &text,
+                    )
+                });
                 if matches!(
-                    core.store
-                        .remember(|store| store.record_native_settlement(attempt)),
+                    core.store.remember(|store| {
+                        if !store.record_native_settlement(attempt) {
+                            return false;
+                        }
+                        if let Some(binding) = binding {
+                            store.bind_native_read(binding);
+                        }
+                        true
+                    }),
                     Ok(true)
                 ) {
                     saved.store(true, std::sync::atomic::Ordering::Relaxed);

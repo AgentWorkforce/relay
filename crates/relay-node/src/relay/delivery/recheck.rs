@@ -66,15 +66,29 @@ impl Core {
             // them.
             self.add_fetch_hints(&registration.target, &mut delivery.attachments)
                 .await;
+            // A kept-message read has a message ID, not a pending delivery
+            // identity. It must not create or recover a delivery selection.
+            // It reads as it was delivered: a session with no owner route
+            // took the owner's message on its inbox route, as a peer's.
+            let owner = !self.owner_route_absent(registration).await
+                && self.verified_native_input(registration, &delivery).await;
             let (framed, _, source) = self
-                .session_text(registration, (&delivery, None), false, false)
+                .format_session_text(registration, (&delivery, None), false, false, owner)
                 .await;
             // A delegate's approval is attested again by Agent Relay Cloud,
             // for the same sources as at delivery (`Core::with_delegation`);
-            // without that there is no delegate line, and the message reads
-            // as a peer's.
+            // a failed verification gets a notice when we can prove the flag.
             let framed = match source {
-                crate::relay::delivery::session_text::InputSource::Owner => framed,
+                crate::relay::delivery::session_text::InputSource::Owner => {
+                    if delivery.has_owner_approval {
+                        crate::relay::delegation::approval_failure_notice(
+                            framed,
+                            crate::relay::delegation::VerificationFailure::UnsupportedSource,
+                        )
+                    } else {
+                        framed
+                    }
+                }
                 _ => {
                     self.with_delegation(registration, &delivery, token, framed)
                         .await

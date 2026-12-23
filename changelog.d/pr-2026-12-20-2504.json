@@ -1,0 +1,10 @@
+{
+  "number": 2504,
+  "title": "fix(relay-node): name gated merges, not every merge to main, in relayed approval limits",
+  "author": "replicas-connector[bot]",
+  "mergedAt": "2026-12-20T20:22:50Z",
+  "mergeCommit": "4d04c72066ca0bd72fbfc45d3034947e61d97e51",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

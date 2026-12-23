@@ -1,0 +1,10 @@
+{
+  "number": 2534,
+  "title": "fix(relay-node): stop a background command from blocking other Antigravity chats",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-23T08:06:14Z",
+  "mergeCommit": "f5ba2d660e9823ffd0883af4fd18c254e02bc576",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

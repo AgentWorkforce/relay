@@ -1,0 +1,275 @@
+{
+  "version": "1.0.0",
+  "id": "3885f9b0-4b9b-489b-bd46-bcb3009c9069",
+  "timestamp": "2026-12-05T09:15:08.780Z",
+  "trajectory": "traj_31o3pm92p5c3",
+  "files": [
+    {
+      "path": ".agentworkforce/trajectories/t386-native-consume-source-20261205/active/traj_31o3pm92p5c3/trajectory.json",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 1,
+              "end_line": 75,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": ".agentworkforce/trajectories/t386-native-consume-source-20261205/completed/2026-12/traj_aordrdv19a31/summary.md",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 1,
+              "end_line": 7,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": ".agentworkforce/trajectories/t386-native-consume-source-20261205/completed/2026-12/traj_aordrdv19a31/trajectory.json",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 6,
+              "end_line": 12,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            },
+            {
+              "start_line": 73,
+              "end_line": 76,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/README.md",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 114,
+              "end_line": 133,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/agents/aliases.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 246,
+              "end_line": 263,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            },
+            {
+              "start_line": 556,
+              "end_line": 562,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            },
+            {
+              "start_line": 569,
+              "end_line": 575,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/delivery.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 2084,
+              "end_line": 2089,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            },
+            {
+              "start_line": 2178,
+              "end_line": 2188,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            },
+            {
+              "start_line": 2195,
+              "end_line": 2217,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            },
+            {
+              "start_line": 2227,
+              "end_line": 2241,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/native_consumption.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 7,
+              "end_line": 43,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            },
+            {
+              "start_line": 126,
+              "end_line": 140,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            },
+            {
+              "start_line": 205,
+              "end_line": 248,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            },
+            {
+              "start_line": 712,
+              "end_line": 822,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/native_continuation/tests.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 221,
+              "end_line": 231,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            },
+            {
+              "start_line": 237,
+              "end_line": 248,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/native_continuation/tests/explicit_consume.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 58,
+              "end_line": 147,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/store.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 1198,
+              "end_line": 1207,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            },
+            {
+              "start_line": 1384,
+              "end_line": 1404,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            },
+            {
+              "start_line": 1441,
+              "end_line": 1455,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/store/merge.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 21,
+              "end_line": 27,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            },
+            {
+              "start_line": 30,
+              "end_line": 61,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            },
+            {
+              "start_line": 67,
+              "end_line": 73,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            },
+            {
+              "start_line": 81,
+              "end_line": 87,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            },
+            {
+              "start_line": 428,
+              "end_line": 447,
+              "revision": "6075807d27db10b8f51f08cde4516e2d386ebfeb"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

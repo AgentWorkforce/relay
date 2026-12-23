@@ -29,7 +29,8 @@ impl Core {
         registration: &Registration,
         delivery_id: &str,
     ) -> bool {
-        self.native_settlement_reservation(registration, delivery_id).is_some()
+        self.native_settlement_reservation(registration, delivery_id)
+            .is_some()
     }
 
     pub(crate) fn remove_unsubmitted_native_reservation(
@@ -50,8 +51,16 @@ impl Core {
     }
 
     pub(super) async fn retry_native_settlements(&self) {
+        self.recover_input_handoffs().await;
         let pending = self.store.read(|store| {
-            store.pending_native_settlements.clone().unwrap_or_default()
+            store
+                .pending_native_settlements
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .filter(|attempt| !attempt.confirmed)
+                .cloned()
+                .collect::<Vec<_>>()
         });
         for attempt in pending.into_iter().filter(|attempt| !attempt.confirmed) {
             let Some(acceptance) = attempt.acceptance.as_ref() else {
@@ -60,9 +69,9 @@ impl Core {
             if self.stopping() {
                 return;
             }
-            let credential = self.store.read(|store| {
-                store.credential_for_agent_id(&attempt.recipient_id)
-            });
+            let credential = self
+                .store
+                .read(|store| store.credential_for_agent_id(&attempt.recipient_id));
             let Some((registration, token)) = credential else {
                 continue;
             };
@@ -72,15 +81,32 @@ impl Core {
                 continue;
             }
             let lock = self.agent_locks.get(&registration.name);
-            let _agent = lock.lock().await;
+            #[cfg(test)]
+            self.reached_retry_checkpoint(
+                &attempt.delivery_id,
+                super::RetryCheckpoint::AcceptanceAgent,
+            );
+            // Keep busy evidence queued; do not suspend the global pass.
+            let Ok(_agent) = lock.try_lock() else {
+                continue;
+            };
             if !self.has_pending_native_settlement(&registration, &attempt.delivery_id)
                 || self.store.flush().is_err()
             {
                 continue;
             }
             let scope = self.relaycast_registration_scope(&registration, &token);
-            let lock = self.agent_locks.get(&format!("settlements:{}", scope.key()));
-            let _settlement = lock.lock().await;
+            let lock = self
+                .agent_locks
+                .get(&format!("settlements:{}", scope.key()));
+            #[cfg(test)]
+            self.reached_retry_checkpoint(
+                &attempt.delivery_id,
+                super::RetryCheckpoint::AcceptanceWorkspace,
+            );
+            let Ok(_settlement) = lock.try_lock() else {
+                continue;
+            };
             if !self.relaycast_write_allowed(&scope) {
                 continue;
             }
@@ -93,13 +119,13 @@ impl Core {
                 continue;
             }
             let result =
-                sdk_gaps::settle_native_delivery(&http, &attempt.delivery_id, acceptance)
-                    .await;
+                sdk_gaps::settle_native_delivery(&http, &attempt.delivery_id, acceptance).await;
             self.observe_relaycast_write_result(&scope, &result);
             if result.is_ok_and(|record| confirms_attempt(&record, &attempt)) {
                 let _ = self.store.remember(|store| {
                     if let Some(pending) = store.pending_native_settlements.as_mut() {
-                        if let Some(current) = pending.iter_mut().find(|current| **current == attempt)
+                        if let Some(current) =
+                            pending.iter_mut().find(|current| **current == attempt)
                         {
                             current.confirmed = true;
                         }
@@ -117,10 +143,12 @@ fn confirms_attempt(record: &serde_json::Value, attempt: &PendingNativeSettlemen
     record["kind"] == "native_accepted"
         && record["delivery_id"] == attempt.delivery_id
         && record["recipient_agent_id"] == attempt.recipient_id
-        && record["recorded_at"].as_str().is_some_and(|at| {
-            at.ends_with('Z') && chrono::DateTime::parse_from_rfc3339(at).is_ok()
-        })
-        && expected.iter().all(|(key, value)| record.get(key) == Some(value))
+        && record["recorded_at"]
+            .as_str()
+            .is_some_and(|at| at.ends_with('Z') && chrono::DateTime::parse_from_rfc3339(at).is_ok())
+        && expected
+            .iter()
+            .all(|(key, value)| record.get(key) == Some(value))
 }
 
 #[cfg(test)]
@@ -190,24 +218,32 @@ mod tests {
         // A directory at the file path makes atomic publication fail without
         // changing permissions or requiring a non-root test process.
         std::fs::create_dir(&path).unwrap();
-        assert!(handle.update(|store| store.record_native_settlement(reservation.clone())).is_err());
+        assert!(handle
+            .update(|store| store.record_native_settlement(reservation.clone()))
+            .is_err());
         assert!(handle.read(|store| store.pending_native_settlements.is_none()));
         std::fs::remove_dir(&path).unwrap();
-        assert!(handle.update(|store| store.record_native_settlement(reservation.clone())).unwrap());
+        assert!(handle
+            .update(|store| store.record_native_settlement(reservation.clone()))
+            .unwrap());
 
         let backup = dir.path().join("fixture-store.saved");
         std::fs::rename(&path, &backup).unwrap();
         std::fs::create_dir(&path).unwrap();
-        assert!(handle.remember(|store| {
-            store.pending_native_settlements.as_mut().unwrap()[0].ready_to_submit = true;
-        }).is_err());
+        assert!(handle
+            .remember(|store| {
+                store.pending_native_settlements.as_mut().unwrap()[0].ready_to_submit = true;
+            })
+            .is_err());
         assert!(handle.read(|store| {
             store.pending_native_settlements.as_ref().unwrap()[0].ready_to_submit
         }));
         std::fs::remove_dir(&path).unwrap();
         std::fs::rename(backup, &path).unwrap();
 
-        assert!(handle.update(|store| store.record_native_settlement(reservation.clone())).unwrap());
+        assert!(handle
+            .update(|store| store.record_native_settlement(reservation.clone()))
+            .unwrap());
         let mut file = crate::relay::store::StoreFile::new(path, "fixture");
         let (reopened, error) = file.load();
         assert!(error.is_none());

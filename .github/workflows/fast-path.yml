@@ -1,7 +1,13 @@
-# Fast path: run the release-gating checks and build every release artifact
-# on Blacksmith runners, outside the shared GitHub-hosted queue. Anyone with
-# write access (people or agents) may start it; nothing runs until Khaliq
-# approves the fast-path environment.
+# Fast path: run the release-gating checks and build every release artifact on
+# GitHub-hosted runners.
+#
+# Normal CI is always the default. There is no automatic fast-path logic
+# anywhere: nothing dispatches this workflow on its own, and no agent or
+# script may choose it. It runs only when the owner (Khaliq) has explicitly
+# said in conversation to use the fast path. Whoever dispatches it records
+# his quoted words, and where he said them, in the required owner_instruction
+# input; the first job fails if it is empty and writes it to the run summary.
+# There is no separate GitHub environment approval.
 #
 # It publishes nothing. npm publishing uses trusted publishing (OIDC bound to
 # publish.yml), so the fast path builds the workspace at the checked-in
@@ -21,6 +27,12 @@ on:
       reason:
         description: Why this needs the fast path
         required: true
+      owner_instruction:
+        description: >-
+          The owner's quoted words authorizing this fast-path run, and where he
+          said them (for example the conversation or session and the time)
+        type: string
+        required: true
 permissions:
   contents: read
 concurrency:
@@ -33,13 +45,27 @@ env:
   RUST_BACKTRACE: '1'
 jobs:
   gate:
-    name: Approve and resolve ref
-    environment: fast-path
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    name: Record owner instruction and resolve ref
+    runs-on: ubuntu-24.04
     outputs:
       sha: ${{ steps.sha.outputs.sha }}
       version: ${{ steps.sha.outputs.version }}
     steps:
+      # Passed through env and written with printf: the text is never
+      # interpolated into the script.
+      - name: Require and record the owner instruction
+        env:
+          OWNER_INSTRUCTION: ${{ inputs.owner_instruction }}
+        run: |
+          set -euo pipefail
+          if [ -z "${OWNER_INSTRUCTION//[[:space:]]/}" ]; then
+            echo "::error::owner_instruction is empty. The fast path runs only on the owner's explicit instruction: record his quoted words and where he said them."
+            exit 1
+          fi
+          {
+            printf '%s\n\n' '## Owner instruction'
+            printf '%s\n' "$OWNER_INSTRUCTION"
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
@@ -57,7 +83,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [blacksmith-8vcpu-ubuntu-2404, blacksmith-6vcpu-macos-15]
+        os: [ubuntu-24.04, macos-15]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -74,7 +100,7 @@ jobs:
   windows-credential-acl:
     name: Windows credential ACL validation
     needs: gate
-    runs-on: blacksmith-4vcpu-windows-2025
+    runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4
         with:
@@ -99,7 +125,7 @@ jobs:
 
   lint:
     needs: gate
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -118,7 +144,7 @@ jobs:
   relay-node-checks:
     name: relay-node public source + contract drift
     needs: gate
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
       run:
@@ -151,15 +177,15 @@ jobs:
       matrix:
         include:
           - name: Linux x64 build + test
-            os: blacksmith-8vcpu-ubuntu-2404
+            os: ubuntu-24.04
             features: ''
             cache_key: ''
           - name: Linux x64 library build + test
-            os: blacksmith-8vcpu-ubuntu-2404
+            os: ubuntu-24.04
             features: --no-default-features
             cache_key: library
           - name: macOS arm64 build + test
-            os: blacksmith-6vcpu-macos-15
+            os: macos-15
             features: ''
             cache_key: ''
     defaults:
@@ -222,7 +248,7 @@ jobs:
   relay-node-windows:
     name: relay-node Windows x64 build
     needs: gate
-    runs-on: blacksmith-4vcpu-windows-2025
+    runs-on: windows-2025
     timeout-minutes: 60
     defaults:
       run:
@@ -250,6 +276,10 @@ jobs:
         run: 'cargo test --locked --lib platform::'
       - name: Test where the install lives
         run: 'cargo test --locked --lib -- install::'
+      # socket-request under Git Bash: an MSYS-rewritten route is taken back
+      # only after a real installation check (customer-success #12).
+      - name: Test the session socket client
+        run: 'cargo test --locked --lib -- relay::cli::socket_request:: relay::cli::tests::'
 
   # publish.yml build-node, at the checked-in version.
   build-node:
@@ -263,27 +293,27 @@ jobs:
         include:
           # Ubuntu 22.04 keeps the glibc floor at 2.35, as in publish.yml.
           - suffix: linux-x64
-            os: blacksmith-4vcpu-ubuntu-2204
+            os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             ext: ''
             smoke: true
           - suffix: linux-arm64
-            os: blacksmith-4vcpu-ubuntu-2204-arm
+            os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             ext: ''
             smoke: true
           - suffix: darwin-arm64
-            os: blacksmith-6vcpu-macos-15
+            os: macos-15
             target: aarch64-apple-darwin
             ext: ''
             smoke: true
           - suffix: darwin-x64
-            os: blacksmith-6vcpu-macos-15
+            os: macos-15
             target: x86_64-apple-darwin
             ext: ''
             smoke: false
           - suffix: windows-x64
-            os: blacksmith-4vcpu-windows-2025
+            os: windows-2025
             target: x86_64-pc-windows-msvc
             ext: .exe
             smoke: true
@@ -355,18 +385,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: blacksmith-6vcpu-macos-15
+          - os: macos-15
             target: bun-darwin-arm64
             binary_name: agent-relay-darwin-arm64
             expected_arch: arm64
-          - os: blacksmith-6vcpu-macos-15
+          - os: macos-15
             target: bun-darwin-x64
             binary_name: agent-relay-darwin-x64
             expected_arch: x86_64
-          - os: blacksmith-4vcpu-ubuntu-2404
+          - os: ubuntu-24.04
             target: bun-linux-x64
             binary_name: agent-relay-linux-x64
-          - os: blacksmith-4vcpu-ubuntu-2404
+          - os: ubuntu-24.04
             target: bun-linux-arm64
             binary_name: agent-relay-linux-arm64
     env:
@@ -398,6 +428,8 @@ jobs:
           mkdir -p release-binaries
           bun build \
             --compile \
+            --no-compile-autoload-dotenv \
+            --no-compile-autoload-bunfig \
             --minify \
             --target="$TARGET" \
             --external=better-sqlite3 \
@@ -405,6 +437,10 @@ jobs:
             --define="process.env.AGENT_RELAY_POSTHOG_KEY=\"${AGENT_RELAY_POSTHOG_KEY:-}\"" \
             ./packages/cli/dist/cli/index.js \
             --outfile "$BIN"
+      - name: Test standalone target selection
+        run: npm run test:standalone-target
+      - name: Verify standalone runtime configuration
+        run: node scripts/verify-standalone-runtime-config.mjs --target "$TARGET" "$BIN"
       - name: Verify ssh2 is bundled into binary
         run: |
           if ! strings "$BIN" | grep -q 'ssh-userauth'; then
@@ -441,7 +477,7 @@ jobs:
   pack:
     name: Pack npm packages
     needs: [gate, test, windows-credential-acl, lint]
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -495,7 +531,7 @@ jobs:
   summary:
     name: Summary
     needs: [gate, pack, build-node, build-standalone, relay-node-windows]
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
       - name: Summary
         env:

@@ -1,0 +1,10 @@
+{
+  "number": 2428,
+  "title": "fix(cli): reject partial and unsafe integers in workflow options",
+  "author": "DivyamTalwar",
+  "mergedAt": "2026-12-18T16:53:54Z",
+  "mergeCommit": "aadd09705c578f92103635e86821448265230506",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}
