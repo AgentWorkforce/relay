@@ -77,7 +77,9 @@ default as for other sessions that cannot reply. It is the last assistant text
 of the one turn that carried the message, sent only when that turn finished by
 itself, ended normally, and held no other user, steering or trailing message.
 Two messages that Aside puts in one turn get no automatic answer, since the
-answer cannot be told apart.
+answer cannot be told apart. An answer the chat sends itself through the bridge
+below, in reply to that message, replaces the automatic one. A post from a
+channel the chat subscribed to gets no automatic answer, as for most sessions.
 
 ## Sending from a chat: the bridge contract
 
@@ -96,11 +98,11 @@ X-Relay-Aside-Session: <Aside session id>
 It is accepted on three routes, whose requests and answers are otherwise the
 same as for any session:
 
-| Route         | Answer                                                                                                                                |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /whoami` | `{"name", "address", "session_id", "registered": true, "mcp"}`                                                                        |
-| `GET /agents` | `{"agents": […]}`                                                                                                                     |
-| `POST /send`  | `to`, `address` or `channel` (with `thread_id` for a thread reply) and the text; `from` in the answer is the chat's name on the relay |
+| Route         | Answer                                                                                                                                                                                   |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /whoami` | `{"name", "address", "session_id", "registered": true, "mcp"}`                                                                                                                           |
+| `GET /agents` | `{"agents": […]}`                                                                                                                                                                        |
+| `POST /send`  | `to` or `address` (with `reply_to` to answer a delivered message) or `channel` (with `thread_id` for a thread reply), and the text; `from` in the answer is the chat's name on the relay |
 
 The claim is checked on every request, not trusted. All of these must hold:
 

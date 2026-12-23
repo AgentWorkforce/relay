@@ -222,6 +222,41 @@ fn only_chats_the_person_started_are_listed_and_only_while_aside_runs() {
 }
 
 #[test]
+fn background_chats_never_crowd_out_the_persons_own() {
+    let world = world();
+    for n in 0..=MAX_LISTED {
+        let id = format!("background-{n}");
+        world.chat(&id, "cli");
+        world
+            .db
+            .execute(
+                "UPDATE sessions SET updated_at = 1897978840 WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+    }
+    assert_eq!(world.discovered(), Some(vec![CHAT.to_string()]));
+}
+
+#[test]
+fn accounts_that_cannot_be_read_make_a_message_wait() {
+    let world = world();
+    let accounts = world.config.state.join("u");
+    let mode = |mode| {
+        std::fs::set_permissions(&accounts, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o000);
+    let readable = std::fs::read_dir(&accounts).is_ok(); // As root.
+    let (found, sent) = (world.discovered(), world.send());
+    mode(0o755);
+    if !readable {
+        assert_eq!(found, None);
+        assert!(matches!(sent, InjectOutcome::Waiting(_)), "{sent:?}");
+        assert_eq!(world.runs(), 0);
+    }
+}
+
+#[test]
 fn a_changed_schema_is_unknown_rather_than_empty() {
     let world = world();
     world

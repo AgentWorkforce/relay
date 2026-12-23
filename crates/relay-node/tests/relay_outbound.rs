@@ -7874,6 +7874,88 @@ async fn an_aside_bridge_acts_only_as_a_verified_registered_chat() {
     h.stop().await;
 }
 
+// The bridge may answer while the message's turn still runs, before delivery is
+// confirmed; that answer replaces the automatic one.
+#[tokio::test]
+async fn an_aside_bridge_reply_is_allowed_mid_turn_and_replaces_the_automatic_answer() {
+    const CHAT: &str = "yowN_0123-abcdeF";
+    let reference = agent_relay_node::relay::delivery::policy::MessageRef::of;
+    let h = Harness::start().await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let mut row = session(SessionKind::Aside, CHAT, "/unused");
+    row.directory = None;
+    h.sessions.0.lock().unwrap().push(row.clone());
+    h.sessions.call_from_host(4900, vec![row]);
+    h.core
+        .register_target(&Target::new(SessionKind::Aside, CHAT), Some("trip"), None)
+        .await
+        .unwrap();
+    h.injector
+        .then(InjectOutcome::WaitingForTurn("queued in Aside".into()));
+    let (delivery, message) = h.fake.send_private_dm("alice", "trip", "Which day?");
+    eventually("the message handed over", || {
+        h.injector.injected().len() == 1
+    })
+    .await;
+    h.injector
+        .answers
+        .lock()
+        .unwrap()
+        .insert(reference(&message), "Automatic.".into());
+
+    let mut request = Request {
+        method: "POST".into(),
+        path: "/send".into(),
+        body: json!({"to": "alice", "text": "Friday.", "reply_to": message})
+            .to_string()
+            .into_bytes(),
+        ..Request::default()
+    };
+    for (name, value) in [
+        ("content-type", "application/json"),
+        ("x-relay-aside-session", CHAT),
+    ] {
+        request.headers.insert(name.into(), value.into());
+    }
+    let uid = agent_relay_node::relay::peer::current_uid();
+    let sent = h.outbound.handle(4900, uid, &request).await.unwrap();
+    assert_eq!(sent["from"], "trip");
+
+    eventually_for("the message settles", Duration::from_secs(30), || {
+        h.fake
+            .delivery_state(&delivery)
+            .is_some_and(|item| item.state == "acked")
+    })
+    .await;
+    h.core.check_replies().await;
+    let automatic = || {
+        let activity = h.core.activity_list(None);
+        activity
+            .iter()
+            .filter(|entry| entry.detail.as_deref() == Some("Final answer sent"))
+            .count()
+    };
+    assert_eq!(automatic(), 0, "one answer, not two");
+
+    // A message the bridge does not answer still gets the automatic one.
+    let (_, message) = h.fake.send_private_dm("alice", "trip", "Which week?");
+    h.injector
+        .answers
+        .lock()
+        .unwrap()
+        .insert(reference(&message), "Automatic.".into());
+    eventually("the second message handed over", || {
+        h.injector
+            .injected()
+            .iter()
+            .any(|i| i.message_id == message)
+    })
+    .await;
+    h.core.check_replies().await;
+    eventually("its automatic answer", || automatic() == 1).await;
+    h.stop().await;
+}
+
 // A registered Pi or Oh My Pi session's tools are that session on the socket:
 // they read whoami and the roster and send as it.
 #[tokio::test]

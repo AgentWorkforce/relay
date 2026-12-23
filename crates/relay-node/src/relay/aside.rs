@@ -109,20 +109,22 @@ impl AsideConfig {
             .map(|program| Cli::new(program, Vec::new()))
     }
 
-    /// Each account's number and database.
-    fn accounts(&self) -> Vec<(u32, PathBuf)> {
-        let mut found: Vec<(u32, PathBuf)> = std::fs::read_dir(self.state.join("u"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| {
-                let number = entry.file_name().to_str()?.parse().ok()?;
-                let state = entry.path().join("state.db");
-                state.is_file().then_some((number, state))
-            })
-            .collect();
+    /// Each account's number and database. `Err` when the accounts, or
+    /// whether one has a database, cannot be read.
+    fn accounts(&self) -> std::io::Result<Vec<(u32, PathBuf)>> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(self.state.join("u"))? {
+            let entry = entry?;
+            let Some(number) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
+                continue;
+            };
+            let state = entry.path().join("state.db");
+            if state.try_exists()? {
+                found.push((number, state));
+            }
+        }
         found.sort_unstable();
-        found
+        Ok(found)
     }
 }
 
@@ -226,8 +228,11 @@ fn open(state: &Path) -> rusqlite::Result<Connection> {
 /// when an account cannot be read, so "no such chat" is never said of one
 /// that could not be looked for.
 fn find(config: &AsideConfig, id: &str) -> rusqlite::Result<Option<(u32, Connection, Chat)>> {
+    let accounts = config
+        .accounts()
+        .map_err(|_| rusqlite::Error::InvalidPath(config.state.clone()))?;
     let mut unread = None;
-    for (account, state) in config.accounts() {
+    for (account, state) in accounts {
         let read = open(&state).and_then(|connection| {
             let found = connection
                 .query_row(
@@ -275,25 +280,27 @@ pub fn discover(
         return Some(Vec::new());
     }
     let mut found = Vec::new();
-    for (_, state) in config.accounts() {
+    for (_, state) in config.accounts().ok()? {
         let connection = open(&state).ok()?;
         let mut statement = connection
             .prepare(&format!(
                 "SELECT {COLUMNS} FROM sessions WHERE archived_at IS NULL AND parent_id IS NULL \
-                 AND incognito = 0 AND ephemeral = 0 ORDER BY updated_at DESC LIMIT {MAX_LISTED}"
+                 AND incognito = 0 AND ephemeral = 0 ORDER BY updated_at DESC"
             ))
             .ok()?;
+        // Counted after the filter, so background chats never crowd out the
+        // person's own.
         let chats = statement
             .query_map([], chat)
             .ok()?
+            .filter(|row| match row {
+                Ok(chat) => chat.personal && is_session_id(&chat.id),
+                Err(_) => true,
+            })
+            .take(MAX_LISTED)
             .collect::<rusqlite::Result<Vec<_>>>()
             .ok()?;
-        found.extend(
-            chats
-                .into_iter()
-                .filter(|chat| chat.personal && is_session_id(&chat.id))
-                .map(listed),
-        );
+        found.extend(chats.into_iter().map(listed));
     }
     Some(found)
 }

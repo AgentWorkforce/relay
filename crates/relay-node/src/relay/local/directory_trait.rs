@@ -248,6 +248,15 @@ impl SessionDirectory for LocalSessions {
     }
 
     fn find_session(&self, target: &Target) -> Option<DiscoveredSession> {
+        // Looked up by id: the listing holds only the newest chats.
+        if target.kind == SessionKind::Aside {
+            return crate::relay::aside::session(
+                &self.config.aside,
+                &*self.table,
+                self.config.uid,
+                &target.id,
+            );
+        }
         // Explicit registration does not trust presentation's retained rows.
         self.refresh_fleet_ownership();
         self.without_fleet_owned(self.provider_sessions(SessionPartition::for_target(target))?)
@@ -338,7 +347,8 @@ impl SessionDirectory for LocalSessions {
 
     /// A hand-registered Codex thread stays present while a trusted Codex of
     /// this user holds its writer lock: the proof its registration accepted.
-    /// A fleet-owned thread is not, as in `present_targets`.
+    /// A fleet-owned thread is not, as in `present_targets`. An Aside chat is
+    /// looked up by id, since the listing holds only the newest ones.
     fn registered_present(&self, targets: &[Target]) -> HashSet<Target> {
         let codex: Vec<&Target> = {
             let owned = self
@@ -367,6 +377,8 @@ impl SessionDirectory for LocalSessions {
                     .cloned(),
             );
         }
+        let aside = targets.iter().filter(|t| t.kind == SessionKind::Aside);
+        present.extend(aside.filter(|t| self.find_session(t).is_some()).cloned());
         present
     }
 

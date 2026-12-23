@@ -87,6 +87,18 @@ impl Core {
         });
     }
 
+    /// An Aside chat is shown no reply command, but its bridge may answer
+    /// while its turn runs. Its automatic answer is queued now too, so that
+    /// a bridge reply claims it and the sender gets one answer.
+    pub(super) fn authorize_bridge_reply(&self, registration: &Registration, delivery: &Delivery) {
+        let prefix = self.machine_prefix.clone();
+        let _ = self.store.remember(|store| {
+            let owner = store.reply_owner(registration).clone();
+            store.record_reply_route_for(&owner.agent_id, delivery);
+            store.record_reply_opportunity(delivery, &owner, false, &prefix);
+        });
+    }
+
     pub(super) fn authorize_reply_parent(&self, registration: &Registration, message_id: &str) {
         let _ = self.store.remember(|store| {
             let owner = store.reply_owner(registration).agent_id.clone();
