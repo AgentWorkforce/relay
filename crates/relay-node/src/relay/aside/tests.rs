@@ -4,6 +4,7 @@ use super::*;
 use crate::relay::process::{FakeProcess, FakeProcesses};
 use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
+use std::time::Instant;
 
 const UID: u32 = 501;
 const DAEMON: i32 = 40;
@@ -28,11 +29,14 @@ fn text() -> String {
 }
 
 fn world() -> World {
+    world_on(Platform::MacOs)
+}
+
+fn world_on(platform: Platform) -> World {
     let home = tempfile::tempdir().unwrap();
-    let mut config = AsideConfig::from_env(&|_| None, home.path());
-    config.supported = true;
+    let mut config = AsideConfig::on(platform, &|_| None, home.path());
     config.journal = Some(home.path().join("journal"));
-    config.cli_dirs = vec![home.path().join("bin")];
+    config.cli_files = vec![home.path().join("bin/aside")];
     config.timeout = Duration::from_secs(10);
     let account = config.state.join("u/0");
     std::fs::create_dir_all(&account).unwrap();
@@ -83,14 +87,14 @@ impl World {
 
     /// A fake `aside` that logs its arguments and then does `body`.
     fn cli(&self, body: &str) {
-        let program = self.config.cli_dirs[0].join("aside");
+        let program = &self.config.cli_files[0];
         let script = format!(
             "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{log}'; done\n\
              echo -- >> '{log}.runs'\n{body}\n",
             log = self.log.display()
         );
-        std::fs::write(&program, script).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(program, script).unwrap();
+        std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     fn runs(&self) -> usize {
@@ -99,9 +103,14 @@ impl World {
     }
 
     fn daemon_path(&self) -> PathBuf {
-        self.config
-            .daemons
-            .join("mac-arm64/1/Aside Daemon.app/Contents/MacOS/aside-daemon")
+        match self.config.platform {
+            // Its name and place there are not known for sure.
+            Platform::Windows => "/Users/me/AppData/Local/Aside/somewhere/daemon.exe".into(),
+            _ => self
+                .config
+                .daemons
+                .join("mac-arm64/1/Aside Daemon.app/Contents/MacOS/aside-daemon"),
+        }
     }
 
     fn open_aside(&self) {
@@ -118,9 +127,28 @@ impl World {
                 uid: UID,
                 start: 7,
                 executable: Some(executable),
+                tcp_listeners: vec![(HOST.into(), PORT)],
                 ..Default::default()
             },
         );
+    }
+
+    /// The person allows a message for `CHAT` to open Aside.
+    fn may_open(&self) {
+        self.config.opener.allow(Arc::new(|id| id == CHAT));
+    }
+
+    /// Waits for a start of Aside to end, and answers how many were made.
+    fn opened(&self) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.config.opener.opening() {
+            assert!(Instant::now() < deadline, "the start never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::read_to_string(&self.log)
+            .unwrap_or_default()
+            .matches("account\nlist\n--json\n")
+            .count()
     }
 
     fn send(&self) -> InjectOutcome {
@@ -428,6 +456,7 @@ fn a_command_that_certainly_sent_nothing_may_run_again() {
     let world = world();
     for (said, refused) in [
         ("Error: Aside isn't running on this machine", false),
+        ("Aside didn't finish starting within 60s", false),
         ("Error: Session not found", false),
         ("Error: Unknown command 'queue'", true),
     ] {
@@ -438,7 +467,7 @@ fn a_command_that_certainly_sent_nothing_may_run_again() {
             false => assert!(matches!(outcome, InjectOutcome::Waiting(_)), "{outcome:?}"),
         }
     }
-    assert_eq!(world.runs(), 3);
+    assert_eq!(world.runs(), 4);
     world.cli("exit 0");
     world.queued(&text());
     assert!(matches!(world.send(), InjectOutcome::WaitingForTurn(_)));
@@ -447,8 +476,7 @@ fn a_command_that_certainly_sent_nothing_may_run_again() {
 #[test]
 fn a_message_waits_for_aside_and_its_command_line_tool() {
     let world = world();
-    let program = world.config.cli_dirs[0].join("aside");
-    std::fs::remove_file(&program).unwrap();
+    std::fs::remove_file(&world.config.cli_files[0]).unwrap();
     assert!(matches!(world.send(), InjectOutcome::Waiting(_)));
     world.cli("exit 0");
     world.table.remove(DAEMON);
@@ -479,10 +507,201 @@ fn chats_that_are_not_the_persons_are_refused() {
         );
         assert_eq!(world.runs(), 0);
     }
-    let mut world = world();
-    world.config.supported = false;
-    assert_eq!(world.send(), InjectOutcome::Refused(UNSUPPORTED.into()));
+}
+
+#[test]
+fn linux_says_aside_has_no_browser_there_and_never_runs_it() {
+    let world = world_on(Platform::Linux);
+    world.may_open();
+    let InjectOutcome::Refused(reason) = world.send() else {
+        panic!("not refused");
+    };
+    assert!(reason.contains("no browser for Linux"), "{reason}");
     assert_eq!(world.discovered(), Some(Vec::new()));
+    assert!(!present(&world.config, &world.table, UID, CHAT));
+    assert_eq!(world.runs(), 0);
+}
+
+#[test]
+fn windows_knows_the_daemon_by_its_signature_and_the_address_it_holds() {
+    let world = world_on(Platform::Windows);
+    assert_eq!(world.discovered(), Some(vec![CHAT.to_string()]));
+    world.queued(&text());
+    assert!(matches!(world.send(), InjectOutcome::WaitingForTurn(_)));
+    // A bridge is proved against that same daemon.
+    world.turn(user("do it"), Value::Null, false, false);
+    world
+        .db
+        .execute("UPDATE sessions SET status = 'running'", [])
+        .unwrap();
+    world.table.insert(BRIDGE, child_of(DAEMON));
+    assert!(world.claims(BRIDGE, CHAT));
+    assert!(Platform::Windows.looks_like_daemon(&world.table, DAEMON));
+
+    let daemon = world.table.process_record(DAEMON).unwrap();
+    for impostor in [
+        // Another program Aside signs, its command-line tool say.
+        FakeProcess {
+            tcp_listeners: Vec::new(),
+            ..daemon.clone()
+        },
+        // Something else on that address, whatever its name.
+        FakeProcess {
+            executable: Some("/tmp/aside-daemon.exe".into()),
+            ..daemon.clone()
+        },
+        FakeProcess {
+            uid: UID + 1,
+            ..daemon.clone()
+        },
+    ] {
+        world.table.insert(DAEMON, impostor);
+        assert_eq!(world.discovered(), Some(Vec::new()));
+        assert!(!world.claims(BRIDGE, CHAT));
+    }
+}
+
+#[test]
+fn a_message_never_opens_aside_unless_the_person_allows_it_for_that_chat() {
+    let world = world();
+    world.table.remove(DAEMON);
+    assert!(matches!(world.send(), InjectOutcome::Waiting(_)));
+    assert!(!present(&world.config, &world.table, UID, CHAT));
+    // Allowed, but not for this chat: it is not on the relay.
+    world
+        .config
+        .opener
+        .allow(Arc::new(|id| id == "another-chat"));
+    assert!(matches!(world.send(), InjectOutcome::Waiting(_)));
+    assert!(!present(&world.config, &world.table, UID, CHAT));
+    assert_eq!((world.opened(), world.runs()), (0, 0));
+}
+
+#[test]
+fn an_allowed_message_opens_aside_once_and_is_then_handed_over() {
+    let world = world();
+    world.table.remove(DAEMON);
+    world.may_open();
+    // Its messages are read while Aside is closed; looking opens nothing.
+    assert!(present(&world.config, &world.table, UID, CHAT));
+    assert_eq!(world.discovered(), Some(Vec::new()));
+    assert!(session(&world.config, &world.table, UID, CHAT).is_none());
+    assert_eq!((world.opened(), world.runs()), (0, 0));
+
+    assert!(matches!(world.send(), InjectOutcome::Waiting(_)));
+    assert!(matches!(world.send(), InjectOutcome::Waiting(_)));
+    assert_eq!((world.opened(), world.runs()), (1, 1));
+    assert!(
+        !world.config.journal.as_ref().unwrap().exists(),
+        "opening is no hand-over"
+    );
+    world.open_aside();
+    world.queued(&text());
+    assert!(matches!(world.send(), InjectOutcome::WaitingForTurn(_)));
+    assert_eq!((world.opened(), world.runs()), (1, 2));
+}
+
+#[test]
+fn an_aside_that_does_not_come_up_is_not_opened_for_every_message() {
+    let world = world();
+    world.table.remove(DAEMON);
+    world.may_open();
+    world.cli("echo \"Aside didn't finish starting within 60s\" >&2; exit 1");
+    let send = |message: &str| send(&world.config, &world.table, UID, CHAT, message, &text());
+    let minutes = |n: u64| world.config.opener.skip(Duration::from_secs(n * 60));
+    for message in ["one", "two", "three", "one"] {
+        assert!(matches!(send(message), InjectOutcome::Waiting(_)));
+        assert_eq!(world.opened(), 1);
+    }
+    // Each further try waits longer: 15 minutes, 1 hour, 4 hours, 4 hours.
+    for (pause, tries) in [(15, 2), (60, 3), (240, 4), (240, 5)] {
+        minutes(pause - 1);
+        send("one");
+        assert_eq!(world.opened(), tries - 1);
+        minutes(1);
+        send("one");
+        send("two");
+        assert_eq!(world.opened(), tries);
+    }
+    // Aside ran and was quit: the next start is a first one again, but not
+    // straight away.
+    world.open_aside();
+    world.cli("exit 0");
+    world.queued(&text());
+    assert!(matches!(send("one"), InjectOutcome::WaitingForTurn(_)));
+    world.table.remove(DAEMON);
+    send("two");
+    assert_eq!(world.opened(), 5);
+    minutes(15);
+    send("two");
+    assert_eq!(world.opened(), 6);
+}
+
+#[test]
+fn a_start_that_hangs_is_ended_and_leaves_the_message_waiting() {
+    let mut world = world();
+    world.table.remove(DAEMON);
+    world.may_open();
+    world.config.timeout = Duration::from_millis(300);
+    world.cli("sleep 60");
+    assert!(matches!(world.send(), InjectOutcome::Waiting(_)));
+    assert_eq!(world.opened(), 1);
+    // Unlike a hand-over that hangs, nothing is in doubt.
+    world.open_aside();
+    world.cli("exit 0");
+    world.queued(&text());
+    assert!(matches!(world.send(), InjectOutcome::WaitingForTurn(_)));
+}
+
+#[test]
+fn a_message_that_would_not_be_taken_opens_nothing() {
+    for change in ["archived_at = 1", "incognito = 1", "id = 'gone'"] {
+        let world = world();
+        world.table.remove(DAEMON);
+        world.may_open();
+        world
+            .db
+            .execute(&format!("UPDATE sessions SET {change}"), [])
+            .unwrap();
+        assert!(matches!(world.send(), InjectOutcome::Waiting(_)));
+        assert!(!present(&world.config, &world.table, UID, CHAT), "{change}");
+        assert_eq!((world.opened(), world.runs()), (0, 0), "{change}");
+    }
+    // Nor does an automated notice, which is nobody's message.
+    let world = world();
+    world.table.remove(DAEMON);
+    world.may_open();
+    let notice = crate::relay::local_notices::provider_key("budget-1").unwrap();
+    let outcome = send(&world.config, &world.table, UID, CHAT, &notice, &text());
+    assert!(matches!(outcome, InjectOutcome::Waiting(_)));
+    assert_eq!(world.opened(), 0);
+}
+
+#[test]
+fn a_daemon_that_is_not_answering_yet_is_left_to_start() {
+    let world = world();
+    let daemon = world.table.process_record(DAEMON).unwrap();
+    world.table.insert(
+        DAEMON,
+        FakeProcess {
+            tcp_listeners: Vec::new(),
+            ..daemon
+        },
+    );
+    assert!(matches!(world.send(), InjectOutcome::Waiting(_)));
+    assert_eq!(world.runs(), 0);
+}
+
+#[test]
+fn a_command_that_went_on_after_opening_aside_may_have_sent() {
+    let world = world();
+    world.cli(
+        "echo \"Aside isn't running. Opening it in the background...\" >&2\n\
+         echo 'Error: connection lost' >&2; exit 1",
+    );
+    assert!(matches!(world.send(), InjectOutcome::InDoubt(_)));
+    assert!(matches!(world.send(), InjectOutcome::InDoubt(_)));
+    assert_eq!(world.runs(), 1);
 }
 
 #[test]

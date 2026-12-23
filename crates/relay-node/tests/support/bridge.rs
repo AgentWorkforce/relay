@@ -134,6 +134,10 @@ pub struct FakeSessions(
     pub Mutex<HashMap<Target, String>>,
     /// A specific native caller failure, before any registration lookup.
     pub Mutex<HashMap<i32, CallerMiss>>,
+    /// The core's answer to which Aside chats a message may open Aside for.
+    pub Mutex<Option<agent_relay_node::relay::aside::MayOpen>>,
+    /// Why this pretend computer has no Aside.
+    pub Mutex<Option<&'static str>>,
 );
 
 pub struct CopilotReceiptGate {
@@ -153,6 +157,8 @@ impl FakeSessions {
             Mutex::new(sessions),
             Mutex::default(),
             Mutex::new(Ok(Vec::new())),
+            Mutex::default(),
+            Mutex::default(),
             Mutex::default(),
             Mutex::default(),
             Mutex::default(),
@@ -298,6 +304,14 @@ impl SessionDirectory for FakeSessions {
     /// The Aside chats the daemon above `pid` is running (`.13`).
     fn aside_bridge_caller(&self, pid: i32, session_id: &str) -> Option<DiscoveredSession> {
         self.caller_among_held(pid, &Target::new(SessionKind::Aside, session_id))
+    }
+
+    fn aside_bridge_unsupported(&self) -> Option<&'static str> {
+        *self.17.lock().unwrap()
+    }
+
+    fn aside_opens_for(&self, may: agent_relay_node::relay::aside::MayOpen) {
+        *self.16.lock().unwrap() = Some(may);
     }
 
     /// Activation admits a session the test names (`.8`) once it is live

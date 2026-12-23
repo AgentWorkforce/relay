@@ -239,6 +239,12 @@ pub trait ProcessTable: Send + Sync {
     fn owns_tcp_listener(&self, _pid: i32, _host: &str, _port: u16) -> bool {
         false
     }
+    /// The process holding the TCP listener at `host`:`port`.
+    fn tcp_listener(&self, host: &str, port: u16) -> Option<i32> {
+        self.all_pids()
+            .into_iter()
+            .find(|pid| self.owns_tcp_listener(*pid, host, port))
+    }
     /// Whether the process is attached to a terminal. Pipe-driven agent
     /// commands also publish session records, but they are not interactive
     /// sessions a person can keep working in.

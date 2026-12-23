@@ -4517,6 +4517,9 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
     /// Adds or removes Agent Relay's lifecycle hooks in Antigravity's
     /// `~/.gemini/config/hooks.json`.
     public let antigravityDirectDelivery: Bool?
+    /// Lets a waiting message open the Aside browser on this computer, or
+    /// stops it. Only the person turns it on.
+    public let asideOpenToDeliver: Bool?
     public let autoActivate: Bool?
     /// Whether agents registered from now on join #general.
     public let autoJoinGeneral: Bool?
@@ -4636,11 +4639,12 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
     /// Replaces the relay senders trusted like the person.
     public let trustedRelaySenders: [String]?
 
-    public init(acceptSpawns: Bool? = nil, allowSelfRegistration: Bool? = nil, analyticsEnabled: Bool? = nil, antigravityDirectDelivery: Bool? = nil, autoActivate: Bool? = nil, autoJoinGeneral: Bool? = nil, autoJoinRepositories: [String]? = nil, claudeCloudSessions: Bool? = nil, claudeConfigDir: ClaudeConfigDirChange? = nil, claudeConfigDirs: [String]? = nil, claudeSessionHook: Bool? = nil, codexHome: CodexHomeChange? = nil, codexHomes: [String]? = nil, codexStopHook: Bool? = nil, connectDetectedTools: Bool? = nil, contractorAccess: Bool? = nil, cursorDirectDelivery: Bool? = nil, delegatedApprovalsFrom: String? = nil, devinDirectDelivery: Bool? = nil, directDelivery: Bool? = nil, directDeliveryDefault: Bool? = nil, grokLeader: Bool? = nil, hermesAgent: Bool? = nil, historyRetentionDays: Int? = nil, mobileClaudeHandoff: Bool? = nil, mobileNativeContinuation: Bool? = nil, openclawGateway: Bool? = nil, opencodeAutoActivate: Bool? = nil, opencodePlugin: Bool? = nil, piAutoActivate: Bool? = nil, piExtension: Bool? = nil, questionEscalation: String? = nil, questionEscalationInbox: String? = nil, sessionSendTokens: Bool? = nil, showRelayMessages: Bool? = nil, spawnAccountMostUsageClaude: Bool? = nil, spawnAccountMostUsageCodex: Bool? = nil, spawnAllowTeammates: Bool? = nil, spawnBillingClaude: String? = nil, spawnBillingCodex: String? = nil, spawnDelegateApprovals: Bool? = nil, spawnFullAccessClaude: Bool? = nil, spawnFullAccessCodex: Bool? = nil, spawnHarnesses: [String: SpawnHarnessSettings]? = nil, spawnLeaderApprovals: Bool? = nil, spawnMaxAgents: Int? = nil, spawnNativeInput: Bool? = nil, spawnNodeName: String? = nil, spawnRepositories: [String]? = nil, spawnRequesterApprovals: Bool? = nil, spawnShareUsage: Bool? = nil, teammateNativeInput: Bool? = nil, trustWorkspaceMembers: Bool? = nil, trustedRelaySenders: [String]? = nil) {
+    public init(acceptSpawns: Bool? = nil, allowSelfRegistration: Bool? = nil, analyticsEnabled: Bool? = nil, antigravityDirectDelivery: Bool? = nil, asideOpenToDeliver: Bool? = nil, autoActivate: Bool? = nil, autoJoinGeneral: Bool? = nil, autoJoinRepositories: [String]? = nil, claudeCloudSessions: Bool? = nil, claudeConfigDir: ClaudeConfigDirChange? = nil, claudeConfigDirs: [String]? = nil, claudeSessionHook: Bool? = nil, codexHome: CodexHomeChange? = nil, codexHomes: [String]? = nil, codexStopHook: Bool? = nil, connectDetectedTools: Bool? = nil, contractorAccess: Bool? = nil, cursorDirectDelivery: Bool? = nil, delegatedApprovalsFrom: String? = nil, devinDirectDelivery: Bool? = nil, directDelivery: Bool? = nil, directDeliveryDefault: Bool? = nil, grokLeader: Bool? = nil, hermesAgent: Bool? = nil, historyRetentionDays: Int? = nil, mobileClaudeHandoff: Bool? = nil, mobileNativeContinuation: Bool? = nil, openclawGateway: Bool? = nil, opencodeAutoActivate: Bool? = nil, opencodePlugin: Bool? = nil, piAutoActivate: Bool? = nil, piExtension: Bool? = nil, questionEscalation: String? = nil, questionEscalationInbox: String? = nil, sessionSendTokens: Bool? = nil, showRelayMessages: Bool? = nil, spawnAccountMostUsageClaude: Bool? = nil, spawnAccountMostUsageCodex: Bool? = nil, spawnAllowTeammates: Bool? = nil, spawnBillingClaude: String? = nil, spawnBillingCodex: String? = nil, spawnDelegateApprovals: Bool? = nil, spawnFullAccessClaude: Bool? = nil, spawnFullAccessCodex: Bool? = nil, spawnHarnesses: [String: SpawnHarnessSettings]? = nil, spawnLeaderApprovals: Bool? = nil, spawnMaxAgents: Int? = nil, spawnNativeInput: Bool? = nil, spawnNodeName: String? = nil, spawnRepositories: [String]? = nil, spawnRequesterApprovals: Bool? = nil, spawnShareUsage: Bool? = nil, teammateNativeInput: Bool? = nil, trustWorkspaceMembers: Bool? = nil, trustedRelaySenders: [String]? = nil) {
         self.acceptSpawns = acceptSpawns
         self.allowSelfRegistration = allowSelfRegistration
         self.analyticsEnabled = analyticsEnabled
         self.antigravityDirectDelivery = antigravityDirectDelivery
+        self.asideOpenToDeliver = asideOpenToDeliver
         self.autoActivate = autoActivate
         self.autoJoinGeneral = autoJoinGeneral
         self.autoJoinRepositories = autoJoinRepositories
@@ -4698,6 +4702,7 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         case allowSelfRegistration = "allow_self_registration"
         case analyticsEnabled = "analytics_enabled"
         case antigravityDirectDelivery = "antigravity_direct_delivery"
+        case asideOpenToDeliver = "aside_open_to_deliver"
         case autoActivate = "auto_activate"
         case autoJoinGeneral = "auto_join_general"
         case autoJoinRepositories = "auto_join_repositories"
@@ -4756,6 +4761,7 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         self.allowSelfRegistration = try c.decodeIfPresent(Bool.self, forKey: .allowSelfRegistration)
         self.analyticsEnabled = try c.decodeIfPresent(Bool.self, forKey: .analyticsEnabled)
         self.antigravityDirectDelivery = try c.decodeIfPresent(Bool.self, forKey: .antigravityDirectDelivery)
+        self.asideOpenToDeliver = try c.decodeIfPresent(Bool.self, forKey: .asideOpenToDeliver)
         self.autoActivate = try c.decodeIfPresent(Bool.self, forKey: .autoActivate)
         self.autoJoinGeneral = try c.decodeIfPresent(Bool.self, forKey: .autoJoinGeneral)
         self.autoJoinRepositories = try c.decodeIfPresent([String].self, forKey: .autoJoinRepositories)
@@ -4814,6 +4820,7 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         try c.encodeIfPresent(self.allowSelfRegistration, forKey: .allowSelfRegistration)
         try c.encodeIfPresent(self.analyticsEnabled, forKey: .analyticsEnabled)
         try c.encodeIfPresent(self.antigravityDirectDelivery, forKey: .antigravityDirectDelivery)
+        try c.encodeIfPresent(self.asideOpenToDeliver, forKey: .asideOpenToDeliver)
         try c.encodeIfPresent(self.autoActivate, forKey: .autoActivate)
         try c.encodeIfPresent(self.autoJoinGeneral, forKey: .autoJoinGeneral)
         try c.encodeIfPresent(self.autoJoinRepositories, forKey: .autoJoinRepositories)
@@ -4887,6 +4894,12 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
     /// messages between invocations or when its turn ends. Off unless turned
     /// on. Absent where Antigravity has never run.
     public let antigravityDirectDelivery: Bool?
+    /// Whether a message waiting for an Aside chat on the relay may open the
+    /// Aside browser on this computer when it is closed. Off unless the
+    /// person turns it on: the message then waits until they open Aside. Of
+    /// this computer only, and never applied to a chat that is not on the
+    /// relay. Absent in older cores.
+    public let asideOpenToDeliver: Bool?
     /// Newly found live sessions are registered.
     public let autoActivate: Bool
     /// Whether agents registered from now on join #general, so its posts
@@ -5159,12 +5172,13 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
     /// off, signed out, or Cloud's list has not been read lately.
     public let workspaceMembers: [TrustedWorkspaceMember]?
 
-    public init(acceptSpawns: Bool? = nil, agentChanges: [AgentSettingsChange]? = nil, allowSelfRegistration: Bool, analyticsEnabled: Bool? = nil, antigravityDirectDelivery: Bool? = nil, autoActivate: Bool, autoJoinGeneral: Bool? = nil, autoJoinRepositories: [String]? = nil, claudeCloudSessions: Bool? = nil, claudeConfigDirs: [ClaudeConfigDir]? = nil, claudeSessionHook: Bool? = nil, codexHomes: [CodexHome]? = nil, codexStopHook: Bool? = nil, connectDetectedTools: Bool? = nil, contractorAccess: Bool? = nil, cursorDirectDelivery: Bool? = nil, delegatedApprovalsFrom: String? = nil, detectedTools: [String]? = nil, devinDirectDelivery: Bool? = nil, directDelivery: Bool? = nil, directDeliveryManaged: String? = nil, grokLeader: Bool? = nil, hermesAgent: Bool? = nil, historyRetentionDays: Int? = nil, mobileClaudeHandoff: Bool? = nil, mobileClaudeHandoffSupported: Bool? = nil, mobileNativeContinuation: Bool? = nil, mobileNativeContinuationSupported: Bool? = nil, openclawGateway: Bool? = nil, openclawUnlimitedVersion: String? = nil, opencodeAutoActivate: Bool? = nil, opencodePlugin: Bool? = nil, organizationPolicy: OrganizationPolicyState? = nil, piAutoActivate: Bool? = nil, piExtension: Bool? = nil, questionEscalation: String? = nil, questionEscalationCoverage: [String: QuestionCoverage]? = nil, questionEscalationInbox: String? = nil, questionEscalationStatus: String? = nil, sessionSendTokens: Bool? = nil, showRelayMessages: Bool? = nil, spawnAccountMostUsageClaude: Bool? = nil, spawnAccountMostUsageCodex: Bool? = nil, spawnAllowTeammates: Bool? = nil, spawnBillingClaude: String? = nil, spawnBillingCodex: String? = nil, spawnDelegateApprovals: Bool? = nil, spawnFullAccessClaude: Bool? = nil, spawnFullAccessCodex: Bool? = nil, spawnHarnesses: [String: SpawnHarnessSettings]? = nil, spawnLeaderApprovals: Bool? = nil, spawnMaxAgents: Int? = nil, spawnNativeInput: Bool? = nil, spawnNodeName: String? = nil, spawnRepositories: [String]? = nil, spawnRequesterApprovals: Bool? = nil, spawnShareUsage: Bool? = nil, teammateNativeInput: Bool? = nil, trustWorkspaceMembers: Bool? = nil, trustedRelaySenders: [String]? = nil, workspaceLeaders: WorkspaceLeaders? = nil, workspaceMembers: [TrustedWorkspaceMember]? = nil) {
+    public init(acceptSpawns: Bool? = nil, agentChanges: [AgentSettingsChange]? = nil, allowSelfRegistration: Bool, analyticsEnabled: Bool? = nil, antigravityDirectDelivery: Bool? = nil, asideOpenToDeliver: Bool? = nil, autoActivate: Bool, autoJoinGeneral: Bool? = nil, autoJoinRepositories: [String]? = nil, claudeCloudSessions: Bool? = nil, claudeConfigDirs: [ClaudeConfigDir]? = nil, claudeSessionHook: Bool? = nil, codexHomes: [CodexHome]? = nil, codexStopHook: Bool? = nil, connectDetectedTools: Bool? = nil, contractorAccess: Bool? = nil, cursorDirectDelivery: Bool? = nil, delegatedApprovalsFrom: String? = nil, detectedTools: [String]? = nil, devinDirectDelivery: Bool? = nil, directDelivery: Bool? = nil, directDeliveryManaged: String? = nil, grokLeader: Bool? = nil, hermesAgent: Bool? = nil, historyRetentionDays: Int? = nil, mobileClaudeHandoff: Bool? = nil, mobileClaudeHandoffSupported: Bool? = nil, mobileNativeContinuation: Bool? = nil, mobileNativeContinuationSupported: Bool? = nil, openclawGateway: Bool? = nil, openclawUnlimitedVersion: String? = nil, opencodeAutoActivate: Bool? = nil, opencodePlugin: Bool? = nil, organizationPolicy: OrganizationPolicyState? = nil, piAutoActivate: Bool? = nil, piExtension: Bool? = nil, questionEscalation: String? = nil, questionEscalationCoverage: [String: QuestionCoverage]? = nil, questionEscalationInbox: String? = nil, questionEscalationStatus: String? = nil, sessionSendTokens: Bool? = nil, showRelayMessages: Bool? = nil, spawnAccountMostUsageClaude: Bool? = nil, spawnAccountMostUsageCodex: Bool? = nil, spawnAllowTeammates: Bool? = nil, spawnBillingClaude: String? = nil, spawnBillingCodex: String? = nil, spawnDelegateApprovals: Bool? = nil, spawnFullAccessClaude: Bool? = nil, spawnFullAccessCodex: Bool? = nil, spawnHarnesses: [String: SpawnHarnessSettings]? = nil, spawnLeaderApprovals: Bool? = nil, spawnMaxAgents: Int? = nil, spawnNativeInput: Bool? = nil, spawnNodeName: String? = nil, spawnRepositories: [String]? = nil, spawnRequesterApprovals: Bool? = nil, spawnShareUsage: Bool? = nil, teammateNativeInput: Bool? = nil, trustWorkspaceMembers: Bool? = nil, trustedRelaySenders: [String]? = nil, workspaceLeaders: WorkspaceLeaders? = nil, workspaceMembers: [TrustedWorkspaceMember]? = nil) {
         self.acceptSpawns = acceptSpawns
         self.agentChanges = agentChanges
         self.allowSelfRegistration = allowSelfRegistration
         self.analyticsEnabled = analyticsEnabled
         self.antigravityDirectDelivery = antigravityDirectDelivery
+        self.asideOpenToDeliver = asideOpenToDeliver
         self.autoActivate = autoActivate
         self.autoJoinGeneral = autoJoinGeneral
         self.autoJoinRepositories = autoJoinRepositories
@@ -5230,6 +5244,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         case allowSelfRegistration = "allow_self_registration"
         case analyticsEnabled = "analytics_enabled"
         case antigravityDirectDelivery = "antigravity_direct_delivery"
+        case asideOpenToDeliver = "aside_open_to_deliver"
         case autoActivate = "auto_activate"
         case autoJoinGeneral = "auto_join_general"
         case autoJoinRepositories = "auto_join_repositories"
@@ -5296,6 +5311,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         self.allowSelfRegistration = try c.decode(Bool.self, forKey: .allowSelfRegistration)
         self.analyticsEnabled = try c.decodeIfPresent(Bool.self, forKey: .analyticsEnabled)
         self.antigravityDirectDelivery = try c.decodeIfPresent(Bool.self, forKey: .antigravityDirectDelivery)
+        self.asideOpenToDeliver = try c.decodeIfPresent(Bool.self, forKey: .asideOpenToDeliver)
         self.autoActivate = try c.decode(Bool.self, forKey: .autoActivate)
         self.autoJoinGeneral = try c.decodeIfPresent(Bool.self, forKey: .autoJoinGeneral)
         self.autoJoinRepositories = try c.decodeIfPresent([String].self, forKey: .autoJoinRepositories)
@@ -5362,6 +5378,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         try c.encode(self.allowSelfRegistration, forKey: .allowSelfRegistration)
         try c.encodeIfPresent(self.analyticsEnabled, forKey: .analyticsEnabled)
         try c.encodeIfPresent(self.antigravityDirectDelivery, forKey: .antigravityDirectDelivery)
+        try c.encodeIfPresent(self.asideOpenToDeliver, forKey: .asideOpenToDeliver)
         try c.encode(self.autoActivate, forKey: .autoActivate)
         try c.encodeIfPresent(self.autoJoinGeneral, forKey: .autoJoinGeneral)
         try c.encodeIfPresent(self.autoJoinRepositories, forKey: .autoJoinRepositories)

@@ -277,6 +277,10 @@ impl ProcessTable for ProcessSnapshot {
         self.inner.owns_tcp_listener(pid, host, port)
     }
 
+    fn tcp_listener(&self, host: &str, port: u16) -> Option<i32> {
+        self.inner.tcp_listener(host, port)
+    }
+
     fn terminal_path(&self, pid: i32) -> Option<PathBuf> {
         self.inner.terminal_path(pid)
     }

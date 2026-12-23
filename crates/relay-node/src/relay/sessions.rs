@@ -407,6 +407,15 @@ pub trait SessionDirectory: Send + Sync + 'static {
         None
     }
 
+    /// Why no Aside chat can call on this platform, where none can.
+    fn aside_bridge_unsupported(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Sets which Aside chats a waiting message may open Aside for
+    /// (`relay::aside::opener`).
+    fn aside_opens_for(&self, _may: crate::relay::aside::MayOpen) {}
+
     /// The OpenCode session `session_id`, when `pid` is itself an OpenCode
     /// process of this user's running Agent Relay's plugin (not a process
     /// under one) whose plugin record holds that session: the plugin asking

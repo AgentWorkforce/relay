@@ -3,9 +3,37 @@
 Aside is a browser with agent chats of its own. Agent Relay puts one of a
 person's Aside chats on the relay as an agent with a name, like a running Codex
 or Claude Code session: direct messages, mentions and thread replies become
-turns in that chat, and its answer goes back. macOS only; elsewhere no Aside
-chat is listed, and delivery says why. The code is
+turns in that chat, and its answer goes back. The code is
 `crates/relay-node/src/relay/aside.rs`.
+
+## Platforms
+
+|                                 | macOS | Windows                      | Linux                          |
+| ------------------------------- | ----- | ---------------------------- | ------------------------------ |
+| List chats                      | Yes   | Yes, not tried on a real one | No: Aside has no Linux browser |
+| Deliver a message (wake a chat) | Yes   | Yes, not tried on a real one | Refused with that reason       |
+| Send the chat's answer back     | Yes   | Yes, not tried on a real one | No chats to answer             |
+| Send from a chat (the bridge)   | Yes   | Yes, not tried on a real one | Refused, `aside_not_supported` |
+
+**Linux.** Aside is a macOS and Windows browser. What it ships for Linux is only
+its CLI, which drives a browser on another computer, so there is no local chat to
+list or wake.
+
+**Windows.** Nothing here has run against a real Aside for Windows; the unit
+tests use a fake process table, database and CLI. What it rests on:
+
+| Fact                                                                                                  | Source                                                                |
+| ----------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| Data in `%USERPROFILE%\.aside`, or `ASIDE_HOME`                                                       | Aside's help pages and its daemon's code                              |
+| CLI at `%ASIDE_CLI_INSTALL_DIR%\current\aside.exe`, else `%LOCALAPPDATA%\Aside\CLI\current\aside.exe` | Aside's daemon's code and its published `install.ps1`                 |
+| The daemon answers on `127.0.0.1:21420`                                                               | Aside's CLI and daemon; seen on macOS                                 |
+| The CLI is signed by the organization `AT YOUR SIDE INC`                                              | Aside's CLI and `install.ps1`                                         |
+| The daemon keeps the same database layout                                                             | Inferred: one code base                                               |
+| The daemon is signed by that same organization                                                        | Inferred. If not, Aside reads as closed and nothing is listed or sent |
+| The daemon starts an MCP server as its direct child                                                   | Inferred from macOS. If not, the bridge is refused                    |
+
+The daemon's program name and folder on Windows could not be established, so
+neither is relied on.
 
 ## A message acts with the person's browser
 
@@ -28,31 +56,67 @@ The message still passes through Aside's own permission mode for that chat.
 
 ## Discovery
 
-Aside's daemon keeps each account's chats in `~/.aside/u/<n>/state.db`. The core
-reads `sessions` and `session_turns` there read-only and never writes under
-`~/.aside`. While that state cannot be read, or lacks a column the core needs,
+Aside's daemon keeps each account's chats in `u/<n>/state.db` under its data
+folder, `~/.aside`, or an absolute `ASIDE_HOME` in the core's environment. (The
+desktop app starts the core without the person's shell environment, so an
+`ASIDE_HOME` set only in a shell profile is not seen.) The core
+reads `sessions` and `session_turns` there read-only and never writes there. While that state cannot be read, or lacks a column the core needs,
 it is unknown, not empty: no chat is offered to add, a chat already on the relay
 stays on it, a delivery waits, and no answer is sent.
 
-Chats are live while this user's Aside daemon runs. The daemon is recognised by
-the kernel's executable path (under
-`~/Library/Application Support/Aside/AsideDaemon`), its owner, and the code
-signature of its file and live process, never by its process title.
+Chats are live while this user's Aside daemon runs. The daemon is never
+recognised by its process title, but by its owner and:
 
-Aside's CLI opens the browser when Aside is closed. The core therefore runs the
-CLI only after it has seen the daemon, so neither polling nor a waiting message
-opens it. Should Aside close in the instant between the check and the command,
-the CLI may open it again.
+- on macOS, the kernel's executable path (under
+  `~/Library/Application Support/Aside/AsideDaemon`) and the code signature of
+  its file and live process;
+- on Windows, being the process that listens on `127.0.0.1:21420`, with a
+  running image Authenticode-signed by `AT YOUR SIDE INC`. As for the other
+  tools checked this way, the signature is the file's: it does not defend
+  against code already running as this person.
+
+Listing and polling run nothing of Aside's.
+
+## Opening Aside for a message
+
+Aside's CLI opens the browser when Aside is closed. By default a message never
+does that: the CLI runs only after the core has seen the daemon answering, and a
+message for a closed Aside waits until the person opens it. Should Aside close
+in the instant between the check and the command, the CLI may open it again.
+
+The setting `aside_open_to_deliver` changes that, on this computer only. It is
+off until the person turns it on (an agent may only turn it off), and is kept in
+the core's store on that computer, not synced. With it on:
+
+- A chat on the relay stays present there while Aside is closed, so its messages
+  are read rather than left on the relay.
+- A message waiting for that chat opens Aside. The core runs
+  `aside account list`, which opens the browser and waits for it, and changes no
+  chat. The message is handed over afterwards in the ordinary way, so a start
+  that fails leaves it waiting, never in doubt, and writes no receipt.
+- One start serves every waiting message. If Aside does not come up (signed out,
+  an update prompt, a locked desktop), the next start is made 15 minutes later
+  at the earliest, then after 1 hour, then every 4 hours. After Aside has run
+  and been closed again, 15 minutes must have passed since the last start.
+  Opening Aside by hand ends the wait at once. The pauses are kept in memory, so
+  a core that restarts may try once more.
+- Nothing opens Aside for a chat that is not on the relay, that is gone,
+  archived, incognito or temporary, or for one of Agent Relay's automated
+  notices.
 
 ## Delivery
 
 `aside session queue --host local --account u<n>:<the chat's own profile>
---json -- <id> <text>`, with the usual attribution lines. `aside` is looked for
-in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, then `PATH`. The
-command has 30 seconds, in a process group of its own.
+--json -- <id> <text>`, with the usual attribution lines. On macOS `aside` is
+looked for in `~/.local/bin`, `~/.aside/bin`, `/opt/homebrew/bin`,
+`/usr/local/bin`, then `PATH`; on Windows in the folders above, then
+`~/.local/bin`, `~/.aside/bin` and `PATH`. The command has 90 seconds (the CLI
+itself waits up to 60 for a daemon that is starting), in a process group of its
+own.
 
 The command takes the text only as an argument, so other programs of the same
-user can see it while the command runs. Messages over 120,000 bytes are refused.
+user can see it while the command runs. Messages over 120,000 bytes are refused,
+on Windows those over about 30,000 characters, the limit of a command line there.
 
 There is no idempotency key, so the core writes a receipt
 (`<app data>/existing-aside-sessions/journal`, no message text) before it runs
@@ -60,7 +124,7 @@ the command:
 
 | What happened                                                      | Outcome                                                    |
 | ------------------------------------------------------------------ | ---------------------------------------------------------- |
-| Aside is closed, its CLI is missing, its state is unreadable       | Waits; nothing ran                                         |
+| Aside is closed, its CLI is missing, its state is unreadable       | Waits; nothing was handed over                             |
 | The message is in a turn                                           | Delivered                                                  |
 | The message is in the chat's queue                                 | Waits for the running turn; only looked for from here on   |
 | Aside took it, and it is in neither yet                            | Observed for two minutes, then in doubt                    |
@@ -79,8 +143,13 @@ of the one turn that carried the message, sent only when that turn finished by
 itself, ended normally, and held no other user, steering or trailing message.
 Two messages that Aside puts in one turn get no automatic answer, since the
 answer cannot be told apart. An answer the chat sends itself through the bridge
-below, in reply to that message, replaces the automatic one. A post from a
-channel the chat subscribed to gets no automatic answer, as for most sessions.
+below, in reply to that message, replaces the automatic one.
+
+A post from a channel gets no automatic answer, as for most sessions. Its text
+names the bridge's `post_relay_channel` with the channel and thread, for a chat
+that has that tool, and says that without it the post cannot be answered. It
+names no way to leave the channel, which the bridge does not offer, and no
+socket command, which the chat's sandbox would stop.
 
 ## Sending from a chat: the bridge contract
 
@@ -108,7 +177,7 @@ same as for any session:
 The claim is checked on every request, not trusted. All of these must hold:
 
 - the calling process is this user's, and its **direct** parent is this user's
-  Aside daemon by the kernel's path, owner and code signature;
+  Aside daemon, recognised as [above](#discovery);
 - the kernel names no other session for it;
 - the claimed chat is one the person started, and Aside's own record says it is
   `running` with an unfinished latest turn;
@@ -117,6 +186,7 @@ The claim is checked on every request, not trusted. All of these must hold:
 
 | Status and code                  | Meaning                                                                                                |
 | -------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| 403 `aside_not_supported`        | Aside has no browser on this platform (Linux); the message says so                                     |
 | 403 `aside_session_not_verified` | The claim could not be verified. It never falls back to another identity                               |
 | 403 `not_a_relay_session`        | The claim is verified, but the person has not put this chat on the relay; or the request had no header |
 | 403 `aside_route_not_allowed`    | Any other route, `POST /register` included: a chat cannot put itself on the relay                      |

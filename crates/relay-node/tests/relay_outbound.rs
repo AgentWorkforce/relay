@@ -9666,3 +9666,102 @@ async fn a_hold_that_starts_while_the_seat_is_claimed_adopts_nothing_and_holds_t
     );
     h.stop().await;
 }
+
+fn aside_chat(id: &str) -> agent_relay_node::relay::sessions::DiscoveredSession {
+    let mut row = session(SessionKind::Aside, id, "/unused");
+    row.directory = None;
+    row
+}
+
+// `aside_open_to_deliver` is off until the person turns it on, and even then
+// is only for a chat on the relay.
+#[tokio::test]
+async fn a_message_may_open_aside_only_where_the_person_allows_it_for_a_registered_chat() {
+    const CHAT: &str = "yowN_0123-abcdeF";
+    let h = Harness::start().await;
+    h.sessions.0.lock().unwrap().push(aside_chat(CHAT));
+    let may_open = h.sessions.16.lock().unwrap().clone().unwrap();
+    let set = |on: bool| {
+        h.core
+            .set_settings(&serde_json::from_value(json!({"aside_open_to_deliver": on})).unwrap())
+    };
+    set(true).unwrap();
+    assert!(!may_open(CHAT), "it is not on the relay");
+    set(false).unwrap();
+    let target = Target::new(SessionKind::Aside, CHAT);
+    h.core
+        .register_target(&target, Some("trip"), None)
+        .await
+        .unwrap();
+    assert!(!may_open(CHAT), "the setting is off");
+    set(true).unwrap();
+    assert!(may_open(CHAT));
+    assert!(!may_open("zowN_0123-abcdeF"));
+    h.core.unregister("trip").await.unwrap();
+    assert!(!may_open(CHAT), "it left the relay");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_aside_bridge_is_refused_with_its_own_reason_where_aside_does_not_run() {
+    const CHAT: &str = "yowN_0123-abcdeF";
+    let h = Harness::start().await;
+    h.sessions.call_from_host(4900, vec![aside_chat(CHAT)]);
+    *h.sessions.17.lock().unwrap() = Some("Aside has no browser here.");
+    let mut request = Request {
+        method: "GET".into(),
+        path: "/whoami".into(),
+        ..Request::default()
+    };
+    request
+        .headers
+        .insert("x-relay-aside-session".into(), CHAT.into());
+    let uid = agent_relay_node::relay::peer::current_uid();
+    let refused = h.outbound.handle(4900, uid, &request).await.unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code.as_str(), &*refused.message),
+        (403, "aside_not_supported", "Aside has no browser here.")
+    );
+    h.stop().await;
+}
+
+// The bridge can post in a channel but not leave one, and the chat's sandbox
+// reaches no socket: its text names only what it may have.
+#[tokio::test]
+async fn a_channel_post_to_an_aside_chat_names_only_what_its_bridge_offers() {
+    const CHAT: &str = "yowN_0123-abcdeF";
+    let h = Harness::start().await;
+    h.sessions.0.lock().unwrap().push(aside_chat(CHAT));
+    h.core
+        .register_target(&Target::new(SessionKind::Aside, CHAT), Some("trip"), None)
+        .await
+        .unwrap();
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.fake.seed_channel("swarm", &["trip", "alice"]);
+    let queued = queue_in_one_pass(
+        &h,
+        "trip",
+        &[("message", "alice", Some("ch_swarm"), "Schema is merged.")],
+    )
+    .await;
+    eventually("the post settled", || !channel_injections(&h).is_empty()).await;
+    let text = &channel_injections(&h)[0];
+    let id = &queued[0].1;
+    assert!(
+        text.contains(&format!(
+            "[reply: in #swarm with post_relay_channel channel=\"swarm\" thread_id=\"{id}\" (agent-relay MCP), if this chat has that tool;"
+        )),
+        "{text}"
+    );
+    for absent in [
+        "unsubscribe",
+        "POST /send",
+        "DELETE ",
+        "socket",
+        "join_relay",
+    ] {
+        assert!(!text.contains(absent), "{absent}: {text}");
+    }
+    assert!(text.contains("Schema is merged."));
+    h.stop().await;
+}

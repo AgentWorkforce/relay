@@ -514,6 +514,15 @@ impl SessionDirectory for LocalSessions {
         )
     }
 
+    fn aside_bridge_unsupported(&self) -> Option<&'static str> {
+        self.config.aside.platform.unsupported()
+    }
+
+    fn aside_opens_for(&self, may: crate::relay::aside::MayOpen) {
+        // The injector's copy of the configuration shares this opener.
+        self.config.aside.opener.allow(may);
+    }
+
     fn opencode_plugin_caller(&self, pid: i32, session_id: &str) -> Option<DiscoveredSession> {
         if !self.config.opencode_open || !crate::relay::opencode::is_session_id(session_id) {
             return None;

@@ -23,7 +23,7 @@ pub const CONNECT_DETECTED_TOOLS: &str = "connect_detected_tools";
 
 /// The store's settings, in `store_settings` order; `spawn::settings` saves
 /// them with spawning's in one write (`Core::set_store_settings`).
-pub(crate) const STORE_SETTINGS: [&str; 11] = [
+pub(crate) const STORE_SETTINGS: [&str; 12] = [
     "allow_self_registration",
     "auto_activate",
     SHOW_RELAY_MESSAGES,
@@ -35,6 +35,7 @@ pub(crate) const STORE_SETTINGS: [&str; 11] = [
     PI_AUTO_ACTIVATE,
     OPENCODE_AUTO_ACTIVATE,
     SESSION_SEND_TOKENS,
+    ASIDE_OPEN_TO_DELIVER,
 ];
 
 /// Whether the core gives each registered session a send token
@@ -51,6 +52,12 @@ pub const PI_AUTO_ACTIVATE: &str = "pi_auto_activate";
 
 /// As [`PI_AUTO_ACTIVATE`], for an open OpenCode session.
 pub const OPENCODE_AUTO_ACTIVATE: &str = "opencode_auto_activate";
+
+/// Whether a message waiting for an Aside chat on the relay may open the
+/// Aside browser on this computer. Off unless the person turns it on: the
+/// message then waits until they open Aside. Kept in this computer's store
+/// alone, so each computer has its own.
+pub const ASIDE_OPEN_TO_DELIVER: &str = "aside_open_to_deliver";
 
 /// Whether a teammate's direct message to a Claude Code session with Agent
 /// Relay's plugin starts a user turn, labelled with the sender. On unless
@@ -110,6 +117,11 @@ impl Store {
         self.extras.opencode_auto_activate == Some(true)
     }
 
+    /// Whether a waiting message may open Aside (`ASIDE_OPEN_TO_DELIVER`).
+    pub fn opens_aside_to_deliver(&self) -> bool {
+        self.extras.aside_open_to_deliver == Some(true)
+    }
+
     /// Whether sessions get send tokens (`SESSION_SEND_TOKENS`).
     pub fn session_send_tokens_on(&self) -> bool {
         self.extras.session_send_tokens == Some(true)
@@ -157,6 +169,7 @@ impl Core {
                 s.pi_auto_activates(),
                 s.opencode_auto_activates(),
                 s.session_send_tokens_on(),
+                s.opens_aside_to_deliver(),
             ];
             (values, s.extras.agent_changes.clone())
         });

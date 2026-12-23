@@ -31,6 +31,10 @@ pub(super) const GITHUB: &str = "GitHub, Inc.";
 /// The organization Antigravity's Windows executables are signed by (its
 /// certificate is `CN=Google LLC, O=Google LLC`).
 pub(super) const GOOGLE: &str = "Google LLC";
+/// The organization Aside's CLI and installer say their Windows signature
+/// names. That its daemon carries the same one is inferred: no Aside for
+/// Windows was at hand. If it does not, the daemon is simply not recognized.
+pub(super) const ASIDE: &str = "AT YOUR SIDE INC";
 
 /// One file's identity: replacing or rewriting the file changes it.
 pub(super) type Identity = crate::platform::fs::FileIndex;
@@ -185,6 +189,7 @@ pub struct SignatureCache {
     copilot: super::signature_cache::Cache<Identity>,
     helper: super::signature_cache::Cache<Identity>,
     antigravity: super::signature_cache::Cache<Identity>,
+    aside: super::signature_cache::Cache<Identity>,
 }
 
 impl SignatureCache {
@@ -236,6 +241,12 @@ impl SignatureCache {
         self.antigravity
             .trusted(path, identity, |path| signed_by(path, &[GOOGLE]))
     }
+
+    /// Any program Aside's developer signed.
+    pub(super) fn trusted_aside(&self, path: &Path) -> bool {
+        self.aside
+            .trusted(path, identity, |path| signed_by(path, &[ASIDE]))
+    }
 }
 
 /// `<Windows>\System32\WindowsPowerShell\v1.0\powershell.exe`, with the Windows
@@ -278,6 +289,7 @@ mod tests {
         assert!(!signed_by(&path, &[MICROSOFT, GITHUB]));
         assert!(!SignatureCache::default().trusted_vscode(&path));
         assert!(!SignatureCache::default().trusted_copilot(&path));
+        assert!(!SignatureCache::default().trusted_aside(&path));
         assert!(!signed_by(&dir.path().join("missing.exe"), &[MICROSOFT]));
     }
 
@@ -378,6 +390,8 @@ mod tests {
         for chrome in installed {
             assert!(signed_by(&chrome, &[GOOGLE]), "{}", chrome.display());
             assert!(!signed_by(&chrome, &[MICROSOFT]), "{}", chrome.display());
+            // Validly signed, by somebody else.
+            assert!(!SignatureCache::default().trusted_aside(&chrome));
             assert!(SignatureCache::default().trusted_antigravity(&chrome));
         }
     }

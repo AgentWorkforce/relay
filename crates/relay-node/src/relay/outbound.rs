@@ -670,6 +670,9 @@ impl Outbound {
         claimed: String,
     ) -> Result<DiscoveredSession, OutboundError> {
         let directory = self.core.plugins.sessions.clone();
+        if let Some(reason) = directory.aside_bridge_unsupported() {
+            return Err(OutboundError::new(403, "aside_not_supported", reason));
+        }
         let session =
             tokio::task::spawn_blocking(move || directory.aside_bridge_caller(pid, &claimed))
                 .await

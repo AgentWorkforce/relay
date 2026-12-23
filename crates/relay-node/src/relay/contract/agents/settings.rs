@@ -277,6 +277,13 @@ pub struct SettingsValues {
     /// older cores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_send_tokens: Option<bool>,
+    /// Whether a message waiting for an Aside chat on the relay may open the
+    /// Aside browser on this computer when it is closed. Off unless the
+    /// person turns it on: the message then waits until they open Aside. Of
+    /// this computer only, and never applied to a chat that is not on the
+    /// relay. Absent in older cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aside_open_to_deliver: Option<bool>,
     /// Whether Agent Relay lists the agents of the local OpenClaw Gateway
     /// and delivers to them, each relay sender in a session of its own.
     /// Absent where OpenClaw is not set up.
@@ -854,6 +861,15 @@ pub struct SettingsChange {
     )]
     #[schemars(with = "bool")]
     pub session_send_tokens: Option<bool>,
+    /// Lets a waiting message open the Aside browser on this computer, or
+    /// stops it. Only the person turns it on.
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub aside_open_to_deliver: Option<bool>,
     /// Turns the OpenClaw Gateway route on or off.
     #[serde(
         default,
