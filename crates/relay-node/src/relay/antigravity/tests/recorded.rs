@@ -610,6 +610,43 @@ fn a_windows_shell_cannot_pose_as_another_chats() {
 }
 
 /// How `agy` starts its shells on Windows has not been measured.
+/// The `agy` CLI also names the only chat held without checking its start.
+#[test]
+fn a_contested_command_is_not_looked_up_again_under_the_cli() {
+    let home = tempfile::tempdir().unwrap();
+    let (_, desktop) = runtime_running(home.path(), &[], WHOAMI);
+    let (config, mut table, agy) = setup_fake_cli(home.path(), &[SID_A, SID_B], &[]);
+    table.clock = desktop.clock;
+    let mut process = desktop.process_record(102).unwrap();
+    process.parent = agy;
+    table.insert(102, process);
+    let write = |sid: &str, command: &str| {
+        let path = config
+            .brain_of(Host::Cli)
+            .join(sid)
+            .join(".system_generated/logs/transcript_full.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rows = [prompt(94), response(1, 95, &[command])];
+        std::fs::write(&path, rows.map(|row| format!("{row}\n")).concat()).unwrap();
+    };
+    let name = || {
+        let (host, child) = (table.process(agy).unwrap(), table.process(102));
+        caller::name_on(proof::Platform::MacOs, &config, &table, 501, host, child)
+    };
+    write(SID_A, COMMAND);
+    write(SID_B, COMMAND);
+    assert_eq!(name(), Err(caller::Miss::Unproven));
+    // It was the other chat that stood in the way.
+    let ended = result(2, 96, "DONE", "Command exited with code 0.");
+    let path = config
+        .brain_of(Host::Cli)
+        .join(SID_B)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    let rows = [prompt(94), response(1, 95, &[COMMAND]), ended];
+    std::fs::write(&path, rows.map(|row| format!("{row}\n")).concat()).unwrap();
+    assert_eq!(name().as_deref(), Ok(SID_A));
+}
+
 #[test]
 fn a_windows_shell_of_the_cli_names_no_chat_while_several_are_held() {
     let home = tempfile::tempdir().unwrap();

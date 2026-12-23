@@ -9,6 +9,7 @@ use agent_relay_node::relay::cloud_http::Answer;
 use agent_relay_node::relay::cloud_session::{CloudAccess, CloudAccount, CloudError};
 use agent_relay_node::relay::inject::{InjectOutcome, Injector};
 use agent_relay_node::relay::managed_sessions::ManagedAuthority;
+use agent_relay_node::relay::process::ProcessInfo;
 use agent_relay_node::relay::sessions::{
     CallerMiss, DiscoveredSession, SessionDirectory, UnreadableSessionFile,
 };
@@ -283,6 +284,15 @@ impl SessionDirectory for FakeSessions {
             .get(&pid)
             .cloned()
             .ok_or(CallerMiss::NotASession)
+    }
+
+    /// The process `caller` said was contested, until that miss is replaced.
+    fn is_still(&self, pid: i32, caller: &ProcessInfo) -> bool {
+        match self.15.lock().unwrap().get(&pid) {
+            Some(CallerMiss::Contested(now)) => now == caller,
+            Some(_) => false,
+            None => true,
+        }
     }
 
     fn caller_among_held(&self, pid: i32, claimed: &Target) -> Option<DiscoveredSession> {

@@ -4440,6 +4440,54 @@ async fn whoami_names_the_caller_registered_or_not() {
     h.stop().await;
 }
 
+/// A caller that several sessions may have started waits to be named, and is
+/// refused when that stays so or another process has its pid by then.
+#[tokio::test]
+async fn a_contested_caller_is_named_once_only_one_session_can_have_started_it() {
+    use agent_relay_node::relay::process::ProcessInfo;
+    use agent_relay_node::relay::sessions::CallerMiss;
+    let h = Harness::start().await;
+    let contested = |start| {
+        CallerMiss::Contested(ProcessInfo {
+            pid: IN_CODEX,
+            parent: 1,
+            uid: 501,
+            start,
+        })
+    };
+    let misses = &h.sessions.15;
+    let whoami = || h.call(IN_CODEX, "GET", "/whoami", Value::Null);
+    let after = |change: Box<dyn FnOnce() + Send>| async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        change();
+    };
+
+    misses.lock().unwrap().insert(IN_CODEX, contested(1));
+    let settles = after(Box::new(|| {
+        h.sessions.15.lock().unwrap().remove(&IN_CODEX);
+    }));
+    let (named, ()) = tokio::join!(whoami(), settles);
+    assert_eq!(named.unwrap()["session_id"], CODEX);
+
+    misses.lock().unwrap().insert(IN_CODEX, contested(1));
+    let reused = after(Box::new(|| {
+        let mut misses = h.sessions.15.lock().unwrap();
+        misses.insert(IN_CODEX, contested(2));
+    }));
+    let began = std::time::Instant::now();
+    let (refused, ()) = tokio::join!(whoami(), reused);
+    assert_eq!(code(refused), (403, "not_a_relay_session".into()));
+    let gave_up_early = began.elapsed();
+
+    misses.lock().unwrap().insert(IN_CODEX, contested(1));
+    let began = std::time::Instant::now();
+    assert_eq!(code(whoami().await), (403, "not_a_relay_session".into()));
+    let waited = began.elapsed();
+    assert!(gave_up_early < waited, "{gave_up_early:?} {waited:?}");
+    assert!(waited < Duration::from_secs(5), "{waited:?}");
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn typed_registration_keeps_peer_identity_and_self_registration_guards() {
     use agent_relay_node::relay::session_cli::SessionCommand;
