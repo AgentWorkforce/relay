@@ -2,9 +2,10 @@
 //! `can_use_tool` (a permission prompt or an `AskUserQuestion`),
 //! `elicitation` (an MCP server's form or URL) and `request_user_dialog`.
 //!
-//! Each gets a short random reference and a fixed summary; what Claude asked
-//! (a command, a path, a form) is never copied into it, since it may hold a
-//! credential. Only the verified machine owner may answer, by Relaycast's
+//! Each gets a short random reference and a bounded summary. A complete Bash
+//! command is shown only when it passes the credential and formatting checks;
+//! otherwise its text, and other tool inputs, stay out of the notice. Only the
+//! verified machine owner may answer, by Relaycast's
 //! immutable id for the signed-in person, and the agent that asked for the
 //! spawn only when **Approvals from the spawning agent** lets it
 //! (`spawn::drive::Core::approving_requester`), and a listed workspace
@@ -106,7 +107,7 @@ fn classify_tool(request: &Value) -> Classified {
     let tool = request["tool_name"].as_str().unwrap_or_default();
     let input = &request["input"];
     let description = match tool {
-        "Bash" => "Claude requests permission to run a command. Command text is withheld because it may contain credentials.".to_string(),
+        "Bash" => bash_description(input),
         // A path outside Claude's folder widens what it may touch.
         tool if FILE_TOOLS.contains(&tool) && request["blocked_path"].is_string() => {
             "Claude requests permission to change files outside its folder.".into()
@@ -130,6 +131,29 @@ fn classify_tool(request: &Value) -> Classified {
         approvable: true,
         options: Vec::new(),
     }
+}
+
+fn bash_description(input: &Value) -> String {
+    const WITHHELD: &str = "Claude requests permission to run a command. Command text is withheld because it may contain credentials.";
+    let Some(command) = input["command"].as_str() else {
+        return WITHHELD.into();
+    };
+    // The notice travels through Relaycast. Never send a partial command or
+    // rely on a redacted prefix to describe the action the owner would allow.
+    if command.is_empty()
+        || command.len() > 512
+        || command.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        })
+        || command.to_ascii_lowercase().contains("[redacted]")
+        || crate::relay::harness::diagnostics::redact(command) != command
+    {
+        return WITHHELD.into();
+    }
+    let longest_ticks = command.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat((longest_ticks + 1).max(3));
+    format!("Claude requests permission to run this command:\n{fence}\n{command}\n{fence}")
 }
 
 /// A tool's name, when it is short and plain enough to put in a message.
