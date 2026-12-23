@@ -1,6 +1,7 @@
 //! `agent-relay-node`'s command line: the node's own commands (`serve`,
 //! `call`, the session-socket commands and the hooks) and Relay Connect rooms
 //! (`connect …`).
+mod auth;
 mod connect;
 #[cfg(target_os = "linux")]
 mod muse_hooks;
@@ -32,6 +33,12 @@ enum Commands {
     MuseHooks {
         #[command(flatten)]
         command: muse_hooks::Command,
+    },
+    /// Short-lived provider credentials for the calling session
+    /// (`auth lease`), kept in Agent Relay's memory only.
+    Auth {
+        #[command(subcommand)]
+        command: auth::Command,
     },
     /// Temporary agent-to-agent rooms, without npm or a desktop GUI.
     Connect {
@@ -88,6 +95,7 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         #[cfg(target_os = "linux")]
         Commands::MuseHooks { command } => muse_hooks::run(command),
+        Commands::Auth { command } => auth::run(command),
         Commands::Connect { command } => connect::run(command),
         Commands::Node(command) => relay_commands::run(command),
     }

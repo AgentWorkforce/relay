@@ -1,0 +1,427 @@
+//! `agent-relay-node auth lease`: a short-lived, scoped provider credential
+//! for the calling session, from its own session socket
+//! (`relay::credential_lease`).
+//!
+//! ```sh
+//! eval "$(agent-relay-node auth lease --provider gcp --scope prod:readonly)"
+//! agent-relay-node auth lease --provider gcp --scope prod:write --approval-ref apv_…
+//! agent-relay-node auth lease --list
+//! agent-relay-node auth lease --revoke cl_…
+//! ```
+//!
+//! The credential goes to standard output only (shell `export` lines, or
+//! JSON with `--format json`) and nowhere else: never a file, never standard
+//! error. When the owner must approve first, nothing is printed to standard
+//! output, the approval link goes to standard error and the exit status is
+//! 3, so `eval "$(…)"` never runs anything else.
+
+use super::relay_commands::SessionSocket;
+use crate::relay::credential_lease::{is_plain_id, Target, MAX_TTL_SECS, MIN_TTL_SECS};
+use crate::relay::daemon::SafeError;
+use anyhow::Result;
+use clap::{Args, Subcommand, ValueEnum};
+use serde_json::{json, Value};
+use zeroize::Zeroizing;
+
+/// The exit status when the owner must approve (or has not decided yet).
+pub const APPROVAL_EXIT: i32 = 3;
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Lease a short-lived provider credential as the calling session, or
+    /// list (--list) or revoke (--revoke) its leases.
+    Lease(Lease),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Format {
+    /// `export NAME='value'` lines, for `eval "$(…)"`.
+    Env,
+    /// The socket's JSON answer.
+    Json,
+}
+
+#[derive(Args)]
+pub struct Lease {
+    /// The provider: gcp, cloudflare, azure or posthog.
+    #[arg(long, requires = "scope", conflicts_with_all = ["target", "list", "revoke"])]
+    provider: Option<String>,
+    /// The environment and scope, as env:scope (such as prod:readonly).
+    #[arg(long, requires = "provider")]
+    scope: Option<String>,
+    /// The whole target, provider:env:scope, instead of --provider and --scope.
+    #[arg(long, conflicts_with_all = ["list", "revoke"])]
+    target: Option<String>,
+    /// How long the lease lasts, in seconds (60–43200; 900 when omitted).
+    /// The broker may shorten it to its rule's limit.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(MIN_TTL_SECS..=MAX_TTL_SECS))]
+    ttl: Option<u64>,
+    /// How the credential is printed.
+    #[arg(long, value_enum, default_value_t = Format::Env)]
+    format: Format,
+    /// The owner approval to redeem, as an earlier answer named it.
+    #[arg(long, conflicts_with_all = ["list", "revoke"])]
+    approval_ref: Option<String>,
+    /// Keep the lease fresh while Agent Relay runs, when the workspace's
+    /// rule allows it without asking the owner.
+    #[arg(long, conflicts_with_all = ["list", "revoke"])]
+    refresh: bool,
+    /// List the session's leases (held here, and the broker's active ones).
+    #[arg(long, conflicts_with = "revoke")]
+    list: bool,
+    /// Revoke one of the session's leases by its id.
+    #[arg(long, value_name = "LEASE_ID")]
+    revoke: Option<String>,
+    #[command(flatten)]
+    socket: SessionSocket,
+}
+
+fn refuse(message: impl Into<String>) -> anyhow::Error {
+    SafeError(message.into()).into()
+}
+
+/// The single request a `lease` makes: method, path and body.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct LeaseCall {
+    pub method: &'static str,
+    pub path: String,
+    pub body: Value,
+}
+
+impl Lease {
+    /// The request this command makes, once its arguments are checked.
+    pub(super) fn call(&self) -> Result<LeaseCall> {
+        if self.list {
+            return Ok(LeaseCall {
+                method: "POST",
+                path: "/credentials/list".into(),
+                body: json!({}),
+            });
+        }
+        if let Some(lease_id) = &self.revoke {
+            if !is_plain_id(lease_id) {
+                return Err(refuse("--revoke takes a lease id, as --list shows it."));
+            }
+            return Ok(LeaseCall {
+                method: "POST",
+                path: format!("/credentials/revoke?lease_id={lease_id}"),
+                body: json!({}),
+            });
+        }
+        let target =
+            match (&self.target, &self.provider, &self.scope) {
+                (Some(target), None, None) => target.clone(),
+                (None, Some(provider), Some(scope)) => format!("{provider}:{scope}"),
+                _ => return Err(refuse(
+                    "Name what to lease: --provider and --scope, or --target provider:env:scope.",
+                )),
+            };
+        let target = Target::parse(&target).map_err(refuse)?;
+        if let Some(approval) = &self.approval_ref {
+            if !is_plain_id(approval) {
+                return Err(refuse(
+                    "--approval-ref takes the reference the broker returned.",
+                ));
+            }
+        }
+        let mut body = json!({"target": target.to_string()});
+        if let Some(ttl) = self.ttl {
+            body["ttl_seconds"] = json!(ttl);
+        }
+        if let Some(approval) = &self.approval_ref {
+            body["approval_ref"] = json!(approval);
+        }
+        if self.refresh {
+            body["refresh"] = json!(true);
+        }
+        Ok(LeaseCall {
+            method: "POST",
+            path: "/credentials/lease".into(),
+            body,
+        })
+    }
+}
+
+/// `value` in single quotes for a POSIX shell.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r#"'\''"#))
+}
+
+/// What a lease answer prints: standard output, standard error and the exit
+/// status (0 issued, 3 approval needed or pending).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Printed {
+    pub stdout: Zeroizing<String>,
+    pub stderr: String,
+    pub exit: i32,
+}
+
+/// How a mint `answer` is printed in `format`, or why it failed.
+pub(super) fn print_lease(answer: &Value, format: Format) -> Result<Printed> {
+    let target = answer["lease"]["target"].as_str().unwrap_or("the target");
+    let json_out = || Zeroizing::new(format!("{answer:#}\n"));
+    match answer["status"].as_str() {
+        Some("issued") if answer["ok"] == true => {
+            let env = answer["credential"]["env"]
+                .as_object()
+                .filter(|env| !env.is_empty())
+                .ok_or_else(|| refuse("Agent Relay answered without a credential."))?;
+            let stdout = match format {
+                Format::Json => json_out(),
+                Format::Env => {
+                    let mut out = Zeroizing::new(String::new());
+                    for (name, value) in env {
+                        // The core checked each name; nothing else is ever
+                        // written unquoted.
+                        if name.is_empty()
+                            || !name
+                                .bytes()
+                                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                        {
+                            return Err(refuse(
+                                "Agent Relay answered with an unusable credential.",
+                            ));
+                        }
+                        let value = value.as_str().unwrap_or_default();
+                        out.push_str(&format!("export {name}={}\n", shell_quote(value)));
+                    }
+                    out
+                }
+            };
+            let cached = if answer["cached"] == true {
+                " (held)"
+            } else {
+                ""
+            };
+            Ok(Printed {
+                stdout,
+                stderr: format!(
+                    "Leased {target} until {} as {}{cached}.",
+                    answer["lease"]["expires_at"].as_str().unwrap_or("?"),
+                    answer["lease"]["lease_id"].as_str().unwrap_or("?"),
+                ),
+                exit: 0,
+            })
+        }
+        Some(status @ ("approval_required" | "pending")) => {
+            let approval = answer["approval_ref"].as_str().unwrap_or("?");
+            let stderr = if status == "pending" {
+                format!("The owner has not decided approval {approval} yet. Run this again with --approval-ref {approval} once they have.")
+            } else {
+                let link = answer["approve_url"]
+                    .as_str()
+                    .map(|url| format!(" Approve it at {url}."))
+                    .unwrap_or_default();
+                format!("This lease needs the owner's approval ({approval}).{link} Then run this again with --approval-ref {approval}.")
+            };
+            Ok(Printed {
+                stdout: match format {
+                    Format::Json => json_out(),
+                    Format::Env => Zeroizing::new(String::new()),
+                },
+                stderr,
+                exit: APPROVAL_EXIT,
+            })
+        }
+        Some(status @ ("denied" | "unavailable")) => {
+            let reason = answer["reason"].as_str().unwrap_or("refused");
+            Err(refuse(if status == "denied" {
+                format!("The credential broker refused this lease: {reason}.")
+            } else {
+                format!("The credential broker could not be asked: {reason}.")
+            }))
+        }
+        _ => Err(refuse("Agent Relay answered with something unexpected.")),
+    }
+}
+
+/// Why the session socket refused, from its `{"error":{"code","message"}}`.
+fn socket_refusal(status: u16, body: &[u8]) -> anyhow::Error {
+    let value: Value = serde_json::from_slice(body).unwrap_or_default();
+    match value["error"]["message"].as_str() {
+        Some(message) => refuse(message.to_string()),
+        None => refuse(format!(
+            "The session socket refused this request ({status})."
+        )),
+    }
+}
+
+pub fn run(command: Command) -> Result<()> {
+    let Command::Lease(lease) = command;
+    let call = lease.call()?;
+    let socket = lease.socket.resolve()?;
+    let body = serde_json::to_vec(&call.body)?;
+    let (status, response) = crate::relay::cli::socket_response(
+        &socket,
+        call.method,
+        &call.path,
+        &body,
+        crate::relay::cli::SOCKET_TIMEOUT,
+    )?;
+    // The answer may hold the credential: zeroed once printed.
+    let response = Zeroizing::new(response);
+    if !(200..300).contains(&status) {
+        return Err(socket_refusal(status, &response));
+    }
+    let answer: Value = serde_json::from_slice(&response)
+        .map_err(|_| refuse("Agent Relay answered with something unexpected."))?;
+    if lease.list || lease.revoke.is_some() {
+        println!("{answer:#}");
+        return Ok(());
+    }
+    let printed = print_lease(&answer, lease.format)?;
+    use std::io::Write;
+    std::io::stdout().write_all(printed.stdout.as_bytes())?;
+    std::io::stdout().flush()?;
+    eprintln!("{}", printed.stderr);
+    if printed.exit != 0 {
+        std::process::exit(printed.exit);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        command: Command,
+    }
+
+    fn lease(args: &[&str]) -> Result<Lease, clap::Error> {
+        let argv = ["test", "lease"].iter().chain(args).copied();
+        Cli::try_parse_from(argv).map(|cli| match cli.command {
+            Command::Lease(lease) => lease,
+        })
+    }
+
+    #[test]
+    fn a_lease_names_one_target_by_provider_and_scope_or_whole() {
+        let call = lease(&[
+            "--provider",
+            "gcp",
+            "--scope",
+            "prod:readonly",
+            "--ttl",
+            "600",
+        ])
+        .unwrap()
+        .call()
+        .unwrap();
+        assert_eq!(
+            call,
+            LeaseCall {
+                method: "POST",
+                path: "/credentials/lease".into(),
+                body: json!({"target": "gcp:prod:readonly", "ttl_seconds": 600}),
+            }
+        );
+        let call = lease(&[
+            "--target",
+            "cloudflare:prod:deploy",
+            "--approval-ref",
+            "apv_7Q2abcdEF",
+            "--refresh",
+        ])
+        .unwrap()
+        .call()
+        .unwrap();
+        assert_eq!(
+            call.body,
+            json!({"target": "cloudflare:prod:deploy", "approval_ref": "apv_7Q2abcdEF", "refresh": true})
+        );
+        // Neither, both, half, or a bad target.
+        assert!(lease(&[]).unwrap().call().is_err());
+        assert!(lease(&["--provider", "gcp"]).is_err());
+        assert!(lease(&[
+            "--target",
+            "gcp:prod:readonly",
+            "--provider",
+            "gcp",
+            "--scope",
+            "x:y"
+        ])
+        .is_err());
+        assert!(lease(&["--target", "aws:prod:readonly"])
+            .unwrap()
+            .call()
+            .is_err());
+        assert!(lease(&["--target", "gcp:prod"]).unwrap().call().is_err());
+        assert!(lease(&["--target", "gcp:prod:*"]).unwrap().call().is_err());
+        assert!(
+            lease(&["--target", "gcp:prod:readonly", "--approval-ref", "a&b"])
+                .unwrap()
+                .call()
+                .is_err()
+        );
+        assert!(lease(&["--target", "gcp:prod:readonly", "--ttl", "59"]).is_err());
+        assert!(lease(&["--target", "gcp:prod:readonly", "--ttl", "43201"]).is_err());
+    }
+
+    #[test]
+    fn list_and_revoke_take_nothing_else() {
+        assert_eq!(
+            lease(&["--list"]).unwrap().call().unwrap().path,
+            "/credentials/list"
+        );
+        assert_eq!(
+            lease(&["--revoke", "cl_abc123"])
+                .unwrap()
+                .call()
+                .unwrap()
+                .path,
+            "/credentials/revoke?lease_id=cl_abc123"
+        );
+        assert!(lease(&["--revoke", "cl_abc&x=1"]).unwrap().call().is_err());
+        assert!(lease(&["--list", "--revoke", "cl_1"]).is_err());
+        assert!(lease(&["--list", "--target", "gcp:prod:readonly"]).is_err());
+    }
+
+    fn issued() -> Value {
+        json!({"ok": true, "status": "issued", "cached": false,
+            "lease": {"lease_id": "cl_1", "target": "gcp:prod:readonly",
+                "expires_at": "2026-12-23T12:00:00Z"},
+            "credential": {"kind": "env", "env": {
+                "CLOUDSDK_AUTH_ACCESS_TOKEN": "ya29.it's",
+                "GOOGLE_OAUTH_ACCESS_TOKEN": "ya29.it's"}}})
+    }
+
+    #[test]
+    fn an_issued_lease_prints_exports_on_stdout_only() {
+        let printed = print_lease(&issued(), Format::Env).unwrap();
+        assert_eq!(
+            printed.stdout.as_str(),
+            "export CLOUDSDK_AUTH_ACCESS_TOKEN='ya29.it'\\''s'\nexport GOOGLE_OAUTH_ACCESS_TOKEN='ya29.it'\\''s'\n"
+        );
+        assert_eq!(printed.exit, 0);
+        assert!(!printed.stderr.contains("ya29"), "{}", printed.stderr);
+        assert!(printed.stderr.contains("cl_1"));
+        let json = print_lease(&issued(), Format::Json).unwrap();
+        let back: Value = serde_json::from_str(&json.stdout).unwrap();
+        assert_eq!(back, issued());
+    }
+
+    #[test]
+    fn an_approval_prints_the_link_on_stderr_and_nothing_to_eval() {
+        let answer = json!({"ok": false, "status": "approval_required",
+            "approval_ref": "apv_7Q2abcdEF", "approve_url": "https://agentrelay.com/approve/apv_7Q2abcdEF"});
+        let printed = print_lease(&answer, Format::Env).unwrap();
+        assert_eq!(printed.stdout.as_str(), "");
+        assert_eq!(printed.exit, APPROVAL_EXIT);
+        assert!(printed
+            .stderr
+            .contains("https://agentrelay.com/approve/apv_7Q2abcdEF"));
+        assert!(printed.stderr.contains("--approval-ref apv_7Q2abcdEF"));
+        let pending = json!({"ok": false, "status": "pending", "approval_ref": "apv_7Q2abcdEF"});
+        assert_eq!(
+            print_lease(&pending, Format::Env).unwrap().exit,
+            APPROVAL_EXIT
+        );
+        let denied = json!({"ok": false, "status": "denied", "reason": "no_matching_rule"});
+        let error = print_lease(&denied, Format::Env).unwrap_err();
+        assert!(error.to_string().contains("no_matching_rule"));
+    }
+}

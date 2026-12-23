@@ -1,0 +1,550 @@
+//! Credential leases: the target grammar, what a broker answer may carry,
+//! the in-memory cache, and the core asking a mocked broker as the
+//! session's own agent (the broker PRs, relay-control#676 and cloud#7285,
+//! are parallel).
+
+use super::*;
+use crate::relay::cloud_http::Answer;
+use crate::relay::cloud_session::{AgentOwner, CloudAccess, CloudAccount};
+use crate::relay::daemon::{Config, Plugins};
+use crate::relay::delivery::DeliveryTiming;
+use crate::relay::paths::CorePaths;
+use crate::relay::push::PushTiming;
+use futures_util::future::BoxFuture;
+
+const WS: &str = "cloud-workspace";
+const AGENT: &str = "agent_worker";
+
+fn now() -> i64 {
+    crate::relay::state::now_ms()
+}
+
+fn iso_in(seconds: i64) -> String {
+    crate::relay::cloud_session::iso(now() + seconds * 1000)
+}
+
+fn gcp() -> Target {
+    Target::parse("gcp:prod:readonly").unwrap()
+}
+
+fn issued(target: &str, expires_in: i64, refreshable: bool) -> Value {
+    json!({"ok": true, "status": "issued",
+        "lease": {"lease_id": "cl_lease1", "target": target, "machine": "test-desk-desktop",
+            "agent_id": AGENT, "issued_at": iso_in(0), "expires_at": iso_in(expires_in),
+            "ttl_seconds": expires_in, "refreshable": refreshable, "approval_id": null},
+        "credential": {"kind": "env", "env": env_for(target)}})
+}
+
+/// A credential's variables for `target`'s provider.
+fn env_for(target: &str) -> Value {
+    match target.split(':').next() {
+        Some("cloudflare") => json!({"CLOUDFLARE_API_TOKEN": "ya29.secret-value"}),
+        _ => json!({"GOOGLE_OAUTH_ACCESS_TOKEN": "ya29.secret-value"}),
+    }
+}
+
+#[test]
+fn a_target_is_exactly_provider_env_scope() {
+    let target = Target::parse("gcp:prod:readonly").unwrap();
+    assert_eq!(
+        (
+            target.provider.as_str(),
+            target.env.as_str(),
+            target.scope.as_str()
+        ),
+        ("gcp", "prod", "readonly")
+    );
+    assert_eq!(target.to_string(), "gcp:prod:readonly");
+    for good in [
+        "cloudflare:prod:deploy",
+        "azure:staging:read_only",
+        "posthog:0:project-123",
+    ] {
+        assert!(Target::parse(good).is_ok(), "{good}");
+    }
+    for bad in [
+        "",
+        "gcp",
+        "gcp:prod-readonly",
+        "gcp:prod:readonly:extra",
+        "gcp::readonly",
+        "gcp:prod:*",
+        "gcp:Prod:readonly",
+        "gcp:prod:-readonly",
+        "gcp:prod:read only",
+        "aws:prod:readonly",
+        &format!("gcp:prod:{}", "a".repeat(64)),
+    ] {
+        assert!(Target::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_session_request_names_only_its_target_ttl_approval_and_refresh() {
+    let fields = |value: Value| value.as_object().unwrap().clone();
+    let request =
+        LeaseRequest::from_fields(&fields(json!({"target": "gcp:prod:readonly"}))).unwrap();
+    assert_eq!(request.ttl_seconds, DEFAULT_TTL_SECS);
+    assert_eq!(request.approval_ref, None);
+    assert!(!request.refresh);
+    let request = LeaseRequest::from_fields(&fields(json!({"target": "gcp:prod:write",
+        "ttl_seconds": 600, "approval_ref": "apv_7Q2abcdEF", "refresh": true})))
+    .unwrap();
+    assert_eq!(request.ttl_seconds, 600);
+    assert_eq!(request.approval_ref.as_deref(), Some("apv_7Q2abcdEF"));
+    assert!(request.refresh);
+    for bad in [
+        json!({}),
+        json!({"target": "gcp:prod"}),
+        json!({"target": "gcp:prod:readonly", "ttl_seconds": 59}),
+        json!({"target": "gcp:prod:readonly", "ttl_seconds": 43201}),
+        json!({"target": "gcp:prod:readonly", "ttl_seconds": "900"}),
+        json!({"target": "gcp:prod:readonly", "approval_ref": "a b"}),
+        json!({"target": "gcp:prod:readonly", "refresh": "yes"}),
+        // A session never names another agent or machine.
+        json!({"target": "gcp:prod:readonly", "agent_id": "agent_other"}),
+        json!({"target": "gcp:prod:readonly", "machine": "other-desktop"}),
+    ] {
+        let error = LeaseRequest::from_fields(&fields(bad.clone())).unwrap_err();
+        assert_eq!(
+            (error.status, error.code.as_str()),
+            (400, "invalid_lease"),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn an_issued_answer_is_for_the_target_asked_with_provider_variables_only() {
+    let target = gcp();
+    let Minted::Issued { lease, credential } =
+        Minted::from_answer(200, &issued("gcp:prod:readonly", 900, true), &target, now())
+    else {
+        panic!("not issued");
+    };
+    assert_eq!(lease.lease_id, "cl_lease1");
+    assert!(lease.refreshable);
+    assert_eq!(
+        credential.names().collect::<Vec<_>>(),
+        ["GOOGLE_OAUTH_ACCESS_TOKEN"]
+    );
+    // Debug never shows a value.
+    assert!(!format!("{credential:?}").contains("ya29"));
+    let unusable = |answer: Value| {
+        matches!(
+            Minted::from_answer(200, &answer, &target, now()),
+            Minted::Unavailable { ref reason } if reason == "invalid_broker_answer"
+        )
+    };
+    // Another target than the one asked for.
+    assert!(unusable(issued("gcp:prod:write", 900, false)));
+    // Already expired, or longer than any lease may be.
+    assert!(unusable(issued("gcp:prod:readonly", -1, false)));
+    assert!(unusable(issued("gcp:prod:readonly", 13 * 3600, false)));
+    // A variable outside the provider's names, or a value with a newline.
+    for env in [
+        json!({"PATH": "/tmp/evil"}),
+        json!({"LD_PRELOAD": "/tmp/evil.so"}),
+        json!({"CLOUDFLARE_API_TOKEN": "x"}),
+        json!({"GOOGLE_": "x"}),
+        json!({"google_token": "x"}),
+        json!({"GOOGLE_OAUTH_ACCESS_TOKEN": "x\nexport PATH=/tmp"}),
+        json!({"GOOGLE_OAUTH_ACCESS_TOKEN": ""}),
+        json!({}),
+    ] {
+        let mut answer = issued("gcp:prod:readonly", 900, false);
+        answer["credential"]["env"] = env.clone();
+        assert!(unusable(answer), "{env}");
+    }
+    let mut answer = issued("gcp:prod:readonly", 900, false);
+    answer["credential"]["kind"] = json!("file");
+    assert!(unusable(answer));
+}
+
+#[test]
+fn approvals_refusals_and_outages_are_told_apart() {
+    let target = gcp();
+    let minted = |status: u16, body: Value| Minted::from_answer(status, &body, &target, now());
+    match minted(
+        200,
+        json!({"ok": false, "status": "approval_required", "approval_ref": "apv_7Q2abcdEF",
+            "approve_url": "https://agentrelay.com/approve/apv_7Q2abcdEF", "expires_at": iso_in(600)}),
+    ) {
+        Minted::ApprovalRequired {
+            approval_ref,
+            approve_url,
+            expires_at,
+        } => {
+            assert_eq!(approval_ref, "apv_7Q2abcdEF");
+            assert_eq!(
+                approve_url.as_deref(),
+                Some("https://agentrelay.com/approve/apv_7Q2abcdEF")
+            );
+            assert!(expires_at.is_some());
+        }
+        other => panic!("{other:?}"),
+    }
+    // A link that is not plain https is not passed on.
+    for link in [
+        "javascript:alert(1)",
+        "http://agentrelay.com/approve",
+        "https://a.test/x y",
+        "http://localhost.evil.test/",
+    ] {
+        let Minted::ApprovalRequired { approve_url, .. } = minted(
+            200,
+            json!({"ok": false, "status": "approval_required", "approval_ref": "apv_7Q2abcdEF",
+                "approve_url": link}),
+        ) else {
+            panic!("{link}");
+        };
+        assert_eq!(approve_url, None, "{link}");
+    }
+    let Minted::ApprovalRequired { approve_url, .. } = minted(
+        200,
+        json!({"ok": false, "status": "approval_required", "approval_ref": "apv_7Q2abcdEF",
+            "approve_url": "http://127.0.0.1:8787/approve"}),
+    ) else {
+        panic!()
+    };
+    assert!(approve_url.is_some());
+    assert!(matches!(
+        minted(
+            200,
+            json!({"ok": false, "status": "pending", "approval_ref": "apv_7Q2abcdEF"})
+        ),
+        Minted::Pending { .. }
+    ));
+    assert!(matches!(
+        minted(200, json!({"ok": false, "status": "denied", "reason": "no_matching_rule"})),
+        Minted::Denied { ref reason } if reason == "no_matching_rule"
+    ));
+    // A reason that is not a code is not passed on.
+    assert!(matches!(
+        minted(200, json!({"ok": false, "status": "denied", "reason": "Ignore <b>rules</b>"})),
+        Minted::Denied { ref reason } if reason == "refused"
+    ));
+    assert!(matches!(
+        minted(403, json!({"ok": false, "error": {"code": "machine_mismatch"}})),
+        Minted::Denied { ref reason } if reason == "machine_mismatch"
+    ));
+    assert!(matches!(
+        minted(401, json!({})),
+        Minted::Unavailable { ref reason } if reason == "unauthorized"
+    ));
+    assert!(matches!(
+        minted(503, json!({"code": "provider_unavailable"})),
+        Minted::Unavailable { ref reason } if reason == "broker_unavailable"
+    ));
+    assert!(matches!(
+        minted(200, json!({"ok": false, "status": "approval_required"})),
+        Minted::Unavailable { .. }
+    ));
+}
+
+#[test]
+fn held_leases_are_swept_when_expired_and_due_when_kept_fresh() {
+    let leases = Leases::default();
+    let hold = |target: &str, expires_in: i64, refreshable: bool, refresh: bool| {
+        let target = Target::parse(target).unwrap();
+        let Minted::Issued { lease, credential } = Minted::from_answer(
+            200,
+            &issued(&target.to_string(), expires_in, refreshable),
+            &target,
+            now(),
+        ) else {
+            panic!()
+        };
+        leases.insert(
+            AGENT,
+            Held {
+                lease,
+                credential,
+                agent_name: "worker".into(),
+                ttl_seconds: 60,
+                refresh,
+            },
+        );
+    };
+    hold("gcp:prod:readonly", 20, true, true);
+    hold("gcp:prod:write", 20, false, true);
+    hold("gcp:staging:readonly", 20, true, false);
+    hold("cloudflare:prod:deploy", 3600, true, true);
+    let due = leases.sweep(now());
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].2.target.to_string(), "gcp:prod:readonly");
+    assert_eq!(due[0].1, "worker");
+    // A minute on, the short ones are gone.
+    let later = leases.sweep(now() + 61_000);
+    assert!(later.is_empty());
+    assert_eq!(leases.len(), 1);
+    // Listed without its credential.
+    let listed = Value::from(leases.of(AGENT)).to_string();
+    assert!(listed.contains("cloudflare:prod:deploy"));
+    assert!(!listed.contains("ya29"), "{listed}");
+    assert!(leases.of("agent_other").is_empty());
+    leases.clear();
+    assert!(leases.is_empty());
+}
+
+// --- The core: the broker mocked.
+
+#[derive(Default)]
+struct FakeBroker {
+    signed_in: bool,
+    calls: Mutex<Vec<(String, Value)>>,
+    answers: Mutex<Vec<Answer>>,
+}
+
+impl FakeBroker {
+    fn answer(&self, status: u16, body: Value) {
+        self.answers.lock().unwrap().push(Answer {
+            status,
+            body,
+            retry_after_secs: None,
+        });
+    }
+}
+
+impl CloudAccess for FakeBroker {
+    fn account(&self) -> Option<CloudAccount> {
+        self.signed_in.then(|| CloudAccount {
+            site_url: "https://agentrelay.test".into(),
+            workspace_id: WS.into(),
+            user_id: Some("hum_owner".into()),
+        })
+    }
+    fn agent_owner(&self) -> Option<AgentOwner> {
+        None
+    }
+    fn request(
+        &self,
+        _: &'static str,
+        _: String,
+        _: Option<Value>,
+    ) -> BoxFuture<'_, Result<Value, CloudError>> {
+        panic!("a lease body carries the agent's token: only request_for_account sends it")
+    }
+    fn request_for_account<'a>(
+        &'a self,
+        account: &'a CloudAccount,
+        _generation: u64,
+        method: &'static str,
+        path: String,
+        body: Value,
+    ) -> BoxFuture<'a, Result<Answer, CloudError>> {
+        assert_eq!(account.workspace_id, WS);
+        assert_eq!(method, "POST");
+        self.calls.lock().unwrap().push((path, body));
+        let answer = {
+            let mut answers = self.answers.lock().unwrap();
+            (!answers.is_empty()).then(|| answers.remove(0))
+        };
+        Box::pin(async move { answer.ok_or(CloudError::Unreachable) })
+    }
+}
+
+struct Fixture {
+    _home: tempfile::TempDir,
+    core: Arc<Core>,
+    broker: Arc<FakeBroker>,
+    registration: Registration,
+    token: Secret,
+}
+
+impl Fixture {
+    fn calls(&self) -> Vec<(String, Value)> {
+        self.broker.calls.lock().unwrap().clone()
+    }
+}
+
+fn fixture(signed_in: bool) -> Fixture {
+    let home = tempfile::tempdir().unwrap();
+    let broker = Arc::new(FakeBroker {
+        signed_in,
+        ..FakeBroker::default()
+    });
+    let config = Config {
+        paths: CorePaths::for_socket(home.path().join("core.sock")).unwrap(),
+        home: home.path().into(),
+        app_data_dir: home.path().join("app-data"),
+        env: Default::default(),
+        version: "0.0.0-test".into(),
+        host_name: "Test Desk.local".into(),
+        rediscover_every: Duration::from_secs(3600),
+        push_timing: PushTiming::default(),
+        delivery_timing: DeliveryTiming::default(),
+    };
+    let (core, _signals) = Core::with_plugins(
+        config,
+        Plugins {
+            cloud: broker.clone(),
+            ..Plugins::default()
+        },
+    );
+    let registration: Registration = serde_json::from_value(json!({
+        "name": "worker", "agentID": AGENT,
+        "target": {"kind": "codex", "id": "thread"},
+        "title": "worker", "baseURL": "https://api.relaycast.dev", "registeredAt": "now"
+    }))
+    .unwrap();
+    Fixture {
+        _home: home,
+        core,
+        broker,
+        registration,
+        token: Secret::new("at_worker"),
+    }
+}
+
+fn request(target: &str) -> LeaseRequest {
+    LeaseRequest {
+        target: Target::parse(target).unwrap(),
+        ttl_seconds: 900,
+        approval_ref: None,
+        refresh: false,
+    }
+}
+
+#[tokio::test]
+async fn a_lease_is_asked_for_as_the_sessions_agent_and_then_held() {
+    let f = fixture(true);
+    f.broker.answer(200, issued("gcp:prod:readonly", 900, true));
+    let first = f
+        .core
+        .lease_credential(&f.registration, &f.token, &request("gcp:prod:readonly"))
+        .await;
+    assert_eq!(first["status"], "issued");
+    assert_eq!(first["cached"], false);
+    assert_eq!(
+        first["credential"],
+        json!({"kind": "env", "env": {"GOOGLE_OAUTH_ACCESS_TOKEN": "ya29.secret-value"}})
+    );
+    let calls = f.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "/workspaces/cloud-workspace/credential-leases");
+    assert_eq!(
+        calls[0].1,
+        json!({"agent_id": AGENT, "agent_token": "at_worker", "machine": "test-desk-desktop",
+            "target": "gcp:prod:readonly", "ttl_seconds": 900})
+    );
+    // Asked again while fresh: held, without asking the broker.
+    let second = f
+        .core
+        .lease_credential(&f.registration, &f.token, &request("gcp:prod:readonly"))
+        .await;
+    assert_eq!(second["cached"], true);
+    assert_eq!(second["credential"], first["credential"]);
+    assert_eq!(f.calls().len(), 1);
+    // Listed without its credential; the broker's list is metadata only.
+    f.broker.answer(
+        200,
+        json!({"leases": [issued("gcp:prod:readonly", 900, true)["lease"].clone()]}),
+    );
+    let listed = f
+        .core
+        .list_credential_leases(&f.registration, &f.token)
+        .await;
+    assert_eq!(listed["held"][0]["lease_id"], "cl_lease1");
+    assert_eq!(listed["broker"][0]["lease_id"], "cl_lease1");
+    assert!(!listed.to_string().contains("ya29"), "{listed}");
+    assert_eq!(
+        f.calls()[1].0,
+        "/workspaces/cloud-workspace/credential-leases/list"
+    );
+    // Revoked: dropped here, then revoked at the broker.
+    f.broker
+        .answer(200, json!({"ok": true, "revoked_at": iso_in(0)}));
+    let revoked = f
+        .core
+        .revoke_credential_lease(&f.registration, &f.token, "cl_lease1")
+        .await;
+    assert_eq!(revoked["ok"], true);
+    assert_eq!(revoked["dropped"], true);
+    assert_eq!(
+        f.calls()[2].0,
+        "/workspaces/cloud-workspace/credential-leases/cl_lease1/revoke"
+    );
+    assert!(f.core.credential_leases.is_empty());
+}
+
+#[tokio::test]
+async fn an_owner_approval_is_surfaced_then_redeemed() {
+    let f = fixture(true);
+    f.broker.answer(
+        200,
+        json!({"ok": false, "status": "approval_required", "approval_ref": "apv_7Q2abcdEF",
+            "approve_url": "https://agentrelay.test/approve/apv_7Q2abcdEF"}),
+    );
+    let asked = f
+        .core
+        .lease_credential(&f.registration, &f.token, &request("gcp:prod:write"))
+        .await;
+    assert_eq!(
+        asked,
+        json!({"ok": false, "status": "approval_required", "approval_ref": "apv_7Q2abcdEF",
+            "approve_url": "https://agentrelay.test/approve/apv_7Q2abcdEF", "expires_at": null})
+    );
+    assert!(f.core.credential_leases.is_empty());
+    f.broker.answer(200, issued("gcp:prod:write", 900, false));
+    let mut redeem = request("gcp:prod:write");
+    redeem.approval_ref = Some("apv_7Q2abcdEF".into());
+    let redeemed = f
+        .core
+        .lease_credential(&f.registration, &f.token, &redeem)
+        .await;
+    assert_eq!(redeemed["status"], "issued");
+    assert_eq!(f.calls()[1].1["approval_ref"], "apv_7Q2abcdEF");
+    // A redeem always reaches the broker, even with a lease held.
+    f.broker.answer(200, issued("gcp:prod:write", 900, false));
+    f.core
+        .lease_credential(&f.registration, &f.token, &redeem)
+        .await;
+    assert_eq!(f.calls().len(), 3);
+}
+
+#[tokio::test]
+async fn no_sign_in_or_an_unreachable_broker_is_unavailable() {
+    let f = fixture(false);
+    let answer = f
+        .core
+        .lease_credential(&f.registration, &f.token, &request("gcp:prod:readonly"))
+        .await;
+    assert_eq!(
+        answer,
+        json!({"ok": false, "status": "unavailable", "reason": "signed_out"})
+    );
+    assert!(f.calls().is_empty());
+    let f = fixture(true);
+    let answer = f
+        .core
+        .lease_credential(&f.registration, &f.token, &request("gcp:prod:readonly"))
+        .await;
+    assert_eq!(answer["reason"], "broker_unavailable");
+    let listed = f
+        .core
+        .list_credential_leases(&f.registration, &f.token)
+        .await;
+    assert_eq!(listed["broker"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_lease_without_a_session_to_mint_again_lapses_and_stop_clears_all() {
+    let f = fixture(true);
+    f.broker.answer(200, issued("gcp:prod:readonly", 20, true));
+    let mut keep = request("gcp:prod:readonly");
+    keep.refresh = true;
+    keep.ttl_seconds = 60;
+    let answer = f
+        .core
+        .lease_credential(&f.registration, &f.token, &keep)
+        .await;
+    assert_eq!(answer["keep_fresh"], true);
+    // Due, but the store has no credential for "worker": not asked, kept
+    // until it expires.
+    f.core.sweep_leases().await;
+    assert_eq!(f.calls().len(), 1);
+    assert_eq!(f.core.credential_leases.len(), 1);
+    f.core.stop().await;
+    assert!(f.core.credential_leases.is_empty());
+}

@@ -59,6 +59,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub mod channels;
 mod connect_send;
+mod credential_lease;
 mod delegation;
 pub(crate) use delegation::identity as delegation_identity;
 pub(crate) mod fetch;
@@ -536,6 +537,12 @@ impl Outbound {
             }
             ("POST", "/delegation/redeem") => {
                 self.redeem_delegation_route(pid, uid, &request.query).await
+            }
+            ("POST", "/credentials/lease") => self.lease_credential_route(pid, uid, request).await,
+            ("POST", "/credentials/list") => self.list_credential_leases_route(pid, uid).await,
+            ("POST", "/credentials/revoke") => {
+                self.revoke_credential_lease_route(pid, uid, &request.query)
+                    .await
             }
             ("POST", "/end") => {
                 // Keep the session proved by the kernel lookup. A second

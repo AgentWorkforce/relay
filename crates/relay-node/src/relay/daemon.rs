@@ -254,6 +254,9 @@ pub struct Core {
     pub(crate) delegation_keys: crate::relay::delegation::Keys,
     /// Which of a session's identities received each verified approval.
     pub(crate) delegation_recipients: crate::relay::delegation::Recipients,
+    /// Provider credentials leased to this computer's sessions, in memory
+    /// only (`relay::credential_lease`).
+    pub(crate) credential_leases: crate::relay::credential_lease::Leases,
     /// Leaders' and delegates' approval DM copies whose tries are over.
     #[cfg(test)]
     pub(crate) notice_copies_settled: std::sync::atomic::AtomicUsize,
@@ -383,6 +386,7 @@ impl Core {
             leaders: Default::default(),
             delegation_keys: Default::default(),
             delegation_recipients: Default::default(),
+            credential_leases: Default::default(),
             #[cfg(test)]
             notice_copies_settled: Default::default(),
             me: me.clone(),
@@ -640,6 +644,8 @@ impl Core {
 
     /// Stops every push channel and tells clients the daemon is going.
     pub async fn stop(&self) {
+        // Leased provider credentials never outlive the core.
+        self.credential_leases.clear();
         self.hub.shutting_down();
         self.push.lock().await.stop().await;
         self.stop_spawn_node().await;
