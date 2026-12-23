@@ -91,6 +91,8 @@ pub trait ProcessTable: Send + Sync {
         None
     }
     fn process(&self, pid: i32) -> Option<ProcessInfo>;
+    #[cfg(test)]
+    fn after_first_caller_read(&self) {}
     /// Whether the kernel positively reports that `pid` no longer exists.
     /// A failed or incomplete process lookup is not evidence of death.
     fn process_gone(&self, _pid: i32) -> bool {

@@ -65,12 +65,42 @@ whoami'` does. The arguments left are not proof, since any chat's shell can
   response's commands start before the next response begins. The caller is
   named only when one chat alone had anything to start at that moment and its
   command ends in the program now running. A `run_command` that has not
-  exited, a workflow and any tool step that has not ended count. The process
-  must also have a terminal, which hooks and MCP servers normally do not.
+  exited or that keeps its terminal (`RunPersistent`), a workflow and any tool
+  step that has not ended count. The process must also have a terminal, which
+  hooks and MCP servers normally do not.
+- Antigravity's own database narrows when a `run_command` can have started its
+  process (`caller::recorded`): not before its step first ran, and not after it
+  moved to the background. So a build or server that another chat started
+  earlier stops counting once it is in the background, which is
+  when the `WaitMsBeforeAsync` its chat chose has passed (usually 5 to 10
+  seconds), and 2 seconds more for clocks that differ. On macOS that is
+  a tenth of a second, as both times are exact, so of two chats that start a
+  command further apart than that, the first is named at once. The format is not
+  published: a record that is missing or reads differently narrows nothing.
+
+In the desktop app on macOS and Linux, while several chats may have started a
+process that replaced its shell, Agent Relay looks again for up to 3 seconds
+before it refuses: the other command may end or move to the background. Every
+look proves the caller anew: it must still be the same process, and a chat that
+may have started it still counts if it was closed meanwhile. Agent Relay does
+not look again on Windows or under the `agy` CLI, where a chat that is the
+only one held is named without this proof, and the caller's own chat may have
+been closed in the meantime.
+
+On Windows the PowerShell that ran the command stays its parent, but the
+command can rewrite what that shell shows. So the desktop app's caller is
+named by the shell's start time, as for a replaced shell: one chat alone had
+something to start then, and the shell is Windows' own PowerShell and shows
+exactly the command that chat recorded. A step counts as running from before
+Antigravity allows it, about 10 seconds in the runs measured and longer if a
+person has to approve it, and another chat's command blocks an answer from then
+until it exits or moves to the background. A `cmd` or PowerShell 7 (`pwsh`)
+shell or the `agy` CLI is named only while the runtime holds a single chat.
 
 Anything less certain is refused with `not_a_relay_session`: for a replaced shell,
-two chats with something to start at the same moment, a transcript that cannot be read
-or has no times, or a last command with shell expansions (`"$HOME"`, `~`,
+two chats with something to start at the same moment, such as another chat's
+command that has not finished or moved to the background yet, a transcript that
+cannot be read or has no times, or a last command with shell expansions (`"$HOME"`, `~`,
 globs). Following the call with another command (`...; rc=$?; echo $rc`) keeps
 the shell, and with it the exact script. MCP calls do not depend on any of
 this.
@@ -84,6 +114,17 @@ These need a claim signed by Antigravity's runtime to close:
   another chat's if that chat recorded exactly that script in a response that
   had begun, and whose next response had not, when the shell started. Refusing
   every such overlap would refuse chats that work side by side.
-- A hook or MCP server is in no transcript. One written to deceive can open a
+- A hook, MCP server or sidecar is in no transcript. One written to deceive can open a
   terminal for itself and `exec` with the arguments of a command another chat
   is starting at that moment.
+- On Windows no terminal tells a hook, MCP server or sidecar apart, and any
+  program of the same user can start another as a child of Antigravity's
+  runtime. A PowerShell started either way that shows a command another chat is
+  starting is taken for that chat, and can use Agent Relay as it. This is
+  possible from when that command is recorded as running until it exits or moves
+  to the background.
+- A chat's transcript and database are files its own commands can write. One
+  that removes or redates its commands there hides them from these rules.
+- On Linux a process can start another as its parent's child (`clone` with
+  `CLONE_PARENT`). A chat's command can so start a process at the moment another
+  chat's command starts, and `exec` with that command's arguments.

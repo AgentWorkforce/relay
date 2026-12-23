@@ -479,14 +479,39 @@ impl SessionDirectory for LocalSessions {
         Ok(self.caller_row(target))
     }
 
-    fn caller_among_held(&self, pid: i32, claimed: &Target) -> Option<DiscoveredSession> {
-        let caller = self.table.process(pid)?;
+    fn caller_process(&self, pid: i32) -> Option<ProcessInfo> {
+        self.table.process(pid)
+    }
+
+    fn caller_again(&self, contest: &Contest) -> Result<DiscoveredSession, CallerMiss> {
+        let (caller, child) = (contest.caller, Some(contest.child));
+        let found = self
+            .antigravity_caller(caller, contest.host, child, &contest.sessions)
+            .map(|target| self.caller_row(target));
+        // Still the same caller once its row is read.
+        match self.table.process(caller.pid) == Some(caller) {
+            true => found,
+            false => Err(CallerMiss::Unattributed),
+        }
+    }
+
+    fn caller_among_held(
+        &self,
+        original: ProcessInfo,
+        claimed: &Target,
+    ) -> Option<DiscoveredSession> {
+        let pid = original.pid;
+        if self.table.process(pid)? != original {
+            return None;
+        }
         // Everything under an OpenClaw Gateway is the Gateway's agent, never
         // a session a host below it holds.
         if self.openclaw_caller(pid).is_some()
             || !matches!(
                 self.caller(pid),
-                Err(CallerMiss::Unattributed | CallerMiss::CodexHistoryUnavailable)
+                Err(CallerMiss::Unattributed
+                    | CallerMiss::Contested(_)
+                    | CallerMiss::CodexHistoryUnavailable)
             )
         {
             return None;
@@ -496,7 +521,7 @@ impl SessionDirectory for LocalSessions {
         }
         let row = self.caller_row(claimed.clone());
         // Still the same caller once its row is read.
-        (self.table.process(pid) == Some(caller)).then_some(row)
+        (self.table.process(pid) == Some(original)).then_some(row)
     }
 
     fn aside_bridge_caller(&self, pid: i32, session_id: &str) -> Option<DiscoveredSession> {

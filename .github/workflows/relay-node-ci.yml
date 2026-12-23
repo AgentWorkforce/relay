@@ -293,13 +293,15 @@ jobs:
           relay::process::windows_signing::
       # Antigravity hook delivery on Windows: the install layout and the
       # `cmd /s /c` hook chain under the Windows process table's path forms
-      # (its Authenticode check runs with windows_signing above).
+      # (its Authenticode check runs with windows_signing above), and which
+      # chat a tool shell belongs to.
       - name: Test Windows Antigravity proof
         shell: bash
         run: >-
           cargo test --locked --lib --
           relay::antigravity::tests::windows_
           relay::antigravity::tests::install_layouts_
+          relay::antigravity::tests::recorded::
       # Aside on Windows: its paths, and a delivery through a real program with
       # the receipt journal on disk. The Authenticode and listener checks run
       # with windows_signing and relay::process::windows above.

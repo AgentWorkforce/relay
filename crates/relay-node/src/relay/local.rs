@@ -30,10 +30,11 @@ use crate::relay::opencode_existing;
 use crate::relay::outbound::{self, RelaySend, ServingPath};
 use crate::relay::process::{
     claude_start_matches, codex_locked_threads, codex_process_vouches_for_thread, resume_argument,
-    ProcessSnapshot, ProcessTable, SystemProcesses, MAX_ANCESTRY,
+    ProcessInfo, ProcessSnapshot, ProcessTable, SystemProcesses, MAX_ANCESTRY,
 };
 use crate::relay::sessions::{
-    CallerMiss, DiscoveredSession, SessionDirectory, SessionPartition, UnreadableSessionFile,
+    CallerMiss, Contest, DiscoveredSession, SessionDirectory, SessionPartition,
+    UnreadableSessionFile,
 };
 use crate::relay::store::{is_uuid, SessionKind, Target};
 use crate::relay::workspace;
@@ -622,6 +623,33 @@ impl LocalSessions {
         }
     }
 
+    /// The Antigravity chat that started `child`, which `caller` is or runs
+    /// under, in the runtime `host`. `contested` as in
+    /// `antigravity::caller::name`.
+    fn antigravity_caller(
+        &self,
+        caller: ProcessInfo,
+        host: ProcessInfo,
+        child: Option<ProcessInfo>,
+        contested: &[String],
+    ) -> Result<Target, CallerMiss> {
+        use crate::relay::antigravity::caller::{name, Miss};
+        let (config, uid) = (&self.config.antigravity, self.config.uid);
+        name(config, &*self.table, uid, host, child, contested)
+            .map(|id| Target::new(SessionKind::Antigravity, id))
+            .map_err(|miss| match (miss, child) {
+                (Miss::Contested(sessions), Some(child)) => {
+                    CallerMiss::Contested(Box::new(Contest {
+                        caller,
+                        host,
+                        child,
+                        sessions,
+                    }))
+                }
+                _ => CallerMiss::Unattributed,
+            })
+    }
+
     /// The walk up the caller's ancestry that `caller_target` ends with when
     /// no session tag decides: the nearest agent process of this user's
     /// names the session, or the caller is `CallerMiss::Unattributed`.
@@ -634,6 +662,8 @@ impl LocalSessions {
         let table = &*self.table;
         let uid = self.config.uid;
         let mut current = pid;
+        // The caller itself, as the walk first saw it.
+        let mut caller = None;
         // The process the walk came up from: the session's own child once
         // the walk reaches a session.
         let mut below = None;
@@ -654,6 +684,11 @@ impl LocalSessions {
             // An intermediate of another user (a `sudo`, say) is walked
             // past; only a session of this user's can be the caller's.
             let process = table.process(current).ok_or_else(|| outside(under_codex))?;
+            let caller = *caller.get_or_insert(process);
+            #[cfg(test)]
+            if current == pid {
+                table.after_first_caller_read();
+            }
             let own = process.uid == uid;
             if let Some(found) = own
                 .then(|| self.claude_caller(claude, process, below.as_ref()))
@@ -712,16 +747,7 @@ impl LocalSessions {
             }
             if own && crate::relay::antigravity::proof::is_antigravity_process(table, current, uid)
             {
-                return crate::relay::antigravity::caller::identify(
-                    &self.config.antigravity,
-                    table,
-                    uid,
-                    pid,
-                    process,
-                    below,
-                )
-                .map(|id| Target::new(SessionKind::Antigravity, id))
-                .ok_or(CallerMiss::Unattributed);
+                return self.antigravity_caller(caller, process, below, &[]);
             }
             if let Some(caller) = lock_held::caller(&self.config, table, pid, current, process) {
                 return caller;
@@ -3736,26 +3762,36 @@ mod tests {
         assert_eq!(
             world
                 .sessions
-                .caller_among_held(410, &held(THREAD))
+                .caller_among_held(world.table.process(410).unwrap(), &held(THREAD))
                 .map(|row| row.target),
             Some(held(THREAD))
         );
         assert_eq!(
             world
                 .sessions
-                .caller_among_held(410, &held(second))
+                .caller_among_held(world.table.process(410).unwrap(), &held(second))
                 .map(|row| row.target),
             Some(held(second))
         );
+        let original = world.table.process(410).unwrap();
+        world.table.insert(410, process(400, 141));
+        assert!(world
+            .sessions
+            .caller_among_held(original, &held(THREAD))
+            .is_none());
+        world.table.insert(410, process(400, 140));
         // A chat this app-server does not hold, or a session of another kind.
         let elsewhere = "019a0000-0000-7000-8000-0000000000b3";
         assert!(world
             .sessions
-            .caller_among_held(410, &held(elsewhere))
+            .caller_among_held(world.table.process(410).unwrap(), &held(elsewhere))
             .is_none());
         assert!(world
             .sessions
-            .caller_among_held(410, &Target::new(SessionKind::ClaudeTerminal, CLAUDE))
+            .caller_among_held(
+                world.table.process(410).unwrap(),
+                &Target::new(SessionKind::ClaudeTerminal, CLAUDE)
+            )
             .is_none());
         // One chat: not a host of several sessions, so a token picks
         // nothing (its tools carry `CODEX_THREAD_ID`, which the lock proves).
@@ -3770,7 +3806,7 @@ mod tests {
         );
         assert!(world
             .sessions
-            .caller_among_held(410, &held(THREAD))
+            .caller_among_held(world.table.process(410).unwrap(), &held(THREAD))
             .is_none());
         // A CLI Codex is not a multi-session host.
         world.table.insert(
@@ -3784,7 +3820,7 @@ mod tests {
         );
         assert!(world
             .sessions
-            .caller_among_held(410, &held(second))
+            .caller_among_held(world.table.process(410).unwrap(), &held(second))
             .is_none());
     }
 
@@ -4291,7 +4327,7 @@ mod tests {
         assert_eq!(
             world
                 .sessions
-                .caller_among_held(410, &codex(THREAD))
+                .caller_among_held(world.table.process(410).unwrap(), &codex(THREAD))
                 .unwrap()
                 .target,
             codex(THREAD),
@@ -4299,7 +4335,10 @@ mod tests {
         );
         assert!(world
             .sessions
-            .caller_among_held(410, &codex("019a0000-0000-7000-8000-0000000000ff"))
+            .caller_among_held(
+                world.table.process(410).unwrap(),
+                &codex("019a0000-0000-7000-8000-0000000000ff")
+            )
             .is_none());
         // A sibling lock appearing during vouch's wait must produce the
         // same actionable refusal as one present at the first observation.
@@ -4463,7 +4502,10 @@ mod tests {
         for id in [thread, other] {
             assert!(world
                 .sessions
-                .caller_among_held(630, &Target::new(SessionKind::Codex, id))
+                .caller_among_held(
+                    world.table.process(630).unwrap(),
+                    &Target::new(SessionKind::Codex, id)
+                )
                 .is_none());
         }
     }
@@ -8004,14 +8046,17 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
         // holds, and nothing else.
         for id in [held, other] {
             assert_eq!(
-                two.caller_among_held(680, &Target::new(SessionKind::OpenCodeOpen, id))
-                    .map(|row| row.target),
+                two.caller_among_held(
+                    world.table.process(680).unwrap(),
+                    &Target::new(SessionKind::OpenCodeOpen, id)
+                )
+                .map(|row| row.target),
                 Some(Target::new(SessionKind::OpenCodeOpen, id))
             );
         }
         assert!(two
             .caller_among_held(
-                680,
+                world.table.process(680).unwrap(),
                 &Target::new(SessionKind::OpenCodeOpen, "ses_notheld00000000")
             )
             .is_none());

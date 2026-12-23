@@ -4,6 +4,8 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
+mod recorded;
+
 const SID_A: &str = "7f657d11-b145-477f-a76b-28408ec8cbb1";
 const SID_B: &str = "4f04c545-3849-430c-9e4c-1baea9db8405";
 
