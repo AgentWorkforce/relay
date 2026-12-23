@@ -640,12 +640,13 @@ impl Outbound {
         if uid != self.uid {
             return Err(OutboundError::not_this_user());
         }
+        let give_up = tokio::time::Instant::now() + caller::WAIT;
         let mut found = caller_session(&self.core, pid).await;
-        if found == Err(CallerMiss::Contested) {
+        if let Err(CallerMiss::Contested(caller)) = &found {
             if let Some(session) = self.token_caller(pid).await {
                 return Ok(session);
             }
-            found = caller::settled(&self.core.plugins.sessions, pid).await;
+            found = caller::settled(&self.core.plugins.sessions, pid, *caller, give_up).await;
         }
         match found {
             Ok(session) => Ok(session),
@@ -654,7 +655,7 @@ impl Outbound {
                 Some(session) => Ok(session),
                 None => Err(OutboundError::codex_history_unavailable()),
             },
-            Err(CallerMiss::Unattributed | CallerMiss::Contested) => {
+            Err(CallerMiss::Unattributed | CallerMiss::Contested(_)) => {
                 match self.token_caller(pid).await {
                     Some(session) => Ok(session),
                     None => Err(OutboundError::not_a_session()),

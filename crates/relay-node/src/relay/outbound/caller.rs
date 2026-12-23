@@ -1,13 +1,14 @@
 //! Naming the session a request comes from.
 use crate::relay::daemon::Core;
+use crate::relay::process::ProcessInfo;
 use crate::relay::sessions::{CallerMiss, DiscoveredSession, SessionDirectory};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// How long `settled` waits. Programs that ask who they are give up after 5
-/// seconds or more.
-const WAIT: Duration = Duration::from_secs(4);
+/// How long naming a contested caller may take, its first look included.
+/// Programs that ask who they are give up after 5 seconds or more.
+pub(super) const WAIT: Duration = Duration::from_secs(3);
 /// How often it looks again. Every look proves the caller anew.
 const RETRY: Duration = Duration::from_millis(200);
 
@@ -30,31 +31,49 @@ async fn look_up(
         .unwrap_or(Err(CallerMiss::NotASession))
 }
 
-/// The session of a caller that was `CallerMiss::Contested`, looked up again
-/// until it no longer is or `WAIT` has passed.
+/// The session of `caller`, the process `pid`, which was
+/// `CallerMiss::Contested`: looked up again until it no longer is, or until
+/// `give_up`. A process that has ended names nobody, though its number may by
+/// then be another's.
 pub(super) async fn settled(
     directory: &Arc<dyn SessionDirectory>,
     pid: i32,
+    caller: ProcessInfo,
+    give_up: Instant,
 ) -> Result<DiscoveredSession, CallerMiss> {
-    let give_up = Instant::now() + WAIT;
-    loop {
+    while Instant::now() + RETRY < give_up {
         tokio::time::sleep(RETRY).await;
         let found = look_up(directory, pid).await;
-        if found != Err(CallerMiss::Contested) || Instant::now() >= give_up {
+        let directory = directory.clone();
+        let same = tokio::task::spawn_blocking(move || directory.is_still(pid, &caller)).await;
+        if !same.unwrap_or(false) {
+            return Err(CallerMiss::Unattributed);
+        }
+        if !matches!(found, Err(CallerMiss::Contested(_))) {
             return found;
         }
     }
+    Err(CallerMiss::Contested(caller))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relay::store::{SessionKind, Target};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Says `Contested` a number of times, then `after`.
+    const CALLER: ProcessInfo = ProcessInfo {
+        pid: 7,
+        parent: 6,
+        uid: 501,
+        start: 100,
+    };
+
+    /// Says `Contested` a number of times, then names a session. The caller
+    /// runs until it has been asked for `ends` times.
     struct Settles {
         contested: usize,
-        after: CallerMiss,
+        ends: usize,
         asked: AtomicUsize,
     }
 
@@ -64,31 +83,50 @@ mod tests {
         }
 
         fn caller(&self, _: i32) -> Result<DiscoveredSession, CallerMiss> {
-            let asked = self.asked.fetch_add(1, Ordering::SeqCst);
-            Err(match asked < self.contested {
-                true => CallerMiss::Contested,
-                false => self.after.clone(),
-            })
+            match self.asked.fetch_add(1, Ordering::SeqCst) < self.contested {
+                true => Err(CallerMiss::Contested(CALLER)),
+                false => Ok(named()),
+            }
+        }
+
+        fn is_still(&self, _: i32, caller: &ProcessInfo) -> bool {
+            *caller == CALLER && self.asked.load(Ordering::SeqCst) < self.ends
+        }
+    }
+
+    fn named() -> DiscoveredSession {
+        DiscoveredSession {
+            target: Target::new(SessionKind::Antigravity, "chat"),
+            title: "chat".into(),
+            directory: None,
+            updated_at_ms: None,
+            live: true,
+            host: None,
+            holder: None,
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_contested_caller_is_looked_up_until_it_settles_or_time_is_up() {
-        for (contested, answer, asked) in [
-            (0, CallerMiss::Unattributed, 1),
-            (3, CallerMiss::Unattributed, 4),
-            (usize::MAX, CallerMiss::Contested, 20),
+    async fn a_contested_caller_is_looked_up_until_it_settles_ends_or_time_is_up() {
+        let contested = || Err(CallerMiss::Contested(CALLER));
+        for (times, ends, answer, asked) in [
+            (0, usize::MAX, Ok(named()), 1),
+            (3, usize::MAX, Ok(named()), 4),
+            // Its number was given to another process, which is in a chat.
+            (3, 4, Err(CallerMiss::Unattributed), 4),
+            (9, 2, Err(CallerMiss::Unattributed), 2),
+            (usize::MAX, usize::MAX, contested(), 14),
         ] {
             let settles = Arc::new(Settles {
-                contested,
-                after: CallerMiss::Unattributed,
+                contested: times,
+                ends,
                 asked: AtomicUsize::new(0),
             });
             let directory: Arc<dyn SessionDirectory> = settles.clone();
             let began = Instant::now();
-            assert_eq!(settled(&directory, 1).await, Err(answer));
+            assert_eq!(settled(&directory, 7, CALLER, began + WAIT).await, answer);
             assert_eq!(settles.asked.load(Ordering::SeqCst), asked);
-            assert!(began.elapsed() <= WAIT + RETRY);
+            assert!(began.elapsed() < WAIT);
         }
     }
 }

@@ -7,6 +7,7 @@
 
 use crate::relay::contract::agents::SessionHolder;
 use crate::relay::managed_sessions::{ManagedAuthority, ManagedLaunch};
+use crate::relay::process::ProcessInfo;
 use crate::relay::store::{SessionKind, Target};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -86,9 +87,9 @@ pub enum CallerMiss {
     /// the person must treat it as a session, not as the person.
     Unattributed,
     /// `Unattributed`, but only because several of the agent's sessions were
-    /// starting a command when the caller started. The same lookup can name
-    /// the session a moment later, while the caller still runs.
-    Contested,
+    /// starting a command when the caller, this process, started. The same
+    /// lookup can name the session a moment later, while it still runs.
+    Contested(ProcessInfo),
     /// A trusted shared Codex host holds a chat without a rollout or a
     /// durable record. It is still an agent caller, never the person; no
     /// chat can be named without proof that the missing runtime stopped.
@@ -390,6 +391,12 @@ pub trait SessionDirectory: Send + Sync + 'static {
     /// process says about itself. May block.
     fn caller(&self, _pid: i32) -> Result<DiscoveredSession, CallerMiss> {
         Err(CallerMiss::NotASession)
+    }
+
+    /// Whether `pid` is still the process `caller`, rather than one that was
+    /// given its number since. May block.
+    fn is_still(&self, _pid: i32, _caller: &ProcessInfo) -> bool {
+        false
     }
 
     /// The session `claimed`, when `caller(pid)` names none only because

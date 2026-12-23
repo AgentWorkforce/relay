@@ -706,9 +706,9 @@ impl LocalSessions {
                 use crate::relay::antigravity::caller::{self, Miss};
                 return caller::name(&self.config.antigravity, table, uid, process, below)
                     .map(|id| Target::new(SessionKind::Antigravity, id))
-                    .map_err(|miss| match miss {
-                        Miss::Contested => CallerMiss::Contested,
-                        Miss::Unproven => CallerMiss::Unattributed,
+                    .map_err(|miss| match (miss, table.process(pid)) {
+                        (Miss::Contested, Some(caller)) => CallerMiss::Contested(caller),
+                        _ => CallerMiss::Unattributed,
                     });
             }
             if let Some(caller) = lock_held::caller(&self.config, table, pid, current, process) {

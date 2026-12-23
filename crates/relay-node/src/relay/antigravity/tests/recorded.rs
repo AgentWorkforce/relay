@@ -204,6 +204,11 @@ fn a_contested_command_is_named_once_the_other_ends() {
         &[prompt(94), response(1, 95, &[COMMAND]), ended],
     );
     assert_eq!(name().as_deref(), Ok(SID_A));
+    // Waiting gives no chat a command that it did not record.
+    let other = [prompt(94), response(1, 95, &["sleep 600"])];
+    write_rows(&config, SID_A, &other);
+    write_rows(&config, SID_B, &other);
+    assert_eq!(name(), Err(caller::Miss::Unproven));
     // One that cannot be read is not something to wait for.
     std::fs::write(transcript_path(&config, SID_B), b"{\n").unwrap();
     assert_eq!(name(), Err(caller::Miss::Unproven));
@@ -512,20 +517,38 @@ fn named_by_windows_program(
     program: &str,
     line: &str,
 ) -> Option<String> {
+    said_of_windows_program(config, table, program, line).ok()
+}
+
+fn said_of_windows_program(
+    config: &AntigravityConfig,
+    table: &FakeProcesses,
+    program: &str,
+    line: &str,
+) -> Result<String, caller::Miss> {
     let mut shell = table.process_record(102).unwrap();
     shell.executable = Some(program.into());
     shell.arguments = proof::windows_argv(line);
     table.insert(102, shell);
     let host = table.process(table.process(102).unwrap().parent).unwrap();
-    caller::identify_on(
-        proof::Platform::Windows,
-        config,
-        table,
-        501,
-        102,
-        host,
-        table.process(102),
-    )
+    let child = table.process(102);
+    caller::name_on(proof::Platform::Windows, config, table, 501, host, child)
+}
+
+/// On Windows the only chat held is named without its start being checked, so
+/// a caller refused beside another chat must not be looked up again: its own
+/// chat may be closed by then.
+#[test]
+fn a_contested_command_is_not_looked_up_again_on_windows() {
+    let home = tempfile::tempdir().unwrap();
+    let rows = [prompt(94), response(1, 95, &[PROBE])];
+    let (config, table) = beside(home.path(), &rows);
+    write_rows(&config, SID_A, &rows);
+    let program = r"C:\windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+    assert_eq!(
+        said_of_windows_program(&config, &table, program, &powershell()),
+        Err(caller::Miss::Unproven)
+    );
 }
 
 #[test]

@@ -57,7 +57,7 @@ async fn caller(core: &Core, context: &CallContext) -> Caller {
         Err(
             CallerMiss::Unreadable(_)
             | CallerMiss::Unattributed
-            | CallerMiss::Contested
+            | CallerMiss::Contested(_)
             | CallerMiss::CodexHistoryUnavailable,
         ) => Caller::Session,
         Err(CallerMiss::NotASession) => Caller::Person,

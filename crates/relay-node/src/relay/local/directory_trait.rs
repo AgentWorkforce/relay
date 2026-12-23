@@ -1,5 +1,6 @@
 //! Session discovery and kernel-authenticated caller operations.
 use super::*;
+use crate::relay::process::ProcessInfo;
 mod mobile_claude_roots;
 mod session_activity;
 
@@ -455,6 +456,10 @@ impl SessionDirectory for LocalSessions {
         Ok(self.caller_row(target))
     }
 
+    fn is_still(&self, pid: i32, caller: &ProcessInfo) -> bool {
+        self.table.process(pid).as_ref() == Some(caller)
+    }
+
     fn caller_among_held(&self, pid: i32, claimed: &Target) -> Option<DiscoveredSession> {
         let caller = self.table.process(pid)?;
         // Everything under an OpenClaw Gateway is the Gateway's agent, never
@@ -463,7 +468,7 @@ impl SessionDirectory for LocalSessions {
             || !matches!(
                 self.caller(pid),
                 Err(CallerMiss::Unattributed
-                    | CallerMiss::Contested
+                    | CallerMiss::Contested(_)
                     | CallerMiss::CodexHistoryUnavailable)
             )
         {

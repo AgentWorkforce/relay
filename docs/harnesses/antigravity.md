@@ -75,12 +75,16 @@ whoami'` does. The arguments left are not proof, since any chat's shell can
   when the `WaitMsBeforeAsync` its chat chose has passed (usually 5 to 10
   seconds), and 2 seconds more for clocks that differ. On macOS that is
   a tenth of a second, as both times are exact, so of two chats that start a
-  command moments apart the first is named at once. The format is not
+  command further apart than that, the first is named at once. The format is not
   published: a record that is missing or reads differently narrows nothing.
 
-While several chats may still have started the process, Agent Relay looks again
-for up to 4 seconds before it refuses: the other command may end or move to the
-background. Every look applies the same rules.
+In the desktop app on macOS and Linux, while several chats may have started a
+process that replaced its shell, Agent Relay looks again for up to 3 seconds
+before it refuses: the other command may end or move to the background. Every
+look proves the caller anew, and it must still be the same process. Agent Relay
+does not look again on Windows or under the `agy` CLI, where a chat that is the
+only one held is named without this proof, and the caller's own chat may have
+been closed in the meantime.
 
 On Windows the PowerShell that ran the command stays its parent, but the
 command can rewrite what that shell shows. So the desktop app's caller is

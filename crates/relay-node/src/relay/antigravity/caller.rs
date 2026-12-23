@@ -52,9 +52,14 @@ const RECORD_SLACK_MS: i64 = 100;
 /// Why no chat is named.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Miss {
-    /// Several chats had something to start when the process started. That can
-    /// end while the process still runs: a command finishes, moves to the
-    /// background, or gets the record that shows it started later.
+    /// Several chats had something to start when the process started, one of
+    /// them its command. That can end while the process still runs: another
+    /// chat's command finishes, moves to the background, or gets the record
+    /// that shows it started later.
+    ///
+    /// Only the desktop app on macOS and Linux says this. Elsewhere a chat is
+    /// named without this proof while it is the only one held, so looking again
+    /// after the caller's own chat was closed could name the other.
     Contested,
     /// Nothing that waiting would change.
     Unproven,
@@ -134,6 +139,10 @@ pub(super) fn name_on(
         let started = started.ok_or(Miss::Unproven)?;
         only_chat_to_start(config, kind, open, &held, started, slack, is_its)
             .and_then(|sid| held.contains(&sid).then_some(sid).ok_or(Miss::Unproven))
+            .map_err(|miss| match (platform, kind) {
+                (proof::Platform::Windows, _) | (_, Host::Cli) => Miss::Unproven,
+                _ => miss,
+            })
     };
     let chosen = if platform == proof::Platform::Windows {
         let shell = table.executable(child.pid).ok_or(Miss::Unproven)?;
@@ -204,8 +213,9 @@ fn chat_of_shell(
 
 /// The one chat that can have started a process at `started`, if `is_its`
 /// holds for one of the commands it had to start. `Miss::Contested` when
-/// several chats may have, `Miss::Unproven` when a chat whose transcript cannot
-/// be read may have. `held` are the chats whose database the runtime has open.
+/// several chats may have and it holds for one of them, `Miss::Unproven` when it
+/// holds for none or a chat whose transcript cannot be read may have. `held`
+/// are the chats whose database the runtime has open.
 fn only_chat_to_start(
     config: &AntigravityConfig,
     host: Host,
@@ -216,8 +226,7 @@ fn only_chat_to_start(
     is_its: &dyn Fn(&Command) -> bool,
 ) -> Result<String, Miss> {
     let mut scan_budget = MAX_CALLER_SCAN_BYTES;
-    let mut only: Option<(String, Launches)> = None;
-    let mut contested = false;
+    let mut possible = Vec::new();
     for sid in chats_since(config, host, &open, started).ok_or(Miss::Unproven)? {
         let mut found = launches(config, host, &sid, Some(started), true, &mut scan_budget)
             .ok_or(Miss::Unproven)?;
@@ -233,14 +242,17 @@ fn only_chat_to_start(
                 record_slack,
             );
         }
-        contested |= found.possible() && only.replace((sid, found)).is_some();
+        if found.possible() {
+            possible.push((sid, found.commands.iter().any(is_its)));
+        }
     }
-    if contested {
-        return Err(Miss::Contested);
+    if !possible.iter().any(|(_, its)| *its) {
+        return Err(Miss::Unproven);
     }
-    only.filter(|(_, found)| found.commands.iter().any(is_its))
-        .map(|(sid, _)| sid)
-        .ok_or(Miss::Unproven)
+    match possible.pop() {
+        Some((sid, _)) if possible.is_empty() => Ok(sid),
+        _ => Err(Miss::Contested),
+    }
 }
 
 /// Every chat that may have started a process at `started`: those `open` in
