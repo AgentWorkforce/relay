@@ -60,34 +60,41 @@ const OPEN_FILES_TIMEOUT: Duration = Duration::from_secs(5);
 /// A file-name query can still block in a filesystem driver after its caller
 /// times out. Keep its slot occupied until the worker actually exits.
 const MAX_OPEN_FILES_WALKS: usize = 8;
-static OPEN_FILES_WALKS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+static OPEN_FILES_WALKS: OpenFilesWalks = OpenFilesWalks {
+    active: Mutex::new(0),
+    available: Condvar::new(),
+};
 
-struct OpenFilesSlot;
+#[derive(Default)]
+struct OpenFilesWalks {
+    active: Mutex<usize>,
+    available: Condvar,
+}
 
-impl OpenFilesSlot {
-    fn acquire(deadline: Instant) -> Option<Self> {
-        let (count, available) = &OPEN_FILES_WALKS;
-        let mut active = count.lock().unwrap();
+struct OpenFilesSlot<'a>(&'a OpenFilesWalks);
+
+impl OpenFilesWalks {
+    fn acquire(&self, deadline: Instant) -> Option<OpenFilesSlot<'_>> {
+        let mut active = self.active.lock().unwrap();
         while *active >= MAX_OPEN_FILES_WALKS {
             let remaining = deadline.checked_duration_since(Instant::now())?;
-            active = available.wait_timeout(active, remaining).unwrap().0;
+            active = self.available.wait_timeout(active, remaining).unwrap().0;
         }
         if Instant::now() >= deadline {
             // We may be the only waiter a finished walk woke. Pass that
             // wake to another waiter while the slot is still free.
-            available.notify_one();
+            self.available.notify_one();
             return None;
         }
         *active += 1;
-        Some(Self)
+        Some(OpenFilesSlot(self))
     }
 }
 
-impl Drop for OpenFilesSlot {
+impl Drop for OpenFilesSlot<'_> {
     fn drop(&mut self) {
-        let (count, available) = &OPEN_FILES_WALKS;
-        *count.lock().unwrap() -= 1;
-        available.notify_one();
+        *self.0.active.lock().unwrap() -= 1;
+        self.0.available.notify_one();
     }
 }
 
@@ -866,7 +873,7 @@ impl ProcessTable for SystemProcesses {
             return Vec::new();
         };
         let deadline = Instant::now() + OPEN_FILES_TIMEOUT;
-        let Some(slot) = OpenFilesSlot::acquire(deadline) else {
+        let Some(slot) = OPEN_FILES_WALKS.acquire(deadline) else {
             return Vec::new();
         };
         let (send, receive) = mpsc::channel();
@@ -1074,6 +1081,39 @@ mod tests {
 
     const FAKE_CODEX_LOCK: &str = "RELAY_TEST_FAKE_CODEX_LOCK";
     const FAKE_CODEX_THREAD: &str = "01A0E91E-DA81-7632-8367-789D27AF58BD";
+
+    #[test]
+    fn a_timed_out_handle_walk_holds_its_slot_until_it_exits() {
+        let walks = OpenFilesWalks::default();
+        let deadline = || Instant::now() + OPEN_FILES_TIMEOUT;
+        let _other_slots: Vec<_> = (1..MAX_OPEN_FILES_WALKS)
+            .map(|_| walks.acquire(deadline()).unwrap())
+            .collect();
+        std::thread::scope(|scope| {
+            let (entered, ready) = mpsc::channel();
+            let (release, finish) = mpsc::channel();
+            let (done, complete) = mpsc::channel();
+            let walks = &walks;
+            scope.spawn(move || {
+                let slot = walks.acquire(deadline()).unwrap();
+                entered.send(()).unwrap();
+                let _ = finish.recv();
+                drop(slot);
+                let _ = done.send(());
+            });
+            ready.recv_timeout(OPEN_FILES_TIMEOUT).unwrap();
+            assert_eq!(
+                complete.recv_timeout(Duration::ZERO),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            assert!(walks
+                .acquire(Instant::now() + Duration::from_millis(20))
+                .is_none());
+            release.send(()).unwrap();
+            complete.recv_timeout(OPEN_FILES_TIMEOUT).unwrap();
+            assert!(walks.acquire(deadline()).is_some());
+        });
+    }
 
     #[test]
     fn a_process_snapshot_includes_its_open_file_handle() {
