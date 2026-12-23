@@ -458,7 +458,7 @@ impl SessionDirectory for LocalSessions {
     fn caller_again(&self, contest: &Contest) -> Result<DiscoveredSession, CallerMiss> {
         let (caller, child) = (contest.caller, Some(contest.child));
         let found = self
-            .antigravity_caller(Some(caller), contest.host, child, &contest.sessions)
+            .antigravity_caller(caller, contest.host, child, &contest.sessions)
             .map(|target| self.caller_row(target));
         // Still the same caller once its row is read.
         match self.table.process(caller.pid) == Some(caller) {

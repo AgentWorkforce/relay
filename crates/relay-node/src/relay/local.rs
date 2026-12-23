@@ -625,7 +625,7 @@ impl LocalSessions {
     /// `antigravity::caller::name`.
     fn antigravity_caller(
         &self,
-        caller: Option<ProcessInfo>,
+        caller: ProcessInfo,
         host: ProcessInfo,
         child: Option<ProcessInfo>,
         contested: &[String],
@@ -634,8 +634,8 @@ impl LocalSessions {
         let (config, uid) = (&self.config.antigravity, self.config.uid);
         name(config, &*self.table, uid, host, child, contested)
             .map(|id| Target::new(SessionKind::Antigravity, id))
-            .map_err(|miss| match (miss, caller, child) {
-                (Miss::Contested(sessions), Some(caller), Some(child)) => {
+            .map_err(|miss| match (miss, child) {
+                (Miss::Contested(sessions), Some(child)) => {
                     CallerMiss::Contested(Box::new(Contest {
                         caller,
                         host,
@@ -659,6 +659,8 @@ impl LocalSessions {
         let table = &*self.table;
         let uid = self.config.uid;
         let mut current = pid;
+        // The caller itself, as the walk first saw it.
+        let mut caller = None;
         // The process the walk came up from: the session's own child once
         // the walk reaches a session.
         let mut below = None;
@@ -679,6 +681,7 @@ impl LocalSessions {
             // An intermediate of another user (a `sudo`, say) is walked
             // past; only a session of this user's can be the caller's.
             let process = table.process(current).ok_or_else(|| outside(under_codex))?;
+            let caller = *caller.get_or_insert(process);
             let own = process.uid == uid;
             if let Some(found) = own
                 .then(|| self.claude_caller(claude, process, below.as_ref()))
@@ -731,7 +734,7 @@ impl LocalSessions {
             }
             if own && crate::relay::antigravity::proof::is_antigravity_process(table, current, uid)
             {
-                return self.antigravity_caller(table.process(pid), process, below, &[]);
+                return self.antigravity_caller(caller, process, below, &[]);
             }
             if let Some(caller) = lock_held::caller(&self.config, table, pid, current, process) {
                 return caller;

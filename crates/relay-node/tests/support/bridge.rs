@@ -285,14 +285,8 @@ impl SessionDirectory for FakeSessions {
             .ok_or(CallerMiss::NotASession)
     }
 
-    /// Names nobody once `caller` finds another process contested.
     fn caller_again(&self, contest: &Contest) -> Result<DiscoveredSession, CallerMiss> {
-        match self.caller(contest.caller.pid) {
-            Err(CallerMiss::Contested(now)) if now.caller != contest.caller => {
-                Err(CallerMiss::Unattributed)
-            }
-            found => found,
-        }
+        self.caller(contest.caller.pid)
     }
 
     fn caller_among_held(&self, pid: i32, claimed: &Target) -> Option<DiscoveredSession> {
