@@ -145,7 +145,12 @@ fn a_record_that_is_not_understood_rules_nothing_out() {
         ("cut metadata", 2, cut(&metadata), task.clone()),
         ("cut task", 2, metadata.clone(), cut(&task)),
         ("no metadata", 2, Vec::new(), task.clone()),
-        ("a second of 100", 2, metadata.clone(), long_second),
+        (
+            "a full second of nanoseconds",
+            2,
+            metadata.clone(),
+            long_second,
+        ),
         ("too large a number", 2, metadata.clone(), too_large),
         (
             "two times",
@@ -333,4 +338,56 @@ fn only_a_plain_table_is_read() {
         let named = wait.recv_timeout(std::time::Duration::from_secs(20));
         assert_eq!(named.expect("it ends").as_deref(), name, "{steps}");
     }
+}
+
+/// Most real steps have no `task_details`. A blob over 1 MiB is not read.
+#[test]
+fn an_empty_or_too_large_column_is_told_apart() {
+    let home = tempfile::tempdir().unwrap();
+    let rows = [prompt(50), response(1, 60, &["sleep 600"])];
+    let (config, table) = beside(home.path(), &rows);
+    let limit = 1024 * 1024;
+    let pad = |record: &[u8], size: usize| {
+        // Field 90 as bytes, with a length that takes three bytes.
+        let fill = size - record.len() - 2 - 3;
+        let padded = [record.to_vec(), bytes(90, &vec![0; fill])].concat();
+        assert_eq!(padded.len(), size);
+        padded
+    };
+    let (late, _) = step("sleep 600", &[103], None);
+    let (early, task) = step("sleep 600", &[61], Some(66));
+    let set = |metadata: Option<Vec<u8>>, task: Option<Vec<u8>>| {
+        record(&config, SID_B, &[]);
+        let db = Connection::open(config.conversations().join(format!("{SID_B}.db"))).unwrap();
+        db.execute(
+            "INSERT INTO steps VALUES (2, ?1, ?2)",
+            rusqlite::params![metadata, task],
+        )
+        .unwrap();
+        named(&config, &table)
+    };
+    let a = Some(SID_A.to_owned());
+    assert_eq!(set(Some(late.clone()), None), a, "NULL task is no task");
+    assert_eq!(set(Some(early.clone()), None), None, "still in front");
+    assert_eq!(set(None, Some(task.clone())), None, "NULL metadata");
+    assert_eq!(set(Some(early.clone()), Some(pad(&task, limit))), a);
+    assert_eq!(set(Some(early.clone()), Some(pad(&task, limit + 1))), None);
+    assert_eq!(set(Some(pad(&early, limit)), Some(task.clone())), a);
+    assert_eq!(set(Some(pad(&early, limit + 1)), Some(task.clone())), None);
+}
+
+/// The longest valid numbers still read: a negative one ends in a tenth byte
+/// of 1, and the largest nanoseconds are kept.
+#[test]
+fn the_longest_valid_numbers_are_read() {
+    let home = tempfile::tempdir().unwrap();
+    let rows = [prompt(50), response(1, 60, &["sleep 600"])];
+    let (config, table) = beside(home.path(), &rows);
+    let (metadata, _) = step("sleep 600", &[61], None);
+    let at = chrono::DateTime::parse_from_rfc3339(&super::at(66)).unwrap();
+    let last = [number(1, at.timestamp() as u64), number(2, 999_999_999)].concat();
+    assert_eq!(number(70, u64::MAX).len(), 12);
+    let task = [number(70, u64::MAX), bytes(8, &last)].concat();
+    record(&config, SID_B, &[(2, (metadata, task))]);
+    assert_eq!(named(&config, &table).as_deref(), Some(SID_A));
 }
