@@ -4812,32 +4812,53 @@ fn a_long_session_line_keeps_every_question_s_typed_words() {
     let (a, b, c) = (label('a'), label('b'), label('c'));
     let first = ask("First", &[a.clone(), b.clone()]);
     let second = ask("Second", &[c.clone(), "d".into()]);
+    let mixed = |labels: &[(usize, &String)], words: &str| Answer {
+        values: labels
+            .iter()
+            .map(|(_, label)| (*label).clone())
+            .chain([words.to_string()])
+            .collect(),
+        shown: labels
+            .iter()
+            .map(|(number, label)| format!("{number}. {label}"))
+            .chain([words.to_string()])
+            .collect::<Vec<_>>()
+            .join(", "),
+        brief: Some(
+            labels
+                .iter()
+                .map(|(number, _)| number.to_string())
+                .chain([words.to_string()])
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+    };
     let long = format!("{} keep the logs", "y".repeat(3_980));
     let answers = [
-        Answer {
-            values: vec![a.clone(), b.clone(), long.clone()],
-            shown: format!("1. {a}, 2. {b}, {long}"),
-        },
-        Answer {
-            values: vec![c.clone(), "only after a backup".into()],
-            shown: format!("1. {c}, only after a backup"),
-        },
+        mixed(&[(1, &a), (2, &b)], &long),
+        mixed(&[(1, &c)], "only after a backup"),
     ];
-    let line = text::answer_line("q0123abcd", &[first, second], &answers);
-    assert!(line.chars().count() <= text::MAX_ANSWER + 40);
+    let questions = [first.clone(), second.clone()];
+    let line = text::answer_line("q0123abcd", &questions, &answers);
     assert!(line.contains(&format!("First: 1, 2, {long}")));
-    assert!(
-        line.ends_with("Second: 1, only after a backup"),
-        "{}",
-        &line[line.len() - 60..]
-    );
+    assert!(line.ends_with("Second: 1, only after a backup"));
     // A line that fits keeps its labels.
-    let short = [Answer {
-        values: vec!["d".into(), "now".into()],
-        shown: "2. d, now".into(),
-    }];
+    let short = [mixed(&[(2, &"d".to_string())], "now")];
     assert_eq!(
-        text::answer_line("q0123abcd", &[ask("Second", &[c, "d".into()])], &short),
+        text::answer_line("q0123abcd", std::slice::from_ref(&second), &short),
         "[Answer to question q0123abcd] 2. d, now"
+    );
+    // Where even the short form does not fit, the line says it is cut.
+    let longer = format!("{} only after a backup", "z".repeat(80));
+    let answers = [mixed(&[(1, &a)], &long), mixed(&[(1, &c)], &longer)];
+    let line = text::answer_line("q0123abcd", &questions, &answers);
+    let body = line
+        .strip_prefix("[Answer to question q0123abcd] ")
+        .unwrap();
+    assert_eq!(body.chars().count(), text::MAX_ANSWER);
+    assert!(
+        line.ends_with(text::CUT_NOTE),
+        "{}",
+        &line[line.len() - 120..]
     );
 }

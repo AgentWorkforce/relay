@@ -703,6 +703,10 @@ fn parse_answer_with(text: &str, tidy: fn(&str) -> String) -> Option<(String, St
 pub struct Answer {
     pub values: Vec<String>,
     pub shown: String,
+    /// `shown` with its chosen options by number alone, where it has
+    /// words beside them: what `answer_line` gives the session where the
+    /// full line would not fit.
+    pub brief: Option<String>,
 }
 
 /// The answers `rest` gives `questions`, one per question (`;` between
@@ -760,6 +764,7 @@ fn resolve_one(
         Answer {
             values: vec![words.clone()],
             shown: words,
+            brief: None,
         }
     };
     let Some(numbers) = numbers else {
@@ -798,35 +803,52 @@ fn resolve_one(
         .map(|(number, label)| format!("{number}. {label}"))
         .collect::<Vec<_>>()
         .join(", ");
-    Ok(Answer { values, shown })
+    Ok(Answer {
+        values,
+        shown,
+        brief: None,
+    })
 }
 
+/// What `answer_line` adds where even its shortest form does not fit, so
+/// the session never takes a cut answer for the whole of it.
+pub const CUT_NOTE: &str = " … [cut: the owner's answer is longer than a session line holds; ask them for the rest before acting on it]";
+
 /// The line the session is given for `answers`. Where it would pass
-/// `MAX_ANSWER` (and so be cut, losing words typed after the choices,
-/// where a condition often comes last), the chosen options go by number
-/// alone.
+/// `MAX_ANSWER`, each answer goes in its `brief` form (its chosen options
+/// by number alone, so words typed after them, where a condition often
+/// comes last, are kept); where even that does not fit, the line is cut
+/// and says so (`CUT_NOTE`).
 pub fn answer_line(reference: &str, questions: &[Question], answers: &[Answer]) -> String {
-    let full = answers_shown(questions, answers, |_, answer| answer.shown.clone());
-    let shown = if full.chars().count() <= MAX_ANSWER {
-        full
-    } else {
-        answers_shown(questions, answers, |question, answer| {
-            numbered(question, answer).unwrap_or_else(|| answer.shown.clone())
-        })
-    };
-    format!("[Answer to question {reference}] {}", clean(&shown))
+    let tidy = |shown: String| crate::relay::delivery::policy::one_line(&without_escapes(&shown));
+    let mut body = tidy(answers_shown(questions, answers, |answer| {
+        answer.shown.clone()
+    }));
+    if body.chars().count() > MAX_ANSWER {
+        body = tidy(answers_shown(questions, answers, |answer| {
+            answer.brief.clone().unwrap_or_else(|| answer.shown.clone())
+        }));
+    }
+    if body.chars().count() > MAX_ANSWER {
+        let keep = MAX_ANSWER - CUT_NOTE.chars().count();
+        body = body
+            .chars()
+            .take(keep)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+            + CUT_NOTE;
+    }
+    format!("[Answer to question {reference}] {body}")
 }
 
 fn answers_shown(
     questions: &[Question],
     answers: &[Answer],
-    show: impl Fn(&Question, &Answer) -> String,
+    show: impl Fn(&Answer) -> String,
 ) -> String {
     if let [answer] = answers {
-        return match questions.first() {
-            Some(question) => show(question, answer),
-            None => answer.shown.clone(),
-        };
+        return show(answer);
     }
     questions
         .iter()
@@ -837,39 +859,10 @@ fn answers_shown(
             } else {
                 &question.header
             };
-            format!("{name}: {}", show(question, answer))
+            format!("{name}: {}", show(answer))
         })
         .collect::<Vec<_>>()
         .join("; ")
-}
-
-/// `answer` with its chosen options (its leading values that are
-/// `question`'s labels) by number alone and any words after them as they
-/// are; `None` where it chose no option.
-fn numbered(question: &Question, answer: &Answer) -> Option<String> {
-    let mut numbers = Vec::new();
-    let mut rest = answer.values.as_slice();
-    while let Some((value, tail)) = rest.split_first() {
-        let Some(index) = question
-            .options
-            .iter()
-            .position(|option| option.label == *value)
-        else {
-            break;
-        };
-        numbers.push((index + 1).to_string());
-        rest = tail;
-    }
-    if numbers.is_empty() {
-        return None;
-    }
-    Some(
-        numbers
-            .into_iter()
-            .chain(rest.iter().cloned())
-            .collect::<Vec<_>>()
-            .join(", "),
-    )
 }
 
 /// The line a session that is still running is given when its question
