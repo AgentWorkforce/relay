@@ -185,6 +185,11 @@ pub(super) fn name_on(
         let script = powershell_command(&arguments).ok_or(Miss::Unproven)?;
         only_chat(&|command| command.recorded == script)?
     } else if let Some(script) = shell_command(table, child.pid) {
+        // A contested look found no shell here, so the process has become one
+        // since, and any chat's command can do that with any script.
+        if !contested.is_empty() {
+            return Err(Miss::Unproven);
+        }
         chat_of_shell(config, kind, &held, &script, started).ok_or(Miss::Unproven)?
     } else {
         // `run_command` gives its shell a terminal. Hooks and MCP servers,

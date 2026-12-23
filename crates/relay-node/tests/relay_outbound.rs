@@ -4440,40 +4440,16 @@ async fn whoami_names_the_caller_registered_or_not() {
     h.stop().await;
 }
 
-/// A caller that several sessions may have started waits to be named, and is
-/// refused when that stays so.
+/// A caller that several sessions may have started is looked up again, and
+/// named only by a later look.
 #[tokio::test]
 async fn a_contested_caller_is_named_once_only_one_session_can_have_started_it() {
-    use agent_relay_node::relay::process::ProcessInfo;
-    use agent_relay_node::relay::sessions::{CallerMiss, Contest};
     let h = Harness::start().await;
-    let contested = || {
-        let caller = ProcessInfo {
-            pid: IN_CODEX,
-            parent: 1,
-            uid: 501,
-            start: 1,
-        };
-        CallerMiss::Contested(Box::new(Contest {
-            caller,
-            host: caller,
-            child: caller,
-            sessions: vec![CODEX.into(), CLAUDE.into()],
-        }))
-    };
-    let misses = &h.sessions.15;
     let whoami = || h.call(IN_CODEX, "GET", "/whoami", Value::Null);
-
-    misses.lock().unwrap().insert(IN_CODEX, contested());
-    let settles = async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        misses.lock().unwrap().remove(&IN_CODEX);
-    };
-    let (named, ()) = tokio::join!(whoami(), settles);
-    assert_eq!(named.unwrap()["session_id"], CODEX);
-
-    // One that stays contested is refused in the end.
-    misses.lock().unwrap().insert(IN_CODEX, contested());
+    h.sessions.contest(IN_CODEX, 3);
+    assert_eq!(whoami().await.unwrap()["session_id"], CODEX);
+    // More than can be ruled out in the time there is.
+    h.sessions.contest(IN_CODEX, 1_000);
     assert_eq!(code(whoami().await), (403, "not_a_relay_session".into()));
     h.stop().await;
 }
@@ -7762,6 +7738,12 @@ async fn a_send_token_names_only_a_session_its_callers_host_holds() {
             "codex_history_unavailable"
         );
     }
+    assert_eq!(
+        send(under_x, Some(first.clone())).await.unwrap()["from"],
+        "codex-api"
+    );
+    // A contested caller's token names it before any wait would.
+    h.sessions.contest(under_x, 1_000);
     assert_eq!(
         send(under_x, Some(first.clone())).await.unwrap()["from"],
         "codex-api"

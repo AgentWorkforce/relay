@@ -641,26 +641,25 @@ impl Outbound {
             return Err(OutboundError::not_this_user());
         }
         let give_up = tokio::time::Instant::now() + caller::WAIT;
-        let mut found = caller_session(&self.core, pid).await;
-        if let Err(CallerMiss::Contested(contest)) = &found {
-            if let Some(session) = self.token_caller(pid).await {
-                return Ok(session);
-            }
-            found = caller::settled(&self.core.plugins.sessions, contest, give_up).await;
-        }
-        match found {
+        match caller_session(&self.core, pid).await {
             Ok(session) => Ok(session),
             Err(CallerMiss::Unreadable(file)) => Err(OutboundError::session_file_unreadable(&file)),
             Err(CallerMiss::CodexHistoryUnavailable) => match self.token_caller(pid).await {
                 Some(session) => Ok(session),
                 None => Err(OutboundError::codex_history_unavailable()),
             },
-            Err(CallerMiss::Unattributed | CallerMiss::Contested(_)) => {
-                match self.token_caller(pid).await {
-                    Some(session) => Ok(session),
-                    None => Err(OutboundError::not_a_session()),
-                }
-            }
+            Err(CallerMiss::Unattributed) => match self.token_caller(pid).await {
+                Some(session) => Ok(session),
+                None => Err(OutboundError::not_a_session()),
+            },
+            // The token is not tried again after the wait: it is checked
+            // against `pid`, which may be another process's by then.
+            Err(CallerMiss::Contested(contest)) => match self.token_caller(pid).await {
+                Some(session) => Ok(session),
+                None => caller::settled(&self.core.plugins.sessions, *contest, give_up)
+                    .await
+                    .map_err(|_| OutboundError::not_a_session()),
+            },
             Err(CallerMiss::NotASession) => Err(OutboundError::not_a_session()),
         }
     }

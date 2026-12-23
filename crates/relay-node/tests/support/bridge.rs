@@ -9,6 +9,7 @@ use agent_relay_node::relay::cloud_http::Answer;
 use agent_relay_node::relay::cloud_session::{CloudAccess, CloudAccount, CloudError};
 use agent_relay_node::relay::inject::{InjectOutcome, Injector};
 use agent_relay_node::relay::managed_sessions::ManagedAuthority;
+use agent_relay_node::relay::process::ProcessInfo;
 use agent_relay_node::relay::sessions::{
     CallerMiss, Contest, DiscoveredSession, SessionDirectory, UnreadableSessionFile,
 };
@@ -181,6 +182,25 @@ impl FakeSessions {
         self.13.lock().unwrap().insert(pid, held);
     }
 
+    /// Makes the caller `pid` contested between `sessions` sessions at the
+    /// first look.
+    pub fn contest(&self, pid: i32, sessions: usize) {
+        let caller = ProcessInfo {
+            pid,
+            parent: 1,
+            uid: 501,
+            start: 1,
+        };
+        let contest = Contest {
+            caller,
+            host: caller,
+            child: caller,
+            sessions: vec!["session".into(); sessions],
+        };
+        let miss = CallerMiss::Contested(Box::new(contest));
+        self.15.lock().unwrap().insert(pid, miss);
+    }
+
     /// Makes the provider record `target` as archived.
     pub fn archive(&self, target: Target) {
         self.6.lock().unwrap().insert(target);
@@ -285,8 +305,18 @@ impl SessionDirectory for FakeSessions {
             .ok_or(CallerMiss::NotASession)
     }
 
+    /// Each look rules out one of the sessions; `call_from` names the last.
     fn caller_again(&self, contest: &Contest) -> Result<DiscoveredSession, CallerMiss> {
-        self.caller(contest.caller.pid)
+        let mut contest = contest.clone();
+        contest.sessions.pop();
+        if contest.sessions.len() > 1 {
+            return Err(CallerMiss::Contested(Box::new(contest)));
+        }
+        let sessions = self.1.lock().unwrap();
+        sessions
+            .get(&contest.caller.pid)
+            .cloned()
+            .ok_or(CallerMiss::Unattributed)
     }
 
     fn caller_among_held(&self, pid: i32, claimed: &Target) -> Option<DiscoveredSession> {

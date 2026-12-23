@@ -348,6 +348,19 @@ fn a_contested_caller_is_looked_up_again_by_what_the_first_look_proved() {
     let named = sessions.caller_again(&contest).unwrap();
     assert_eq!(named.target.id, SID_B);
 
+    // A command can become a shell that shows another chat's script.
+    let command = table.process_record(102).unwrap();
+    let mut shell = command.clone();
+    shell.executable = Some("/bin/zsh".into());
+    shell.arguments = ["/bin/zsh", "-c", COMMAND].map(str::to_owned).to_vec();
+    table.insert(102, shell);
+    assert_eq!(sessions.caller(103).unwrap().target.id, SID_B);
+    assert_eq!(
+        sessions.caller_again(&contest),
+        Err(CallerMiss::Unattributed)
+    );
+    table.insert(102, command);
+
     // Its pid now belongs to another process.
     caller.start += 1;
     table.insert(103, caller);

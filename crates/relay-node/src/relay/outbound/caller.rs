@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// How long naming a contested caller may take, its first look included.
+/// How long after a request arrives a contested caller is still looked up
+/// again. The look that finds it contested counts, but is not cut short.
 /// Programs that ask who they are give up after 5 seconds or more.
 pub(super) const WAIT: Duration = Duration::from_secs(3);
 /// How often it looks again. Every look proves the caller anew.
@@ -28,10 +29,9 @@ pub(crate) async fn caller_session(core: &Core, pid: i32) -> Result<DiscoveredSe
 /// then, is nobody's.
 pub(super) async fn settled(
     directory: &Arc<dyn SessionDirectory>,
-    contest: &Contest,
+    mut contest: Contest,
     give_up: Instant,
 ) -> Result<DiscoveredSession, CallerMiss> {
-    let mut contest = contest.clone();
     let settles = async {
         loop {
             tokio::time::sleep(RETRY).await;
@@ -112,7 +112,7 @@ mod tests {
         });
         let directory: Arc<dyn SessionDirectory> = settles.clone();
         let began = Instant::now();
-        let found = settled(&directory, &contest(sessions), began + wait).await;
+        let found = settled(&directory, contest(sessions), began + wait).await;
         assert!(matches!(found, Ok(_) | Err(CallerMiss::Unattributed)));
         let asked = settles.asked.load(Ordering::SeqCst);
         (found == Ok(named()), asked, began.elapsed())
