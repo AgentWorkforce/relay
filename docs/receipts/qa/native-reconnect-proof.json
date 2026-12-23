@@ -1,0 +1,51 @@
+{
+  "source": {
+    "head": "5e1a675190359efe2f7580e0044b36f755e5d3e1",
+    "clean": true,
+    "at": "2026-12-16T10:07:26.040Z"
+  },
+  "journey": {
+    "at": "2026-12-16T10:07:38.046Z",
+    "checkpoint_run_id": "c7513b06a4caff9c17cc4d5db27d9988e05b0db53624292ebcb3081feb1798a7",
+    "actual_engine": true,
+    "engine_source": "91aa9f6714c1dc08f769fad49afa43ffd8ce7717",
+    "engine_source_revision_is_baseline": true,
+    "engine_delivery_js_sha256": "7ab627470b3a8a1df914ff7f6ab662a80f3bd4863279963af85c636d49be4ebf",
+    "engine_receipt_source_delta_sha256": "98518e33b7d3661b465adb54cc10c2f193f2009c9a767ddfdeafe20380cb537f",
+    "observer_source_sha256": "653b0bc18b7758eba750752fb391da894ff54a4277cf24d79971e69973a6c7d9",
+    "actual_codex_model_turn": true,
+    "provider": "Codex 0.172.0",
+    "qa_account_adapter": true,
+    "production_local_injector": true,
+    "acceptance_without_read_observed": true,
+    "original_sender_node_websocket_disconnected": true,
+    "original_sender_node_websocket_reconnected": true,
+    "native_node_registration_confirmed": true,
+    "canonical_explicit_consume_recovered": true,
+    "exact_message_delivery_recipient_session_turn_binding": true,
+    "distinct_evidence_ids": true,
+    "original_acceptance_unchanged": true,
+    "recipient_core_instance_reopened": true,
+    "foreign_sender_http": 404,
+    "message_sha256": "413347a13450c4757ce1681abe8ecb355b9d5668159bbac0b8db994cd4dbc47c",
+    "delivery_sha256": "50d3909fc1d34b2693c9e628b93fa5fe27863c777a398cc87008753c2fdff91d",
+    "session_sha256": "0943b799b83ecab2590e32ebcfabd2b4064a89bef6a6d42a7adfb637882031ea",
+    "accepted_at": "2026-12-16T10:07:37.000Z",
+    "read_at": "2026-12-16T10:07:37.927Z",
+    "ipad_proof": false,
+    "claude_submit_proof": false
+  },
+  "canonical_after_sha256": "d8a4aaac11671ea99779214821217cb5ffacf9df822ac9591924c22911af2935",
+  "qualification": {
+    "synthetic_account_adapter": true,
+    "core_instance_reopen_within_one_process": true,
+    "os_restart": false,
+    "desktop_sign_in": false,
+    "shipped_build": false,
+    "ipad": false,
+    "claude_submit": false,
+    "engine_baseline_has_uncommitted_732_delta": true
+  },
+  "negative_trials_retained": 4,
+  "diagnosis": "Delivery preparation changed only machinePrefix; whole-registration equality rejected otherwise unchanged recipient authority."
+}

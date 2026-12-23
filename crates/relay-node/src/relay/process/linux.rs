@@ -117,20 +117,7 @@ impl ProcessTable for SystemProcesses {
     }
 
     fn is_trusted_codex(&self, executable: &Path) -> bool {
-        let uid = crate::relay::peer::current_uid();
-        executable.file_name().is_some_and(|name| name == "codex")
-            && (codex_location_trusted(
-                executable,
-                crate::relay::paths::home().ok(),
-                std::env::var_os("CODEX_HOME").map(PathBuf::from),
-            ) || crate::relay::paths::home().ok().is_some_and(|home| {
-                in_mise_installs(
-                    executable,
-                    &crate::relay::codex::mise_data_dir(&|key| std::env::var(key).ok(), &home),
-                )
-            }))
-            && fs::metadata(executable)
-                .is_ok_and(|m| (m.uid() == 0 || m.uid() == uid) && m.mode() & 0o022 == 0)
+        trusted_codex_at(executable, crate::relay::codex_dirs::install_homes_here)
     }
 
     fn is_trusted_cursor(&self, executable: &Path) -> bool {
@@ -485,6 +472,30 @@ fn codex_location_trusted(
         || in_codex_install(executable, None, default_codex_home.as_deref())
 }
 
+/// Whether `executable` is a `codex` this user may trust: in a place Codex
+/// installs to (`codex_location_trusted`, mise's installs, or the
+/// `packages/` or `bin/codex` of a watched Codex home, which
+/// `watched_homes` lists and is asked only when nothing else matched),
+/// owned by root or this user and writable by no one else.
+fn trusted_codex_at(executable: &Path, watched_homes: impl FnOnce() -> Vec<PathBuf>) -> bool {
+    let uid = crate::relay::peer::current_uid();
+    executable.file_name().is_some_and(|name| name == "codex")
+        && (codex_location_trusted(
+            executable,
+            crate::relay::paths::home().ok(),
+            std::env::var_os("CODEX_HOME").map(PathBuf::from),
+        ) || crate::relay::paths::home().ok().is_some_and(|home| {
+            in_mise_installs(
+                executable,
+                &crate::relay::codex::mise_data_dir(&|key| std::env::var(key).ok(), &home),
+            )
+        }) || watched_homes()
+            .into_iter()
+            .any(|home| codex_location_trusted(executable, None, Some(home))))
+        && fs::metadata(executable)
+            .is_ok_and(|m| (m.uid() == 0 || m.uid() == uid) && m.mode() & 0o022 == 0)
+}
+
 /// Whether `executable` is under mise's own `installs` folder in `data_dir`
 /// (`MISE_DATA_DIR`, else `$XDG_DATA_HOME/mise`, else `~/.local/share/mise`;
 /// `codex::mise_data_dir`), canonicalised: where Agent Relay finds a Codex
@@ -712,6 +723,52 @@ mod tests {
             None,
             Some(Path::new("relative"))
         ));
+    }
+
+    /// A Codex installed or updated into another watched home
+    /// (`~/.codex-2/packages/…`) is trusted; one under a home learned only
+    /// from a running process's `CODEX_HOME`, in an unrelated folder, or
+    /// writable by others is not.
+    #[test]
+    fn codex_under_a_watched_home_is_trusted_but_not_one_only_a_process_named() {
+        use crate::relay::codex_dirs::{CodexHomes, FILE};
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let default = root.join(".codex");
+        fs::create_dir(&default).unwrap();
+        let install = |home: &Path, mode: u32| {
+            let bin = home.join("packages/standalone/releases/1/bin");
+            fs::create_dir_all(&bin).unwrap();
+            fs::write(home.join("auth.json"), "{}").unwrap();
+            let codex = bin.join("codex");
+            fs::write(&codex, "").unwrap();
+            fs::set_permissions(&codex, fs::Permissions::from_mode(mode)).unwrap();
+            codex
+        };
+        let sibling = install(&root.join(".codex-2"), 0o755);
+        let running_home = root.join("running");
+        let running = install(&running_home, 0o755);
+        let unrelated = install(&root.join("elsewhere"), 0o755);
+        let open = install(&root.join(".codex-open"), 0o777);
+        let homes = CodexHomes::at(Some(root.join("relay").join(FILE)), Vec::new());
+        homes.record_running(std::slice::from_ref(&running_home));
+        let watched = || homes.install_homes(&default);
+        assert!(trusted_codex_at(&sibling, watched));
+        assert!(!trusted_codex_at(&running, watched));
+        assert!(!trusted_codex_at(&unrelated, watched));
+        assert!(!trusted_codex_at(&open, watched));
+        // Added in Settings, the same folder is trusted.
+        homes
+            .set_added(&[running_home.display().to_string()], &root)
+            .unwrap();
+        assert!(trusted_codex_at(&running, || homes.install_homes(&default)));
+        // Only a program named `codex`, and no `..` way in.
+        let renamed = sibling.with_file_name("codex-copy");
+        fs::copy(&sibling, &renamed).unwrap();
+        assert!(!trusted_codex_at(&renamed, watched));
+        let dotted = root.join(".codex-2/packages/../packages/standalone/releases/1/bin/codex");
+        assert!(!trusted_codex_at(&dotted, watched));
     }
 
     #[test]

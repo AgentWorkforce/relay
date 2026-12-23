@@ -23,8 +23,10 @@ pub mod proof;
 mod receipts;
 mod sessions;
 mod settings;
+mod sidecar_settings;
 #[cfg(test)]
 mod tests;
+mod wake;
 
 pub(crate) use delivery::withdraw;
 pub use delivery::{
@@ -33,7 +35,12 @@ pub use delivery::{
 pub use proof::Host;
 pub use receipts::final_answer;
 pub use sessions::{discover, hook_answer, session};
-pub use settings::{AntigravitySettings, SETTING as DIRECT_DELIVERY_SETTING};
+pub use settings::{AntigravitySettings, QUESTION_FLAG, SETTING as DIRECT_DELIVERY_SETTING};
+/// Antigravity's ask-the-user tool, as its hooks name it (`ask_question`,
+/// agy 1.6.1): its `PreToolUse` hands the question to question escalation
+/// (`relay::question`).
+pub const QUESTION_TOOL: &str = "ask_question";
+pub use wake::wake_candidate;
 
 #[derive(Clone)]
 pub struct AntigravityConfig {
@@ -46,7 +53,10 @@ pub struct AntigravityConfig {
     /// Input claims (`claim_input`) whose release could not be recorded,
     /// by claim id, retried before that message is claimed again.
     input_releases: Arc<Mutex<HashMap<String, ProbeClaim>>>,
+    /// Recent sidecar nudges by claim ID. The hook still owns each message.
+    wake_attempts: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     helper: Arc<RwLock<PathBuf>>,
+    build: Arc<RwLock<crate::relay::outbound::Build>>,
 }
 
 impl std::fmt::Debug for AntigravityConfig {
@@ -80,9 +90,11 @@ impl AntigravityConfig {
             config_dir,
             inbox: Arc::new(TurnInbox::open(state.join("claims.json")).retain_claims()),
             input_releases: Arc::default(),
+            wake_attempts: Arc::default(),
             helper: Arc::new(RwLock::new(
                 std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-relay-node")),
             )),
+            build: Arc::new(RwLock::new(crate::relay::outbound::Build::Production)),
         }
     }
 
@@ -174,6 +186,14 @@ impl AntigravityConfig {
 
     pub fn set_helper(&self, executable: PathBuf) {
         *self.helper.write().unwrap_or_else(|e| e.into_inner()) = executable;
+    }
+
+    pub fn set_build(&self, build: crate::relay::outbound::Build) {
+        *self.build.write().unwrap_or_else(|e| e.into_inner()) = build;
+    }
+
+    fn build(&self) -> crate::relay::outbound::Build {
+        self.build.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn helper(&self) -> PathBuf {

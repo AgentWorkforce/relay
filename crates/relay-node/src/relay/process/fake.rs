@@ -38,6 +38,10 @@ pub struct FakeProcesses {
     pub trusted_hook_shells: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_native_read_helpers: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub executable_sequence: std::sync::Mutex<HashMap<i32, Vec<PathBuf>>>,
+    /// Native open-file observations that change while identity is checked.
+    pub opened_files_sequence: std::sync::Mutex<HashMap<i32, Vec<Vec<OpenedFile>>>>,
+    /// Replaces the caller after an ancestry walk first reads it.
+    pub replace_after_first_caller_read: std::sync::Mutex<Option<(i32, FakeProcess)>>,
     pub trusted_vscode_bundles: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_vscode: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_copilot: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
@@ -53,6 +57,10 @@ pub struct FakeProcesses {
     /// Claude Code session record may name them. Every other process counts
     /// as Claude Code wherever a record names it.
     pub untrusted_claude: std::sync::Mutex<std::collections::HashSet<i32>>,
+    /// Judge Claude Code as the real tables do, by the kernel executable a
+    /// process reports and its file (`trusted_claude_process`), instead of
+    /// by `untrusted_claude`.
+    pub kernel_claude: std::sync::atomic::AtomicBool,
     pub clock: Option<StartClock>,
     /// Processes whose environment the kernel would not let this user read.
     pub unreadable_environment: std::sync::Mutex<std::collections::HashSet<i32>>,
@@ -106,6 +114,12 @@ impl ProcessTable for FakeProcesses {
             uid: p.uid,
             start: p.start,
         })
+    }
+    #[cfg(test)]
+    fn after_first_caller_read(&self) {
+        if let Some((pid, process)) = self.replace_after_first_caller_read.lock().unwrap().take() {
+            self.insert(pid, process);
+        }
     }
     fn all_pids(&self) -> Vec<i32> {
         let mut pids: Vec<i32> = self.processes.lock().unwrap().keys().copied().collect();
@@ -201,6 +215,12 @@ impl ProcessTable for FakeProcesses {
                 .contains(executable)
     }
     fn is_trusted_claude(&self, pid: i32) -> bool {
+        if self
+            .kernel_claude
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return super::trusted_claude_process(self, pid);
+        }
         !self
             .untrusted_claude
             .lock()
@@ -234,6 +254,14 @@ impl ProcessTable for FakeProcesses {
         self.with(pid, |p| p.open_files.clone()).unwrap_or_default()
     }
     fn opened_files(&self, pid: i32) -> Vec<OpenedFile> {
+        if let Some(sequence) = self.opened_files_sequence.lock().unwrap().get_mut(&pid) {
+            if sequence.len() > 1 {
+                return sequence.remove(0);
+            }
+            if let Some(last) = sequence.first() {
+                return last.clone();
+            }
+        }
         self.with(pid, |p| p.opened_files.clone())
             .flatten()
             .unwrap_or_else(|| {

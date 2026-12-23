@@ -40,6 +40,9 @@ pub enum StatusRead {
         /// Desktop syncs to Cloud. Same as `address` unless renamed.
         link_address: String,
         mcp: McpAccess,
+        /// It joined a hosted Relay Connect room, so asks its owner through
+        /// that room's seat (`owner_questions_via_connect`).
+        connect_joined: bool,
     },
     Again,
     Unknown,
@@ -102,6 +105,7 @@ pub fn read_status(http_status: u16, body: &[u8]) -> StatusRead {
                 // registered one.
                 link_address: session["link_address"].as_str().unwrap_or(address).into(),
                 mcp: McpAccess::parse(session["mcp"].as_str()),
+                connect_joined: session["owner_questions_via_connect"] == true,
             };
         }
         // Only when the core says this session will join: automatic
@@ -221,9 +225,18 @@ pub fn hook_output(
         address,
         link_address,
         mcp,
+        connect_joined,
     }) = &status
     {
-        let context = hosted_mcp::preamble(name, address, link_address, *mcp, socket, probe);
+        let context = hosted_mcp::preamble(
+            name,
+            address,
+            link_address,
+            *mcp,
+            socket,
+            probe,
+            *connect_joined,
+        );
         return json!({
             "hookSpecificOutput": {
                 "hookEventName": "SessionStart",
@@ -254,6 +267,10 @@ pub fn hook_output(
         }
         _ => return json!({}),
     };
+    let agent = format!(
+        "{agent} After this session joins Agent Relay, follow this owner-inbox guidance. {}",
+        hosted_mcp::OWNER_RULE_IF_AVAILABLE
+    );
     json!({
         "systemMessage": person,
         "hookSpecificOutput": {

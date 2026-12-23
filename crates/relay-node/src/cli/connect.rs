@@ -27,6 +27,7 @@ use std::{
 const TIMEOUT: Duration = Duration::from_secs(90);
 
 mod host_state;
+mod self_hosted;
 mod send;
 
 #[derive(Subcommand)]
@@ -55,9 +56,16 @@ pub enum Command {
         idempotency_key: Option<String>,
     },
     Status,
+    /// Show this seat's private saved-chat claim again (self-hosted rooms).
+    Claim,
     Leave,
     /// Close the hosted room for everyone. Only its host can do this.
-    End,
+    End {
+        /// End a self-hosted room even though messages in it are still
+        /// unread (it otherwise refuses with their count).
+        #[arg(long)]
+        force: bool,
+    },
     /// Keep the hosted room open longer. Only its host can do this.
     Extend {
         /// Minutes to add to the room's current expiry (at most 7 days).
@@ -69,7 +77,7 @@ pub enum Command {
 /// Cloud extends a room by at most 7 days per call.
 const MAX_EXTEND_MINUTES: u32 = 10_080;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct HostState {
     session: String,
     request: String,
@@ -81,6 +89,35 @@ struct HostState {
     expires_at: Option<String>,
     #[serde(default)]
     host_claim: Option<crate::relay::workspace::Secret>,
+    /// The room contract the host's site speaks, decided once before the
+    /// first create: [`self_hosted::RELAYCAST`] (the hosted service) or
+    /// `control-room-v1` (self-hosted Control). Absent in states saved
+    /// before self-hosted rooms, which are all hosted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<String>,
+    /// A self-hosted create's private idempotency key, saved before the
+    /// create is sent: repeating it recovers the same room and rotates its
+    /// host bearer instead of creating another room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    create_key: Option<crate::relay::workspace::Secret>,
+    /// A self-hosted room's host bearer (`rc_seat_…`), handed to the core
+    /// and used for end, extend and status. Never printed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    room_token: Option<crate::relay::workspace::Secret>,
+    /// The API origin a self-hosted room's host calls go to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    api_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    share_text: Option<String>,
+    /// A self-hosted room's host bearer was rotated, and the core's seat
+    /// still holds the bearer it replaced: handing the new one over is
+    /// retried by the next host command.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    adopt_pending: bool,
+    /// The room's site refused the requested name before anything was
+    /// created, so a corrected create may change the request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    name_rejected: bool,
 }
 
 /// A bounded protocol code, and whether the failed command was a send.
@@ -88,6 +125,9 @@ struct HostState {
 struct SocketError(String, bool, Option<String>);
 impl std::fmt::Display for SocketError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 == "codex_history_unavailable" {
+            return write!(f, "codex_history_unavailable: Codex is holding a chat whose history is unavailable. Fully quit and reopen the app running your Codex chats (ChatGPT if that is where they run), then retry. Restarting Agent Relay alone does not release those chat locks.");
+        }
         write!(
             f,
             "{}: Relay Connect could not complete this command.",
@@ -102,6 +142,12 @@ impl std::fmt::Display for SocketError {
     }
 }
 impl std::error::Error for SocketError {}
+
+fn missing_codex_history(cause: &anyhow::Error) -> bool {
+    cause
+        .downcast_ref::<SocketError>()
+        .is_some_and(|error| error.0 == "codex_history_unavailable")
+}
 
 /// Cloud's answer that the hosted room is gone for good: it expired, its host
 /// ended it, or Cloud no longer knows it. The saved host state can only be
@@ -150,6 +196,12 @@ fn expired_locally(state: &HostState, now_ms: i64) -> bool {
         .and_then(parse_iso_ms)
         .is_some_and(|expiry| expiry <= now_ms)
 }
+/// A name some Relay Connect room accepts: a self-hosted room's rule, which
+/// is [`valid_name`]'s without its ban on double hyphens.
+fn any_room_name(name: &str) -> bool {
+    crate::relay::connect::control::valid_agent_name(name)
+}
+
 fn valid_name(name: &str) -> bool {
     crate::relay::agents::normalize_name(name).as_deref() == Some(name)
 }
@@ -362,6 +414,9 @@ fn local_connect_state(socket: &Path) -> Result<Option<LocalState>> {
             }))
         }
         404 => Ok(None),
+        _ if value["ok"] == false && value["error"]["code"] == "codex_history_unavailable" => {
+            Err(SocketError("codex_history_unavailable".into(), false, None).into())
+        }
         403 if value["error"]["code"] == "not_a_relay_session" => Ok(Some(LocalState {
             active: false,
             antigravity_hooks: false,
@@ -429,9 +484,11 @@ fn existing_socket(
     processes: &dyn ProcessTable,
     joining: bool,
 ) -> Result<Option<PathBuf>> {
+    let mut recovery = None;
     let private = running_socket(home, env)?.filter(|socket| probe_ready(socket));
     if let Some(socket) = &private {
-        match local_connect_state(socket) {
+        let state = local_connect_state(socket);
+        match &state {
             Ok(Some(LocalState { active: true, .. })) => return Ok(private),
             Ok(Some(_)) => {}
             _ => {
@@ -440,13 +497,19 @@ fn existing_socket(
                         return Ok(private);
                     }
                 }
+                if let Err(cause) = state {
+                    if missing_codex_history(&cause) {
+                        recovery = Some(cause);
+                    }
+                }
             }
         }
     }
     // An unsafe optional legacy pointer is never used, but must not prevent
     // a new room on the private core.
     if let Some(legacy) = legacy_socket(home).ok().flatten() {
-        match local_connect_state(&legacy) {
+        let state = local_connect_state(&legacy);
+        match &state {
             Ok(Some(LocalState { active: true, .. })) => return Ok(Some(legacy)),
             Ok(Some(LocalState {
                 antigravity_hooks: true,
@@ -465,10 +528,20 @@ fn existing_socket(
                         return Ok(Some(legacy));
                     }
                 }
+                if let Err(cause) = state {
+                    if missing_codex_history(&cause) {
+                        recovery = Some(cause);
+                    }
+                }
             }
         }
     }
-    Ok(private)
+    // Unknown membership must not be turned into a new join on another
+    // core. An independently identified active membership above wins.
+    match recovery {
+        Some(cause) => Err(cause),
+        None => Ok(private),
+    }
 }
 fn socket_call(socket: &Path, method: &str, path: &str, body: &[u8]) -> Result<Value> {
     socket_call_with_headers(socket, method, path, body, &[])
@@ -657,12 +730,22 @@ fn login(path: &Path, state: &mut HostState) -> Result<()> {
     save(path, state)
 }
 fn join(socket: &Path, link: &str, name: Option<&str>, claim: Option<&str>) -> Result<Value> {
+    join_with(socket, link, name, claim.map(|claim| ("host_claim", claim)))
+}
+/// A join that hands the core `credential`: a hosted room's `host_claim`,
+/// or a self-hosted room's already-issued `seat_token`.
+fn join_with(
+    socket: &Path,
+    link: &str,
+    name: Option<&str>,
+    credential: Option<(&str, &str)>,
+) -> Result<Value> {
     let mut body = json!({"link":link});
     if let Some(name) = name {
         body["name"] = json!(name);
     }
-    if let Some(claim) = claim {
-        body["host_claim"] = json!(claim);
+    if let Some((field, value)) = credential {
+        body[field] = json!(value);
     }
     socket_call(socket, "POST", "/connect/join", &serde_json::to_vec(&body)?)
 }
@@ -671,6 +754,38 @@ trait HostServices {
     fn authenticate(&mut self, path: &Path, state: &mut HostState) -> Result<()>;
     fn call(&mut self, state: &HostState, tool: &str, args: Value) -> Result<Value>;
     fn join(&mut self, link: &str, name: Option<&str>, claim: &str) -> Result<Value>;
+    /// Whether this build was made for its own site, which may be a
+    /// self-hosted Control installation. The public build's site is the
+    /// hosted service.
+    fn site_build(&self) -> bool {
+        crate::relay::links::is_site_build()
+    }
+    /// One HTTP call to the host's self-hosted site: with the host sign-in
+    /// (`account`) or the room's host bearer.
+    fn control(
+        &mut self,
+        _state: &HostState,
+        _method: &'static str,
+        _path: &str,
+        _account: bool,
+        _body: Option<Value>,
+    ) -> std::result::Result<Value, crate::relay::outbound::OutboundError> {
+        Err(crate::relay::outbound::OutboundError::new(
+            501,
+            "connect_unsupported",
+            "Self-hosted rooms are unavailable here.",
+        ))
+    }
+    /// Hands a self-hosted room's host bearer to the core, which adopts
+    /// that seat without joining.
+    fn adopt(&mut self, _link: &str, _name: Option<&str>, _seat_token: &str) -> Result<Value> {
+        Err(error("Self-hosted rooms are unavailable here."))
+    }
+    /// [`Self::adopt`] only in place of the seat the core already holds for
+    /// that room: never a new join, and never over another room.
+    fn readopt(&mut self, _link: &str, _name: Option<&str>, _seat_token: &str) -> Result<Value> {
+        Err(error("Self-hosted rooms are unavailable here."))
+    }
 }
 struct LiveHost<'a>(&'a Path);
 impl HostServices for LiveHost<'_> {
@@ -683,6 +798,26 @@ impl HostServices for LiveHost<'_> {
     fn join(&mut self, link: &str, name: Option<&str>, claim: &str) -> Result<Value> {
         join(self.0, link, name, Some(claim))
     }
+    fn control(
+        &mut self,
+        state: &HostState,
+        method: &'static str,
+        path: &str,
+        account: bool,
+        body: Option<Value>,
+    ) -> std::result::Result<Value, crate::relay::outbound::OutboundError> {
+        self_hosted::call(state, method, path, account, body)
+    }
+    fn adopt(&mut self, link: &str, name: Option<&str>, seat_token: &str) -> Result<Value> {
+        join_with(self.0, link, name, Some(("seat_token", seat_token)))
+    }
+    fn readopt(&mut self, link: &str, name: Option<&str>, seat_token: &str) -> Result<Value> {
+        let mut body = json!({"link": link, "seat_token": seat_token, "replace_only": true});
+        if let Some(name) = name {
+            body["name"] = json!(name);
+        }
+        socket_call(self.0, "POST", "/connect/join", &serde_json::to_vec(&body)?)
+    }
 }
 fn complete_create(
     path: &Path,
@@ -690,6 +825,16 @@ fn complete_create(
     services: &mut impl HostServices,
 ) -> Result<Value> {
     services.authenticate(path, state)?;
+    self_hosted::decide_protocol(path, state, services)?;
+    if self_hosted::is_control_room(state) {
+        return self_hosted::complete_create(path, state, services);
+    }
+    if state.link.is_none() && state.name.as_deref().is_some_and(|name| !valid_name(name)) {
+        // Refused before any create: a corrected name may replace it.
+        state.name_rejected = true;
+        save(path, state)?;
+        return Err(SafeError("Use a name of 2–48 lowercase letters, numbers and single hyphens, starting and ending with a letter or number.".into()).into());
+    }
     let mut args = json!({"task":state.task,"expires_in_minutes":state.minutes});
     if let Some(name) = &state.name {
         args["agent_name"] = json!(name);
@@ -752,8 +897,12 @@ fn complete_create(
 fn complete_end(
     path: &Path,
     state: &mut HostState,
+    force: bool,
     services: &mut impl HostServices,
 ) -> Result<Value> {
+    if self_hosted::is_control_room(state) {
+        return self_hosted::complete_end(path, state, force, services);
+    }
     // Cloud decides when a room ends, not this computer's clock: a host clock
     // running ahead must not discard the authority to end a live room. Cloud
     // answers a room that is already gone with a terminal code, which counts
@@ -786,6 +935,9 @@ fn complete_extend(
             "A Relay Connect room can be extended by at most {MAX_EXTEND_MINUTES} minutes (7 days)."
         ))
     );
+    if self_hosted::is_control_room(state) {
+        return self_hosted::complete_extend(path, state, minutes, services);
+    }
     // As with end, Cloud decides whether the room is still open.
     services.authenticate(path, state)?;
     let extended = match services.call(
@@ -832,6 +984,9 @@ fn discard_if_gone(
     if state.link.is_none() || unchanged || expired_locally(&state, crate::relay::state::now_ms()) {
         return Ok(Some(state));
     }
+    if self_hosted::is_control_room(&state) {
+        return self_hosted::discard_if_gone(path, state, services);
+    }
     services.authenticate(path, &mut state)?;
     match services.call(&state, "connect_status", json!({})) {
         Err(cause) if room_gone(&cause) => {
@@ -868,10 +1023,19 @@ fn run_inner(command: Command) -> Result<()> {
                 !task.trim().is_empty() && task.len() <= 16_000,
                 SafeError("The task must contain 1–16000 bytes.".into())
             );
-            ensure!(name.as_deref().is_none_or(valid_name), SafeError("Use a name of 2–48 lowercase letters, numbers or hyphens, starting and ending with a letter or number.".into()));
+            // The room's protocol is not known yet: only names no room
+            // accepts are refused here, and a hosted room's stricter rule
+            // (no double hyphen) is applied once its protocol is chosen.
+            ensure!(name.as_deref().is_none_or(any_room_name), SafeError("Use a name of 2–48 lowercase letters, numbers or hyphens, starting and ending with a letter or number.".into()));
+            // The public build's rooms are all hosted: their rule applies
+            // before any state is saved.
+            ensure!(
+                crate::relay::links::is_site_build() || name.as_deref().is_none_or(valid_name),
+                SafeError("Use a name of 2–48 lowercase letters, numbers and single hyphens, starting and ending with a letter or number.".into())
+            );
         }
         Command::Join { name, .. } => ensure!(
-            name.as_deref().is_none_or(valid_name),
+            name.as_deref().is_none_or(any_room_name),
             SafeError("Use a valid 2–48 character agent name.".into())
         ),
         _ => {}
@@ -879,7 +1043,10 @@ fn run_inner(command: Command) -> Result<()> {
     let home = paths::home()?;
     let start = matches!(
         &command,
-        Command::Create { .. } | Command::Join { .. } | Command::End | Command::Extend { .. }
+        Command::Create { .. }
+            | Command::Join { .. }
+            | Command::End { .. }
+            | Command::Extend { .. }
     );
     // Creating a room also puts the caller in it, as its host.
     let joining = matches!(&command, Command::Join { .. } | Command::Create { .. });
@@ -887,12 +1054,13 @@ fn run_inner(command: Command) -> Result<()> {
     let result = match command {
         Command::Join { link, name } => join(&socket, &link, name.as_deref(), None)?,
         Command::Status => socket_call(&socket, "GET", "/connect/status", &[])?,
+        Command::Claim => socket_call(&socket, "GET", "/connect/claim", &[])?,
         Command::Leave => socket_call(&socket, "POST", "/connect/leave", &[])?,
         Command::Send {
             to,
             idempotency_key,
         } => send::run(&socket, to, idempotency_key)?,
-        command @ (Command::Create { .. } | Command::End | Command::Extend { .. }) => {
+        command @ (Command::Create { .. } | Command::End { .. } | Command::Extend { .. }) => {
             let who = socket_call(&socket, "GET", "/whoami", &[])?;
             let target = who["session_id"]
                 .as_str()
@@ -944,10 +1112,10 @@ fn run_inner(command: Command) -> Result<()> {
                     save(&path, &state)?;
                     complete_create(&path, &mut state, &mut LiveHost(&socket))?
                 }
-                Command::End => {
+                Command::End { force } => {
                     let mut state = saved
                         .ok_or_else(|| error("This coding session has no hosted Connect room."))?;
-                    let ended = complete_end(&path, &mut state, &mut LiveHost(&socket))?;
+                    let ended = complete_end(&path, &mut state, force, &mut LiveHost(&socket))?;
                     // Never leave a different room the host joined after leaving
                     // its own room. Terminal reconciliation may already have left.
                     if let Ok(current) = socket_call(&socket, "GET", "/connect/status", &[]) {
@@ -1068,7 +1236,13 @@ mod tests {
     fn a_room_or_pending_join_on_desktop_remains_reachable() {
         use crate::relay::process::{FakeProcess, FakeProcesses};
         use std::os::unix::net::UnixListener;
-        for (pending, custom) in [(false, false), (true, false), (true, true)] {
+        for (pending, custom, missing_history) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
             let home = tempfile::tempdir_in("/tmp").unwrap();
             let env = |_: &str| None;
             let desktop = home.path().join("desktop.sock");
@@ -1118,8 +1292,14 @@ mod tests {
                     [
                         (
                             "/connect/local-state",
-                            "404 Not Found",
-                            json!({"ok":false,"error":{"code":"not_found"}}),
+                            if missing_history {
+                                "409 Conflict"
+                            } else {
+                                "404 Not Found"
+                            },
+                            json!({"ok":false,"error":{"code":if missing_history {
+                                "codex_history_unavailable"
+                            } else { "not_found" }}}),
                         ),
                         (
                             "/whoami",
@@ -1133,6 +1313,45 @@ mod tests {
                 existing_socket(home.path(), &env, &processes, false).unwrap(),
                 Some(desktop)
             );
+            server.join().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unidentified_desktop_history_stops_discovery_before_a_new_join() {
+        use crate::relay::process::FakeProcesses;
+        use std::os::unix::net::UnixListener;
+        for joining in [false, true] {
+            let home = tempfile::tempdir_in("/tmp").unwrap();
+            let desktop = home.path().join("desktop.sock");
+            let listener = UnixListener::bind(&desktop).unwrap();
+            platform::fs::set_mode(&desktop, 0o600).unwrap();
+            let pointers = crate::relay::outbound::pointer_directory(home.path());
+            fs::create_dir_all(&pointers).unwrap();
+            fs::write(
+                pointers.join("relay-socket"),
+                desktop.to_string_lossy().as_bytes(),
+            )
+            .unwrap();
+            let server = std::thread::spawn(move || {
+                answer_gets(listener, ["/connect/local-state", "/whoami"].map(|path| (
+                    path, "409 Conflict", json!({"ok":false,"error":{
+                        "code":"codex_history_unavailable", "message":"private response text"
+                    }})
+                )));
+            });
+            // ensure_probe propagates discovery's error before its start
+            // branch, for status/send/leave and for create/join alike.
+            let failure =
+                existing_socket(home.path(), &|_| None, &FakeProcesses::default(), joining)
+                    .unwrap_err();
+            assert!(missing_codex_history(&failure));
+            let shown = failure.to_string();
+            assert!(shown.contains("Fully quit and reopen"));
+            assert!(shown.contains("ChatGPT"));
+            assert!(!shown.contains("private response text"));
+            assert!(!connect_data_dir(home.path()).exists());
             server.join().unwrap();
         }
     }
@@ -1463,6 +1682,7 @@ mod tests {
             link: None,
             expires_at: None,
             host_claim: None,
+            ..HostState::default()
         };
         save(&path, &state).unwrap();
         private_file(&path).unwrap();
@@ -1558,6 +1778,7 @@ mod tests {
             link: None,
             expires_at: None,
             host_claim: None,
+            ..HostState::default()
         }
     }
     fn reload(path: &Path) -> HostState {
@@ -1611,10 +1832,10 @@ mod tests {
         save(&path, &state).unwrap();
         let mut api = fake();
         api.fail_call = true;
-        assert!(complete_end(&path, &mut state, &mut api).is_err());
+        assert!(complete_end(&path, &mut state, false, &mut api).is_err());
         assert_eq!(reload(&path).session, "stable-session");
         assert_eq!(
-            complete_end(&path, &mut reload(&path), &mut api).unwrap()["ended"],
+            complete_end(&path, &mut reload(&path), false, &mut api).unwrap()["ended"],
             true
         );
         assert!(!path.exists());
@@ -1711,11 +1932,11 @@ mod tests {
         save(&path, &state).unwrap();
         let mut api = fake();
         api.fail_call = true;
-        assert!(complete_end(&path, &mut state, &mut api).is_err());
+        assert!(complete_end(&path, &mut state, false, &mut api).is_err());
         assert!(path.exists());
         let mut api = fake();
         assert_eq!(
-            complete_end(&path, &mut state, &mut api).unwrap()["ended"],
+            complete_end(&path, &mut state, false, &mut api).unwrap()["ended"],
             true
         );
         assert!(api.calls.iter().any(|call| call.0 == "end_connect"));
@@ -1730,7 +1951,7 @@ mod tests {
         let mut api = fake();
         api.gone = Some("connect_not_found");
         assert_eq!(
-            complete_end(&path, &mut state, &mut api).unwrap()["ended"],
+            complete_end(&path, &mut state, false, &mut api).unwrap()["ended"],
             true
         );
         assert!(!path.exists());
@@ -1810,6 +2031,11 @@ mod tests {
             assert!(!valid_name(name));
         }
         assert!(valid_name("host-2"));
+        // A self-hosted room takes double hyphens; a hosted one does not.
+        assert!(any_room_name("qa--review") && !valid_name("qa--review"));
+        for name in ["a", "-host", "host-", "Host", "a b", "éé"] {
+            assert!(!any_room_name(name));
+        }
         assert!(run_inner(Command::Create {
             task: "test".into(),
             expires_in_minutes: 60,
@@ -1818,5 +2044,17 @@ mod tests {
         .unwrap_err()
         .to_string()
         .contains("2–48"));
+        // The public build creates only hosted rooms: their rule is applied
+        // before any state is saved.
+        if !crate::relay::links::is_site_build() {
+            assert!(run_inner(Command::Create {
+                task: "test".into(),
+                expires_in_minutes: 60,
+                name: Some("qa--review".into())
+            })
+            .unwrap_err()
+            .to_string()
+            .contains("single hyphens"));
+        }
     }
 }

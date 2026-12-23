@@ -737,6 +737,26 @@ fn offer_route(
 }
 
 impl Core {
+    /// Whether an external managed headless channel may exist for this
+    /// session: any entry at its descriptor path, valid or not, or one that
+    /// cannot be checked. Its owner route must decide, never the inbox.
+    pub(crate) fn managed_headless_declared(&self, r: &Registration) -> bool {
+        eligible(r)
+            && !matches!(
+                std::fs::symlink_metadata(
+                    Paths::from_config(&self.config).descriptor(&r.target.id)
+                )
+                .err()
+                .map(|error| error.kind()),
+                Some(std::io::ErrorKind::NotFound)
+            )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn managed_headless_descriptor_path(&self, r: &Registration) -> PathBuf {
+        Paths::from_config(&self.config).descriptor(&r.target.id)
+    }
+
     pub(crate) async fn lock_managed_mobile(
         &self,
         r: &Registration,

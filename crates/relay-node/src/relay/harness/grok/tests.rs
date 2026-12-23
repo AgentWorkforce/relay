@@ -183,6 +183,7 @@ impl World {
 
 fn launch(directory: &Path, full_access: bool) -> Launch {
     Launch {
+        model_options: Default::default(),
         harness: ID,
         name: "g1".into(),
         text: "fix the build".into(),
@@ -191,6 +192,7 @@ fn launch(directory: &Path, full_access: bool) -> Launch {
         message_id: "m1".into(),
         session_id: SPAWN_SESSION.into(),
         fork: None,
+        account: None,
     }
 }
 
@@ -327,11 +329,44 @@ fn it_owns_the_sessions_it_starts_only() {
 }
 
 #[test]
-fn a_leader_stays_up_without_clients_updates_or_grok_com() {
-    let arguments: Vec<String> = leader::leader_arguments(Path::new("/tmp/grok-x.sock"))
+fn grok_selectors_belong_between_agent_and_leader_and_must_be_confirmed() {
+    let options = crate::relay::spawn::wire::ModelOptions {
+        model: Some("grok-4.5".into()),
+        reasoning_effort: Some("low".into()),
+    };
+    let socket = Path::new("/tmp/grok-x.sock");
+    let args: Vec<_> = leader::leader_arguments(socket, &options)
         .into_iter()
-        .map(|argument| argument.to_string_lossy().into_owned())
+        .map(|s| s.into_string().unwrap())
         .collect();
+    assert_eq!(
+        args[..6],
+        [
+            "agent",
+            "--model",
+            "grok-4.5",
+            "--reasoning-effort",
+            "low",
+            "leader"
+        ]
+    );
+    assert_eq!(
+        crate::relay::existing_session::grok::leader_socket(&args, None).as_deref(),
+        Some(socket)
+    );
+    let state = serde_json::json!({"_meta":{"modelState":{"availableModels":[{"modelId":"grok-4.5","_meta":{"reasoningEffort":"low"}}]}}});
+    assert!(leader::check_options(&state, "grok-4.5", &options).is_ok());
+    assert!(leader::check_options(&state, "grok-4.6", &options).is_err());
+    assert!(leader::check_options(&serde_json::json!({}), "grok-4.5", &options).is_err());
+}
+
+#[test]
+fn a_leader_stays_up_without_clients_updates_or_grok_com() {
+    let arguments: Vec<String> =
+        leader::leader_arguments(Path::new("/tmp/grok-x.sock"), &Default::default())
+            .into_iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
     assert_eq!(
         arguments,
         [
@@ -673,11 +708,16 @@ fn a_restart_finds_the_session_by_its_record_and_ends_a_half_started_leader() {
         start: LEADER_START,
     };
     let intent = |target: Option<&str>, process: Option<SpawnedProcess>| Intent {
+        orchestrator: None,
+        task_id: None,
+        account: None,
         invocation_id: "inv-1".into(),
         gate_launch: false,
         name: "g1".into(),
         harness: ID,
         approval_profile: None,
+        approval_profile_defaulted: false,
+        codex_full_access: false,
         node_id: "node-1".into(),
         node_name: "mac-desktop".into(),
         title: "fix the build".into(),
@@ -955,6 +995,7 @@ fn a_later_message_goes_through_the_proven_leader_once() {
         message_id: "m-1",
         text: "and the tests",
         native: false,
+        codex_full_access_cwd: None,
     };
     assert_eq!(
         grok.deliver(&target, &message),
@@ -1031,6 +1072,7 @@ fn the_leader_is_prompted_with_the_owner_framing() {
         message_id: "m-1",
         text: &owner,
         native: false,
+        codex_full_access_cwd: None,
     };
     let target = Target::new(SessionKind::Grok, SESSION);
     assert_eq!(
@@ -1075,11 +1117,16 @@ fn only_a_spawned_grok_takes_messages_through_its_leader() {
     let spawner = RegistrySpawner(crate::relay::harness::Registry::new(adapters));
     let injector = RecordingInjector::default();
     let intent = Intent {
+        orchestrator: None,
+        task_id: None,
+        account: None,
         invocation_id: "inv-1".into(),
         gate_launch: false,
         name: "g1".into(),
         harness: ID,
         approval_profile: None,
+        approval_profile_defaulted: false,
+        codex_full_access: false,
         node_id: "node-1".into(),
         node_name: "mac-desktop".into(),
         title: "fix the build".into(),
@@ -1172,6 +1219,7 @@ fn a_session_is_opened_always_approving_with_the_persons_mcp_and_given_its_task(
     let project = world.project();
     let socket = world.path().join("leader.sock");
     let open = SessionOpen {
+        options: &Default::default(),
         executable: &executable,
         socket: &socket,
         directory: &project,
@@ -1234,6 +1282,7 @@ fn a_session_the_core_does_not_accept_is_given_nothing() {
     let project = world.project();
     let socket = world.path().join("leader.sock");
     let open = SessionOpen {
+        options: &Default::default(),
         executable: &executable,
         socket: &socket,
         directory: &project,
@@ -1267,6 +1316,7 @@ fn a_started_leader_runs_detached_with_its_arguments_and_environment() {
     let socket = world.path().join("leader.sock");
     let log = world.path().join("leader.log");
     let leader = LeaderStart {
+        options: &Default::default(),
         executable: &executable,
         socket: &socket,
         directory: &project,
@@ -1288,7 +1338,7 @@ fn a_started_leader_runs_detached_with_its_arguments_and_environment() {
     // The launcher has exited; the leader runs on.
     crate::platform::process::terminate(pid as u32);
     let seen = std::fs::read_to_string(&seen).unwrap();
-    let mut expected: Vec<String> = leader::leader_arguments(&socket)
+    let mut expected: Vec<String> = leader::leader_arguments(&socket, leader.options)
         .into_iter()
         .map(|argument| argument.to_string_lossy().into_owned())
         .collect();
@@ -1352,6 +1402,7 @@ fn recording_the_session_does_not_use_the_first_prompt_budget() {
     let project = world.project();
     let socket = world.path().join("leader.sock");
     let open = SessionOpen {
+        options: &Default::default(),
         executable: &executable,
         socket: &socket,
         directory: &project,
@@ -1385,6 +1436,7 @@ fn a_failed_leader_leaves_its_real_exit_status_and_stderr() {
     SystemLeaders
         .start(
             &LeaderStart {
+                options: &Default::default(),
                 executable: &executable,
                 socket: &socket,
                 directory: &project,

@@ -2,6 +2,13 @@
 
 use super::*;
 
+#[derive(Clone, Copy)]
+enum Resume<'a> {
+    LoadedOnly,
+    Saved,
+    FullAccess(&'a str),
+}
+
 /// Starts a turn with `text` in `thread` when the app-server has it loaded:
 /// `Ok(false)` when it does not (or cannot say) before anything reached the
 /// thread; after that, anything but a confirmed turn is an error.
@@ -18,7 +25,7 @@ pub fn send_if_loaded(
         thread,
         text,
         message_id,
-        (hide, false),
+        (hide, Resume::LoadedOnly),
         timeout,
         TurnSpeed::Inherit,
     )
@@ -42,7 +49,7 @@ pub(crate) fn send_if_loaded_fast(
         thread,
         text,
         message_id,
-        (hide, false),
+        (hide, Resume::LoadedOnly),
         timeout,
         TurnSpeed::Fast,
     )
@@ -66,7 +73,7 @@ pub(crate) fn send_if_loaded_fast_with_receipt(
         thread,
         text,
         message_id,
-        (hide, false),
+        (hide, Resume::LoadedOnly),
         timeout,
         TurnSpeed::Fast,
         Some(accepted),
@@ -90,7 +97,7 @@ pub fn send_to_spawned(
         thread,
         text,
         message_id,
-        (hide, true),
+        (hide, Resume::Saved),
         timeout,
         TurnSpeed::Inherit,
     )
@@ -114,6 +121,7 @@ pub fn send_spawned(
         hide,
         timeout,
         None,
+        None,
     )
 }
 
@@ -123,15 +131,17 @@ pub(crate) fn send_spawned_checked(
     (text, message_id): (&str, &str),
     hide: Hide,
     timeout: Duration,
+    full_access_cwd: Option<&str>,
     admit: Option<&dyn Fn() -> Result<(), TurnError>>,
 ) -> Result<bool, TurnError> {
     let thread = claim.thread().to_string();
+    let resume = full_access_cwd.map_or(Resume::Saved, Resume::FullAccess);
     let (result, state) = send_with_state_checked(
         stream.as_mut(),
         &thread,
         text,
         message_id,
-        (hide, true),
+        (hide, resume),
         timeout,
         TurnSpeed::Inherit,
         None,
@@ -148,7 +158,7 @@ fn send(
     thread: &str,
     text: &str,
     message_id: &str,
-    flags: (Hide, bool),
+    flags: (Hide, Resume<'_>),
     timeout: Duration,
     speed: TurnSpeed,
 ) -> Result<bool, TurnError> {
@@ -164,7 +174,7 @@ fn send_with_state(
     thread: &str,
     text: &str,
     message_id: &str,
-    (hide, resume): (Hide, bool),
+    (hide, resume): (Hide, Resume<'_>),
     timeout: Duration,
     speed: TurnSpeed,
     accepted: Option<&dyn Fn(super::super::TurnReceipt)>,
@@ -187,7 +197,7 @@ fn send_with_state_checked(
     thread: &str,
     text: &str,
     message_id: &str,
-    (hide, resume): (Hide, bool),
+    (hide, resume): (Hide, Resume<'_>),
     timeout: Duration,
     speed: TurnSpeed,
     accepted: Option<&dyn Fn(super::super::TurnReceipt)>,
@@ -205,10 +215,20 @@ fn send_with_state_checked(
             .find(|id| id.eq_ignore_ascii_case(thread)),
         Err(_) => return (Ok(false), None),
     };
-    let hosted = match hosted {
-        Some(hosted) => Ok(Some(hosted)),
-        None if resume => resume_spawned(&mut client, thread, deadline),
-        None => Ok(None),
+    let hosted = match (hosted, resume) {
+        (Some(hosted), _) => Ok(Some(hosted)),
+        (None, Resume::LoadedOnly) => Ok(None),
+        (None, Resume::Saved) => resume_spawned(&mut client, thread, json!({}), deadline),
+        (None, Resume::FullAccess(directory)) => {
+            full_access_params(&mut client, directory, deadline)
+                .map_err(|error| TurnError::Refused(error.to_string()))
+                .and_then(|params| {
+                    if let Some(admit) = admit {
+                        admit()?;
+                    }
+                    resume_spawned(&mut client, thread, params, deadline)
+                })
+        }
     };
     let thread = match hosted {
         Ok(Some(thread)) => thread,
@@ -246,17 +266,18 @@ fn send_with_state_checked(
     (result, Some(client.into_state()))
 }
 
-/// A resume alone starts no turn. Ask Codex to restore the thread by ID,
-/// without supplying new directory, model, approval or sandbox overrides.
-/// `excludeTurns` (a stable field) keeps the reply to metadata: a long
-/// thread's full history could otherwise exceed the 16 MiB frame limit.
+/// A resume alone starts no turn. Restore the exact thread, with the
+/// original full-access policy when supplied by a managed spawn.
+/// `excludeTurns` keeps long histories out of the app-server response.
 fn resume_spawned(
     client: &mut Client,
     thread: &str,
+    mut params: Value,
     deadline: Instant,
 ) -> Result<Option<String>, TurnError> {
-    let resume = json!({"method": "thread/resume", "id": RESUME_ID,
-        "params": {"threadId": thread, "excludeTurns": true}});
+    params["threadId"] = json!(thread);
+    params["excludeTurns"] = json!(true);
+    let resume = json!({"method": "thread/resume", "id": RESUME_ID, "params": params});
     if client.send(&resume, deadline).is_err() {
         return Ok(None);
     }

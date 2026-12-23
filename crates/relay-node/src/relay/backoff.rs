@@ -67,6 +67,13 @@ impl WorkspaceScope {
         &self.key
     }
 
+    pub(crate) fn operation(&self, operation: &str) -> Self {
+        Self {
+            key: format!("{}:operation:{operation}", self.key),
+            label: self.label.clone(),
+        }
+    }
+
     fn write_admission(&self) -> Self {
         Self {
             key: format!("{}:write-admission", self.key),
@@ -169,6 +176,26 @@ impl RelaycastBackoff {
             .iter()
             .filter_map(|key| entries.get(*key))
             .any(|entry| entry.retry_at > now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_for_test(&self, workspace: &WorkspaceScope) {
+        let mut entries = self.entries.lock().unwrap();
+        let admission = workspace.write_admission();
+        for key in [&workspace.key, &admission.key] {
+            if let Some(entry) = entries.get_mut(key) {
+                entry.retry_at = Instant::now() - Duration::from_millis(1);
+                entry.probe_until = None;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_for_test(&self, workspace: &WorkspaceScope) {
+        if let Some(entry) = self.entries.lock().unwrap().get_mut(&workspace.key) {
+            entry.retry_at = Instant::now() + Duration::from_secs(86_400);
+            entry.probe_until = None;
+        }
     }
 
     /// The time left in the workspace's pause, without claiming the recheck

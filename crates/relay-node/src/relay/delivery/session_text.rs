@@ -12,9 +12,22 @@ use crate::relay::daemon::Core;
 use crate::relay::spawn::drive::OwnerReply;
 use crate::relay::store::Registration;
 use crate::relay::workspace::Secret;
-use std::sync::{MutexGuard, PoisonError};
+use std::sync::{Arc, MutexGuard, PoisonError};
 #[cfg(test)]
 use std::time::{Duration, Instant};
+
+/// What became of a delivery that may be a Relay Connect seat notice
+/// (`Core::took_connect_notice`).
+pub(super) enum NoticeTaken {
+    /// Not a notice the core answered: deliver it as any message.
+    Not,
+    /// Answered (a room woken or a seat adopted) and settled.
+    Taken,
+    /// The chat's delivery consent changed to this decision while the
+    /// notice's seat was claimed: nothing was adopted, and the notice takes
+    /// the decision's path.
+    Reconsent(crate::relay::claude_delivery_policy::Decision),
+}
 
 /// Why a delivery admitted before the organization's hold began waits.
 pub(crate) const HELD_SINCE: &str =
@@ -113,7 +126,11 @@ impl Core {
 
     /// Whether an organization hold that began after this delivery was
     /// admitted now holds it.
-    fn organization_now_holds(&self, registration: &Registration, delivery: &Delivery) -> bool {
+    pub(crate) fn organization_now_holds(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> bool {
         self.claude_delivery.organization_holds()
             && matches!(
                 self.claude_delivery.decide(registration, delivery),
@@ -327,7 +344,13 @@ impl Core {
                 InjectOutcome::Refused("Native owner input is unsupported for this session.".into())
             };
         }
-        if matches!(source, InputSource::Peer | InputSource::Leader) {
+        // The provider already owns an accepted peer inbox handoff. A later
+        // native route cannot reclassify it or block its completion check.
+        let accepted_peer_handoff = registration.target.kind
+            == crate::relay::store::SessionKind::Codex
+            && registration.spawn.is_none()
+            && self.peer_handoff_selected(delivery);
+        if matches!(source, InputSource::Peer | InputSource::Leader) && !accepted_peer_handoff {
             if let Some(outcome) = self
                 .native_continuation_peer_guard(registration, delivery)
                 .await
@@ -378,7 +401,7 @@ impl Core {
             } else {
                 DeliveryRoute::of(&routed).native(native)
             };
-            if let Some(authority) = &authority {
+            let outcome = if let Some(authority) = &authority {
                 let admit = crate::relay::inject::CheckedAdmission(|| {
                     authority
                         .check(&core, &held)
@@ -387,7 +410,9 @@ impl Core {
                 spawner.deliver_registered_checked(&*injector, &registered, &route, &text, &admit)
             } else {
                 spawner.deliver_registered(&*injector, &registered, &route, &text)
-            }
+            };
+            core.record_devin_offer(&held, &routed, &text, &outcome);
+            outcome
         })
         .await
         .unwrap_or_else(|_| InjectOutcome::InDoubt("the injection stopped unexpectedly".into()))
@@ -448,6 +473,55 @@ impl Core {
             Some(detail),
         );
         true
+    }
+
+    /// Whether `delivery` was a Relay Connect seat notice that the core
+    /// answered itself (`connect::desktop_seat`): from the room's verified
+    /// notice sender, it woke the chat's room inbox or adopted a seat the
+    /// app granted, so the room's own messages reach the
+    /// chat with their text. Such a notice is marked handled, acknowledged
+    /// and recorded as skipped, never injected. Any other message, or a
+    /// notice the core could not answer, goes on to be injected as before.
+    pub(super) async fn took_connect_notice(
+        self: &Arc<Self>,
+        registration: &Registration,
+        delivery: &Delivery,
+        (workspace, base, token): (&WorkspaceScope, &str, &Secret),
+    ) -> NoticeTaken {
+        use crate::relay::connect::desktop_seat::SeatNotice;
+        let Some(room) = crate::relay::connect::desktop_seat::notice_room(delivery) else {
+            return NoticeTaken::Not;
+        };
+        let taken = self.take_seat_notice(registration, delivery, &room).await;
+        if let SeatNotice::ConsentChanged(decision) = taken {
+            return NoticeTaken::Reconsent(decision);
+        }
+        let Some(detail) = taken.taken_detail() else {
+            return NoticeTaken::Not;
+        };
+        // The notice is settled for good before it is acknowledged: a lost
+        // acknowledgement brings it back to the handled check in `handle`,
+        // which acknowledges it again, never to adoption. A record that
+        // cannot be saved leaves it unacknowledged for the next pass.
+        if self
+            .store
+            .remember(|store| store.record_injected(&delivery.id))
+            .is_err()
+        {
+            return NoticeTaken::Taken;
+        }
+        let _ = self
+            .relaycast_ack(workspace, base, token, &delivery.id)
+            .await;
+        // A notice the person approved is settled like any approved message.
+        self.claude_delivery.finish(&delivery.id);
+        self.record(
+            registration,
+            delivery,
+            DeliveryOutcome::Skipped,
+            Some(detail.into()),
+        );
+        NoticeTaken::Taken
     }
 
     /// Whether `delivery` is a teammate's direct message that the session's

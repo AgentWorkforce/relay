@@ -54,6 +54,15 @@ fn parse_summary_timestamp_ms(raw: &str) -> Option<i64> {
         .map(|dt| dt.timestamp_millis())
 }
 
+/// Whether `read_record` failed because the record could not be parsed as a
+/// record (not JSON, or JSON of another shape), as opposed to the file not
+/// being readable (which can also be `InvalidData`).
+pub(super) fn malformed(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.is::<serde_json::Error>())
+}
+
 fn read_record(config: &AntigravityConfig, sid: &str) -> io::Result<Option<Record>> {
     if !is_uuid(sid) {
         return Ok(None);
@@ -383,7 +392,8 @@ fn live_entries(config: &AntigravityConfig, table: &dyn ProcessTable, uid: u32) 
             Ok(Some(record)) => record,
             // Removed since the folder was listed, or not a record at all.
             Ok(None) => continue,
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => continue,
+            Err(error) if malformed(&error) => continue,
+            // An unreadable record fails closed, like an unreadable folder.
             Err(_) => return None,
         };
         let Some(runtime) = desktops
@@ -595,7 +605,7 @@ pub fn hook_answer(
     let table = table.uncached().unwrap_or(table);
     let sid = payload["conversationId"].as_str().filter(|s| is_uuid(s))?;
     let event = payload["relayEvent"].as_str()?;
-    if !matches!(event, "start" | "pre" | "post" | "stop") || !config.enabled() {
+    if !matches!(event, "start" | "pre" | "post" | "stop" | "question") || !config.enabled() {
         return None;
     }
     let hook = table.process(pid).filter(|p| p.uid == uid)?;
@@ -629,7 +639,20 @@ pub fn hook_answer(
         return None;
     }
     observe(config, sid, runtime, payload)?;
-    take_answer(config, payload, sid, event, still_current)
+    let claim_deadline_ms = payload["relayClaimDeadlineMs"].as_u64();
+    let still_waiting = || {
+        still_current()
+            && table.process(pid) == Some(hook)
+            && !table.zombie(pid)
+            && table.process(runtime.pid) == Some(runtime)
+            && !table.zombie(runtime.pid)
+            && claim_deadline_ms.is_none_or(|deadline| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .is_ok_and(|now| now.as_millis() <= u128::from(deadline))
+            })
+    };
+    take_answer(config, payload, sid, event, still_current, &still_waiting)
 }
 
 fn take_answer(
@@ -638,11 +661,15 @@ fn take_answer(
     sid: &str,
     event: &str,
     still_current: &(dyn Fn() -> bool + Sync),
+    still_waiting: &dyn Fn() -> bool,
 ) -> Option<Value> {
     if !still_current() {
         return None;
     }
-    if event == "start" {
+    // The question hook only proves its caller here: the core takes the
+    // question over (`Outbound::antigravity_question`), and no relay
+    // message is handed to it.
+    if event == "start" || event == "question" {
         return Some(json!({}));
     }
     if event == "stop" && payload["terminationReason"].as_str() != Some("NO_TOOL_CALL") {
@@ -676,14 +703,15 @@ fn take_answer(
     } else {
         crate::relay::codex::turn_hook::HookEvent::PostToolUse
     };
-    // Re-check workspace/generation immediately before claiming so we never
-    // consume an offer and then reject it upstream.
-    if !still_current() {
-        return None;
-    }
+    // Re-check workspace, generation and hook liveness under the journal
+    // lock. A blocked server task may run after its socket client exits.
     let Some(answer) = bindings
         .iter()
-        .map(|binding| config.inbox.answer(&format!("{sid}:{binding}"), kind))
+        .map(|binding| {
+            config
+                .inbox
+                .answer_if(&format!("{sid}:{binding}"), kind, still_waiting)
+        })
         .find(|answer| answer.as_object().is_some_and(|o| !o.is_empty()))
     else {
         return Some(idle());

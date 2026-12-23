@@ -26,7 +26,7 @@ impl CopilotSettings {
     }
     pub fn set_enabled(&self, enabled: bool) -> Result<(), String> {
         if enabled && !proof::SUPPORTED {
-            return Err("Copilot chat delivery is currently available only in VS Code on macOS and Windows. Hosted MCP setup is available on this platform.".into());
+            return Err("Copilot chat delivery is currently available only in VS Code and the GitHub Copilot app on macOS and Windows. Hosted MCP setup is available on this platform.".into());
         }
         if enabled && !self.config.helper().is_absolute() {
             return Err("Copilot requires an absolute managed helper path.".into());
@@ -68,18 +68,13 @@ impl CopilotSettings {
 fn managed_value(_config: &CopilotConfig, executable: &Path) -> Value {
     managed_value_with_dev(executable, false)
 }
-/// The field a hook's command line goes in. Copilot runs `command` with a
-/// Unix shell; on Windows it runs only `powershell`, as
-/// `powershell.exe -nop -nol -c <command>`.
-const COMMAND_FIELD: &str = if cfg!(windows) {
-    "powershell"
-} else {
-    "command"
-};
+/// Unix hooks use a shell command. Windows hooks launch the helper directly
+/// with `exec` and `args`, making it the signed runtime's immediate child.
+const COMMAND_FIELD: &str = "command";
 
 /// The hook command line for one event. Unix `exec`s the helper so it is
-/// the runtime's own child; PowerShell cannot, so on Windows the helper is
-/// the shell's child (see `proof::hook_launcher`).
+/// the runtime's own child. On Windows this is only used to recognize and
+/// migrate an older PowerShell-managed document, never to authorize a call.
 fn hook_command(executable: &Path, flag: &str, legacy_dev: bool) -> String {
     let dev = if legacy_dev { " --dev" } else { "" };
     if cfg!(windows) {
@@ -145,9 +140,42 @@ fn command_words(command: &str) -> Option<Vec<String>> {
 fn managed_value_with_dev(executable: &Path, legacy_dev: bool) -> Value {
     let mut hooks = serde_json::Map::new();
     for (event, flag) in EVENTS {
-        let command = hook_command(executable, flag, legacy_dev);
-        hooks.insert((*event).into(), json!([{"type":"command",COMMAND_FIELD:command,
-            "timeoutSec":if *flag == "stop" { 3600 } else if *flag == "before" { 60 } else if *flag == "start" { 20 } else { 10 }}]));
+        let timeout = if *flag == "stop" {
+            3600
+        } else if *flag == "before" {
+            60
+        } else if *flag == "start" {
+            20
+        } else {
+            10
+        };
+        let hook = if cfg!(windows) {
+            let mut args = vec!["copilot-hook", "--event", *flag];
+            if legacy_dev {
+                args.push("--dev");
+            }
+            json!({"type":"command", "exec":executable, "args":args, "timeoutSec":timeout})
+        } else {
+            json!({"type":"command", COMMAND_FIELD:hook_command(executable, flag, legacy_dev), "timeoutSec":timeout})
+        };
+        hooks.insert((*event).into(), json!([hook]));
+    }
+    json!({"version":1,"agentRelayManagedBy":OWNER,"hooks":hooks})
+}
+
+fn legacy_windows_value(executable: &Path, legacy_dev: bool) -> Value {
+    let mut hooks = serde_json::Map::new();
+    for (event, flag) in EVENTS {
+        let timeout = if *flag == "stop" {
+            3600
+        } else if *flag == "before" {
+            60
+        } else if *flag == "start" {
+            20
+        } else {
+            10
+        };
+        hooks.insert((*event).into(), json!([{"type":"command", "powershell":hook_command(executable, flag, legacy_dev), "timeoutSec":timeout}]));
     }
     json!({"version":1,"agentRelayManagedBy":OWNER,"hooks":hooks})
 }
@@ -170,6 +198,11 @@ pub(super) fn installed_state(config: &CopilotConfig) -> io::Result<bool> {
 }
 
 fn managed_helper(value: &Value) -> Option<PathBuf> {
+    if cfg!(windows) {
+        return value["hooks"]["sessionStart"][0]["exec"]
+            .as_str()
+            .map(PathBuf::from);
+    }
     let command = value["hooks"]["sessionStart"][0][COMMAND_FIELD].as_str()?;
     let args = command_words(command)?;
     args.get(1).filter(|p| !p.is_empty()).map(PathBuf::from)
@@ -188,6 +221,30 @@ fn owned_state(config: &CopilotConfig) -> io::Result<bool> {
     Ok(matches_owned_document(&value, false))
 }
 fn matches_owned_document(value: &Value, legacy_dev: bool) -> bool {
+    if cfg!(windows) {
+        if let Some(helper) = managed_helper(value) {
+            return value == &managed_value_with_dev(&helper, legacy_dev);
+        }
+        let Some(command) = value["hooks"]["sessionStart"][0]["powershell"].as_str() else {
+            return false;
+        };
+        let Some(args) = command_words(command) else {
+            return false;
+        };
+        let Some(helper) = args.get(1).filter(|p| !p.is_empty()).map(Path::new) else {
+            return false;
+        };
+        let mut expected = legacy_windows_value(helper, legacy_dev);
+        if value == &expected {
+            return true;
+        }
+        expected["hooks"]["preToolUse"][0]["timeoutSec"] = json!(20);
+        if value == &expected {
+            return true;
+        }
+        expected["hooks"]["sessionStart"][0]["timeoutSec"] = json!(10);
+        return value == &expected;
+    }
     let Some(command) = value["hooks"]["sessionStart"][0][COMMAND_FIELD].as_str() else {
         return false;
     };
@@ -248,13 +305,39 @@ pub(super) fn caller_is_hook(
     let Some((native, _)) = EVENTS.iter().find(|(_, flag)| *flag == event) else {
         return false;
     };
+    if cfg!(windows) {
+        let hook = &value["hooks"][native][0];
+        let Some(program) = hook["exec"].as_str() else {
+            return false;
+        };
+        let Some(args) = hook["args"].as_array() else {
+            return false;
+        };
+        let expected: Option<Vec<&str>> = args.iter().map(Value::as_str).collect();
+        let Some(expected) = expected else {
+            return false;
+        };
+        if expected != ["copilot-hook", "--event", event] {
+            return false;
+        }
+        let program = Path::new(program);
+        let Some(actual) = table.executable(pid) else {
+            return false;
+        };
+        let resolved = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
+        return same_helper_file(&actual, &resolved)
+            && same_helper_file(&resolved, &config.helper())
+            && table.is_trusted_relay_helper(pid, &actual)
+            && table.arguments(pid).get(1..)
+                == Some(&expected.iter().map(|s| s.to_string()).collect::<Vec<_>>()[..]);
+    }
     let Some(command) = value["hooks"][native][0][COMMAND_FIELD].as_str() else {
         return false;
     };
     let Some(expected) = command_words(command) else {
         return false;
     };
-    if expected.len() < 5 || (cfg!(windows) && !shell_ran(table, pid, command)) {
+    if expected.len() < 5 {
         return false;
     }
     let Some(actual) = table.executable(pid) else {
@@ -271,51 +354,24 @@ pub(super) fn caller_is_hook(
         && table.arguments(pid).get(1..) == Some(&expected[2..])
 }
 
-/// On Windows the hook's parent is the shell Copilot ran its command with:
-/// its last argument is exactly this event's managed command, given to
-/// `-c`/`-Command` (Copilot passes `-nop -nol -c <command>`). A shell that
-/// ran anything else, a script file or an encoded command did not run the
-/// managed hook. Which shell it is, and that it ran under the runtime, is
-/// `proof::hook_launcher`'s check.
-fn shell_ran(table: &dyn crate::relay::process::ProcessTable, pid: i32, command: &str) -> bool {
-    let Some(hook) = table.process(pid) else {
-        return false;
-    };
-    let args = table.arguments(hook.parent);
-    let Some((last, before)) = args.split_last() else {
-        return false;
-    };
-    let flag = before.last().map(|flag| flag.to_ascii_lowercase());
-    last == command
-        && matches!(flag.as_deref(), Some("-c" | "-command"))
-        && !before.iter().any(|arg| {
-            // -EncodedCommand (-e, -ec, -en…) and -File (-f…-file).
-            let arg = arg.to_ascii_lowercase();
-            matches!(arg.as_str(), "-e" | "-ec")
-                || arg.starts_with("-en")
-                || (arg.len() >= 2 && "-file".starts_with(arg.as_str()))
-        })
-}
-
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
-    use crate::relay::copilot::proof::tests::{fixture, HOOK_SHELL};
+    use crate::relay::copilot::proof::tests::fixture;
 
     const HELPER: &str = r"C:\Users\me\AppData\Local\Programs\AgentRelay\bin\agent-relay-probe.exe";
 
     #[test]
-    fn windows_hooks_run_the_helper_from_powershell() {
+    fn windows_hooks_launch_the_helper_directly() {
         let value = managed_value_with_dev(Path::new(HELPER), false);
         let start = &value["hooks"]["sessionStart"][0];
         assert!(start["command"].is_null());
-        assert_eq!(
-            start["powershell"],
-            json!(format!("& '{HELPER}' copilot-hook --event start"))
-        );
+        assert!(start["powershell"].is_null());
+        assert_eq!(start["exec"], HELPER);
+        assert_eq!(start["args"], json!(["copilot-hook", "--event", "start"]));
         assert_eq!(managed_helper(&value), Some(PathBuf::from(HELPER)));
         assert!(matches_owned_document(&value, false));
-        // A quote in the path survives PowerShell quoting both ways.
+        // The older PowerShell document is still owned for migration only.
         let odd = r"C:\Users\o'brien\agent-relay-probe.exe";
         let command = hook_command(Path::new(odd), "stop", false);
         assert_eq!(
@@ -343,10 +399,14 @@ mod windows_tests {
         ] {
             assert!(command_words(wrong).is_none(), "{wrong}");
         }
+        assert!(matches_owned_document(
+            &legacy_windows_value(Path::new(HELPER), false),
+            false
+        ));
     }
 
     #[test]
-    fn a_windows_hook_is_the_helper_under_the_shell_that_ran_its_command() {
+    fn a_windows_hook_requires_exact_direct_exec_and_arguments() {
         let (_home, config, table, _) = fixture();
         CopilotSettings::new(&config, HELPER.into())
             .set_enabled(true)
@@ -357,16 +417,6 @@ mod windows_tests {
             .lock()
             .unwrap()
             .insert(HELPER.into());
-        let command = hook_command(Path::new(HELPER), "before", false);
-        let set_shell = |args: &[&str]| {
-            table
-                .processes
-                .lock()
-                .unwrap()
-                .get_mut(&105)
-                .unwrap()
-                .arguments = args.iter().map(|s| s.to_string()).collect();
-        };
         {
             let mut all = table.processes.lock().unwrap();
             let hook = all.get_mut(&103).unwrap();
@@ -376,20 +426,34 @@ mod windows_tests {
                 .map(str::to_owned)
                 .collect();
         }
-        set_shell(&[HOOK_SHELL, "-nop", "-nol", "-c", &command]);
         assert!(caller_is_hook(&config, &table, 103, "before"));
-        // The same helper and arguments, under a shell that ran something
-        // else, a different event's command, a script or an encoded command.
         assert!(!caller_is_hook(&config, &table, 103, "stop"));
-        set_shell(&[HOOK_SHELL, "-nop", "-nol", "-c", r"& 'C:\x.exe'"]);
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&103)
+            .unwrap()
+            .arguments[3] = "stop".into();
         assert!(!caller_is_hook(&config, &table, 103, "before"));
-        set_shell(&[HOOK_SHELL, "-nop", "-File", "x.ps1", "-c", &command]);
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&103)
+            .unwrap()
+            .arguments[3] = "before".into();
+        let old = legacy_windows_value(Path::new(HELPER), false);
+        std::fs::write(
+            config.hooks_file(),
+            serde_json::to_vec_pretty(&old).unwrap(),
+        )
+        .unwrap();
+        assert!(!installed_state(&config).unwrap());
         assert!(!caller_is_hook(&config, &table, 103, "before"));
-        set_shell(&[HOOK_SHELL, "-EncodedCommand", "AA==", "-c", &command]);
-        assert!(!caller_is_hook(&config, &table, 103, "before"));
-        set_shell(&[HOOK_SHELL, "-nop", "-nol", &command]);
-        assert!(!caller_is_hook(&config, &table, 103, "before"));
-        set_shell(&[HOOK_SHELL, "-NoProfile", "-Command", &command]);
-        assert!(caller_is_hook(&config, &table, 103, "before"));
+        CopilotSettings::new(&config, HELPER.into())
+            .set_enabled(true)
+            .unwrap();
+        assert!(installed_state(&config).unwrap());
     }
 }

@@ -37,7 +37,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
-    MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_LISTEN, TCP_TABLE_OWNER_PID_LISTENER,
+    MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileTime, GetFileType, GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, FILE_TYPE_DISK,
@@ -636,6 +636,23 @@ impl ProcessTable for SystemProcesses {
             .trusted_vscode(&bundle.join("Code.exe"))
     }
 
+    /// The GitHub-signed running image, used only with the exact desktop
+    /// host or versioned CLI path checked by `copilot::desktop`.
+    fn is_trusted_copilot(&self, pid: i32, executable: &Path) -> bool {
+        self.runs(pid, executable) && self.windows_signatures.trusted_copilot(executable)
+    }
+
+    fn is_trusted_copilot_bundle(&self, bundle: &Path) -> bool {
+        crate::relay::paths::home().is_ok_and(|home| {
+            crate::relay::antigravity::proof::windows_key(bundle)
+                == crate::relay::antigravity::proof::windows_key(
+                    &home.join("AppData/Local/Programs/GitHub Copilot"),
+                )
+        }) && self
+            .windows_signatures
+            .trusted_copilot(&bundle.join("github.exe"))
+    }
+
     /// A copy of this program: unsigned on Windows, so the same file or the
     /// same bytes as the running core's own executable.
     fn is_trusted_relay_helper(&self, pid: i32, executable: &Path) -> bool {
@@ -758,6 +775,10 @@ impl ProcessTable for SystemProcesses {
         let Ok(pid) = u32::try_from(pid) else {
             return false;
         };
+        // GetExtendedTcpTable is queried with OWNER_PID_LISTENER, so every
+        // returned row is a listener. Do not re-filter dwState: Windows 11
+        // can return zero or unrelated states even in this listener-only
+        // table. Ownership and the exact loopback endpoint still must match.
         // The table keeps ports in network byte order in the low 16 bits.
         let port_of = |raw: u32| u16::from_be((raw & 0xffff) as u16);
         match host {
@@ -780,7 +801,6 @@ impl ProcessTable for SystemProcesses {
                 };
                 rows.iter().any(|row| {
                     row.dwOwningPid == pid
-                        && row.dwState == MIB_TCP_STATE_LISTEN as u32
                         && row.dwLocalAddr == loopback
                         && port_of(row.dwLocalPort) == port
                 })
@@ -804,7 +824,6 @@ impl ProcessTable for SystemProcesses {
                 };
                 rows.iter().any(|row| {
                     row.dwOwningPid == pid
-                        && row.dwState == MIB_TCP_STATE_LISTEN as u32
                         && row.ucLocalAddr == loopback
                         && port_of(row.dwLocalPort) == port
                 })
@@ -853,6 +872,26 @@ mod tests {
         let process = table.process(pid).expect("kernel still holds the shell");
         assert_eq!(process.parent, std::process::id() as i32);
         assert_eq!(process.uid, crate::relay::peer::current_uid());
+    }
+
+    #[test]
+    fn loopback_listener_ownership_uses_the_listener_only_table() {
+        use std::net::{TcpListener, TcpStream};
+        let table = SystemProcesses::default();
+        let pid = std::process::id() as i32;
+        for host in ["127.0.0.1", "::1"] {
+            let listener = TcpListener::bind((host, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            assert!(table.owns_tcp_listener(pid, host, port), "{host}:{port}");
+            assert!(!table.owns_tcp_listener(0, host, port));
+            let client = TcpStream::connect((host, port)).unwrap();
+            let (accepted, _) = listener.accept().unwrap();
+            let client_port = client.local_addr().unwrap().port();
+            assert!(!table.owns_tcp_listener(pid, host, client_port));
+            drop(listener);
+            assert!(!table.owns_tcp_listener(pid, host, port));
+            drop((client, accepted));
+        }
     }
 
     #[test]

@@ -92,11 +92,18 @@ impl Client {
         headers: &[(&str, &str)],
         expected: &[u16],
     ) -> Result<serde_json::Map<String, Value>, TransportError> {
+        let url = format!("{}{path}", self.base_url);
         let mut request = self
             .agent
-            .post(&format!("{}{path}", self.base_url))
+            .post(&url)
             .set("Authorization", &format!("Bearer {}", self.bearer))
             .set("Content-Type", "application/json");
+        // The agent follows no redirect, so these stay with the site's origin.
+        request = crate::relay::cf_access::hops::with_headers(
+            request,
+            crate::relay::cf_access::config(),
+            &url,
+        );
         for (name, value) in headers {
             request = request.set(name, value);
         }
@@ -105,7 +112,30 @@ impl Client {
             Err(ureq::Error::Status(status, response)) => (status, response),
             Err(ureq::Error::Transport(_)) => return Err(TransportError::Unavailable),
         };
-        let value = read_capped(response);
+        let server = response.header("server").map(str::to_owned);
+        let location = response.header("location").map(str::to_owned);
+        // The bytes come back even when the read stops part way, so an
+        // Access page whose connection closes early is still recognized.
+        let (bytes, complete) = read_body(response);
+        // Cloudflare Access turning the request away is not the Engine
+        // refusing the bearer: the log names the setting to fix, and the
+        // request is no answer, never a refusal. The journal would keep a
+        // refusal as final, so the same request key would never be sent
+        // again once the token is fixed; `Unavailable` keeps it pending.
+        if crate::relay::cf_access::is_access_block(
+            &url,
+            status,
+            location.as_deref(),
+            server.as_deref(),
+            &bytes,
+        ) {
+            crate::relay::cf_access::report_block(&url);
+            return Err(TransportError::Unavailable);
+        }
+        // Only a complete body within the cap can be an answer.
+        let value: Option<Value> = complete
+            .then(|| serde_json::from_slice(&bytes).ok())
+            .flatten();
         if expected.contains(&status) {
             return match value.as_ref().map(|v| (v.get("ok"), v.get("data"))) {
                 Some((Some(Value::Bool(true)), Some(Value::Object(data)))) => Ok(data.clone()),
@@ -134,18 +164,18 @@ impl Client {
     }
 }
 
-/// Reads at most `MAX_BODY` bytes of JSON; more, or not JSON, is `None`.
-fn read_capped(response: ureq::Response) -> Option<Value> {
+/// Reads at most `MAX_BODY + 1` bytes. Returns what was read, even when the
+/// read failed part way, and whether the body is complete: read to its end
+/// and no larger than `MAX_BODY`.
+fn read_body(response: ureq::Response) -> (Vec<u8>, bool) {
     let mut bytes = Vec::new();
-    response
+    // `read_to_end` keeps the bytes it read before an error.
+    let read = response
         .into_reader()
         .take(MAX_BODY + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_BODY {
-        return None;
-    }
-    serde_json::from_slice(&bytes).ok()
+        .read_to_end(&mut bytes);
+    let complete = read.is_ok() && bytes.len() as u64 <= MAX_BODY;
+    (bytes, complete)
 }
 
 /// A non-success answer as a fixed category. Only the documented code in
@@ -1034,5 +1064,51 @@ pub(crate) mod tests {
             ),
             Err(SendError::Proof(ProofError::UnsupportedPath))
         ));
+    }
+
+    /// Access's 403 page and its login redirect leave the request pending
+    /// (`Unavailable`), never a stored refusal, so it is sent again once the
+    /// service token is fixed.
+    #[test]
+    fn an_access_block_is_no_answer_not_a_refusal() {
+        let page = include_str!("../../../tests/fixtures/cloudflare-access/403-head.html");
+        for reply in [
+            format!(
+                "HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                page.len()
+            ),
+            "HTTP/1.1 302 Found\r\nLocation: https://team.cloudflareaccess.com/cdn-cgi/access/login/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            // The page's start, then the connection closes before its
+            // declared length: the block is still recognized.
+            format!(
+                "HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                page.len() + 4096
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                stream.write_all(reply.as_bytes()).unwrap();
+            });
+            let client = Client::loopback_for_tests(&url, "synthetic-bearer");
+            let result = client.post_json("/v1/dm", &serde_json::json!({}), &[200]);
+            server.join().unwrap();
+            assert_eq!(result, Err(TransportError::Unavailable));
+        }
     }
 }

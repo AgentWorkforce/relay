@@ -4,28 +4,7 @@ use super::*;
 
 /// `CLAUDE_CONFIG_DIR` of each running Claude Code process of this user.
 pub fn running_config_dirs(table: &dyn ProcessTable) -> Vec<PathBuf> {
-    let uid = crate::relay::peer::current_uid();
-    let mut found = Vec::new();
-    for pid in table.all_pids() {
-        if table.process(pid).is_none_or(|p| p.uid != uid) {
-            continue;
-        }
-        if !is_claude_code(table, pid) {
-            continue;
-        }
-        let Some(dir) = table
-            .environment_var(pid, "CLAUDE_CONFIG_DIR")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-        else {
-            continue;
-        };
-        let path = PathBuf::from(dir);
-        if path.is_absolute() && !found.contains(&path) {
-            found.push(path);
-        }
-    }
-    found
+    config_dirs::running_dirs(table, SPEC.process_env, is_claude_code)
 }
 
 /// Whether a file name is Claude Code's program: `claude`, and on Windows
@@ -39,6 +18,19 @@ pub(crate) fn is_claude_name(name: &str) -> bool {
     } else {
         name == "claude"
     }
+}
+
+/// Whether `path` ends in npm's native Claude Code binary,
+/// `@anthropic-ai/claude-code/bin/claude.exe`, the name the package gives it
+/// on every platform. Its postinstall links or copies the platform package's
+/// binary there, so the kernel reports that path as the executable. The
+/// components are compared as given: callers that trust the answer pass a
+/// canonical path.
+pub(crate) fn is_npm_native_claude(path: &Path) -> bool {
+    let mut components = path.components().rev().map(|part| part.as_os_str());
+    ["claude.exe", "bin", "claude-code", "@anthropic-ai"]
+        .iter()
+        .all(|expected| components.next().is_some_and(|part| part == *expected))
 }
 
 /// A Claude Code process: `claude` by its first or second argument (the

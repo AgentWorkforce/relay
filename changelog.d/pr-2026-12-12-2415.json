@@ -1,0 +1,10 @@
+{
+  "number": 2415,
+  "title": "feat(relay-node): Cloudflare Access service-token headers for headless clients",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-12T09:41:04Z",
+  "mergeCommit": "8361e66ac5f55e425628339b3e6e37c64ef09d1b",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

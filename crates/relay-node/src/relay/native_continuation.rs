@@ -103,6 +103,9 @@ impl Core {
         let Some(registration) = self.native_continuation_registration(registration) else {
             return false;
         };
+        if self.owner_route_absent(&registration).await {
+            return false;
+        }
         let injector = self.plugins.injector.clone();
         let Some(core) = self.arc() else {
             return false;

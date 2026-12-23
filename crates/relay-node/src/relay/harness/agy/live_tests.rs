@@ -102,6 +102,7 @@ fn a_spawned_agy_is_its_discovered_conversation_and_answers_a_second_turn() {
         ready_timeout: READY_TIMEOUT,
     };
     let launch = Launch {
+        model_options: Default::default(),
         harness: ID,
         name: "agy-live".into(),
         text: "Reply with exactly: HI. Do not use any tools.".into(),
@@ -110,6 +111,7 @@ fn a_spawned_agy_is_its_discovered_conversation_and_answers_a_second_turn() {
         message_id: "live-first".into(),
         session_id: crate::relay::store::random_uuid(),
         fork: None,
+        account: None,
     };
     let launched = agy.launch(&launch, &|_, _| {}).expect("agy starts");
     eprintln!("launched: {launched:?}");
@@ -156,6 +158,7 @@ fn a_spawned_agy_is_its_discovered_conversation_and_answers_a_second_turn() {
         message_id: "live-second",
         text: "Reply with exactly: PONG. Do not use any tools.",
         native: false,
+        codex_full_access_cwd: None,
     };
     let before = output().len();
     assert_eq!(

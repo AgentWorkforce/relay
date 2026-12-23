@@ -108,8 +108,9 @@ impl Core {
             self.store
                 .read(|store| store.link_address_for(registration, &self.machine_prefix))
         });
+        let access = self.relay_mcp_access(&registration.target);
         let lines = ChannelReply {
-            access: self.relay_mcp_access(&registration.target),
+            access,
             channel,
             thread_id: thread,
             socket_reply: reply.as_deref(),
@@ -117,6 +118,11 @@ impl Core {
             web_address: web_address.as_deref(),
         }
         .lines();
+        let lines = if reply.is_some() && access != hosted_mcp::McpAccess::Declared {
+            hosted_mcp::with_socket_shell_guidance(lines, kind)
+        } else {
+            lines
+        };
         match note {
             Some(note) => format!("{lines}\n{note}"),
             None => lines,
@@ -132,7 +138,12 @@ impl Core {
     ) -> Option<String> {
         let injector = self.plugins.injector.clone();
         let target = registration.target.clone();
-        let address = delivery.sender_address.clone();
+        // An exact address in a thread others read is refused
+        // (`ReplyBinding::SharedThread`): answered there by name.
+        let address = delivery
+            .sender_address
+            .clone()
+            .filter(|_| !delivery.in_shared_thread());
         let to = address.is_none().then(|| delivery.sender.clone()).flatten();
         let parent = delivery.message_id.clone();
         let recipient = address.clone().or_else(|| to.clone())?;
@@ -191,5 +202,12 @@ impl Core {
             socket.as_deref(),
             &link_address,
         )
+        .map(|hint| {
+            if socket.is_some() && access != hosted_mcp::McpAccess::Declared {
+                hosted_mcp::with_socket_shell_guidance(hint, registration.target.kind)
+            } else {
+                hint
+            }
+        })
     }
 }

@@ -315,6 +315,9 @@ impl Core {
         workspace: &Workspace,
     ) -> bool {
         let request = wire::SpawnRequest {
+            model_options: Default::default(),
+            owner: None,
+            task_id: None,
             invocation_id: intent.invocation_id.clone(),
             name: intent.name.clone(),
             harness: intent.harness,
@@ -323,6 +326,7 @@ impl Core {
             fork_from: None,
             approval_profile: intent.approval_profile,
             launch_credential: None,
+            account: None,
         };
         let error = super::invoke::SpawnError::from(
             "spawn_failed: Agent Relay recovered an ended launch without a recorded result; the original harness reason is unavailable.");

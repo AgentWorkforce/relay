@@ -94,6 +94,7 @@ interface FlowSpawnInvokeParams {
   task: string;
   directory: string;
   idempotency_key: string;
+  account?: string;
 }
 
 interface FlowSpawnStatusParams {
@@ -245,7 +246,10 @@ type Assert<T extends true> = T;
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
 type _ClientAssignable = Assert<CoreClient extends FlowCoreBridgeClient ? true : false>;
 type _HelloExact = Assert<Equal<HelloResult, FlowCoreBridgeClient['hello']>>;
-type _InvokeParamsExact = Assert<Equal<SpawnInvokeParams, FlowSpawnInvokeParams>>;
+// `task_id` is an optional bridge addition the pinned Flows commit does not
+// send yet; every other key must still match exactly.
+type _InvokeParamsExact = Assert<Equal<Omit<SpawnInvokeParams, 'task_id'>, FlowSpawnInvokeParams>>;
+type _InvokeTaskIdOptional = Assert<Equal<SpawnInvokeParams['task_id'], string | undefined>>;
 type _StatusParamsExact = Assert<Equal<SpawnStatusParams, FlowSpawnStatusParams>>;
 type _ReleaseParamsExact = Assert<Equal<SpawnReleaseParams, FlowSpawnReleaseParams>>;
 
@@ -253,6 +257,7 @@ void (null as unknown as [
   _ClientAssignable,
   _HelloExact,
   _InvokeParamsExact,
+  _InvokeTaskIdOptional,
   _StatusParamsExact,
   _ReleaseParamsExact,
 ]);

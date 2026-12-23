@@ -109,14 +109,21 @@ pub fn runtime(table: &dyn ProcessTable, pid: i32, uid: u32) -> Option<ProcessIn
     }
     let exe = table.executable(pid)?;
     if cfg!(windows) {
-        return trusted_runtime(table, process, &exe, &windows_installs(&exe));
+        return trusted_runtime(table, process, &exe, &windows_installs(&exe))
+            .or_else(|| super::desktop::runtime(table, process, &exe));
     }
     let Some(root) = contents(&exe) else {
         return super::desktop::runtime(table, process, &exe);
     };
-    let relative = exe
-        .strip_prefix(root.join("Resources/app/node_modules.asar.unpacked/@github"))
-        .ok()?;
+    // The bundled SDK moved from @github to @microsoft in newer VS Code
+    // builds. Keep both exact scopes under the signed VS Code bundle.
+    let relative = ["@github", "@microsoft"].into_iter().find_map(|scope| {
+        exe.strip_prefix(
+            root.join("Resources/app/node_modules.asar.unpacked")
+                .join(scope),
+        )
+        .ok()
+    })?;
     let parts: Vec<_> = relative.iter().map(|s| s.to_string_lossy()).collect();
     if parts.len() != 4
         || !parts[0].starts_with("copilot-sdk-darwin-")
@@ -261,29 +268,26 @@ pub fn hook_holds(
         .is_some_and(|launch| launch_holds(config, table, &launch, uid, sid))
 }
 
-/// One resolution of how a hook was started: the hook process, the shell
-/// between it and the runtime on Windows, and the runtime that ran it. A
-/// hook request resolves this once, and every later check uses it, so a
-/// recycled shell pid cannot lead to a different runtime partway through.
+/// One resolution of how a hook was started. Windows managed hooks now use
+/// direct `exec`, so the signed runtime is the helper's immediate parent.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Launch {
     pub hook: ProcessInfo,
-    pub shell: Option<ProcessInfo>,
     pub runtime: i32,
+    pub runtime_start: u64,
 }
 
 impl Launch {
-    /// Whether the hook and its shell are still the processes resolved.
+    /// Whether the hook and runtime still have the resolved incarnations.
     pub fn current(&self, table: &dyn ProcessTable) -> bool {
         table.process(self.hook.pid) == Some(self.hook)
-            && self
-                .shell
-                .is_none_or(|shell| table.process(shell.pid) == Some(shell))
+            && table
+                .process(self.runtime)
+                .is_some_and(|runtime| runtime.start == self.runtime_start)
     }
 }
 
-/// Whether the runtime of `launch` holds `sid`, and the hook and its shell
-/// are still the processes resolved.
+/// Whether the runtime of `launch` holds `sid` and both PIDs are unchanged.
 pub fn launch_holds(
     config: &CopilotConfig,
     table: &dyn ProcessTable,
@@ -297,30 +301,18 @@ pub fn launch_holds(
         && launch.current(table)
 }
 
-/// How a hook was started. On Unix Copilot `exec`s the command, so the
-/// hook's parent ran it. On Windows Copilot runs each hook as
-/// `powershell.exe -nop -nol -c <command>`, so the parent must be that
-/// trusted shell, of the same user and still running, and its own parent
-/// ran the hook. The shell's exact command line is the managed hook's,
-/// which `settings::caller_is_hook` checks; this names only the processes.
+/// How a hook was started. Managed hooks are direct children of the runtime
+/// on every supported platform; ordinary tool shells cannot claim a chat.
 pub fn hook_launch(table: &dyn ProcessTable, hook: &ProcessInfo) -> Option<Launch> {
-    if !cfg!(windows) {
-        return Some(Launch {
-            hook: *hook,
-            shell: None,
-            runtime: hook.parent,
-        });
+    let runtime = table.process(hook.parent)?;
+    if runtime.uid != hook.uid || table.zombie(runtime.pid) {
+        return None;
     }
-    let shell = table
-        .process(hook.parent)
-        .filter(|shell| shell.uid == hook.uid && !table.zombie(shell.pid))?;
-    let executable = table.executable(shell.pid)?;
-    (table.is_trusted_hook_shell(shell.pid, &executable) && table.process(shell.pid) == Some(shell))
-        .then_some(Launch {
-            hook: *hook,
-            shell: Some(shell),
-            runtime: shell.parent,
-        })
+    Some(Launch {
+        hook: *hook,
+        runtime: runtime.pid,
+        runtime_start: runtime.start,
+    })
 }
 
 /// The process that ran a hook; see `hook_launch`.
@@ -353,13 +345,13 @@ pub(crate) mod tests {
         "Code.exe",
         r"fd90a6deb0\resources\app\node_modules.asar.unpacked\@microsoft\copilot-sdk-win32-arm64\prebuilds\win32-arm64\copilot-runtime.exe",
     ];
-    /// Windows PowerShell, which Copilot runs a Windows hook with (pid 105).
+    /// Windows PowerShell, which ordinary Copilot tool calls may launch.
     #[cfg(windows)]
     pub(crate) const HOOK_SHELL: &str =
         r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
     /// VS Code (100) starts its utility host (101), which runs the native
     /// runtime (102) holding `SID`; 103 is a hook the runtime ran. On
-    /// Windows the runtime runs hooks through PowerShell (105).
+    /// Windows direct-exec managed hooks are also immediate runtime children.
     pub(crate) fn fixture() -> (tempfile::TempDir, CopilotConfig, FakeProcesses, PathBuf) {
         let home = tempfile::tempdir().unwrap();
         let config = CopilotConfig::from_env(&|_| None, home.path());
@@ -409,12 +401,7 @@ pub(crate) mod tests {
             .open_files
             .push(lock.clone());
         #[cfg(windows)]
-        let hook_parent = {
-            table
-                .trusted_hook_shells
-                .lock()
-                .unwrap()
-                .insert(HOOK_SHELL.into());
+        {
             table.insert(
                 105,
                 FakeProcess {
@@ -425,14 +412,11 @@ pub(crate) mod tests {
                     ..Default::default()
                 },
             );
-            105
-        };
-        #[cfg(not(windows))]
-        let hook_parent = 102;
+        }
         table.insert(
             103,
             FakeProcess {
-                parent: hook_parent,
+                parent: 102,
                 uid: 501,
                 start: 103,
                 ..Default::default()
@@ -464,6 +448,58 @@ pub(crate) mod tests {
         );
         assert!(!hook_holds(&config, &table, 104, 501, SID));
     }
+    #[cfg(not(windows))]
+    #[test]
+    fn mac_vscode_accepts_both_signed_sdk_package_roots() {
+        for package in ["@github", "@microsoft"] {
+            let (_home, config, table, _) = fixture();
+            let runtime = Path::new(ROOT).join(format!(
+                "Resources/app/node_modules.asar.unpacked/{package}/copilot-sdk-darwin-arm64/prebuilds/darwin-arm64/copilot-runtime"
+            ));
+            table.trusted_vscode.lock().unwrap().insert(runtime.clone());
+            table
+                .processes
+                .lock()
+                .unwrap()
+                .get_mut(&102)
+                .unwrap()
+                .executable = Some(runtime.clone());
+            assert_eq!(held(&config, &table, 102, 501), [SID], "{package}");
+
+            table.trusted_vscode.lock().unwrap().remove(&runtime);
+            assert!(
+                held(&config, &table, 102, 501).is_empty(),
+                "unsigned {package}"
+            );
+            table.trusted_vscode.lock().unwrap().insert(runtime);
+            table
+                .processes
+                .lock()
+                .unwrap()
+                .get_mut(&102)
+                .unwrap()
+                .parent = 100;
+            assert!(
+                held(&config, &table, 102, 501).is_empty(),
+                "wrong parent {package}"
+            );
+        }
+
+        let (_home, config, table, _) = fixture();
+        let other = Path::new(ROOT).join(
+            "Resources/app/node_modules.asar.unpacked/@other/copilot-sdk-darwin-arm64/prebuilds/darwin-arm64/copilot-runtime",
+        );
+        table.trusted_vscode.lock().unwrap().insert(other.clone());
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&102)
+            .unwrap()
+            .executable = Some(other);
+        assert!(held(&config, &table, 102, 501).is_empty());
+    }
+
     #[test]
     fn a_named_lock_or_replaced_inode_is_not_a_live_hold() {
         let (_home, config, table, lock) = fixture();
@@ -569,21 +605,11 @@ pub(crate) mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_hooks_count_only_behind_the_trusted_powershell() {
+    fn windows_hooks_count_only_as_direct_runtime_children() {
         let (_home, config, table, _) = fixture();
         assert_eq!(held(&config, &table, 102, 501), [SID]);
         assert!(hook_holds(&config, &table, 103, 501, SID));
-        // The shell itself, or a hook started straight by the runtime, is
-        // not the managed hook's process.
-        assert!(!hook_holds(&config, &table, 105, 501, SID));
-        table
-            .processes
-            .lock()
-            .unwrap()
-            .get_mut(&103)
-            .unwrap()
-            .parent = 102;
-        assert!(!hook_holds(&config, &table, 103, 501, SID));
+        // A child of an ordinary tool shell cannot claim the chat.
         table
             .processes
             .lock()
@@ -591,16 +617,15 @@ pub(crate) mod tests {
             .get_mut(&103)
             .unwrap()
             .parent = 105;
-        // An untrusted shell, or one of another user, breaks the chain.
-        table.trusted_hook_shells.lock().unwrap().clear();
         assert!(!hook_holds(&config, &table, 103, 501, SID));
         table
-            .trusted_hook_shells
+            .processes
             .lock()
             .unwrap()
-            .insert(HOOK_SHELL.into());
-        table.processes.lock().unwrap().get_mut(&105).unwrap().uid = 999;
-        assert!(!hook_holds(&config, &table, 103, 501, SID));
+            .get_mut(&103)
+            .unwrap()
+            .parent = 102;
+        assert!(hook_holds(&config, &table, 103, 501, SID));
     }
 
     #[cfg(windows)]
@@ -637,32 +662,28 @@ pub(crate) mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_resolved_launch_fails_once_its_shell_pid_is_recycled() {
+    fn a_resolved_launch_fails_once_its_runtime_pid_is_recycled() {
         let (_home, config, table, _) = fixture();
         let hook = table.process(103).unwrap();
         let launch = hook_launch(&table, &hook).unwrap();
-        assert_eq!(
-            (launch.runtime, launch.shell.map(|s| s.pid)),
-            (102, Some(105))
-        );
+        assert_eq!(launch.runtime, 102);
         assert!(launch_holds(&config, &table, &launch, 501, SID));
-        // Another PowerShell takes pid 105, started by something else.
-        let shell = table
+        // A different process takes the native runtime's PID.
+        let runtime = table
             .processes
             .lock()
             .unwrap()
-            .get_mut(&105)
+            .get_mut(&102)
             .unwrap()
             .clone();
         table.insert(
-            105,
+            102,
             FakeProcess {
                 start: 999,
                 parent: 100,
-                ..shell
+                ..runtime
             },
         );
-        assert!(!launch.current(&table));
         assert!(!launch_holds(&config, &table, &launch, 501, SID));
     }
 

@@ -1,0 +1,985 @@
+{
+ "_source": "Grok 1.0.116 (grok-native d45bc0d81417) over ACP, as Agent Relay runs it: `grok agent stdio` driven by a minimal ACP client (initialize, session/new, session/prompt asking it to call ask_user_question once), captured live on 2026-12-21. `input` is the stdin of a capture hook (PreToolUse, matcher \"AskUserQuestion\", in <project>/.claude/settings.json) that Grok ran for its own ask_user_question. `hook_environment` is that hook process's GROK_SESSION_ID and GROK_HOOK_EVENT. `hook_output` is what it printed: a deny with the exact reason Agent Relay's core gives for question q0123abcd sent to @triage. `acp` is, in order, every frame Grok sent the client from session/new on of these kinds: the session/new result; session/update agent_message_chunk, tool_call and tool_call_update; Grok's pre_tool_use hook notifications (hook_run_started, hook_execution, hook_annotation); _x.ai/session/prompt_complete; and the session/prompt result. Other notifications (models, MCP status, usage, the stop hooks) are left out. Grok sent the client no request. `global_claude_settings_pre_tool_use` is the PreToolUse list of ~/.claude/settings.json as it stood during the run (paths replaced): its entry [1] is Agent Relay's installed claude-question-hook (matcher \"AskUserQuestion\"), and hook_execution shows global/settings:pre_tool_use[1] running for the same call; this scratch session was not on the relay, so it let the call through. Only home-directory paths are replaced and token-usage _meta is dropped.",
+ "input": {
+  "hookEventName": "pre_tool_use",
+  "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+  "cwd": "/home/user/project",
+  "workspaceRoot": "/home/user/project",
+  "timestamp": "2026-12-21T20:01:54.784658492+00:00",
+  "transcriptPath": "/home/user/.grok/sessions/%2Fhome%2Fuser%2Fproject/01a29a32-33a0-7771-9f19-c8ead0b59329/updates.jsonl",
+  "permissionMode": "bypassPermissions",
+  "toolName": "ask_user_question",
+  "toolUseId": "call-670e6a7f-4144-4d8e-82ed-511ae436e7f9-0",
+  "toolInput": {
+   "questions": [
+    {
+     "question": "Which database should I use?",
+     "options": [
+      {
+       "label": "Postgres",
+       "description": "Relational"
+      },
+      {
+       "label": "SQLite",
+       "description": "Embedded"
+      }
+     ]
+    }
+   ]
+  },
+  "toolInputTruncated": false,
+  "hook_event_name": "PreToolUse",
+  "session_id": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+  "transcript_path": "/home/user/.grok/sessions/%2Fhome%2Fuser%2Fproject/01a29a32-33a0-7771-9f19-c8ead0b59329/updates.jsonl",
+  "permission_mode": "bypassPermissions",
+  "tool_name": "ask_user_question",
+  "tool_input": {
+   "questions": [
+    {
+     "question": "Which database should I use?",
+     "options": [
+      {
+       "label": "Postgres",
+       "description": "Relational"
+      },
+      {
+       "label": "SQLite",
+       "description": "Embedded"
+      }
+     ]
+    }
+   ]
+  },
+  "tool_use_id": "call-670e6a7f-4144-4d8e-82ed-511ae436e7f9-0"
+ },
+ "hook_environment": {
+  "GROK_SESSION_ID": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+  "GROK_HOOK_EVENT": "pre_tool_use"
+ },
+ "hook_output": {
+  "hookSpecificOutput": {
+   "hookEventName": "PreToolUse",
+   "permissionDecision": "deny",
+   "permissionDecisionReason": "Sent to @triage over Agent Relay as question q0123abcd; keep working on what does not depend on it and act on the reply when it arrives as a message. It expires in 30 min."
+  }
+ },
+ "acp": [
+  {
+   "jsonrpc": "2.0",
+   "id": 2,
+   "result": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329"
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": "I'll"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " ask"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " that"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " question"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " now"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": "."
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "tool_call",
+     "toolCallId": "call-670e6a7f-4144-4d8e-82ed-511ae436e7f9-0",
+     "title": "ask_user_question",
+     "rawInput": {
+      "questions": [
+       {
+        "question": "Which database should I use?",
+        "options": [
+         {
+          "label": "Postgres",
+          "description": "Relational"
+         },
+         {
+          "label": "SQLite",
+          "description": "Embedded"
+         }
+        ]
+       }
+      ]
+     },
+     "_meta": {
+      "x.ai/tool": {
+       "version": 1,
+       "name": "ask_user_question",
+       "kind": "ask_user",
+       "namespace": "grok_build",
+       "label": "Ask User",
+       "read_only": true
+      }
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "_x.ai/session_notification",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "hook_run_started",
+     "event_name": "pre_tool_use",
+     "tool_name": "ask_user_question",
+     "count": 2
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "_x.ai/session_notification",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "hook_execution",
+     "event_name": "pre_tool_use",
+     "tool_name": "ask_user_question",
+     "runs": [
+      {
+       "name": "global/settings:pre_tool_use[1].hooks[0]",
+       "status": {
+        "status": "success",
+        "elapsed_ms": 47
+       }
+      },
+      {
+       "name": "project/settings:pre_tool_use[0].hooks[0]",
+       "status": {
+        "status": "failed",
+        "error": "denied: Sent to @triage over Agent Relay as question q0123abcd; keep working on what does not depend on it and act on the reply when it arrives as a message. It expires in 30 min.",
+        "elapsed_ms": 7,
+        "blocked": true
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "_x.ai/session_notification",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "hook_annotation",
+     "message": "`ask_user_question` blocked by project/settings: Sent to @triage over Agent Relay as question q0123abcd; keep working on what does not depend on it and act on the reply when it arrives as a message. It expires in 30 min.",
+     "kind": "tool_outcome"
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "tool_call_update",
+     "toolCallId": "call-670e6a7f-4144-4d8e-82ed-511ae436e7f9-0",
+     "status": "failed",
+     "content": [
+      {
+       "type": "content",
+       "content": {
+        "type": "text",
+        "text": "Hook denied: Sent to @triage over Agent Relay as question q0123abcd; keep working on what does not depend on it and act on the reply when it arrives as a message. It expires in 30 min."
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": "RESULT"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": ":"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " Hook"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " denied"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": ":"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " Sent"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " to"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " @"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": "tri"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": "age"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " over"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " Agent"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " Relay"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " as"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " question"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " q"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": "012"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": "3"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": "abcd"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": ";"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " keep"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " working"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " on"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " what"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " does"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " not"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " depend"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " on"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " it"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " and"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " act"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " on"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " the"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " reply"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " when"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " it"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " arrives"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " as"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " a"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " message"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": "."
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " It"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " expires"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " in"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " "
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": "30"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": " min"
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "session/update",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "update": {
+     "sessionUpdate": "agent_message_chunk",
+     "content": {
+      "type": "text",
+      "text": "."
+     }
+    }
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "method": "_x.ai/session/prompt_complete",
+   "params": {
+    "sessionId": "01a29a32-33a0-7771-9f19-c8ead0b59329",
+    "promptId": "40523cbc-853f-46f5-b1d2-58322ae7f08e",
+    "stopReason": "end_turn",
+    "agentResult": null
+   }
+  },
+  {
+   "jsonrpc": "2.0",
+   "id": 3,
+   "result": {
+    "stopReason": "end_turn"
+   }
+  }
+ ],
+ "global_claude_settings_pre_tool_use": [
+  {
+   "matcher": "^(mcp__agent-relay-alpha__[A-Za-z0-9_-]+|mcp__agent-relay-sessions__[A-Za-z0-9_-]+|mcp__plugin_[^_]([^_]|_[^_])*_agent-relay-sessions__[A-Za-z0-9_-]+|mcp__claude_ai_[Aa][Gg][Ee][Nn][Tt][_-]?[Rr][Ee][Ll][Aa][Yy](-([^_]|_[^_])+|_[^_]([^_]|_[^_])*)?__[A-Za-z0-9_-]+)$",
+   "hooks": [
+    {
+     "type": "command",
+     "command": "/home/user/.local/bin/agent-relay-probe claude-attestation-hook --server agent-relay-alpha --socket /run/user/1000/agent-relay-alpha/relay.sock",
+     "timeout": 5
+    }
+   ]
+  },
+  {
+   "matcher": "AskUserQuestion",
+   "hooks": [
+    {
+     "type": "command",
+     "command": "/home/user/.local/lib/agent-relay-alpha/2026.12.2-beta.8/usr/lib/agent-relay/agent-relay-probe claude-question-hook --profile=alpha --socket /run/user/1000/agent-relay-alpha/relay.sock",
+     "timeout": 30
+    }
+   ]
+  }
+ ]
+}
