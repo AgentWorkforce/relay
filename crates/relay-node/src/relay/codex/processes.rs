@@ -599,14 +599,23 @@ pub fn needs_probe_reply_client(table: &dyn ProcessTable, uid: u32, thread: &str
         if !table.process(pid).is_some_and(|process| process.uid == uid) {
             return false;
         }
-        // The kernel's lock evidence is cheap; verifying an executable is
-        // not, so only a process that holds the thread is verified.
-        let locked = codex_locked_threads(table, pid);
-        locked.contains(&thread)
-            && resume_argument(&table.arguments(pid)).map(str::to_lowercase) != Some(thread.clone())
-            && table
+        let mut trusted = || {
+            table
                 .executable(pid)
                 .is_some_and(|exe| trust.trusted(table, &exe))
+        };
+        let holds_lock = || {
+            codex_locked_threads(table, pid).contains(&thread)
+                && resume_argument(&table.arguments(pid)).map(str::to_lowercase)
+                    != Some(thread.clone())
+        };
+        // On Windows a handle walk can hit a filesystem driver even if the
+        // process has nothing to do with Codex. Verify its image first.
+        if cfg!(windows) {
+            trusted() && holds_lock()
+        } else {
+            holds_lock() && trusted()
+        }
     })
 }
 
@@ -975,10 +984,11 @@ pub(crate) mod tests {
         );
     }
 
-    /// A table that counts trust checks.
+    /// A table that counts trust checks and open-file reads.
     struct Counting {
         inner: FakeProcesses,
         checks: Mutex<Vec<PathBuf>>,
+        file_reads: Mutex<Vec<i32>>,
     }
 
     impl ProcessTable for Counting {
@@ -999,6 +1009,7 @@ pub(crate) mod tests {
             self.inner.command_line(pid)
         }
         fn open_files(&self, pid: i32) -> Vec<PathBuf> {
+            self.file_reads.lock().unwrap().push(pid);
             self.inner.open_files(pid)
         }
         fn cwd(&self, pid: i32) -> Option<PathBuf> {
@@ -1016,6 +1027,7 @@ pub(crate) mod tests {
         let table = Counting {
             inner: trusted_table(),
             checks: Mutex::default(),
+            file_reads: Mutex::default(),
         };
         table
             .inner
@@ -1926,6 +1938,34 @@ pub(crate) mod tests {
         );
         assert!(!resumed_without_lock(&table, UID, SESSION));
         assert!(!resumed_without_lock(&table, UID, "not-a-thread"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_probe_reply_scan_skips_handles_of_unrelated_processes() {
+        let table = Counting {
+            inner: trusted_table(),
+            checks: Mutex::default(),
+            file_reads: Mutex::default(),
+        };
+        table.inner.insert(
+            600,
+            FakeProcess {
+                executable: Some(PathBuf::from("other.exe")),
+                open_files: vec![lock(SESSION)],
+                ..process(1, 10)
+            },
+        );
+        table.inner.insert(
+            601,
+            FakeProcess {
+                open_files: vec![lock(OTHER)],
+                ..codex_process(11, &["codex"])
+            },
+        );
+        assert!(!needs_probe_reply_client(&table, UID, SESSION));
+        assert_eq!(*table.file_reads.lock().unwrap(), [601]);
+        assert!(needs_probe_reply_client(&table, UID, OTHER));
     }
 
     // Review (local.rs reply hint): only a Codex that can vouch for its
