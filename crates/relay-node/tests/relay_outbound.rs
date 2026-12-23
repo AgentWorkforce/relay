@@ -7778,6 +7778,102 @@ async fn a_send_token_names_only_a_session_its_callers_host_holds() {
     h.stop().await;
 }
 
+// The bridge Aside's daemon starts names the chat it acts for in a header; the
+// claim counts only when the directory verifies it and the chat is registered,
+// and only on three routes.
+#[tokio::test]
+async fn an_aside_bridge_acts_only_as_a_verified_registered_chat() {
+    const CHAT: &str = "yowN_0123-abcdeF";
+    const OTHER: &str = "zowN_0123-abcdeF";
+    let h = Harness::start().await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let row = |id: &str| {
+        let mut row = session(SessionKind::Aside, id, "/unused");
+        row.directory = None;
+        row
+    };
+    let bridge = 4900;
+    h.sessions.0.lock().unwrap().push(row(CHAT));
+    h.sessions
+        .call_from_host(bridge, vec![row(CHAT), row(OTHER)]);
+    let call = |pid: i32, method: &'static str, path: &'static str, claim: Option<&str>| {
+        let mut request = Request {
+            method: method.into(),
+            path: path.into(),
+            ..Request::default()
+        };
+        if path == "/send" {
+            request.query = vec![("to".into(), "alice".into())];
+            request.body = b"hello".to_vec();
+            request
+                .headers
+                .insert("content-type".into(), "text/plain".into());
+        }
+        if let Some(claim) = claim {
+            request
+                .headers
+                .insert("x-relay-aside-session".into(), claim.into());
+        }
+        let outbound = &h.outbound;
+        let uid = agent_relay_node::relay::peer::current_uid();
+        async move { outbound.handle(pid, uid, &request).await }
+    };
+
+    // Verified, and not on the relay: the person has not turned it on.
+    let refused = call(bridge, "GET", "/whoami", Some(CHAT))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code.as_str()),
+        (403, "not_a_relay_session")
+    );
+
+    h.core
+        .register_target(&Target::new(SessionKind::Aside, CHAT), Some("trip"), None)
+        .await
+        .unwrap();
+    let who = call(bridge, "GET", "/whoami", Some(CHAT)).await.unwrap();
+    assert_eq!(who["name"], "trip");
+    assert_eq!(who["session_id"], CHAT);
+    assert!(call(bridge, "GET", "/agents", Some(CHAT)).await.is_ok());
+    let sent = call(bridge, "POST", "/send", Some(CHAT)).await.unwrap();
+    assert_eq!(sent["from"], "trip");
+
+    let before = h.fake.calls("POST", "/v1/dm").len();
+    // No claim, another chat of the same daemon, or one it does not run.
+    for (claim, code) in [
+        (None, "not_a_relay_session"),
+        (Some(OTHER), "not_a_relay_session"),
+        (Some("nope-nope"), "aside_session_not_verified"),
+        (Some(""), "aside_session_not_verified"),
+    ] {
+        let refused = call(bridge, "POST", "/send", claim).await.unwrap_err();
+        assert_eq!(
+            (refused.status, refused.code.as_str()),
+            (403, code),
+            "{claim:?}"
+        );
+    }
+    // A process elsewhere, and a registered Codex session that makes a claim.
+    h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    for pid in [4901, IN_CODEX] {
+        let refused = call(pid, "POST", "/send", Some(CHAT)).await.unwrap_err();
+        assert_eq!(refused.code, "aside_session_not_verified");
+    }
+    for (method, path) in [
+        ("POST", "/register"),
+        ("DELETE", "/register"),
+        ("GET", "/messages"),
+        ("POST", "/owner/questions"),
+        ("POST", "/setup/auto-activate"),
+    ] {
+        let refused = call(bridge, method, path, Some(CHAT)).await.unwrap_err();
+        assert_eq!(refused.code, "aside_route_not_allowed", "{path}");
+    }
+    assert_eq!(h.fake.calls("POST", "/v1/dm").len(), before);
+    h.stop().await;
+}
+
 // A registered Pi or Oh My Pi session's tools are that session on the socket:
 // they read whoami and the roster and send as it.
 #[tokio::test]

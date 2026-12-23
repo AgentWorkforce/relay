@@ -479,6 +479,21 @@ impl SessionDirectory for LocalSessions {
         (self.table.process(pid) == Some(caller)).then_some(row)
     }
 
+    fn aside_bridge_caller(&self, pid: i32, session_id: &str) -> Option<DiscoveredSession> {
+        // A caller the kernel can name is that session, whatever it claims:
+        // an agent Aside's daemon runs, say.
+        if !matches!(self.caller(pid), Err(CallerMiss::Unattributed)) {
+            return None;
+        }
+        crate::relay::aside::bridge_session(
+            &self.config.aside,
+            &*self.table,
+            self.config.uid,
+            pid,
+            session_id,
+        )
+    }
+
     fn opencode_plugin_caller(&self, pid: i32, session_id: &str) -> Option<DiscoveredSession> {
         if !self.config.opencode_open || !crate::relay::opencode::is_session_id(session_id) {
             return None;

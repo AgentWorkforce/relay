@@ -11,11 +11,11 @@ const CHAT: &str = "yowN_0123-abcdeF";
 const MESSAGE: &str = "msg-1";
 const PROFILE: &str = "0f0e0d0c-0b0a-4908-8706-050403020100";
 
-pub(super) struct World {
+struct World {
     _home: tempfile::TempDir,
-    pub config: AsideConfig,
-    pub table: FakeProcesses,
-    pub db: Connection,
+    config: AsideConfig,
+    table: FakeProcesses,
+    db: Connection,
     log: PathBuf,
 }
 
@@ -27,7 +27,7 @@ fn text() -> String {
     )
 }
 
-pub(super) fn world() -> World {
+fn world() -> World {
     let home = tempfile::tempdir().unwrap();
     let mut config = AsideConfig::from_env(&|_| None, home.path());
     config.supported = true;
@@ -72,7 +72,7 @@ pub(super) fn world() -> World {
 }
 
 impl World {
-    pub fn chat(&self, id: &str, source: &str) {
+    fn chat(&self, id: &str, source: &str) {
         self.db
             .execute(
                 "INSERT INTO sessions (id, title, trigger) VALUES (?1, 'Plan a trip', ?2)",
@@ -98,7 +98,7 @@ impl World {
             .map_or(0, |log| log.lines().count())
     }
 
-    pub fn daemon_path(&self) -> PathBuf {
+    fn daemon_path(&self) -> PathBuf {
         self.config
             .daemons
             .join("mac-arm64/1/Aside Daemon.app/Contents/MacOS/aside-daemon")
@@ -494,4 +494,88 @@ fn no_answer_from_a_turn_that_is_open_stopped_shared_or_unfamiliar() {
         .execute("UPDATE session_turns SET steering_messages = '[{}]'", [])
         .unwrap();
     assert_eq!(steered.answer(), None);
+}
+
+const BRIDGE: i32 = 50;
+
+/// The chat has a turn running, and the daemon started a bridge.
+fn bridged() -> World {
+    let world = world();
+    world.turn(user("do it"), Value::Null, false, false);
+    world
+        .db
+        .execute("UPDATE sessions SET status = 'running'", [])
+        .unwrap();
+    world.table.insert(BRIDGE, child_of(DAEMON));
+    world
+}
+
+fn child_of(parent: i32) -> FakeProcess {
+    FakeProcess {
+        parent,
+        uid: UID,
+        start: 9,
+        executable: Some("/opt/agent-relay-probe".into()),
+        ..Default::default()
+    }
+}
+
+impl World {
+    fn claims(&self, pid: i32, id: &str) -> bool {
+        bridge_session(&self.config, &self.table, UID, pid, id).is_some()
+    }
+}
+
+#[test]
+fn a_bridge_the_daemon_started_speaks_for_a_chat_mid_turn() {
+    let world = bridged();
+    let row = bridge_session(&world.config, &world.table, UID, BRIDGE, CHAT).unwrap();
+    assert_eq!(row.target, Target::new(SessionKind::Aside, CHAT));
+}
+
+#[test]
+fn a_bridge_not_started_by_the_daemon_itself_is_refused() {
+    let world = bridged();
+    // Under the daemon, but not its own child: a chat's shell's command.
+    world.table.insert(51, child_of(BRIDGE));
+    assert!(!world.claims(51, CHAT));
+    // Outside it, another user's, or gone.
+    world.table.insert(52, child_of(1));
+    assert!(!world.claims(52, CHAT));
+    world.table.insert(
+        53,
+        FakeProcess {
+            uid: UID + 1,
+            ..child_of(DAEMON)
+        },
+    );
+    assert!(!world.claims(53, CHAT));
+    assert!(!world.claims(54, CHAT));
+    // The daemon itself, or one Aside did not sign.
+    assert!(!world.claims(DAEMON, CHAT));
+    world.table.trusted_aside.lock().unwrap().clear();
+    assert!(!world.claims(BRIDGE, CHAT));
+}
+
+#[test]
+fn a_claim_on_a_chat_that_is_not_mid_turn_or_not_the_persons_is_refused() {
+    for change in [
+        "UPDATE sessions SET status = 'idle'",
+        "UPDATE sessions SET status = 'suspended'",
+        "UPDATE session_turns SET finished_at = 1",
+        "UPDATE session_turns SET aborted_at = 1",
+        "DELETE FROM session_turns",
+        "UPDATE sessions SET incognito = 1",
+        "UPDATE sessions SET archived_at = 1",
+        "ALTER TABLE sessions RENAME COLUMN status TO state",
+    ] {
+        let world = bridged();
+        assert!(world.claims(BRIDGE, CHAT));
+        world.db.execute_batch(change).unwrap();
+        assert!(!world.claims(BRIDGE, CHAT), "{change}");
+    }
+    let world = bridged();
+    for id in ["another-chat", "", "' OR 1=1 --"] {
+        assert!(!world.claims(BRIDGE, id), "{id}");
+    }
 }

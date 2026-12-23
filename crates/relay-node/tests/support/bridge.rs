@@ -295,6 +295,11 @@ impl SessionDirectory for FakeSessions {
             .cloned()
     }
 
+    /// The Aside chats the daemon above `pid` is running (`.13`).
+    fn aside_bridge_caller(&self, pid: i32, session_id: &str) -> Option<DiscoveredSession> {
+        self.caller_among_held(pid, &Target::new(SessionKind::Aside, session_id))
+    }
+
     /// Activation admits a session the test names (`.8`) once it is live
     /// and its folder is known, as the real check needs.
     fn auto_activates(&self, session: &DiscoveredSession) -> bool {

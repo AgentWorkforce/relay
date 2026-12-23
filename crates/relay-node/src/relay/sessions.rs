@@ -399,6 +399,14 @@ pub trait SessionDirectory: Send + Sync + 'static {
         None
     }
 
+    /// The Aside chat `session_id`, when `pid` is a direct child of this
+    /// user's Aside daemon and that chat has a turn running
+    /// (`relay::aside::bridge_session`, which says what this cannot show).
+    /// May block.
+    fn aside_bridge_caller(&self, _pid: i32, _session_id: &str) -> Option<DiscoveredSession> {
+        None
+    }
+
     /// The OpenCode session `session_id`, when `pid` is itself an OpenCode
     /// process of this user's running Agent Relay's plugin (not a process
     /// under one) whose plugin record holds that session: the plugin asking

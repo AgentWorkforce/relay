@@ -24,7 +24,8 @@
 //! chat's queue and turns, and never sent again.
 //!
 //! **Callers.** The daemon runs every chat, so a process under it is no one
-//! chat ([`is_daemon`]) and never the person.
+//! chat ([`is_daemon`]) and never the person. A bridge the daemon started may
+//! claim one, and [`bridge_session`] checks what can be checked.
 //!
 //! Aside's daemon is known only on macOS; elsewhere no chat is listed and
 //! delivery says why.
@@ -41,9 +42,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod bridge;
 mod journal;
 #[cfg(all(test, unix))]
 mod tests;
+
+pub use bridge::bridge_session;
 
 /// Whether Aside, as this module knows it, runs on this platform.
 pub const SUPPORTED: bool = cfg!(target_os = "macos");

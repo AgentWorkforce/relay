@@ -543,6 +543,12 @@ the bridge socket is for UIs, the relay-send socket for sessions
   session's identity, and a lock file's recorded pid counts only while that
   pid still holds the lock. A process inside no supported session is
   `not_a_relay_session`; another user's is `not_this_user`.
+- **Aside's bridge.** Aside's daemon runs every Aside chat, so a process
+  under it is unattributed. An MCP bridge that is the daemon's direct child
+  may claim a chat with `X-Relay-Aside-Session`, on `GET /whoami`,
+  `GET /agents` and `POST /send` only; the chat must be registered and
+  mid-turn. [Aside chats](../../../docs/harnesses/aside.md) has the
+  contract, its errors and what it does not prove.
 - **Codex hooks.** PostToolUse and Stop bind a nonempty hook `turn_id` to
   the requested thread's active turn in its locally resolved, kernel-held
   rollout, alongside the trusted writer and captured file-birth checks.
