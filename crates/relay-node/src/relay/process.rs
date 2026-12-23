@@ -215,6 +215,11 @@ pub trait ProcessTable: Send + Sync {
     }
     /// The paths of the files the process has open.
     fn open_files(&self, pid: i32) -> Vec<PathBuf>;
+    /// Use this when a completed empty scan has a different meaning from an
+    /// incomplete one.
+    fn scan_open_files(&self, pid: i32) -> Result<Vec<PathBuf>, OpenFilesError> {
+        Ok(self.open_files(pid))
+    }
     /// Each open file with the birth time of the inode the process holds.
     /// The default stats `open_files` paths. System tables override it so a
     /// path replaced after the descriptor was opened cannot change the age.
@@ -226,6 +231,10 @@ pub trait ProcessTable: Send + Sync {
                 path,
             })
             .collect()
+    }
+    /// The scan outcome together with the held files' inode information.
+    fn scan_opened_files(&self, pid: i32) -> Result<Vec<OpenedFile>, OpenFilesError> {
+        Ok(self.opened_files(pid))
     }
     fn cwd(&self, pid: i32) -> Option<PathBuf>;
     /// Whether the kernel reports a listening TCP socket on this exact
@@ -253,6 +262,14 @@ pub trait ProcessTable: Send + Sync {
 pub struct OpenedFile {
     pub path: PathBuf,
     pub birth_ns: Option<i128>,
+}
+
+/// Why the process table could not finish an open-file scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenFilesError {
+    TimedOut,
+    Saturated,
+    Unavailable,
 }
 
 /// Whether Claude Code's recorded `procStart` names this very process, so a
@@ -345,11 +362,19 @@ pub fn codex_locked_threads(
     table: &dyn ProcessTable,
     pid: i32,
 ) -> std::collections::BTreeSet<String> {
-    table
-        .open_files(pid)
+    scan_codex_locked_threads(table, pid).unwrap_or_default()
+}
+
+/// The writer locks from a completed open-file scan.
+pub(crate) fn scan_codex_locked_threads(
+    table: &dyn ProcessTable,
+    pid: i32,
+) -> Result<BTreeSet<String>, OpenFilesError> {
+    let files = table.scan_open_files(pid)?;
+    Ok(files
         .iter()
         .filter_map(|path| codex_thread_of_lock(path))
-        .collect()
+        .collect())
 }
 
 /// The thread after the last `resume` in `arguments`.
@@ -752,7 +777,9 @@ pub(crate) fn codex_process_vouches_for_thread(
     thread: &str,
 ) -> bool {
     let thread = thread.to_lowercase();
-    let files = table.opened_files(pid);
+    let Ok(files) = table.scan_opened_files(pid) else {
+        return false;
+    };
     let app_server = table.arguments(pid).iter().any(|arg| arg == "app-server");
     vouches_from(&files, app_server, &thread)
 }

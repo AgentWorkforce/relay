@@ -74,20 +74,22 @@ struct OpenFilesWalks {
 struct OpenFilesSlot<'a>(&'a OpenFilesWalks);
 
 impl OpenFilesWalks {
-    fn acquire(&self, deadline: Instant) -> Option<OpenFilesSlot<'_>> {
+    fn acquire(&self, deadline: Instant) -> Result<OpenFilesSlot<'_>, OpenFilesError> {
         let mut active = self.active.lock().unwrap();
         while *active >= MAX_OPEN_FILES_WALKS {
-            let remaining = deadline.checked_duration_since(Instant::now())?;
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(OpenFilesError::Saturated)?;
             active = self.available.wait_timeout(active, remaining).unwrap().0;
         }
         if Instant::now() >= deadline {
             // We may be the only waiter a finished walk woke. Pass that
             // wake to another waiter while the slot is still free.
             self.available.notify_one();
-            return None;
+            return Err(OpenFilesError::TimedOut);
         }
         *active += 1;
-        Some(OpenFilesSlot(self))
+        Ok(OpenFilesSlot(self))
     }
 }
 
@@ -387,20 +389,20 @@ impl Drop for HandleWalk {
 
 /// Get just this process's handle values. Do not capture names in the
 /// snapshot: the file type must be checked before asking for a name.
-fn process_handles(process: &Owned, deadline: Instant) -> Option<Vec<usize>> {
+fn process_handles(process: &Owned, deadline: Instant) -> Result<Vec<usize>, OpenFilesError> {
     let mut snapshot = std::ptr::null_mut();
     // SAFETY: process is live as a handle and snapshot points to writable storage.
     if unsafe { PssCaptureSnapshot(process.0, PSS_CAPTURE_HANDLES, 0, &mut snapshot) }
         != ERROR_SUCCESS
     {
-        return None;
+        return Err(OpenFilesError::Unavailable);
     }
     let snapshot = HandleSnapshot(snapshot);
 
     let mut walk = std::ptr::null_mut();
     // SAFETY: null chooses the default allocator. The output is writable.
     if unsafe { PssWalkMarkerCreate(std::ptr::null(), &mut walk) } != ERROR_SUCCESS {
-        return None;
+        return Err(OpenFilesError::Unavailable);
     }
     let walk = HandleWalk(walk);
     let mut handles = Vec::new();
@@ -419,11 +421,11 @@ fn process_handles(process: &Owned, deadline: Instant) -> Option<Vec<usize>> {
         };
         match status {
             ERROR_SUCCESS => handles.push(entry.Handle as usize),
-            ERROR_NO_MORE_ITEMS => return Some(handles),
-            _ => return None,
+            ERROR_NO_MORE_ITEMS => return Ok(handles),
+            _ => return Err(OpenFilesError::Unavailable),
         }
     }
-    Some(Vec::new())
+    Err(OpenFilesError::TimedOut)
 }
 
 /// `SystemExtendedHandleInformation`, the handle table with full-width
@@ -457,7 +459,7 @@ struct HandleTableHeader {
 }
 
 /// The handle values `pid` holds, from the system handle table.
-fn system_handles_of(pid: u32, deadline: Instant) -> Vec<usize> {
+fn system_handles_of(pid: u32, deadline: Instant) -> Result<Vec<usize>, OpenFilesError> {
     let mut size: usize = 4 << 20;
     while Instant::now() < deadline {
         let mut buffer = vec![0u64; size / 8];
@@ -474,45 +476,51 @@ fn system_handles_of(pid: u32, deadline: Instant) -> Vec<usize> {
         if status == STATUS_INFO_LENGTH_MISMATCH {
             size = (size * 2).max(needed as usize + (1 << 20));
             if size > MAX_HANDLE_TABLE {
-                return Vec::new();
+                return Err(OpenFilesError::Unavailable);
             }
             continue;
         }
         if status < 0 {
-            return Vec::new();
+            return Err(OpenFilesError::Unavailable);
         }
         let header = std::mem::size_of::<HandleTableHeader>();
         let room = (buffer.len() * 8).saturating_sub(header) / std::mem::size_of::<HandleEntry>();
-        // SAFETY: the kernel wrote a header and `count` entries, bounded by
-        // what the buffer can hold; entries start 8-byte aligned.
+        // SAFETY: the kernel wrote a header. Validate its entry count
+        // before reading the aligned entries.
         let entries = unsafe {
-            let count = (*(buffer.as_ptr() as *const HandleTableHeader))
-                .count
-                .min(room);
+            let count = (*(buffer.as_ptr() as *const HandleTableHeader)).count;
+            if count > room {
+                return Err(OpenFilesError::Unavailable);
+            }
             let first = (buffer.as_ptr() as *const u8).add(header) as *const HandleEntry;
             std::slice::from_raw_parts(first, count)
         };
-        return entries
+        return Ok(entries
             .iter()
             .filter(|entry| entry.process == pid as usize)
             .map(|entry| entry.handle)
-            .collect();
+            .collect());
     }
-    Vec::new()
+    Err(OpenFilesError::TimedOut)
 }
 
 /// The disk files `pid` has open, with the creation time of each.
-fn open_disk_files(pid: u32, deadline: Instant) -> Vec<OpenedFile> {
+fn open_disk_files(pid: u32, deadline: Instant) -> Result<Vec<OpenedFile>, OpenFilesError> {
     let snapshot_process = Owned::process(pid, PROCESS_DUP_HANDLE | PROCESS_QUERY_INFORMATION);
-    let handles = snapshot_process
+    let native_handles = snapshot_process
         .as_ref()
-        .and_then(|process| process_handles(process, deadline));
+        .map_or(Err(OpenFilesError::Unavailable), |process| {
+            process_handles(process, deadline)
+        });
     // Preserve evidence for a process that allows duplication but denies the
     // query right, or if its per-process snapshot cannot be taken.
-    let Some(process) = snapshot_process.or_else(|| Owned::process(pid, PROCESS_DUP_HANDLE)) else {
-        return Vec::new();
+    let process = snapshot_process
+        .or_else(|| Owned::process(pid, PROCESS_DUP_HANDLE))
+        .ok_or(OpenFilesError::Unavailable)?;
+    let handles = match native_handles {
+        Err(OpenFilesError::Unavailable) => system_handles_of(pid, deadline)?,
+        result => result?,
     };
-    let handles = handles.unwrap_or_else(|| system_handles_of(pid, deadline));
     // SAFETY: the pseudo-handle of this process needs no closing.
     let me = unsafe { GetCurrentProcess() };
     let files = handles
@@ -552,9 +560,9 @@ fn open_disk_files(pid: u32, deadline: Instant) -> Vec<OpenedFile> {
         .collect();
     // An incomplete list cannot be used to prove a process holds one thread.
     if Instant::now() >= deadline {
-        return Vec::new();
+        return Err(OpenFilesError::TimedOut);
     }
-    files
+    Ok(files)
 }
 
 /// The listening TCP sockets of `family` (`AF_INET` or `AF_INET6`) as the
@@ -862,33 +870,42 @@ impl ProcessTable for SystemProcesses {
     }
 
     fn open_files(&self, pid: i32) -> Vec<PathBuf> {
-        self.opened_files(pid)
-            .into_iter()
-            .map(|file| file.path)
-            .collect()
+        self.scan_open_files(pid).unwrap_or_default()
     }
 
     fn opened_files(&self, pid: i32) -> Vec<OpenedFile> {
-        let Some(raw) = u32::try_from(pid).ok().filter(|pid| *pid > 0) else {
-            return Vec::new();
-        };
+        self.scan_opened_files(pid).unwrap_or_default()
+    }
+
+    fn scan_open_files(&self, pid: i32) -> Result<Vec<PathBuf>, OpenFilesError> {
+        Ok(self
+            .scan_opened_files(pid)?
+            .into_iter()
+            .map(|file| file.path)
+            .collect())
+    }
+
+    fn scan_opened_files(&self, pid: i32) -> Result<Vec<OpenedFile>, OpenFilesError> {
+        let raw = u32::try_from(pid)
+            .ok()
+            .filter(|pid| *pid > 0)
+            .ok_or(OpenFilesError::Unavailable)?;
         let deadline = Instant::now() + OPEN_FILES_TIMEOUT;
-        let Some(slot) = OPEN_FILES_WALKS.acquire(deadline) else {
-            return Vec::new();
-        };
+        let slot = OPEN_FILES_WALKS.acquire(deadline)?;
         let (send, receive) = mpsc::channel();
-        let started = std::thread::Builder::new()
+        let _worker = std::thread::Builder::new()
             .name("process-open-files".into())
             .spawn(move || {
                 let _slot = slot;
                 let _ = send.send(open_disk_files(raw, deadline));
-            });
-        if started.is_err() {
-            return Vec::new();
-        }
+            })
+            .map_err(|_| OpenFilesError::Unavailable)?;
         receive
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .unwrap_or_default()
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => OpenFilesError::TimedOut,
+                mpsc::RecvTimeoutError::Disconnected => OpenFilesError::Unavailable,
+            })?
     }
 
     fn cwd(&self, pid: i32) -> Option<PathBuf> {
@@ -1106,12 +1123,13 @@ mod tests {
                 complete.recv_timeout(Duration::ZERO),
                 Err(mpsc::RecvTimeoutError::Timeout)
             );
-            assert!(walks
-                .acquire(Instant::now() + Duration::from_millis(20))
-                .is_none());
+            assert!(matches!(
+                walks.acquire(Instant::now() + Duration::from_millis(20)),
+                Err(OpenFilesError::Saturated)
+            ));
             release.send(()).unwrap();
             complete.recv_timeout(OPEN_FILES_TIMEOUT).unwrap();
-            assert!(walks.acquire(deadline()).is_some());
+            assert!(walks.acquire(deadline()).is_ok());
         });
     }
 

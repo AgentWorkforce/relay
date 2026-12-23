@@ -9,7 +9,7 @@
 //! Questions whose answer must be current, whether a process is gone or a
 //! zombie, and whether it owns a listener, always go to the kernel.
 
-use super::{CommandLine, OpenedFile, ProcessInfo, ProcessTable, StartClock};
+use super::{CommandLine, OpenFilesError, OpenedFile, ProcessInfo, ProcessTable, StartClock};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -38,8 +38,8 @@ struct Facts {
     command_line: OnceLock<CommandLine>,
     #[cfg(windows)]
     arguments: OnceLock<Vec<String>>,
-    open_files: OnceLock<Vec<PathBuf>>,
-    opened_files: OnceLock<Vec<OpenedFile>>,
+    open_files: OnceLock<Result<Vec<PathBuf>, OpenFilesError>>,
+    opened_files: OnceLock<Result<Vec<OpenedFile>, OpenFilesError>>,
     cwd: OnceLock<Option<PathBuf>>,
     has_terminal: OnceLock<bool>,
 }
@@ -246,20 +246,31 @@ impl ProcessTable for ProcessSnapshot {
     }
 
     fn open_files(&self, pid: i32) -> Vec<PathBuf> {
+        self.scan_open_files(pid).unwrap_or_default()
+    }
+
+    fn scan_open_files(&self, pid: i32) -> Result<Vec<PathBuf>, OpenFilesError> {
         let facts = self.facts(pid);
         if let Some(opened) = facts.opened_files.get() {
-            return opened.iter().map(|file| file.path.clone()).collect();
+            return opened
+                .as_ref()
+                .map(|files| files.iter().map(|file| file.path.clone()).collect())
+                .map_err(|error| *error);
         }
         facts
             .open_files
-            .get_or_init(|| self.inner.open_files(pid))
+            .get_or_init(|| self.inner.scan_open_files(pid))
             .clone()
     }
 
     fn opened_files(&self, pid: i32) -> Vec<OpenedFile> {
+        self.scan_opened_files(pid).unwrap_or_default()
+    }
+
+    fn scan_opened_files(&self, pid: i32) -> Result<Vec<OpenedFile>, OpenFilesError> {
         self.facts(pid)
             .opened_files
-            .get_or_init(|| self.inner.opened_files(pid))
+            .get_or_init(|| self.inner.scan_opened_files(pid))
             .clone()
     }
 

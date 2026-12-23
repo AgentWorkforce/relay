@@ -8,7 +8,7 @@
 
 use crate::relay::process::{
     codex_caller_thread, codex_locked_threads, codex_process_vouches_for_thread, is_codex_tui,
-    resume_argument, ProcessTable,
+    resume_argument, scan_codex_locked_threads, ProcessTable,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -77,14 +77,23 @@ pub fn process_sessions(
         if !trust.trusted(table, &executable) {
             continue;
         }
-        for thread in codex_locked_threads(table, pid).intersection(threads) {
+        let Ok(locked) = scan_codex_locked_threads(table, pid) else {
+            continue;
+        };
+        for thread in locked.intersection(threads) {
             found.push(session(thread, false));
         }
-        // The same older Codex can still be an authorizing `resume`.
+        // A completed empty scan allows the legacy argv route. With locks,
+        // the resumed thread must be one the process actually vouches for.
         let arguments = table.arguments(pid);
         if let Some(thread) = resume_argument(&arguments)
             .map(str::to_lowercase)
-            .filter(|id| threads.contains(id))
+            .filter(|id| {
+                threads.contains(id)
+                    && (locked.is_empty()
+                        || (locked.contains(id)
+                            && codex_process_vouches_for_thread(table, pid, id)))
+            })
         {
             found.push(session(&thread, true));
         }
@@ -92,8 +101,8 @@ pub fn process_sessions(
     found
 }
 
-/// Whether a trusted live Codex of this user runs `resume <thread>` without
-/// holding that thread's writer lock (a Codex too old to hold one). Its
+/// Whether a trusted live Codex of this user runs `resume <thread>` and a
+/// completed scan finds no writer locks (a Codex too old to hold one). Its
 /// commands cannot be identified on the relay-send socket, which needs the
 /// lock, so a pointer handed to it could never be read: it gets whole texts.
 pub fn resumed_without_lock(table: &dyn ProcessTable, uid: u32, thread: &str) -> bool {
@@ -108,7 +117,7 @@ pub fn resumed_without_lock(table: &dyn ProcessTable, uid: u32, thread: &str) ->
             && table
                 .executable(pid)
                 .is_some_and(|exe| trust.trusted(table, &exe))
-            && !codex_process_vouches_for_thread(table, pid, &thread)
+            && scan_codex_locked_threads(table, pid).is_ok_and(|locked| locked.is_empty())
     })
 }
 
@@ -562,7 +571,10 @@ pub fn reply_capable_threads<'a>(
         {
             continue;
         }
-        let found: Vec<String> = if codex_locked_threads(table, pid).is_empty() {
+        let Ok(locked) = scan_codex_locked_threads(table, pid) else {
+            continue;
+        };
+        let found: Vec<String> = if locked.is_empty() {
             resume_argument(&table.arguments(pid))
                 .map(str::to_lowercase)
                 .filter(|thread| pending.contains(thread))
@@ -570,7 +582,7 @@ pub fn reply_capable_threads<'a>(
                 .collect()
         } else {
             pending
-                .iter()
+                .intersection(&locked)
                 .filter(|thread| codex_process_vouches_for_thread(table, pid, thread))
                 .cloned()
                 .collect()
@@ -630,13 +642,17 @@ pub fn open_threads(table: &dyn ProcessTable, uid: u32) -> BTreeSet<String> {
         if !trust.trusted(table, &executable) {
             continue;
         }
-        open.extend(codex_locked_threads(table, pid));
-        if let Some(thread) = resume_argument(&table.arguments(pid))
-            .map(str::to_lowercase)
-            .filter(|id| crate::relay::store::is_uuid(id))
-        {
-            open.insert(thread);
+        let Ok(locked) = scan_codex_locked_threads(table, pid) else {
+            continue;
+        };
+        if locked.is_empty() {
+            open.extend(
+                resume_argument(&table.arguments(pid))
+                    .map(str::to_lowercase)
+                    .filter(|id| crate::relay::store::is_uuid(id)),
+            );
         }
+        open.extend(locked);
     }
     open
 }
@@ -2014,6 +2030,54 @@ pub(crate) mod tests {
         );
         assert!(!reply_capable(&table, UID, OTHER));
         assert!(!reply_capable(&table, UID, "not-a-thread"));
+    }
+
+    #[test]
+    fn legacy_resume_requires_a_completed_scan_without_writer_locks() {
+        use crate::relay::process::{OpenFilesError, ProcessSnapshot};
+        use std::sync::Arc;
+
+        let cases = [
+            ("timeout", Some(OpenFilesError::TimedOut), vec![], false),
+            ("saturation", Some(OpenFilesError::Saturated), vec![], false),
+            ("wrong lock", None, vec![lock(OTHER)], false),
+            ("completed empty scan", None, vec![], true),
+        ];
+        for (case, error, open_files, expected) in cases {
+            let table = Arc::new(trusted_table());
+            table.insert(
+                600,
+                FakeProcess {
+                    open_files,
+                    ..codex_process(10, &["codex", "resume", SESSION])
+                },
+            );
+            if let Some(error) = error {
+                table.open_files_errors.lock().unwrap().insert(600, error);
+            }
+            let paths_first = ProcessSnapshot::new(table.clone());
+            let inodes_first = ProcessSnapshot::new(table);
+            assert_eq!(inodes_first.scan_opened_files(600).err(), error, "{case}");
+            for snapshot in [paths_first, inodes_first] {
+                assert_eq!(
+                    scan_codex_locked_threads(&snapshot, 600).err(),
+                    error,
+                    "{case}"
+                );
+                assert_eq!(reply_capable(&snapshot, UID, SESSION), expected, "{case}");
+                assert_eq!(
+                    resumed_without_lock(&snapshot, UID, SESSION),
+                    expected,
+                    "{case}"
+                );
+                assert_eq!(thread_is_live(&snapshot, UID, SESSION), expected, "{case}");
+                assert_eq!(
+                    open_threads(&snapshot, UID).contains(SESSION),
+                    expected,
+                    "{case}"
+                );
+            }
+        }
     }
 
     // Review (process.rs:208): a command below an `exec` Codex is not an
