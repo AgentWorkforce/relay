@@ -336,8 +336,25 @@ pub fn status(question: &Question, answer: &Value) -> Status {
     }
 }
 
+/// The words an owner typed beside the choices `labels` in `view`: its
+/// `other` field, or, from a server that does not send `other`, whatever
+/// its `answer` (the labels and the typed words joined with `", "`) carries
+/// after the labels.
+fn typed_beside(view: &Value, labels: &[String]) -> Option<String> {
+    let other = match view["other"].as_str() {
+        Some(other) => other.trim().to_string(),
+        None => {
+            let answer = view["answer"].as_str().unwrap_or_default().trim();
+            let prefix = format!("{}, ", labels.join(", "));
+            answer.strip_prefix(&prefix)?.trim().to_string()
+        }
+    };
+    (!other.is_empty()).then_some(other)
+}
+
 /// The answer an answered `view` gives `question`: its chosen options by
-/// id, or else its words when the question takes words.
+/// id, plus any words typed beside them, or else its words when the
+/// question takes words.
 fn answered(question: &Question, view: &Value) -> Option<Answer> {
     let mut ids: Vec<String> = view["choice_ids"]
         .as_array()
@@ -362,16 +379,26 @@ fn answered(question: &Question, view: &Value) -> Option<Answer> {
         if chosen.len() > 1 && !question.multi {
             return None;
         }
-        let values: Vec<String> = chosen
+        let mut values: Vec<String> = chosen
             .iter()
             .map(|&index| question.options[index].label.clone())
             .collect();
-        let shown = chosen
+        let mut shown = chosen
             .iter()
             .zip(&values)
             .map(|(index, label)| format!("{}. {label}", index + 1))
             .collect::<Vec<_>>()
             .join(", ");
+        // Words typed beside the choices (`allow_other` with `multi_select`)
+        // are part of the answer: a condition such as "only after a backup"
+        // must reach the session, not be dropped for the labels.
+        if question.free && question.multi {
+            if let Some(other) = typed_beside(view, &values) {
+                let other = cut(&other, MAX_QUESTION);
+                shown = format!("{shown}, {other}");
+                values.push(other);
+            }
+        }
         return Some(Answer { values, shown });
     }
     let words = view["answer"].as_str().unwrap_or_default().trim();
@@ -678,6 +705,46 @@ mod tests {
         assert!(matches!(status(&single, &view), Status::Closed(_)));
         let unknown = json!({"status": "answered", "choice_ids": ["o9"]});
         assert!(matches!(status(&single, &unknown), Status::Closed(_)));
+    }
+
+    #[test]
+    fn words_typed_beside_choices_reach_the_session() {
+        let mixed = question(&["Deploy", "Migrate", "Notify"], true, true);
+        let expected = Status::Answered(Answer {
+            values: vec![
+                "Deploy".into(),
+                "Notify".into(),
+                "only after a backup".into(),
+            ],
+            shown: "1. Deploy, 3. Notify, only after a backup".into(),
+        });
+        // The words come in `other`, as Cloud and relay-control send them.
+        let view = json!({"status": "answered", "choice_ids": ["o1", "o3"],
+            "answer": "Deploy, Notify, only after a backup", "other": "  only after a backup  "});
+        assert_eq!(status(&mixed, &view), expected);
+        // A server without `other` still carries them after the labels in `answer`.
+        let older = json!({"status": "answered", "choice_ids": ["o1", "o3"],
+            "answer": "Deploy, Notify, only after a backup"});
+        assert_eq!(status(&mixed, &older), expected);
+        // Choices alone stay the choices.
+        let plain = json!({"status": "answered", "choice_ids": ["o1", "o3"],
+            "answer": "Deploy, Notify", "other": null});
+        assert_eq!(
+            status(&mixed, &plain),
+            Status::Answered(Answer {
+                values: vec!["Deploy".into(), "Notify".into()],
+                shown: "1. Deploy, 3. Notify".into(),
+            })
+        );
+        // A question that takes no words takes none beside its choices.
+        let strict = question(&["Deploy", "Migrate", "Notify"], true, false);
+        assert_eq!(
+            status(&strict, &view),
+            Status::Answered(Answer {
+                values: vec!["Deploy".into(), "Notify".into()],
+                shown: "1. Deploy, 3. Notify".into(),
+            })
+        );
     }
 
     #[test]
