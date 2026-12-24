@@ -71,7 +71,10 @@ describe('loadLocalEnv', () => {
       'CLOUD_API_ACCESS_TOKEN_EXPIRES_AT',
       'CLOUD_API_REFRESH_TOKEN_EXPIRES_AT',
     ];
-    fs.writeFileSync(path.join(folder, '.env'), protectedKeys.map((key) => `${key}=./from-project`).join('\n'));
+    fs.writeFileSync(
+      path.join(folder, '.env'),
+      protectedKeys.map((key) => `${key}=./from-project`).join('\n')
+    );
     const env: NodeJS.ProcessEnv = {};
     loadLocalEnv(folder, env);
     expect(env).toEqual({});
