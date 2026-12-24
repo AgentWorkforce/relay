@@ -567,3 +567,118 @@ fn a_huge_command_is_scanned_only_as_far_as_it_can_be_shown() {
     long.push('\'');
     assert!(!preview(&long).text.contains("sss"));
 }
+
+// Review findings on eb8c897b (#2548).
+#[test]
+fn a_number_is_hidden_unless_the_program_takes_a_port_there() {
+    hides("docker login -p 123456 registry.example", "123456");
+    hides("mysql -p123456", "123456");
+    hides("someprog -p 4242", "4242");
+    for command in [
+        "ssh -p 2222 host",
+        "ssh -p22 host",
+        "lsof -p 4242",
+        "psql -p 5432 db",
+    ] {
+        assert_eq!(redact(command).1, 0, "{command}: {}", r(command));
+    }
+}
+
+#[test]
+fn an_enclosing_quote_ends_an_assignment_and_later_commands_stay() {
+    assert_eq!(
+        r("bash -lc 'TOKEN=abc' ; rm -rf /tmp/work"),
+        "bash -lc 'TOKEN=[REDACTED]' ; rm -rf /tmp/work"
+    );
+    assert_eq!(
+        r("env \"TOKEN=abc\" ./run"),
+        "env \"TOKEN=[REDACTED]\" ./run"
+    );
+}
+
+#[test]
+fn multibyte_whitespace_never_panics() {
+    for command in [
+        "printf 'a\u{a0}b' 'TOKEN=abc run'",
+        "printf '%s' x\u{2003}y 'TOKEN=a b'",
+        "x\u{3000}-lc 'TOKEN=a b'",
+    ] {
+        let out = r(command);
+        assert!(!out.contains("TOKEN=a"), "{out}");
+    }
+}
+
+#[test]
+fn a_quoted_remote_command_is_a_command() {
+    hides("ssh host 'redis-cli -a hunter2'", "hunter2");
+    hides("ssh host \"mysql -u root -p hunter2\"", "hunter2");
+}
+
+#[test]
+fn a_password_quoted_after_its_colon_is_hidden_whole() {
+    for command in [
+        "curl -u admin:'two word secret' https://host",
+        "curl -u admin:\"two word secret\" https://host",
+        "curl -uadmin:'two word secret' https://host",
+        "curl --user=admin:'two word secret' https://host",
+    ] {
+        let out = hides(command, "word secret");
+        assert!(out.contains("admin:"), "{out}");
+        assert!(out.ends_with(" https://host"), "{out}");
+    }
+}
+
+#[test]
+fn a_scan_cut_hides_a_secret_seen_in_part_and_says_it_cut() {
+    let mut url = "curl https://alice:".to_string();
+    url.push_str(&"p".repeat(SCAN_CHARS + 100));
+    url.push_str("@example.com");
+    let cut = preview(&url);
+    assert!(!cut.text.contains("ppp"), "{}", &cut.text[..60]);
+    assert_eq!(cut.truncated_from, Some(url.chars().count()));
+
+    let mut tail = "TOKEN=".to_string();
+    tail.push_str(&"a".repeat(SCAN_CHARS + 100));
+    tail.push_str(" true; rm -rf /tmp/work");
+    let cut = preview(&tail);
+    // The last word scanned may be a secret seen in part: hidden whole.
+    assert_eq!(cut.text, "[REDACTED]");
+    assert_eq!(cut.truncated_from, Some(tail.chars().count()));
+    assert!(render("Claude", Some(&tail), None).contains("(Truncated:"));
+    // A description cut while scanning ends in an ellipsis.
+    let long = format!("{} TOKEN=abc", "w".repeat(SCAN_CHARS + 10));
+    let text = render("Claude", Some("ls"), Some(&long));
+    assert!(text.lines().nth(1).unwrap().ends_with('…'));
+}
+
+#[test]
+fn secrets_set_by_name_are_hidden() {
+    for (command, leaked) in [
+        ("gh secret set FOO --body hunter2", "hunter2"),
+        ("aws configure set aws_secret_access_key abc123", "abc123"),
+        (
+            "npm config set //registry.npmjs.org/:_authToken abc123",
+            "abc123",
+        ),
+        (
+            "echo 'machine h login u password hunter2' > ~/.netrc",
+            "hunter2",
+        ),
+        ("mysql -p'hunter 2' db", "hunter 2"),
+        ("TOKEN=a\\ b ./run", " b"),
+    ] {
+        let out = hides(command, leaked);
+        assert!(!out.contains(leaked), "{out}");
+    }
+    assert_eq!(r("TOKEN=a\\ b ./run"), "TOKEN=[REDACTED] ./run");
+    assert_eq!(r("mysql -p'hunter 2' db"), "mysql -p'[REDACTED]' db");
+    assert_eq!(redact("echo $AWS_SECRET_ACCESS_KEY done").1, 0);
+    // A URL's user is not a header: the host stays.
+    assert_eq!(
+        r("git remote set-url origin https://oauth2:abc@gitlab.com/x.git"),
+        "git remote set-url origin https://[REDACTED]@gitlab.com/x.git"
+    );
+    // A name used as an ordinary word does not hide the next.
+    assert_eq!(redact("gh pr create --body 'fix token refresh'").1, 0);
+    assert_eq!(redact("grep -rn api_key_name src").1, 0);
+}
