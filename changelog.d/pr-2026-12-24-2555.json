@@ -1,0 +1,10 @@
+{
+  "number": 2555,
+  "title": "fix(antigravity): wait through command background window",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-24T13:35:24Z",
+  "mergeCommit": "eb3b28744e8814528b90a3977641ab540426566d",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}
