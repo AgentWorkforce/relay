@@ -1,0 +1,10 @@
+{
+  "number": 2540,
+  "title": "fix(relay-node): keep words typed beside owner-inbox choices",
+  "author": "miyaontherelay",
+  "mergedAt": "2026-12-23T20:37:34Z",
+  "mergeCommit": "d4936b3195c9666d6e659cdbe2bf0dd70b0d5a5b",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}
