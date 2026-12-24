@@ -521,7 +521,7 @@ fn port_like(value: &str) -> bool {
 /// Assignments, flags and headers, word by word.
 fn words(text: &str, spans: &mut Vec<Range<usize>>) {
     let words = split_words(text);
-    let quoted = quoted_bytes(text);
+    let quoted_map = quoted_bytes(text);
     let mut next: Option<Next> = None;
     // The current command's program, and whether it logs in.
     let mut program: Option<String> = None;
@@ -533,28 +533,44 @@ fn words(text: &str, spans: &mut Vec<Range<usize>>) {
     let mut new_segment = true;
     let mut previous_end = 0;
     let mut previous_core = "";
-    let mut before_previous = "";
+    // The quote holding a nested command, and the outer command's state.
+    #[allow(clippy::type_complexity)]
+    let mut nested: Option<(usize, (Option<String>, bool, bool, bool))> = None;
     for (index, word) in words.iter().enumerate() {
         let core = &text[word.core.clone()];
         let lower = core.to_ascii_lowercase();
         let raw = &text[word.range.clone()];
         // A subshell, a substitution, or a quoted script (`bash -c '…'`)
         // starts a command; any other quoted word is an argument.
-        // A quoted script after a shell's `-c` (`bash -c '…'`, `bash
-        // --noprofile -c '…'`, `docker exec db sh -c '…'`).
-        let script = raw.starts_with(['"', '\''])
-            && script_flag(previous_core)
-            && (shell(before_previous) || program.as_deref().is_some_and(shell));
-        let starts_nested = raw.starts_with(['(', '`'])
-            || raw.starts_with("$(")
-            || script
-            || (raw.starts_with(['"', '\''])
+        // The command a quote held is over once the quote closes: the
+        // outer one's program applies again (`mysql -c 'git' -pX`).
+        if let Some((close, outer)) = nested.take() {
+            if word.range.start > close {
+                (program, logs_in, sets_secret, sets_value) = outer;
+            } else {
+                nested = Some((close, outer));
+            }
+        }
+        // A quoted script after a `-c`-style flag (`bash -c '…'`,
+        // `docker exec db bash --noprofile -c '…'`, `python -c '…'`), or a
+        // quoted remote command (`ssh host '…'`), is read as a command of
+        // its own, inside its quotes only.
+        let quoted = raw.starts_with(['"', '\'']);
+        let script = quoted && script_flag(previous_core);
+        let quoted_command = script
+            || (quoted
                 && program
                     .as_deref()
                     .is_some_and(|p| QUOTED_COMMAND.contains(&p)));
-        before_previous = previous_core;
+        if quoted_command && nested.is_none() {
+            nested = Some((
+                closing_quote(text, word.range.start),
+                (program.clone(), logs_in, sets_secret, sets_value),
+            ));
+        }
+        let starts_nested = raw.starts_with(['(', '`']) || raw.starts_with("$(") || quoted_command;
         previous_core = core;
-        if ends_command(previous_end..word.range.start, text, &quoted) {
+        if ends_command(previous_end..word.range.start, text, &quoted_map) {
             new_segment = true;
             // A flag at a line's end took no value.
             next = None;
@@ -636,7 +652,7 @@ fn words(text: &str, spans: &mut Vec<Range<usize>>) {
         if secret_flag {
             next = Some(Next::Value);
         } else if let Some(skip) = attached_secret {
-            let (span, single) = shell_value(text, word.core.start + skip, word.core.end);
+            let (span, single) = shell_value(text, word.core.start + skip, arg_end(text, word));
             push_value(text, span, single, spans);
         } else if secret_name(core, sets_value) {
             // `aws configure set aws_secret_access_key VALUE`,
@@ -664,7 +680,7 @@ fn words(text: &str, spans: &mut Vec<Range<usize>>) {
                 None => false,
             }
         {
-            let (span, single) = shell_value(text, word.core.start + 2, word.core.end);
+            let (span, single) = shell_value(text, word.core.start + 2, arg_end(text, word));
             push_value(text, span, single, spans);
         }
     }
@@ -690,13 +706,15 @@ fn secret_name(core: &str, sets: bool) -> bool {
         || (sets && start > 0 && core.as_bytes()[start - 1] == b':' && sensitive(name))
 }
 
-/// Whether `core` names a shell, whose `-c` takes a script.
-fn shell(core: &str) -> bool {
-    let name = core.rsplit('/').next().unwrap_or_default();
-    matches!(
-        name,
-        "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish" | "mksh" | "busybox"
-    )
+/// Where an attached value in `word` may run to: its enclosing quote's
+/// close when the word opens with one, else as far as the shell word goes
+/// (`--body='two words'more`).
+fn arg_end(text: &str, word: &Word) -> usize {
+    if text.as_bytes()[word.range.start] == b'"' || text.as_bytes()[word.range.start] == b'\'' {
+        word.core.end
+    } else {
+        text.len()
+    }
 }
 
 /// Whether `core` is a shell's flag whose next word is a script
@@ -746,7 +764,7 @@ fn after_colon(text: &str, word: &Word, start: usize, spans: &mut Vec<Range<usiz
         } else {
             // `user:'two words'more`, `user:''x`: every part the shell
             // joins into the password.
-            let (span, _) = shell_value(text, colon + 1, end);
+            let (span, _) = shell_value(text, colon + 1, text.len());
             push_value(text, span, true, spans);
         }
     }
@@ -824,7 +842,7 @@ fn assignments(text: &str, word: &Word, script: bool, spans: &mut Vec<Range<usiz
         // Inside single quotes (`'PASSWORD=$ABC'`), `$ABC` is literal text,
         // unless the quotes hold a script whose shell expands it
         // (`bash -c 'PASSWORD=$ABC ./run'`).
-        let single = single || (text.as_bytes()[word.range.start] == b'\'' && !script);
+        let single = single || text.as_bytes()[word.range.start] == b'\'';
         push_value(text, span, single, spans);
     }
 }

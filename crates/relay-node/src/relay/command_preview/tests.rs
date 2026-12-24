@@ -727,8 +727,10 @@ fn attached_secret_bodies_are_hidden() {
 
 #[test]
 fn a_reference_in_a_quoted_script_stays_visible() {
-    assert_eq!(redact("bash -c 'PASSWORD=$DB_PASSWORD ./run'").1, 0);
-    assert_eq!(redact("bash -c 'PASSWORD=$DB_PASSWORD'").1, 0);
+    // Single quotes are hidden whatever they hold: a script's `$VAR` too,
+    // since telling a script from a literal is a guess.
+    hides("bash -c 'PASSWORD=$DB_PASSWORD ./run'", "$DB_PASSWORD");
+    assert!(r("bash -c 'PASSWORD=$DB_PASSWORD ./run'").ends_with(" ./run'"));
     hides("env 'PASSWORD=$ABC' ./run", "$ABC");
 }
 
@@ -751,5 +753,43 @@ fn a_dash_led_password_after_its_name_is_hidden() {
 #[test]
 fn only_a_confirmed_shell_script_keeps_a_single_quoted_reference() {
     hides("grep -c 'PASSWORD=$ABC' .env", "$ABC");
-    assert_eq!(redact("bash -c 'PASSWORD=$DB_PASSWORD'").1, 0);
+    hides("grep --label bash -c 'PASSWORD=$ABC' .env", "$ABC");
+    // Double quotes expand it: a reference, visible.
+    assert_eq!(redact("bash -c \"PASSWORD=$DB_PASSWORD ./run\"").1, 0);
+}
+
+// Review findings on abbc40cc (#2548).
+#[test]
+fn a_wrapped_shell_with_options_runs_its_script_as_a_command() {
+    hides(
+        "docker exec db bash --noprofile -c 'redis-cli -a hunter2'",
+        "hunter2",
+    );
+    // Once the script's quote closes, the outer program applies again.
+    hides("mysql -c 'git' -phunter2", "hunter2");
+    assert_eq!(redact("ssh -p 22 host 'ls -la' && cargo test -p x").1, 0);
+}
+
+#[test]
+fn joined_parts_run_to_the_shell_words_end() {
+    for command in [
+        "curl -u admin:'two words'hunter2 https://host",
+        "gh secret set FOO --body='two words'hunter2",
+        "mysql -p'two words'hunter2 db",
+    ] {
+        let out = r(command);
+        assert!(!out.contains("hunter2") && !out.contains("words"), "{out}");
+    }
+    // An enclosing quote still ends it.
+    assert_eq!(
+        r("gh secret set FOO \"--body=abc\" --repo x"),
+        "gh secret set FOO \"--body=[REDACTED]\" --repo x"
+    );
+}
+
+#[test]
+fn code_after_a_secret_in_a_quoted_script_stays_visible() {
+    let out = r("python -c 'API_TOKEN=\"hunter2\"; import os; os.remove(\"/tmp/report\")'");
+    assert!(!out.contains("hunter2"), "{out}");
+    assert!(out.contains("os.remove"), "{out}");
 }
