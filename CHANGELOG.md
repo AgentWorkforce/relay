@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- fix(relay-node): recover historically owned Codex Desktop registrations (#2425, AgentRelayBot, 2026-12-24)
 - fix(relay-node): preserve ownership of Codex Desktop registrations (#2411, khaliqgant, 2026-12-24)
 - fix(relay-node): verify the Antigravity app once per caller lookup (#2559, khaliqgant, 2026-12-24)
 - fix(antigravity): wait through command background window (#2555, khaliqgant, 2026-12-24)
