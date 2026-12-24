@@ -82,12 +82,9 @@
   "homepage": "https://github.com/AgentWorkforce/relay#readme",
   "devDependencies": {
     "@agent-assistant/telemetry": "^0.4.35",
-    "@agent-relay/harness-driver": "17.2.1",
     "@eslint/js": "^10.0.1",
-    "@relaycast/sdk": "^8.0.7",
-    "@relayflows/sdk": "2.0.66",
+    "@relayflows/sdk": "2.0.67",
     "@types/node": "^22.19.3",
-    "@types/ssh2": "^1.15.5",
     "@types/ws": "^8.18.1",
     "@typescript-eslint/eslint-plugin": "^8.65.0",
     "@typescript-eslint/parser": "^8.65.0",
@@ -99,34 +96,21 @@
     "syncpack": "^14.0.0",
     "typescript": "5.9.3",
     "vitest": "^4.1.0",
-    "yaml": "^2.7.0",
-    "zod": "^4.4.3"
+    "yaml": "^2.7.0"
   },
   "engines": {
     "node": ">=22.0.0"
   },
   "packageManager": "npm@10.5.1",
   "overrides": {
-    "brace-expansion": "^5.0.9",
     "cheerio": {
       "css-what": "^8.1.0",
-      "parse5": "^8.1.1",
-      "undici": "^7.29.0"
+      "parse5": "^8.1.1"
     },
-    "flatted": "^3.4.2",
-    "axios": "^1.18.1",
-    "fast-uri": "^3.1.4",
-    "form-data": "^4.0.6",
-    "hono": "^4.12.32",
-    "js-yaml": "^4.3.0",
-    "postcss": "^8.5.23",
-    "shell-quote": "^1.10.0",
-    "smol-toml": "^1.7.1",
     "tar": "^8.2.0",
     "@relayflows/sdk": {
       "re2js": "2.8.7",
-      "@agent-relay/sdk": "18.25.0",
-      "@agent-relay/harness-driver": "17.2.1"
+      "@agent-relay/sdk": "18.25.0"
     },
     "minimatch@^10.0.3": "^11.0.9"
   }

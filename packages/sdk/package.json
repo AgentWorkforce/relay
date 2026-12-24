@@ -59,7 +59,7 @@
     "prepack": "npm run build"
   },
   "devDependencies": {
-    "@types/node": "^22.13.10"
+    "@types/node": "^22.19.3"
   },
   "dependencies": {
     "@relaycast/sdk": "^8.0.7",

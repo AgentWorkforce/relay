@@ -23,6 +23,6 @@
       "project": ["src/**/*.ts", "scripts/**/*.mjs"]
     }
   },
-  "ignore": ["**/*.test.ts", "scripts/**", "plugins/**", "tests/**", "packages/openclaw/bridge/**"],
+  "ignore": ["**/*.test.ts", "scripts/**", "plugins/**", "tests/**"],
   "ignoreWorkspaces": ["packages/cloud"]
 }
