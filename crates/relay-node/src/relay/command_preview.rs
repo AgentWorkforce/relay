@@ -22,6 +22,10 @@ pub const REDACTED: &str = "[REDACTED]";
 /// The most characters of a command shown.
 pub const MAX_CHARS: usize = 1_000;
 
+/// The most characters of a command scanned for secrets: the start that
+/// can be shown, and room after it for the context that decides it.
+const SCAN_CHARS: usize = 8 * MAX_CHARS;
+
 /// The most characters of a description (Claude's `description`, Codex's
 /// `reason`) shown.
 pub const MAX_DESCRIPTION_CHARS: usize = 300;
@@ -39,13 +43,21 @@ pub struct Preview {
 
 /// `command` made safe to show.
 pub fn preview(command: &str) -> Preview {
-    let (redacted, redactions) = redact(command);
+    // Only the start is ever shown, so only the start is scanned: a huge
+    // command costs no more than this. What lies past the cut can only
+    // hide more of what is shown (an unclosed quote runs to the cut).
+    let total = command.chars().count();
+    let scanned = match command.char_indices().nth(SCAN_CHARS) {
+        Some((end, _)) => &command[..end],
+        None => command,
+    };
+    let (redacted, redactions) = redact(scanned);
     let visible = escape_invisible(&redacted);
-    let (text, truncated_from) = truncate(&visible, MAX_CHARS);
+    let (text, cut) = truncate(&visible, MAX_CHARS);
     Preview {
         text,
         redactions,
-        truncated_from,
+        truncated_from: cut.map(|shown_total| shown_total.max(total)),
     }
 }
 
@@ -84,7 +96,7 @@ pub fn render(harness: &str, command: Option<&str>, description: Option<&str>) -
                 "credentials are"
             },
             if preview.truncated_from.is_some() {
-                " (counted over the whole command)"
+                " (counted before truncation)"
             } else {
                 ""
             },
@@ -108,7 +120,11 @@ pub fn fenced(text: &str) -> String {
 /// A description on one line: redacted, cleaned, whitespace collapsed and
 /// cut to [`MAX_DESCRIPTION_CHARS`]; `None` when nothing is left.
 fn one_line(description: &str) -> Option<String> {
-    let (redacted, _) = redact(description);
+    let scanned = match description.char_indices().nth(SCAN_CHARS) {
+        Some((end, _)) => &description[..end],
+        None => description,
+    };
+    let (redacted, _) = redact(scanned);
     let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
     let visible = escape_invisible(&collapsed);
     let text = match truncate(&visible, MAX_DESCRIPTION_CHARS) {
@@ -465,7 +481,7 @@ fn words(text: &str, spans: &mut Vec<Range<usize>>) {
     let mut new_segment = true;
     let mut previous_end = 0;
     let mut previous_core = "";
-    for word in &words {
+    for (index, word) in words.iter().enumerate() {
         let core = &text[word.core.clone()];
         let lower = core.to_ascii_lowercase();
         let raw = &text[word.range.clone()];
@@ -518,7 +534,7 @@ fn words(text: &str, spans: &mut Vec<Range<usize>>) {
         }
 
         assignments(text, word, spans);
-        headers(text, word, &words, spans);
+        headers(text, word, &words[index + 1..], spans);
 
         let boolean = lower.starts_with("--no-") || lower.starts_with("--with-");
         let secret_flag =
@@ -662,6 +678,8 @@ fn assignments(text: &str, word: &Word, spans: &mut Vec<Range<usize>>) {
                 span.end = closing_quote(text, open);
             }
         }
+        // Inside single quotes (`'PASSWORD=$ABC'`), `$ABC` is literal text.
+        let single = single || text.as_bytes()[word.range.start] == b'\'';
         push_value(text, span, single, spans);
     }
 }
@@ -700,8 +718,8 @@ fn words_before(text: &str, start: usize) -> Option<&str> {
 }
 
 /// `Authorization: value`, `"token": "value"` and other sensitive headers
-/// or fields in `word`.
-fn headers(text: &str, word: &Word, words: &[Word], spans: &mut Vec<Range<usize>>) {
+/// or fields in `word`, with the `following` words.
+fn headers(text: &str, word: &Word, following: &[Word], spans: &mut Vec<Range<usize>>) {
     let bytes = text.as_bytes();
     let mut search = word.range.start;
     while let Some(offset) = text[search..word.range.end].find(':') {
@@ -751,7 +769,7 @@ fn headers(text: &str, word: &Word, words: &[Word], spans: &mut Vec<Range<usize>
                 if start < rest {
                     word_core_end(text, start, rest)
                 } else {
-                    let mut following = words.iter().filter(|w| w.range.start >= start);
+                    let mut following = following.iter();
                     match following.next() {
                         Some(w) if is_scheme(&text[w.core.clone()].to_ascii_lowercase()) => {
                             if let Some(after) = following.next() {
@@ -779,7 +797,9 @@ fn headers(text: &str, word: &Word, words: &[Word], spans: &mut Vec<Range<usize>
                 value_start += 1;
             }
         }
-        push_value(text, value_start..end, false, spans);
+        // Single quotes make `$ABC` literal text, never a reference.
+        let single = enclosing.is_some_and(|open| bytes[open] == b'\'');
+        push_value(text, value_start..end, single, spans);
     }
 }
 

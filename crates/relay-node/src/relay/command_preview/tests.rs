@@ -288,10 +288,7 @@ fn truncation_respects_characters_and_says_so() {
         rendered.contains(&format!("showing the first {shown} of")),
         "{rendered}"
     );
-    assert!(
-        rendered.contains("counted over the whole command"),
-        "{rendered}"
-    );
+    assert!(rendered.contains("counted before truncation"), "{rendered}");
 }
 
 #[test]
@@ -543,4 +540,30 @@ fn attached_dash_p_is_hidden_unless_it_cannot_be_a_password() {
     ] {
         assert_eq!(redact(command).1, 0, "{command}: {}", r(command));
     }
+}
+
+#[test]
+fn a_single_quoted_dollar_value_is_literal_text() {
+    hides("env 'PASSWORD=$ABC' ./run", "$ABC");
+    hides("curl -H 'X-Api-Key: $ABC' https://x", "$ABC");
+    // A real reference stays visible.
+    assert_eq!(redact("curl -H \"X-Api-Key: $ABC\" https://x").1, 0);
+    assert_eq!(redact("env PASSWORD=$ABC ./run").1, 0);
+}
+
+#[test]
+fn a_huge_command_is_scanned_only_as_far_as_it_can_be_shown() {
+    let headers = "-H Authorization: x ".repeat(200_000);
+    let started = std::time::Instant::now();
+    let cut = preview(&headers);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(cut.truncated_from, Some(headers.chars().count()));
+    assert!(cut.text.chars().count() <= MAX_CHARS);
+    assert!(!cut.text.contains(" x "), "{}", &cut.text[..80]);
+    // A secret that starts before the scan's end is still hidden whole.
+    let mut long = "y ".repeat(MAX_CHARS / 2 - 5);
+    long.push_str("TOKEN='");
+    long.push_str(&"s".repeat(SCAN_CHARS));
+    long.push('\'');
+    assert!(!preview(&long).text.contains("sss"));
 }
