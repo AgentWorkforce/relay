@@ -262,7 +262,7 @@ fn busy() -> RpcError {
     )
 }
 
-fn codex_owner_pending() -> RpcError {
+fn desktop_owner_pending() -> RpcError {
     RpcError::new(
         ErrorKind::NotSignedIn,
         "Agent Relay is still verifying the owner of this Cloud workspace. Complete Desktop sign-in and retry.",
@@ -389,13 +389,13 @@ impl Core {
         self.recover_codex_owners().await;
     }
 
-    /// A Codex chat on a Cloud-linked workspace must be able to sync as its
+    /// A Desktop chat on a Cloud-linked workspace must be able to sync as its
     /// owner. Wait for that workspace's account binding before creating an
     /// agent: sign-in can make the workspace available before its owner is
     /// attached. A later sign-in cannot prove who created an ownerless agent.
     /// A build that can never attach an owner (the standalone daemon with a
     /// saved workspace key) registers with the key alone instead of waiting.
-    fn codex_registration_owner(
+    fn desktop_registration_owner(
         &self,
         workspace: &workspace::Workspace,
     ) -> Result<Option<AgentOwner>, RpcError> {
@@ -405,7 +405,7 @@ impl Core {
         }
         let cloud = self.store.read(|store| store.cloud.clone());
         let Some(cloud) = cloud else {
-            return Err(codex_owner_pending());
+            return Err(desktop_owner_pending());
         };
         let gate_url = cloud
             .gate_url
@@ -415,16 +415,87 @@ impl Core {
             || gate_url != workspace.gate_url
             || (!workspace.is_gate_only() && cloud.key != workspace.key)
         {
-            return Err(codex_owner_pending());
+            return Err(desktop_owner_pending());
         }
         let Some(workspace_id) = cloud.account_workspace_id.as_deref() else {
-            // A legacy workspace key need not have an attached Cloud account.
-            return Ok(owner);
+            // The account has not bound this Cloud workspace yet. A Desktop
+            // capable of signing in must not attribute it to whichever
+            // account happens to be loaded now, or create an ownerless agent.
+            return Err(desktop_owner_pending());
         };
         let owner = owner.filter(|owner| {
             !owner.user_id.is_empty() && owner.workspace_id.as_deref() == Some(workspace_id)
         });
-        Ok(Some(owner.ok_or_else(codex_owner_pending)?))
+        Ok(Some(owner.ok_or_else(desktop_owner_pending)?))
+    }
+
+    fn grok_open_fallback_account(
+        &self,
+        workspace: &workspace::Workspace,
+    ) -> Option<(
+        crate::relay::cloud_session::CloudAccount,
+        crate::relay::store::CloudWorkspace,
+    )> {
+        if !workspace.source.is_cloud() || !self.plugins.cloud.can_attach_owner() {
+            return None;
+        }
+        let account = self.plugins.cloud.account()?;
+        if account.workspace_id.is_empty() {
+            return None;
+        }
+        let bound = self.store.read(|store| store.cloud.clone())?;
+        let gate_url = bound
+            .gate_url
+            .as_deref()
+            .and_then(workspace::validated_base_url);
+        (bound.workspace_id == workspace.workspace_id
+            && bound.account_workspace_id.as_deref() == Some(account.workspace_id.as_str())
+            && gate_url == workspace.gate_url
+            && (workspace.is_gate_only() || bound.key == workspace.key))
+            .then_some((account, bound))
+    }
+
+    /// An already-open Grok session can recover its signed-in person from
+    /// Cloud after a restart, before the Desktop install has attached. That
+    /// person belongs to this registration only when the saved Cloud binding
+    /// and the account both name this workspace.
+    pub(super) async fn registration_owner_for_session(
+        &self,
+        session: &DiscoveredSession,
+        workspace: &workspace::Workspace,
+    ) -> Result<Option<AgentOwner>, RpcError> {
+        let pending = match self.desktop_registration_owner(workspace) {
+            Ok(owner) => return Ok(owner),
+            Err(error) => error,
+        };
+        if session.target.kind != SessionKind::GrokOpen {
+            return Err(pending);
+        }
+        let account_generation = self.plugins.cloud.identity_sync_generation();
+        let (account, bound) = self
+            .grok_open_fallback_account(workspace)
+            .ok_or_else(|| pending.clone())?;
+        let owner_id = match account.user_id.as_deref() {
+            Some(user_id) => user_id.to_owned(),
+            None => self.saved_sign_in_person().await.ok_or_else(|| {
+                RpcError::new(
+                    ErrorKind::NotSignedIn,
+                    "Agent Relay could not confirm who is signed in. Check your connection, or sign in again.",
+                )
+            })?,
+        };
+        if owner_id.is_empty()
+            || self.plugins.cloud.identity_sync_generation() != account_generation
+            || self.plugins.cloud.account() != Some(account.clone())
+            || self.store.read(|store| store.cloud.clone()) != Some(bound)
+            || self.verified_workspace_id().as_deref() != workspace.workspace_id.as_deref()
+        {
+            return Err(pending);
+        }
+        Ok(Some(AgentOwner {
+            user_id: owner_id,
+            workspace_id: Some(account.workspace_id),
+        }))
     }
 
     fn metadata(
@@ -1075,10 +1146,9 @@ impl Core {
     ) -> Result<Registration, RpcError> {
         let owner = if let Some((_, owner)) = relink {
             Some(owner.clone())
-        } else if session.target.kind == SessionKind::Codex {
-            self.codex_registration_owner(workspace)?
         } else {
-            self.agent_owner()
+            self.registration_owner_for_session(session, workspace)
+                .await?
         };
         let repository = self.repository_label(session.directory.as_deref());
         let (agent, gate) = match workspace.gate_url.as_deref() {
@@ -3758,11 +3828,11 @@ mod tests {
         }
     }
 
-    /// The signed-in owner counts for a Codex registration only through the
+    /// The signed-in owner counts for a Desktop registration only through the
     /// saved Cloud binding of the very workspace it goes to: the same
     /// Relaycast workspace, gate and (for a workspace-key install) key.
     #[test]
-    fn a_codex_owner_counts_only_for_the_workspace_its_binding_names() {
+    fn a_desktop_owner_counts_only_for_the_workspace_its_binding_names() {
         let temp = tempfile::tempdir().unwrap();
         let config = crate::relay::daemon::Config {
             paths: crate::relay::paths::CorePaths::for_socket(temp.path().join("core.sock"))
@@ -3801,7 +3871,7 @@ mod tests {
             core.store
                 .update(|store| store.cloud = Some(saved))
                 .unwrap();
-            core.codex_registration_owner(workspace)
+            core.desktop_registration_owner(workspace)
                 .map_err(|error| error.data.kind)
         };
         let bound = Some(AgentOwner {
@@ -3810,6 +3880,11 @@ mod tests {
         });
 
         assert_eq!(owner(binding.clone(), &workspace), Ok(bound.clone()));
+        let unbound = crate::relay::store::CloudWorkspace {
+            account_workspace_id: None,
+            ..binding.clone()
+        };
+        assert_eq!(owner(unbound, &workspace), Err(ErrorKind::NotSignedIn));
         let another_workspace = crate::relay::store::CloudWorkspace {
             workspace_id: Some("rw_elsewhere".into()),
             ..binding.clone()
@@ -3859,7 +3934,7 @@ mod tests {
         // No saved binding at all: sign-in has not finished.
         core.store.update(|store| store.cloud = None).unwrap();
         assert_eq!(
-            core.codex_registration_owner(&workspace)
+            core.desktop_registration_owner(&workspace)
                 .map_err(|error| error.data.kind),
             Err(ErrorKind::NotSignedIn)
         );

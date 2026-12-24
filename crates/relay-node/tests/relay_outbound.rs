@@ -7598,6 +7598,24 @@ async fn a_renamed_gate_agent_sends_as_its_new_name() {
 // the session once and acknowledged over HTTP; nothing is ever deferred,
 // and a group DM the gate filtered never arrives.
 #[tokio::test]
+async fn a_gate_chat_waits_for_its_account_workspace_binding() {
+    let h = Harness::start_gate().await;
+    h.core
+        .store
+        .update(|store| store.cloud.as_mut().unwrap().account_workspace_id = None)
+        .unwrap();
+    let error = h
+        .call(IN_CODEX, "POST", "/register", json!({"name": "codex-api"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, 401);
+    assert_eq!(error.code, "not_signed_in");
+    assert!(h.fake.calls("POST", "/v1/register").is_empty());
+    assert!(h.fake.calls("POST", "/v1/agents").is_empty());
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_gate_agent_goes_live_through_the_gate_and_acks_over_http() {
     let h = Harness::start_gate().await;
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;

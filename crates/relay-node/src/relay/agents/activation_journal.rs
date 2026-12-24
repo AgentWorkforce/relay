@@ -84,10 +84,15 @@ impl Core {
                         .to_string(),
                 );
             }
-            // A pending Desktop owner is a local preflight. A refusal after
-            // attempting registration (such as a gate 401) still counts.
-            if candidate.session.target.kind == SessionKind::Codex {
-                if let Err(error) = self.codex_registration_owner(&workspace) {
+            // A pending Desktop owner pauses before admission. A gate 401
+            // happens after admission and still spends the budget.
+            if let Err(error) = self.desktop_registration_owner(&workspace) {
+                // Grok's saved sign-in may have a bound Cloud account before
+                // its install attaches. Its Cloud lookup happens inside the
+                // admitted attempt, so failed lookups spend the rate budget.
+                if candidate.session.target.kind != SessionKind::GrokOpen
+                    || self.grok_open_fallback_account(&workspace).is_none()
+                {
                     return ActivationAttempt::Paused(error.message);
                 }
             }
