@@ -1,0 +1,10 @@
+{
+  "number": 2558,
+  "title": "fix(relay-node): bind all Desktop registrations to Cloud owner",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-24T19:59:49Z",
+  "mergeCommit": "f0db014c8bee1c9aeb239c048c1e01d3eaf85d67",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}
