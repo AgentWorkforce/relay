@@ -33,6 +33,8 @@ pub struct FakeProcess {
 #[derive(Default)]
 pub struct FakeProcesses {
     pub processes: std::sync::Mutex<HashMap<i32, FakeProcess>>,
+    #[cfg(test)]
+    pub open_files_errors: std::sync::Mutex<HashMap<i32, super::OpenFilesError>>,
     pub trusted_codex: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_relay_helpers: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_hook_shells: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
@@ -252,6 +254,20 @@ impl ProcessTable for FakeProcesses {
     }
     fn open_files(&self, pid: i32) -> Vec<PathBuf> {
         self.with(pid, |p| p.open_files.clone()).unwrap_or_default()
+    }
+    #[cfg(test)]
+    fn scan_open_files(&self, pid: i32) -> Result<Vec<PathBuf>, super::OpenFilesError> {
+        match self.open_files_errors.lock().unwrap().get(&pid) {
+            Some(error) => Err(*error),
+            None => Ok(self.open_files(pid)),
+        }
+    }
+    #[cfg(test)]
+    fn scan_opened_files(&self, pid: i32) -> Result<Vec<OpenedFile>, super::OpenFilesError> {
+        match self.open_files_errors.lock().unwrap().get(&pid) {
+            Some(error) => Err(*error),
+            None => Ok(self.opened_files(pid)),
+        }
     }
     fn opened_files(&self, pid: i32) -> Vec<OpenedFile> {
         if let Some(sequence) = self.opened_files_sequence.lock().unwrap().get_mut(&pid) {

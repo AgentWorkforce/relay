@@ -2616,6 +2616,8 @@ mod tests {
     #[derive(Default)]
     struct ObservingCodexRoutes {
         recorded: AtomicBool,
+        terminal_live: bool,
+        queue_texts: Mutex<Vec<String>>,
     }
 
     impl CodexRoutes for ObservingCodexRoutes {
@@ -2638,9 +2640,10 @@ mod tests {
             Ok(false)
         }
         fn terminal_live(&self, _: &str) -> bool {
-            false
+            self.terminal_live
         }
-        fn queue_send(&self, _: &str, _: &str) -> Result<(), QueueError> {
+        fn queue_send(&self, _: &str, text: &str) -> Result<(), QueueError> {
+            self.queue_texts.lock().unwrap().push(text.to_string());
             Ok(())
         }
         fn cleanup(&self, _: &str, _: &str) {}
@@ -3317,6 +3320,123 @@ mod tests {
             injector.observe_connect(&target, "missing-message", "hello"),
             InjectOutcome::InDoubt(reason) if reason.contains("binding was lost")
         ));
+    }
+
+    #[test]
+    fn terminal_codex_queues_a_pointer_only_with_reader_proof() {
+        use crate::relay::delivery::policy::MessageRef;
+        use crate::relay::message_pointer::DeliveredTexts;
+        use crate::relay::process::{OpenFilesError, ProcessSnapshot};
+
+        let _flag = codex::compact::FLAG_LOCK.lock().unwrap();
+        let hidden = codex::compact::enabled();
+        codex::compact::set_enabled(true);
+        let cases = [
+            (
+                "timed out",
+                Some(OpenFilesError::TimedOut),
+                false,
+                false,
+                false,
+            ),
+            (
+                "saturated",
+                Some(OpenFilesError::Saturated),
+                false,
+                false,
+                false,
+            ),
+            ("unproven root", None, true, false, false),
+            ("shared app-server", None, true, true, false),
+            ("verified reader", None, false, false, true),
+        ];
+        for (index, (case, error, several_locks, app_server, pointer)) in
+            cases.into_iter().enumerate()
+        {
+            let world = world();
+            let root = world._temp.path();
+            let lock = |id| root.join("thread-writer-locks").join(format!("{id}.lock"));
+            let mut open_files = vec![lock(THREAD)];
+            if several_locks {
+                open_files.push(lock(OTHER_THREAD));
+            }
+            let arguments = if app_server {
+                vec!["codex", "app-server"]
+            } else {
+                vec!["codex", "resume", THREAD]
+            };
+            world.table.insert(
+                500,
+                FakeProcess {
+                    executable: Some(codex_exe()),
+                    arguments: arguments.into_iter().map(str::to_string).collect(),
+                    open_files,
+                    ..process(1, 500)
+                },
+            );
+            if let Some(error) = error {
+                world
+                    .table
+                    .open_files_errors
+                    .lock()
+                    .unwrap()
+                    .insert(500, error);
+            }
+            if several_locks {
+                assert!(
+                    codex::processes::thread_is_live(&*world.table, UID, THREAD),
+                    "{case}"
+                );
+            }
+            // The queue already accepts this recipient, even if proof for a
+            // separate read command is unavailable at the handoff.
+            let routes = Arc::new(ObservingCodexRoutes {
+                terminal_live: true,
+                ..Default::default()
+            });
+            let injector = LocalInjector::new(
+                world.sessions.config.clone(),
+                Arc::new(ProcessSnapshot::new(world.table.clone())),
+                CodexRouter::new(routes.clone()),
+                ServingPath::default(),
+            );
+            let target = Target::new(SessionKind::Codex, THREAD);
+            let id = format!("reader-proof-{index}");
+            let reference = MessageRef::of(&id);
+            let text = format!(
+                "[via Agent Relay — from @peer · ref {reference}]\n\nA complete relayed message."
+            );
+            let prepare = || {
+                injector.prepare_terminal_pointer(&target, &id, &text, true, || {
+                    Some((DeliveredTexts::under(root), "probe read".to_string()))
+                })
+            };
+            assert!(
+                matches!(
+                    injector.codex.inject_with(THREAD, &id, &text, &prepare),
+                    InjectOutcome::Accepted(_)
+                ),
+                "{case}"
+            );
+            let queued = routes.queue_texts.lock().unwrap();
+            assert_eq!(queued.len(), 1, "{case}");
+            let stored = DeliveredTexts::under(root).read(
+                &target.key(),
+                &reference,
+                crate::relay::state::now_ms(),
+            );
+            if pointer {
+                assert!(
+                    queued[0].ends_with(&format!("probe read {reference}]")),
+                    "{case}"
+                );
+                assert_eq!(stored.unwrap().text, text, "{case}");
+            } else {
+                assert_eq!(queued[0], text, "{case}");
+                assert!(stored.is_none(), "{case}");
+            }
+        }
+        codex::compact::set_enabled(hidden);
     }
 
     #[test]
