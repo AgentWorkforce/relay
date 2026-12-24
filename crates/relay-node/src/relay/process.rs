@@ -1208,6 +1208,85 @@ mod macos {
         (end > 0).then(|| PathBuf::from(String::from_utf8_lossy(&bytes[..end]).into_owned()))
     }
 
+    fn fd_list_count(read: c_int, errno: c_int, capacity: usize) -> Result<usize, OpenFilesError> {
+        let bytes = usize::try_from(read).map_err(|_| OpenFilesError::Unavailable)?;
+        let size = size_of::<libc::proc_fdinfo>();
+        if (bytes == 0 && errno != 0) || bytes % size != 0 || bytes / size > capacity {
+            return Err(OpenFilesError::Unavailable);
+        }
+        Ok(bytes / size)
+    }
+
+    fn open_vnodes(pid: i32, complete: bool) -> Result<Vec<OpenedFile>, OpenFilesError> {
+        // SAFETY: a size query with a null buffer.
+        let bytes =
+            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        if bytes <= 0 {
+            return Err(OpenFilesError::Unavailable);
+        }
+        let count = bytes as usize / size_of::<libc::proc_fdinfo>() + 16;
+        let capacity = c_int::try_from(count * size_of::<libc::proc_fdinfo>())
+            .map_err(|_| OpenFilesError::Unavailable)?;
+        // SAFETY: the descriptor structs are plain data and the buffer
+        // holds capacity bytes. libproc returns zero both for an error
+        // and for no descriptors, so read this thread's errno immediately.
+        let mut descriptors: Vec<libc::proc_fdinfo> =
+            (0..count).map(|_| unsafe { zeroed() }).collect();
+        let (read, errno) = unsafe {
+            let errno = libc::__error();
+            *errno = 0;
+            let read = libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                descriptors.as_mut_ptr().cast(),
+                capacity,
+            );
+            (read, *errno)
+        };
+        let read_count = fd_list_count(read, errno, count)?;
+        // A full buffer may omit descriptors opened since the size query.
+        if complete && read_count == count {
+            return Err(OpenFilesError::Unavailable);
+        }
+        descriptors.truncate(read_count);
+        let mut files = Vec::new();
+        for descriptor in descriptors {
+            if descriptor.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
+                continue;
+            }
+            match open_vnode(pid, descriptor.proc_fd) {
+                Ok(file) => files.push(file),
+                Err(error) if complete => return Err(error),
+                Err(_) => {}
+            }
+        }
+        Ok(files)
+    }
+
+    fn open_vnode(pid: i32, fd: i32) -> Result<OpenedFile, OpenFilesError> {
+        // SAFETY: the zeroed plain-data struct is sized for the call.
+        let mut info: VnodeFdInfoWithPath = unsafe { zeroed() };
+        let expected = size_of::<VnodeFdInfoWithPath>() as c_int;
+        let read = unsafe {
+            libc::proc_pidfdinfo(
+                pid,
+                fd,
+                PROC_PIDFDVNODEPATHINFO,
+                (&mut info as *mut VnodeFdInfoWithPath).cast(),
+                expected,
+            )
+        };
+        if read != expected {
+            return Err(OpenFilesError::Unavailable);
+        }
+        let path = path_of(&info.pvip).ok_or(OpenFilesError::Unavailable)?;
+        let stat = &info.pvip.vip_vi.vi_stat;
+        let birth_ns = (stat.vst_birthtime > 0)
+            .then_some(stat.vst_birthtime as i128 * 1_000_000_000 + stat.vst_birthtimensec as i128);
+        Ok(OpenedFile { path, birth_ns })
+    }
+
     /// `KERN_PROCARGS2`: argc, the executable path, argv, then the
     /// environment, in one kernel-owned buffer.
     pub(super) fn procargs(pid: i32) -> Option<Vec<u8>> {
@@ -1412,57 +1491,7 @@ mod macos {
         }
 
         fn opened_files(&self, pid: i32) -> Vec<OpenedFile> {
-            // SAFETY: a size query with a null buffer.
-            let bytes = unsafe {
-                libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0)
-            };
-            if bytes <= 0 {
-                return Vec::new();
-            }
-            let count = bytes as usize / size_of::<libc::proc_fdinfo>() + 16;
-            // SAFETY: plain-data structs.
-            let mut descriptors: Vec<libc::proc_fdinfo> =
-                (0..count).map(|_| unsafe { zeroed() }).collect();
-            let read = unsafe {
-                libc::proc_pidinfo(
-                    pid,
-                    libc::PROC_PIDLISTFDS,
-                    0,
-                    descriptors.as_mut_ptr().cast(),
-                    (count * size_of::<libc::proc_fdinfo>()) as c_int,
-                )
-            };
-            if read <= 0 {
-                return Vec::new();
-            }
-            descriptors.truncate(read as usize / size_of::<libc::proc_fdinfo>());
-            descriptors
-                .iter()
-                .filter(|d| d.proc_fdtype == libc::PROX_FDTYPE_VNODE as u32)
-                .filter_map(|d| {
-                    // SAFETY: a zeroed plain-data struct, sized for the call.
-                    let mut info: VnodeFdInfoWithPath = unsafe { zeroed() };
-                    let expected = size_of::<VnodeFdInfoWithPath>() as c_int;
-                    let read = unsafe {
-                        libc::proc_pidfdinfo(
-                            pid,
-                            d.proc_fd,
-                            PROC_PIDFDVNODEPATHINFO,
-                            (&mut info as *mut VnodeFdInfoWithPath).cast(),
-                            expected,
-                        )
-                    };
-                    (read == expected).then(|| {
-                        let path = path_of(&info.pvip)?;
-                        let stat = &info.pvip.vip_vi.vi_stat;
-                        let birth_ns = (stat.vst_birthtime > 0).then_some(
-                            stat.vst_birthtime as i128 * 1_000_000_000
-                                + stat.vst_birthtimensec as i128,
-                        );
-                        Some(OpenedFile { path, birth_ns })
-                    })?
-                })
-                .collect()
+            open_vnodes(pid, false).unwrap_or_default()
         }
 
         fn open_files(&self, pid: i32) -> Vec<PathBuf> {
@@ -1470,6 +1499,18 @@ mod macos {
                 .into_iter()
                 .map(|file| file.path)
                 .collect()
+        }
+
+        fn scan_open_files(&self, pid: i32) -> Result<Vec<PathBuf>, OpenFilesError> {
+            Ok(self
+                .scan_opened_files(pid)?
+                .into_iter()
+                .map(|file| file.path)
+                .collect())
+        }
+
+        fn scan_opened_files(&self, pid: i32) -> Result<Vec<OpenedFile>, OpenFilesError> {
+            open_vnodes(pid, true)
         }
 
         fn cwd(&self, pid: i32) -> Option<PathBuf> {
@@ -1542,6 +1583,30 @@ mod macos {
 
         fn start_clock(&self) -> StartClock {
             StartClock::Micros
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn an_empty_descriptor_list_distinguishes_success_from_error() {
+            assert_eq!(fd_list_count(0, 0, 16), Ok(0));
+            assert_eq!(
+                fd_list_count(0, libc::EPERM, 16),
+                Err(OpenFilesError::Unavailable)
+            );
+            assert_eq!(fd_list_count(1, 0, 16), Err(OpenFilesError::Unavailable));
+        }
+
+        #[test]
+        fn an_unreadable_descriptor_is_unavailable() {
+            let pid = std::process::id() as i32;
+            assert!(matches!(
+                open_vnode(pid, -1),
+                Err(OpenFilesError::Unavailable)
+            ));
         }
     }
 }
@@ -2774,5 +2839,17 @@ mod tests {
                 .any(|p| p.canonicalize().ok().as_ref() == Some(&canonical)),
             "{open:?}"
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn absent_process_is_unavailable_to_both_open_file_scan_methods() {
+        let table = SystemProcesses::default();
+        assert_eq!(table.scan_open_files(-1), Err(OpenFilesError::Unavailable));
+        assert!(matches!(
+            table.scan_opened_files(-1),
+            Err(OpenFilesError::Unavailable)
+        ));
+        assert!(table.open_files(-1).is_empty());
     }
 }

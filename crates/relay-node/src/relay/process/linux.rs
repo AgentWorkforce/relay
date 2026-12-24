@@ -8,6 +8,27 @@ fn proc(pid: i32) -> PathBuf {
     PathBuf::from(format!("/proc/{pid}"))
 }
 
+fn descriptor_files(
+    fd_dir: &Path,
+) -> std::io::Result<impl Iterator<Item = std::io::Result<OpenedFile>>> {
+    Ok(fs::read_dir(fd_dir)?.filter_map(|entry| {
+        let file = || {
+            let fd = entry?.path();
+            let path = fs::read_link(&fd)?;
+            if !path.is_absolute() {
+                return Ok(None);
+            }
+            // Follow the descriptor itself. It names the held inode even
+            // if a descendant replaced the file at its path.
+            Ok(Some(OpenedFile {
+                birth_ns: birth_of_proc_fd(&fd),
+                path,
+            }))
+        };
+        file().transpose()
+    }))
+}
+
 #[cfg(test)]
 mod native_read_helper_tests {
     use super::*;
@@ -168,27 +189,21 @@ impl ProcessTable for SystemProcesses {
     }
 
     fn opened_files(&self, pid: i32) -> Vec<OpenedFile> {
-        fs::read_dir(proc(pid).join("fd"))
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .filter_map(|entry| {
-                        let fd = entry.path();
-                        let target = fs::read_link(&fd).ok()?;
-                        if !target.is_absolute() {
-                            return None;
-                        }
-                        // Follow `/proc/pid/fd/N` itself. That names the
-                        // inode this descriptor holds, not a path that a
-                        // descendant replaced afterward.
-                        Some(OpenedFile {
-                            birth_ns: birth_of_proc_fd(&fd),
-                            path: target,
-                        })
-                    })
-                    .collect()
-            })
+        descriptor_files(&proc(pid).join("fd"))
+            .map(|files| files.flatten().collect())
             .unwrap_or_default()
+    }
+
+    fn scan_open_files(&self, pid: i32) -> Result<Vec<PathBuf>, OpenFilesError> {
+        Ok(self
+            .scan_opened_files(pid)?
+            .into_iter()
+            .map(|file| file.path)
+            .collect())
+    }
+
+    fn scan_opened_files(&self, pid: i32) -> Result<Vec<OpenedFile>, OpenFilesError> {
+        scan_descriptor_files(&proc(pid).join("fd"))
     }
 
     fn cwd(&self, pid: i32) -> Option<PathBuf> {
@@ -253,6 +268,12 @@ impl ProcessTable for SystemProcesses {
     fn start_clock(&self) -> StartClock {
         StartClock::Ticks
     }
+}
+
+fn scan_descriptor_files(fd_dir: &Path) -> Result<Vec<OpenedFile>, OpenFilesError> {
+    descriptor_files(fd_dir)
+        .and_then(Iterator::collect)
+        .map_err(|_| OpenFilesError::Unavailable)
 }
 
 /// Whether `pid`'s running image is the file at `executable`: the inode
@@ -521,6 +542,37 @@ fn unescape_mount(field: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_descriptor_reads_are_distinct_from_an_empty_scan() {
+        use std::os::unix::fs::symlink;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let fd_dir = temporary.path().join("fd");
+        assert!(matches!(
+            scan_descriptor_files(&fd_dir),
+            Err(OpenFilesError::Unavailable)
+        ));
+
+        fs::create_dir(&fd_dir).unwrap();
+        assert!(scan_descriptor_files(&fd_dir).unwrap().is_empty());
+        symlink("socket:[123]", fd_dir.join("1")).unwrap();
+        assert!(scan_descriptor_files(&fd_dir).unwrap().is_empty());
+
+        let path = temporary.path().join("held.lock");
+        fs::File::create(&path).unwrap();
+        symlink(&path, fd_dir.join("2")).unwrap();
+        let files = scan_descriptor_files(&fd_dir).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, path);
+
+        fs::File::create(fd_dir.join("3")).unwrap();
+        assert!(matches!(
+            scan_descriptor_files(&fd_dir),
+            Err(OpenFilesError::Unavailable)
+        ));
+        assert_eq!(descriptor_files(&fd_dir).unwrap().flatten().count(), 1);
+    }
 
     #[test]
     fn agy_is_trusted_only_where_its_installer_or_a_system_bin_puts_it() {

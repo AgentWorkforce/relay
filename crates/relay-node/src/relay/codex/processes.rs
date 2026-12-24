@@ -2204,6 +2204,12 @@ pub(crate) mod tests {
         let cases = [
             ("timeout", Some(OpenFilesError::TimedOut), vec![], false),
             ("saturation", Some(OpenFilesError::Saturated), vec![], false),
+            (
+                "unavailable",
+                Some(OpenFilesError::Unavailable),
+                vec![],
+                false,
+            ),
             ("wrong lock", None, vec![lock(OTHER)], false),
             ("completed empty scan", None, vec![], true),
         ];
