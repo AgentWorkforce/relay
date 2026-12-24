@@ -10,6 +10,14 @@ cannot be handed over is asked as OpenCode would ask it, except in an agent
 Agent Relay spawned, where nobody watches the dialog: there it is answered with
 no answer and the turn goes on (below).
 
+## Session replies
+
+OpenCode 1.x passes the session ID to Relay's `shell.env` plugin hook.
+OpenCode 2.6.7 sets `OPENCODE_SESSION_ID` on the shell tool after its
+`create.before` hook, so Relay reads the native ID from the calling process.
+In both versions, Relay checks the nearest OpenCode process and verifies the
+session against that process's plugin record or managed binding.
+
 ## Questions on a server Agent Relay runs
 
 Every 2 s the core reads `GET /question` from each of its servers, through the

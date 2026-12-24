@@ -386,22 +386,6 @@ impl LocalSessions {
                 .grok_target(pid, &session_id)
                 .ok_or_else(|| self.tag_miss(pid, &claude));
         }
-        // OpenCode's shells carry `AGENT_RELAY_OPENCODE_SESSION`, which
-        // Agent Relay's plugin sets from OpenCode's own `shell.env` hook.
-        // Where it can be read, it decides alone, once the nearest OpenCode
-        // process above the caller is proven to hold that session in its
-        // plugin record. macOS shows no other process the environment of an
-        // Apple binary such as `curl` or `zsh`, so there the walk below
-        // decides instead.
-        if let Some(session_id) = table
-            .environment_var(pid, OPENCODE_SESSION_VAR)
-            .map(|id| id.trim().to_string())
-            .filter(|id| opencode_nearest && crate::relay::opencode::is_session_id(id))
-        {
-            return self
-                .opencode_caller(pid, Some(&session_id))
-                .ok_or(CallerMiss::Unattributed);
-        }
         // One Grok leader can hold several sessions, and without
         // `GROK_SESSION_ID` nothing in a tool process says which one started
         // it. So while the already-open route is on, such a process under
@@ -703,13 +687,11 @@ impl LocalSessions {
             if own && lock_held::unattributed_runtime(table, current, stop_at_grok_leaders) {
                 return Err(CallerMiss::Unattributed);
             }
-            // Under OpenCode, without a session tag that can be read, the
-            // caller is the one session that OpenCode process holds, or
-            // nobody when it holds several or none: the walk never passes an
-            // OpenCode process to name an outer session.
+            // The nearest OpenCode process must vouch for the shell's
+            // session. The walk stops here even if no session can be named.
             if own && crate::relay::opencode::is_opencode_process(table, current) {
                 return self
-                    .opencode_caller(pid, None)
+                    .opencode_caller(caller, process)
                     .ok_or(CallerMiss::Unattributed);
             }
             // Muse gives a tool process no session id, only a call id, but
@@ -771,9 +753,6 @@ impl LocalSessions {
         Err(outside(under_codex))
     }
 }
-
-/// What Agent Relay's OpenCode plugin names a shell's session by.
-const OPENCODE_SESSION_VAR: &str = "AGENT_RELAY_OPENCODE_SESSION";
 
 /// Grok 1.0.46 can take this long to initialize an ACP client against a
 /// resident leader; the managed route allows the same at launch.
@@ -8040,7 +8019,7 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
             uid,
             start: pid as u64,
             environment: session
-                .map(|id| [(OPENCODE_SESSION_VAR.to_string(), id.to_string())].into())
+                .map(|id| [("AGENT_RELAY_OPENCODE_SESSION".to_string(), id.to_string())].into())
                 .unwrap_or_default(),
             ..FakeProcess::default()
         };
@@ -8100,7 +8079,8 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
                 start: 650,
                 executable: Some(codex_exe()),
                 arguments: vec!["codex".into(), "resume".into(), codex_thread.into()],
-                environment: [(OPENCODE_SESSION_VAR.to_string(), held.to_string())].into(),
+                environment: [("AGENT_RELAY_OPENCODE_SESSION".to_string(), held.to_string())]
+                    .into(),
                 open_files: vec![PathBuf::from(format!(
                     "/Users/me/.codex/thread-writer-locks/{codex_thread}.lock"
                 ))],
@@ -8446,24 +8426,22 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
         let cli = world._temp.path().join("opencode");
         std::fs::write(&cli, "").unwrap();
         let marker = "synthetic-private-server";
-        world.table.insert(
-            600,
-            FakeProcess {
-                uid: config.uid,
-                parent: 300,
-                start: 600,
-                executable: Some(cli.clone()),
-                arguments: vec!["opencode".into(), "serve".into()],
-                environment: [(crate::relay::opencode_serve::MARKER.into(), marker.into())].into(),
-                ..Default::default()
-            },
-        );
+        let mut server = FakeProcess {
+            uid: config.uid,
+            parent: 300,
+            start: 600,
+            executable: Some(cli.clone()),
+            arguments: vec!["opencode".into(), "serve".into()],
+            environment: [(crate::relay::opencode_serve::MARKER.into(), marker.into())].into(),
+            ..Default::default()
+        };
+        world.table.insert(600, server.clone());
         let tool = |session: Option<&str>| FakeProcess {
             uid: config.uid,
             parent: 600,
             start: 610,
             environment: session
-                .map(|id| (OPENCODE_SESSION_VAR.into(), id.into()))
+                .map(|id| ("AGENT_RELAY_OPENCODE_SESSION".into(), id.into()))
                 .into_iter()
                 .chain(Some(("CODEX_THREAD_ID".into(), THREAD.into())))
                 .collect(),
@@ -8472,6 +8450,17 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
         world.table.insert(610, tool(Some("ses_exact")));
         world.table.insert(611, tool(Some("ses_wrong")));
         world.table.insert(612, tool(None));
+        // OpenCode 2.6.7 sets its native ID after the plugin's shell hook.
+        let mut v2_tool = tool(None);
+        v2_tool
+            .environment
+            .insert("OPENCODE_SESSION_ID".into(), "ses_exact".into());
+        world.table.insert(613, v2_tool.clone());
+        let mut wrong = tool(Some("ses_exact"));
+        wrong
+            .environment
+            .insert("OPENCODE_SESSION_ID".into(), "ses_wrong".into());
+        world.table.insert(614, wrong);
         let mut binding = opencode_existing::Binding {
             relay_workspace_id: "test-workspace".into(),
             owner_id: "test-owner".into(),
@@ -8508,6 +8497,30 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
         assert!(sessions.caller_target(611).is_err());
         assert!(sessions.caller_target(612).is_err());
         assert_eq!(sessions.caller(610).unwrap().target, target);
+        assert_eq!(sessions.caller(613).unwrap().target, target);
+        assert!(sessions.caller_target(614).is_err());
+        // A nested OpenCode can inherit the native ID from its parent. The
+        // unchanged value does not identify a tool of this server.
+        server
+            .environment
+            .insert("OPENCODE_SESSION_ID".into(), "ses_exact".into());
+        world.table.insert(600, server.clone());
+        assert!(sessions.caller_target(613).is_err());
+        let mut v1_tool = tool(Some("ses_exact"));
+        v1_tool
+            .environment
+            .insert("OPENCODE_SESSION_ID".into(), "ses_wrong".into());
+        server
+            .environment
+            .insert("OPENCODE_SESSION_ID".into(), "ses_wrong".into());
+        world.table.insert(600, server);
+        world.table.insert(615, v1_tool);
+        assert_eq!(sessions.caller(615).unwrap().target, target);
+        v2_tool
+            .environment
+            .insert("AGENT_RELAY_OPENCODE_SESSION".into(), "ses_wrong".into());
+        world.table.insert(616, v2_tool);
+        assert_eq!(sessions.caller(616).unwrap().target, target);
         let injector = LocalInjector::new(
             config,
             world.table.clone(),
@@ -8520,6 +8533,7 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
         std::fs::remove_file(attestation).unwrap();
         assert!(!injector.can_reply(&target));
         assert!(sessions.caller_target(610).is_err());
+        assert!(sessions.caller_target(616).is_err());
     }
     #[test]
     fn mobile_native_runtime_requires_exact_native_process_and_rejects_tool_descendants() {
