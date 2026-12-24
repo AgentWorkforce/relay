@@ -2,6 +2,7 @@ import type {
   ActionSchema,
   AgentRelayActionDescriptor,
   JsonSchemaLiteObject,
+  JsonSchemaLiteType,
   ZodLikeSchema,
 } from '@agent-relay/sdk/actions';
 import { z } from 'zod';
@@ -35,8 +36,19 @@ export function zodFromJsonSchema(schema: ActionSchema | undefined): z.ZodType {
     return z.unknown();
   }
 
+  const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+  const options = types.map((schemaType) => zodFromJsonSchemaType(schema, schemaType));
+  const zodType = options.length > 1 ? z.union(options) : (options[0] ?? z.unknown());
+
+  const description = getSchemaDescription(schema);
+  return description ? zodType.describe(description) : zodType;
+}
+
+function zodFromJsonSchemaType(
+  schema: JsonSchemaLiteObject,
+  schemaType: JsonSchemaLiteType | undefined
+): z.ZodType {
   let zodType: z.ZodType;
-  const schemaType = Array.isArray(schema.type) ? schema.type[0] : schema.type;
   switch (schemaType) {
     case 'array':
       zodType = z.array(zodFromJsonSchema(schema.items));
@@ -46,6 +58,9 @@ export function zodFromJsonSchema(schema: ActionSchema | undefined): z.ZodType {
       break;
     case 'integer':
       zodType = z.number().int();
+      break;
+    case 'null':
+      zodType = z.null();
       break;
     case 'number':
       zodType = z.number();
@@ -71,8 +86,7 @@ export function zodFromJsonSchema(schema: ActionSchema | undefined): z.ZodType {
       break;
   }
 
-  const description = getSchemaDescription(schema);
-  return description ? zodType.describe(description) : zodType;
+  return zodType;
 }
 
 function zodObjectShape(schema: ActionSchema | undefined): Record<string, z.ZodType> | undefined {
