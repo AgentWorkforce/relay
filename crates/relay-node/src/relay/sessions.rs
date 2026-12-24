@@ -407,6 +407,13 @@ pub trait SessionDirectory: Send + Sync + 'static {
         Err(CallerMiss::NotASession)
     }
 
+    /// Caller attribution when admitting an action as the signed-in
+    /// person. Conflicting evidence can be `Unattributed` here even when
+    /// the session socket can name the exact session. May block.
+    fn caller_for_person_guard(&self, pid: i32) -> Result<DiscoveredSession, CallerMiss> {
+        self.caller(pid)
+    }
+
     /// The session of a caller that was `CallerMiss::Contested`, looked up
     /// again. The sessions it was contested between still count, even closed
     /// since, and a caller that has ended names none, though its pid may by

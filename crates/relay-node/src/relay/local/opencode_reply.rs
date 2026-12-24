@@ -1,7 +1,15 @@
 //! Reply identities for managed and ordinary OpenCode processes.
 use super::*;
 use crate::relay::opencode::is_session_id;
-use crate::relay::process::ProcessInfo;
+
+const RELAY_SESSION_TAG: &str = "AGENT_RELAY_OPENCODE_SESSION";
+const NATIVE_SESSION_TAG: &str = "OPENCODE_SESSION_ID";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CallerUse {
+    Session,
+    PersonGuard,
+}
 
 impl LocalSessions {
     /// Resolve a shell under its nearest OpenCode process. Both processes
@@ -10,30 +18,48 @@ impl LocalSessions {
         &self,
         caller: ProcessInfo,
         holder: ProcessInfo,
+        caller_use: CallerUse,
     ) -> Option<Target> {
         let table = &*self.table;
         let unchanged = || {
             table.process(caller.pid) == Some(caller) && table.process(holder.pid) == Some(holder)
         };
-        // OpenCode 2.6.7 sets OPENCODE_SESSION_ID on the shell tool after
-        // create.before, when the plugin may have had no session ID. The
-        // existing Relay tag still takes precedence when present. A native
-        // ID inherited unchanged from the host does not identify the shell.
-        let claim = table
-            .environment_var(caller.pid, "AGENT_RELAY_OPENCODE_SESSION")
-            .map(|id| id.trim().to_owned())
-            .filter(|id| is_session_id(id))
-            .or_else(|| {
-                table
-                    .environment_var(caller.pid, "OPENCODE_SESSION_ID")
-                    .filter(|id| is_session_id(id))
-                    .filter(|id| {
-                        table
-                            .environment_var(holder.pid, "OPENCODE_SESSION_ID")
-                            .as_ref()
-                            != Some(id)
-                    })
-            });
+        let relay_tag = |pid| {
+            table
+                .environment_var(pid, RELAY_SESSION_TAG)
+                .map(|id| id.trim().to_owned())
+                .filter(|id| is_session_id(id))
+        };
+        let relay = relay_tag(caller.pid);
+        let native = table
+            .environment_var(caller.pid, NATIVE_SESSION_TAG)
+            .filter(|id| is_session_id(id));
+        // V2 writes its native ID after create.before. The hook can copy
+        // the host's inherited native ID, or leave its inherited Relay tag
+        // in place. A native ID different from the host's can select the
+        // inner session once the host's binding or record vouches for it.
+        let host_native = table.environment_var(holder.pid, NATIVE_SESSION_TAG);
+        let fresh_native = native
+            .as_deref()
+            .filter(|id| host_native.as_deref() != Some(*id));
+        let claim = match (relay.as_deref(), fresh_native) {
+            (Some(relay), Some(native)) if relay == native => Some(relay),
+            (Some(relay), fresh_native) => {
+                let inherited = host_native.as_deref() == Some(relay)
+                    || relay_tag(holder.pid).as_deref() == Some(relay);
+                if inherited && caller_use == CallerUse::Session {
+                    Some(fresh_native?)
+                } else if inherited || fresh_native.is_some() {
+                    // A conflict cannot admit an unregistered caller as
+                    // the person just because its reply is attributable.
+                    return None;
+                } else {
+                    Some(relay)
+                }
+            }
+            (None, _) if native.is_some() => Some(fresh_native?),
+            (None, _) => None,
+        };
         if table
             .environment_var(holder.pid, crate::relay::opencode_serve::MARKER)
             .is_some()
@@ -43,7 +69,7 @@ impl LocalSessions {
                 &self.config.opencode,
                 table,
                 holder.pid,
-                claim.as_deref(),
+                claim,
             )
             .filter(|_| unchanged());
         }
@@ -63,7 +89,7 @@ impl LocalSessions {
         // with several, nothing proves which started the caller, and the
         // caller is nobody until the others close.
         let session_id = match held.as_slice() {
-            [only] if claim.as_deref().is_none_or(|claim| claim == only) => only.clone(),
+            [only] if claim.is_none_or(|claim| claim == only) => only.clone(),
             _ => return None,
         };
         unchanged().then(|| Target::new(SessionKind::OpenCodeOpen, session_id))

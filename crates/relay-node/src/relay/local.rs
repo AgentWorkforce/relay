@@ -38,6 +38,7 @@ use crate::relay::sessions::{
 };
 use crate::relay::store::{is_uuid, SessionKind, Target};
 use crate::relay::workspace;
+use opencode_reply::CallerUse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -321,7 +322,12 @@ impl LocalSessions {
             })
     }
 
+    #[cfg(test)]
     fn caller_target(&self, pid: i32) -> Result<Target, CallerMiss> {
+        self.caller_target_for(pid, CallerUse::Session)
+    }
+
+    fn caller_target_for(&self, pid: i32, caller_use: CallerUse) -> Result<Target, CallerMiss> {
         // Agent Relay's Pi and omp extension runs inside the Pi or omp
         // process and speaks to the socket itself: the caller is a process
         // that holds a live session binding (`pi::bindings`: this exact
@@ -395,7 +401,7 @@ impl LocalSessions {
         // failure can let the walk past a leader.
         let stop_at_grok_leaders =
             self.config.existing_grok.is_some() || self.config.spawned_grok.is_some();
-        self.walk_caller(pid, &claude, stop_at_grok_leaders)
+        self.walk_caller(pid, &claude, stop_at_grok_leaders, caller_use)
     }
 
     /// Whether the shared Codex app-server's chat `thread` started the
@@ -598,7 +604,7 @@ impl LocalSessions {
     /// up from it would stop at one (a Grok leader included, whether or not
     /// its route is on), and outside every agent only when it would not.
     fn tag_miss(&self, pid: i32, claude: &claude::Registry) -> CallerMiss {
-        match self.walk_caller(pid, claude, true) {
+        match self.walk_caller(pid, claude, true, CallerUse::Session) {
             Err(CallerMiss::NotASession) => CallerMiss::NotASession,
             _ => CallerMiss::Unattributed,
         }
@@ -639,6 +645,7 @@ impl LocalSessions {
         pid: i32,
         claude: &claude::Registry,
         stop_at_grok_leaders: bool,
+        caller_use: CallerUse,
     ) -> Result<Target, CallerMiss> {
         let table = &*self.table;
         let uid = self.config.uid;
@@ -691,7 +698,7 @@ impl LocalSessions {
             // session. The walk stops here even if no session can be named.
             if own && crate::relay::opencode::is_opencode_process(table, current) {
                 return self
-                    .opencode_caller(caller, process)
+                    .opencode_caller(caller, process, caller_use)
                     .ok_or(CallerMiss::Unattributed);
             }
             // Muse gives a tool process no session id, only a call id, but
@@ -8004,6 +8011,7 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
         )
         .unwrap();
         std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let outer = "ses_outer00000000";
         world.table.insert(
             600,
             FakeProcess {
@@ -8011,6 +8019,7 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
                 uid,
                 start: 600,
                 executable: Some(PathBuf::from("/opt/opencode/bin/opencode")),
+                environment: [("AGENT_RELAY_OPENCODE_SESSION".into(), outer.into())].into(),
                 ..FakeProcess::default()
             },
         );
@@ -8094,6 +8103,24 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
             sessions.caller_target(660).ok(),
             Some(Target::new(SessionKind::Codex, codex_thread))
         );
+        let mut nested = shell(670, Some(outer));
+        nested
+            .environment
+            .insert("OPENCODE_SESSION_ID".into(), held.into());
+        world.table.insert(670, nested);
+        assert_eq!(
+            sessions.caller(670).unwrap().target,
+            Target::new(SessionKind::OpenCodeOpen, held)
+        );
+        assert!(matches!(
+            sessions.caller_for_person_guard(670),
+            Err(CallerMiss::Unattributed)
+        ));
+        world.table.insert(671, shell(671, Some(outer)));
+        assert!(matches!(
+            sessions.caller(671),
+            Err(CallerMiss::Unattributed)
+        ));
         // Holding two sessions, the tag cannot be told from one another
         // shell under the same OpenCode set: it names neither.
         let other = "ses_other000000000";
@@ -8110,6 +8137,7 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
             two.caller_target(610),
             Err(CallerMiss::Unattributed)
         ));
+        assert!(matches!(two.caller(670), Err(CallerMiss::Unattributed)));
         // And no reply command is offered for either while the send-token
         // setting is off: the socket would refuse it.
         let injector = LocalInjector::new(
@@ -8519,9 +8547,18 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
         v2_tool
             .environment
             .insert("AGENT_RELAY_OPENCODE_SESSION".into(), "ses_wrong".into());
-        world.table.insert(616, v2_tool);
+        world.table.insert(616, v2_tool.clone());
+        assert_eq!(sessions.caller(616).unwrap().target, target);
         assert!(matches!(
-            sessions.caller_target(616),
+            sessions.caller_for_person_guard(616),
+            Err(CallerMiss::Unattributed)
+        ));
+        v2_tool
+            .environment
+            .insert("AGENT_RELAY_OPENCODE_SESSION".into(), "ses_unknown".into());
+        world.table.insert(617, v2_tool);
+        assert!(matches!(
+            sessions.caller_target(617),
             Err(CallerMiss::Unattributed)
         ));
         let injector = LocalInjector::new(
