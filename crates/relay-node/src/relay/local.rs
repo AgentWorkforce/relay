@@ -8456,7 +8456,7 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
             .environment
             .insert("OPENCODE_SESSION_ID".into(), "ses_exact".into());
         world.table.insert(613, v2_tool.clone());
-        let mut wrong = tool(Some("ses_exact"));
+        let mut wrong = tool(None);
         wrong
             .environment
             .insert("OPENCODE_SESSION_ID".into(), "ses_wrong".into());
@@ -8520,7 +8520,10 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
             .environment
             .insert("AGENT_RELAY_OPENCODE_SESSION".into(), "ses_wrong".into());
         world.table.insert(616, v2_tool);
-        assert_eq!(sessions.caller(616).unwrap().target, target);
+        assert!(matches!(
+            sessions.caller_target(616),
+            Err(CallerMiss::Unattributed)
+        ));
         let injector = LocalInjector::new(
             config,
             world.table.clone(),
@@ -8533,7 +8536,7 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
         std::fs::remove_file(attestation).unwrap();
         assert!(!injector.can_reply(&target));
         assert!(sessions.caller_target(610).is_err());
-        assert!(sessions.caller_target(616).is_err());
+        assert!(sessions.caller_target(613).is_err());
     }
     #[test]
     fn mobile_native_runtime_requires_exact_native_process_and_rejects_tool_descendants() {

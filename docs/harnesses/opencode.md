@@ -14,7 +14,8 @@ no answer and the turn goes on (below).
 
 OpenCode 1.x passes the session ID to Relay's `shell.env` plugin hook.
 OpenCode 2.6.7 sets `OPENCODE_SESSION_ID` on the shell tool after its
-`create.before` hook, so Relay reads the native ID from the calling process.
+`create.before` hook. When the Relay tag is absent, Relay reads the native
+ID from the calling process.
 In both versions, Relay checks the nearest OpenCode process and verifies the
 session against that process's plugin record or managed binding.
 

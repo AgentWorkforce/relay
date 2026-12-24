@@ -16,24 +16,23 @@ impl LocalSessions {
             table.process(caller.pid) == Some(caller) && table.process(holder.pid) == Some(holder)
         };
         // OpenCode 2.6.7 sets OPENCODE_SESSION_ID on the shell tool after
-        // create.before. The plugin's Relay tag can be missing or carry an
-        // outer session's ID. In 1.x, the plugin sets the Relay tag from
-        // shell.env. A native ID inherited unchanged from the host does
-        // not identify the shell.
+        // create.before, when the plugin may have had no session ID. The
+        // existing Relay tag still takes precedence when present. A native
+        // ID inherited unchanged from the host does not identify the shell.
         let claim = table
-            .environment_var(caller.pid, "OPENCODE_SESSION_ID")
+            .environment_var(caller.pid, "AGENT_RELAY_OPENCODE_SESSION")
+            .map(|id| id.trim().to_owned())
             .filter(|id| is_session_id(id))
-            .filter(|id| {
-                table
-                    .environment_var(holder.pid, "OPENCODE_SESSION_ID")
-                    .as_ref()
-                    != Some(id)
-            })
             .or_else(|| {
                 table
-                    .environment_var(caller.pid, "AGENT_RELAY_OPENCODE_SESSION")
-                    .map(|id| id.trim().to_owned())
+                    .environment_var(caller.pid, "OPENCODE_SESSION_ID")
                     .filter(|id| is_session_id(id))
+                    .filter(|id| {
+                        table
+                            .environment_var(holder.pid, "OPENCODE_SESSION_ID")
+                            .as_ref()
+                            != Some(id)
+                    })
             });
         if table
             .environment_var(holder.pid, crate::relay::opencode_serve::MARKER)
