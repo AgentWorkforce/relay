@@ -465,13 +465,52 @@ fn a_lookup_verifies_the_app_once_and_the_next_one_again() {
     assert_eq!(sessions.caller(102).unwrap().target.id, SID_A);
 
     // Outside a lookup every question is asked, after one that panicked too.
-    let panicked = std::panic::catch_unwind(|| proof::lookup(|| panic!("in a lookup")));
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        proof::lookup(&*table, || panic!("in a lookup"))
+    }));
     assert!(panicked.is_err());
     checks();
     for _ in 0..2 {
         assert!(proof::is_antigravity_process(&*table, 101, 501));
     }
     assert_eq!(checks(), 2);
+}
+
+/// What one table proves in a lookup says nothing about another's.
+#[cfg(not(windows))]
+#[test]
+fn a_lookup_keeps_only_what_its_own_table_proved() {
+    use crate::relay::process::ProcessSnapshot;
+    use std::sync::{atomic::Ordering, Arc};
+    let homes = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let [trusting, other] = homes
+        .each_ref()
+        .map(|home| Arc::new(beside(home.path(), &[prompt(94)]).1));
+    let is_antigravity = |table: &dyn ProcessTable| proof::is_antigravity_process(table, 101, 501);
+    let checks = |table: &FakeProcesses| table.antigravity_bundle_checks.swap(0, Ordering::SeqCst);
+    checks(&trusting);
+    checks(&other);
+    proof::lookup(&*trusting, || {
+        assert!(is_antigravity(&*trusting));
+        // The same app at the same path, which the other table still trusts,
+        // then no longer does.
+        assert!(is_antigravity(&*other));
+        proof::lookup(&*other, || assert!(is_antigravity(&*other)));
+        assert_eq!(checks(&other), 2, "asked each time");
+        other.trusted_antigravity_bundles.lock().unwrap().clear();
+        assert!(!is_antigravity(&*other));
+        proof::lookup(&*other, || assert!(!is_antigravity(&*other)));
+        // The first table's own lookup goes on.
+        assert!(is_antigravity(&*trusting));
+    });
+    assert_eq!(checks(&trusting), 1);
+
+    // A snapshot and the table it reads count as one.
+    let snapshot = ProcessSnapshot::new(trusting.clone());
+    proof::lookup(&snapshot, || {
+        assert!(is_antigravity(&snapshot) && is_antigravity(&*trusting));
+    });
+    assert_eq!(checks(&trusting), 1);
 }
 
 #[test]

@@ -448,7 +448,7 @@ impl SessionDirectory for LocalSessions {
         // Everything under this user's OpenClaw Gateway (its Codex runtime
         // and the shells that runs, included) is the Gateway's agent, so
         // an inherited Codex thread tag never names the caller.
-        crate::relay::antigravity::proof::lookup(|| {
+        crate::relay::antigravity::proof::lookup(&*self.table, || {
             let target = match self.openclaw_caller(pid) {
                 Some(caller) => caller?,
                 None => self.caller_target(pid)?,
@@ -463,7 +463,7 @@ impl SessionDirectory for LocalSessions {
 
     fn caller_again(&self, contest: &Contest) -> Result<DiscoveredSession, CallerMiss> {
         let (caller, child) = (contest.caller, Some(contest.child));
-        let found = crate::relay::antigravity::proof::lookup(|| {
+        let found = crate::relay::antigravity::proof::lookup(&*self.table, || {
             self.antigravity_caller(caller, contest.host, child, &contest.sessions)
                 .map(|target| self.caller_row(target))
         });

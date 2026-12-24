@@ -318,21 +318,38 @@ fn trusted_main(
     trusted_bundle(table, &install.root).then_some(main)
 }
 
-thread_local! {
-    /// The bundles proven so far in this thread's `lookup`, if one runs.
-    static PROVEN: RefCell<Option<Vec<PathBuf>>> = const { RefCell::new(None) };
+/// The bundles one `lookup` has proven so far.
+struct Proven {
+    /// The table that proved them (`table_id`).
+    table: usize,
+    bundles: Vec<PathBuf>,
 }
 
-/// Runs `look`, in which each app bundle is verified once.
+thread_local! {
+    /// What this thread's `lookup` has proven, if one runs.
+    static PROVEN: RefCell<Option<Proven>> = const { RefCell::new(None) };
+}
+
+/// Which table answers for `table`: a `ProcessSnapshot` and the table it reads
+/// are one, as it passes on every question about a signature.
+fn table_id(table: &dyn ProcessTable) -> usize {
+    let table = table.uncached().unwrap_or(table);
+    std::ptr::from_ref(table).cast::<()>().addr()
+}
+
+/// Runs `look`, in which `table` verifies each app bundle once.
 ///
 /// Naming one caller identifies the runtime about ten times, as every read of
 /// a process is checked against a pid reused meanwhile. On macOS each of those
 /// also verified the whole app's seal, about 0.3 seconds a time, so a caller
 /// waited 4 seconds for its name and blocked other chats' commands until then.
-/// The seal says nothing about a pid. The rest of the proof, the live
-/// process's own signature included, is still read every time, and the next
-/// lookup verifies the seal anew.
-pub(crate) fn lookup<T>(look: impl FnOnce() -> T) -> T {
+/// The seal is about the files on disk, not about a pid, and a change to them
+/// during the lookup means no more than one just after it. The rest of the
+/// proof, the live process's own signature included, is still read every time,
+/// and the next lookup verifies the seal anew.
+///
+/// `table` is borrowed throughout, so no other can take its address.
+pub(crate) fn lookup<T>(table: &dyn ProcessTable, look: impl FnOnce() -> T) -> T {
     /// Ends the lookup, also when `look` panics.
     struct Ends;
     impl Drop for Ends {
@@ -341,20 +358,24 @@ pub(crate) fn lookup<T>(look: impl FnOnce() -> T) -> T {
         }
     }
     if PROVEN.with_borrow(Option::is_some) {
-        // Part of a lookup already.
+        // Part of a lookup already. Another table's answers are not kept.
         return look();
     }
-    PROVEN.set(Some(Vec::new()));
+    PROVEN.set(Some(Proven {
+        table: table_id(table),
+        bundles: Vec::new(),
+    }));
     let _ends = Ends;
     look()
 }
 
-/// Whether the bundle at `root` is Google's, kept for the rest of a `lookup`
-/// once it is. One that is not is never remembered.
+/// Whether `table` finds the bundle at `root` to be Google's, kept for the
+/// rest of its `lookup` once it is. One that is not is never remembered.
 fn trusted_bundle(table: &dyn ProcessTable, root: &Path) -> bool {
+    let id = table_id(table);
     let proven = PROVEN.with_borrow(|proven| {
-        let proven = proven.as_ref();
-        proven.is_some_and(|proven| proven.iter().any(|bundle| bundle == root))
+        let proven = proven.as_ref().filter(|proven| proven.table == id);
+        proven.is_some_and(|proven| proven.bundles.iter().any(|bundle| bundle == root))
     });
     if proven {
         return true;
@@ -362,8 +383,8 @@ fn trusted_bundle(table: &dyn ProcessTable, root: &Path) -> bool {
     let trusted = table.is_trusted_antigravity_bundle(root);
     if trusted {
         PROVEN.with_borrow_mut(|proven| {
-            if let Some(proven) = proven {
-                proven.push(root.to_owned());
+            if let Some(proven) = proven.as_mut().filter(|proven| proven.table == id) {
+                proven.bundles.push(root.to_owned());
             }
         });
     }
