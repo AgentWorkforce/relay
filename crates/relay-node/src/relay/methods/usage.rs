@@ -87,7 +87,10 @@ async fn read_person_files(
             paths.len()
         )));
     }
-    let policy = files::PersonFiles::new(&core.config.home, &core.config.app_data_dir);
+    let config = core.config();
+    let env = |key: &str| config.env.get(key).cloned();
+    let relay_home = crate::relay::workspace::relay_home(&env, &config.home);
+    let policy = files::PersonFiles::new(&config.home, &config.app_data_dir, &relay_home);
     let read = tokio::task::spawn_blocking(move || {
         paths
             .iter()

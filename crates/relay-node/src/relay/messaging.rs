@@ -1069,8 +1069,12 @@ impl Core {
                 }
             }
         };
+        // Whether an attempt before the final answer may have committed the
+        // message: an auth rejection that followed a retried attempt.
+        let mut earlier_may_have_committed = false;
         let (identity, sent) = match send(identity.clone()).await {
             Err(error) if error.is_auth_rejection() => {
+                earlier_may_have_committed = !refused_before_commit(&error);
                 let fresh = self.renewed_person(expect, &identity, &started_in).await?;
                 (fresh.clone(), send(fresh).await)
             }
@@ -1081,8 +1085,9 @@ impl Core {
             Err(error) => {
                 // Relaycast refused the message as made, so it was not
                 // sent and its files are attached to nothing. An outcome
-                // that may have committed keeps them.
-                if refused_before_commit(&error) {
+                // that may have committed keeps them: a delivered message
+                // must never point at deleted files.
+                if !earlier_may_have_committed && refused_before_commit(&error) {
                     discard_uploads(&identity, attachments).await;
                 }
                 return Err(self.person_send_error(endpoint, &error).await);
@@ -1790,11 +1795,13 @@ async fn discard_uploads(identity: &PersonIdentity, ids: &[String]) {
     }
 }
 
-/// Whether Relaycast refused a send as made (a 4xx answer other than a
-/// timeout), so it cannot have committed.
+/// Whether Relaycast refused a send as made, so it cannot have committed:
+/// a 4xx answer other than a timeout, to the only attempt. A final answer
+/// describes only the last attempt, so after a retry an earlier one may
+/// have been persisted (as `outbound::connect_send` treats it).
 fn refused_before_commit(error: &relaycast::RelayError) -> bool {
-    matches!(error, relaycast::RelayError::Api { status, .. }
-        if (400..500).contains(status) && *status != 408)
+    matches!(error, relaycast::RelayError::Api { status, attempts, .. }
+        if (400..500).contains(status) && *status != 408 && *attempts <= 1)
 }
 
 /// A failed upload of the person's file `name`: nothing was sent.
@@ -1820,6 +1827,30 @@ mod tests {
     use crate::relay::backoff::RelaycastBackoff;
 
     const ME: &str = "ada-lovelace";
+
+    fn api_error(status: u16, attempts: u32) -> relaycast::RelayError {
+        relaycast::RelayError::Api {
+            code: "conflict".into(),
+            message: "refused".into(),
+            status,
+            request_id: None,
+            attempts,
+            retry_after_ms: None,
+            details: None,
+        }
+    }
+
+    #[test]
+    fn only_a_refusal_of_the_only_attempt_proves_nothing_was_sent() {
+        assert!(refused_before_commit(&api_error(409, 1)));
+        assert!(refused_before_commit(&api_error(404, 1)));
+        // A timeout, a server error, or any answer after a retry may follow
+        // an attempt that committed the message with its files.
+        assert!(!refused_before_commit(&api_error(408, 1)));
+        assert!(!refused_before_commit(&api_error(503, 1)));
+        assert!(!refused_before_commit(&api_error(409, 2)));
+        assert!(!refused_before_commit(&api_error(429, 3)));
+    }
 
     fn conversation(id: &str, peer_id: &str) -> Value {
         json!({"id": id, "type": "1:1", "participants": [

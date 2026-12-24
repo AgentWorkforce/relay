@@ -254,6 +254,9 @@ struct Shared {
     held: BTreeMap<String, u32>,
     /// Explicit API errors for pacing tests; healthy routes are unchanged.
     api_errors: BTreeMap<String, (u16, String)>,
+    /// One-shot API errors, answered in order before the route runs: each
+    /// request takes the next one, then the route answers as usual.
+    api_error_queue: BTreeMap<String, std::collections::VecDeque<(u16, String)>>,
     /// The `Retry-After` every error from `api_errors` carries, if any.
     api_retry_after: Option<String>,
     /// Test-only Cloud answer for the post-send Skip voice attestation route.
@@ -824,6 +827,18 @@ impl FakeRelaycast {
         }
     }
 
+    /// Answers the next `request`s (`METHOD /path`) with these errors, one
+    /// each, in order; later requests reach the route.
+    pub fn queue_api_errors(&self, request: &str, errors: &[(u16, &str)]) {
+        self.shared.lock().unwrap().api_error_queue.insert(
+            request.into(),
+            errors
+                .iter()
+                .map(|(status, code)| (*status, code.to_string()))
+                .collect(),
+        );
+    }
+
     /// The `Retry-After` header each error set with `set_api_error` carries.
     pub fn set_api_retry_after(&self, retry_after: Option<&str>) {
         self.shared.lock().unwrap().api_retry_after = retry_after.map(str::to_string);
@@ -1380,6 +1395,13 @@ fn route(
     let workspace_key = bearer == WORKSPACE_KEY;
     if let Some((status, code)) = shared.api_errors.get(&format!("{method} {path}")) {
         return error(*status, code);
+    }
+    if let Some((status, code)) = shared
+        .api_error_queue
+        .get_mut(&format!("{method} {path}"))
+        .and_then(std::collections::VecDeque::pop_front)
+    {
+        return error(status, &code);
     }
     // A DM can fail for one recipient only: "POST /v1/dm to=<name>".
     if let Some(to) = body["to"].as_str() {

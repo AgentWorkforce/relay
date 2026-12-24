@@ -210,6 +210,41 @@ impl Harness {
         usage: Option<Arc<UsageRecorder>>,
         spawner: Option<Arc<dyn agent_relay_node::relay::spawn::launch::Spawner>>,
     ) -> Harness {
+        Self::start_with_env(cloud, prepare, delivery_timing, usage, spawner, |_| {
+            Vec::new()
+        })
+        .await
+    }
+
+    /// Signed in, with `env` adding to the core's environment; it is given
+    /// the temporary home folder.
+    async fn signed_in_with_env(env: impl FnOnce(&Path) -> Vec<(String, String)>) -> Harness {
+        Self::start_with_env(
+            |fake| Some(signed_in(fake)),
+            |_, _| {},
+            DeliveryTiming {
+                safety_poll: Duration::from_millis(150),
+                fast_poll: Duration::from_millis(100),
+                heartbeat: Duration::from_secs(3600),
+                retry_unit: Duration::from_millis(20),
+                replies: Duration::from_millis(50),
+                ..DeliveryTiming::default()
+            },
+            None,
+            None,
+            |home| env(home),
+        )
+        .await
+    }
+
+    async fn start_with_env(
+        cloud: impl FnOnce(&FakeRelaycast) -> Option<Arc<FakeCloud>>,
+        prepare: impl FnOnce(&Path, &FakeRelaycast),
+        delivery_timing: DeliveryTiming,
+        usage: Option<Arc<UsageRecorder>>,
+        spawner: Option<Arc<dyn agent_relay_node::relay::spawn::launch::Spawner>>,
+        extra_env: impl FnOnce(&Path) -> Vec<(String, String)>,
+    ) -> Harness {
         let fake = FakeRelaycast::start(Behaviour::default()).await;
         let cloud = cloud(&fake);
         let temp = tempfile::tempdir().unwrap();
@@ -237,6 +272,7 @@ impl Harness {
         let socket = home.join("run/core.sock");
         let mut env = BTreeMap::new();
         env.insert("RELAYCAST_URL".to_string(), fake.base_url.clone());
+        env.extend(extra_env(&home));
         let config = Config {
             paths: CorePaths::for_socket(socket.clone()).unwrap(),
             home: home.clone(),
@@ -4478,6 +4514,68 @@ async fn your_files_upload_again_with_a_renewed_identity_once() {
     assert!(message.contains("Nothing was sent"), "{message}");
     assert_eq!(h.fake.calls("POST", "/v1/dm").len(), dms);
     assert_eq!(h.fake.calls("POST", "/v1/files/upload").len(), 4);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn files_of_a_send_refused_only_after_a_retry_are_kept() {
+    let h = Harness::signed_in().await;
+    let mut client = h.client().await;
+    h.fake.seed_agent("reviewer", "agent", json!({}));
+    let shot = h.home.join("shot.png");
+    std::fs::write(&shot, b"PNG bytes").unwrap();
+    // The SDK retries the DM after an admission denial; the final 4xx
+    // describes only that last attempt, so an earlier one may have been
+    // delivered with these files.
+    h.fake
+        .queue_api_errors("POST /v1/dm", &[(503, "workspace_busy"), (409, "conflict")]);
+    let (kind, message) = client
+        .error(
+            "messages.send",
+            json!({"to": "reviewer", "text": "x", "files": [shot.to_str().unwrap()]}),
+        )
+        .await;
+    assert_ne!(kind, "", "{message}");
+    assert_eq!(h.fake.calls("POST", "/v1/dm").len(), 2, "retried once");
+    assert!(
+        h.fake
+            .requests()
+            .iter()
+            .all(|r| !(r.method == "DELETE" && r.path.starts_with("/v1/files/"))),
+        "a message that may have been delivered keeps its files"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_file_in_a_custom_relay_home_is_never_attached() {
+    let h = Harness::signed_in_with_env(|home| {
+        vec![(
+            "AGENT_RELAY_HOME".to_string(),
+            home.join("relay-state").display().to_string(),
+        )]
+    })
+    .await;
+    let mut client = h.client().await;
+    let relay_home = h.home.join("relay-state");
+    std::fs::create_dir_all(&relay_home).unwrap();
+    let auth = relay_home.join("cloud-auth.json");
+    std::fs::write(&auth, b"{\"accessToken\":\"synthetic\"}").unwrap();
+    let (kind, message) = client
+        .error(
+            "messages.send",
+            json!({"to": "nobody", "text": "x", "files": [auth.to_str().unwrap()]}),
+        )
+        .await;
+    assert_eq!(kind, "refused", "{message}");
+    assert!(message.contains("Agent Relay's own data"), "{message}");
+    assert!(
+        h.fake
+            .requests()
+            .iter()
+            .all(|r| !r.path.starts_with("/v1/files") && r.path != "/v1/dm"),
+        "nothing uploaded or sent"
+    );
     h.stop().await;
 }
 
