@@ -123,7 +123,7 @@ describe('isolated worker authored runtime', () => {
       expect(JSON.parse(fs.readFileSync(path.join(f.runDir, 'body-completed.json'), 'utf8'))).toEqual({
         name: 'isolated-worker',
         reason: 'success',
-        version: '2.0.67',
+        version: '2.0.66',
       });
       if (supplied) {
         expect(fs.lstatSync(target).isSymbolicLink()).toBe(false);

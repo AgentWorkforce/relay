@@ -83,7 +83,7 @@
   "devDependencies": {
     "@agent-assistant/telemetry": "^0.4.35",
     "@eslint/js": "^10.0.1",
-    "@relayflows/sdk": "2.0.67",
+    "@relayflows/sdk": "2.0.66",
     "@types/node": "^22.19.3",
     "@types/ws": "^8.18.1",
     "@typescript-eslint/eslint-plugin": "^8.65.0",
