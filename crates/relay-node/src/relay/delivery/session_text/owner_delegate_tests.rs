@@ -302,3 +302,34 @@ async fn a_verdict_that_lapses_before_the_hand_over_waits_and_retries_as_a_peer(
         &f.core.owner_delegate_current(&other.id, framed)
     ));
 }
+
+// Reads of one kept message after a restart may run at once: checking the
+// verdict never takes it from another read, and a lapsed one drops the
+// line from every read.
+#[tokio::test]
+async fn concurrent_rechecks_each_keep_a_current_verdict_and_drop_a_lapsed_one() {
+    let f = host_owned(SessionKind::ClaudeTerminal).await;
+    let grok = bot(&f, "integrationsgrok");
+    let now = crate::relay::state::now_ms();
+    f.core.owner_input_clock.store(now, Ordering::SeqCst);
+    let mut proof = proof(&f, &grok);
+    proof.expires_at_ms = now + 30_000;
+    set_verdict(&f, OwnerInputVerdict::Verified(proof));
+    let (text, _, _) = f
+        .core
+        .session_text(&f.registration, (&grok, None), false, false)
+        .await;
+    assert!(owner_delegate_framed(&text), "{text}");
+    for _ in 0..2 {
+        let shown = f.core.owner_delegate_current(&grok.id, text.clone());
+        assert_eq!(Framing::of(&shown), Framing::OwnerDelegate, "{shown}");
+    }
+    assert!(!f.core.owner_delegate_lapsed(&grok.id, &text));
+    f.core
+        .owner_input_clock
+        .store(now + 30_000, Ordering::SeqCst);
+    for _ in 0..2 {
+        let shown = f.core.owner_delegate_current(&grok.id, text.clone());
+        assert_eq!(Framing::of(&shown), Framing::Peer, "{shown}");
+    }
+}

@@ -816,7 +816,9 @@ impl Core {
 
     /// Whether `text` carries an owner delegate line whose verdict expired,
     /// or was never recorded here, so it may not reach the session as it is.
-    /// Takes the recorded verdict either way: a later attempt formats again.
+    /// Reads the recorded verdict without taking it, so concurrent reads of
+    /// one message each see it; `remember_owner_delegate` drops it once it
+    /// expires, and every new attempt records its own.
     pub(crate) fn owner_delegate_lapsed(&self, delivery_id: &str, text: &str) -> bool {
         if !super::policy::owner_delegate_framed(text) {
             return false;
@@ -825,8 +827,8 @@ impl Core {
         !self
             .receipt_state()
             .owner_delegate_expiry
-            .remove(delivery_id)
-            .is_some_and(|at| at > now)
+            .get(delivery_id)
+            .is_some_and(|at| *at > now)
     }
 
     /// `text` as a read may show it now: without its owner delegate line
