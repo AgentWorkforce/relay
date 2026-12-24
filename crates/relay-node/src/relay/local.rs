@@ -401,7 +401,13 @@ impl LocalSessions {
         // failure can let the walk past a leader.
         let stop_at_grok_leaders =
             self.config.existing_grok.is_some() || self.config.spawned_grok.is_some();
-        self.walk_caller(pid, &claude, stop_at_grok_leaders, caller_use)
+        match self.walk_caller(pid, &claude, stop_at_grok_leaders, caller_use) {
+            // A host can exit and leave the caller reparented during the
+            // walk. We already saw OpenCode, so losing the host must not
+            // turn a session caller into a person caller.
+            Err(CallerMiss::NotASession) if opencode_nearest => Err(CallerMiss::Unattributed),
+            result => result,
+        }
     }
 
     /// Whether the shared Codex app-server's chat `thread` started the
@@ -8134,6 +8140,20 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
         world.table.insert(671, shell(671, Some(outer)));
         assert!(matches!(
             sessions.caller(671),
+            Err(CallerMiss::Unattributed)
+        ));
+        // The preliminary check sees OpenCode. Its child is reparented
+        // before the next walk reaches that child, so the host disappears
+        // from the ancestry of the still-running caller.
+        world.table.insert(672, shell(672, Some(held)));
+        let mut caller = shell(673, Some(held));
+        caller.parent = 672;
+        world.table.insert(673, caller);
+        let mut reparented = shell(672, Some(held));
+        reparented.parent = 1;
+        *world.table.replace_after_first_caller_read.lock().unwrap() = Some((672, reparented));
+        assert!(matches!(
+            sessions.caller_for_person_guard(673),
             Err(CallerMiss::Unattributed)
         ));
         // Holding two sessions, the tag cannot be told from one another
