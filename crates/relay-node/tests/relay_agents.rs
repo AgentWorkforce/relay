@@ -3023,7 +3023,7 @@ async fn a_session_that_can_reply_itself_is_told_how_and_gets_no_automatic_answe
         text.contains(&format!(
             "\n[reply: curl relay] to=- address={} reply_to={message}\n{}\n",
             alice.address,
-            agent_relay_node::relay::hosted_mcp::ROUTE_LINE
+            agent_relay_node::relay::hosted_mcp::CODEX_SOCKET_ROUTE_LINE
         )),
         "{text}"
     );
@@ -3093,12 +3093,12 @@ async fn a_host_note_follows_the_reply_hint_before_the_message() {
     assert!(
         text.contains(&format!(
             "reply_to={message}\n{}\n",
-            agent_relay_node::relay::hosted_mcp::ROUTE_LINE
+            agent_relay_node::relay::hosted_mcp::CODEX_SOCKET_ROUTE_LINE
         )),
         "{text}"
     );
     let route = text
-        .find(agent_relay_node::relay::hosted_mcp::ROUTE_LINE)
+        .find(agent_relay_node::relay::hosted_mcp::CODEX_SOCKET_ROUTE_LINE)
         .unwrap();
     let note = text.find("[conductor: quote it]\n\nhi").unwrap();
     assert!(route < note, "{text}");

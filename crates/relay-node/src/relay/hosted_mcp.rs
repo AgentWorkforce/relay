@@ -213,7 +213,7 @@ Relay; never through any other Agent Relay connector or app (such as Agent Relay
 which sends as someone else. If that fails, say so instead of sending another way.]";
 
 /// The route for a native Codex DM whose injector supplied a socket command.
-pub(crate) const CODEX_SOCKET_ROUTE_LINE: &str =
+pub const CODEX_SOCKET_ROUTE_LINE: &str =
     "[route: reply through this computer's Agent Relay \
 session socket. Run the shown reply command in its own tool call. If it fails or the outcome is \
 uncertain, report that and stop. Never retry through another Agent Relay route.]";
