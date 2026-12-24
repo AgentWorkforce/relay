@@ -655,7 +655,11 @@ configuration because it asks.]",
 /// recognizes only that wording, and would otherwise show a line it can no
 /// longer prove as part of a peer's message. [`as_worded_now`] undoes it.
 pub(crate) fn as_worded_before(text: &str) -> String {
-    reworded(text, |line| match line {
+    // No earlier core knows the owner delegate line, so it could neither
+    // prove nor take it out: it is kept without it, and only a core that
+    // proves the kept framing puts it back (`with_owner_delegate_line_again`).
+    let text = without_owner_delegate_line(text);
+    reworded(&text, |line| match line {
         OWNER_LINE => Some(PREVIOUS_OWNER_LINE.into()),
         OWNER_AUTHORITY_LINE => Some(PREVIOUS_OWNER_AUTHORITY_LINE.into()),
         line => leader_named(line)
@@ -832,6 +836,31 @@ pub fn owner_delegate_framed(text: &str) -> bool {
         && lines.next().is_some_and(|second| {
             owner_delegate_named(second).is_some_and(|name| second == owner_delegate_line(name))
         })
+}
+
+/// `text`, kept without its owner delegate line (`as_worded_before`), with
+/// the line back for the sender its attribution names. Only for a kept
+/// message whose sealed framing proves it an owner delegate's; any text
+/// whose attribution names no sender, or that already has the line, is
+/// returned as it is.
+pub(crate) fn with_owner_delegate_line_again(text: &str) -> String {
+    let first = text.split('\n').next().unwrap_or_default();
+    if !relayed_input(first) || owner_delegate_framed(text) {
+        return text.to_string();
+    }
+    let Some(rest) = first.split_once(" — from @").map(|(_, rest)| rest) else {
+        return text.to_string();
+    };
+    let end = [" (", " to @", " · ", "]"]
+        .into_iter()
+        .filter_map(|mark| rest.find(mark))
+        .min()
+        .unwrap_or(rest.len());
+    let framed = with_owner_delegate_line(text, &rest[..end]);
+    match owner_delegate_framed(&framed) {
+        true => framed,
+        false => text.to_string(),
+    }
 }
 
 /// `text` without its owner delegate line when it is framed as an owner
@@ -1228,6 +1257,40 @@ mod tests {
         assert!(!line.contains('\n'));
         assert_eq!(line.matches(']').count(), 1);
         assert!(line.starts_with(OWNER_DELEGATE_LINE_START));
+    }
+
+    // A kept copy carries no owner delegate line for an earlier core to
+    // misread; a core that proves the kept framing puts the line back for
+    // the sender the attribution names, exactly where it was.
+    #[test]
+    fn a_kept_owner_delegate_line_is_taken_out_and_put_back_exactly() {
+        for header in [
+            format!("{PEER_HEADER}@grok to @me · message m · ref 0123456789ab]"),
+            format!("{PEER_HEADER}@grok (grok@cloud-1) to @me · message m · ref 0123456789ab]"),
+            format!("{NATIVE_HEADER}@grok to @me · message m · ref 0123456789ab]"),
+        ] {
+            let relayed = format!("{header}\n[reply: send to=grok]\n\nFix the race");
+            let framed = with_owner_delegate_line(&relayed, "grok");
+            let noticed = with_unverified_approval_line(
+                &framed,
+                crate::relay::delegation::VerificationFailure::UnsupportedSource,
+            );
+            for text in [framed, noticed] {
+                let kept = as_worded_before(&text);
+                assert!(!kept.contains(OWNER_DELEGATE_LINE_START), "{kept}");
+                assert!(!owner_delegate_framed(&kept));
+                assert_eq!(with_owner_delegate_line_again(&as_worded_now(&kept)), text);
+            }
+        }
+        // Nothing to name, or a line already there: unchanged.
+        let anonymous = format!("{PEER_HEADER}a teammate · ref 0123456789ab]\n\nhi");
+        assert_eq!(with_owner_delegate_line_again(&anonymous), anonymous);
+        assert_eq!(with_owner_delegate_line_again("plain text"), "plain text");
+        let framed = with_owner_delegate_line(
+            &format!("{PEER_HEADER}@grok · ref 0123456789ab]\n\nhi"),
+            "grok",
+        );
+        assert_eq!(with_owner_delegate_line_again(&framed), framed);
     }
 
     pub(crate) fn delivery(reason: Option<&str>, text: &str) -> Delivery {

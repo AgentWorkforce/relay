@@ -768,10 +768,10 @@ impl Core {
             true => with_owner_line(&text),
             false => text,
         };
-        let text = match (owner_delegate, delivery.sender_id.as_deref()) {
-            (true, Some(id)) => {
-                with_owner_delegate_line(&text, delivery.sender.as_deref().unwrap_or(id))
-            }
+        // Named as the attribution names the sender, which a kept copy
+        // reads back (`policy::with_owner_delegate_line_again`).
+        let text = match (owner_delegate, delivery.sender.as_deref()) {
+            (true, Some(name)) => with_owner_delegate_line(&text, name),
             _ => text,
         };
         let source = if native {

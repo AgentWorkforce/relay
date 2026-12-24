@@ -215,6 +215,13 @@ impl Kept {
 
     fn shown_text_with(&self, key: Option<&[u8]>) -> String {
         let framing = self.verified_framing_with(key);
+        // Kept without its owner delegate line (`policy::as_worded_before`):
+        // the proven framing puts it back.
+        if framing == Framing::OwnerDelegate {
+            return crate::relay::delivery::policy::with_owner_delegate_line_again(
+                &crate::relay::delivery::policy::as_worded_now(&self.text),
+            );
+        }
         if framing != Framing::Peer || Framing::of(&self.text) == Framing::Peer {
             return crate::relay::delivery::policy::as_worded_now(&self.text);
         }
@@ -1275,7 +1282,7 @@ mod tests {
     #[test]
     fn an_owner_delegates_framing_is_sealed_and_never_read_off_the_file() {
         use crate::relay::delivery::policy::{owner_delegate_framed, with_owner_delegate_line};
-        let framed = with_owner_delegate_line(&relayed("m11"), "integrationsgrok");
+        let framed = with_owner_delegate_line(&relayed("m11"), "alice");
         assert_eq!(Framing::of(&framed), Framing::OwnerDelegate);
         assert_eq!(
             Framing::parse(Some(Framing::OwnerDelegate.as_str())),
@@ -1295,6 +1302,15 @@ mod tests {
         let query = [("ref".to_string(), MessageRef::of("m11"))];
         let genuine = answer(&kept, "claude-a", &query, NOW).unwrap();
         assert_eq!(genuine["framing"], "owner_delegate");
+        assert_eq!(genuine["text"], framed.as_str());
+        // The file itself carries no line an earlier core could misread.
+        let on_disk = kept.read("claude-a", &MessageRef::of("m11"), NOW).unwrap();
+        assert!(
+            !on_disk.text.contains("[owner delegate:"),
+            "{}",
+            on_disk.text
+        );
+        assert_eq!(Framing::of(&on_disk.text), Framing::Peer);
         assert_eq!(
             read_note(Framing::parse(genuine["framing"].as_str())),
             OWNER_DELEGATE_READ_NOTE

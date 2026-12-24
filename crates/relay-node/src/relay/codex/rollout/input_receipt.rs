@@ -167,8 +167,18 @@ impl InputIndex {
             injected,
             crate::relay::codex::compact::PEER_AUTHORITY_NOTE,
         );
+        // A hook prompt a core framed before the note's last change, then
+        // read after an upgrade, still proves its turn.
+        let framed_before = crate::relay::codex::turn_hook::framed_with_note(
+            injected,
+            crate::relay::codex::compact::PREVIOUS_PEER_AUTHORITY_NOTE,
+        );
         let mut found: Option<String> = None;
-        for (hook, text) in [(false, injected), (true, framed.as_str())] {
+        for (hook, text) in [
+            (false, injected),
+            (true, framed.as_str()),
+            (true, framed_before.as_str()),
+        ] {
             let Some(turn) = self
                 .turns
                 .get(&(hook, crate::relay::native_consumption::text_digest(text)))
@@ -241,6 +251,33 @@ mod tests {
         format!("{}\n{}\n", json!({"type":"session_meta","payload":{"id":session}}),
             json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":turn,"item":item}})).into_bytes()
     }
+    #[test]
+    fn a_hook_prompt_framed_with_the_previous_peer_note_still_proves_its_turn() {
+        use crate::relay::codex::compact::PREVIOUS_PEER_AUTHORITY_NOTE;
+        let text = format!(
+            "[via Agent Relay — from @fixture · ref {}]\nexact body",
+            MessageRef::of("message")
+        );
+        let framed =
+            crate::relay::codex::turn_hook::framed_with_note(&text, PREVIOUS_PEER_AUTHORITY_NOTE);
+        let mut item = json!({"type": "HookPrompt"});
+        item["fragments"] = json!([{"type": "text", "text": framed}]);
+        let bytes = format!(
+            "{}\n{}\n",
+            json!({"type":"session_meta","payload":{"id":"session"}}),
+            json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn","item":item}})
+        )
+        .into_bytes();
+        assert_eq!(
+            input_turn(&bytes, "session", "message", &text).as_deref(),
+            Some("turn")
+        );
+        assert_ne!(
+            PREVIOUS_PEER_AUTHORITY_NOTE,
+            crate::relay::codex::compact::PEER_AUTHORITY_NOTE
+        );
+    }
+
     #[test]
     fn completed_full_input_is_bound_to_session_message_and_turn() {
         let text = format!(
