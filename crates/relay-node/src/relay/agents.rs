@@ -262,7 +262,7 @@ fn busy() -> RpcError {
     )
 }
 
-fn codex_owner_pending() -> RpcError {
+fn desktop_owner_pending() -> RpcError {
     RpcError::new(
         ErrorKind::NotSignedIn,
         "Agent Relay is still verifying the owner of this Cloud workspace. Complete Desktop sign-in and retry.",
@@ -389,13 +389,13 @@ impl Core {
         self.recover_codex_owners().await;
     }
 
-    /// A Codex chat on a Cloud-linked workspace must be able to sync as its
+    /// A Desktop chat on a Cloud-linked workspace must be able to sync as its
     /// owner. Wait for that workspace's account binding before creating an
     /// agent: sign-in can make the workspace available before its owner is
     /// attached. A later sign-in cannot prove who created an ownerless agent.
     /// A build that can never attach an owner (the standalone daemon with a
     /// saved workspace key) registers with the key alone instead of waiting.
-    fn codex_registration_owner(
+    fn desktop_registration_owner(
         &self,
         workspace: &workspace::Workspace,
     ) -> Result<Option<AgentOwner>, RpcError> {
@@ -405,7 +405,7 @@ impl Core {
         }
         let cloud = self.store.read(|store| store.cloud.clone());
         let Some(cloud) = cloud else {
-            return Err(codex_owner_pending());
+            return Err(desktop_owner_pending());
         };
         let gate_url = cloud
             .gate_url
@@ -415,7 +415,7 @@ impl Core {
             || gate_url != workspace.gate_url
             || (!workspace.is_gate_only() && cloud.key != workspace.key)
         {
-            return Err(codex_owner_pending());
+            return Err(desktop_owner_pending());
         }
         let Some(workspace_id) = cloud.account_workspace_id.as_deref() else {
             // A legacy workspace key need not have an attached Cloud account.
@@ -424,7 +424,7 @@ impl Core {
         let owner = owner.filter(|owner| {
             !owner.user_id.is_empty() && owner.workspace_id.as_deref() == Some(workspace_id)
         });
-        Ok(Some(owner.ok_or_else(codex_owner_pending)?))
+        Ok(Some(owner.ok_or_else(desktop_owner_pending)?))
     }
 
     fn metadata(
@@ -1075,10 +1075,8 @@ impl Core {
     ) -> Result<Registration, RpcError> {
         let owner = if let Some((_, owner)) = relink {
             Some(owner.clone())
-        } else if session.target.kind == SessionKind::Codex {
-            self.codex_registration_owner(workspace)?
         } else {
-            self.agent_owner()
+            self.desktop_registration_owner(workspace)?
         };
         let repository = self.repository_label(session.directory.as_deref());
         let (agent, gate) = match workspace.gate_url.as_deref() {
@@ -3758,11 +3756,11 @@ mod tests {
         }
     }
 
-    /// The signed-in owner counts for a Codex registration only through the
+    /// The signed-in owner counts for a Desktop registration only through the
     /// saved Cloud binding of the very workspace it goes to: the same
     /// Relaycast workspace, gate and (for a workspace-key install) key.
     #[test]
-    fn a_codex_owner_counts_only_for_the_workspace_its_binding_names() {
+    fn a_desktop_owner_counts_only_for_the_workspace_its_binding_names() {
         let temp = tempfile::tempdir().unwrap();
         let config = crate::relay::daemon::Config {
             paths: crate::relay::paths::CorePaths::for_socket(temp.path().join("core.sock"))
@@ -3801,7 +3799,7 @@ mod tests {
             core.store
                 .update(|store| store.cloud = Some(saved))
                 .unwrap();
-            core.codex_registration_owner(workspace)
+            core.desktop_registration_owner(workspace)
                 .map_err(|error| error.data.kind)
         };
         let bound = Some(AgentOwner {
@@ -3859,7 +3857,7 @@ mod tests {
         // No saved binding at all: sign-in has not finished.
         core.store.update(|store| store.cloud = None).unwrap();
         assert_eq!(
-            core.codex_registration_owner(&workspace)
+            core.desktop_registration_owner(&workspace)
                 .map_err(|error| error.data.kind),
             Err(ErrorKind::NotSignedIn)
         );

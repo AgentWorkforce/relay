@@ -87,7 +87,7 @@ impl Core {
             // A pending Desktop owner is a local preflight. A refusal after
             // attempting registration (such as a gate 401) still counts.
             if candidate.session.target.kind == SessionKind::Codex {
-                if let Err(error) = self.codex_registration_owner(&workspace) {
+                if let Err(error) = self.desktop_registration_owner(&workspace) {
                     return ActivationAttempt::Paused(error.message);
                 }
             }

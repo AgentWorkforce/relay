@@ -39,6 +39,7 @@ use support::bridge::{
 use support::fake_relaycast::{Behaviour, FakeRelaycast, WORKSPACE_KEY};
 
 const CODEX: &str = "01a0c221-6806-7210-af25-97e104b15049";
+const ANTIGRAVITY: &str = "7f500f31-2383-4fd5-bdcc-8d3e9971190a";
 const CLAUDE: &str = "727cce8d-8074-4ea3-94a0-dea144bf8747";
 const PERSON: &str = "ada-lovelace";
 
@@ -4460,51 +4461,66 @@ async fn agents_name_their_owner_and_keep_it_when_another_person_attaches() {
 }
 
 #[tokio::test]
-async fn codex_cloud_registration_waits_for_the_bound_workspace_owner() {
-    let h = Harness::signed_in().await;
-    let cloud = h.cloud.as_ref().unwrap();
-    let mut account = cloud.account.lock().unwrap().clone().unwrap();
-    h.core
-        .store
-        .update(|store| {
-            store.cloud.as_mut().unwrap().account_workspace_id = Some(account.workspace_id.clone());
-        })
-        .unwrap();
-    let mut client = h.client().await;
-    let params = json!({"target": {"kind": "codex", "id": CODEX}, "name": "codex-api"});
+async fn desktop_registration_waits_for_the_bound_workspace_owner() {
+    for (kind, id, name) in [
+        ("codex", CODEX, "codex-api"),
+        ("antigravity", ANTIGRAVITY, "antigravity-api"),
+        ("claude-terminal", CLAUDE, "claude-api"),
+    ] {
+        let h = Harness::signed_in().await;
+        if kind == "antigravity" {
+            h.sessions.0.lock().unwrap().push(session(
+                SessionKind::Antigravity,
+                ANTIGRAVITY,
+                "/Users/me/Projects/Relay Desktop",
+            ));
+        }
+        let cloud = h.cloud.as_ref().unwrap();
+        let mut account = cloud.account.lock().unwrap().clone().unwrap();
+        h.core
+            .store
+            .update(|store| {
+                store.cloud.as_mut().unwrap().account_workspace_id =
+                    Some(account.workspace_id.clone());
+            })
+            .unwrap();
+        let mut client = h.client().await;
+        let params = json!({"target": {"kind": kind, "id": id}, "name": name});
 
-    cloud.account.lock().unwrap().as_mut().unwrap().user_id = None;
-    let (kind, _) = client.error("agents.register", params.clone()).await;
-    assert_eq!(kind, "not_signed_in");
+        cloud.account.lock().unwrap().as_mut().unwrap().user_id = None;
+        let (kind, _) = client.error("agents.register", params.clone()).await;
+        assert_eq!(kind, "not_signed_in");
 
-    cloud.account.lock().unwrap().as_mut().unwrap().workspace_id = "other-cloud-workspace".into();
-    cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("other-user".into());
-    let (kind, _) = client.error("agents.register", params.clone()).await;
-    assert_eq!(kind, "not_signed_in");
-    assert!(h.fake.calls("POST", "/v1/agents").is_empty());
-    assert!(h.store()["registrations"].as_array().unwrap().is_empty());
+        cloud.account.lock().unwrap().as_mut().unwrap().workspace_id =
+            "other-cloud-workspace".into();
+        cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("other-user".into());
+        let (kind, _) = client.error("agents.register", params.clone()).await;
+        assert_eq!(kind, "not_signed_in");
+        assert!(h.fake.calls("POST", "/v1/agents").is_empty());
+        assert!(h.store()["registrations"].as_array().unwrap().is_empty());
 
-    account.user_id = Some("bound-user".into());
-    *cloud.account.lock().unwrap() = Some(account.clone());
-    let registered = client.ok("agents.register", params.clone()).await;
-    let agent = h.fake.agent("codex-api").unwrap();
-    assert_eq!(agent.metadata["cloud_user_id"], "bound-user");
-    assert_eq!(agent.metadata["cloud_workspace_id"], account.workspace_id);
-    assert_eq!(
-        agent.metadata["owner_hash"],
-        agent_relay_node::relay::people::identity_hash("bound-user")
-    );
-    assert_eq!(h.store()["agentOwners"][&agent.id]["user_id"], "bound-user");
+        account.user_id = Some("bound-user".into());
+        *cloud.account.lock().unwrap() = Some(account.clone());
+        let registered = client.ok("agents.register", params.clone()).await;
+        let agent = h.fake.agent(name).unwrap();
+        assert_eq!(agent.metadata["cloud_user_id"], "bound-user");
+        assert_eq!(agent.metadata["cloud_workspace_id"], account.workspace_id);
+        assert_eq!(
+            agent.metadata["owner_hash"],
+            agent_relay_node::relay::people::identity_hash("bound-user")
+        );
+        assert_eq!(h.store()["agentOwners"][&agent.id]["user_id"], "bound-user");
 
-    // A reconnect of the already-bound session keeps its registration even
-    // if the account has not loaded yet, so the session's history survives.
-    *cloud.account.lock().unwrap() = None;
-    let resumed = client.ok("agents.register", params).await;
-    assert_eq!(resumed["already_registered"], true);
-    assert_eq!(resumed["address"], registered["address"]);
-    assert_eq!(h.fake.agent("codex-api").unwrap().id, agent.id);
-    assert_eq!(h.fake.calls("POST", "/v1/agents").len(), 1);
-    h.stop().await;
+        // A reconnect of the already-bound session keeps its registration even
+        // if the account has not loaded yet, so the session's history survives.
+        *cloud.account.lock().unwrap() = None;
+        let resumed = client.ok("agents.register", params).await;
+        assert_eq!(resumed["already_registered"], true);
+        assert_eq!(resumed["address"], registered["address"]);
+        assert_eq!(h.fake.agent(name).unwrap().id, agent.id);
+        assert_eq!(h.fake.calls("POST", "/v1/agents").len(), 1);
+        h.stop().await;
+    }
 }
 
 /// The same saved Cloud workspace, bound to an account, means two things: a
