@@ -4580,6 +4580,128 @@ async fn a_file_in_a_custom_relay_home_is_never_attached() {
 }
 
 #[tokio::test]
+async fn files_of_a_send_refused_after_a_renewal_that_followed_a_retry_are_kept() {
+    let h = Harness::signed_in().await;
+    let cloud = h.cloud.clone().unwrap();
+    let mut client = h.client().await;
+    h.fake.seed_agent("reviewer", "agent", json!({}));
+    client
+        .ok("messages.send", json!({"to": "reviewer", "text": "hello"}))
+        .await;
+    let person = h.fake.agent(PERSON).unwrap();
+    let shot = h.home.join("shot.png");
+    std::fs::write(&shot, b"PNG bytes").unwrap();
+    let credential =
+        "/workspaces/50587328-441d-4acb-b8f3-dbe1b3c5de99/messaging/identity/credential";
+    cloud.answer(
+        "POST",
+        credential,
+        Ok(json!({"identity": {"name": PERSON,
+        "agentId": person.id, "token": person.token, "relaycastUrl": h.fake.base_url}})),
+    );
+    // The first send is retried, then its credential refused; the renewed
+    // send is refused as made. The retried attempt may have delivered it.
+    h.fake.queue_api_errors(
+        "POST /v1/dm",
+        &[
+            (503, "workspace_busy"),
+            (401, "unauthorized"),
+            (409, "conflict"),
+        ],
+    );
+    client
+        .error(
+            "messages.send",
+            json!({"to": "reviewer", "text": "x", "files": [shot.to_str().unwrap()]}),
+        )
+        .await;
+    assert!(
+        h.fake
+            .requests()
+            .iter()
+            .all(|r| !(r.method == "DELETE" && r.path.starts_with("/v1/files/"))),
+        "a message that may have been delivered keeps its files"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn with_the_relay_home_at_the_home_folder_only_its_own_state_is_refused() {
+    let h = Harness::signed_in_with_env(|home| {
+        vec![("AGENT_RELAY_HOME".to_string(), home.display().to_string())]
+    })
+    .await;
+    let mut client = h.client().await;
+    h.fake.seed_agent("reviewer", "agent", json!({}));
+    let key = h.home.join("keys/workspace-key.json");
+    std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+    std::fs::write(&key, b"{\"key\":\"synthetic\"}").unwrap();
+    let login = h
+        .home
+        .join("cloud-workers/node-1/cli-logins/run-7/.codex/auth.json");
+    std::fs::create_dir_all(login.parent().unwrap()).unwrap();
+    std::fs::write(&login, b"{\"token\":\"synthetic\"}").unwrap();
+    for file in [&key, &login] {
+        let (kind, message) = client
+            .error(
+                "messages.send",
+                json!({"to": "reviewer", "text": "x", "files": [file.to_str().unwrap()]}),
+            )
+            .await;
+        assert_eq!(kind, "refused", "{}: {message}", file.display());
+    }
+    assert!(
+        h.fake
+            .requests()
+            .iter()
+            .all(|r| !r.path.starts_with("/v1/files") && r.path != "/v1/dm"),
+        "nothing uploaded or sent"
+    );
+    // The person's own files there still go.
+    let notes = h.home.join("notes.txt");
+    std::fs::write(&notes, b"meeting notes").unwrap();
+    client
+        .ok(
+            "messages.send",
+            json!({"to": "reviewer", "text": "notes", "files": [notes.to_str().unwrap()]}),
+        )
+        .await;
+    assert_eq!(h.fake.calls("POST", "/v1/files/upload").len(), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_file_whose_upload_fails_after_allocation_is_deleted_again() {
+    let h = Harness::signed_in().await;
+    let mut client = h.client().await;
+    h.fake.seed_agent("reviewer", "agent", json!({}));
+    let shot = h.home.join("shot.png");
+    std::fs::write(&shot, b"PNG bytes").unwrap();
+    // Allocated and its bytes stored, but never completed.
+    h.fake.set_failing(&["POST /v1/files/file_*"]);
+    let (_, message) = client
+        .error(
+            "messages.send",
+            json!({"to": "reviewer", "text": "x", "files": [shot.to_str().unwrap()]}),
+        )
+        .await;
+    assert!(message.contains("Nothing was sent"), "{message}");
+    let allocated = h.fake.calls("POST", "/v1/files/upload").len();
+    assert_eq!(allocated, 1);
+    let deletes: Vec<_> = h
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "DELETE" && r.path.starts_with("/v1/files/"))
+        .collect();
+    assert_eq!(deletes.len(), 1, "the allocated file is deleted");
+    let id = deletes[0].path.trim_start_matches("/v1/files/");
+    assert_eq!(h.fake.file(id).unwrap().status, "deleted");
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn files_of_a_message_relaycast_refuses_are_deleted_again() {
     let h = Harness::signed_in().await;
     let mut client = h.client().await;

@@ -197,11 +197,67 @@ pub fn read_agent_file(path: &str, confine: &AgentFiles) -> Result<LocalFile, Lo
 #[derive(Clone, Debug)]
 pub struct PersonFiles {
     refused: Vec<PathBuf>,
-    /// Folders whose own files are refused but whose subfolders are not:
-    /// a relay home set to the home folder (or above it), where refusing
-    /// everything beneath would refuse every file the person has.
-    refused_files_in: Vec<PathBuf>,
+    /// A relay home at the home folder or above it: refusing everything
+    /// beneath it would refuse every file the person has, so only Agent
+    /// Relay's own state in it is refused, by name ([`relay_state`]).
+    named_in: Vec<PathBuf>,
     received: PathBuf,
+}
+
+/// Agent Relay's own state, by file name, wherever it sits under a relay
+/// home that is the home folder or above it: sign-ins, workspace keys and
+/// agent tokens (`packages/cloud`, `packages/cli`, `relay::fleet`).
+const RELAY_STATE_FILES: &[&str] = &[
+    "cloud-auth.json",
+    "cloud-identity.json",
+    "workspaces.json",
+    "workspace-key.json",
+    "relaycast-credentials.json",
+    "relaycast-origins.json",
+    "agent-tokens.json",
+    "fleet-enrollments.json",
+    "cloud-workers.json",
+];
+
+/// Folders of Agent Relay's own state, refused with everything beneath them
+/// wherever they sit under such a relay home: Cloud worker state and the
+/// live CLI logins of worker runs (`cloud-workers/…/cli-logins/<run>`), and
+/// the fleet's node claims.
+const RELAY_STATE_FOLDERS: &[&str] = &["cloud-workers", "cli-logins", "node-claims"];
+
+/// Names too common to refuse at any depth, refused only directly in the
+/// relay home (a folder, with everything beneath it, or a file): its key
+/// folder and the fleet connection files, which carry an API key.
+const RELAY_HOME_ENTRIES: &[&str] = &["keys", "connection.json", "runtime.json"];
+
+/// Whether `relative`, a path under a relay home at or above the home
+/// folder, is Agent Relay's own state there.
+fn relay_state(relative: &Path) -> bool {
+    let names: Vec<_> = relative
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect();
+    let Some((file, folders)) = names.split_last() else {
+        return false;
+    };
+    // Its temporary copies and locks (`.cloud-auth.json.<pid>….tmp`,
+    // `cloud-auth.json.lock`) hold the same secrets.
+    let named = |name: &str| {
+        RELAY_STATE_FILES.iter().any(|state| {
+            let bare = name.strip_prefix('.').unwrap_or(name);
+            bare == *state || bare.starts_with(&format!("{state}."))
+        })
+    };
+    named(file)
+        || folders
+            .iter()
+            .any(|folder| RELAY_STATE_FOLDERS.contains(folder))
+        || names
+            .first()
+            .is_some_and(|first| RELAY_HOME_ENTRIES.contains(first))
 }
 
 impl PersonFiles {
@@ -211,10 +267,10 @@ impl PersonFiles {
     /// is `relay_home`: it holds the CLI's Cloud sign-in and workspace keys.
     pub fn new(home: &Path, app_data_dir: &Path, relay_home: &Path) -> PersonFiles {
         let mut refused = vec![real(&home.join(".agentworkforce")), real(app_data_dir)];
-        let mut refused_files_in = Vec::new();
+        let mut named_in = Vec::new();
         let relay_home = real(relay_home);
         if real(home).starts_with(&relay_home) {
-            refused_files_in.push(relay_home);
+            named_in.push(relay_home);
         } else {
             refused.push(relay_home);
         }
@@ -222,7 +278,7 @@ impl PersonFiles {
         refused.dedup();
         PersonFiles {
             refused,
-            refused_files_in,
+            named_in,
             // The folder's own name, not where it may lead: a link there to
             // a refused folder must not make that folder allowed.
             received: real(app_data_dir).join(super::ATTACHMENTS_DIR),
@@ -239,10 +295,10 @@ impl PersonFiles {
             ))
         })?;
         let refused = (self.refused.iter().any(|dir| path.starts_with(dir))
-            || self
-                .refused_files_in
-                .iter()
-                .any(|dir| path.parent() == Some(dir.as_path())))
+            || self.named_in.iter().any(|home| {
+                path.strip_prefix(home)
+                    .is_ok_and(|relative| relay_state(relative))
+            }))
             && !path.starts_with(&self.received);
         if refused {
             return Err(LocalFileError::NotAllowed(format!(
@@ -563,12 +619,67 @@ mod tests {
             std::os::unix::fs::symlink(relay_home.join("cloud-auth.json"), &link).unwrap();
             not_allowed(person.check(&link));
         }
-        // A relay home at the home folder refuses its own files, not every
-        // file beneath it.
-        std::fs::write(c.home.join("cloud-auth.json"), b"{}").unwrap();
-        let person = PersonFiles::new(&c.home, &c.app_data, &c.home);
-        not_allowed(person.check(&c.home.join("cloud-auth.json")));
-        assert!(person.check(&c.repo.join("src/main.rs")).is_ok());
+    }
+
+    #[test]
+    fn a_relay_home_at_the_home_folder_refuses_its_own_state_at_any_depth_only() {
+        let c = computer();
+        // `AGENT_RELAY_HOME=$HOME`: Relay's state sits among the person's own
+        // files.
+        let state = [
+            "cloud-auth.json",
+            ".cloud-auth.json.123.456.tmp",
+            "workspaces.json",
+            "agent-tokens.json",
+            "connection.json",
+            "keys/workspace-key.json",
+            "keys/nested/deeper/key.pem",
+            "cloud-workers/node-1/cli-logins/run-7/.codex/auth.json",
+            "node-claims/node.1.json",
+            "code/app/.agentworkforce-state/cli-logins/run-2/token",
+            "code/app/cloud-auth.json",
+        ];
+        for file in state {
+            let path = c.home.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"{}").unwrap();
+        }
+        // Ordinary files, including ones named like Relay's top-level entries
+        // deeper down.
+        let ordinary = [
+            "notes.txt",
+            "Documents/report.pdf",
+            "code/app/src/main.rs",
+            "code/app/keys/README.md",
+            "code/app/connection.json",
+        ];
+        for file in ordinary {
+            let path = c.home.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"x").unwrap();
+        }
+        for relay_home in [c.home.clone(), c.home.parent().unwrap().to_path_buf()] {
+            let person = PersonFiles::new(&c.home, &c.app_data, &relay_home);
+            let home = c.home.strip_prefix(&relay_home).unwrap();
+            for file in state {
+                let path = c.home.join(file);
+                // Above the home folder, names directly in the relay home
+                // are not the home folder's own.
+                if relay_home != c.home && RELAY_HOME_ENTRIES.iter().any(|e| file.starts_with(e)) {
+                    continue;
+                }
+                let message = not_allowed(person.check(&path));
+                assert!(
+                    message.contains("Agent Relay's own data"),
+                    "{}: {message}",
+                    home.join(file).display()
+                );
+            }
+            for file in ordinary {
+                let path = c.home.join(file);
+                assert!(person.check(&path).is_ok(), "{}", path.display());
+            }
+        }
     }
 
     #[cfg(unix)]

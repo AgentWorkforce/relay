@@ -1754,7 +1754,7 @@ impl Core {
 }
 
 /// An upload of the person's files that stopped at `name`, with the ids of
-/// those uploaded before it.
+/// those uploaded before it and of the one allocated for it, if any.
 struct UploadFailed {
     name: String,
     error: UploadError,
@@ -1777,11 +1777,14 @@ async fn upload_as_person(
         match crate::relay::files::upload(&identity.base_url, &identity.token, file).await {
             Ok(id) => ids.push(id),
             Err(error) => {
+                // A file allocated before its upload failed is attached to
+                // nothing either.
+                ids.extend(error.allocated.clone());
                 return Err(UploadFailed {
                     name: file.filename.clone(),
                     error,
                     uploaded: ids,
-                })
+                });
             }
         }
     }
