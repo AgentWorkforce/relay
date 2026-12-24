@@ -40,6 +40,17 @@ describe('extractCodeSnapshot', () => {
     expect(fs.readFileSync(path.join(out, 'zeros.bin')).equals(zeros)).toBe(true);
   });
 
+  it('refuses an archive that is not gzip', async () => {
+    fs.writeFileSync(path.join(root, 'src', 'a.txt'), 'a');
+    await create({ file: archive, cwd: path.join(root, 'src') }, ['a.txt']);
+
+    await expect(extractCodeSnapshot(archive, out)).rejects.toThrow(
+      'The code snapshot is not a gzip archive.'
+    );
+
+    expect(fs.readdirSync(out)).toEqual([]);
+  });
+
   it('stops at the expanded-size limit, counted over all entries', async () => {
     await pack({ 'a.bin': Buffer.alloc(4096), 'b.bin': Buffer.alloc(4096) });
 
