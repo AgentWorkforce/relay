@@ -1,8 +1,8 @@
 //! The text a delivery puts into a session.
 
 use super::policy::{
-    injected_text, with_attachments, with_leader_line, with_owner_authority_line, with_owner_line,
-    Delivery,
+    injected_text, with_attachments, with_leader_line, with_owner_authority_line,
+    with_owner_delegate_line, with_owner_line, Delivery,
 };
 #[cfg(test)]
 use super::Retry;
@@ -735,6 +735,19 @@ impl Core {
             && !native
             && leader.is_none()
             && self.teammate_native_turn(registration, delivery).await;
+        // A bot the person operates hands over the person's routine work.
+        // Only Agent Relay Cloud's verdict for this exact message says so
+        // (`Core::owner_delegate_sent`), and only where nothing above
+        // already framed the sender. A session whose host owns its input
+        // takes such a bot's message on its inbox route as a peer's
+        // (`owner_route_absent`); elsewhere the same verdict already made
+        // it the owner's native input, or proved an ordinary peer.
+        let owner_delegate = relayed
+            && !native
+            && !from_requester
+            && leader.is_none()
+            && self.owner_route_absent(registration).await
+            && self.owner_delegate_sent(registration, delivery).await;
         let text = injected_text(message, &registration.name, via_webhook, lines.as_deref());
         let text = if native || teammate {
             text.replacen(super::policy::PEER_HEADER, super::policy::NATIVE_HEADER, 1)
@@ -754,6 +767,12 @@ impl Core {
             }
             true => with_owner_line(&text),
             false => text,
+        };
+        let text = match (owner_delegate, delivery.sender_id.as_deref()) {
+            (true, Some(id)) => {
+                with_owner_delegate_line(&text, delivery.sender.as_deref().unwrap_or(id))
+            }
+            _ => text,
         };
         let source = if native {
             InputSource::Requester

@@ -23,8 +23,20 @@ mod fake_relaycast;
 struct SignedIn {
     base: String,
     owner: String,
+    /// The owner-input verdict Cloud gives; `None` is the default adapter's
+    /// `Unsupported`.
+    owner_input: Mutex<Option<crate::relay::cloud_session::OwnerInputVerdict>>,
 }
 impl CloudAccess for SignedIn {
+    fn attest_owner_input(
+        &self,
+        _: crate::relay::cloud_session::OwnerInputBinding,
+    ) -> BoxFuture<'_, crate::relay::cloud_session::OwnerInputVerdict> {
+        let verdict = self.owner_input.lock().unwrap().clone();
+        Box::pin(async move {
+            verdict.unwrap_or(crate::relay::cloud_session::OwnerInputVerdict::Unsupported)
+        })
+    }
     fn account(&self) -> Option<CloudAccount> {
         Some(CloudAccount {
             site_url: self.base.clone(),
@@ -57,6 +69,7 @@ impl CloudAccess for SignedIn {
 #[derive(Default)]
 struct Managed {
     codex_app_host: AtomicBool,
+    claude_host: AtomicBool,
 }
 impl SessionDirectory for Managed {
     fn sessions(&self) -> Vec<DiscoveredSession> {
@@ -64,6 +77,10 @@ impl SessionDirectory for Managed {
     }
     fn codex_app_host_owns_input(&self, target: &Target) -> Option<bool> {
         (target.kind == SessionKind::Codex).then(|| self.codex_app_host.load(Ordering::SeqCst))
+    }
+    fn claude_host_owns_input(&self, target: &Target) -> Option<bool> {
+        (target.kind == SessionKind::ClaudeTerminal)
+            .then(|| self.claude_host.load(Ordering::SeqCst))
     }
     fn managed_authority(&self, target: &Target) -> Option<ManagedAuthority> {
         (target.kind == SessionKind::OpenCode).then(|| ManagedAuthority {
@@ -177,6 +194,7 @@ struct Fixture {
     _home: tempfile::TempDir,
     _server: fake_relaycast::FakeRelaycast,
     core: Arc<Core>,
+    cloud: Arc<SignedIn>,
     routes: Arc<Routes>,
     sessions: Arc<Managed>,
     registration: Registration,
@@ -207,13 +225,15 @@ async fn fixture_of(kind: SessionKind, mobile: bool, spawned: bool) -> Fixture {
         push_timing: Default::default(),
         delivery_timing: Default::default(),
     };
+    let cloud = Arc::new(SignedIn {
+        base: server.base_url.clone(),
+        owner: owner.id.clone(),
+        owner_input: Mutex::new(None),
+    });
     let (core, _) = Core::with_plugins(
         config,
         Plugins {
-            cloud: Arc::new(SignedIn {
-                base: server.base_url.clone(),
-                owner: owner.id.clone(),
-            }),
+            cloud: cloud.clone(),
             sessions: sessions.clone(),
             injector: routes.clone(),
             spawner: routes.clone(),
@@ -283,6 +303,7 @@ async fn fixture_of(kind: SessionKind, mobile: bool, spawned: bool) -> Fixture {
         _home: home,
         _server: server,
         core,
+        cloud,
         routes,
         sessions,
         registration,
@@ -1335,3 +1356,6 @@ fn default_checked_spawner_refuses_an_unguarded_native_writer() {
     ));
     assert_eq!(route.0.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
+
+#[path = "owner_delegate_tests.rs"]
+mod owner_delegate;

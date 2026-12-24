@@ -329,6 +329,11 @@ async fn send_approval_dm_keyed(
     .await
 }
 
+/// The longest wait for the platform's owner-bot verdict that decides an
+/// owner delegate's line (`Core::owner_delegate_sent`); the owner-input
+/// verdict itself waits at most `report_back::REQUESTER_WAIT` of it.
+const OWNER_DELEGATE_WAIT: Duration = Duration::from_secs(5);
+
 /// How many times at most a leader's copy of an approval DM is sent: once,
 /// and again only after a failed send, never once per watcher tick.
 pub(crate) const LEADER_SENDS: u32 = 3;
@@ -1487,6 +1492,41 @@ impl Core {
         self.native_input_authority(registration, delivery)
             .await
             .is_some()
+    }
+
+    /// Whether Agent Relay Cloud attests `delivery`'s direct sender, for this
+    /// exact message, recipient and session, as a bot the signed-in owner of
+    /// this computer operates (the owner-input verdict
+    /// `CloudAccess::attest_owner_input`). The verdict is matched by
+    /// immutable ids only, never a name, a roster entry or the message's
+    /// text, and the platform gives none for a worker an owned bot launched
+    /// or for another owner's bot. The owner's own message is not one: it
+    /// is the person's, not a delegate's. Anything short of a current
+    /// positive verdict (an ordinary peer, a refusal, an outage, a timeout)
+    /// is `false`, so the message stays a peer's. Selects nothing and
+    /// grants no approval: it only decides `policy::owner_delegate_line`.
+    pub(crate) async fn owner_delegate_sent(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> bool {
+        if !direct_from(delivery, delivery.sender_id.as_deref())
+            || self
+                .current_identity()
+                .is_some_and(|person| delivery.sender_id.as_deref() == Some(&person.agent_id))
+        {
+            return false;
+        }
+        // The line is never worth holding a peer's message up for: past
+        // the wait the message goes on as a peer's.
+        let verdict = tokio::time::timeout(
+            OWNER_DELEGATE_WAIT,
+            self.native_input_authority_checked_selected(registration, delivery, false),
+        )
+        .await;
+        matches!(verdict, Ok(Ok(authority))
+            if authority.expires_at_ms.is_some()
+                && !direct_from(delivery, Some(&authority.owner_agent_id)))
     }
 
     pub(crate) async fn native_input_authority(
