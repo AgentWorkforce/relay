@@ -60,7 +60,7 @@ jobs:
           path: |
             node_modules
             packages/*/node_modules
-          key: modules-v3-${{ hashFiles('package-lock.json') }}
+          key: modules-v3-${{ hashFiles('package-lock.json', '.npmrc') }}
 
       - name: Install dependencies
         if: steps.cache-modules.outputs.cache-hit != 'true'
@@ -75,7 +75,7 @@ jobs:
           path: |
             node_modules
             packages/*/node_modules
-          key: modules-v3-${{ hashFiles('package-lock.json') }}
+          key: modules-v3-${{ hashFiles('package-lock.json', '.npmrc') }}
 
       - name: Build packages
         run: |
@@ -243,6 +243,10 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      # Install scripts are off (.npmrc); the Bun compile needs ssh2's compiled addons.
+      - name: Compile native addons for the standalone
+        run: npm run rebuild:native
 
       - name: Build packages
         run: npm run build

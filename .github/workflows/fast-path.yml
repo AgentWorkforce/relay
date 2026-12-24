@@ -416,6 +416,8 @@ jobs:
         with:
           node-version: '22.14.0'
       - run: npm ci
+      # Install scripts are off (.npmrc); the Bun compile needs ssh2's compiled addons.
+      - run: npm run rebuild:native
       - run: npm run build
       - name: Bake PostHog key into built CLI
         env:

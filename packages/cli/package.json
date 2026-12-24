@@ -33,14 +33,13 @@
     "access": "public"
   },
   "scripts": {
-    "build": "tsc && npm run postbuild",
-    "postbuild": "chmod +x dist/cli/bootstrap.js dist/cli/index.js && npm run build:cjs",
+    "build": "tsc && chmod +x dist/cli/bootstrap.js dist/cli/index.js && npm run build:cjs",
     "build:cjs": "node ./scripts/build-cjs.mjs",
     "prepack": "if [ -d ../../node_modules ]; then npm --prefix ../.. run build:cli; else echo 'node_modules not found, skipping prepack build'; fi",
     "start": "node dist/cli/index.js",
     "lint": "eslint src",
     "audit:deps": "echo 'No bundled dependency audit is required for the simplified CLI package.'",
-    "pack:validate": "npm pack --dry-run"
+    "pack:validate": "npm --prefix ../.. run build:cli && npm pack --dry-run --ignore-scripts"
   },
   "dependencies": {
     "@agent-relay/cli-surface": "18.25.0",
