@@ -299,9 +299,8 @@ impl SessionDirectory for LocalSessions {
         &self,
         candidate: &crate::relay::sessions::AutomaticCandidate,
     ) -> bool {
-        if candidate.source_admitted
-            && self.config.sources.remote.admission(&candidate.session) != Some(true)
-        {
+        let admission = self.config.sources.remote.admission(&candidate.session);
+        if admission == Some(false) || (candidate.source_admitted && admission != Some(true)) {
             return false;
         }
         let Some(proof) = candidate.runtime.as_ref() else {

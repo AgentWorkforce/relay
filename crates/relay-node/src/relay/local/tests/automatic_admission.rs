@@ -1020,3 +1020,35 @@ async fn source_authority_withdrawn_during_a_name_conflict_prevents_another_post
         );
     }
 }
+
+#[test]
+fn late_source_veto_rejects_previously_admitted_local_candidate() {
+    use crate::relay::session_sources::{RemoteSessions, RemoteSources};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Source(AtomicBool);
+    impl RemoteSessions for Source {
+        fn sessions(&self, _: &LocalConfig, _: SessionKind) -> Vec<DiscoveredSession> {
+            Vec::new()
+        }
+        fn may_join(&self, _: &DiscoveredSession) -> Option<bool> {
+            self.0.load(Ordering::SeqCst).then_some(false)
+        }
+    }
+    let mut w = world();
+    let target = live_pi_session(&mut w);
+    let source = Arc::new(Source(AtomicBool::new(false)));
+    w.sessions.config.sources.remote = RemoteSources(vec![source.clone()]);
+    let candidate = w
+        .sessions
+        .automatic_candidates()
+        .into_iter()
+        .find(|c| c.session.target == target)
+        .unwrap();
+    assert!(!candidate.source_admitted);
+    assert_eq!(candidate.runtime.is_some(), false);
+    assert!(w.sessions.automatic_candidate_current(&candidate));
+    source.0.store(true, Ordering::SeqCst);
+    assert!(!w.sessions.automatic_candidate_current(&candidate));
+    source.0.store(false, Ordering::SeqCst);
+    assert!(w.sessions.automatic_candidate_current(&candidate));
+}
