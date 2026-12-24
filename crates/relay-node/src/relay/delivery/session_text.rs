@@ -390,11 +390,15 @@ impl Core {
             if let Some(waiting) = core.hand_over_held(&held, &routed) {
                 return waiting;
             }
-            // Only a verdict current at the hand-over keeps its line.
-            let text = match source {
-                InputSource::Peer => core.owner_delegate_current(&routed.id, text),
-                _ => text,
-            };
+            // Only a verdict current at the hand-over reaches the session.
+            // A lapsed one waits, as a hold does: the retry formats the
+            // message again, with a fresh verdict or as a peer's, so the
+            // text handed over is always the one its receipt recorded.
+            if source == InputSource::Peer && core.owner_delegate_lapsed(&routed.id, &text) {
+                return InjectOutcome::Waiting(
+                    "The owner delegate verdict lapsed; verifying it again.".into(),
+                );
+            }
             // A teammate's turn that lost its plugin between classification
             // and delivery goes the peer way, as its text already says.
             let native = matches!(
@@ -810,23 +814,27 @@ impl Core {
             .insert(delivery_id.to_string(), expires_at_ms);
     }
 
-    /// `text` as it may be handed over now: without its owner delegate line
-    /// once the verdict behind it expired (or was never recorded here), so
-    /// only a current verdict reaches the session with the line. The route
-    /// stays the peer's either way. Called right before the hand-over.
-    pub(crate) fn owner_delegate_current(&self, delivery_id: &str, text: String) -> String {
-        if !super::policy::owner_delegate_framed(&text) {
-            return text;
+    /// Whether `text` carries an owner delegate line whose verdict expired,
+    /// or was never recorded here, so it may not reach the session as it is.
+    /// Takes the recorded verdict either way: a later attempt formats again.
+    pub(crate) fn owner_delegate_lapsed(&self, delivery_id: &str, text: &str) -> bool {
+        if !super::policy::owner_delegate_framed(text) {
+            return false;
         }
         let now = self.owner_input_now_ms();
-        let current = self
+        !self
             .receipt_state()
             .owner_delegate_expiry
             .remove(delivery_id)
-            .is_some_and(|at| at > now);
-        match current {
-            true => text,
-            false => super::policy::without_owner_delegate_line(&text),
+            .is_some_and(|at| at > now)
+    }
+
+    /// `text` as a read may show it now: without its owner delegate line
+    /// once the verdict behind it lapsed (`owner_delegate_lapsed`).
+    pub(crate) fn owner_delegate_current(&self, delivery_id: &str, text: String) -> String {
+        match self.owner_delegate_lapsed(delivery_id, &text) {
+            true => super::policy::without_owner_delegate_line(&text),
+            false => text,
         }
     }
 

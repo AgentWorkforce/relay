@@ -253,11 +253,12 @@ async fn a_session_with_an_owner_route_takes_the_attested_bot_as_owner_input() {
     }
 }
 
-// Only a verdict still current at the hand-over keeps the line: one that
-// expired while the message waited reaches the session as a peer's, on
-// the same peer route.
+// Only a verdict still current at the hand-over reaches the session. One
+// that lapsed while the message waited holds it, as a hold does, so the
+// text handed over is always the one its receipt recorded; the retry
+// formats it again, here without a verdict, and hands it over as a peer's.
 #[tokio::test]
-async fn a_verdict_that_expires_before_the_hand_over_drops_the_line() {
+async fn a_verdict_that_lapses_before_the_hand_over_waits_and_retries_as_a_peer() {
     let f = host_owned(SessionKind::ClaudeTerminal).await;
     let grok = bot(&f, "integrationsgrok");
     let now = crate::relay::state::now_ms();
@@ -274,25 +275,29 @@ async fn a_verdict_that_expires_before_the_hand_over_drops_the_line() {
     f.core
         .owner_input_clock
         .store(now + 30_000, Ordering::SeqCst);
-    assert_eq!(
+    assert!(matches!(
         f.core
-            .deliver_session_text(&f.registration, &grok, text.clone(), source)
+            .deliver_session_text(&f.registration, &grok, text, source)
             .await,
-        InjectOutcome::Delivered
-    );
-    let delivered = f.routes.peer.lock().unwrap().clone();
-    assert_eq!(delivered.len(), 1);
-    assert!(!owner_delegate_framed(&delivered[0]), "{}", delivered[0]);
+        InjectOutcome::Waiting(_)
+    ));
+    assert!(f.routes.peer.lock().unwrap().is_empty());
+    // The retry: the same proof has expired, so no line, a peer's message.
+    let (source, retried) = deliver(&f, &grok).await;
+    assert_eq!(source, InputSource::Peer);
+    assert!(!owner_delegate_framed(&retried), "{retried}");
     assert_eq!(
-        delivered[0],
-        crate::relay::delivery::policy::without_owner_delegate_line(&text)
+        f.routes.peer.lock().unwrap().as_slice(),
+        std::slice::from_ref(&retried)
     );
-    // A framed text the core recorded no verdict for loses the line too.
+    // A framed text the core recorded no verdict for never goes as it is,
+    // and a read of it shows no line.
     let other = again(&grok, "unrecorded");
     let framed = crate::relay::delivery::policy::with_owner_delegate_line(
         &injected_text(&other, &f.registration.name, false, None),
         "integrationsgrok",
     );
+    assert!(f.core.owner_delegate_lapsed(&other.id, &framed));
     assert!(!owner_delegate_framed(
         &f.core.owner_delegate_current(&other.id, framed)
     ));

@@ -94,6 +94,9 @@ impl Core {
                         .await
                 }
             };
+            // Only a verdict still current once the framing is done shows
+            // its owner delegate line.
+            let framed = self.owner_delegate_current(&delivery.id, framed);
             message_pointer::rechecked(kept, &server, framed)
         };
         tokio::time::timeout(limit, recheck).await.ok().flatten()
