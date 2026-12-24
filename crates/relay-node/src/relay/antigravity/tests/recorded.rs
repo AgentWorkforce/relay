@@ -420,6 +420,60 @@ fn a_contested_first_look_keeps_the_caller_seen_before_scanning() {
     );
 }
 
+/// Verifying the app's seal takes a third of a second on macOS, and a caller
+/// blocks other chats' commands until it has its name.
+#[cfg(not(windows))]
+#[test]
+fn a_lookup_verifies_the_app_once_and_the_next_one_again() {
+    use crate::relay::local::{LocalConfig, LocalSessions};
+    use crate::relay::sessions::{CallerMiss, SessionDirectory};
+    use std::sync::atomic::Ordering;
+    let home = tempfile::tempdir().unwrap();
+    let rows = [prompt(94), response(1, 95, &[COMMAND])];
+    let (config, table) = beside(home.path(), &rows);
+    let table = std::sync::Arc::new(table);
+    let mut local = LocalConfig::from_env(&|_| None, home.path());
+    local.uid = 501;
+    let sessions = LocalSessions::new(local, table.clone());
+    let checks = || table.antigravity_bundle_checks.swap(0, Ordering::SeqCst);
+    checks();
+
+    let Err(CallerMiss::Contested(contest)) = sessions.caller(102) else {
+        panic!("not contested");
+    };
+    assert_eq!(checks(), 1, "a contested look");
+    let ended = result(2, 101, "DONE", "Command exited with code 0.");
+    write_rows(&config, SID_B, &[rows[0].clone(), rows[1].clone(), ended]);
+    assert_eq!(
+        sessions.caller_again(&contest).unwrap().target.id,
+        SID_A,
+        "looked up again"
+    );
+    assert_eq!(checks(), 1, "a later look");
+    assert_eq!(sessions.caller(102).unwrap().target.id, SID_A);
+    assert_eq!(checks(), 1, "a first look that names the chat");
+
+    // An app changed since is not trusted for having been so before.
+    let bundles = std::mem::take(&mut *table.trusted_antigravity_bundles.lock().unwrap());
+    assert!(sessions.caller(102).is_err());
+    assert_eq!(
+        sessions.caller_again(&contest),
+        Err(CallerMiss::Unattributed)
+    );
+    assert!(checks() >= 2, "one that fails is never remembered");
+    *table.trusted_antigravity_bundles.lock().unwrap() = bundles;
+    assert_eq!(sessions.caller(102).unwrap().target.id, SID_A);
+
+    // Outside a lookup every question is asked, after one that panicked too.
+    let panicked = std::panic::catch_unwind(|| proof::lookup(|| panic!("in a lookup")));
+    assert!(panicked.is_err());
+    checks();
+    for _ in 0..2 {
+        assert!(proof::is_antigravity_process(&*table, 101, 501));
+    }
+    assert_eq!(checks(), 2);
+}
+
 #[test]
 fn a_record_that_is_not_understood_rules_nothing_out() {
     let home = tempfile::tempdir().unwrap();

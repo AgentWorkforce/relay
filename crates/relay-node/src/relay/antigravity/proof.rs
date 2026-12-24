@@ -28,6 +28,7 @@
 use super::AntigravityConfig;
 use crate::relay::process::{file_birth_ns, ProcessInfo, ProcessTable};
 use crate::relay::store::is_uuid;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 /// The platform whose install layout and hook launch the proof follows.
@@ -314,9 +315,59 @@ fn trusted_main(
     {
         return None;
     }
-    table
-        .is_trusted_antigravity_bundle(&install.root)
-        .then_some(main)
+    trusted_bundle(table, &install.root).then_some(main)
+}
+
+thread_local! {
+    /// The bundles proven so far in this thread's `lookup`, if one runs.
+    static PROVEN: RefCell<Option<Vec<PathBuf>>> = const { RefCell::new(None) };
+}
+
+/// Runs `look`, in which each app bundle is verified once.
+///
+/// Naming one caller identifies the runtime about ten times, as every read of
+/// a process is checked against a pid reused meanwhile. On macOS each of those
+/// also verified the whole app's seal, about 0.3 seconds a time, so a caller
+/// waited 4 seconds for its name and blocked other chats' commands until then.
+/// The seal says nothing about a pid. The rest of the proof, the live
+/// process's own signature included, is still read every time, and the next
+/// lookup verifies the seal anew.
+pub(crate) fn lookup<T>(look: impl FnOnce() -> T) -> T {
+    /// Ends the lookup, also when `look` panics.
+    struct Ends;
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            PROVEN.set(None);
+        }
+    }
+    if PROVEN.with_borrow(Option::is_some) {
+        // Part of a lookup already.
+        return look();
+    }
+    PROVEN.set(Some(Vec::new()));
+    let _ends = Ends;
+    look()
+}
+
+/// Whether the bundle at `root` is Google's, kept for the rest of a `lookup`
+/// once it is. One that is not is never remembered.
+fn trusted_bundle(table: &dyn ProcessTable, root: &Path) -> bool {
+    let proven = PROVEN.with_borrow(|proven| {
+        let proven = proven.as_ref();
+        proven.is_some_and(|proven| proven.iter().any(|bundle| bundle == root))
+    });
+    if proven {
+        return true;
+    }
+    let trusted = table.is_trusted_antigravity_bundle(root);
+    if trusted {
+        PROVEN.with_borrow_mut(|proven| {
+            if let Some(proven) = proven {
+                proven.push(root.to_owned());
+            }
+        });
+    }
+    trusted
 }
 
 pub fn is_antigravity_process(table: &dyn ProcessTable, pid: i32, uid: u32) -> bool {
