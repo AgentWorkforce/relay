@@ -169,9 +169,9 @@ impl Core {
             .as_deref()
             .filter(|_| registration.target.kind == SessionKind::Codex)
         {
-            return Some(format!(
-                "{command}\n{}",
-                hosted_mcp::CODEX_SOCKET_ROUTE_LINE
+            return Some(hosted_mcp::with_socket_shell_guidance(
+                format!("{command}\n{}", hosted_mcp::CODEX_SOCKET_ROUTE_LINE),
+                SessionKind::Codex,
             ));
         }
         // A headless spawned session answers through the socket only: that
