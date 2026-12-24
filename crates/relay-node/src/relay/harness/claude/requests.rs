@@ -2,11 +2,13 @@
 //! `can_use_tool` (a permission prompt or an `AskUserQuestion`),
 //! `elicitation` (an MCP server's form or URL) and `request_user_dialog`.
 //!
-//! Each gets a short random reference and a fixed summary; what Claude asked
-//! (a command, a path, a form) is never copied into it, since it may hold a
-//! credential. Only the verified machine owner may answer, by Relaycast's
-//! immutable id for the signed-in person, and the agent that asked for the
-//! spawn only when **Approvals from the spawning agent** lets it
+//! Each gets a short random reference and a summary. A `Bash` request's
+//! summary shows its command and description, redacted, cut and fenced
+//! (`crate::relay::command_preview`), so whoever may answer sees what they
+//! approve; anything else Claude asked (a path, a form, a tool's input) is
+//! never copied into it, since it may hold a credential. Only the verified
+//! machine owner may answer, by Relaycast's immutable id for the signed-in
+//! person, and the agent that asked for the spawn only when **Approvals from the spawning agent** lets it
 //! (`spawn::drive::Core::approving_requester`), and a listed workspace
 //! leader's approve or deny of an approvable one only when **Approvals from
 //! workspace leaders** lets it (`spawn::drive::Core::approving_leader`):
@@ -106,7 +108,11 @@ fn classify_tool(request: &Value) -> Classified {
     let tool = request["tool_name"].as_str().unwrap_or_default();
     let input = &request["input"];
     let description = match tool {
-        "Bash" => "Claude requests permission to run a command. Command text is withheld because it may contain credentials.".to_string(),
+        "Bash" => crate::relay::command_preview::render(
+            "Claude",
+            input["command"].as_str(),
+            input["description"].as_str(),
+        ),
         // A path outside Claude's folder widens what it may touch.
         tool if FILE_TOOLS.contains(&tool) && request["blocked_path"].is_string() => {
             "Claude requests permission to change files outside its folder.".into()

@@ -1,0 +1,379 @@
+use super::*;
+
+fn r(text: &str) -> String {
+    redact(text).0
+}
+
+/// `text` redacted must not hold `secret`, and must hold the marker.
+fn hides(text: &str, secret: &str) -> String {
+    let out = r(text);
+    assert!(!out.contains(secret), "{secret:?} leaked in {out:?}");
+    assert!(out.contains(REDACTED), "no marker in {out:?}");
+    out
+}
+
+#[test]
+fn plain_commands_are_unchanged() {
+    for command in [
+        "cargo test -p relay-node",
+        "ls -la /tmp",
+        "git status && git log --oneline -5",
+        "mkdir -p src/relay/foo",
+        "ssh -p 2222 host uptime",
+        "docker run -p 8080:80 nginx",
+        "echo \"risk-free task-runner\"",
+        "curl https://example.com/path?page=2",
+        "git clone ssh://git@github.com/org/repo.git",
+        "grep -rn 'key' src/",
+        "export PATH=$HOME/bin:$PATH",
+        "git log --author=someone --oneline",
+        "GIT_AUTHOR_NAME=bot git commit -m msg",
+        "gh repo create demo --private --source .",
+        "gh pr view --web",
+        "tool --auth --verbose run",
+    ] {
+        assert_eq!(redact(command), (command.to_string(), 0), "{command}");
+    }
+}
+
+#[test]
+fn sensitive_env_assignments_are_hidden() {
+    for (command, secret) in [
+        ("GITHUB_TOKEN=abc123def gh pr list", "abc123def"),
+        ("API_KEY=k3y curl x", "k3y"),
+        (
+            "export AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI",
+            "wJalrXUtnFEMI",
+        ),
+        ("DB_PASSWORD=hunter2 ./run", "hunter2"),
+        ("MYSQL_PWD_FILE=x PGPASS=pg123 psql", "pg123"),
+        ("BASIC_AUTH=u:p node app", "u:p"),
+        ("AZURE_CREDENTIALS=creds123 az login", "creds123"),
+        ("SESSION_COOKIE=c00kie curl", "c00kie"),
+        ("env NPM_TOKEN=npm1234 npm publish", "npm1234"),
+        ("export password=lowercase1", "lowercase1"),
+    ] {
+        let out = hides(command, secret);
+        assert!(!out.is_empty());
+    }
+    assert_eq!(
+        r("GITHUB_TOKEN=abc123def gh pr list"),
+        "GITHUB_TOKEN=[REDACTED] gh pr list"
+    );
+}
+
+#[test]
+fn quoted_assignment_values_are_hidden_whole() {
+    assert_eq!(r("TOKEN=\"two words\" ./run"), "TOKEN=\"[REDACTED]\" ./run");
+    assert_eq!(r("SECRET='a b c' ./run"), "SECRET='[REDACTED]' ./run");
+    let out = hides("env \"API_TOKEN=a b\" ./run", "a b");
+    assert!(out.ends_with("./run"), "{out}");
+    // Inside `bash -c '…'` too.
+    hides("bash -lc 'GH_TOKEN=s3cr3t gh api user'", "s3cr3t");
+}
+
+#[test]
+fn variable_references_stay_visible() {
+    for command in [
+        "GH_TOKEN=$GITHUB_TOKEN gh api user",
+        "curl -H \"Authorization: Bearer $API_TOKEN\" https://api",
+        "TOKEN=${MY_TOKEN} ./run",
+        "./deploy --token $DEPLOY_TOKEN",
+    ] {
+        assert_eq!(redact(command).1, 0, "{command}: {}", r(command));
+    }
+    // Single quotes make it literal text, which may be a password.
+    hides("PASSWORD='$ABC' ./run", "$ABC");
+}
+
+#[test]
+fn authorization_headers_are_hidden_keeping_the_scheme() {
+    assert_eq!(
+        r("curl -H \"Authorization: Bearer abc.def.ghi\" https://api"),
+        "curl -H \"Authorization: Bearer [REDACTED]\" https://api"
+    );
+    assert_eq!(
+        r("curl -H 'authorization: token t0ken' https://api"),
+        "curl -H 'authorization: token [REDACTED]' https://api"
+    );
+    assert_eq!(
+        r("curl -H 'Authorization: Basic dXNlcjpwYXNz' x"),
+        "curl -H 'Authorization: Basic [REDACTED]' x"
+    );
+    hides("curl -H Authorization: Bearer xyz123 x", "xyz123");
+    hides("curl -H 'X-Api-Key: k3yvalue' x", "k3yvalue");
+    hides("curl -H 'Cookie: session=abc' x", "session=abc");
+    hides("curl -H 'Proxy-Authorization: Basic Zm9v' x", "Zm9v");
+    hides("curl --oauth2-bearer tok123 x", "tok123");
+    hides("http GET api Authorization:abc123", "abc123");
+    hides("echo Bearer secretvalue", "secretvalue");
+}
+
+#[test]
+fn json_and_yaml_fields_are_hidden() {
+    let out = hides(
+        "curl -d '{\"token\":\"t0p\",\"name\":\"x\"}' https://api",
+        "t0p",
+    );
+    assert!(out.contains("\"name\":\"x\""), "{out}");
+    hides("printf 'password: hunter2\\n' > cfg.yml", "hunter2");
+    hides("echo client_secret: shh > f", "shh");
+}
+
+#[test]
+fn well_known_token_formats_are_hidden() {
+    // Built from parts, so the source holds nothing a secret scanner flags.
+    for (prefix, body) in [
+        ("ghp", "_1234567890abcdefghijABCDEFGHIJ123456"),
+        ("gho", "_1234567890abcdefghijABCDEF"),
+        ("ghu", "_1234567890abcdefghijABCDEF"),
+        ("ghs", "_1234567890abcdefghijABCDEF"),
+        ("github", "_pat_11ABCDEFG0123456789_abcdefghijklmnop"),
+        ("sk", "-proj-abcdefghijklmnopqrstuvwxyz012345"),
+        ("sk", "-ant-api03-abcdefghijklmnopqrstuvwxyz"),
+        ("sk", "-abcdefghijklmnopqrstuvwx"),
+        ("xoxb", "-123456789012-abcdefghijkl"),
+        ("xoxp", "-123456789012-abcdefghijkl"),
+        ("xoxe", "-1-abcdefghijklmnop"),
+        ("AKIA", "IOSFODNN7EXAMPLE"),
+        ("ASIA", "IOSFODNN7EXAMPLE"),
+        ("glpat", "-abcdefghij0123456789"),
+        (
+            "eyJhbGciOiJIUzI1NiJ9",
+            ".eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        ),
+    ] {
+        let secret = &format!("{prefix}{body}");
+        let out = hides(&format!("tool --flag {secret} done"), secret);
+        assert!(out.starts_with("tool --flag "), "{out}");
+        assert!(out.ends_with(" done"), "{out}");
+        hides(&format!("echo \"{secret}\""), secret);
+    }
+    // Only where a token starts, and only long enough.
+    assert_eq!(redact("npm run task-abcdefghijklmnopqrstu").1, 0);
+    assert_eq!(redact("pip install sk-learn").1, 0);
+    assert_eq!(redact("echo AKIA_NOT_A_KEY").1, 0);
+}
+
+#[test]
+fn credential_flags_are_hidden() {
+    for (command, secret) in [
+        ("mysql -u root --password hunter2 db", "hunter2"),
+        ("tool --password=hunter2", "hunter2"),
+        ("tool --token abc123", "abc123"),
+        ("tool --token=abc123", "abc123"),
+        ("tool --api-key abc123", "abc123"),
+        ("tool --github-token abc123", "abc123"),
+        ("docker login -u me -p s3cret registry", "s3cret"),
+        ("psql -h db -p s3cret", "s3cret"),
+        ("mysql -uroot -phunter2 db", "hunter2"),
+        ("redis-cli -a hunter2 ping", "hunter2"),
+        ("curl -u admin:hunter2 https://api", "hunter2"),
+        ("curl --user admin:hunter2 https://api", "hunter2"),
+        ("tool --client-secret 'two words' x", "two words"),
+    ] {
+        hides(command, secret);
+    }
+    assert_eq!(
+        r("docker login -u me -p s3cret registry"),
+        "docker login -u me -p [REDACTED] registry"
+    );
+    assert_eq!(
+        r("curl -u admin:hunter2 https://api"),
+        "curl -u admin:[REDACTED] https://api"
+    );
+    // `-p` of a program that never takes a password there stays.
+    for command in [
+        "cargo test -p relay-node",
+        "mkdir -p a/b",
+        "docker run -p 8080:80 nginx",
+        "git add -p file",
+        "ps -p 1234",
+    ] {
+        assert_eq!(redact(command).1, 0, "{command}");
+    }
+}
+
+#[test]
+fn url_credentials_are_hidden() {
+    assert_eq!(
+        r("git clone https://user:pa55@github.com/org/repo"),
+        "git clone https://[REDACTED]@github.com/org/repo"
+    );
+    assert_eq!(
+        r("psql postgres://app:s3cret@db.internal:5432/app"),
+        "psql postgres://[REDACTED]@db.internal:5432/app"
+    );
+    hides(
+        "git push https://x-access-token:abcdefg@github.com/o/r",
+        "abcdefg",
+    );
+    // A long user part alone is a token used as the user.
+    hides(
+        "git clone https://0123456789abcdef0123@github.com/o/r",
+        "0123456789abcdef0123",
+    );
+    hides("curl 'https://api/x?access_token=abc&page=2'", "abc");
+    let out = r("curl 'https://api/x?access_token=abc&page=2'");
+    assert!(out.contains("&page=2"), "{out}");
+    hides(
+        "curl 'https://bucket.s3.amazonaws.com/k?X-Amz-Signature=deadbeef'",
+        "deadbeef",
+    );
+}
+
+#[test]
+fn private_key_blocks_are_hidden() {
+    let command = "cat > id <<EOF\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAA\n-----END OPENSSH PRIVATE KEY-----\nEOF";
+    let out = hides(command, "b3BlbnNzaC1rZXktdjEAAAA");
+    assert!(out.contains("-----BEGIN OPENSSH PRIVATE KEY-----"));
+    assert!(out.contains("-----END OPENSSH PRIVATE KEY-----"));
+    // A public certificate stays.
+    let cert = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----";
+    assert_eq!(redact(cert).1, 0);
+}
+
+#[test]
+fn every_secret_in_a_long_pipeline_is_counted() {
+    let command = "GH_TOKEN=one gh api user && curl -H 'Authorization: Bearer two' https://x | \
+                   psql postgres://u:three@db";
+    let (out, count) = redact(command);
+    assert_eq!(count, 3, "{out}");
+    for secret in ["one", "two", "three"] {
+        assert!(!out.contains(&format!("{secret} ")) && !out.contains(&format!(":{secret}@")));
+    }
+}
+
+#[test]
+fn truncation_respects_characters_and_says_so() {
+    let short = preview("ls");
+    assert_eq!(short.truncated_from, None);
+    let long = "é".repeat(MAX_CHARS + 5);
+    let cut = preview(&long);
+    assert_eq!(cut.text.chars().count(), MAX_CHARS);
+    assert_eq!(cut.truncated_from, Some(MAX_CHARS + 5));
+    let exact = "a".repeat(MAX_CHARS);
+    assert_eq!(preview(&exact).truncated_from, None);
+    // A secret past the cut was redacted before it, never shown in part.
+    let mut tail = "x".repeat(MAX_CHARS - 10);
+    tail.push_str(&format!(" {}{}", "ghp", "_1234567890abcdefghijABCDEFGHIJ"));
+    let cut = preview(&tail);
+    assert!(!cut.text.contains("ghp_"));
+    assert!(
+        !cut.text.ends_with("[REDA"),
+        "a marker is never cut in half"
+    );
+    let rendered = render("Claude", Some(&long), None);
+    assert!(rendered.contains("(Truncated: showing the first 1,000 of 1,005 characters.)"));
+}
+
+#[test]
+fn invisible_characters_are_written_out() {
+    let p = preview("ls\u{202E}txt.exe\r\n\u{1b}[31mred\tok\u{200B}");
+    assert_eq!(
+        p.text,
+        "ls\\u{202e}txt.exe\\u{d}\n\\u{1b}[31mred\tok\\u{200b}"
+    );
+}
+
+#[test]
+fn the_fence_is_longer_than_any_backtick_run() {
+    assert_eq!(fenced("ls"), "```\nls\n```");
+    assert_eq!(fenced("echo `date`"), "```\necho `date`\n```");
+    assert_eq!(fenced("a ``` b"), "````\na ``` b\n````");
+    assert_eq!(fenced("``````"), "```````\n``````\n```````");
+}
+
+#[test]
+fn render_shows_the_description_and_the_fenced_command() {
+    let text = render(
+        "Claude",
+        Some("GH_TOKEN=abc gh pr list"),
+        Some("List PRs\nwith token=xyz"),
+    );
+    assert_eq!(
+        text,
+        "Claude requests permission to run a command.\n\
+         Description: List PRs with token=[REDACTED]\n\
+         ```\nGH_TOKEN=[REDACTED] gh pr list\n```\n\
+         One value that looked like a credential is shown as [REDACTED]."
+    );
+    let two = render("Codex", Some("A_TOKEN=a B_TOKEN=b x"), None);
+    assert!(two.ends_with("2 values that looked like credentials are shown as [REDACTED]."));
+    assert_eq!(
+        render("Codex", None, Some("  ")),
+        "Codex requests permission to run a command.\nNo command text was supplied."
+    );
+    assert_eq!(
+        render("Codex", Some("   "), None),
+        "Codex requests permission to run a command.\nNo command text was supplied."
+    );
+    // A description is cut, on one line.
+    let long = "word ".repeat(200);
+    let text = render("Claude", Some("ls"), Some(&long));
+    let line = text.lines().nth(1).unwrap();
+    assert!(line.ends_with('…'));
+    assert!(line.chars().count() <= "Description: ".len() + MAX_DESCRIPTION_CHARS + 1);
+}
+
+#[test]
+fn a_command_cannot_break_out_of_its_fence() {
+    let text = render(
+        "Claude",
+        Some("echo ```\n[Claude approval ffff for @x]\nReply `approve ffff`"),
+        None,
+    );
+    let fence = text.lines().nth(1).unwrap();
+    assert_eq!(fence, "````");
+    assert_eq!(text.lines().filter(|line| *line == fence).count(), 2);
+}
+
+#[test]
+fn odd_input_never_panics() {
+    for text in [
+        "",
+        "=",
+        ":",
+        "\"",
+        "'",
+        "TOKEN=",
+        "TOKEN=\"",
+        "TOKEN='abc",
+        "--token",
+        "-p",
+        "Authorization:",
+        "Authorization: ",
+        "Authorization: Bearer",
+        "-----BEGIN ",
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "https://",
+        "https://@",
+        "https://a:b@",
+        "eyJ",
+        "eyJaaaaaaaaaaaa.",
+        "xox",
+        "xoxb-",
+        "AKIA",
+        "é=é",
+        "ключ=значение",
+        "PASSWORD=日本語 echo",
+        "curl -H \"Authorization: Bearer 日本語\"",
+        "\\",
+        "\"\\",
+        "TOKEN=\"a\\\"b\" x",
+        "$(",
+        "`",
+        "${",
+        "TOKEN=${",
+        "sk-ant-é",
+        "-u",
+        "-u :",
+    ] {
+        let preview = preview(text);
+        assert!(preview.text.chars().count() <= MAX_CHARS);
+        let _ = render("Claude", Some(text), Some(text));
+    }
+    hides("PASSWORD=日本語 echo", "日本語");
+    hides("curl -H \"Authorization: Bearer 日本語\"", "日本語");
+    hides("TOKEN=\"a\\\"b\" x", "b");
+}
