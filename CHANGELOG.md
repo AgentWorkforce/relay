@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- fix(relay-node): limit Windows handle scans before Codex delivery (#2542, AgentRelayBot, 2026-12-24)
 - fix(relay-node): keep words typed beside owner-inbox choices (#2540, miyaontherelay, 2026-12-23)
 - fix(relay-node): tell apart Antigravity chats that start a command moments apart (#2539, khaliqgant, 2026-12-23)
 - fix(relay-node): name the calling Antigravity chat on Windows (#2535, khaliqgant, 2026-12-23)
