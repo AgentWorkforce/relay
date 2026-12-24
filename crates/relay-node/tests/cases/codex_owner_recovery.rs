@@ -220,7 +220,7 @@ async fn never_overwrites_a_row_that_names_another_person_or_workspace() {
 #[tokio::test]
 async fn what_changes_while_relaycast_is_asked_stops_the_recovery() {
     type Change = fn(&Harness, &str);
-    let changes: [(&str, Change); 4] = [
+    let changes: [(&str, Change); 5] = [
         ("the account", |harness, _| {
             let cloud = harness.cloud.as_ref().unwrap();
             cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("other-owner".into());
@@ -242,6 +242,34 @@ async fn what_changes_while_relaycast_is_asked_stops_the_recovery() {
                 .store
                 .update(|store| store.tokens.insert(NAME.into(), Secret::new("at_live_new")))
                 .unwrap();
+        }),
+        ("the active workspace", |harness, _| {
+            let saved = harness
+                .core
+                .store
+                .read(|store| store.cloud.clone().unwrap());
+            harness
+                .core
+                .store
+                .update(|store| {
+                    let cloud = store.cloud.as_mut().unwrap();
+                    cloud.key = Secret::new("rk_live_other_fixture_workspace");
+                    cloud.workspace_id = Some("rw_other_fixture".into());
+                })
+                .unwrap();
+            harness.core.rediscover_workspace();
+            // Restore the saved binding without rediscovering again. The
+            // original recovery candidate is unchanged, so the active
+            // workspace check must stop the pending write.
+            harness
+                .core
+                .store
+                .update(|store| store.cloud = Some(saved))
+                .unwrap();
+            assert_eq!(
+                harness.core.workspace().unwrap().workspace_id.as_deref(),
+                Some("rw_other_fixture")
+            );
         }),
     ];
     for (what, change) in changes {
