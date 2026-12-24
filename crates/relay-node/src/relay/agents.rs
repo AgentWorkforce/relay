@@ -3717,4 +3717,140 @@ mod tests {
             }
         }
     }
+
+    /// Signed in as `owner` of the Cloud workspace `cloud-workspace`.
+    struct BoundOwner;
+    impl crate::relay::cloud_session::CloudAccess for BoundOwner {
+        fn account(&self) -> Option<crate::relay::cloud_session::CloudAccount> {
+            Some(crate::relay::cloud_session::CloudAccount {
+                site_url: "https://agentrelay.example".into(),
+                workspace_id: "cloud-workspace".into(),
+                user_id: Some("owner".into()),
+            })
+        }
+        fn agent_owner(&self) -> Option<AgentOwner> {
+            Some(AgentOwner {
+                user_id: "owner".into(),
+                workspace_id: Some("cloud-workspace".into()),
+            })
+        }
+        fn request(
+            &self,
+            _: &'static str,
+            _: String,
+            _: Option<Value>,
+        ) -> futures_util::future::BoxFuture<
+            '_,
+            Result<Value, crate::relay::cloud_session::CloudError>,
+        > {
+            Box::pin(async { Ok(Value::Null) })
+        }
+    }
+
+    /// The signed-in owner counts for a Codex registration only through the
+    /// saved Cloud binding of the very workspace it goes to: the same
+    /// Relaycast workspace, gate and (for a workspace-key install) key.
+    #[test]
+    fn a_codex_owner_counts_only_for_the_workspace_its_binding_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = crate::relay::daemon::Config {
+            paths: crate::relay::paths::CorePaths::for_socket(temp.path().join("core.sock"))
+                .unwrap(),
+            home: temp.path().into(),
+            app_data_dir: temp.path().join("app-data"),
+            env: std::collections::BTreeMap::new(),
+            version: "0.0.0-test".into(),
+            host_name: "Test Desk.local".into(),
+            rediscover_every: Duration::from_secs(3600),
+            push_timing: crate::relay::push::PushTiming::default(),
+            delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
+        };
+        let plugins = crate::relay::daemon::Plugins {
+            cloud: Arc::new(BoundOwner),
+            ..crate::relay::daemon::Plugins::default()
+        };
+        let (core, _signals) = Core::with_plugins(config, plugins);
+        let workspace = crate::relay::workspace::Workspace {
+            key: Secret::new("rk_live_here"),
+            base_url: "https://cast.test".into(),
+            workspace_id: Some("rw_here".into()),
+            source: crate::relay::workspace::WorkspaceSource::Cloud,
+            control_url: None,
+            gate_url: None,
+        };
+        let binding = crate::relay::store::CloudWorkspace {
+            key: Secret::new("rk_live_here"),
+            base_url: "https://cast.test".into(),
+            workspace_id: Some("rw_here".into()),
+            account_workspace_id: Some("cloud-workspace".into()),
+            ..Default::default()
+        };
+        let owner = |saved: crate::relay::store::CloudWorkspace,
+                     workspace: &crate::relay::workspace::Workspace| {
+            core.store
+                .update(|store| store.cloud = Some(saved))
+                .unwrap();
+            core.codex_registration_owner(workspace)
+                .map_err(|error| error.data.kind)
+        };
+        let bound = Some(AgentOwner {
+            user_id: "owner".into(),
+            workspace_id: Some("cloud-workspace".into()),
+        });
+
+        assert_eq!(owner(binding.clone(), &workspace), Ok(bound.clone()));
+        let another_workspace = crate::relay::store::CloudWorkspace {
+            workspace_id: Some("rw_elsewhere".into()),
+            ..binding.clone()
+        };
+        assert_eq!(
+            owner(another_workspace, &workspace),
+            Err(ErrorKind::NotSignedIn)
+        );
+        let another_key = crate::relay::store::CloudWorkspace {
+            key: Secret::new("rk_live_elsewhere"),
+            ..binding.clone()
+        };
+        assert_eq!(
+            owner(another_key.clone(), &workspace),
+            Err(ErrorKind::NotSignedIn)
+        );
+        let with_gate = crate::relay::store::CloudWorkspace {
+            gate_url: Some("https://gate.test".into()),
+            ..binding.clone()
+        };
+        assert_eq!(
+            owner(with_gate.clone(), &workspace),
+            Err(ErrorKind::NotSignedIn)
+        );
+
+        // A gate-only install enrols with its device token, so a leftover
+        // key in its binding does not matter; the gate itself must match.
+        let gate_only = crate::relay::workspace::Workspace {
+            gate_url: crate::relay::workspace::validated_base_url("https://gate.test"),
+            ..workspace.clone()
+        };
+        assert_eq!(
+            owner(
+                crate::relay::store::CloudWorkspace {
+                    key: Secret::new("rk_live_elsewhere"),
+                    ..with_gate.clone()
+                },
+                &gate_only
+            ),
+            Ok(bound)
+        );
+        assert_eq!(
+            owner(binding.clone(), &gate_only),
+            Err(ErrorKind::NotSignedIn)
+        );
+
+        // No saved binding at all: sign-in has not finished.
+        core.store.update(|store| store.cloud = None).unwrap();
+        assert_eq!(
+            core.codex_registration_owner(&workspace)
+                .map_err(|error| error.data.kind),
+            Err(ErrorKind::NotSignedIn)
+        );
+    }
 }
