@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { relayChildOptions } from './relay-launch.js';
 
 const EXTENSION_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ENV_FILE = path.join(EXTENSION_DIR, '.env');
@@ -33,7 +34,7 @@ if (!workspaceKey) {
     workspaceKey = workspace.apiKey;
     // Persist so spawned workers and future sessions reuse the same workspace
     fs.writeFileSync(KEY_FILE, `${workspaceKey}\n`, 'utf8');
-    process.stderr.write(`[agent-relay] Auto-created workspace: ${workspaceKey}\n`);
+    process.stderr.write('[agent-relay] Auto-created a workspace and saved its key.\n');
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     process.stderr.write(`[agent-relay] Failed to auto-create workspace: ${message}\n`);
@@ -81,10 +82,14 @@ function readEnv(name) {
 
 function runAgentRelayMcp() {
   return new Promise((resolve, reject) => {
-    const child = spawn('npx', ['-y', 'agent-relay', 'mcp'], {
-      stdio: 'inherit',
-      env: process.env,
-    });
+    let launch;
+    try {
+      launch = relayChildOptions(process.env, EXTENSION_DIR);
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    const child = spawn(launch.command, launch.args, launch.options);
     child.on('error', reject);
     child.on('exit', (code, signal) => {
       if (code === 0) {

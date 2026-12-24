@@ -1,0 +1,10 @@
+{
+  "number": 2521,
+  "title": "fix(relay-node): owner-inbox follow-ups from #2516 review",
+  "author": "miyaontherelay",
+  "mergedAt": "2026-12-22T02:28:43Z",
+  "mergeCommit": "29501fcfa41a66bad611d404eae942c2e3c9b6f1",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

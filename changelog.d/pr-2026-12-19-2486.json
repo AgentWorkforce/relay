@@ -1,0 +1,10 @@
+{
+  "number": 2486,
+  "title": "feat(core): deliver to Codex threads in any shared Codex home",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-19T12:02:52Z",
+  "mergeCommit": "adce481c06415eaf1554819134a231d8dc57a8f4",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

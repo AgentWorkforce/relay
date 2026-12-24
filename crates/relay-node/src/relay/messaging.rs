@@ -10,6 +10,8 @@
 //! GET  /v1/dm/conversations               (as you) ─▶ every 1:1 conversation
 //! GET  /v1/dm/{id}/messages?limit=50      (as you) ─▶ history, newest first
 //! GET  /v1/messages/{id}                  (as you) ─▶ thread_id, which history omits
+//! GET  /v1/inbox                          (as you) ─▶ what is unread for you
+//! POST /v1/messages/{id}/read             (as you) ─▶ read on every device
 //! ```
 //!
 //! Cloud can recover the identity (a fresh token) at any time, which retires
@@ -27,8 +29,11 @@
 //! ```text
 //! POST <gate>/v1/register {name, recovery}  (device token) ─▶ agent_id, rg_ token
 //! ```
-//! Relaycast queues every reply to you as a delivery; they are acknowledged
-//! when your conversations are read, and the identity's push socket wakes an
+//! Relaycast queues every reply to you as a delivery. On Relaycast an ack is
+//! also a read (it moves your read position), so reading a conversation
+//! acknowledges that conversation's deliveries only, after its page is
+//! returned ([`acks`]); the others stay queued, and unread, until their
+//! conversation is read or they expire. The identity's push socket wakes an
 //! open conversation the moment one arrives.
 //!
 //! An exact `agent@machine` history is shown only with proof from server
@@ -40,6 +45,20 @@
 //! minute, sooner when a reply arrives, and then only in the conversations
 //! that changed since they were read.
 //!
+//! The conversation listing is kept for [`LISTING_TTL`] for the account,
+//! identity and token that read it, without its last messages, so following
+//! an open conversation reads only its newest page. It is read again sooner
+//! when a history read sees a new delivery, a push wake arrives, you send,
+//! the token is refused, or you sign out or change account. A conversation
+//! removed, re-bound or given other participants meanwhile (by another of
+//! your machines, say, whose deliveries are not seen here) is noticed
+//! within [`LISTING_TTL`]. A listing read while one of those drops it is
+//! not kept. A history read whose delivery poll fails reads the listing,
+//! so a pause or a refused token reaches the caller as before. A lookup
+//! over the kept listing that finds no conversation runs again on a
+//! listing read now: an empty answer, and an exact-address miss, rest only
+//! on a listing read by that call.
+//!
 //! Every read as you is paced by the workspace's Relaycast pause
 //! ([`crate::relay::backoff`]): while it lasts, a read is refused with the
 //! time left instead of reaching Relaycast.
@@ -47,8 +66,8 @@
 use crate::relay::backoff::WorkspaceScope;
 use crate::relay::client::{self, Sent};
 use crate::relay::cloud_session::{segment, CloudAccount, CloudError};
-use crate::relay::contract::directory::Recipient;
 use crate::relay::contract::directory::{Conversation, ConversationPeer, Conversations, History};
+use crate::relay::contract::directory::{MessagingOwner, Recipient};
 use crate::relay::daemon::Core;
 use crate::relay::delivery::policy::Attachment;
 use crate::relay::files::{LocalFile, UploadError};
@@ -65,13 +84,34 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Messages per history page.
 pub const HISTORY_LIMIT: u32 = 50;
 /// How long an exact-address lookup without proof is not repeated.
 pub const EXACT_MISS_TTL: Duration = Duration::from_secs(60);
+/// How long a conversation that proved an exact address is trusted for it
+/// without its proof being read again. An address re-registered by another
+/// agent is seen at most this late, and at once when the conversation's
+/// peer is no longer the agent proved.
+pub const PROOF_TTL: Duration = Duration::from_secs(600);
+
+/// A conversation that proved an exact address: the agent it proved and
+/// when.
+#[derive(Clone, Debug)]
+struct Proven {
+    conversation: String,
+    agent_id: String,
+    at: Instant,
+}
 const DETAILS_KEPT: usize = 2_000;
+/// How long a conversation listing is used again without reading it:
+/// longer than the apps' follow interval (9 s), so following reads only
+/// the conversation's page, and half the [`EXACT_MISS_TTL`].
+pub const LISTING_TTL: Duration = Duration::from_secs(30);
+/// A listing longer than this is not kept.
+const LISTING_KEPT: usize = 1_000;
 
 /// Your relay identity in one Cloud workspace.
 #[derive(Clone, Debug)]
@@ -150,6 +190,15 @@ pub struct MessagingState {
     refused: Option<Secret>,
     /// Conversation ids by `(identity name, endpoint key)`: search hints only.
     conversations: HashMap<(String, String), String>,
+    /// The last conversation listing, for [`LISTING_TTL`].
+    listing: Option<KeptListing>,
+    /// How many times the kept listing was dropped on purpose (not by
+    /// expiry): a listing read while it changed is not kept.
+    listing_drops: u64,
+    /// The conversation that last proved each exact address, by the same
+    /// key as `misses`: trusted for [`PROOF_TTL`] while its peer is the
+    /// agent proved.
+    proven: HashMap<(String, String, String), Proven>,
     /// Exact-address lookups that found no proof, by `(workspace, identity, endpoint key)`.
     misses: HashMap<(String, String, String), Instant>,
     /// The conversations an exact-address lookup read without finding
@@ -157,13 +206,22 @@ pub struct MessagingState {
     checked: HashMap<(String, String, String), HashMap<String, Checked>>,
     /// `GET /v1/messages/{id}` answers, scoped to the credential that read them.
     details: HashMap<(String, Secret, String), Value>,
+    /// Ids of your queued deliveries already seen by a history read: a new
+    /// one is a reply that may be the proof a lookup lacked.
+    seen_deliveries: HashSet<String>,
+    /// Conversation reads waiting their turn, by `(base url, identity
+    /// name)`: an entry is there while that identity's reads are settled.
+    /// The task settling them is marked by the number beside its queue.
+    settling: HashMap<(String, String), (u64, Vec<acks::ConversationRead>)>,
 }
 
 impl MessagingState {
     /// A reply or a send may be the proof a lookup lacked: lookups run
     /// again, and a conversation whose listing cannot show that it changed
-    /// is read again. `key` limits this to one lookup.
+    /// is read again. `key` limits this to one lookup. Either may also
+    /// start a conversation: the kept listing is dropped.
     fn forget_misses(&mut self, key: Option<&(String, String, String)>) {
+        self.drop_listing();
         match key {
             Some(key) => {
                 self.misses.remove(key);
@@ -178,6 +236,45 @@ impl MessagingState {
                 }
             }
         }
+    }
+
+    /// Forgets everything, as on sign-out or another account. A listing
+    /// still being read is not kept afterwards.
+    fn reset(&mut self) {
+        let drops = self.listing_drops;
+        *self = MessagingState::default();
+        self.listing_drops = drops + 1;
+    }
+
+    /// Drops the kept listing on purpose: a listing whose read started
+    /// before this is not kept when it arrives.
+    fn drop_listing(&mut self) {
+        self.listing = None;
+        self.listing_drops += 1;
+    }
+
+    /// The listing `key` read less than [`LISTING_TTL`] ago.
+    fn kept_listing(&mut self, key: &ListingKey) -> Option<Vec<Listed>> {
+        let kept = self.listing.as_ref()?;
+        if kept.key == *key && kept.at.elapsed() < LISTING_TTL {
+            return Some(kept.conversations.clone());
+        }
+        self.listing = None;
+        None
+    }
+
+    /// Keeps a listing whose read started when [`Self::listing_drops`] was
+    /// `drops`; if the listing was dropped since, the answer is older than
+    /// the drop and is not kept.
+    fn keep_listing(&mut self, key: ListingKey, conversations: &[Listed], drops: u64) {
+        if drops != self.listing_drops {
+            return;
+        }
+        self.listing = (conversations.len() <= LISTING_KEPT).then(|| KeptListing {
+            key,
+            at: Instant::now(),
+            conversations: conversations.to_vec(),
+        });
     }
 }
 
@@ -194,12 +291,10 @@ struct Checked {
 }
 
 impl Checked {
-    fn of(conversation: &Value) -> Checked {
+    fn of(listed: &Listed) -> Checked {
         Checked {
-            listing: format!("{:x}", Sha256::digest(conversation.to_string())),
-            marked: conversation
-                .get("last_message")
-                .is_some_and(|last| !last.is_null()),
+            listing: listed.listing.clone(),
+            marked: listed.marked,
             at: Instant::now(),
         }
     }
@@ -208,6 +303,51 @@ impl Checked {
     /// read what this check already read.
     fn covers(&self, now: &Checked) -> bool {
         self.listing == now.listing && (self.marked || self.at.elapsed() < EXACT_MISS_TTL)
+    }
+}
+
+/// Whose conversation listing it is: the account (site, Cloud workspace,
+/// user), the identity name, and the Relaycast origin and token it was read
+/// with. A refused and replaced token reads its own.
+type ListingKey = (String, String, String, Secret);
+
+/// A conversation listing as read, for [`LISTING_TTL`].
+struct KeptListing {
+    key: ListingKey,
+    at: Instant,
+    conversations: Vec<Listed>,
+}
+
+/// One 1:1 conversation of the listing, without its last message: its id,
+/// type and participants, and a digest of how it was listed ([`Checked`]).
+#[derive(Clone)]
+struct Listed {
+    conversation: Value,
+    listing: String,
+    marked: bool,
+}
+
+impl Listed {
+    fn of(conversation: &Value) -> Listed {
+        let participants = match conversation["participants"].as_array() {
+            Some(list) => list
+                .iter()
+                .map(|p| json!({"agent_id": p["agent_id"], "agent_name": p["agent_name"]}))
+                .collect(),
+            None => Value::Null,
+        };
+        Listed {
+            conversation: json!({
+                "id": conversation["id"],
+                "type": conversation["type"],
+                "participants": participants,
+                "participant_names": conversation["participant_names"],
+            }),
+            listing: format!("{:x}", Sha256::digest(conversation.to_string())),
+            marked: conversation
+                .get("last_message")
+                .is_some_and(|last| !last.is_null()),
+        }
     }
 }
 
@@ -243,9 +383,14 @@ fn text(value: &Value) -> Option<String> {
     value.as_str().filter(|s| !s.is_empty()).map(str::to_string)
 }
 
+mod acks;
 mod conversations;
 #[cfg(test)]
 mod history_tests;
+mod inbox;
+#[cfg(test)]
+mod inbox_tests;
+mod owner;
 pub use conversations::{direct_conversations, find_conversation};
 
 /// The agent id a desktop address carries: `name@<machine prefix>-<id>`,
@@ -256,6 +401,23 @@ fn address_agent_id(address: &str) -> Option<(&str, &str)> {
     let (_, id) = machine.rsplit_once('-')?;
     (!name.is_empty() && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
         .then_some((name, id))
+}
+
+/// Whether `conversation` lists an agent with the name `address` goes by
+/// or the agent id it carries: only such a conversation can prove it
+/// ([`endpoint_binding`] needs a message from a listed agent, which sends
+/// under its own name, or the id in the address).
+fn may_prove(conversation: &Value, address: &str) -> bool {
+    let name = address.split('@').next().unwrap_or_default();
+    let id = address_agent_id(address).map(|(_, id)| id);
+    conversation["participants"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|p| {
+            p["agent_name"].as_str() == Some(name)
+                || id.is_some_and(|id| text(&p["agent_id"]).as_deref() == Some(id))
+        })
 }
 
 /// The immutable `(agent id, address)` this history proves for `address`
@@ -465,7 +627,7 @@ impl Core {
             (Some((owner, identity)), Some(key)) if *owner == key => Some(identity.clone()),
             (None, _) => None,
             _ => {
-                *state = MessagingState::default();
+                state.reset();
                 None
             }
         }
@@ -498,7 +660,11 @@ impl Core {
         refresh: bool,
         refused: Option<Secret>,
     ) -> Result<PersonIdentity, RpcError> {
-        let account = self.plugins.cloud.account().ok_or_else(sign_in_required)?;
+        let Some(account) = self.plugins.cloud.account() else {
+            // Signed out: forget what was read for the last account.
+            self.current_identity();
+            return Err(sign_in_required());
+        };
         let gate_url = self.person_gate_url();
         if let Some(identity) = self.current_identity().filter(|identity| {
             !refresh
@@ -536,6 +702,12 @@ impl Core {
             Err(CloudError::SignedOut | CloudError::Rejected) => return Err(sign_in_required()),
             Err(error) => return Err(RpcError::cloud(&error)),
         };
+        // Signed out, or another account signed in, while it was asked
+        // for: the credential may be the next account's session's, and is
+        // not this account's to keep or hand out (as at the gate).
+        if self.plugins.cloud.account().map(|a| account_key(&a)) != Some(account_key(&account)) {
+            return Err(sign_in_required());
+        }
         let identity = &body["identity"];
         let (Some(name), Some(agent_id), Some(token), Some(base_url)) = (
             text(&identity["name"]),
@@ -563,7 +735,7 @@ impl Core {
                 .as_ref()
                 .is_some_and(|(owner, _)| *owner != account_key(&account))
             {
-                *state = MessagingState::default();
+                state.reset();
             }
             state.identity = Some((account_key(&account), identity.clone()));
             state.gate = None;
@@ -762,7 +934,7 @@ impl Core {
                 .as_ref()
                 .is_some_and(|(owner, _)| *owner != account_key(account))
             {
-                *state = MessagingState::default();
+                state.reset();
             }
             state.identity = Some((account_key(account), identity.clone()));
             state.gate = Some(enrolment);
@@ -810,6 +982,33 @@ impl Core {
         reply_to: Option<&str>,
         files: &[LocalFile],
     ) -> Result<Sent, RpcError> {
+        self.send_as_person_with(None, endpoint, text_, reply_to, files)
+            .await
+    }
+
+    /// Sends as you, and only as `expect` when it is given
+    /// (`MessagingOwner`).
+    pub async fn send_as_person_for(
+        &self,
+        expect: Option<&MessagingOwner>,
+        endpoint: &Endpoint,
+        text_: &str,
+        reply_to: Option<&str>,
+    ) -> Result<Sent, RpcError> {
+        self.send_as_person_with(expect, endpoint, text_, reply_to, &[])
+            .await
+    }
+
+    /// Sends as you, only as `expect` when it is given, with `files`
+    /// uploaded and attached first.
+    pub async fn send_as_person_with(
+        &self,
+        expect: Option<&MessagingOwner>,
+        endpoint: &Endpoint,
+        text_: &str,
+        reply_to: Option<&str>,
+        files: &[LocalFile],
+    ) -> Result<Sent, RpcError> {
         let body = text_.trim();
         if body.is_empty() {
             return Err(RpcError::invalid_params("Type a message first."));
@@ -824,14 +1023,14 @@ impl Core {
         // A renewed identity is only ever used in the workspace the send
         // began in: never to carry this message, or its files, elsewhere.
         let started_in = self.plugins.cloud.account().map(|a| a.workspace_id);
-        let identity = self.person_identity(false).await?;
+        let identity = self.person_identity_as(expect, false).await?;
         // Every file is uploaded, as you, before the message is sent: a file
         // that cannot be leaves no half-sent message behind, and the files
         // already uploaded for it are deleted again.
         let (identity, attachments) = match upload_as_person(&identity, files).await {
             Ok(ids) => (identity, ids),
             Err(failed) if failed.error.status == 401 => {
-                let fresh = self.renewed_person(&identity, &started_in).await?;
+                let fresh = self.renewed_person(expect, &identity, &started_in).await?;
                 if fresh.agent_id == identity.agent_id {
                     discard_uploads(&fresh, &failed.uploaded).await;
                 }
@@ -872,7 +1071,7 @@ impl Core {
         };
         let (identity, sent) = match send(identity.clone()).await {
             Err(error) if error.is_auth_rejection() => {
-                let fresh = self.renewed_person(&identity, &started_in).await?;
+                let fresh = self.renewed_person(expect, &identity, &started_in).await?;
                 (fresh.clone(), send(fresh).await)
             }
             other => (identity, other),
@@ -906,14 +1105,17 @@ impl Core {
         Ok(sent)
     }
 
-    /// Your identity again after `refused`'s token was rejected, refused
-    /// itself when the account's workspace is no longer `started_in`.
+    /// Your identity (as `expect` when given) again after `refused`'s token
+    /// was rejected, refused itself when the account's workspace is no longer `started_in`.
     async fn renewed_person(
         &self,
+        expect: Option<&MessagingOwner>,
         refused: &PersonIdentity,
         started_in: &Option<String>,
     ) -> Result<PersonIdentity, RpcError> {
-        let fresh = self.person_identity_refused(&refused.token).await?;
+        let fresh = self
+            .person_identity_refused_as(expect, &refused.token)
+            .await?;
         if self.plugins.cloud.account().map(|a| a.workspace_id) != *started_in {
             return Err(RpcError::new(
                 ErrorKind::Conflict,
@@ -1020,43 +1222,35 @@ impl Core {
             })
     }
 
-    /// Acknowledges the replies Relaycast queued for you. History is
-    /// durable; this only stops redrive. Returns how many.
-    async fn acknowledge_person_deliveries(
-        &self,
-        identity: &PersonIdentity,
-        scope: &WorkspaceScope,
-    ) -> usize {
-        let pending = client::deliveries(&identity.base_url, &identity.token);
-        let Ok(pending) = self.person_read(scope, pending).await else {
-            return 0;
-        };
-        let mut acknowledged = 0;
-        for delivery in pending {
-            if client::ack(&identity.base_url, &identity.token, &delivery.id)
-                .await
-                .is_ok()
-            {
-                acknowledged += 1;
-            }
-        }
-        acknowledged
-    }
-
     /// Your conversation with `endpoint`, in reading order; empty before the
     /// first message, and for an exact address without proof. `before`
     /// pages back from a message id.
     pub async fn history(
-        &self,
+        self: &Arc<Self>,
         endpoint: &Endpoint,
         before: Option<&str>,
     ) -> Result<History, RpcError> {
-        let identity = self.person_identity(false).await?;
+        self.history_for(None, endpoint, before).await
+    }
+
+    /// Your conversation with `endpoint`, as `history`, read only as
+    /// `expect` when it is given (`MessagingOwner`).
+    pub async fn history_for(
+        self: &Arc<Self>,
+        expect: Option<&MessagingOwner>,
+        endpoint: &Endpoint,
+        before: Option<&str>,
+    ) -> Result<History, RpcError> {
+        let identity = self.person_identity_as(expect, false).await?;
         let scope = self.person_scope(&identity);
         self.person_read_allowed(&scope)?;
         let result = match self.history_as(&identity, endpoint, before).await {
             Err(error) if error.is_auth_rejection() => {
-                let fresh = self.person_identity_refused(&identity.token).await?;
+                // Nothing read with the refused token is used again.
+                self.messaging.lock().unwrap().drop_listing();
+                let fresh = self
+                    .person_identity_refused_as(expect, &identity.token)
+                    .await?;
                 self.history_as(&fresh, endpoint, before)
                     .await
                     .map(|m| (fresh, m))
@@ -1064,6 +1258,9 @@ impl Core {
             other => other.map(|m| (identity, m)),
         };
         let (identity, messages) = result.map_err(|e| self.person_error(&scope, &e))?;
+        // Read as the account meant, which may have been signed out of
+        // while it was read: then none of it is handed out.
+        self.owner_still_signed_in(expect)?;
         Ok(History {
             identity: identity.name,
             messages,
@@ -1071,14 +1268,22 @@ impl Core {
     }
 
     async fn history_as(
-        &self,
+        self: &Arc<Self>,
         identity: &PersonIdentity,
         peer: &Endpoint,
         before: Option<&str>,
     ) -> relaycast::Result<Vec<DirectMessage>> {
         let http = sdk_gaps::http(&identity.base_url, &identity.token)?;
         let scope = self.person_scope(identity);
-        if self.acknowledge_person_deliveries(identity, &scope).await > 0 {
+        let pending = self.person_deliveries(identity, &scope).await;
+        if pending.is_none() {
+            // The poll failed (a workspace pause, a refused token): the
+            // listing is read, not taken from the kept copy, so its request
+            // meets the same refusal and the caller gets it, not a lookup
+            // over an older listing.
+            self.messaging.lock().unwrap().drop_listing();
+        }
+        if self.new_person_deliveries(pending.as_deref().unwrap_or_default()) {
             // Any incoming DM can be the proof an earlier lookup lacked.
             self.messaging.lock().unwrap().forget_misses(None);
         }
@@ -1104,92 +1309,32 @@ impl Core {
                 .get(&(identity.name.clone(), peer.key()))
                 .cloned()
         };
-        let listing = self
-            .person_read(&scope, sdk_gaps::dm_conversations(&http))
+        let (mut conversations, mut kept) = self
+            .listed_conversations(&http, identity, &scope, false)
             .await?;
-        let mut conversations = direct_conversations(&listing, &identity.name);
-        if let Some(preferred) = &preferred {
-            conversations.sort_by_key(|c| c["id"].as_str() != Some(preferred.as_str()));
-        }
-        let mut selected: Option<String> = None;
-        match peer {
-            Endpoint::Address(address) => {
-                {
-                    // Conversations no longer listed are not remembered.
-                    let listed: HashSet<String> = conversations
-                        .iter()
-                        .filter_map(|c| text(&c["id"]))
-                        .collect();
-                    let mut state = self.messaging.lock().unwrap();
-                    if state.checked.len() >= DETAILS_KEPT {
-                        state.checked.clear();
-                    }
-                    if let Some(checked) = state.checked.get_mut(&miss_key) {
-                        checked.retain(|id, _| listed.contains(id));
-                    }
-                }
-                for candidate in &conversations {
-                    let Some(id) = text(&candidate["id"]) else {
-                        continue;
-                    };
-                    // A conversation read without proof is read again only
-                    // once the listing shows it changed. What was read before
-                    // an error stays read, so a retry goes on from there.
-                    let listed = Checked::of(candidate);
-                    let unchanged = self
-                        .messaging
-                        .lock()
-                        .unwrap()
-                        .checked
-                        .get(&miss_key)
-                        .and_then(|checked| checked.get(&id))
-                        .is_some_and(|checked| checked.covers(&listed));
-                    if unchanged {
-                        continue;
-                    }
-                    let mut page = self
-                        .person_read(
-                            &scope,
-                            sdk_gaps::dm_messages(&http, &id, HISTORY_LIMIT, None),
-                        )
-                        .await?;
-                    let mut proof = endpoint_binding(candidate, &page, address, &identity.name);
-                    let mut seen = HashSet::new();
-                    // The address-bearing message may be older than the
-                    // latest page: walk back until it is found or the
-                    // conversation ends.
-                    while proof.is_none() && page.len() as u32 >= HISTORY_LIMIT {
-                        let Some(cursor) = page.last().and_then(|m| text(&m["id"])) else {
-                            break;
-                        };
-                        if !seen.insert(cursor.clone()) {
-                            break;
-                        }
-                        page = self
-                            .person_read(
-                                &scope,
-                                sdk_gaps::dm_messages(&http, &id, HISTORY_LIMIT, Some(&cursor)),
-                            )
-                            .await?;
-                        proof = endpoint_binding(candidate, &page, address, &identity.name);
-                    }
-                    if proof.is_some() {
-                        selected = Some(id);
-                        break;
-                    }
-                    self.messaging
-                        .lock()
-                        .unwrap()
-                        .checked
-                        .entry(miss_key.clone())
-                        .or_default()
-                        .insert(id, listed);
-                }
+        let (selected, newest) = loop {
+            let found = self
+                .select_conversation(
+                    &http,
+                    identity,
+                    &scope,
+                    peer,
+                    &miss_key,
+                    preferred.as_deref(),
+                    conversations,
+                )
+                .await?;
+            if found.0.is_some() || !kept {
+                break found;
             }
-            Endpoint::Name(name) => {
-                selected = find_conversation(&conversations, &identity.name, name);
-            }
-        }
+            // A kept listing can be up to LISTING_TTL old and miss a
+            // conversation started since: an empty answer, and a miss, rest
+            // only on a listing this call read.
+            self.messaging.lock().unwrap().drop_listing();
+            (conversations, kept) = self
+                .listed_conversations(&http, identity, &scope, true)
+                .await?;
+        };
         let Some(selected) = selected else {
             if peer.is_address() {
                 self.messaging
@@ -1207,14 +1352,212 @@ impl Core {
                 .conversations
                 .insert((identity.name.clone(), peer.key()), selected.clone());
         }
-        let page = self
-            .person_read(
-                &scope,
-                sdk_gaps::dm_messages(&http, &selected, HISTORY_LIMIT, before),
-            )
-            .await?;
+        // The lookup's read of the newest page is the page asked for.
+        let page = match newest.filter(|_| before.is_none()) {
+            Some(page) => page,
+            None => {
+                self.person_read(
+                    &scope,
+                    sdk_gaps::dm_messages(&http, &selected, HISTORY_LIMIT, before),
+                )
+                .await?
+            }
+        };
+        // Reading the history is not reading it on Relaycast: an app that
+        // follows a conversation in the background would mark it read on
+        // every device, the phone included. The person marks it read
+        // (`messages.mark_read`) when they have seen it.
         let hydrated = self.hydrate(&http, identity, &scope, page).await?;
         Ok(threaded(&hydrated, &identity.name))
+    }
+
+    /// Whether conversation `id` (listed as `candidate`) proved the address
+    /// `key` names within [`PROOF_TTL`] and still has the agent it proved
+    /// as a participant.
+    fn proven(&self, key: &(String, String, String), id: &str, candidate: &Value) -> bool {
+        let state = self.messaging.lock().unwrap();
+        let Some(proven) = state.proven.get(key) else {
+            return false;
+        };
+        proven.conversation == id
+            && proven.at.elapsed() < PROOF_TTL
+            && candidate["participants"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|p| p["agent_id"].as_str() == Some(proven.agent_id.as_str()))
+    }
+
+    /// The conversation `peer` names among `conversations` (the one
+    /// `preferred` first), and its newest page when the lookup read it.
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
+    async fn select_conversation(
+        &self,
+        http: &crate::relay::diagnostic_http::HttpClient,
+        identity: &PersonIdentity,
+        scope: &WorkspaceScope,
+        peer: &Endpoint,
+        miss_key: &(String, String, String),
+        preferred: Option<&str>,
+        mut conversations: Vec<Listed>,
+    ) -> relaycast::Result<(Option<String>, Option<Vec<Value>>)> {
+        // The conversation proved before first, then those whose other side
+        // goes by the address's name: an address is `<name>@<machine>`, so
+        // the conversation it names is almost always one of them, and the
+        // walk back for proof through other agents' long conversations is
+        // left for when none of them proves it.
+        let named = match peer {
+            Endpoint::Address(address) => address.split('@').next(),
+            _ => None,
+        };
+        conversations.sort_by_key(|c| {
+            let id = c.conversation["id"].as_str();
+            let names_it = named.is_some_and(|name| {
+                c.conversation["participants"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|p| p["agent_name"].as_str() == Some(name))
+            });
+            let proven = self
+                .messaging
+                .lock()
+                .unwrap()
+                .proven
+                .get(miss_key)
+                .map(|p| p.conversation.clone());
+            (
+                proven.as_deref() != id,
+                preferred.is_none() || id != preferred,
+                !names_it,
+            )
+        });
+        let mut selected: Option<String> = None;
+        // The selected conversation's newest page, when the lookup read it.
+        let mut newest: Option<Vec<Value>> = None;
+        match peer {
+            Endpoint::Address(address) => {
+                {
+                    // Conversations no longer listed are not remembered.
+                    let listed: HashSet<String> = conversations
+                        .iter()
+                        .filter_map(|c| text(&c.conversation["id"]))
+                        .collect();
+                    let mut state = self.messaging.lock().unwrap();
+                    if state.checked.len() >= DETAILS_KEPT {
+                        state.checked.clear();
+                    }
+                    if let Some(checked) = state.checked.get_mut(miss_key) {
+                        checked.retain(|id, _| listed.contains(id));
+                    }
+                }
+                for listed in &conversations {
+                    let candidate = &listed.conversation;
+                    let Some(id) = text(&candidate["id"]) else {
+                        continue;
+                    };
+                    // A conversation whose other side has neither the
+                    // address's name nor the agent id it carries cannot
+                    // hold its proof: it is not read. An agent you never
+                    // wrote to is then answered without reading any.
+                    if !may_prove(candidate, address) {
+                        continue;
+                    }
+                    // A conversation read without proof is read again only
+                    // once the listing shows it changed. What was read before
+                    // an error stays read, so a retry goes on from there.
+                    // A kept listing can be up to LISTING_TTL old, so a
+                    // change it does not show yet is read once it is
+                    // listed again. A miss is cached only off a listing
+                    // the call read from Relaycast (`history_as`), so a
+                    // conversation started elsewhere is found at most
+                    // EXACT_MISS_TTL after it started, and sooner on
+                    // anything that forgets misses.
+                    let listed = Checked::of(listed);
+                    let unchanged = self
+                        .messaging
+                        .lock()
+                        .unwrap()
+                        .checked
+                        .get(miss_key)
+                        .and_then(|checked| checked.get(&id))
+                        .is_some_and(|checked| checked.covers(&listed));
+                    if unchanged {
+                        continue;
+                    }
+                    // Proved for this address within PROOF_TTL, by this
+                    // identity in this workspace, and its peer still the
+                    // agent proved: the proof is not walked for again on
+                    // every read (a long conversation's proof can be many
+                    // pages back). Sign-out or another account forgets it.
+                    if self.proven(miss_key, &id, candidate) {
+                        selected = Some(id);
+                        break;
+                    }
+                    // An address that embeds the peer's agent id is proved by
+                    // the participants alone: no message has to be read.
+                    if endpoint_binding(candidate, &[], address, &identity.name).is_some() {
+                        selected = Some(id);
+                        break;
+                    }
+                    let first = self
+                        .person_read(scope, sdk_gaps::dm_messages(http, &id, HISTORY_LIMIT, None))
+                        .await?;
+                    let mut proof = endpoint_binding(candidate, &first, address, &identity.name);
+                    let mut older: Option<Vec<Value>> = None;
+                    let mut seen = HashSet::new();
+                    // The address-bearing message may be older than the
+                    // latest page: walk back until it is found or the
+                    // conversation ends.
+                    while proof.is_none() {
+                        let page = older.as_ref().unwrap_or(&first);
+                        if (page.len() as u32) < HISTORY_LIMIT {
+                            break;
+                        }
+                        let Some(cursor) = page.last().and_then(|m| text(&m["id"])) else {
+                            break;
+                        };
+                        if !seen.insert(cursor.clone()) {
+                            break;
+                        }
+                        let page = self
+                            .person_read(
+                                scope,
+                                sdk_gaps::dm_messages(http, &id, HISTORY_LIMIT, Some(&cursor)),
+                            )
+                            .await?;
+                        proof = endpoint_binding(candidate, &page, address, &identity.name);
+                        older = Some(page);
+                    }
+                    if let Some((agent_id, _)) = proof {
+                        self.messaging.lock().unwrap().proven.insert(
+                            miss_key.clone(),
+                            Proven {
+                                conversation: id.clone(),
+                                agent_id,
+                                at: Instant::now(),
+                            },
+                        );
+                        selected = Some(id);
+                        newest = Some(first);
+                        break;
+                    }
+                    self.messaging
+                        .lock()
+                        .unwrap()
+                        .checked
+                        .entry(miss_key.clone())
+                        .or_default()
+                        .insert(id, listed);
+                }
+            }
+            Endpoint::Name(name) => {
+                let conversations: Vec<Value> =
+                    conversations.into_iter().map(|c| c.conversation).collect();
+                selected = find_conversation(&conversations, &identity.name, name);
+            }
+        }
+        Ok((selected, newest))
     }
 
     /// Fills in what DM history omits (`thread_id`, and on older servers the
@@ -1299,6 +1642,52 @@ impl Core {
         }
         state.details.insert(key, value.clone());
         Ok(value)
+    }
+
+    /// Your 1:1 conversations as listed, from the listing kept for this
+    /// identity and token unless `fresh`, or from Relaycast; and whether
+    /// they came from the kept listing.
+    #[allow(clippy::result_large_err)] // the SDK's own error type
+    async fn listed_conversations(
+        &self,
+        http: &crate::relay::diagnostic_http::HttpClient,
+        identity: &PersonIdentity,
+        scope: &WorkspaceScope,
+        fresh: bool,
+    ) -> relaycast::Result<(Vec<Listed>, bool)> {
+        let key: ListingKey = (
+            self.plugins
+                .cloud
+                .account()
+                .map(|a| account_key(&a))
+                .unwrap_or_default(),
+            identity.name.clone(),
+            identity.base_url.clone(),
+            identity.token.clone(),
+        );
+        let drops = {
+            let mut state = self.messaging.lock().unwrap();
+            if !fresh {
+                if let Some(kept) = state.kept_listing(&key) {
+                    return Ok((kept, true));
+                }
+            }
+            state.listing_drops
+        };
+        let listing = self
+            .person_read(scope, sdk_gaps::dm_conversations(http))
+            .await?;
+        let listed: Vec<Listed> = direct_conversations(&listing, &identity.name)
+            .iter()
+            .map(Listed::of)
+            .collect();
+        // A send or a reply that dropped the listing while it was read
+        // may have changed it: this answer is returned, not kept.
+        self.messaging
+            .lock()
+            .unwrap()
+            .keep_listing(key, &listed, drops);
+        Ok((listed, false))
     }
 
     /// Your 1:1 conversations, as Relaycast lists them.
@@ -1639,6 +2028,87 @@ mod tests {
     }
 
     // test_finds_only_the_one_to_one_conversation.
+    fn key(token: &str) -> ListingKey {
+        (
+            "account".into(),
+            ME.into(),
+            "https://cast.example".into(),
+            Secret::new(token),
+        )
+    }
+
+    #[test]
+    fn a_kept_listing_holds_no_message_and_serves_only_its_own_key() {
+        let mut listed = conversation("conv_1", "agent_peer");
+        listed["last_message"] = json!({"id": "m1", "text": "a private body"});
+        listed["participants"][0]["agent_bio"] = json!("a private bio");
+        let kept = Listed::of(&listed);
+        let held = kept.conversation.to_string();
+        assert!(!held.contains("private"), "{held}");
+        assert_eq!(kept.conversation["id"], "conv_1");
+        assert!(kept.marked);
+
+        let mut state = MessagingState::default();
+        state.keep_listing(
+            key("at_one"),
+            std::slice::from_ref(&kept),
+            state.listing_drops,
+        );
+        assert!(state.kept_listing(&key("at_one")).is_some());
+        // Another token (a refused one replaced) or identity reads its own,
+        // and the kept one is dropped.
+        assert!(state.kept_listing(&key("at_two")).is_none());
+        assert!(state.kept_listing(&key("at_one")).is_none());
+
+        state.keep_listing(
+            key("at_one"),
+            std::slice::from_ref(&kept),
+            state.listing_drops,
+        );
+        state.listing.as_mut().unwrap().at = Instant::now() - LISTING_TTL;
+        assert!(state.kept_listing(&key("at_one")).is_none());
+
+        state.keep_listing(
+            key("at_one"),
+            std::slice::from_ref(&kept),
+            state.listing_drops,
+        );
+        state.forget_misses(None);
+        assert!(state.listing.is_none());
+
+        state.keep_listing(
+            key("at_one"),
+            &vec![kept.clone(); LISTING_KEPT + 1],
+            state.listing_drops,
+        );
+        assert!(state.listing.is_none());
+    }
+
+    #[test]
+    fn a_listing_read_before_a_drop_is_not_kept() {
+        let kept = Listed::of(&conversation("conv_1", "agent_peer"));
+        let mut state = MessagingState::default();
+        // Expiry is not a drop: a read started before it is kept.
+        let drops = state.listing_drops;
+        state.keep_listing(key("at_one"), std::slice::from_ref(&kept), drops);
+        state.listing.as_mut().unwrap().at = Instant::now() - LISTING_TTL;
+        assert!(state.kept_listing(&key("at_one")).is_none());
+        state.keep_listing(key("at_one"), std::slice::from_ref(&kept), drops);
+        assert!(state.listing.is_some());
+
+        for drop in [
+            MessagingState::drop_listing as fn(&mut MessagingState),
+            |state| state.forget_misses(None),
+            |state| state.forget_misses(Some(&("w".into(), ME.into(), "peer".into()))),
+            MessagingState::reset,
+        ] {
+            let drops = state.listing_drops;
+            drop(&mut state);
+            state.keep_listing(key("at_one"), std::slice::from_ref(&kept), drops);
+            assert!(state.listing.is_none());
+        }
+    }
+
     #[test]
     fn finds_only_the_one_to_one_conversation() {
         let listing = vec![

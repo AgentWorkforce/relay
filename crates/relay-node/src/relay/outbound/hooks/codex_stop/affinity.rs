@@ -304,7 +304,7 @@ async fn consuming_hook_thread_affinity_preserves_registration_guidance() {
         let context = answer["hookSpecificOutput"]["additionalContext"]
             .as_str()
             .unwrap();
-        assert!(context.contains(" register --socket "));
+        assert!(context.contains("MCP join_relay with no arguments"));
         assert!(!context.contains("socket-request"));
         assert!(!inbox.needs_registration_guidance(thread));
         assert_eq!(

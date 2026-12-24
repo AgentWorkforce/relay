@@ -4,6 +4,7 @@ use crate::relay::admission::Admission;
 use crate::relay::agents::SettingsExtension;
 use crate::relay::client::WorkspaceInfo;
 use crate::relay::cloud_session::{CloudAccess, SignedOut};
+use crate::relay::connect::desktop_seat::{ConnectNotice, ConnectSeatGrant};
 use crate::relay::connect::{CloudJoinClient, ConnectJoinClient};
 use crate::relay::contract::spawn_control::{
     SpawnControlInvocation, SpawnInvocationParams, SpawnInvokeParams, SpawnReleaseParams,
@@ -85,6 +86,14 @@ pub trait AccountPlugin: Send + Sync + 'static {
     fn auto_activate_by_default(&self) -> bool {
         false
     }
+    /// The folder every build of this app on the computer shares to agree
+    /// which one puts a session on the relay by itself, so one chat never
+    /// joins as an agent of each build; `home` is the person's home folder.
+    /// `None` (a core without such an account, the CLI's) decides alone, as
+    /// before.
+    fn auto_activation_claims_dir(&self, _home: &std::path::Path) -> Option<std::path::PathBuf> {
+        None
+    }
     /// The concrete account, for the build that made it.
     fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync>;
 }
@@ -111,6 +120,32 @@ pub trait SessionPolicy: Send + Sync + 'static {
     /// admit, or `None` to say nothing. `agents` is never empty.
     fn leaving_after_clear(&self, agents: &[String]) -> Option<String>;
 }
+
+/// Claims a Relay Connect seat a chat holds through the remote MCP tools
+/// (`create_connect`, `join_connect`), for the app that embeds the core. The
+/// core speaks only messaging: it recognises a site's seat notice from its
+/// verified Relay Connect sender and hands it here; claiming the seat with
+/// the person's account (`POST /cloud/api/v1/connect/desktop-seats`) is the
+/// app's. A grant is held for the chat and its room's messages are injected
+/// with their text; `None` leaves the notice to be injected as before. Called
+/// with the chat's delivery waiting, and abandoned after about ten seconds.
+/// An unsupported internal seam, like [`SessionPolicy`].
+pub trait ConnectSeats: Send + Sync + 'static {
+    /// The seat `notice.chat` holds in `notice.connect_id`, or `None`: no
+    /// seat, a refusal, or a site that could not be reached.
+    fn connect_notice<'a>(
+        &'a self,
+        _notice: &'a ConnectNotice,
+    ) -> BoxFuture<'a, Option<ConnectSeatGrant>> {
+        Box::pin(async { None })
+    }
+}
+
+/// A core without an app's seat claims: every notice is injected as before,
+/// unless its chat already holds the room.
+pub struct NoConnectSeats;
+
+impl ConnectSeats for NoConnectSeats {}
 
 /// One turn-end delivery: the text to show and the advisory ids it carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -339,6 +374,9 @@ pub struct Plugins {
     /// Public Relay Connect join and invite-status access. It carries no
     /// account credential and is fakeable for socket-route tests.
     pub connect_cloud: Arc<dyn ConnectJoinClient>,
+    /// Claims the Relay Connect seats chats hold through the remote MCP
+    /// tools; [`NoConnectSeats`] claims none.
+    pub connect_seats: Arc<dyn ConnectSeats>,
     pub settings: Vec<Arc<dyn SettingsExtension>>,
     /// Extra bridge methods. Their names may not repeat a core method's.
     pub extensions: Vec<Arc<dyn MethodExtension>>,
@@ -357,6 +395,10 @@ pub struct Plugins {
     /// Messages for Conductor's Codex chats that Agent Relay's Codex Stop
     /// hook collects (`POST /codex/stop-hook`); none without the hook.
     pub codex_stop_hook: Option<Arc<crate::relay::codex::stop_hook::StopHookInbox>>,
+    /// The hook inbox of each Codex home, the default's included, which a
+    /// hook call names by its `CODEX_HOME` (`codex::stop_hook::HomeHooks`);
+    /// none without the hook, when only the default inbox answers.
+    pub codex_home_hooks: Option<Arc<crate::relay::codex::stop_hook::HomeHooks>>,
     /// Starts the agents Agent Relay spawns here (`relay::spawn`).
     pub spawner: Arc<dyn crate::relay::spawn::launch::Spawner>,
     /// The trusted senders for OpenClaw and Hermes, whose workspace people
@@ -369,6 +411,14 @@ pub struct Plugins {
     /// The session-history library release this build carries, which
     /// `status.get` reports as `history_version`; none without one.
     pub history_version: Option<&'static str>,
+    /// How much of each harness's subscription this computer's login has
+    /// left, attached to its spawn advertisement (`spawn::usage`); none
+    /// advertises no usage.
+    pub subscription_usage: Option<Arc<dyn crate::relay::spawn::usage::SubscriptionUsage>>,
+    /// Picks the login a Claude or Codex spawn that names no `account`
+    /// runs under (`spawn::account::AccountChooser`); none runs it under
+    /// the harness's default login.
+    pub spawn_account_chooser: Option<Arc<dyn crate::relay::spawn::account::AccountChooser>>,
 }
 
 impl Default for Plugins {
@@ -378,6 +428,7 @@ impl Default for Plugins {
             sessions: Arc::new(NoSessions),
             cloud: Arc::new(SignedOut),
             connect_cloud: Arc::new(CloudJoinClient),
+            connect_seats: Arc::new(NoConnectSeats),
             settings: Vec::new(),
             extensions: Vec::new(),
             relay_send: None,
@@ -386,10 +437,13 @@ impl Default for Plugins {
             turn_end_advisories: None,
             spawn_callers: None,
             codex_stop_hook: None,
+            codex_home_hooks: None,
             spawner: Arc::new(crate::relay::spawn::launch::NoSpawner),
             trusted: None,
             processes: crate::relay::process::ProcessSnapshot::system(),
             history_version: None,
+            subscription_usage: None,
+            spawn_account_chooser: None,
         }
     }
 }

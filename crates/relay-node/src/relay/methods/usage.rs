@@ -43,9 +43,24 @@ pub(super) async fn send(
         let target = recipient_endpoint(request.to.as_deref(), request.address.as_deref())?;
         let files = read_person_files(core, request.files).await?;
         let sent = core
-            .send_as_person(&target, &request.text, request.reply_to.as_deref(), &files)
+            .send_as_person_with(
+                request.expect.as_ref(),
+                &target,
+                &request.text,
+                request.reply_to.as_deref(),
+                &files,
+            )
             .await?;
-        let recipient = core.recipient_after_send(&target, &sent).await;
+        // Sent as the account meant. A recipient looked up once another
+        // account is signed in may be the next one's view: unknown instead.
+        let mut recipient = core.recipient_after_send(&target, &sent).await;
+        if core.owner_still_signed_in(request.expect.as_ref()).is_err() {
+            recipient = crate::relay::contract::directory::Recipient {
+                known: false,
+                agent: None,
+                message: None,
+            };
+        }
         Ok(SentMessage {
             message_id: sent.message_id,
             conversation_id: sent.conversation_id,
@@ -93,10 +108,11 @@ pub(super) async fn remove(
     core: &Arc<Core>,
     name: &str,
     end_spawned: bool,
+    approved_end_id: Option<&str>,
 ) -> Result<crate::relay::contract::Done, RpcError> {
     usage::action(core, UsageEvent::started(Op::AgentUnregister), async {
         let removed = if end_spawned {
-            core.end_spawned_agent(name).await
+            core.end_spawned_agent_if_id(name, approved_end_id).await
         } else {
             core.unregister(name).await
         };

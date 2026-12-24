@@ -69,6 +69,7 @@ pub async fn call(
     context: &CallContext,
     method: &str,
     raw: Value,
+    approved_end_id: Option<&str>,
 ) -> Option<Result<Value, RpcError>> {
     Some(match method {
         method::AgentsList::NAME => {
@@ -83,7 +84,7 @@ pub async fn call(
         method::AgentsUnregister::NAME | method::AgentsEnd::NAME => {
             let end_spawned = method == method::AgentsEnd::NAME;
             answer::<method::AgentsUnregister, _>(raw, |request| async move {
-                usage::remove(core, &request.name, end_spawned).await
+                usage::remove(core, &request.name, end_spawned, approved_end_id).await
             })
             .await
         }
@@ -239,13 +240,24 @@ pub async fn call(
         method::MessagesHistory::NAME => {
             answer::<method::MessagesHistory, _>(raw, |request| async move {
                 let peer = endpoint(&request.endpoint)?;
-                core.history(&peer, request.before.as_deref()).await
+                core.history_for(request.expect.as_ref(), &peer, request.before.as_deref())
+                    .await
             })
             .await
         }
         method::MessagesSend::NAME => {
             answer::<method::MessagesSend, _>(raw, |request| async move {
                 usage::send(core, context, request).await
+            })
+            .await
+        }
+        method::MessagesInbox::NAME => {
+            answer::<method::MessagesInbox, _>(raw, |_| core.inbox()).await
+        }
+        method::MessagesMarkRead::NAME => {
+            answer::<method::MessagesMarkRead, _>(raw, |request| async move {
+                core.mark_read_for(request.expect.as_ref(), &request.message_id)
+                    .await
             })
             .await
         }

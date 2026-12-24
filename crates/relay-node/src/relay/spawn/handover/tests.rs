@@ -162,11 +162,16 @@ fn core(home: &std::path::Path, spawner: Arc<FakeClaude>) -> (Arc<Core>, Arc<Tur
 /// A spawned agent named `name` on `kind`, as a spawn saves it.
 fn spawned(core: &Core, name: &str, kind: SessionKind, harness: HarnessId) {
     let intent = Intent {
+        orchestrator: None,
+        task_id: None,
+        account: None,
         invocation_id: format!("inv_{name}"),
         gate_launch: false,
         name: name.into(),
         harness,
         approval_profile: None,
+        approval_profile_defaulted: false,
+        codex_full_access: false,
         node_id: "node_desktop_1".into(),
         node_name: "test-desk-desktop".into(),
         title: "Fix CI".into(),

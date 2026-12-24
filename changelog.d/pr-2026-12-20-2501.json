@@ -1,0 +1,10 @@
+{
+  "number": 2501,
+  "title": "fix(relay-node): keep unregistered Codex threads off the relay and off a lead's name",
+  "author": "replicas-connector[bot]",
+  "mergedAt": "2026-12-20T14:04:09Z",
+  "mergeCommit": "63984fc6c610f750845b4e7c4d284335673d4af8",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

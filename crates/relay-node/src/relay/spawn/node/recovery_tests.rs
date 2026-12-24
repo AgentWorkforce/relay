@@ -44,6 +44,7 @@ impl NodeHost for Recovering {
                 resources: resources::Resources::default(),
                 agents: Vec::new(),
                 reclaimed: Vec::new(),
+                usage: Default::default(),
             },
         }
     }
@@ -94,6 +95,7 @@ async fn heartbeats_go_on_while_recovery_runs_and_the_inventory_follows_it() {
         harnesses: vec![codex::ID],
         repositories: Vec::new(),
         desktop_credential: false,
+        chosen_name: None,
     };
     // Already enrolled: no HTTP, only the socket.
     let enrollment = Enrollment {
@@ -104,6 +106,8 @@ async fn heartbeats_go_on_while_recovery_runs_and_the_inventory_follows_it() {
         workspace: fingerprint(&config.workspace_key),
         rotation_key: None,
         bridged: false,
+        chosen: false,
+        renamed_from: None,
     };
     save(&node_file(&config), &enrollment).unwrap();
     let (release, released) = oneshot::channel();

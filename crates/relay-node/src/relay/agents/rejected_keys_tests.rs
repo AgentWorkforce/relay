@@ -138,6 +138,7 @@ fn stranded(core: &Core, base: &str) {
                     .insert(name.into(), Secret::new(format!("at_{name}")));
             }
             store.add_pending_cleanup(PendingCleanup {
+                agent_id: None,
                 kind: CleanupKind::Agent,
                 name: "old-alias".into(),
                 base_url: base.into(),

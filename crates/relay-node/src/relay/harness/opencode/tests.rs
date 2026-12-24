@@ -89,6 +89,7 @@ fn binding(pid: i32, start: u64, directory: &Path) -> Binding {
         executable: PathBuf::from("/opt/opencode/bin/opencode"),
         directory: directory.to_path_buf(),
         project_id: "prj_1".into(),
+        model_options: Default::default(),
         opencode_workspace_id: None,
         credential_reference: format!("probe:opencode:{}", "0".repeat(64)),
     }
@@ -137,6 +138,7 @@ fn fixture(server: impl FnOnce(&mut FakeServer)) -> Fixture {
 
 fn launch(directory: &Path, full_access: bool) -> Launch {
     Launch {
+        model_options: Default::default(),
         harness: ID,
         name: "o1".into(),
         text: "[via Agent Relay]\n\nFix CI".into(),
@@ -145,6 +147,7 @@ fn launch(directory: &Path, full_access: bool) -> Launch {
         message_id: "spawn-inv_o1".into(),
         session_id: SPAWN.into(),
         fork: None,
+        account: None,
     }
 }
 
@@ -282,6 +285,8 @@ fn the_executable_is_found_where_opencode_installs_it() {
 
 #[test]
 fn spawned_sessions_never_ask_and_off_keeps_them_to_reading_and_editing() {
+    // No permission asks; the question tool is allowed, as Agent Relay
+    // hands its questions to the inbox or dismisses them.
     let actions = |rules: &Value| -> Vec<(String, String, String)> {
         rules
             .as_array()
@@ -301,7 +306,7 @@ fn spawned_sessions_never_ask_and_off_keeps_them_to_reading_and_editing() {
         assert!(rules.iter().all(|rule| rule.2 != "ask"));
         assert_eq!(
             rules.last().unwrap(),
-            &("question".into(), "*".into(), "deny".into())
+            &("question".into(), "*".into(), "allow".into())
         );
     }
     let allowed = |permission: &str| {
@@ -310,6 +315,7 @@ fn spawned_sessions_never_ask_and_off_keeps_them_to_reading_and_editing() {
             .any(|rule| rule.0 == permission && rule.1 == "*" && rule.2 == "allow")
     };
     assert!(allowed("edit") && allowed("read") && allowed("grep"));
+    assert!(allowed("ask_owner_question") && allowed("get_owner_question"));
     assert!(!allowed("bash") && !allowed("webfetch") && !allowed("external_directory"));
     assert!(confined.contains(&("read".into(), "*.env".into(), "deny".into())));
 }
@@ -548,6 +554,7 @@ fn system_server(
         systemd_run: None,
         logs: folder.join("logs"),
         journal: folder.join("journal"),
+        owner_socket: None,
         opencode: OpenCodeConfig {
             config_dir: folder.join("config/opencode"),
             data_dir: folder.join("data/opencode"),
@@ -688,11 +695,16 @@ fn a_session_the_registry_cannot_prove_ends_its_server() {
 
 fn intent(target: Option<Target>, process: Option<SpawnedProcess>) -> Intent {
     Intent {
+        orchestrator: None,
+        task_id: None,
+        account: None,
         invocation_id: "inv_o1".into(),
         gate_launch: false,
         name: "o1".into(),
         harness: ID,
         approval_profile: None,
+        approval_profile_defaulted: false,
+        codex_full_access: false,
         node_id: "node_desktop_1".into(),
         node_name: "mac-desktop".into(),
         title: "Fix CI".into(),

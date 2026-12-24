@@ -89,7 +89,7 @@ impl CodexRouter {
             store.validate_scope(&key, id)?;
             Ok(store
                 .entry(&key, id)
-                .is_some_and(|entry| entry.state != State::Peer))
+                .is_some_and(|entry| !entry.t3 && entry.state != State::Peer))
         })
         .unwrap_or(true)
     }

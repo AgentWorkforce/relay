@@ -1,0 +1,103 @@
+{
+  "version": "1.0.0",
+  "id": "a84bb9e5-c86d-4410-a860-11e76d22fa71",
+  "timestamp": "2026-12-05T09:26:00.969Z",
+  "trajectory": "traj_cscyr5eh7ye8",
+  "files": [
+    {
+      "path": ".agentworkforce/trajectories/t386-native-consume-source-20261205/active/traj_cscyr5eh7ye8/trajectory.json",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 1,
+              "end_line": 63,
+              "revision": "b6fe851cac0ca70b50851533fe3904c6852cd1de"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/README.md",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 125,
+              "end_line": 131,
+              "revision": "b6fe851cac0ca70b50851533fe3904c6852cd1de"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/native_consumption.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 12,
+              "end_line": 19,
+              "revision": "b6fe851cac0ca70b50851533fe3904c6852cd1de"
+            },
+            {
+              "start_line": 213,
+              "end_line": 264,
+              "revision": "b6fe851cac0ca70b50851533fe3904c6852cd1de"
+            },
+            {
+              "start_line": 831,
+              "end_line": 947,
+              "revision": "b6fe851cac0ca70b50851533fe3904c6852cd1de"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/store.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 1390,
+              "end_line": 1397,
+              "revision": "b6fe851cac0ca70b50851533fe3904c6852cd1de"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "crates/relay-node/src/relay/store/merge.rs",
+      "conversations": [
+        {
+          "contributor": {
+            "type": "ai"
+          },
+          "ranges": [
+            {
+              "start_line": 428,
+              "end_line": 441,
+              "revision": "b6fe851cac0ca70b50851533fe3904c6852cd1de"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

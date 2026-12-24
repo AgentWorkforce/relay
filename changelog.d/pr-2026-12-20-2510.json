@@ -1,0 +1,10 @@
+{
+  "number": 2510,
+  "title": "feat(relay-node): show who spawned each agent, and its task, on its agents.list row",
+  "author": "miyaontherelay",
+  "mergedAt": "2026-12-20T21:37:50Z",
+  "mergeCommit": "bb978bc6a63d164a86300b628e765b99edc33e71",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

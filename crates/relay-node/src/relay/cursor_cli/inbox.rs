@@ -475,18 +475,56 @@ pub fn hook_answer_with(
     })
 }
 
+fn migrated_legacy_inbox(inbox: &Path) -> Option<PathBuf> {
+    (inbox.file_name().and_then(|name| name.to_str()) == Some("inbox-dev.d"))
+        .then(|| inbox.parent().map(|parent| parent.join("inbox.d")))
+        .flatten()
+        .filter(|migrated| {
+            std::fs::symlink_metadata(migrated).is_ok_and(|meta| {
+                meta.file_type().is_dir() && crate::platform::fs::owned_by_current_user(&meta)
+            })
+        })
+}
+
 /// Moves claimed files back into the inbox: the answer was not written, so
 /// Cursor has none of them and a later boundary may hand them over.
 pub fn unclaim(config: &CursorConfig, claimed: &[PathBuf]) {
+    let inbox = config.inbox();
     for path in claimed {
-        if let Some(name) = path.file_name() {
-            let _ = std::fs::rename(path, config.inbox().join(name));
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        match std::fs::rename(path, inbox.join(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // If Dev startup migration moved `inbox-dev.d` into `inbox.d`
+                // while this claim was open, restore the migrated claim into
+                // `inbox.d` so it is not stranded in `inbox.d/claimed/`.
+                if let Some(migrated) = migrated_legacy_inbox(&inbox) {
+                    let _ =
+                        std::fs::rename(migrated.join(CLAIMED_DIR).join(name), migrated.join(name));
+                }
+            }
+            Err(_) => {}
         }
     }
 }
 
 /// Tombstones claimed files once the answer they fed is written.
 pub fn drain(claimed: &[PathBuf]) {
+    let drain_in = |inbox: &Path, name: &std::ffi::OsStr| -> std::io::Result<()> {
+        let src = inbox.join(CLAIMED_DIR).join(name);
+        if !src.exists() {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        }
+        let drained = inbox.join(DRAINED_DIR);
+        std::fs::create_dir_all(&drained)?;
+        let _ = platform::set_mode(&drained, 0o700);
+        std::fs::rename(&src, drained.join(name))?;
+        let _ = std::fs::File::open(&drained).and_then(|dir| dir.sync_all());
+        prune_drained(&drained);
+        Ok(())
+    };
     for path in claimed {
         let Some((claimed_dir, name)) = path.parent().zip(path.file_name()) else {
             continue;
@@ -494,15 +532,13 @@ pub fn drain(claimed: &[PathBuf]) {
         let Some(inbox) = claimed_dir.parent() else {
             continue;
         };
-        let drained = inbox.join(DRAINED_DIR);
-        if std::fs::create_dir_all(&drained).is_err() {
-            continue;
+        if let Err(error) = drain_in(inbox, name) {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                if let Some(migrated) = migrated_legacy_inbox(inbox) {
+                    let _ = drain_in(&migrated, name);
+                }
+            }
         }
-        let _ = platform::set_mode(&drained, 0o700);
-        if std::fs::rename(path, drained.join(name)).is_ok() {
-            let _ = std::fs::File::open(&drained).and_then(|dir| dir.sync_all());
-        }
-        prune_drained(&drained);
     }
 }
 
