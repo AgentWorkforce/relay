@@ -32,11 +32,24 @@ pub const MCP: &str = "agent-relay";
 /// The hosted MCP name a Desktop profile shares with its hooks. A stock
 /// core can use a custom socket without changing its MCP name. Packaged
 /// profiles have a named app data directory and a matching core socket.
+///
+/// A `com.agentrelay.desktop.` directory whose rest is lower-case letters,
+/// digits and `-` (at most 20 characters) is named as written, as
+/// `agent-relay-alpha`; any other rest is the first 12 hex digits of its
+/// SHA-256, the name Desktop already installs. A directory without that
+/// prefix is another build, as [`Build::profile_id`] has it, so even a bare
+/// `alpha` is the first 24 hex digits of the whole name's SHA-256: longer
+/// than either packaged form, it can never name a packaged profile's entry.
+///
+/// [`Build::profile_id`]: crate::relay::outbound::socket_path::Build::profile_id
 pub fn server_for(config: &crate::relay::daemon::Config) -> String {
     use crate::relay::{app_store::APP_ID, local::is_development, paths};
     use sha2::{Digest, Sha256};
 
     const PROFILE_ID_MAX: usize = 20;
+    // Longer than any written id and than a packaged digest, so a bare
+    // directory's id never equals either.
+    const BARE_ID_LEN: usize = 24;
     if is_development(config) || config.paths.socket == paths::default_socket(&config.home) {
         return MCP.into();
     }
@@ -60,16 +73,23 @@ pub fn server_for(config: &crate::relay::daemon::Config) -> String {
     {
         return MCP.into();
     }
-    let profile = bundle.strip_prefix(prefix).unwrap_or(bundle);
-    let id = if !profile.is_empty()
-        && profile.len() <= PROFILE_ID_MAX
-        && profile
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-    {
-        profile.to_string()
-    } else {
-        format!("{:x}", Sha256::digest(profile.as_bytes()))[..12].to_string()
+    let written = bundle.strip_prefix(prefix).filter(|profile| {
+        !profile.is_empty()
+            && profile.len() <= PROFILE_ID_MAX
+            && profile
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    });
+    let id = match (written, bundle.strip_prefix(prefix)) {
+        (Some(profile), _) => profile.to_string(),
+        (None, Some(profile)) => {
+            format!("{:x}", Sha256::digest(profile.as_bytes()))[..12].to_string()
+        }
+        // A bare directory is another build than the packaged profile of
+        // the same name: it never takes that profile's name or digest.
+        (None, None) => {
+            format!("{:x}", Sha256::digest(bundle.as_bytes()))[..BARE_ID_LEN].to_string()
+        }
     };
     format!("{MCP}-{id}")
 }
@@ -1519,6 +1539,42 @@ mod tests {
         );
         assert_eq!(server_for(&hyphen), "agent-relay-acme-eu");
         assert_ne!(server_for(&dotted), server_for(&hyphen));
+    }
+
+    #[test]
+    fn a_bare_profile_directory_never_shares_the_packaged_profiles_mcp_name() {
+        use crate::relay::{daemon::Config, paths::CorePaths};
+        let root = if cfg!(windows) {
+            Path::new(r"C:\fixture")
+        } else {
+            Path::new("/fixture")
+        };
+        let config = |directory: &str| Config {
+            home: root.into(),
+            paths: CorePaths::for_socket(root.join(format!("core.{directory}.sock"))).unwrap(),
+            app_data_dir: root.join(directory),
+            env: Default::default(),
+            version: "test".into(),
+            host_name: "test".into(),
+            rediscover_every: std::time::Duration::from_secs(3600),
+            push_timing: Default::default(),
+            delivery_timing: Default::default(),
+        };
+        let packaged = server_for(&config("com.agentrelay.desktop.alpha"));
+        let bare = server_for(&config("alpha"));
+        assert_eq!(packaged, "agent-relay-alpha");
+        assert_ne!(bare, packaged, "a bare `alpha` directory is another build");
+        assert_ne!(bare, MCP);
+        // The bare form is longer than any packaged id, written or digest,
+        // so no packaged profile can be named into it.
+        let id = bare.strip_prefix("agent-relay-").unwrap();
+        assert_eq!(id.len(), 24);
+        assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        // An out-of-grammar packaged name keeps the digest Desktop installs,
+        // and the bare directory of the same rest gets another name.
+        let packaged_digest = server_for(&config("com.agentrelay.desktop.acme.eu"));
+        assert_eq!(packaged_digest, "agent-relay-6a5e7a0e28ce");
+        assert_ne!(server_for(&config("acme.eu")), packaged_digest);
     }
 
     #[test]
