@@ -25,7 +25,7 @@ test('release workflows provide the target and artifact to the runtime check', (
   const publish = fs.readFileSync(new URL('../.github/workflows/publish.yml', import.meta.url), 'utf8');
   assert.match(
     publish,
-    /TARGET: \$\{\{ matrix\.target \}\}\n +BINARY_NAME: \$\{\{ matrix\.binary_name \}\}\n +run: node scripts\/verify-standalone-runtime-config\.mjs --target "\$TARGET" "release-binaries\/\$\{BINARY_NAME\}"/
+    /TARGET: \$\{\{ matrix\.target \}\}\r?\n +BINARY_NAME: \$\{\{ matrix\.binary_name \}\}\r?\n +run: node scripts\/verify-standalone-runtime-config\.mjs --target "\$TARGET" "release-binaries\/\$\{BINARY_NAME\}"/
   );
 });
 
