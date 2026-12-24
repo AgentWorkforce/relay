@@ -76,14 +76,21 @@ impl Core {
         candidate: &AutomaticCandidate,
         now_text: &str,
     ) -> ActivationAttempt {
-        if self.workspace().is_some_and(|workspace| {
+        if let Some(workspace) = self.workspace() {
             let scope = self.relaycast_scope(&workspace.base_url, &workspace.key);
-            !self.relaycast_write_allowed(&scope)
-        }) {
-            return ActivationAttempt::Paused(
-                "Relaycast writes to the workspace are paused after an earlier failure."
-                    .to_string(),
-            );
+            if !self.relaycast_write_allowed(&scope) {
+                return ActivationAttempt::Paused(
+                    "Relaycast writes to the workspace are paused after an earlier failure."
+                        .to_string(),
+                );
+            }
+            // A pending Desktop owner is a local preflight. A refusal after
+            // attempting registration (such as a gate 401) still counts.
+            if candidate.session.target.kind == SessionKind::Codex {
+                if let Err(error) = self.codex_registration_owner(&workspace) {
+                    return ActivationAttempt::Paused(error.message);
+                }
+            }
         }
         if let Err(error) = self.store.update(|store| {
             store

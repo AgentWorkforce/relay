@@ -261,6 +261,13 @@ fn busy() -> RpcError {
     )
 }
 
+fn codex_owner_pending() -> RpcError {
+    RpcError::new(
+        ErrorKind::NotSignedIn,
+        "Agent Relay is still verifying the owner of this Cloud workspace. Complete Desktop sign-in and retry.",
+    )
+}
+
 /// Add operation context without hiding the safe, actionable failure reason.
 fn relaycast_error(error: &relaycast::RelayError, message: String) -> RpcError {
     let mut mapped = RpcError::from_relaycast(error);
@@ -367,10 +374,54 @@ impl Core {
         self.plugins.cloud.agent_owner()
     }
 
-    /// Account changes never transfer ownership of an existing agent. Older
-    /// registrations with no binding remain unknown until re-registered.
+    /// Whom `registration` was made for, whoever is signed in now. `None`
+    /// when it was not recorded, which leaves published owner fields alone.
+    pub(super) fn registered_owner(&self, registration: &Registration) -> Option<AgentOwner> {
+        self.store
+            .read(|store| store.owner_of(&registration.agent_id).cloned())
+    }
+
+    /// Account changes never transfer ownership of an existing agent.
     pub async fn credit_agents(&self) {
         self.agents_changed();
+    }
+
+    /// A Codex chat on a Cloud-linked workspace must be able to sync as its
+    /// owner. Wait for that workspace's account binding before creating an
+    /// agent: sign-in can make the workspace available before its owner is
+    /// attached. A later sign-in cannot prove who created an ownerless agent.
+    /// A build that can never attach an owner (the standalone daemon with a
+    /// saved workspace key) registers with the key alone instead of waiting.
+    fn codex_registration_owner(
+        &self,
+        workspace: &workspace::Workspace,
+    ) -> Result<Option<AgentOwner>, RpcError> {
+        let owner = self.agent_owner();
+        if !workspace.source.is_cloud() || !self.plugins.cloud.can_attach_owner() {
+            return Ok(owner);
+        }
+        let cloud = self.store.read(|store| store.cloud.clone());
+        let Some(cloud) = cloud else {
+            return Err(codex_owner_pending());
+        };
+        let gate_url = cloud
+            .gate_url
+            .as_deref()
+            .and_then(workspace::validated_base_url);
+        if cloud.workspace_id != workspace.workspace_id
+            || gate_url != workspace.gate_url
+            || (!workspace.is_gate_only() && cloud.key != workspace.key)
+        {
+            return Err(codex_owner_pending());
+        }
+        let Some(workspace_id) = cloud.account_workspace_id.as_deref() else {
+            // A legacy workspace key need not have an attached Cloud account.
+            return Ok(owner);
+        };
+        let owner = owner.filter(|owner| {
+            !owner.user_id.is_empty() && owner.workspace_id.as_deref() == Some(workspace_id)
+        });
+        Ok(Some(owner.ok_or_else(codex_owner_pending)?))
     }
 
     fn metadata(
@@ -1017,15 +1068,25 @@ impl Core {
         route_binding: Option<String>,
         relink: Option<(&Registration, &AgentOwner)>,
     ) -> Result<Registration, RpcError> {
-        let owner = relink
-            .map(|(_, owner)| owner.clone())
-            .or_else(|| self.agent_owner());
+        let owner = if let Some((_, owner)) = relink {
+            Some(owner.clone())
+        } else if session.target.kind == SessionKind::Codex {
+            self.codex_registration_owner(workspace)?
+        } else {
+            self.agent_owner()
+        };
         let repository = self.repository_label(session.directory.as_deref());
         let (agent, gate) = match workspace.gate_url.as_deref() {
             // A gate-only install enrols at relaygate with the device token;
             // there is no workspace key to register with.
             Some(gate_url) => {
-                let (issued, enrolment) = self.enrol_at_gate(gate_url, name).await?;
+                let (issued, enrolment) = self
+                    .enrol_at_gate(
+                        gate_url,
+                        name,
+                        owner.as_ref().map(|owner| owner.user_id.as_str()),
+                    )
+                    .await?;
                 let agent = crate::relay::sdk_gaps::RegisteredAgent {
                     // relaygate's answer names no agent: it is the name asked for.
                     name: name.to_string(),
@@ -1142,7 +1203,7 @@ impl Core {
                     format!("@{} is already used by another session here. Turn that one off first, or choose another name.", agent.name),
                 ));
             }
-            if let Some(owner) = owner.as_ref().filter(|owner| owner.workspace_id.is_some()) {
+            if let Some(owner) = &owner {
                 store.agent_owners.insert(registration.agent_id.clone(), owner.clone());
             }
             if let Some(repository) = &repository {
@@ -3661,5 +3722,141 @@ mod tests {
                     .any(|cleanup| cleanup.name == gone.name));
             }
         }
+    }
+
+    /// Signed in as `owner` of the Cloud workspace `cloud-workspace`.
+    struct BoundOwner;
+    impl crate::relay::cloud_session::CloudAccess for BoundOwner {
+        fn account(&self) -> Option<crate::relay::cloud_session::CloudAccount> {
+            Some(crate::relay::cloud_session::CloudAccount {
+                site_url: "https://agentrelay.example".into(),
+                workspace_id: "cloud-workspace".into(),
+                user_id: Some("owner".into()),
+            })
+        }
+        fn agent_owner(&self) -> Option<AgentOwner> {
+            Some(AgentOwner {
+                user_id: "owner".into(),
+                workspace_id: Some("cloud-workspace".into()),
+            })
+        }
+        fn request(
+            &self,
+            _: &'static str,
+            _: String,
+            _: Option<Value>,
+        ) -> futures_util::future::BoxFuture<
+            '_,
+            Result<Value, crate::relay::cloud_session::CloudError>,
+        > {
+            Box::pin(async { Ok(Value::Null) })
+        }
+    }
+
+    /// The signed-in owner counts for a Codex registration only through the
+    /// saved Cloud binding of the very workspace it goes to: the same
+    /// Relaycast workspace, gate and (for a workspace-key install) key.
+    #[test]
+    fn a_codex_owner_counts_only_for_the_workspace_its_binding_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = crate::relay::daemon::Config {
+            paths: crate::relay::paths::CorePaths::for_socket(temp.path().join("core.sock"))
+                .unwrap(),
+            home: temp.path().into(),
+            app_data_dir: temp.path().join("app-data"),
+            env: std::collections::BTreeMap::new(),
+            version: "0.0.0-test".into(),
+            host_name: "Test Desk.local".into(),
+            rediscover_every: Duration::from_secs(3600),
+            push_timing: crate::relay::push::PushTiming::default(),
+            delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
+        };
+        let plugins = crate::relay::daemon::Plugins {
+            cloud: Arc::new(BoundOwner),
+            ..crate::relay::daemon::Plugins::default()
+        };
+        let (core, _signals) = Core::with_plugins(config, plugins);
+        let workspace = crate::relay::workspace::Workspace {
+            key: Secret::new("rk_live_here"),
+            base_url: "https://cast.test".into(),
+            workspace_id: Some("rw_here".into()),
+            source: crate::relay::workspace::WorkspaceSource::Cloud,
+            control_url: None,
+            gate_url: None,
+        };
+        let binding = crate::relay::store::CloudWorkspace {
+            key: Secret::new("rk_live_here"),
+            base_url: "https://cast.test".into(),
+            workspace_id: Some("rw_here".into()),
+            account_workspace_id: Some("cloud-workspace".into()),
+            ..Default::default()
+        };
+        let owner = |saved: crate::relay::store::CloudWorkspace,
+                     workspace: &crate::relay::workspace::Workspace| {
+            core.store
+                .update(|store| store.cloud = Some(saved))
+                .unwrap();
+            core.codex_registration_owner(workspace)
+                .map_err(|error| error.data.kind)
+        };
+        let bound = Some(AgentOwner {
+            user_id: "owner".into(),
+            workspace_id: Some("cloud-workspace".into()),
+        });
+
+        assert_eq!(owner(binding.clone(), &workspace), Ok(bound.clone()));
+        let another_workspace = crate::relay::store::CloudWorkspace {
+            workspace_id: Some("rw_elsewhere".into()),
+            ..binding.clone()
+        };
+        assert_eq!(
+            owner(another_workspace, &workspace),
+            Err(ErrorKind::NotSignedIn)
+        );
+        let another_key = crate::relay::store::CloudWorkspace {
+            key: Secret::new("rk_live_elsewhere"),
+            ..binding.clone()
+        };
+        assert_eq!(
+            owner(another_key.clone(), &workspace),
+            Err(ErrorKind::NotSignedIn)
+        );
+        let with_gate = crate::relay::store::CloudWorkspace {
+            gate_url: Some("https://gate.test".into()),
+            ..binding.clone()
+        };
+        assert_eq!(
+            owner(with_gate.clone(), &workspace),
+            Err(ErrorKind::NotSignedIn)
+        );
+
+        // A gate-only install enrols with its device token, so a leftover
+        // key in its binding does not matter; the gate itself must match.
+        let gate_only = crate::relay::workspace::Workspace {
+            gate_url: crate::relay::workspace::validated_base_url("https://gate.test"),
+            ..workspace.clone()
+        };
+        assert_eq!(
+            owner(
+                crate::relay::store::CloudWorkspace {
+                    key: Secret::new("rk_live_elsewhere"),
+                    ..with_gate.clone()
+                },
+                &gate_only
+            ),
+            Ok(bound)
+        );
+        assert_eq!(
+            owner(binding.clone(), &gate_only),
+            Err(ErrorKind::NotSignedIn)
+        );
+
+        // No saved binding at all: sign-in has not finished.
+        core.store.update(|store| store.cloud = None).unwrap();
+        assert_eq!(
+            core.codex_registration_owner(&workspace)
+                .map_err(|error| error.data.kind),
+            Err(ErrorKind::NotSignedIn)
+        );
     }
 }
