@@ -24,7 +24,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- fix(relay-node): wait through Antigravity's normal command background window before refusing a contested chat (2026-12-24)
 - fix(relay-node): give native test receipts time to arrive (#2490, wilson-swe, 2026-12-24)
 - fix(relay-node): limit Windows handle scans before Codex delivery (#2542, AgentRelayBot, 2026-12-24)
 - fix(relay-node): keep words typed beside owner-inbox choices (#2540, miyaontherelay, 2026-12-23)
