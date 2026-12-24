@@ -260,6 +260,68 @@ describe('parseWorkflowPaths', () => {
     ]);
   });
 
+  it('keeps escaped YAML quotes in a path and PR body before a trailing comment', () => {
+    const paths = parseWorkflowPaths(
+      String.raw`paths:
+  - name: docs
+    path: '../team''s repo' # local checkout
+    pushPrBody: "Fix \"example #42\" today" # note`,
+      'yaml'
+    );
+
+    expect(paths).toEqual([{ name: 'docs', path: "../team's repo", pushPrBody: 'Fix "example #42" today' }]);
+  });
+
+  it('keeps escaped TypeScript quotes and backslashes in path declarations', () => {
+    const paths = parseWorkflowPaths(
+      String.raw`workflow('docs').paths([
+        { name: 'docs', path: '..\\team\'s repo', pushPrBody: "Fix \"example\" today" }
+      ])`,
+      'ts'
+    );
+
+    expect(paths).toEqual([{ name: 'docs', path: "..\\team's repo", pushPrBody: 'Fix "example" today' }]);
+  });
+
+  it('decodes either escaped quote inside a TypeScript string', () => {
+    const paths = parseWorkflowPaths(
+      String.raw`const cfg = { paths: [{ name: 'docs', path: "team\'s", pushPrBody: 'Fix \"docs\"' }] };`,
+      'ts'
+    );
+
+    expect(paths).toEqual([{ name: 'docs', path: "team's", pushPrBody: 'Fix "docs"' }]);
+  });
+
+  it('ignores path properties quoted in earlier TypeScript fields', () => {
+    const paths = parseWorkflowPaths(
+      String.raw`const cfg = { paths: [{
+        name: 'docs',
+        pushPrBody: "Show \"}]\" // path: 'other'",
+        path: /* local */ "real\\"
+      }] };`,
+      'ts'
+    );
+
+    expect(paths).toEqual([{ name: 'docs', path: 'real\\', pushPrBody: `Show "}]" // path: 'other'` }]);
+  });
+
+  it('does not sync path declarations inside TypeScript strings or templates', () => {
+    const paths = parseWorkflowPaths(
+      [
+        'const metadata = { paths: "[]" };',
+        "const items = [{ name: 'unrelated', path: '../unrelated' }];",
+        "const example = `workflow().paths([{ name: 'extra', path: '../extra' }])`;",
+        "workflow().paths([{ name: 'docs', path: '.',",
+        "  pushPrBody: \"Example paths: [{ name: 'demo', path: '../demo' }]\" }]);",
+      ].join('\n'),
+      'ts'
+    );
+
+    expect(paths).toEqual([
+      { name: 'docs', path: '.', pushPrBody: "Example paths: [{ name: 'demo', path: '../demo' }]" },
+    ]);
+  });
+
   it('extracts paths from TS workflow source', () => {
     const paths = parseWorkflowPaths(
       `

@@ -10,6 +10,18 @@ impl Outbound {
         uid: u32,
         fields: &Map<String, Value>,
     ) -> Result<Value, OutboundError> {
+        self.copilot_hook_within(pid, uid, fields, QUESTION_BUDGET)
+            .await
+    }
+
+    /// `copilot_hook`, where an `ask_user` may take `budget` in all.
+    async fn copilot_hook_within(
+        &self,
+        pid: i32,
+        uid: u32,
+        fields: &Map<String, Value>,
+        budget: std::time::Duration,
+    ) -> Result<Value, OutboundError> {
         if uid != self.uid {
             return Err(OutboundError::not_this_user());
         }
@@ -100,10 +112,35 @@ impl Outbound {
                 if fields.get("toolName").and_then(Value::as_str)
                     == Some(crate::relay::copilot::QUESTION_TOOL) =>
             {
+                if let Some(result) = fields
+                    .get("toolArgs")
+                    .and_then(|arguments| arguments["question"].as_str())
+                    .and_then(super::super::owner_question::copilot_input)
+                {
+                    // An explicit owner-inbox call never opens Copilot's
+                    // question dialog, including when the inbox is unavailable.
+                    let reason = if !question_time_left(arrived.elapsed(), budget) {
+                        "Agent Relay had no time to reach the owner inbox. Retry with the same key."
+                            .into()
+                    } else {
+                        match result {
+                            Ok(arguments) => match tokio::time::timeout(
+                                crate::relay::question::ROUTE_LIMIT,
+                                self.copilot_owner_question(&target, arguments),
+                            ).await {
+                                Ok(Ok(question)) => format!("Agent Relay owner inbox: {question}"),
+                                Ok(Err(error)) => error.message,
+                                Err(_) => "Agent Relay could not confirm the owner inbox response. Retry with the same key.".into(),
+                            },
+                            Err(error) => error.message,
+                        }
+                    };
+                    return Ok(copilot_question_answer(Some(&reason)));
+                }
                 // The native proof above took part of the time Copilot
                 // waits for this hook: a question that might not be sent
                 // before Copilot gives up is not sent at all.
-                if !question_time_left(arrived.elapsed()) {
+                if !question_time_left(arrived.elapsed(), budget) {
                     return Ok(json!({}));
                 }
                 return Ok(self.copilot_question(&target, fields).await);
@@ -206,14 +243,42 @@ impl Outbound {
             return answer;
         };
         let access = self.core.relay_mcp_access(target);
+        let copilot_owner_rule = concat!(
+            "Raise blockers immediately through your owner's Agent Relay inbox. ",
+            "Use Copilot's ask_user tool with its question field set to ",
+            "`ask_owner_question {\"question\":\"your blocker\",\"severity\":\"blocking\",\"idempotency_key\":\"your-unique-key\",\"yes_no\":true}`. ",
+            "Set severity \"blocking\" when dependent work has stopped, \"urgent\" when the answer is time-sensitive, or \"normal\". ",
+            "Keep \"yes_no\":true for a yes/no question; for other fixed answers send \"choices\" (2–10 of {\"id\",\"label\",\"description\"?}) in its place, with \"multi_select\" or \"allow_other\" when they apply; leave both out only for an open question. ",
+            "A question waits 60 minutes unless you add \"expires_in_minutes\" (up to 1440). ",
+            "Never ask your owner a question in your chat output. Reuse your key on retry, and use a new key to ask again once it reads expired. Read the result in the tool response. ",
+            "Keep the returned ID and check it with ask_user using `get_owner_question {\"request_id\":\"your request ID\"}`; its choice_ids name the chosen answers. ",
+            "If the inbox is unavailable, report the error to whoever assigned the work."
+        );
         let owner_rule = match access {
-            McpAccess::Declared => hosted_mcp::OWNER_RULE,
-            McpAccess::Unknown => hosted_mcp::OWNER_RULE_IF_AVAILABLE,
-            McpAccess::SocketOnly => "",
+            McpAccess::Declared => format!(
+                "{} If the hosted owner tools are absent, use the verified Copilot hook. {copilot_owner_rule}",
+                hosted_mcp::OWNER_RULE
+            ),
+            McpAccess::SocketOnly => copilot_owner_rule.into(),
+            McpAccess::Unknown => format!(
+                "{} If hosted owner tools are absent, use the verified Copilot hook. {copilot_owner_rule}",
+                hosted_mcp::OWNER_RULE_IF_AVAILABLE
+            ),
         };
         let key = format!("{binding}:{address}:{link}:{name}:{access:?}");
+        let messaging = if access == McpAccess::SocketOnly {
+            "Use Copilot's Agent Relay owner inbox instructions below.".to_owned()
+        } else {
+            format!(
+                "Use the agent-relay MCP tools for messaging. First call join_relay with \
+                 desktop_address=\"{link}\" and no hosted participant name. Then use \
+                 send_relay_message and the other Relay tools as this chat."
+            )
+        };
         let context = format!(
-            "This Copilot chat is on Agent Relay as @{name}, desktop address {address}. Use the agent-relay MCP tools for messaging. First call join_relay with desktop_address=\"{link}\" and no hosted participant name. Then use send_relay_message and the other Relay tools as this chat. The runtime serves multiple chats: do not borrow another chat's address or use a separate terminal's identity. {} {}",
+            "This Copilot chat is on Agent Relay as @{name}, desktop address {address}. \
+             {messaging} The runtime serves multiple chats: do not borrow another chat's address \
+             or use a separate terminal's identity. {} {}",
             owner_rule,
             hosted_mcp::NORM
         );
@@ -293,8 +358,8 @@ const QUESTION_MARGIN: std::time::Duration = std::time::Duration::from_secs(3);
 /// the budget after `elapsed` was spent proving the caller. Otherwise the
 /// question is not sent, so Copilot never shows a dialog for a question the
 /// core also sends.
-fn question_time_left(elapsed: std::time::Duration) -> bool {
-    elapsed + crate::relay::question::ROUTE_LIMIT + QUESTION_MARGIN <= QUESTION_BUDGET
+fn question_time_left(elapsed: std::time::Duration, budget: std::time::Duration) -> bool {
+    elapsed + crate::relay::question::ROUTE_LIMIT + QUESTION_MARGIN <= budget
 }
 
 /// Copilot's `preToolUse` answer for `ask_user`: denied with `reason` once
@@ -316,10 +381,16 @@ mod question_tests {
     #[test]
     fn a_slow_proof_leaves_the_question_to_copilot() {
         use std::time::Duration;
-        assert!(question_time_left(Duration::ZERO));
-        assert!(question_time_left(Duration::from_secs(32)));
-        assert!(!question_time_left(Duration::from_secs(33)));
-        assert!(!question_time_left(Duration::from_secs(50)));
+        assert!(question_time_left(Duration::ZERO, QUESTION_BUDGET));
+        assert!(question_time_left(Duration::from_secs(32), QUESTION_BUDGET));
+        assert!(!question_time_left(
+            Duration::from_secs(33),
+            QUESTION_BUDGET
+        ));
+        assert!(!question_time_left(
+            Duration::from_secs(50),
+            QUESTION_BUDGET
+        ));
         assert!(
             QUESTION_BUDGET < Duration::from_secs(58),
             "inside the client's wait"
@@ -333,5 +404,140 @@ mod question_tests {
             copilot_question_answer(Some("Sent to @triage.")),
             json!({"permissionDecision": "deny", "permissionDecisionReason": "Sent to @triage."})
         );
+    }
+
+    /// The route itself: a native proof that takes too long leaves the
+    /// question to Copilot, with nothing sent; a quick one sends it and
+    /// denies the tool.
+    mod route {
+        use super::super::*;
+        use crate::relay::{
+            daemon::{Config, Core, Plugins},
+            delivery::DeliveryTiming,
+            outbound::Outbound,
+            paths::CorePaths,
+            push::PushTiming,
+            sessions::{DiscoveredSession, SessionDirectory},
+            setup::DirectDelivery,
+            workspace::{Secret, Workspace},
+        };
+        use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+        const SID: &str = "019a0000-0000-7000-8000-00000000c013";
+
+        /// A directory whose Copilot proof passes after `proof`.
+        struct Proved {
+            proof: Duration,
+        }
+        impl SessionDirectory for Proved {
+            fn sessions(&self) -> Vec<DiscoveredSession> {
+                Vec::new()
+            }
+            fn copilot_hook(&self, _: i32, _: &Value) -> Option<Value> {
+                std::thread::sleep(self.proof);
+                Some(json!({}))
+            }
+        }
+        struct Direct;
+        impl DirectDelivery for Direct {
+            fn delivers_directly(&self) -> bool {
+                true
+            }
+            fn managed_value(&self) -> Option<String> {
+                None
+            }
+            fn user_choice(&self) -> Option<String> {
+                None
+            }
+            fn set_direct_delivery(&self, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        fn outbound(temp: &std::path::Path, proof: Duration, base: &str) -> Outbound {
+            let config = Config {
+                paths: CorePaths::for_socket(temp.join("core.sock")).unwrap(),
+                home: temp.into(),
+                app_data_dir: temp.join("data"),
+                env: BTreeMap::new(),
+                version: "test".into(),
+                host_name: "Test Desk".into(),
+                rediscover_every: Duration::from_secs(3600),
+                push_timing: PushTiming::default(),
+                delivery_timing: DeliveryTiming::default(),
+            };
+            let plugins = Plugins {
+                sessions: Arc::new(Proved { proof }),
+                ..Plugins::default()
+            };
+            let (core, _) = Core::with_plugins(config, plugins);
+            *core.workspace.lock().unwrap() = Some(Workspace {
+                key: Secret::new("rk_live_test"),
+                base_url: base.into(),
+                workspace_id: Some("workspace".into()),
+                source: crate::relay::workspace::WorkspaceSource::Cloud,
+                control_url: None,
+                gate_url: None,
+            });
+            let asker = crate::relay::question::tests::registration(
+                "asker-copilot-route",
+                Target::new(SessionKind::Copilot, SID),
+                base,
+            );
+            core.store
+                .remember(|store| {
+                    store
+                        .tokens
+                        .insert(asker.name.clone(), Secret::new("at_live_asker"));
+                    store.registrations.push(asker);
+                    store.extras.question_escalation_inbox = Some("triage".into());
+                })
+                .unwrap();
+            Outbound::new(core, Arc::new(Direct))
+        }
+
+        fn asked() -> Map<String, Value> {
+            let fixture: Value = serde_json::from_str(include_str!(
+                "../../fixtures/questions/copilot-1.0.94-pre-tool-use-ask-user.json"
+            ))
+            .unwrap();
+            let mut fields = fixture["input"].as_object().unwrap().clone();
+            fields.insert("sessionId".into(), json!(SID));
+            fields.insert("relayEvent".into(), json!("before"));
+            fields
+        }
+
+        fn dms(hits: &std::sync::Mutex<Vec<String>>) -> usize {
+            hits.lock()
+                .unwrap()
+                .iter()
+                .filter(|hit| hit.starts_with("POST /v1/dm"))
+                .count()
+        }
+
+        #[tokio::test]
+        async fn a_slow_proof_through_the_route_sends_nothing() {
+            let (base, hits) = crate::relay::question::tests::relaycast(false);
+            // Budget: room for the send and the margin, and 200 ms more.
+            let budget =
+                crate::relay::question::ROUTE_LIMIT + QUESTION_MARGIN + Duration::from_millis(200);
+            let temp = tempfile::tempdir().unwrap();
+            let slow = outbound(temp.path(), Duration::from_millis(400), &base);
+            let answer = slow
+                .copilot_hook_within(42, slow.uid, &asked(), budget)
+                .await
+                .unwrap();
+            assert_eq!(answer, json!({}), "Copilot asks as usual");
+            assert_eq!(dms(&hits), 0, "and nothing was sent");
+
+            let temp = tempfile::tempdir().unwrap();
+            let quick = outbound(temp.path(), Duration::ZERO, &base);
+            let answer = quick
+                .copilot_hook_within(42, quick.uid, &asked(), budget)
+                .await
+                .unwrap();
+            assert_eq!(answer["permissionDecision"], "deny", "{answer}");
+            assert_eq!(dms(&hits), 1);
+        }
     }
 }

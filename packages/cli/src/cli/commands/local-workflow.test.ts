@@ -97,6 +97,18 @@ describe('registerLocalWorkflowCommands', () => {
     expect(program.commands.map((command) => command.name())).toEqual(['run', 'logs', 'sync']);
   });
 
+  it.each([
+    ['--offset', '0x100'],
+    ['--poll-interval', '1.5'],
+    ['--poll-interval', '0'],
+  ])('rejects invalid log arguments %s %s', async (flag, value) => {
+    const { program } = createHarness();
+
+    await expect(
+      program.parseAsync(['logs', 'local_test123', flag, value], { from: 'user' })
+    ).rejects.toMatchObject({ code: 'commander.invalidArgument' });
+  });
+
   it('prints follow-up hints for the nested `node workflow` group', async () => {
     const { tmpRoot, logs } = createHarness();
     // Register onto a nested `node workflow` subgroup on a fresh root so the
@@ -140,7 +152,9 @@ describe('registerLocalWorkflowCommands', () => {
     expect(logs).toContain('Run created: local_test123');
     await waitForRunStatus(tmpRoot, 'local_test123', 'completed');
 
-    await program.parseAsync(['logs', 'local_test123', '--follow', '--poll-interval', '1'], { from: 'user' });
+    await program.parseAsync(['logs', 'local_test123', '--offset', '0', '--follow', '--poll-interval', '1'], {
+      from: 'user',
+    });
     expect(getStdout()).toContain('workflow started local_test123');
     expect(getStdout()).toContain('workflow finished');
 

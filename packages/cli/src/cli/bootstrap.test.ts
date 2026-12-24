@@ -55,10 +55,12 @@ const expectedLeafCommands = [
   'cloud worker logs',
   // owner-named delegates
   'delegates list',
+  'connect',
   'delegates add',
   'delegates revoke',
   'delegates revoke-all',
   'delegates claim',
+  'auth lease',
   'cloud integration catalog',
   'cloud integration connections',
   'cloud integration connect',
@@ -130,6 +132,7 @@ const expectedLeafCommands = [
   'capabilities list',
   'capabilities delete',
   // skills
+  'share',
   'skills add',
 ];
 

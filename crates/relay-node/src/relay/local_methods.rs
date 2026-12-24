@@ -344,6 +344,10 @@ async fn cached_sessions_list(core: &Arc<Core>) -> LocalSessions {
         };
     for registration in &store.registrations {
         if hidden.contains(&registration.target)
+            || core
+                .plugins
+                .sessions
+                .presentation_hides(&registration.target)
             || registration.archived_at.is_some()
             || found.iter().any(|s| s.target == registration.target)
         {

@@ -1,0 +1,10 @@
+{
+  "number": 2517,
+  "title": "feat(relay-node): take over Copilot form questions, Antigravity ask_question and Devin questions without direct delivery",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-22T00:02:47Z",
+  "mergeCommit": "08f10b22e9e49d82058540e33ad14ab36a33956e",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

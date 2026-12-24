@@ -182,6 +182,8 @@ pub struct HarnessContext {
     /// none; the core's own context does): a spawned `agy` then writes each
     /// message to its input without claiming it from the hooks first.
     pub antigravity: Option<crate::relay::antigravity::AntigravityConfig>,
+    /// The core's session socket for OpenCode's managed owner-inbox tools.
+    pub opencode_owner_socket: Option<PathBuf>,
 }
 
 impl HarnessContext {
@@ -202,6 +204,7 @@ impl HarnessContext {
             environment: None,
             systemd_run: crate::relay::spawn::launch::systemd_run(&lookup, &|path| path.exists()),
             antigravity: None,
+            opencode_owner_socket: None,
         }
     }
 
@@ -269,6 +272,11 @@ pub(crate) fn await_ended<F: SpawnFacet + ?Sized>(
 /// Starting agents headless and watching them: the per-harness half of the
 /// spawn module's `Spawner` and `Observe`. Every method may block.
 pub trait SpawnFacet: Send + Sync {
+    /// Some older installs can select a model but have no effort control.
+    fn supports_effort(&self) -> bool {
+        true
+    }
+
     /// Whether `target`, a session a spawn saved, is one this harness
     /// started: alive, stop and observe are asked of the facet that owns it.
     fn owns(&self, target: &Target) -> bool;
@@ -279,6 +287,20 @@ pub trait SpawnFacet: Send + Sync {
     /// agent as a copy of it (`Launch::fork`). Blocking.
     fn fork_directory(&self, _target: &Target) -> Option<PathBuf> {
         None
+    }
+    /// Every login folder this harness watches, shared or not, for a spawn
+    /// to run under (`Launch::account`); `None` when it has no logins to
+    /// choose between, so a spawn naming one is refused.
+    fn accounts(&self) -> Option<Vec<crate::relay::spawn::account::SpawnAccount>> {
+        None
+    }
+    /// Whether it can start an agent under `account`, a folder
+    /// [`Self::accounts`] lists as shared, even though its default login
+    /// cannot host one (`HarnessAdapter::detect` is not `Installed::Yes`).
+    /// Blocking: it reads the folder. `false` whenever that cannot be
+    /// confirmed, so a spawn is never admitted on a guess.
+    fn spawnable_in(&self, _account: &std::path::Path) -> bool {
+        false
     }
     /// The session and process of a spawn a restart interrupted, from what
     /// its intent recorded.
@@ -519,11 +541,11 @@ mod tests {
             serde_json::to_value(published()).unwrap(),
             serde_json::json!([
                 {"id": "codex", "label": "Codex", "billing": true,
-                 "full_access": {"detail": "Full access lets spawned Codex run outside the sandbox and use tools without approval prompts. Off uses the workspace sandbox and allows remote approvals.", "default_on": true}},
+                 "full_access": {"detail": "Full access lets spawned Codex run outside the sandbox and use shell commands and MCP tools without approval prompts. Off uses the workspace sandbox, and its approval prompts go to the agent that spawned it, or to you if that agent cannot answer them.", "default_on": true}},
                 {"id": "claude", "label": "Claude", "billing": true,
-                 "full_access": {"detail": "Spawned Claude runs with --dangerously-skip-permissions. Off lets it edit files; anything else that would ask can be answered remotely.", "default_on": true}},
+                 "full_access": {"detail": "Spawned Claude runs with --dangerously-skip-permissions. Off lets it edit files; anything else that would ask goes to the agent that spawned it, or to you if that agent cannot answer it.", "default_on": true}},
                 {"id": "opencode", "label": "OpenCode", "billing": true,
-                 "full_access": {"detail": "Spawned OpenCode runs with every permission set to allow. Off lets it read and edit files in its folder and refuses everything else, shell commands included.", "default_on": true}},
+                 "full_access": {"detail": "Spawned OpenCode runs with every permission set to allow. Off allows file work in its folder and questions in the owner's Agent Relay inbox.", "default_on": true}},
                 {"id": "grok", "label": "Grok", "billing": true,
                  "full_access": {"detail": "Spawned Grok runs with --always-approve and without its sandbox. Off runs it in Grok's workspace sandbox, which keeps it to its workspace folder.", "default_on": true}},
                 {"id": "muse", "label": "Muse Code", "billing": true,

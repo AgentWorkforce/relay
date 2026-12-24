@@ -1,0 +1,10 @@
+{
+  "number": 2434,
+  "title": "fix(session): order mixed-precision replay timestamps chronologically",
+  "author": "DivyamTalwar",
+  "mergedAt": "2026-12-18T10:08:38Z",
+  "mergeCommit": "6e35b4319ff3310937f4ca30db13ddabaaa98e56",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

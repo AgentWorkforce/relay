@@ -1,0 +1,10 @@
+{
+  "number": 2423,
+  "title": "feat(cli): Cloudflare Access service-token headers for the Node.js CLI",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-12T17:12:47Z",
+  "mergeCommit": "c62ad41536525a809b5b47bc9b8786d9f21b6e98",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

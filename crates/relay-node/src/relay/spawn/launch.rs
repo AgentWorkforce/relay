@@ -35,6 +35,7 @@ pub const SPAWN_LOGS: &str = "spawned-agents";
 /// One agent to start.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Launch {
+    pub model_options: super::wire::ModelOptions,
     pub harness: HarnessId,
     pub name: String,
     /// The first message, as the agent reads it.
@@ -50,6 +51,9 @@ pub struct Launch {
     /// The harness's own id of the session this agent starts as a copy of:
     /// its whole conversation so far, then `text` as the next turn.
     pub fork: Option<String>,
+    /// The login it runs under: a config folder the person shares
+    /// (`account::resolve` checked it). `None` is the harness's default.
+    pub account: Option<PathBuf>,
 }
 
 /// Told the agent's session and process as soon as the launch started them,
@@ -129,6 +133,10 @@ impl LaunchError {
 /// Starts and watches spawned agents; the seam that keeps tests from
 /// running Codex or Claude.
 pub trait Spawner: Send + Sync {
+    fn supports_effort(&self, _harness: HarnessId) -> bool {
+        true
+    }
+
     /// The harnesses installed on this computer.
     fn available(&self) -> Vec<HarnessId>;
     /// Why `harness`, missing from `available`, cannot be spawned here when
@@ -138,6 +146,28 @@ pub trait Spawner: Send + Sync {
     }
     /// Starts one agent. Blocking, for up to about a minute (Muse waits 60 s).
     fn launch(&self, launch: &Launch, started: Started) -> Result<Launched, LaunchError>;
+    /// Every login folder `harness` watches here, shared or not
+    /// (`account::SpawnAccount`); `None` when it has no logins to choose.
+    fn accounts(&self, _harness: HarnessId) -> Option<Vec<super::account::SpawnAccount>> {
+        None
+    }
+    /// Whether `harness` is in [`Self::available`], asking only that one.
+    fn is_available(&self, harness: HarnessId) -> bool {
+        self.available().contains(&harness)
+    }
+    /// Whether `harness` can start an agent under `account`, a shared
+    /// login folder it watches, though it is not in [`Self::available`]
+    /// with its default login. Blocking: it reads the folder.
+    fn available_in(&self, _harness: HarnessId, _account: &Path) -> bool {
+        false
+    }
+    /// What this computer's spawn node offers: [`Self::available`], then
+    /// each harness that is not but can still host an agent under one of
+    /// its shared logins ([`Self::available_in`]). Only those logins are
+    /// listed for it (`account::offered`). Blocking.
+    fn offered(&self) -> Vec<HarnessId> {
+        self.available()
+    }
     /// The folder of `target`'s session when `harness` can start an agent
     /// as a copy of it (`Launch::fork`); `None` when it cannot. Blocking.
     fn fork_directory(&self, _harness: HarnessId, _target: &Target) -> Option<PathBuf> {
@@ -317,6 +347,13 @@ use directory::directory_error;
 pub(super) use directory::{check_directory, DirectoryError};
 
 impl Spawner for RegistrySpawner {
+    fn supports_effort(&self, harness: HarnessId) -> bool {
+        self.0
+            .get(harness)
+            .and_then(|adapter| adapter.spawn())
+            .is_some_and(|facet| facet.supports_effort())
+    }
+
     fn available(&self) -> Vec<HarnessId> {
         self.0
             .adapters()
@@ -369,6 +406,40 @@ impl Spawner for RegistrySpawner {
 
     fn fork_directory(&self, harness: HarnessId, target: &Target) -> Option<PathBuf> {
         self.0.get(harness)?.spawn()?.fork_directory(target)
+    }
+
+    fn accounts(&self, harness: HarnessId) -> Option<Vec<super::account::SpawnAccount>> {
+        self.0.get(harness)?.spawn()?.accounts()
+    }
+
+    fn is_available(&self, harness: HarnessId) -> bool {
+        self.0
+            .get(harness)
+            .is_some_and(|adapter| adapter.spawn().is_some() && adapter.detect() == Installed::Yes)
+    }
+
+    fn available_in(&self, harness: HarnessId, account: &Path) -> bool {
+        self.0
+            .get(harness)
+            .and_then(|adapter| adapter.spawn())
+            .is_some_and(|facet| facet.spawnable_in(account))
+    }
+
+    fn offered(&self) -> Vec<HarnessId> {
+        let available = self.available();
+        self.0
+            .adapters()
+            .filter(|adapter| adapter.spawn().is_some())
+            .map(|adapter| adapter.descriptor().id)
+            .filter(|harness| {
+                available.contains(harness)
+                    || self.accounts(*harness).is_some_and(|accounts| {
+                        accounts.iter().any(|account| {
+                            account.shared && self.available_in(*harness, &account.path)
+                        })
+                    })
+            })
+            .collect()
     }
 
     fn find(&self, intent: &super::intents::Intent) -> Option<(Target, Option<SpawnedProcess>)> {
@@ -1284,6 +1355,7 @@ mod tests {
 
         fn launch(harness: crate::relay::harness::HarnessId, directory: &Path) -> Launch {
             Launch {
+                model_options: Default::default(),
                 harness,
                 name: "w1".into(),
                 text: "hi".into(),
@@ -1292,6 +1364,7 @@ mod tests {
                 message_id: "m1".into(),
                 session_id: "s1".into(),
                 fork: None,
+                account: None,
             }
         }
 

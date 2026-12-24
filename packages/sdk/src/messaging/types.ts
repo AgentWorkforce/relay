@@ -270,7 +270,9 @@ export type RelayDelegationActionClass =
    * `<agent id>:<setting>=<value>`, exact. Single use; the recipient redeems
    * it, then makes the change itself.
    */
-  | 'config_change';
+  | 'config_change'
+  /** Push one commit to a feature branch (`owner/repo:<branch>@<sha40>`) or open a pull request (`owner/repo:pr-open:<head>[-><base>]`). */
+  | 'push';
 
 /** A structured condition Agent Relay Cloud checks when an approval is redeemed. */
 export type RelayDelegationCondition =

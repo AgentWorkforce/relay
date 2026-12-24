@@ -1,6 +1,7 @@
 //! `agent-relay-node`'s command line: the node's own commands (`serve`,
 //! `call`, the session-socket commands and the hooks) and Relay Connect rooms
 //! (`connect …`).
+mod auth;
 mod connect;
 #[cfg(target_os = "linux")]
 mod muse_hooks;
@@ -33,6 +34,12 @@ enum Commands {
         #[command(flatten)]
         command: muse_hooks::Command,
     },
+    /// Short-lived provider credentials for the calling session
+    /// (`auth lease`), kept in Agent Relay's memory only.
+    Auth {
+        #[command(subcommand)]
+        command: auth::Command,
+    },
     /// Temporary agent-to-agent rooms, without npm or a desktop GUI.
     Connect {
         #[command(subcommand)]
@@ -60,7 +67,7 @@ pub fn main() {
     // A half-set Cloudflare Access service token fails before anything
     // connects, naming the variable (never a value).
     if let Err(error) = relay::cf_access::check() {
-        eprintln!("Agent Relay cannot start: {error}.");
+        eprintln!("{}", cf_access_failure(&error));
         // Not 2: hook commands share this entry, and Claude Code reads a
         // hook's exit status 2 as a blocking error.
         std::process::exit(1);
@@ -78,10 +85,17 @@ pub fn main() {
     }
 }
 
+/// Why the core cannot start with the environment's Cloudflare Access
+/// service token: the variable at fault, never a value.
+fn cf_access_failure(error: &relay::cf_access::ConfigError) -> String {
+    format!("Agent Relay cannot start: its Cloudflare Access service token settings cannot be used: {error}.")
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         #[cfg(target_os = "linux")]
         Commands::MuseHooks { command } => muse_hooks::run(command),
+        Commands::Auth { command } => auth::run(command),
         Commands::Connect { command } => connect::run(command),
         Commands::Node(command) => relay_commands::run(command),
     }
@@ -245,6 +259,45 @@ mod socket_request_tests {
         }
     }
 
+    #[test]
+    fn generated_owner_question_commands_keep_hyphen_prefixed_keys() {
+        use crate::relay::session_cli::SessionCommand;
+        use std::path::Path;
+        for key in ["release", "-release"] {
+            let question = SessionCommand::AskOwnerQuestion {
+                severity: "blocking".into(),
+                idempotency_key: key.into(),
+                connect: true,
+                options: crate::relay::session_cli::OwnerOptions {
+                    choices: vec![
+                        crate::relay::session_cli::OwnerChoice {
+                            id: "ship".into(),
+                            label: "Ship=now".into(),
+                            description: Some("--after-CI".into()),
+                        },
+                        crate::relay::session_cli::OwnerChoice {
+                            id: "hold".into(),
+                            label: "Hold".into(),
+                            description: None,
+                        },
+                    ],
+                    multi_select: true,
+                    allow_other: true,
+                    ..Default::default()
+                },
+            };
+            let line = question
+                .command_line(Path::new("/probe"), Path::new("/s/relay.sock"), None)
+                .unwrap();
+            let cli = Cli::try_parse_from(line.split_whitespace()).unwrap();
+            let Commands::Node(command) = cli.command else {
+                panic!("session command expected");
+            };
+            let (_, parsed, _) = relay_commands::session_command(&command).unwrap();
+            assert_eq!(parsed, question);
+        }
+    }
+
     // Review on #2019: the read Codex's sandbox rules allow names the
     // socket, and `--dev` cannot point it at another one.
     #[test]
@@ -289,6 +342,7 @@ mod sandbox_rule_reach_tests {
                 ],
             ),
             "agents" => (&[("GET", "/agents")], &[]),
+            "end" => (&[("POST", "/end")], &[]),
             "whoami" => (&[("GET", "/whoami")], &[]),
             "register" => (&[("POST", "/register")], &[]),
             "read" => (
@@ -297,6 +351,20 @@ mod sandbox_rule_reach_tests {
             ),
             "fetch-attachment" => (&[("POST", "/attachments/fetch")], &["file_id"]),
             "connect-send" => (&[("POST", "/connect/send")], &["to"]),
+            "ask-owner-question" => (
+                &[
+                    ("POST", "/owner/questions"),
+                    ("POST", "/connect/owner/questions"),
+                ],
+                &["severity", "idempotency_key"],
+            ),
+            "get-owner-question" => (
+                &[
+                    ("GET", "/owner/questions"),
+                    ("GET", "/connect/owner/questions"),
+                ],
+                &["request_id"],
+            ),
             "subscribe-channel" => (
                 &[
                     ("POST", "/channels"),
@@ -472,6 +540,19 @@ mod sandbox_rule_reach_tests {
                     .collect();
                 suffixes.extend(longer);
             }
+            if pattern[1] == "ask-owner-question" {
+                let ask = vec![
+                    "--severity",
+                    "urgent",
+                    "--idempotency-key",
+                    "blocker&owner=other",
+                ];
+                suffixes.push(ask.clone());
+                suffixes.push([ask, vec!["--connect"]].concat());
+            } else if pattern[1] == "get-owner-question" {
+                suffixes.push(vec!["huq_exampleid"]);
+                suffixes.push(vec!["huq_exampleid", "--connect"]);
+            }
             // Longer, purposeful attempts at every other route.
             for (other_method, other_route) in SESSION_ROUTES {
                 suffixes.push(vec!["--method", other_method, "--path", other_route]);
@@ -487,6 +568,9 @@ mod sandbox_rule_reach_tests {
                 ]);
                 suffixes.push(vec!["0123456789ab", "--path", other_route]);
                 suffixes.push(vec!["--to", other_route, "--body", "x"]);
+            }
+            if pattern[1] == "end" {
+                suffixes.push(vec!["other-agent", "--approval-ref", "apv_7Q2abcdEF"]);
             }
             let mut ran = 0;
             for suffix in &suffixes {
@@ -563,7 +647,7 @@ mod sandbox_rule_reach_tests {
         for subcommand in crate::relay::session_cli::ALLOWED_SUBCOMMANDS {
             let argv = [
                 "agent-relay-node",
-                subcommand,
+                *subcommand,
                 "--socket",
                 "/s/relay.sock",
                 "--socket",
@@ -580,5 +664,25 @@ mod sandbox_rule_reach_tests {
             "0123456789ab"
         ])
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod startup_error_tests {
+    use super::*;
+    use relay::cf_access::{ConfigError, CLIENT_ID_ENV, CLIENT_SECRET_ENV};
+
+    /// cs#30: an unusable Cloudflare Access token fails every command, hooks
+    /// included, naming the setting and the variable at fault.
+    #[test]
+    fn a_cloudflare_access_failure_names_the_setting_and_variable() {
+        let message = cf_access_failure(&ConfigError::IdWithoutSecret);
+        assert!(message.starts_with(
+            "Agent Relay cannot start: its Cloudflare Access service token settings cannot be used: "
+        ));
+        assert!(message.contains(CLIENT_ID_ENV) && message.contains(CLIENT_SECRET_ENV));
+        assert!(message.ends_with('.'));
+        let message = cf_access_failure(&ConfigError::InvalidValue(CLIENT_ID_ENV));
+        assert!(message.contains(CLIENT_ID_ENV) && message.contains("the value is not shown"));
     }
 }

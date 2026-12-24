@@ -48,6 +48,11 @@ pub enum SessionCommand {
     },
     /// `agents`: `GET /agents`.
     Agents,
+    /// `end`: `POST /end`, with an exact owner approval reference.
+    End {
+        name: String,
+        approval_ref: String,
+    },
     /// `whoami`: `GET /whoami`.
     Whoami,
     /// `webhook [--revoke]`: `POST` (or, with `revoke`, `DELETE`)
@@ -55,24 +60,56 @@ pub enum SessionCommand {
     /// webhook. Not in [`ALLOWED_SUBCOMMANDS`]: its secret lets anyone who
     /// holds it inject into the session, so a relayed message must not be
     /// able to have a sandboxed session mint one without a person approving.
-    Webhook { revoke: bool },
+    Webhook {
+        revoke: bool,
+    },
     /// `register`: `POST /register`, identifying only the calling process.
     Register {
         name: Option<String>,
         description: Option<String>,
         mcp: Option<String>,
     },
+    /// `relink`: repair the calling chat in its explicitly selected Cloud workspace.
+    /// This command is deliberately outside the unattended sandbox allowlist.
+    Relink {
+        workspace: String,
+    },
     /// `read <ref>`: `GET /messages?ref=<ref>`.
-    Read { message_ref: String },
-    SentDeliveries { message_id: String },
+    Read {
+        message_ref: String,
+    },
+    SentDeliveries {
+        message_id: String,
+    },
     /// `fetch-attachment <file-id>`: `POST /attachments/fetch`.
-    FetchAttachment { file_id: String },
+    FetchAttachment {
+        file_id: String,
+    },
     /// `connect-send [--to <name>]`: `POST /connect/send`.
-    ConnectSend { to: Option<String> },
+    ConnectSend {
+        to: Option<String>,
+    },
+    /// `ask-owner-question`: `POST /owner/questions`, as the calling
+    /// session, with the question (`--body` or standard input) and its
+    /// structured options in one JSON object.
+    AskOwnerQuestion {
+        severity: String,
+        idempotency_key: String,
+        connect: bool,
+        options: OwnerOptions,
+    },
+    /// `get-owner-question <request-id>`: read one of the session's questions.
+    GetOwnerQuestion {
+        request_id: String,
+        connect: bool,
+    },
     /// `subscribe-channel <channel> [--remove]`: `POST` (or, with
     /// `remove`, `DELETE`) `/channels/subscribe`, joining or leaving one
     /// channel as the calling session.
-    SubscribeChannel { channel: String, remove: bool },
+    SubscribeChannel {
+        channel: String,
+        remove: bool,
+    },
     /// `subscribe-channel <channel> --create [--topic <text>]`: `POST
     /// /channels`, creating the channel and joining it (an existing one is
     /// joined) as the calling session.
@@ -97,16 +134,73 @@ impl SessionRequest {
     }
 }
 
+/// One structured answer an owner question offers (`--choice id=label`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnerChoice {
+    pub id: String,
+    pub label: String,
+    pub description: Option<String>,
+}
+
+/// The structured answers an owner question offers: Yes and No
+/// (`--yes-no`), or 2–10 choices, of which the owner may pick several
+/// (`--multi-select`) or answer in words instead (`--allow-other`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnerOptions {
+    pub yes_no: bool,
+    pub choices: Vec<OwnerChoice>,
+    pub multi_select: bool,
+    pub allow_other: bool,
+    /// How long the question waits for its answer (1–1440 minutes; 60
+    /// when unset).
+    pub expires_in_minutes: Option<u64>,
+}
+
+impl OwnerOptions {
+    /// The options' fields of an `ask_owner_question` object.
+    fn fields(&self, object: &mut serde_json::Value) {
+        use serde_json::json;
+        if self.yes_no {
+            object["yes_no"] = json!(true);
+        }
+        if !self.choices.is_empty() {
+            object["choices"] = self
+                .choices
+                .iter()
+                .map(|choice| {
+                    let mut value = json!({"id": choice.id, "label": choice.label});
+                    if let Some(description) = &choice.description {
+                        value["description"] = json!(description);
+                    }
+                    value
+                })
+                .collect();
+        }
+        if self.multi_select {
+            object["multi_select"] = json!(true);
+        }
+        if self.allow_other {
+            object["allow_other"] = json!(true);
+        }
+        if let Some(minutes) = self.expires_in_minutes {
+            object["expires_in_minutes"] = json!(minutes);
+        }
+    }
+}
+
 /// The subcommands Codex's sandbox rules allow (`SandboxRules`), each only
 /// on this core's own session socket.
-pub const ALLOWED_SUBCOMMANDS: [&str; 8] = [
+pub const ALLOWED_SUBCOMMANDS: &[&str] = &[
     "send",
     "agents",
+    "end",
     "whoami",
     "register",
     "read",
     "fetch-attachment",
     "connect-send",
+    "ask-owner-question",
+    "get-owner-question",
     "subscribe-channel",
 ];
 
@@ -154,19 +248,44 @@ fn valid_channel(value: &str) -> bool {
     plain_word(value.strip_prefix('#').unwrap_or(value))
 }
 
+pub(super) fn owner_question_key(value: &str) -> bool {
+    !value.is_empty()
+        && value.encode_utf16().count() <= 128
+        && value == value.trim()
+        && !value.chars().any(char::is_control)
+}
+
+pub(super) fn owner_question_id(value: &str) -> bool {
+    value.strip_prefix("huq_").is_some_and(|id| {
+        (8..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
+}
+
+fn owner_questions_route(connect: bool) -> &'static str {
+    if connect {
+        "/connect/owner/questions"
+    } else {
+        "/owner/questions"
+    }
+}
+
 impl SessionCommand {
     /// The subcommand's name.
     pub fn name(&self) -> &'static str {
         match self {
             SessionCommand::Send { .. } => "send",
             SessionCommand::Agents => "agents",
+            SessionCommand::End { .. } => "end",
             SessionCommand::Whoami => "whoami",
+            SessionCommand::Relink { .. } => "relink",
             SessionCommand::Webhook { .. } => "webhook",
             SessionCommand::Register { .. } => "register",
             SessionCommand::Read { .. } => "read",
             SessionCommand::SentDeliveries { .. } => "sent-deliveries",
             SessionCommand::FetchAttachment { .. } => "fetch-attachment",
             SessionCommand::ConnectSend { .. } => "connect-send",
+            SessionCommand::AskOwnerQuestion { .. } => "ask-owner-question",
+            SessionCommand::GetOwnerQuestion { .. } => "get-owner-question",
             SessionCommand::SubscribeChannel { .. } | SessionCommand::CreateChannel { .. } => {
                 "subscribe-channel"
             }
@@ -177,7 +296,9 @@ impl SessionCommand {
     pub fn sends_body(&self) -> bool {
         matches!(
             self,
-            SessionCommand::Send { .. } | SessionCommand::ConnectSend { .. }
+            SessionCommand::Send { .. }
+                | SessionCommand::ConnectSend { .. }
+                | SessionCommand::AskOwnerQuestion { .. }
         )
     }
 
@@ -203,6 +324,13 @@ impl SessionCommand {
                 method: "GET",
                 path: "/agents".into(),
             }),
+            SessionCommand::End { .. } => {
+                self.typed_body()?;
+                Ok(SessionRequest {
+                    method: "POST",
+                    path: "/end".into(),
+                })
+            }
             SessionCommand::Whoami => Ok(SessionRequest {
                 method: "GET",
                 path: "/whoami".into(),
@@ -216,6 +344,16 @@ impl SessionCommand {
                 Ok(SessionRequest {
                     method: "POST",
                     path: "/register".into(),
+                })
+            }
+            SessionCommand::Relink { workspace } => {
+                let workspace = crate::relay::cloud_login::valid_workspace_id(workspace)
+                    .ok_or_else(|| {
+                        refuse("Use the intended Cloud workspace UUID for --workspace.")
+                    })?;
+                Ok(SessionRequest {
+                    method: "POST",
+                    path: format!("/relink?workspace={}", query_encode(&workspace)),
                 })
             }
             SessionCommand::Read { message_ref } => {
@@ -260,6 +398,29 @@ impl SessionCommand {
                     "--to takes one participant name, with no spaces or URL characters.",
                 )),
             },
+            SessionCommand::AskOwnerQuestion { connect, .. } => {
+                // Checked as the core will check it, with a stand-in question.
+                self.owner_question_body("?")?;
+                Ok(SessionRequest {
+                    method: "POST",
+                    path: owner_questions_route(*connect).into(),
+                })
+            }
+            SessionCommand::GetOwnerQuestion {
+                request_id,
+                connect,
+            } => {
+                if !owner_question_id(request_id) {
+                    return Err(refuse("Use the request ID returned by ask-owner-question."));
+                }
+                Ok(SessionRequest {
+                    method: "GET",
+                    path: format!(
+                        "{}?request_id={request_id}",
+                        owner_questions_route(*connect)
+                    ),
+                })
+            }
             SessionCommand::SubscribeChannel { channel, remove } => {
                 if !valid_channel(channel) {
                     return Err(refuse("Name one channel, with no spaces."));
@@ -297,6 +458,17 @@ impl SessionCommand {
     /// caller-supplied JSON, session id, target or process id is accepted:
     /// the server identifies the session from the kernel peer PID and UID.
     pub fn typed_body(&self) -> Result<Option<Vec<u8>>> {
+        if let SessionCommand::End { name, approval_ref } = self {
+            if crate::relay::spawn::wire::valid_name(Some(name)).as_deref() != Some(name.as_str())
+                || !crate::relay::delegation::is_approval_id(approval_ref)
+            {
+                return Err(refuse("Name one agent and a valid --approval-ref."));
+            }
+            return Ok(Some(serde_json::to_vec(&serde_json::json!({
+                "name": name,
+                "owner_approval": {"approval_ref": approval_ref}
+            }))?));
+        }
         let SessionCommand::Register {
             name,
             description,
@@ -331,6 +503,71 @@ impl SessionCommand {
         Ok(Some(serde_json::to_vec(&fields)?))
     }
 
+    /// [`Self::arguments`], with an owner question's flags.
+    fn typed_arguments(&self) -> Vec<String> {
+        let SessionCommand::AskOwnerQuestion {
+            severity,
+            idempotency_key,
+            connect,
+            options,
+        } = self
+        else {
+            return self.arguments().into_iter().map(str::to_string).collect();
+        };
+        let mut args = vec![
+            "--severity".to_string(),
+            severity.clone(),
+            "--idempotency-key".into(),
+            idempotency_key.clone(),
+        ];
+        if options.yes_no {
+            args.push("--yes-no".into());
+        }
+        for choice in &options.choices {
+            args.extend(["--choice".into(), format!("{}={}", choice.id, choice.label)]);
+        }
+        for choice in &options.choices {
+            if let Some(description) = &choice.description {
+                args.extend(["--describe".into(), format!("{}={description}", choice.id)]);
+            }
+        }
+        if options.multi_select {
+            args.push("--multi-select".into());
+        }
+        if options.allow_other {
+            args.push("--allow-other".into());
+        }
+        if let Some(minutes) = options.expires_in_minutes {
+            args.extend(["--expires-in-minutes".into(), minutes.to_string()]);
+        }
+        if *connect {
+            args.push("--connect".into());
+        }
+        args
+    }
+
+    /// The `ask_owner_question` object for `question`, checked as the core
+    /// checks it (`outbound::owner_question::ask_object`).
+    pub fn owner_question_body(&self, question: &str) -> Result<serde_json::Value> {
+        let SessionCommand::AskOwnerQuestion {
+            severity,
+            idempotency_key,
+            options,
+            ..
+        } = self
+        else {
+            return Err(refuse("Not an owner question."));
+        };
+        let mut object = serde_json::json!({
+            "question": question,
+            "severity": severity,
+            "idempotency_key": idempotency_key,
+        });
+        options.fields(&mut object);
+        crate::relay::outbound::owner_question::ask_object(&object)
+            .map_err(|error| refuse(&error.message))
+    }
+
     /// The arguments after `--socket <socket>`, as this command is typed.
     fn arguments(&self) -> Vec<&str> {
         match self {
@@ -361,6 +598,10 @@ impl SessionCommand {
                 parts
             }
             SessionCommand::Agents | SessionCommand::Whoami => Vec::new(),
+            SessionCommand::End { name, approval_ref } => {
+                vec![name.as_str(), "--approval-ref", approval_ref.as_str()]
+            }
+            SessionCommand::Relink { workspace } => vec!["--workspace", workspace.as_str()],
             SessionCommand::Webhook { revoke } => {
                 if *revoke {
                     vec!["--revoke"]
@@ -392,6 +633,17 @@ impl SessionCommand {
                 Some(name) => vec!["--to", name.as_str()],
                 None => Vec::new(),
             },
+            SessionCommand::AskOwnerQuestion { .. } => Vec::new(),
+            SessionCommand::GetOwnerQuestion {
+                request_id,
+                connect,
+            } => {
+                let mut args = vec![request_id.as_str()];
+                if *connect {
+                    args.push("--connect");
+                }
+                args
+            }
             SessionCommand::SubscribeChannel { channel, remove } => {
                 let mut parts = vec![channel.as_str()];
                 if *remove {
@@ -426,7 +678,8 @@ impl SessionCommand {
             "--socket",
             socket.to_str()?,
         ];
-        parts.extend(self.arguments());
+        let arguments = self.typed_arguments();
+        parts.extend(arguments.iter().map(String::as_str));
         if let Some(body) = body.filter(|_| self.sends_body()) {
             parts.extend(["--body", body]);
         }
@@ -537,6 +790,14 @@ pub fn run(socket: &Path, command: &SessionCommand, body: Option<&str>) -> Resul
         }
         None => command.typed_body()?.unwrap_or_default(),
     };
+    // An owner question goes as one JSON object: its text and its options.
+    let body = if matches!(command, SessionCommand::AskOwnerQuestion { .. }) {
+        let question =
+            String::from_utf8(body).map_err(|_| refuse("Send the question as UTF-8 text."))?;
+        serde_json::to_vec(&command.owner_question_body(&question)?)?
+    } else {
+        body
+    };
     let timeout = match command {
         SessionCommand::FetchAttachment { .. } => {
             crate::relay::files::FETCH_TIMEOUT.saturating_add(std::time::Duration::from_secs(10))
@@ -581,6 +842,27 @@ mod tests {
             owner_approval: None,
             session_token: None,
         }
+    }
+
+    #[test]
+    fn relink_targets_one_workspace_and_requires_normal_command_permissions() {
+        let workspace = "c6f63f49-89fa-4364-8345-5abb6811f006";
+        let relink = SessionCommand::Relink {
+            workspace: workspace.into(),
+        };
+        assert_eq!(
+            relink.request().unwrap(),
+            SessionRequest {
+                method: "POST",
+                path: format!("/relink?workspace={workspace}"),
+            }
+        );
+        assert!(!ALLOWED_SUBCOMMANDS.contains(&relink.name()));
+        assert!(SessionCommand::Relink {
+            workspace: "/register".into()
+        }
+        .request()
+        .is_err());
     }
 
     #[test]
@@ -697,6 +979,14 @@ mod tests {
                 "/send?channel=%23swarm&thread_id=123",
             ),
             (SessionCommand::Agents, "GET", "/agents"),
+            (
+                SessionCommand::End {
+                    name: "other-agent".into(),
+                    approval_ref: "apv_7Q2abcdEF".into(),
+                },
+                "POST",
+                "/end",
+            ),
             (SessionCommand::Whoami, "GET", "/whoami"),
             (
                 SessionCommand::Webhook { revoke: false },
@@ -780,6 +1070,44 @@ mod tests {
             let request = command.request().unwrap();
             assert_eq!((request.method, request.path.as_str()), (method, path));
         }
+    }
+
+    #[test]
+    fn end_only_sends_a_name_and_approval_reference() {
+        let command = SessionCommand::End {
+            name: "other-agent".into(),
+            approval_ref: "apv_7Q2abcdEF".into(),
+        };
+        assert_eq!(
+            command.typed_body().unwrap().unwrap(),
+            br#"{"name":"other-agent","owner_approval":{"approval_ref":"apv_7Q2abcdEF"}}"#
+        );
+        let spawned_name = SessionCommand::End {
+            name: "review_worker".into(),
+            approval_ref: "apv_7Q2abcdEF".into(),
+        };
+        assert_eq!(spawned_name.request().unwrap().path, "/end");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &spawned_name.typed_body().unwrap().unwrap()
+            )
+            .unwrap()["name"],
+            "review_worker"
+        );
+        for name in ["", "@other-agent", "other agent", "../other"] {
+            assert!(SessionCommand::End {
+                name: name.into(),
+                approval_ref: "apv_7Q2abcdEF".into()
+            }
+            .request()
+            .is_err());
+        }
+        assert!(SessionCommand::End {
+            name: "other-agent".into(),
+            approval_ref: "apv_bad".into()
+        }
+        .request()
+        .is_err());
     }
 
     // No value can add a query parameter, change the route or reach
@@ -963,6 +1291,57 @@ mod owner_approval_tests {
         assert_eq!(
             send(Recipient::To("alice".into()), approval).arguments(),
             vec!["--to", "alice", "--owner-approval", approval]
+        );
+    }
+
+    /// The probe's body is what the socket takes: it passes the socket's
+    /// own check unchanged (#2444 review: a field added by the first check
+    /// made the second refuse every probe question).
+    #[test]
+    fn an_owner_questions_probe_body_passes_the_sockets_check() {
+        let command = SessionCommand::AskOwnerQuestion {
+            severity: "normal".into(),
+            idempotency_key: "-key".into(),
+            connect: true,
+            options: OwnerOptions {
+                choices: vec![
+                    OwnerChoice {
+                        id: "a".into(),
+                        label: "A = first".into(),
+                        description: Some("--first".into()),
+                    },
+                    OwnerChoice {
+                        id: "b".into(),
+                        label: "B".into(),
+                        description: None,
+                    },
+                ],
+                multi_select: true,
+                allow_other: true,
+                expires_in_minutes: Some(120),
+                ..Default::default()
+            },
+        };
+        assert_eq!(command.request().unwrap().path, "/connect/owner/questions");
+        let body = command.owner_question_body("Which one?").unwrap();
+        assert_eq!(
+            crate::relay::outbound::owner_question::ask_object(&body).unwrap(),
+            body
+        );
+        let yes_no = SessionCommand::AskOwnerQuestion {
+            severity: "blocking".into(),
+            idempotency_key: "k".into(),
+            connect: false,
+            options: OwnerOptions {
+                yes_no: true,
+                ..Default::default()
+            },
+        };
+        let body = yes_no.owner_question_body("Ship?").unwrap();
+        assert_eq!(body["choices"][0]["id"], "yes");
+        assert_eq!(
+            crate::relay::outbound::owner_question::ask_object(&body).unwrap(),
+            body
         );
     }
 

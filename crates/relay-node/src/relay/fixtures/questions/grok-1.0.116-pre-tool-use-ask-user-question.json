@@ -1,0 +1,91 @@
+{
+  "_source": "Grok 1.0.116 (@xai-official/grok, grok-native d45bc0d81417), captured live on 2026-12-21 from a terminal Grok TUI: the stdin of a PreToolUse command hook in <project>/.claude/settings.json with matcher \"AskUserQuestion\", which Grok ran for its own ask_user_question. Grok honoured the hook's deny (hookSpecificOutput.permissionDecision \"deny\"): the scrollback read \"ask_user_question blocked by project/settings: <reason>\" and the turn went on with the reason as the tool result. The prompt asked for headers and none arrived; multi-select is spelt multi_select, not the 1.0.77 fixture's multiSelect. Only the home-directory paths are replaced.",
+  "input": {
+    "hookEventName": "pre_tool_use",
+    "sessionId": "01a29a08-bcc6-78f1-ad8e-8b7352c55da2",
+    "cwd": "/home/user/project",
+    "workspaceRoot": "/home/user/project",
+    "timestamp": "2026-12-21T19:16:51.350204753+00:00",
+    "transcriptPath": "/home/user/.grok/sessions/%2Fhome%2Fuser%2Fproject/01a29a08-bcc6-78f1-ad8e-8b7352c55da2/updates.jsonl",
+    "permissionMode": "bypassPermissions",
+    "toolName": "ask_user_question",
+    "toolUseId": "call-d00ae4b7-4ca1-49c8-9c6c-eb98d1f89830-0",
+    "toolInput": {
+      "questions": [
+        {
+          "question": "Which features should I add?",
+          "options": [
+            {
+              "label": "Auth",
+              "description": "Login and sessions"
+            },
+            {
+              "label": "Search",
+              "description": "Full-text search"
+            },
+            {
+              "label": "Billing",
+              "description": "Stripe billing"
+            }
+          ],
+          "multi_select": true
+        },
+        {
+          "question": "What should the project be called?",
+          "options": [
+            {
+              "label": "Atlas",
+              "description": "Short"
+            },
+            {
+              "label": "Beacon",
+              "description": "Bright"
+            }
+          ]
+        }
+      ]
+    },
+    "toolInputTruncated": false,
+    "hook_event_name": "PreToolUse",
+    "session_id": "01a29a08-bcc6-78f1-ad8e-8b7352c55da2",
+    "transcript_path": "/home/user/.grok/sessions/%2Fhome%2Fuser%2Fproject/01a29a08-bcc6-78f1-ad8e-8b7352c55da2/updates.jsonl",
+    "permission_mode": "bypassPermissions",
+    "tool_name": "ask_user_question",
+    "tool_input": {
+      "questions": [
+        {
+          "question": "Which features should I add?",
+          "options": [
+            {
+              "label": "Auth",
+              "description": "Login and sessions"
+            },
+            {
+              "label": "Search",
+              "description": "Full-text search"
+            },
+            {
+              "label": "Billing",
+              "description": "Stripe billing"
+            }
+          ],
+          "multi_select": true
+        },
+        {
+          "question": "What should the project be called?",
+          "options": [
+            {
+              "label": "Atlas",
+              "description": "Short"
+            },
+            {
+              "label": "Beacon",
+              "description": "Bright"
+            }
+          ]
+        }
+      ]
+    },
+    "tool_use_id": "call-d00ae4b7-4ca1-49c8-9c6c-eb98d1f89830-0"
+  }
+}

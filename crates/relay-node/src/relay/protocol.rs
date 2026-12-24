@@ -473,18 +473,21 @@ mod tests {
         let refused = RpcError::cloud(&CloudError::Status {
             status: 403,
             message: None,
+            code: None,
         });
         assert_eq!(refused.data.kind, ErrorKind::CloudRefused);
         assert!(!refused.data.retryable);
         let busy = RpcError::cloud(&CloudError::Status {
             status: 503,
             message: None,
+            code: None,
         });
         assert!(busy.data.retryable);
         assert!(
             RpcError::cloud(&CloudError::Status {
                 status: 429,
-                message: None
+                message: None,
+                code: None,
             })
             .data
             .retryable
