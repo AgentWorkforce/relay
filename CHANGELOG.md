@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- fix(relay-node): verify the Antigravity app once per caller lookup (#2559, khaliqgant, 2026-12-24)
 - fix(antigravity): wait through command background window (#2555, khaliqgant, 2026-12-24)
 - fix(relay-node): give native test receipts time to arrive (#2490, wilson-swe, 2026-12-24)
 - fix(relay-node): limit Windows handle scans before Codex delivery (#2542, AgentRelayBot, 2026-12-24)
