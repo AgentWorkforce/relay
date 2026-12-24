@@ -7,8 +7,9 @@ use tokio::time::Instant;
 
 /// How long after a request arrives a contested caller is still looked up
 /// again. The look that finds it contested counts, but is not cut short.
-/// Programs that ask who they are give up after 5 seconds or more.
-pub(super) const WAIT: Duration = Duration::from_secs(3);
+/// Antigravity normally moves a command to the background after 5–10 seconds.
+/// The session socket client waits up to 60 seconds for an answer.
+pub(super) const WAIT: Duration = Duration::from_secs(12);
 /// How often it looks again. Every look proves the caller anew.
 const RETRY: Duration = Duration::from_millis(200);
 
@@ -123,8 +124,21 @@ mod tests {
     async fn a_contested_caller_is_looked_up_until_it_settles_or_time_is_up() {
         assert_eq!(settle(2, Duration::ZERO, WAIT).await, (true, 1, RETRY));
         assert_eq!(settle(5, Duration::ZERO, WAIT).await, (true, 4, RETRY * 4));
+        // A live Antigravity probe failed after three seconds, 124 ms before
+        // the competing command ended. It must still be retried then.
+        assert_eq!(
+            settle(17, Duration::ZERO, WAIT).await,
+            (true, 16, RETRY * 16)
+        );
+        // A command that moves to the background at ten seconds also clears
+        // the contest before the client gives up.
+        assert_eq!(
+            settle(56, Duration::ZERO, WAIT).await,
+            (true, 55, RETRY * 55)
+        );
         let (found, asked, waited) = settle(99, Duration::ZERO, WAIT).await;
-        assert!(!found && (13..=15).contains(&asked), "{asked}");
+        let looks = (WAIT.as_millis() / RETRY.as_millis()) as usize;
+        assert!(!found && (looks - 2..=looks).contains(&asked), "{asked}");
         assert_eq!(waited, WAIT);
     }
 
