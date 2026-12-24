@@ -133,6 +133,8 @@ struct Harness {
     sessions: Arc<FakeSessions>,
     injector: Arc<FakeInjector>,
     cloud: Option<Arc<FakeCloud>>,
+    /// How often the account heard of changed agents; needs `usage`.
+    agents_changed: Arc<std::sync::atomic::AtomicUsize>,
     task: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
@@ -279,9 +281,11 @@ impl Harness {
         if let Some(cloud) = &cloud {
             plugins.cloud = cloud.clone() as Arc<dyn CloudAccess>;
         }
+        let agents_changed = Arc::default();
         if let Some(usage) = usage {
             let mut account = agent_relay_node::relay::test_account::TestAccount::new();
             account.usage = usage;
+            account.agents_changed = Arc::clone(&agents_changed);
             plugins.account = Some(account.into_plugin());
         }
         let (core, signals) = Core::with_plugins(config, plugins);
@@ -295,6 +299,7 @@ impl Harness {
             sessions,
             injector,
             cloud,
+            agents_changed,
             task,
         }
     }

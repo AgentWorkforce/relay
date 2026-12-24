@@ -384,8 +384,11 @@ impl Core {
 
     /// Account changes never transfer ownership of an existing agent.
     pub async fn credit_agents(&self) {
-        self.recover_codex_owners().await;
+        // What waits on the account does not wait for Relaycast.
         self.agents_changed();
+        if self.recover_codex_owners().await {
+            self.agents_changed();
+        }
     }
 
     /// A Codex chat on a Cloud-linked workspace must be able to sync as its

@@ -1,6 +1,10 @@
-use super::{eventually, eventually_for, json, Duration, Harness, CODEX, PERSON};
+use super::{
+    eventually, eventually_for, json, signed_in, Arc, DeliveryTiming, Duration, Harness, CODEX,
+    PERSON,
+};
 use agent_relay_node::relay::{
-    local_methods::discovered_sessions, people::identity_hash, sdk_gaps, workspace::Secret,
+    local_methods::discovered_sessions, people::identity_hash, sdk_gaps, state::Verification,
+    workspace::Secret,
 };
 use serde_json::Value;
 use std::sync::atomic::Ordering;
@@ -9,7 +13,11 @@ const NAME: &str = "codex-incumbent";
 const RECOVER: &str = "/v1/agents/codex-incumbent/desktop-owner-recovery";
 
 async fn incumbent() -> Harness {
-    let harness = Harness::signed_in().await;
+    ownerless(Harness::signed_in().await).await
+}
+
+/// Registers the Codex chat, then drops its owner from Relaycast.
+async fn ownerless(harness: Harness) -> Harness {
     let cloud = harness.cloud.as_ref().unwrap();
     let workspace_id = cloud
         .account
@@ -220,7 +228,7 @@ async fn never_overwrites_a_row_that_names_another_person_or_workspace() {
 #[tokio::test]
 async fn what_changes_while_relaycast_is_asked_stops_the_recovery() {
     type Change = fn(&Harness, &str);
-    let changes: [(&str, Change); 5] = [
+    let changes: [(&str, Change); 6] = [
         ("the account", |harness, _| {
             let cloud = harness.cloud.as_ref().unwrap();
             cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("other-owner".into());
@@ -242,6 +250,11 @@ async fn what_changes_while_relaycast_is_asked_stops_the_recovery() {
                 .store
                 .update(|store| store.tokens.insert(NAME.into(), Secret::new("at_live_new")))
                 .unwrap();
+        }),
+        ("the workspace check", |harness, _| {
+            harness.core.hub().update(|status| {
+                status.workspace.verification = Verification::Unreachable;
+            });
         }),
         ("the active workspace", |harness, _| {
             let saved = harness
@@ -291,6 +304,84 @@ async fn what_changes_while_relaycast_is_asked_stops_the_recovery() {
         assert!(harness.fake.agent(NAME).unwrap().metadata["owner_hash"].is_null());
         harness.stop().await;
     }
+}
+
+/// A chat that ends while Relaycast is slow to answer its recovery still
+/// shows as ended, and the pass that publishes it is not held up.
+#[tokio::test]
+async fn a_slow_owner_lookup_does_not_hold_up_presence() {
+    let harness = incumbent().await;
+    let release = harness.fake.hold("GET /v1/agent");
+    let core = harness.core.clone();
+    let recovering = tokio::spawn(async move { core.credit_agents().await });
+    eventually("the agent being read", || {
+        harness.fake.held("GET /v1/agent") == 1
+    })
+    .await;
+    assert_eq!(harness.fake.agent(NAME).unwrap().status, "active");
+
+    harness.sessions.0.lock().unwrap()[0].live = false;
+    tokio::time::timeout(Duration::from_secs(5), harness.core.poll_once())
+        .await
+        .expect("the pass waited for the owner lookup");
+    assert_eq!(harness.fake.agent(NAME).unwrap().status, "idle");
+
+    // The chat has ended: its recovery stops before the write.
+    release.send(true).unwrap();
+    recovering.await.unwrap();
+    assert!(harness.fake.calls("POST", RECOVER).is_empty());
+    harness.stop().await;
+}
+
+/// The account hears of a change at once, and again when an owner came back.
+#[tokio::test]
+async fn the_account_does_not_wait_for_owner_recovery() {
+    let harness = Harness::start_with_usage(
+        |fake| Some(signed_in(fake)),
+        |_, _| {},
+        DeliveryTiming::default(),
+        Some(Arc::default()),
+    )
+    .await;
+    let harness = ownerless(harness).await;
+    let changes = || harness.agents_changed.load(Ordering::SeqCst);
+    let before = changes();
+    let release = harness.fake.hold("GET /v1/agent");
+    let core = harness.core.clone();
+    let recovering = tokio::spawn(async move { core.credit_agents().await });
+    eventually("the agent being read", || {
+        harness.fake.held("GET /v1/agent") == 1
+    })
+    .await;
+    assert_eq!(changes(), before + 1);
+
+    release.send(true).unwrap();
+    recovering.await.unwrap();
+    assert_eq!(harness.fake.calls("POST", RECOVER).len(), 1);
+    assert_eq!(changes(), before + 2);
+
+    // Nothing left to recover: only the account's own change is reported.
+    harness.core.credit_agents().await;
+    assert_eq!(changes(), before + 3);
+    harness.stop().await;
+}
+
+/// An attempt that decides the recovery also ends the retry an earlier,
+/// undecided one left behind.
+#[tokio::test]
+async fn a_decided_recovery_is_not_tried_again() {
+    let harness = incumbent().await;
+    harness.fake.set_failing(&["GET /v1/agent"]);
+    harness.core.credit_agents().await;
+    harness.fake.set_failing(&[]);
+    harness.core.credit_agents().await;
+    assert_eq!(harness.fake.calls("POST", RECOVER).len(), 1);
+
+    let reads = harness.fake.calls("GET", "/v1/agent").len();
+    discover(&harness, "second pass").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(harness.fake.calls("GET", "/v1/agent").len(), reads);
+    harness.stop().await;
 }
 
 #[tokio::test]

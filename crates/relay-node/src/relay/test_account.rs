@@ -27,6 +27,9 @@ pub struct TestAccount {
     /// The shared folder builds claim sessions in
     /// ([`AccountPlugin::auto_activation_claims_dir`]).
     pub auto_activation_claims_dir: Option<std::path::PathBuf>,
+    /// How often the core reported changed agents
+    /// ([`AccountPlugin::agents_changed`]).
+    pub agents_changed: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl TestAccount {
@@ -38,6 +41,7 @@ impl TestAccount {
             cursor_calls_attested: false,
             mcp_linked_at: None,
             auto_activation_claims_dir: None,
+            agents_changed: Default::default(),
         }
     }
 
@@ -73,7 +77,10 @@ impl AccountPlugin for TestAccount {
         Box::pin(async { None })
     }
 
-    fn agents_changed(&self, _core: &Arc<Core>) {}
+    fn agents_changed(&self, _core: &Arc<Core>) {
+        self.agents_changed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
 
     fn mcp_linked_at(&self, _agent_id: &str) -> Option<String> {
         self.mcp_linked_at.clone()

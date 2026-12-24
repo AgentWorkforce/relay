@@ -28,7 +28,8 @@ enum Recovery {
 }
 
 impl Core {
-    pub(super) async fn recover_codex_owners(&self) {
+    /// Whether any registered agent's owner was recovered.
+    pub(super) async fn recover_codex_owners(&self) -> bool {
         let registrations = self.store.read(|store| {
             store
                 .registrations
@@ -40,9 +41,11 @@ impl Core {
                 .cloned()
                 .collect::<Vec<_>>()
         });
+        let mut recovered = false;
         for registration in registrations {
-            self.recover_codex_owner(&registration).await;
+            recovered |= self.recover_codex_owner(&registration).await;
         }
+        recovered
     }
 
     pub(super) fn recover_codex_owner_soon(&self, registration: &Registration) {
@@ -79,17 +82,17 @@ impl Core {
     /// Whether the owner was recovered; an undecided attempt is kept for
     /// [`Core::retry_codex_owners`].
     async fn recover_codex_owner(&self, registration: &Registration) -> bool {
-        match self.try_recover_codex_owner(registration).await {
-            Recovery::Recovered => true,
-            Recovery::Settled => false,
-            Recovery::Pending => {
-                self.codex_recovery_pending
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(registration.name.clone());
-                false
-            }
+        let outcome = self.try_recover_codex_owner(registration).await;
+        let mut pending = self
+            .codex_recovery_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(outcome, Recovery::Pending) {
+            pending.insert(registration.name.clone());
+        } else {
+            pending.remove(&registration.name);
         }
+        matches!(outcome, Recovery::Recovered)
     }
 
     /// The token proves the exact agent and its address. The historical
@@ -106,16 +109,15 @@ impl Core {
         let Some(workspace_id) = workspace.workspace_id.as_deref() else {
             return Recovery::Pending;
         };
-        let status = self.status().workspace;
-        if status.verification != Verification::Verified
-            || status.workspace_id.as_deref() != Some(workspace_id)
-            || status.base_url.as_deref() != Some(workspace.base_url.as_str())
-            || !self.plugins.cloud.may_sync_identities()
-        {
+        let verified = || {
+            let status = self.status().workspace;
+            status.verification == Verification::Verified
+                && status.workspace_id.as_deref() == Some(workspace_id)
+                && status.base_url.as_deref() == Some(workspace.base_url.as_str())
+        };
+        if !verified() || !self.plugins.cloud.may_sync_identities() {
             return Recovery::Pending;
         }
-        let roster_lock = self.roster_locks.get(&registration.name);
-        let _publishing = roster_lock.lock().await;
         let candidate = || {
             self.store.read(|store| {
                 let row = store.registration_named(&registration.name)?;
@@ -151,7 +153,12 @@ impl Core {
         if !owner_missing(&record, registration, &address, &owner) {
             return Recovery::Settled;
         }
+        // Only the write excludes this agent's other roster updates: a slow
+        // read must not hold up its presence, or the pass that publishes it.
+        let roster_lock = self.roster_locks.get(&registration.name);
+        let _publishing = roster_lock.lock().await;
         if !self.relaycast_write_allowed(&scope)
+            || !verified()
             || self.workspace().as_ref() != Some(&workspace)
             || self.plugins.cloud.account().as_ref() != Some(&account)
             || self.plugins.cloud.identity_sync_generation() != generation
