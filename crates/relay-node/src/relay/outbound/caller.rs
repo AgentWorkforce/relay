@@ -7,9 +7,10 @@ use tokio::time::Instant;
 
 /// How long after a request arrives a contested caller is still looked up
 /// again. The look that finds it contested counts, but is not cut short.
-/// Antigravity normally moves a command to the background after 5–10 seconds.
-/// The session socket client waits up to 60 seconds for an answer.
-pub(super) const WAIT: Duration = Duration::from_secs(12);
+/// A competing command that was still in the foreground when the caller
+/// started must end before its chat can be ruled out. Antigravity caller
+/// lookups can also be slow while verifying its installed app bundle.
+pub(crate) const WAIT: Duration = Duration::from_secs(12);
 /// How often it looks again. Every look proves the caller anew.
 const RETRY: Duration = Duration::from_millis(200);
 
@@ -130,8 +131,8 @@ mod tests {
             settle(17, Duration::ZERO, WAIT).await,
             (true, 16, RETRY * 16)
         );
-        // A command that moves to the background at ten seconds also clears
-        // the contest before the client gives up.
+        // A competing command that ends after eleven seconds clears the
+        // contest before the client gives up.
         assert_eq!(
             settle(56, Duration::ZERO, WAIT).await,
             (true, 55, RETRY * 55)
