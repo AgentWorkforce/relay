@@ -418,13 +418,84 @@ impl Core {
             return Err(desktop_owner_pending());
         }
         let Some(workspace_id) = cloud.account_workspace_id.as_deref() else {
-            // A legacy workspace key need not have an attached Cloud account.
-            return Ok(owner);
+            // The account has not bound this Cloud workspace yet. A Desktop
+            // capable of signing in must not attribute it to whichever
+            // account happens to be loaded now, or create an ownerless agent.
+            return Err(desktop_owner_pending());
         };
         let owner = owner.filter(|owner| {
             !owner.user_id.is_empty() && owner.workspace_id.as_deref() == Some(workspace_id)
         });
         Ok(Some(owner.ok_or_else(desktop_owner_pending)?))
+    }
+
+    fn grok_open_fallback_account(
+        &self,
+        workspace: &workspace::Workspace,
+    ) -> Option<(
+        crate::relay::cloud_session::CloudAccount,
+        crate::relay::store::CloudWorkspace,
+    )> {
+        if !workspace.source.is_cloud() || !self.plugins.cloud.can_attach_owner() {
+            return None;
+        }
+        let account = self.plugins.cloud.account()?;
+        if account.workspace_id.is_empty() {
+            return None;
+        }
+        let bound = self.store.read(|store| store.cloud.clone())?;
+        let gate_url = bound
+            .gate_url
+            .as_deref()
+            .and_then(workspace::validated_base_url);
+        (bound.workspace_id == workspace.workspace_id
+            && bound.account_workspace_id.as_deref() == Some(account.workspace_id.as_str())
+            && gate_url == workspace.gate_url
+            && (workspace.is_gate_only() || bound.key == workspace.key))
+            .then_some((account, bound))
+    }
+
+    /// An already-open Grok session can recover its signed-in person from
+    /// Cloud after a restart, before the Desktop install has attached. That
+    /// person belongs to this registration only when the saved Cloud binding
+    /// and the account both name this workspace.
+    pub(super) async fn registration_owner_for_session(
+        &self,
+        session: &DiscoveredSession,
+        workspace: &workspace::Workspace,
+    ) -> Result<Option<AgentOwner>, RpcError> {
+        let pending = match self.desktop_registration_owner(workspace) {
+            Ok(owner) => return Ok(owner),
+            Err(error) => error,
+        };
+        if session.target.kind != SessionKind::GrokOpen {
+            return Err(pending);
+        }
+        let account_generation = self.plugins.cloud.identity_sync_generation();
+        let (account, bound) = self
+            .grok_open_fallback_account(workspace)
+            .ok_or_else(|| pending.clone())?;
+        let owner_id = match account.user_id.as_deref() {
+            Some(user_id) => user_id.to_owned(),
+            None => self.saved_sign_in_person().await.ok_or_else(|| {
+                RpcError::new(
+                    ErrorKind::NotSignedIn,
+                    "Agent Relay could not confirm who is signed in. Check your connection, or sign in again.",
+                )
+            })?,
+        };
+        if owner_id.is_empty()
+            || self.plugins.cloud.identity_sync_generation() != account_generation
+            || self.plugins.cloud.account() != Some(account.clone())
+            || self.store.read(|store| store.cloud.clone()) != Some(bound)
+            || self.verified_workspace_id().as_deref() != workspace.workspace_id.as_deref()
+        {
+            return Err(pending);
+        }
+        Ok(Some(AgentOwner {
+            user_id: owner_id,
+            workspace_id: Some(account.workspace_id),
+        }))
     }
 
     fn metadata(
@@ -1076,7 +1147,8 @@ impl Core {
         let owner = if let Some((_, owner)) = relink {
             Some(owner.clone())
         } else {
-            self.desktop_registration_owner(workspace)?
+            self.registration_owner_for_session(session, workspace)
+                .await?
         };
         let repository = self.repository_label(session.directory.as_deref());
         let (agent, gate) = match workspace.gate_url.as_deref() {
@@ -3808,6 +3880,11 @@ mod tests {
         });
 
         assert_eq!(owner(binding.clone(), &workspace), Ok(bound.clone()));
+        let unbound = crate::relay::store::CloudWorkspace {
+            account_workspace_id: None,
+            ..binding.clone()
+        };
+        assert_eq!(owner(unbound, &workspace), Err(ErrorKind::NotSignedIn));
         let another_workspace = crate::relay::store::CloudWorkspace {
             workspace_id: Some("rw_elsewhere".into()),
             ..binding.clone()

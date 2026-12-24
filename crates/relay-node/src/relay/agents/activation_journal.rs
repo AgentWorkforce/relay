@@ -84,10 +84,15 @@ impl Core {
                         .to_string(),
                 );
             }
-            // A pending Desktop owner is a local preflight. A refusal after
-            // attempting registration (such as a gate 401) still counts.
-            if candidate.session.target.kind == SessionKind::Codex {
-                if let Err(error) = self.desktop_registration_owner(&workspace) {
+            // A pending Desktop owner pauses before admission. A gate 401
+            // happens after admission and still spends the budget.
+            if let Err(error) = self.desktop_registration_owner(&workspace) {
+                // Grok's saved sign-in may have a bound Cloud account before
+                // its install attaches. Its Cloud lookup happens inside the
+                // admitted attempt, so failed lookups spend the rate budget.
+                if candidate.session.target.kind != SessionKind::GrokOpen
+                    || self.grok_open_fallback_account(&workspace).is_none()
+                {
                     return ActivationAttempt::Paused(error.message);
                 }
             }
@@ -115,11 +120,10 @@ impl Core {
         {
             Ok(_) => ActivationAttempt::Attempted(Ok(())),
             Err(error) => {
-                // Neither a missing signed-in owner nor unavailable fleet
-                // ownership reaches Relaycast. Give their admission back so
-                // registration can proceed as soon as the owner is known.
-                let waiting_for_sign_in = error.data.kind == ErrorKind::NotSignedIn;
-                if waiting_for_sign_in || error.data.kind == ErrorKind::FleetUnavailable {
+                // Fleet ownership is a preflight refusal: no Relaycast
+                // registration was attempted, so it must not spend the
+                // outbound admission budget while a broker is unavailable.
+                if error.data.kind == ErrorKind::FleetUnavailable {
                     let _ = self.store.update(|store| {
                         if let Some(events) = store.auto_activation_events.as_mut() {
                             if let Some(index) = events.iter().rposition(|event| event == now_text)
@@ -132,11 +136,7 @@ impl Core {
                         }
                     });
                 }
-                if waiting_for_sign_in {
-                    ActivationAttempt::Paused(error.message)
-                } else {
-                    ActivationAttempt::Attempted(Err(error.message))
-                }
+                ActivationAttempt::Attempted(Err(error.message))
             }
         }
     }

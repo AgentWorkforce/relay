@@ -323,6 +323,16 @@ async fn a_slow_owner_lookup_does_not_hold_up_presence() {
     assert_eq!(harness.fake.agent(NAME).unwrap().status, "active");
 
     harness.sessions.0.lock().unwrap()[0].live = false;
+    eventually_for(
+        "discovery to publish the ended session",
+        Duration::from_secs(12),
+        || {
+            discovered_sessions(&harness.core)
+                .iter()
+                .any(|row| row.target.id == CODEX && !row.live)
+        },
+    )
+    .await;
     tokio::time::timeout(Duration::from_secs(5), harness.core.poll_once())
         .await
         .expect("the pass waited for the owner lookup");

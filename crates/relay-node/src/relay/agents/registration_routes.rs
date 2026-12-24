@@ -57,7 +57,7 @@ impl Core {
     /// is held only in memory, so a core restarted with a saved sign-in does
     /// not know it, and without an install nothing tells it. A refused
     /// credential is renewed once.
-    async fn saved_sign_in_person(&self) -> Option<String> {
+    pub(super) async fn saved_sign_in_person(&self) -> Option<String> {
         let mut refused = None;
         for _ in 0..2 {
             let (site, bearer) = self.plugins.cloud.credential(refused.take()).await?;
