@@ -136,6 +136,25 @@ fn unshare(world: &World, home: &Path) {
         .unwrap();
 }
 
+/// A profile build's join hook matches that profile's own MCP entry in
+/// every shared home, as in the default one.
+#[test]
+fn every_shared_home_gets_the_join_matcher_for_this_builds_mcp_entry() {
+    let world = world();
+    let settings = settings(&world).with_mcp_server("agent-relay-alpha".into());
+    assert_eq!(settings.set(SETTING, &json!(true)), Some(Ok(())));
+    for home in [&world.default, &world.second, &world.third] {
+        let hooks: Value =
+            serde_json::from_slice(&std::fs::read(home.join("hooks.json")).unwrap()).unwrap();
+        assert_eq!(
+            hooks["hooks"][super::super::QUESTION_EVENT][0]["matcher"],
+            "^(request_user_input|mcp__agent[-_]relay[-_]alpha__join_relay)$",
+            "{}",
+            home.display()
+        );
+    }
+}
+
 #[test]
 fn the_hook_is_installed_in_a_shared_home_and_removed_when_it_is_unshared() {
     let world = world();

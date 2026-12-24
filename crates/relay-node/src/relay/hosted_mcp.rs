@@ -392,6 +392,9 @@ pub fn copilot_reply_hint(
 
 /// How a session answers channel posts, by what it can use.
 pub struct ChannelReply<'a> {
+    /// The hosted MCP entry the session's tools come from: [`MCP`], or a
+    /// Desktop profile's own name for its Codex chats ([`server_for`]).
+    pub server: &'a str,
     pub access: McpAccess,
     pub channel: &'a str,
     /// The thread to answer in: the post's own message id, or the thread it
@@ -417,6 +420,7 @@ impl ChannelReply<'_> {
     }
 
     fn reply_lines(&self) -> String {
+        let server = self.server;
         let channel = argument(self.channel);
         let thread = argument(self.thread_id);
         let link = match (self.access, self.web_address) {
@@ -428,7 +432,7 @@ impl ChannelReply<'_> {
         };
         let tools = format!(
             "[reply: in #{channel} with post_relay_channel channel=\"{channel}\" thread_id=\"{thread}\" \
-             ({MCP} MCP{link}); DM the author with send_relay_message only if it is private; \
+             ({server} MCP{link}); DM the author with send_relay_message only if it is private; \
              unsubscribe_relay_channel channel=\"{channel}\" stops these posts]"
         );
         if self.web_address.is_some() && self.access != McpAccess::SocketOnly {
@@ -941,12 +945,14 @@ pub const CODEX_WINDOWS_SOCKET_ONLY_COMPACTION_RULE: &str = "This chat's earlier
 
 /// The rule [`with_codex_compaction_rule`] adds for a chat with `access`:
 /// only on Windows, where the socket commands fail inside Codex's sandbox.
-/// Elsewhere the preamble already says how to reply.
-pub fn codex_compaction_rule(windows: bool, access: McpAccess) -> Option<&'static str> {
-    windows.then_some(match access {
+/// Elsewhere the preamble already says how to reply. `server` is the chat's
+/// hosted MCP entry, which the rule names as the preamble does.
+pub fn codex_compaction_rule(windows: bool, access: McpAccess, server: &str) -> Option<String> {
+    let rule = match access {
         McpAccess::Declared | McpAccess::Unknown => CODEX_WINDOWS_COMPACTION_RULE,
         McpAccess::SocketOnly => CODEX_WINDOWS_SOCKET_ONLY_COMPACTION_RULE,
-    })
+    };
+    windows.then(|| rule.replacen(&format!("{MCP} MCP"), &format!("{server} MCP"), 1))
 }
 
 /// `text`, the SessionStart context, with the compaction rule for a chat
@@ -957,8 +963,9 @@ pub fn with_codex_compaction_rule(
     compacted: bool,
     windows: bool,
     access: McpAccess,
+    server: &str,
 ) -> String {
-    match codex_compaction_rule(windows, access).filter(|_| compacted) {
+    match codex_compaction_rule(windows, access, server).filter(|_| compacted) {
         Some(rule) => format!("{text} {rule}"),
         None => text,
     }
@@ -1004,7 +1011,7 @@ mod tests {
     fn only_a_windows_compaction_adds_the_mcp_reply_rule() {
         let text = "This session is on Agent Relay as @a (a@m).".to_string();
         for access in [McpAccess::Declared, McpAccess::Unknown] {
-            let restored = with_codex_compaction_rule(text.clone(), true, true, access);
+            let restored = with_codex_compaction_rule(text.clone(), true, true, access, MCP);
             assert_eq!(restored, format!("{text} {CODEX_WINDOWS_COMPACTION_RULE}"));
             assert!(restored.contains("agent-relay MCP send_relay_message tool"));
             assert!(restored.contains("Do not use the agent-relay-probe socket commands"));
@@ -1015,15 +1022,15 @@ mod tests {
             McpAccess::SocketOnly,
         ] {
             assert_eq!(
-                with_codex_compaction_rule(text.clone(), true, false, access),
+                with_codex_compaction_rule(text.clone(), true, false, access, MCP),
                 text
             );
             assert_eq!(
-                with_codex_compaction_rule(text.clone(), false, true, access),
+                with_codex_compaction_rule(text.clone(), false, true, access, MCP),
                 text
             );
             assert_eq!(
-                with_codex_compaction_rule(text.clone(), false, false, access),
+                with_codex_compaction_rule(text.clone(), false, false, access, MCP),
                 text
             );
         }
@@ -1039,7 +1046,7 @@ mod tests {
         let access = core.relay_mcp_access(&codex);
         assert_eq!(access, McpAccess::SocketOnly);
         let text = "This session is on Agent Relay as @a (a@m).".to_string();
-        let restored = with_codex_compaction_rule(text.clone(), true, true, access);
+        let restored = with_codex_compaction_rule(text.clone(), true, true, access, MCP);
         assert_eq!(
             restored,
             format!("{text} {CODEX_WINDOWS_SOCKET_ONLY_COMPACTION_RULE}")
@@ -1049,7 +1056,7 @@ mod tests {
         assert!(restored.contains("agent-relay-probe socket commands above"));
         assert!(restored.contains("not_a_relay_session"));
         assert_eq!(
-            with_codex_compaction_rule(text.clone(), true, false, access),
+            with_codex_compaction_rule(text.clone(), true, false, access, MCP),
             text
         );
     }
@@ -1089,6 +1096,7 @@ mod tests {
                 compacted,
                 windows,
                 access,
+                MCP,
             );
             assert!(text.starts_with("This session is on Agent Relay as @a (a@m)."));
             for name in MCP_NAMES {
@@ -1541,6 +1549,47 @@ mod tests {
     }
 
     #[test]
+    fn a_codex_profile_names_its_own_server_in_channel_replies_and_compaction() {
+        let server = "agent-relay-alpha";
+        for access in [McpAccess::Declared, McpAccess::Unknown] {
+            let lines = ChannelReply {
+                server,
+                access,
+                channel: "swarm",
+                thread_id: "77",
+                socket_reply: Some("curl REPLY"),
+                socket_unsubscribe: Some("curl LEAVE"),
+                web_address: None,
+            }
+            .lines();
+            assert!(lines.contains("(agent-relay-alpha MCP)"), "{lines}");
+            assert!(!lines.contains("agent-relay MCP"), "{lines}");
+        }
+        for access in [
+            McpAccess::Declared,
+            McpAccess::Unknown,
+            McpAccess::SocketOnly,
+        ] {
+            let rule = codex_compaction_rule(true, access, server).unwrap();
+            assert!(rule.contains("agent-relay-alpha MCP"), "{rule}");
+            assert!(!rule.contains("agent-relay MCP"), "{rule}");
+            // The probe command keeps its own name.
+            assert!(rule.contains("agent-relay-probe"), "{rule}");
+            assert_eq!(
+                codex_compaction_rule(true, access, MCP).unwrap(),
+                match access {
+                    McpAccess::SocketOnly => CODEX_WINDOWS_SOCKET_ONLY_COMPACTION_RULE,
+                    _ => CODEX_WINDOWS_COMPACTION_RULE,
+                }
+            );
+        }
+        assert_eq!(
+            codex_compaction_rule(false, McpAccess::Declared, server),
+            None
+        );
+    }
+
+    #[test]
     fn renamed_codex_links_with_its_original_address() {
         let text = codex_preamble(
             Some(("new-name", "new-name@mac", "original-name@mac")),
@@ -1747,6 +1796,7 @@ mod tests {
 
     fn channel(access: McpAccess, socket: bool) -> String {
         ChannelReply {
+            server: MCP,
             access,
             channel: "swarm",
             thread_id: "77",
@@ -1764,6 +1814,7 @@ mod tests {
     fn a_web_session_links_the_tools_from_a_channel_post() {
         let web = |access| {
             ChannelReply {
+                server: MCP,
                 access,
                 channel: "swarm",
                 thread_id: "77",

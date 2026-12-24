@@ -534,6 +534,7 @@ impl Outbound {
             compacted && !spawn_pending && !self.core.is_spawned(&session.target),
             cfg!(windows),
             self.core.relay_mcp_access(&session.target),
+            &crate::relay::hosted_mcp::server_for(&self.core.config),
         );
         let mut answer = json!({"hookSpecificOutput": {
             "hookEventName": SESSION_START,
@@ -719,12 +720,28 @@ mod tests {
     fn fixture_with(
         turn_end_advisories: Option<Arc<dyn crate::relay::daemon::TurnEndAdvisories>>,
     ) -> (tempfile::TempDir, Outbound, Arc<StopHookInbox>) {
+        fixture_in(turn_end_advisories, None)
+    }
+
+    /// The fixture as a packaged Desktop profile build named `profile`
+    /// would run it: its own app data folder and core socket.
+    fn fixture_in(
+        turn_end_advisories: Option<Arc<dyn crate::relay::daemon::TurnEndAdvisories>>,
+        profile: Option<&str>,
+    ) -> (tempfile::TempDir, Outbound, Arc<StopHookInbox>) {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().to_path_buf();
+        let (socket, data) = match profile {
+            Some(profile) => (
+                format!("core.com.agentrelay.desktop.{profile}.sock"),
+                format!("com.agentrelay.desktop.{profile}"),
+            ),
+            None => ("core.sock".to_string(), "data".to_string()),
+        };
         let config = Config {
-            paths: CorePaths::for_socket(home.join("core.sock")).unwrap(),
+            paths: CorePaths::for_socket(home.join(socket)).unwrap(),
             home: home.clone(),
-            app_data_dir: home.join("data"),
+            app_data_dir: home.join(data),
             env: BTreeMap::new(),
             version: "test".into(),
             host_name: "Test Desk".into(),
@@ -939,6 +956,55 @@ mod tests {
             assert_eq!(contexts[1], format!("{} {rule}", contexts[0]));
         } else {
             assert_eq!(contexts[1], contexts[0]);
+        }
+    }
+
+    /// A packaged profile's Codex chats are told to use that profile's own
+    /// MCP entry, before and after joining, compacted or not; the stock
+    /// entry belongs to another build.
+    #[tokio::test]
+    async fn a_profile_build_names_its_own_mcp_entry_at_session_start() {
+        let (_temp, outbound, _) = fixture_in(None, Some("alpha"));
+        let send = outbound.core.plugins.relay_send.as_ref().unwrap();
+        send.serving.set(Some(send.socket.clone()));
+        // The join hint after a tool call, when SessionStart was missed.
+        let answer = outbound
+            .codex_stop_hook(42, outbound.uid, &fields())
+            .await
+            .unwrap();
+        let context = answer["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            context.contains("agent-relay-alpha MCP join_relay with no arguments"),
+            "{context}"
+        );
+        assert!(!context.contains("agent-relay MCP"), "{context}");
+        for source in ["startup", "compact"] {
+            let start =
+                json!({"session_id": THREAD, "hook_event_name": "SessionStart", "source": source});
+            let answer = outbound
+                .codex_stop_hook(42, outbound.uid, start.as_object().unwrap())
+                .await
+                .unwrap();
+            let context = answer["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap();
+            assert!(
+                context.contains("agent-relay-alpha MCP join_relay with no arguments"),
+                "{context}"
+            );
+            assert!(!context.contains("agent-relay MCP"), "{context}");
+        }
+        for source in ["startup", "compact"] {
+            let (context, _) = session_start_context(&outbound, None, source).await;
+            assert!(context.contains("agent-relay-alpha MCP"), "{context}");
+            assert!(!context.contains("agent-relay MCP"), "{context}");
+            outbound
+                .core
+                .store
+                .update(|s| s.registrations.clear())
+                .unwrap();
         }
     }
 
