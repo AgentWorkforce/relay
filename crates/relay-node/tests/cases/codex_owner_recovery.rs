@@ -253,7 +253,7 @@ async fn what_changes_while_relaycast_is_asked_stops_the_recovery() {
                 .store
                 .update(|store| {
                     let cloud = store.cloud.as_mut().unwrap();
-                    cloud.key = Secret::new("rk_live_other_fixture_workspace");
+                    cloud.key = Secret::new("rk_test_22222222222222222222");
                     cloud.workspace_id = Some("rw_other_fixture".into());
                 })
                 .unwrap();
