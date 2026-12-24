@@ -1,6 +1,6 @@
 use super::{
-    eventually, eventually_for, json, signed_in, Arc, DeliveryTiming, Duration, Harness, CODEX,
-    PERSON,
+    eventually, eventually_for, json, session, signed_in, Arc, DeliveryTiming, Duration, Harness,
+    SessionKind, CODEX, PERSON,
 };
 use agent_relay_node::relay::{
     local_methods::discovered_sessions, people::identity_hash, sdk_gaps, state::Verification,
@@ -38,13 +38,15 @@ async fn ownerless(harness: Harness) -> Harness {
     harness
         .register(&mut client, "codex", CODEX, Some(NAME))
         .await;
-    harness.fake.change_agent_metadata(NAME, |metadata| {
-        let metadata = metadata.as_object_mut().unwrap();
-        for field in ["owner_hash", "cloud_user_id", "cloud_workspace_id"] {
-            metadata.remove(field);
-        }
-    });
+    harness.fake.change_agent_metadata(NAME, drop_owner);
     harness
+}
+
+fn drop_owner(metadata: &mut Value) {
+    let metadata = metadata.as_object_mut().unwrap();
+    for field in ["owner_hash", "cloud_user_id", "cloud_workspace_id"] {
+        metadata.remove(field);
+    }
 }
 
 #[tokio::test]
@@ -363,6 +365,73 @@ async fn the_account_does_not_wait_for_owner_recovery() {
     // Nothing left to recover: only the account's own change is reported.
     harness.core.credit_agents().await;
     assert_eq!(changes(), before + 3);
+    harness.stop().await;
+}
+
+/// A slow recovery does not hold back the news of one that is done.
+#[tokio::test]
+async fn the_account_hears_of_each_recovery_as_it_is_done() {
+    const SECOND: &str = "0199aaaa-bbbb-7ccc-8ddd-00000000beef";
+    const RECOVER_SECOND: &str = "POST /v1/agents/codex-second/desktop-owner-recovery";
+    let harness = Harness::start_with_usage(
+        |fake| Some(signed_in(fake)),
+        |_, _| {},
+        DeliveryTiming::default(),
+        Some(Arc::default()),
+    )
+    .await;
+    let harness = ownerless(harness).await;
+    let another = session(SessionKind::Codex, SECOND, "/Users/me/Projects/second");
+    harness.sessions.0.lock().unwrap().push(another);
+    let mut client = harness.client().await;
+    harness
+        .register(&mut client, "codex", SECOND, Some("codex-second"))
+        .await;
+    harness
+        .fake
+        .change_agent_metadata("codex-second", drop_owner);
+
+    let changes = || harness.agents_changed.load(Ordering::SeqCst);
+    let before = changes();
+    let release = harness.fake.hold(RECOVER_SECOND);
+    let core = harness.core.clone();
+    let recovering = tokio::spawn(async move { core.credit_agents().await });
+    eventually("the second recovery being asked for", || {
+        harness.fake.held(RECOVER_SECOND) == 1
+    })
+    .await;
+    assert_eq!(changes(), before + 2);
+
+    release.send(true).unwrap();
+    recovering.await.unwrap();
+    assert_eq!(changes(), before + 3);
+    harness.stop().await;
+}
+
+/// A queued retry is for the agent it was started for, not for whichever
+/// agent has its name by then.
+#[tokio::test]
+async fn a_queued_retry_does_not_pass_to_a_successor() {
+    let harness = incumbent().await;
+    harness.fake.set_failing(&["GET /v1/agent"]);
+    harness.core.credit_agents().await;
+    harness.fake.set_failing(&[]);
+    harness
+        .core
+        .store
+        .update(|store| {
+            let mut successor = store.registration_named(NAME).unwrap().clone();
+            let owner = store.agent_owners[&successor.agent_id].clone();
+            successor.agent_id = "successor-agent".into();
+            store.agent_owners.insert(successor.agent_id.clone(), owner);
+            store.update(successor);
+        })
+        .unwrap();
+
+    let reads = harness.fake.calls("GET", "/v1/agent").len();
+    discover(&harness, "second pass").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(harness.fake.calls("GET", "/v1/agent").len(), reads);
     harness.stop().await;
 }
 

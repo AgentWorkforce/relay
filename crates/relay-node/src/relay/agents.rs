@@ -386,9 +386,7 @@ impl Core {
     pub async fn credit_agents(&self) {
         // What waits on the account does not wait for Relaycast.
         self.agents_changed();
-        if self.recover_codex_owners().await {
-            self.agents_changed();
-        }
+        self.recover_codex_owners().await;
     }
 
     /// A Codex chat on a Cloud-linked workspace must be able to sync as its

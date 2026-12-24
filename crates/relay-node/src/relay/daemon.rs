@@ -216,7 +216,7 @@ pub struct Core {
     /// `idle` or `active`. Retried every lifecycle pass until the update
     /// succeeds, so an outage never leaves an ended agent shown active.
     pub(crate) presence_pending: std::sync::Mutex<std::collections::BTreeMap<String, &'static str>>,
-    /// Codex agents whose owner recovery could not be settled yet, by name.
+    /// Codex agents whose owner recovery could not be settled yet, by id.
     /// Tried again every discovery pass until Relaycast answers.
     pub(crate) codex_recovery_pending: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// Agents being renamed away from: what is already addressed to them

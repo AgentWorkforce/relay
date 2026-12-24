@@ -28,8 +28,8 @@ enum Recovery {
 }
 
 impl Core {
-    /// Whether any registered agent's owner was recovered.
-    pub(super) async fn recover_codex_owners(&self) -> bool {
+    /// Tells the account of each recovered owner as it comes back.
+    pub(super) async fn recover_codex_owners(&self) {
         let registrations = self.store.read(|store| {
             store
                 .registrations
@@ -41,11 +41,11 @@ impl Core {
                 .cloned()
                 .collect::<Vec<_>>()
         });
-        let mut recovered = false;
         for registration in registrations {
-            recovered |= self.recover_codex_owner(&registration).await;
+            if self.recover_codex_owner(&registration).await {
+                self.agents_changed();
+            }
         }
-        recovered
     }
 
     pub(super) fn recover_codex_owner_soon(&self, registration: &Registration) {
@@ -71,8 +71,11 @@ impl Core {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for name in pending {
-            let registration = self.store.read(|s| s.registration_named(&name).cloned());
+        for agent_id in pending {
+            let registration = self.store.read(|store| {
+                let mut rows = store.registrations.iter();
+                rows.find(|row| row.agent_id == agent_id).cloned()
+            });
             if let Some(registration) = registration {
                 self.recover_codex_owner_soon(&registration);
             }
@@ -88,9 +91,9 @@ impl Core {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(outcome, Recovery::Pending) {
-            pending.insert(registration.name.clone());
+            pending.insert(registration.agent_id.clone());
         } else {
-            pending.remove(&registration.name);
+            pending.remove(&registration.agent_id);
         }
         matches!(outcome, Recovery::Recovered)
     }
