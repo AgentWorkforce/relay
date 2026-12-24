@@ -1,0 +1,10 @@
+{
+  "number": 2523,
+  "title": "fix(relay-node): owner-inbox follow-ups: restart, account switch and #2521 review",
+  "author": "miyaontherelay",
+  "mergedAt": "2026-12-22T05:15:47Z",
+  "mergeCommit": "e7e3348f8e7f6e7cd9580a464b20773f17152ffa",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

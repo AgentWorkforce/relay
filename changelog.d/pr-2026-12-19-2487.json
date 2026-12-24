@@ -1,0 +1,10 @@
+{
+  "number": 2487,
+  "title": "feat(core): install Relay's Codex hook in every shared Codex home",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-19T17:10:02Z",
+  "mergeCommit": "c2bb973b79a61741ffcfe54a7b5c059dd11298ee",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

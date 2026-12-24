@@ -1,9 +1,9 @@
 /**
  * `agent-relay delegates`: name the agents that relay your approval for
- * named actions (owner-named trusted delegates), through Agent Relay Cloud's
- * human-only routes under `/api/v1/workspaces/{ws}/delegates`, with your own
- * Cloud login. Cloud refuses these routes for agent tokens, and while the
- * workspace's `delegation_enabled` is off (except list and revocation).
+ * named actions (owner-named trusted delegates) through Agent Relay Cloud's
+ * `/api/v1/workspaces/{ws}/delegates` routes. Cloud currently accepts a
+ * browser session or verified Desktop sign-in and refuses plain CLI logins.
+ * Cloud also enforces the workspace's delegation policy.
  */
 
 import { Command, InvalidArgumentError } from 'commander';
@@ -34,6 +34,7 @@ export const DELEGATION_CLASSES = [
   'external_comms',
   'prompt_approval',
   'config_change',
+  'push',
 ] as const;
 
 const WORKSPACE_PATTERN =
@@ -112,11 +113,31 @@ function canonicalBase(url: string): string {
   }
 }
 
+function describeRefusal(status: number, payload: unknown, scopeOperation?: 'list' | 'claim'): string {
+  const record = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {};
+  const error = typeof record.error === 'string' ? record.error : undefined;
+  const wireCode = typeof record.code === 'string' ? record.code : undefined;
+  const code = wireCode ?? error;
+  const message = typeof record.message === 'string' ? record.message : wireCode && error;
+  const refusal = `Agent Relay Cloud refused the request (${status}${code ? ` ${code}` : ''})`;
+  // Cloud uses the same generic refusal for plain CLI tokens and other
+  // callers it cannot authorize. Keep the scoped guidance conditional.
+  if (scopeOperation && status === 403 && code === 'forbidden' && (!message || message === 'Forbidden')) {
+    return (
+      `${refusal}. ` +
+      `A standard CLI login needs a scope issued by the workspace owner to ${scopeOperation} delegates. ` +
+      'Use the Cloud dashboard (Settings > Trusted delegates / Agent permissions) or sign in through Agent Relay Desktop.'
+    );
+  }
+  return `${refusal}${message ? `: ${message}` : '.'}`;
+}
+
 async function request(
   deps: DelegatesDependencies,
   path: string,
   init: RequestInit,
-  apiUrl?: string
+  apiUrl?: string,
+  scopeOperation?: 'list' | 'claim'
 ): Promise<unknown> {
   const { auth } = await deps.ensureCloudSession({ apiUrl: apiUrl ?? defaultApiUrl(), interactive: false });
   // An explicit --api-url must be the API base the stored login is for: a
@@ -130,14 +151,7 @@ async function request(
   const result = await deps.authorizedApiFetch(auth, path, init, { interactive: false });
   const payload = (await result.response.json().catch(() => null)) as unknown;
   if (!result.response.ok) {
-    const record = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {};
-    const code = typeof record.error === 'string' ? record.error : undefined;
-    const message = typeof record.message === 'string' ? record.message : undefined;
-    throw new Error(
-      `Agent Relay Cloud refused the request (${result.response.status}${code ? ` ${code}` : ''})${
-        message ? `: ${message}` : '.'
-      }`
-    );
+    throw new Error(describeRefusal(result.response.status, payload, scopeOperation));
   }
   return payload;
 }
@@ -194,7 +208,8 @@ export function registerDelegatesCommands(
             deps,
             workspacePath(options.workspace, options.all ? '?all=1' : ''),
             { method: 'GET' },
-            options.apiUrl
+            options.apiUrl,
+            'list'
           )
         );
       });
@@ -284,7 +299,9 @@ export function registerDelegatesCommands(
       .description('Start a claim: a one-time code an external bot completes with its own agent token')
   ).action(async (options: { workspace: string; apiUrl?: string }) => {
     await run(deps, async () => {
-      print(await request(deps, workspacePath(options.workspace, '/claims'), json({}), options.apiUrl));
+      print(
+        await request(deps, workspacePath(options.workspace, '/claims'), json({}), options.apiUrl, 'claim')
+      );
     });
   });
 }

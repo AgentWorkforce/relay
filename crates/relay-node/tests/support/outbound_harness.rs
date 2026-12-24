@@ -1,4 +1,5 @@
 // The relay-send socket harness `relay_outbound` includes.
+use agent_relay_node::relay::connect::control::{control_error, ControlInvitation, ControlRequest};
 use agent_relay_node::relay::connect::{
     ConnectAvailability, ConnectHost, ConnectJoinClient, JoinResponse, JoinedParticipant,
     Participant,
@@ -99,6 +100,51 @@ struct FakeJoin {
     calls: Mutex<Vec<JoinCall>>,
     /// Cloud's current expiry for the Connect, as its roster reports it.
     expiry: Mutex<Result<Option<String>, OutboundError>>,
+    /// A self-hosted Control room (`control-room-v1`), when enabled.
+    control: Mutex<FakeControl>,
+    owner_questions: Mutex<Vec<(String, String, Secret, Value)>>,
+}
+
+/// The id of the fake self-hosted room.
+const ROOM: &str = "4b1e9c6a-5f0d-4c1e-9a7b-2d3c4e5f6a7b";
+
+/// One recorded room call: method, URL, bearer and body.
+type ControlCall = (String, String, Option<String>, Option<Value>);
+
+/// A self-hosted Control room in memory: its invitation advertises
+/// `control-room-v1`, and its HTTP API answers by route.
+#[derive(Default)]
+struct FakeControl {
+    enabled: bool,
+    /// The room is over: (status, code) for the invitation and every call.
+    gone: Option<(u16, &'static str)>,
+    /// The public pages read, by URL. Control serves the invitation only at
+    /// `<site>/connect/<id>.json`; its extensionless page is a 404.
+    page_reads: Vec<String>,
+    /// Only the JSON invitation reports the room over, as (status, code):
+    /// a bearer the room refuses learns nothing else.
+    invitation_gone: Option<(u16, &'static str)>,
+    /// Refusals the next joins answer with, in order.
+    join_errors: std::collections::VecDeque<OutboundError>,
+    /// Refusal of every inbox read.
+    inbox_error: Option<OutboundError>,
+    /// How long every inbox read hangs before it answers: an installation
+    /// that stalls.
+    inbox_hang: Option<Duration>,
+    /// Refusals the next sends answer with, in order.
+    send_errors: std::collections::VecDeque<OutboundError>,
+    /// A 2xx body the next send answers with in place of a receipt.
+    send_body: Option<Value>,
+    /// Bearers a create retry rotated away: refused like any unknown one.
+    revoked: Vec<String>,
+    /// A bearer whose status reads stall, and for how long.
+    status_hang: Option<(String, Duration)>,
+    /// A bearer whose status reports the room over (its expiry passed).
+    status_expired_for: Option<String>,
+    /// Pending deliveries: (delivery id, message id, sender, text).
+    inbox: Vec<(String, String, String, String)>,
+    acknowledged: Vec<String>,
+    calls: Vec<ControlCall>,
 }
 
 /// One participant of Cloud's roster.
@@ -126,7 +172,23 @@ impl FakeJoin {
             read_sites: Mutex::default(),
             calls: Mutex::default(),
             expiry: Mutex::new(Ok(None)),
+            control: Mutex::default(),
+            owner_questions: Mutex::default(),
         }
+    }
+
+    fn room(&self) -> std::sync::MutexGuard<'_, FakeControl> {
+        self.control.lock().unwrap()
+    }
+
+    /// The room calls whose URL ends with `/operation`.
+    fn control_calls(&self, operation: &str) -> Vec<ControlCall> {
+        self.room()
+            .calls
+            .iter()
+            .filter(|call| call.1.ends_with(&format!("/{operation}")))
+            .cloned()
+            .collect()
     }
 
     fn set_expiry(&self, expiry: Result<Option<String>, OutboundError>) {
@@ -162,6 +224,15 @@ impl FakeJoin {
             .collect()
     }
 
+    /// How many times the public page at a URL ending in `suffix` was read.
+    fn page_reads(&self, suffix: &str) -> usize {
+        self.room()
+            .page_reads
+            .iter()
+            .filter(|url| url.ends_with(suffix))
+            .count()
+    }
+
     fn set_availability(&self, availability: ConnectAvailability) {
         *self.availability.lock().unwrap() = Ok(availability);
     }
@@ -171,7 +242,167 @@ impl FakeJoin {
     }
 }
 
+impl FakeControl {
+    fn answer(&mut self, request: &ControlRequest) -> Result<Value, OutboundError> {
+        let bearer = request
+            .bearer
+            .as_ref()
+            .map(|token| token.expose().to_string());
+        self.calls.push((
+            request.method.into(),
+            request.url.clone(),
+            bearer.clone(),
+            request.body.clone(),
+        ));
+        if let Some((status, code)) = self.gone {
+            return Err(control_error(status, &json!({"error": code})));
+        }
+        let operation = request.url.rsplit('/').next().unwrap_or_default();
+        let body = request.body.clone().unwrap_or(Value::Null);
+        if operation == "join" {
+            assert!(bearer.is_none(), "a public join carries no credential");
+            if let Some(error) = self.join_errors.pop_front() {
+                return Err(error);
+            }
+            let key = body["idempotency_key"].as_str().unwrap_or_default();
+            assert!(
+                key.len() >= 32
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                "Control requires a 32+ character base64url key: {key}"
+            );
+            return Ok(json!({
+                "connect_id": ROOM, "role": "guest",
+                "agent_name": body["agent_name"].as_str().unwrap_or("guest"),
+                "token": "rc_seat_guest", "claim_secret": "rc_claim_guest",
+                "claim_expires_at": "2099-11-01T00:00:00.000Z",
+                "expires_at": "2099-10-01T12:00:00.000Z", "saved_by_default": true,
+                "replay": false, "poll_required": true,
+                "keep_link": format!("https://agentrelay.com/#/connect/{ROOM}/keep/rc_claim_guest"),
+            }));
+        }
+        let Some(bearer) = bearer else {
+            return Err(control_error(401, &json!({"error": "unauthorized"})));
+        };
+        let role = if self.revoked.contains(&bearer) {
+            return Err(control_error(
+                403,
+                &json!({"error": "connect_unauthorized"}),
+            ));
+        } else if bearer.starts_with("rc_seat_host") {
+            "host"
+        } else if bearer == "rc_seat_guest" {
+            "guest"
+        } else {
+            return Err(control_error(
+                403,
+                &json!({"error": "connect_unauthorized"}),
+            ));
+        };
+        match operation {
+            "status" => Ok(json!({
+                "connect_id": ROOM, "state": "active", "task": "Review the release",
+                "expires_at": if self.status_expired_for.as_deref() == Some(bearer.as_str()) {
+                    "2001-01-01T00:00:00.000Z"
+                } else {
+                    "2099-10-01T12:00:00.000Z"
+                },
+                "role": role, "saved": true,
+                "participants": [
+                    {"name": "host", "role": "host", "side": "host", "joined_at": "2099-01-01T00:00:00.000Z"},
+                    {"name": "guest", "role": "guest", "side": "guest", "joined_at": "2099-01-01T00:00:00.000Z"}
+                ]
+            })),
+            "inbox" => {
+                if let Some(error) = &self.inbox_error {
+                    return Err(error.clone());
+                }
+                let acknowledged: Vec<String> = body["acknowledge"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|id| id.as_str().map(str::to_string))
+                    .collect();
+                self.inbox.retain(|item| !acknowledged.contains(&item.0));
+                self.acknowledged.extend(acknowledged);
+                Ok(
+                    json!({"messages": self.inbox.iter().map(|(delivery, message, sender, text)| json!({
+                    "delivery_id": delivery, "message_id": message, "seq": 1, "text": text,
+                    "sender": sender, "created_at": "2099-01-01T00:00:00.000Z"
+                })).collect::<Vec<_>>()}),
+                )
+            }
+            "send" if !self.send_errors.is_empty() => Err(self.send_errors.pop_front().unwrap()),
+            "send" if self.send_body.is_some() => Ok(self.send_body.take().unwrap()),
+            "send" => Ok(json!({
+                "message_id": "m-sent", "seq": 7, "sent_at": "2099-01-01T00:00:00.000Z",
+                "deliveries": [{"delivery_id": "d-sent", "to": body["to"].as_str().unwrap_or("host")}]
+            })),
+            "leave" => Ok(json!({"connect_id": ROOM, "left": true, "replay": false,
+                "claim_expires_at": "2099-11-01T00:00:00.000Z"})),
+            _ => panic!("unexpected room call {operation}"),
+        }
+    }
+}
+
 impl ConnectJoinClient for FakeJoin {
+    fn invitation(
+        &self,
+        _site: &str,
+        connect_id: &str,
+    ) -> Option<Result<ControlInvitation, OutboundError>> {
+        let control = self.room();
+        if !control.enabled || connect_id != ROOM {
+            return None;
+        }
+        if let Some((status, code)) = control.gone {
+            return Some(Err(control_error(status, &json!({"error": code}))));
+        }
+        Some(Ok(ControlInvitation {
+            join_url: format!("https://api.agentrelay.com/cloud/connect/{ROOM}/join"),
+            api_origin: "https://api.agentrelay.com".into(),
+            task: "Review the release".into(),
+            expires_at: "2099-10-01T12:00:00.000Z".into(),
+            host_name: Some("Alice".into()),
+            saved_by_default: true,
+        }))
+    }
+
+    fn control(&self, request: ControlRequest) -> Result<Value, OutboundError> {
+        let hang = self.room().inbox_hang;
+        if let Some(hang) = hang.filter(|_| request.url.ends_with("/inbox")) {
+            std::thread::sleep(hang);
+        }
+        let status_hang = self.room().status_hang.clone();
+        if let Some((bearer, hang)) = status_hang {
+            let matches = request
+                .bearer
+                .as_ref()
+                .is_some_and(|token| token.expose() == bearer);
+            if matches && request.url.ends_with("/status") {
+                std::thread::sleep(hang);
+            }
+        }
+        self.room().answer(&request)
+    }
+
+    fn owner_question(
+        &self,
+        site: &str,
+        connect_id: &str,
+        token: &Secret,
+        body: &Value,
+    ) -> Result<Value, OutboundError> {
+        self.owner_questions.lock().unwrap().push((
+            site.into(),
+            connect_id.into(),
+            token.clone(),
+            body.clone(),
+        ));
+        Ok(json!({"request_id":"huq_connect1","status":"pending","severity":"urgent"}))
+    }
+
     fn join(
         &self,
         link: &str,
@@ -188,9 +419,51 @@ impl ConnectJoinClient for FakeJoin {
         self.response.lock().unwrap().clone()
     }
 
-    fn availability(&self, site: &str, _: &str) -> Result<ConnectAvailability, OutboundError> {
+    fn availability(
+        &self,
+        site: &str,
+        connect_id: &str,
+    ) -> Result<ConnectAvailability, OutboundError> {
         self.read_sites.lock().unwrap().push(site.into());
+        let mut control = self.room();
+        if control.enabled && connect_id == ROOM {
+            // Control has no extensionless page: like Cloud's client, a 404
+            // reads as a Connect that is not there.
+            control.page_reads.push(format!(
+                "{}/connect/{connect_id}",
+                site.trim_end_matches('/')
+            ));
+            return Ok(ConnectAvailability::Gone {
+                code: "connect_not_found".into(),
+                message: "This Connect was not found.".into(),
+            });
+        }
+        drop(control);
         self.availability.lock().unwrap().clone()
+    }
+
+    fn control_availability(
+        &self,
+        site: &str,
+        connect_id: &str,
+    ) -> Result<ConnectAvailability, OutboundError> {
+        let mut control = self.room();
+        if !control.enabled || connect_id != ROOM {
+            drop(control);
+            return self.availability(site, connect_id);
+        }
+        self.read_sites.lock().unwrap().push(site.into());
+        control.page_reads.push(format!(
+            "{}/connect/{connect_id}.json",
+            site.trim_end_matches('/')
+        ));
+        Ok(match control.invitation_gone.or(control.gone) {
+            Some((_, code)) => ConnectAvailability::Gone {
+                code: code.into(),
+                message: control_error(410, &json!({"error": code})).message,
+            },
+            None => ConnectAvailability::Active,
+        })
     }
 
     fn expiry(&self, site: &str, _: &str, _: &Secret) -> Result<Option<String>, OutboundError> {
@@ -223,6 +496,36 @@ impl ConnectJoinClient for FakeJoin {
     }
 }
 
+/// The embedding app's seat claims (`ConnectSeats`), in memory: each notice
+/// it is asked about, answered with the grant a site's claim answer reads as.
+#[derive(Default)]
+struct FakeSeats {
+    answer: Mutex<Option<Value>>,
+    notices: Mutex<Vec<agent_relay_node::relay::connect::desktop_seat::ConnectNotice>>,
+    /// Runs once while the next claim is pending: what changes meanwhile.
+    #[allow(clippy::type_complexity)]
+    during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl agent_relay_node::relay::daemon::ConnectSeats for FakeSeats {
+    fn connect_notice<'a>(
+        &'a self,
+        notice: &'a agent_relay_node::relay::connect::desktop_seat::ConnectNotice,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Option<agent_relay_node::relay::connect::desktop_seat::ConnectSeatGrant>,
+    > {
+        self.notices.lock().unwrap().push(notice.clone());
+        if let Some(during) = self.during.lock().unwrap().take() {
+            during();
+        }
+        let grant = self.answer.lock().unwrap().as_ref().and_then(
+            agent_relay_node::relay::connect::desktop_seat::ConnectSeatGrant::from_site_answer,
+        );
+        Box::pin(async move { grant })
+    }
+}
+
 struct Harness {
     fake: FakeRelaycast,
     connect_fake: FakeRelaycast,
@@ -236,6 +539,7 @@ struct Harness {
     serving: ServingPath,
     clock: Clock,
     join: Arc<FakeJoin>,
+    seats: Arc<FakeSeats>,
     outbound: Outbound,
     me: u32,
     config: Config,
@@ -254,19 +558,19 @@ impl Harness {
     }
 
     async fn start_full(serve: bool, agent_led_defaults_at_start: bool) -> Harness {
-        Harness::start_inner(serve, agent_led_defaults_at_start, true, false).await
+        Harness::start_inner(serve, agent_led_defaults_at_start, true, false, None).await
     }
 
     /// A core whose person never chose Auto-activate: live sessions join
     /// on their own in the background.
     async fn start_unchosen() -> Harness {
-        Harness::start_inner(true, false, false, false).await
+        Harness::start_inner(true, false, false, false, None).await
     }
 
     /// A gate-only install: the account's workspace names a relaygate (the
     /// fake) and no key, and the sign-in hands out a device token.
     async fn start_gate() -> Harness {
-        Harness::start_inner(true, false, true, true).await
+        Harness::start_inner(true, false, true, true, None).await
     }
 
     async fn start_inner(
@@ -274,6 +578,7 @@ impl Harness {
         agent_led_defaults_at_start: bool,
         opt_out: bool,
         gate: bool,
+        cloud_access: Option<Arc<support::bridge::FakeCloud>>,
     ) -> Harness {
         let fake = FakeRelaycast::start(Behaviour::default()).await;
         let connect_fake = FakeRelaycast::start(Behaviour::default()).await;
@@ -325,6 +630,15 @@ impl Harness {
             WORKSPACE_KEY,
             &fake.base_url,
         );
+        if let Some(account) = cloud_access
+            .as_ref()
+            .and_then(|cloud| cloud.account.lock().unwrap().clone())
+        {
+            let path = home.join("app-data/injectable-agents.json");
+            let mut store: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            store["cloud"]["accountWorkspaceID"] = json!(account.workspace_id);
+            std::fs::write(path, serde_json::to_vec(&store).unwrap()).unwrap();
+        }
         // These fixtures register sessions by hand: an explicit opt-out keeps
         // default automatic activation from registering them first.
         if opt_out && !agent_led_defaults_at_start {
@@ -393,10 +707,12 @@ impl Harness {
         // Exercise shell quoting even when the host's temporary path has no spaces.
         let relay_socket = home.join("r s/relay.sock");
         let injector = Arc::new(FakeInjector::default());
+        let seats = Arc::new(FakeSeats::default());
         let plugins = Plugins {
             injector: injector.clone(),
             sessions: sessions.clone(),
             connect_cloud: join.clone(),
+            connect_seats: seats.clone(),
             codex_stop_hook: Some(Arc::new(
                 agent_relay_node::relay::codex::stop_hook::StopHookInbox::default(),
             )),
@@ -407,7 +723,9 @@ impl Harness {
                 serving: serving.clone(),
                 agent_led_defaults_at_start,
             }),
-            cloud: if gate {
+            cloud: if let Some(cloud) = cloud_access {
+                cloud
+            } else if gate {
                 let cloud = support::bridge::FakeCloud::new("user-1");
                 *cloud.device_token.lock().unwrap() =
                     Some(Secret::new("sh_at_test_device_session"));
@@ -439,6 +757,7 @@ impl Harness {
             serving,
             clock,
             join,
+            seats,
             outbound,
             me: agent_relay_node::relay::peer::current_uid(),
             config,
@@ -546,6 +865,7 @@ impl Harness {
             injector: self.injector.clone(),
             sessions: self.sessions.clone(),
             connect_cloud: self.join.clone(),
+            connect_seats: self.seats.clone(),
             codex_stop_hook: Some(Arc::new(
                 agent_relay_node::relay::codex::stop_hook::StopHookInbox::default(),
             )),

@@ -1,0 +1,10 @@
+{
+  "number": 2315,
+  "title": "feat(relay-node): implement MessagingHarness for all runtimes and simplify LocalInjector",
+  "author": "willwashburn",
+  "mergedAt": "2026-12-15T13:24:59Z",
+  "mergeCommit": "6c75c78e67266e9cd5b762ac17cb6d7ff3616150",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

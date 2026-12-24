@@ -68,6 +68,33 @@ fn a_command_vouches_for_the_process_its_chat_started_while_it_runs() {
     assert!(!watch.vouch(A, CALL, &shell(500)));
 }
 
+#[test]
+fn native_consumption_turn_requires_live_provider_metadata_and_exact_kernel_witness() {
+    let mut watch = subscribed(A);
+    let mut event = command("item/started", A, CALL, "inProgress");
+    // An ordinary command can be attributed without a usable turn. That
+    // must never silently upgrade to a consumption assertion.
+    watch.on_message(&event, Instant::now());
+    assert!(watch.vouch(A, CALL, &shell(500)));
+    assert_eq!(watch.consuming_turn(A, CALL, &shell(500)), None);
+    event["params"]["turnId"] = json!(B);
+    watch.on_message(&event, Instant::now());
+    assert_eq!(
+        watch.consuming_turn(A, CALL, &shell(500)).as_deref(),
+        Some(B)
+    );
+    assert_eq!(watch.consuming_turn(B, CALL, &shell(500)), None);
+    assert_eq!(watch.consuming_turn(A, CALL, &shell(501)), None);
+    let mut reused = shell(500);
+    reused.start += 1;
+    assert_eq!(watch.consuming_turn(A, CALL, &reused), None);
+    watch.on_message(
+        &command("item/completed", A, CALL, "completed"),
+        Instant::now(),
+    );
+    assert_eq!(watch.consuming_turn(A, CALL, &shell(500)), None);
+}
+
 // A process that copied another chat's tags is not the process the
 // app-server started for that command.
 #[test]
@@ -250,4 +277,42 @@ fn call_ids_are_short_plain_tokens() {
     assert!(!is_call_id(""));
     assert!(!is_call_id("exec 1"));
     assert!(!is_call_id(&"x".repeat(129)));
+}
+
+/// A target trusted when it was set but not at launch (a watched home's grant
+/// withdrawn since) is cleared and never run; a trusted one is launched.
+#[test]
+fn a_target_no_longer_trusted_is_cleared_not_launched() {
+    use crate::relay::codex::runner::tests::FakeRunner;
+    let shared = Shared {
+        watch: Mutex::new(None),
+        changed: Condvar::new(),
+        target: Mutex::new(Some(Target {
+            executable: PathBuf::from("/home/me/.codex-2/packages/1/bin/codex"),
+            home: PathBuf::from("/home/me/.codex"),
+            sqlite_home: PathBuf::from("/home/me/.codex"),
+        })),
+        answers: Mutex::new(answer::AnswerTap::default()),
+    };
+    let runner = FakeRunner::default();
+    let mut failures = 0;
+    let error = connect(&shared, &runner, &|_: &Path| false, &mut failures).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    assert!(runner.proxies.lock().unwrap().is_empty());
+    assert!(current_target(&shared).is_none());
+    // Nothing to launch until discovery names a target again.
+    let error = connect(&shared, &runner, &|_: &Path| true, &mut failures).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+    *shared.target.lock().unwrap() = Some(Target {
+        executable: PathBuf::from("/usr/local/bin/codex"),
+        home: PathBuf::from("/home/me/.codex"),
+        sqlite_home: PathBuf::from("/home/me/.codex"),
+    });
+    // Trusted: launched (the fake has no stream to give).
+    let error = connect(&shared, &runner, &|_: &Path| true, &mut failures).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+    assert_eq!(
+        *runner.proxies.lock().unwrap(),
+        vec![PathBuf::from("/usr/local/bin/codex")]
+    );
 }

@@ -268,3 +268,57 @@ describe('cloud worker local execution opt-in', () => {
     expect(h.fetchImpl).not.toHaveBeenCalled();
   });
 });
+
+it.each([false, true])(
+  'builtin CLI advertises resolved daemon readiness and keeps legacy work available (daemon ready: %s)',
+  async (ready) => {
+    const h = harness();
+    h.deps.env.RELAYFLOWD_BIN = ready
+      ? process.execPath
+      : path.join(h.deps.env.AGENT_RELAY_HOME!, 'removed-daemon');
+    const bodies: unknown[] = [];
+    const heartbeats: Headers[] = [];
+    const original = h.fetchImpl;
+    const fetchImpl = vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
+      if (String(input).endsWith('/register')) {
+        bodies.push(JSON.parse(String(init?.body)));
+        return Response.json(WORKER);
+      }
+      if (String(input).endsWith('/heartbeat')) heartbeats.push(new Headers(init?.headers));
+      return original(input, init);
+    }) as typeof fetch;
+    const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    try {
+      Object.defineProperty(process, 'platform', { ...descriptor, value: 'linux' });
+      const program = new Command().exitOverride();
+      registerCloudWorkerCommands(program.command('cloud'), { ...h.deps, fetchImpl });
+      await program.parseAsync(
+        [
+          'cloud',
+          'worker',
+          'register',
+          '--name',
+          'fixture',
+          '--base-url',
+          WORKER.baseUrl,
+          '--token',
+          'fixture-enrollment',
+        ],
+        { from: 'user' }
+      );
+      await program.parseAsync(
+        ['cloud', 'worker', 'start', '--worker-id', WORKER.workerId, '--base-url', WORKER.baseUrl, '--once'],
+        { from: 'user' }
+      );
+    } finally {
+      Object.defineProperty(process, 'platform', descriptor);
+    }
+    expect(bodies).toMatchObject([{ hostInfo: { flowRuntimeV2: ready } }]);
+    expect(heartbeats.length).toBeGreaterThan(0);
+    for (const headers of heartbeats) expect(headers.has('x-agent-relay-flow-runtime')).toBe(ready);
+    expect(h.spawnProcess).toHaveBeenCalledOnce();
+    expect(h.statuses.map((s) => s.phase)).toEqual(['running', 'completed']);
+    if (!ready)
+      expect(h.deps.error).toHaveBeenCalledWith(expect.stringContaining('Hosted Flows v2 is unavailable'));
+  }
+);

@@ -126,6 +126,9 @@ fn session_lock_variants(config: &DevinConfig) -> Vec<PathBuf> {
 }
 
 pub(crate) mod hook_command;
+pub mod inbox;
+pub(crate) mod pending;
+pub use pending::PendingMessage;
 /// A Devin session id as a lock file names it: lowercase letters, digits
 /// and dashes, starting and ending alphanumeric, at most 128 bytes.
 mod session_id;
@@ -481,8 +484,11 @@ pub(crate) fn send_with_legacy_dev(
     if let Some(reason) = platform::unsupported(DEVIN) {
         return InjectOutcome::Refused(reason);
     }
-    if !is_session_id(session_id) {
+    if !is_session_id(session_id) || message_id.is_empty() {
         return InjectOutcome::Refused("invalid Devin session id".into());
+    }
+    if text.trim().is_empty() {
+        return InjectOutcome::Refused("invalid Devin message size".into());
     }
     if let Some(outcome) = crate::relay::harness::devin::deliver_with_legacy_dev(
         config,
@@ -494,38 +500,29 @@ pub(crate) fn send_with_legacy_dev(
     ) {
         return outcome;
     }
-    let nonce: String = message_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .take(120)
-        .collect();
-    let nonce = if nonce.is_empty() {
-        format!(
-            "{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|since| since.as_nanos())
-                .unwrap_or(0)
-        )
-    // Sanitizing can make distinct ids share a name (`a/b`, `a:c` → `a-c`):
-    // a hash of the raw id keeps the file one-per-message.
-    } else if nonce != message_id {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        message_id.hash(&mut hasher);
-        format!("{nonce}-{:x}", hasher.finish())
-    } else {
-        nonce
-    };
-    let name = format!("{session_id}.{nonce}.msg");
+    match std::fs::metadata(&config.data_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return InjectOutcome::Waiting("that Devin session is not running".into())
+        }
+        Err(_) => return InjectOutcome::Retry("Could not inspect Devin's data root.".into()),
+        Ok(meta) if !meta.is_dir() => {
+            return InjectOutcome::Retry("Devin's data root is unavailable.".into())
+        }
+        Ok(_) => {}
+    }
+    let name = inbox::message_file(session_id, message_id);
     let inbox = config.inbox();
     let target = inbox.join(&name);
+    // Route selection and staging share the hook/ACP claim lock. A racing
+    // claimant cannot remove a staged file between observation and the pipe
+    // fallback and make one delivery take both routes.
+    let _route = match inbox::route_lock(&inbox) {
+        Ok(lock) => lock,
+        Err(_) => return InjectOutcome::Retry("could not lock Devin's inbox".into()),
+    };
+    if let Some(outcome) = inbox::observe_source_locked(&inbox, table, session_id, &name, text) {
+        return outcome;
+    }
     // A delivery id hands off exactly once. `Accepted` is retried by the
     // delivery runtime until the delivery leaves its queue, so a repeat
     // `send` for the same id must converge rather than stage again: a
@@ -535,9 +532,37 @@ pub(crate) fn send_with_legacy_dev(
     if inbox.join(DRAINED_DIR).join(&name).exists() {
         return InjectOutcome::Delivered;
     }
+    match inbox::recovery::retained(&inbox, &name) {
+        Ok(Some(path)) => return InjectOutcome::Refused(format!("This older oversized Devin message is retained for recovery at {}. It was not automatically delivered.",path.display())),
+        Err(_) => return InjectOutcome::Retry("Could not inspect Devin's retained message; its delivery remains queued.".into()),
+        Ok(None) => {},
+    }
+    match inbox::recovery::oversized_locked(&inbox, &target) {
+        Ok(Some(path)) => return InjectOutcome::Refused(format!("This older oversized Devin message is retained for recovery at {}. It was not automatically delivered.",path.display())),
+        Err(_) => return InjectOutcome::Retry("Could not inspect Devin's staged message; its delivery remains queued.".into()),
+        Ok(None) => {},
+    }
     if target.exists() {
+        match inbox::staged_body_matches(&target, text) {
+            Ok(true) => {}
+            Ok(false) => {
+                return InjectOutcome::Refused(
+                    "The same Devin message ID was reused with a different body.".into(),
+                )
+            }
+            Err(_) => {
+                return InjectOutcome::Retry(
+                    "Could not read Devin's staged message; its delivery remains queued.".into(),
+                )
+            }
+        }
         return InjectOutcome::Accepted(
-            "in the session's inbox; its next lifecycle hook boundary drains it".into(),
+            "in Devin's local inbox; delivery has not yet been confirmed".into(),
+        );
+    }
+    if text.len() as u64 > inbox::MAX_TEXT {
+        return InjectOutcome::Refused(
+            "The Devin message exceeds the supported size; it was not staged.".into(),
         );
     }
     let Some(held) = held(config, table, uid, session_id) else {
@@ -550,6 +575,9 @@ pub(crate) fn send_with_legacy_dev(
             // session's durable queue, which loses nothing the pipe would.
             Err(_) => {}
         }
+    }
+    if let Some(waiting) = inbox::capacity_outcome(&inbox) {
+        return waiting;
     }
     let staging = inbox.join(format!(".{name}.tmp"));
     if let Err(error) = std::fs::create_dir_all(&inbox) {
@@ -628,6 +656,18 @@ const QUESTION_MATCHER: &str = "^ask_user_question$";
 /// How long Devin waits for the question hook, in seconds: past the hook
 /// client's own wait (`cli::QUESTION_HOOK_WAIT`).
 pub const QUESTION_TIMEOUT_SECS: u64 = 30;
+/// The question hook's own flag on `devin-hook`. A build from before the
+/// question hook stood apart from delivery counts any plain `devin-hook`
+/// command as its delivery hooks being on; it does not know this command,
+/// so after a rollback it neither reads delivery on nor takes questions
+/// over.
+pub const QUESTION_FLAG: &str = "--question";
+/// Ends the question hook's command. An older helper rejects
+/// `QUESTION_FLAG` with exit code 2, which Devin reads as "block the tool";
+/// this turns any failure into 1, which Devin only logs, so after a
+/// rollback Devin asks its questions itself. This build's question hook
+/// always exits 0 (it blocks through its output).
+pub const QUESTION_GUARD: &str = "|| exit 1";
 
 /// Devin's answer for the question hook from `POST /claude/question`'s
 /// answer: a block with the reason once the question went to the inbox,
@@ -636,55 +676,6 @@ pub fn question_hook_output(http_status: u16, body: &[u8]) -> Option<serde_json:
     let claude = crate::relay::claude::session_hook::question_hook_output(http_status, body);
     let reason = claude["hookSpecificOutput"]["permissionDecisionReason"].as_str()?;
     Some(serde_json::json!({"decision": "block", "reason": reason}))
-}
-
-/// One queued message: its inbox file and its text, read but still in
-/// place until the hook's answer is written.
-struct Pending {
-    path: PathBuf,
-    text: String,
-}
-
-/// Each `<session>.<msg>.msg` the inbox holds, oldest staged first — the
-/// file's own mtime, since the message id in its name carries no order.
-/// Nothing is removed here: `settle` tombstones the files once the answer
-/// they fed is written, so a failed or partial write loses nothing. A
-/// `no-session` or malformed id drains nothing: only a real session's
-/// files are touched.
-fn pending_in(inbox: &Path, session_id: &str) -> Vec<Pending> {
-    if !is_session_id(session_id) {
-        return Vec::new();
-    }
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(inbox)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| {
-                            name.starts_with(&format!("{session_id}.")) && name.ends_with(".msg")
-                        })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    paths.sort_by(|a, b| {
-        let stamped = |path: &PathBuf| {
-            std::fs::metadata(path)
-                .and_then(|meta| meta.modified())
-                .ok()
-        };
-        stamped(a).cmp(&stamped(b)).then_with(|| a.cmp(b))
-    });
-    paths
-        .into_iter()
-        .filter_map(|path| {
-            let text = std::fs::read_to_string(&path).ok()?.trim().to_string();
-            (!text.is_empty()).then_some(Pending { path, text })
-        })
-        .collect()
 }
 
 /// The hook's answer to one lifecycle `payload` (what Devin writes on the
@@ -719,7 +710,8 @@ pub(crate) fn hook_answer_in(
         return None;
     }
     let session_id = payload["session_id"].as_str().unwrap_or("");
-    let drained = pending_in(inbox, session_id);
+    let consumer = inbox::Consumer::hook().ok()?;
+    let drained = inbox::claim_in(inbox, session_id, &consumer, 32).ok()?;
     if drained.is_empty() {
         return None;
     }
@@ -795,6 +787,17 @@ pub fn settle(paths: &[PathBuf]) {
         }
     };
     for path in paths {
+        if path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            == Some("claimed")
+        {
+            // A managed consumer and a lifecycle hook share the same durable
+            // claim. Only this hook's own positively written answer settles it.
+            let _ = inbox::settle_hook(path);
+            continue;
+        }
         let Some((inbox, name)) = path.parent().zip(path.file_name()) else {
             continue;
         };
@@ -831,6 +834,13 @@ fn prune_drained(drained: &Path) {
 /// The store key and `settings.get`/`settings.set` name.
 pub const SETTING: &str = "devin_direct_delivery";
 
+/// How long a change to Devin's `config.json` waits for another Agent
+/// Relay's (`DevinSettings::config_lock`).
+#[cfg(not(test))]
+const CONFIG_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(test)]
+const CONFIG_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Devin's product name, as its harness descriptor gives it.
 const DEVIN: &str = crate::relay::harness::devin::DESCRIPTOR.label;
 
@@ -842,6 +852,10 @@ pub struct DevinSettings {
     config: DevinConfig,
     command: String,
     lock: std::sync::Mutex<()>,
+    /// Whether reclaim puts the question hook in where Devin has run and
+    /// nobody turned Devin on (`Self::reclaim`). Off for a core `relay init`
+    /// manages: it writes only to the tools the person chose (`--tools`).
+    question_hook_unasked: bool,
 }
 
 impl DevinSettings {
@@ -850,7 +864,16 @@ impl DevinSettings {
             config: config.clone(),
             command,
             lock: std::sync::Mutex::new(()),
+            question_hook_unasked: true,
         }
+    }
+
+    /// `unasked` false (a core `relay init` manages) leaves Devin's
+    /// `config.json` alone until `devin_direct_delivery` is turned on, the
+    /// way the other tools' hooks wait for theirs.
+    pub fn with_question_hook_unasked(mut self, unasked: bool) -> DevinSettings {
+        self.question_hook_unasked = unasked;
+        self
     }
 
     /// The hook command for `executable`.
@@ -900,7 +923,7 @@ impl DevinSettings {
     }
 
     /// Every command Devin runs at a hook boundary that is this build's,
-    /// across all events.
+    /// across all events, the question hook's included.
     fn our_commands<'a>(
         &self,
         hooks: &'a serde_json::Map<String, serde_json::Value>,
@@ -914,6 +937,9 @@ impl DevinSettings {
             .collect()
     }
 
+    /// Whether this build's delivery hooks are in: a command of ours at one
+    /// of `HOOK_EVENTS`. The question hook alone is not delivery, so it
+    /// never reads the setting on.
     fn hook_enabled(&self) -> bool {
         self.read_object()
             .ok()
@@ -921,7 +947,14 @@ impl DevinSettings {
                 object
                     .get("hooks")
                     .and_then(serde_json::Value::as_object)
-                    .map(|hooks| !self.our_commands(hooks).is_empty())
+                    .map(|hooks| {
+                        let delivery: serde_json::Map<String, serde_json::Value> = hooks
+                            .iter()
+                            .filter(|(event, _)| HOOK_EVENTS.contains(&event.as_str()))
+                            .map(|(event, groups)| (event.clone(), groups.clone()))
+                            .collect();
+                        !self.our_commands(&delivery).is_empty()
+                    })
             })
             .unwrap_or(false)
     }
@@ -999,16 +1032,22 @@ impl DevinSettings {
     }
 
     /// Adds the question hook to `hooks`, after the person's own PreToolUse
-    /// groups. Best-effort: a PreToolUse value that is not a list is left
-    /// as it is, the other hooks still go in, and Devin asks its questions
-    /// itself. Whether it was added.
+    /// groups. A PreToolUse value that is one group (an object) or `null`
+    /// is merged: the person's group is kept as the list's first. Any other
+    /// value is left as it is, the other hooks still go in, and Devin asks
+    /// its questions itself. Whether it was added.
     fn add_question_hook(&self, hooks: &mut serde_json::Map<String, serde_json::Value>) -> bool {
         let groups = hooks
             .entry(QUESTION_EVENT)
             .or_insert_with(|| serde_json::json!([]));
+        match groups {
+            serde_json::Value::Null => *groups = serde_json::json!([]),
+            serde_json::Value::Object(_) => *groups = serde_json::json!([groups.take()]),
+            _ => {}
+        }
         let Some(groups) = groups.as_array_mut() else {
             crate::relay::diagnostics::write(format_args!(
-                "relay: Devin's {QUESTION_EVENT} hooks are not a list; its questions stay in Devin"
+                "relay: Devin's {QUESTION_EVENT} hooks are not a list or a group; its questions stay in Devin"
             ));
             return false;
         };
@@ -1016,45 +1055,85 @@ impl DevinSettings {
         true
     }
 
+    /// Whether `group` is an Agent Relay question hook, this build's or
+    /// another's (another Agent Relay on this computer, or an earlier
+    /// build's plain `devin-hook` group): one runs, and another build's is
+    /// never touched (`SettingsExtension::reclaim`).
+    fn is_a_question_hook(&self, group: &serde_json::Value) -> bool {
+        group["matcher"] == QUESTION_MATCHER
+            && group["hooks"].as_array().is_some_and(|hooks| {
+                !hooks.is_empty()
+                    && hooks
+                        .iter()
+                        .all(|hook| hook["command"].as_str().is_some_and(|c| self.is_ours(c)))
+            })
+    }
+
     /// The group the question hook is: `ask_user_question` alone, with a
     /// longer timeout.
     fn question_entry(&self) -> serde_json::Value {
         serde_json::json!({
             "matcher": QUESTION_MATCHER,
-            "hooks": [{"type": "command", "command": self.command,
+            "hooks": [{"type": "command", "command": format!("{} {QUESTION_FLAG} {QUESTION_GUARD}", self.command),
                 "timeout": QUESTION_TIMEOUT_SECS}],
         })
     }
 
-    /// Whether the hooks are in but the question hook is not: an install
-    /// from before it, brought up to date by [`Self::reclaim`].
+    /// Whether no Agent Relay question hook is in `config.json` where one
+    /// could go: no `hooks`, or a `hooks` object whose PreToolUse is absent,
+    /// `null`, one group or a list without one (`is_a_question_hook`: any
+    /// build's counts, so two builds never take turns rewriting it). Brought
+    /// up to date by [`Self::reclaim`], whether or not the delivery hooks are
+    /// on.
     fn missing_question_hook(&self) -> bool {
         self.read_object().ok().is_some_and(|object| {
-            let Some(hooks) = object.get("hooks").and_then(serde_json::Value::as_object) else {
-                return false;
+            let hooks = match object.get("hooks") {
+                None => return true,
+                Some(serde_json::Value::Object(hooks)) => hooks,
+                Some(_) => return false,
             };
-            !self.our_commands(hooks).is_empty()
-                && hooks
-                    .get(QUESTION_EVENT)
-                    .is_none_or(serde_json::Value::is_array)
-                && !hooks
-                    .get(QUESTION_EVENT)
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|groups| groups.contains(&self.question_entry()))
+            match hooks.get(QUESTION_EVENT) {
+                None | Some(serde_json::Value::Null | serde_json::Value::Object(_)) => true,
+                Some(serde_json::Value::Array(groups)) => {
+                    // None, or copies a profile build used to add on each
+                    // refresh: brought back to one.
+                    groups
+                        .iter()
+                        .filter(|group| self.is_a_question_hook(group))
+                        .count()
+                        != 1
+                }
+                Some(_) => false,
+            }
         })
     }
 
     /// Applies `enable` to `config.json`, atomically through a backup so an
     /// interrupted write never leaves the file torn.
+    ///
+    /// The question hook stays when the delivery hooks are turned off: it
+    /// only asks, and a question whose answer could not reach its session
+    /// is asked in Devin as usual (`Core::answer_reaches`). A core `relay
+    /// init` manages takes it out with them, so `relay init --uninstall`
+    /// leaves no hook of its own behind.
     fn edit(&self, enable: bool) -> Result<(), String> {
         let _held = self
             .lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let _file = self.config_lock()?;
         let mut object = self.read_object()?;
         self.take_out(&mut object);
         if enable {
             self.install_into(&mut object)?;
+        } else if self.question_hook_unasked {
+            if let Some(hooks) = object
+                .entry("hooks")
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+            {
+                self.add_question_hook(hooks);
+            }
         }
         self.write_object(&object)
     }
@@ -1066,17 +1145,56 @@ impl DevinSettings {
             .lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let _file = self.config_lock()?;
+        // Read again under the lock: another Agent Relay may have put its
+        // question hook in, or turned its hooks on, since the check.
+        if !self.missing_question_hook() {
+            return Ok(());
+        }
+        // Delivery may have been turned off since reclaim looked; on a core
+        // `relay init` manages, the question hook then stays out.
+        if !self.question_hook_unasked && !self.hook_enabled() {
+            return Ok(());
+        }
         let mut object = self.read_object()?;
         let Some(hooks) = object
-            .get_mut("hooks")
-            .and_then(serde_json::Value::as_object_mut)
+            .entry("hooks")
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
         else {
             return Ok(());
         };
-        if !self.add_question_hook(hooks) {
+        // Copies beyond the first come out; one goes in when none is left.
+        let mut kept = false;
+        if let Some(groups) = hooks
+            .get_mut(QUESTION_EVENT)
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            groups.retain(|group| {
+                if !self.is_a_question_hook(group) {
+                    return true;
+                }
+                !std::mem::replace(&mut kept, true)
+            });
+        }
+        if !kept && !self.add_question_hook(hooks) {
             return Ok(());
         }
         self.write_object(&object)
+    }
+
+    /// The lock every Agent Relay on this computer holds across its whole
+    /// read, change and write of Devin's `config.json`, so one build's write
+    /// never replaces another's with a stale copy.
+    fn config_lock(&self) -> Result<std::fs::File, String> {
+        crate::platform::fs::lock_exclusive_bounded(
+            &self
+                .config
+                .home
+                .join(".agentworkforce/desktop/.devin-config.lock"),
+            CONFIG_LOCK_WAIT,
+        )
+        .map_err(|_| "~/.config/devin/config.json is being changed; try again".to_string())
     }
 
     /// Writes `object` to `config.json`, atomically through a backup so an
@@ -1105,9 +1223,10 @@ impl DevinSettings {
     }
 }
 
-/// Never turned on by default: where Devin has run and the hooks are off,
-/// the apps offer them in Sessions (`devin_direct_delivery` false), and
-/// hooks already in place stay as they are.
+/// Never turned on by default: where Devin has run and the delivery hooks
+/// are off, the apps offer them in Sessions (`devin_direct_delivery`
+/// false), and hooks already in place stay as they are. The question hook
+/// is not delivery and is not this setting (`DevinSettings::reclaim`).
 impl crate::relay::agents::SettingsExtension for DevinSettings {
     fn get(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut settings = serde_json::Map::new();
@@ -1141,12 +1260,20 @@ impl crate::relay::agents::SettingsExtension for DevinSettings {
         Some(self.edit(enabled))
     }
 
-    /// Hooks installed before the question hook gain it: the rest are put
-    /// back as they were, the person's own entries untouched. Hooks turned
-    /// off stay off.
+    /// The question hook goes in wherever Devin has run, with the delivery
+    /// hooks on or off: Agent Relay hands a question over only from a
+    /// session on the relay whose answer can reach it (delivery hooks on,
+    /// or a Devin it spawned, answered through its ACP host). The rest are
+    /// put back as they were, the person's own entries untouched. Delivery
+    /// hooks turned off stay off.
+    ///
+    /// A core `relay init` manages writes it only while this build's
+    /// delivery hooks are on: `relay init --tools` leaves a tool it did not
+    /// select as it found it.
     fn reclaim(&self) {
         if self.installed()
             && platform::unsupported(DEVIN).is_none()
+            && (self.question_hook_unasked || self.hook_enabled())
             && self.missing_question_hook()
         {
             let _ = self.add_question_hook_to_file();
@@ -1443,7 +1570,11 @@ mod tests {
         let outcome = send(&config, &table, UID, "real-gallium", "m-1", "hello");
         assert!(matches!(outcome, InjectOutcome::Accepted(_)));
         assert_eq!(
-            std::fs::read_dir(config.inbox()).unwrap().flatten().count(),
+            std::fs::read_dir(config.inbox())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "msg"))
+                .count(),
             1
         );
     }
@@ -1461,7 +1592,6 @@ mod tests {
             send(&config, &table, UID, "not/an-id", "m-1", "hello"),
             InjectOutcome::Refused(_)
         ));
-        // Nothing was queued for either.
         assert!(!config.inbox().exists());
     }
 
@@ -1509,9 +1639,11 @@ mod tests {
             .unwrap();
         assert!(context.contains("first"));
         assert!(context.find("first").unwrap() < context.find("second").unwrap());
-        // Reading alone removes nothing: the files stay until the answer
-        // is written and `settle` runs.
-        assert!(config.inbox().join("real-gallium.9.msg").exists());
+        // The hook owns a durable claim before printing. It is not delivered
+        // until the answer is written and `settle` runs, and a racing ACP
+        // consumer must not be able to read the original staged file again.
+        assert!(!config.inbox().join("real-gallium.9.msg").exists());
+        assert!(config.inbox().join("claimed/real-gallium.9.msg").exists());
         settle(&consumed);
         // Consumed files are tombstoned, not deleted: `drained/` proves to
         // a retried `send` that this message id already reached the session.
@@ -1677,19 +1809,270 @@ mod tests {
         for event in HOOK_EVENTS {
             assert_eq!(upgraded["hooks"][event], written["hooks"][event], "{event}");
         }
-        // Off: the person's own hook stays, and reclaim does not add ours back.
+        // Off: the delivery hooks go and the setting reads off, but the
+        // question hook stays beside the person's own, and reclaim keeps
+        // exactly one.
         settings
             .set(SETTING, &serde_json::json!(false))
             .unwrap()
             .unwrap();
-        assert_eq!(read()["hooks"][QUESTION_EVENT], serde_json::json!([theirs]));
+        let off = serde_json::json!([theirs, settings.question_entry()]);
+        assert_eq!(read()["hooks"][QUESTION_EVENT], off);
+        for event in HOOK_EVENTS {
+            assert!(read()["hooks"].get(event).is_none(), "{event}");
+        }
+        assert_eq!(settings.get()[SETTING], serde_json::Value::Bool(false));
         settings.reclaim();
-        assert_eq!(read()["hooks"][QUESTION_EVENT], serde_json::json!([theirs]));
+        assert_eq!(read()["hooks"][QUESTION_EVENT], off);
+        assert_eq!(settings.get()[SETTING], serde_json::Value::Bool(false));
+    }
+
+    /// A profile build (`Agent Relay Alpha Helper`) finds its own question
+    /// hook: reclaim run again and again keeps exactly one, and a config a
+    /// build used to fill with copies is brought back to one, the person's
+    /// own groups kept.
+    #[test]
+    fn a_profile_build_keeps_one_question_hook() {
+        use crate::relay::agents::SettingsExtension;
+        let temp = tempfile::tempdir().unwrap();
+        let config = config(temp.path());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let settings = DevinSettings::new(
+            &config,
+            "'/Applications/Agent Relay Alpha.app/Contents/Helpers/Agent Relay Alpha Helper' devin-hook"
+                .into(),
+        );
+        let read = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(config.config_file()).unwrap()).unwrap()
+        };
+        for _ in 0..5 {
+            settings.reclaim();
+        }
+        assert_eq!(
+            read()["hooks"][QUESTION_EVENT],
+            serde_json::json!([settings.question_entry()])
+        );
+        let theirs = serde_json::json!({"matcher": "Bash", "hooks": [{"type": "command", "command": "echo hi"}]});
+        let mut piled = read();
+        piled["hooks"][QUESTION_EVENT] = serde_json::json!([
+            settings.question_entry(),
+            theirs,
+            settings.question_entry(),
+            settings.question_entry()
+        ]);
+        std::fs::write(config.config_file(), piled.to_string()).unwrap();
+        assert!(settings.missing_question_hook(), "copies are fixed");
+        settings.reclaim();
+        assert_eq!(
+            read()["hooks"][QUESTION_EVENT],
+            serde_json::json!([settings.question_entry(), theirs])
+        );
+        assert!(!settings.missing_question_hook());
+    }
+
+    /// The question hook's command ends in a guard that turns an older
+    /// helper's exit 2 (Devin's "block") into 1 (only logged), and stays
+    /// ours, so a later build still finds and replaces it.
+    #[test]
+    fn the_question_hook_cannot_block_devin_after_a_rollback() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = config(temp.path());
+        let settings = settings(&config);
+        let entry = settings.question_entry();
+        let command = entry["hooks"][0]["command"].as_str().unwrap();
+        assert_eq!(
+            command,
+            format!("/opt/relay/agent-relay-probe devin-hook {QUESTION_FLAG} {QUESTION_GUARD}")
+        );
+        assert!(settings.is_ours(command));
+        assert!(settings.is_a_question_hook(&entry));
+        // The unguarded form an earlier build of this change wrote is ours too.
+        assert!(settings.is_ours(&format!(
+            "/opt/relay/agent-relay-probe devin-hook {QUESTION_FLAG}"
+        )));
+        // A guard alone does not make a foreign command ours.
+        assert!(!settings.is_ours("echo devin-hook || exit 1"));
+        #[cfg(unix)]
+        {
+            // As Devin runs it, through a shell: a helper that exits 2 ends 1.
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("sh -c 'exit 2' {QUESTION_GUARD}"))
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(1));
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("true {QUESTION_GUARD}"))
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(0));
+        }
+    }
+
+    /// Where Devin has run and its delivery hooks were never turned on,
+    /// reclaim puts the question hook alone in its config: the setting still
+    /// reads off, and the person's other settings stay.
+    #[test]
+    fn the_question_hook_goes_in_without_the_delivery_hooks() {
+        use crate::relay::agents::SettingsExtension;
+        let config_at = config;
+        let temp = tempfile::tempdir().unwrap();
+        let config = config(temp.path());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let settings = settings(&config);
+        let read = || -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(config.config_file()).unwrap()).unwrap()
+        };
+        // No config at all.
+        assert!(settings.missing_question_hook());
+        settings.reclaim();
+        assert_eq!(
+            read(),
+            serde_json::json!({"hooks": {QUESTION_EVENT: [settings.question_entry()]}})
+        );
+        assert_eq!(settings.get()[SETTING], serde_json::Value::Bool(false));
+        assert!(!settings.missing_question_hook());
+        settings.reclaim();
+        assert_eq!(read()["hooks"][QUESTION_EVENT].as_array().unwrap().len(), 1);
+        // A config with the person's own settings and no hooks.
+        std::fs::write(
+            config.config_file(),
+            serde_json::json!({"devin": {"org_id": "org-1"}}).to_string(),
+        )
+        .unwrap();
+        settings.reclaim();
+        assert_eq!(read()["devin"]["org_id"], "org-1");
+        assert_eq!(
+            read()["hooks"][QUESTION_EVENT],
+            serde_json::json!([settings.question_entry()])
+        );
+        // Turned on, then off: back to the question hook alone.
+        settings
+            .set(SETTING, &serde_json::json!(true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(settings.get()[SETTING], serde_json::Value::Bool(true));
+        settings
+            .set(SETTING, &serde_json::json!(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            read(),
+            serde_json::json!({"devin": {"org_id": "org-1"},
+                "hooks": {QUESTION_EVENT: [settings.question_entry()]}})
+        );
+        // Another build's question hook, current or an earlier build's
+        // plain `devin-hook` group, counts: reclaim neither joins nor
+        // replaces it, so two builds never take turns rewriting the file.
+        let other = DevinSettings::new(
+            &config,
+            DevinSettings::command_for(Path::new("/opt/other/agent-relay-probe")),
+        );
+        let plain = serde_json::json!({"matcher": QUESTION_MATCHER,
+            "hooks": [{"type": "command", "command": other.command, "timeout": 30}]});
+        for theirs in [other.question_entry(), plain] {
+            let mut file = read();
+            file["hooks"][QUESTION_EVENT] = serde_json::json!([theirs]);
+            std::fs::write(config.config_file(), file.to_string()).unwrap();
+            let before = std::fs::read(config.config_file()).unwrap();
+            assert!(!settings.missing_question_hook());
+            assert!(!other.missing_question_hook());
+            settings.reclaim();
+            other.reclaim();
+            assert_eq!(std::fs::read(config.config_file()).unwrap(), before);
+        }
+        // Another Agent Relay holding the config lock holds this one's
+        // write back, and the next reclaim, once it is free, still finds one
+        // question hook.
+        let mut file = read();
+        file["hooks"]
+            .as_object_mut()
+            .unwrap()
+            .remove(QUESTION_EVENT);
+        std::fs::write(config.config_file(), file.to_string()).unwrap();
+        {
+            let _other = other.config_lock().unwrap();
+            assert!(settings.add_question_hook_to_file().is_err());
+            assert!(settings.missing_question_hook());
+            other.add_question_hook_to_file().unwrap_err();
+        }
+        other.add_question_hook_to_file().unwrap();
+        settings.add_question_hook_to_file().unwrap();
+        assert_eq!(
+            read()["hooks"][QUESTION_EVENT],
+            serde_json::json!([other.question_entry()]),
+            "the second write re-read the file under the lock"
+        );
+        // Turning the delivery hooks on or off is this build's own act: it
+        // replaces every Agent Relay hook with its own, as it always has.
+        settings
+            .set(SETTING, &serde_json::json!(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            read()["hooks"][QUESTION_EVENT],
+            serde_json::json!([settings.question_entry()])
+        );
+        // Where Devin never ran, nothing is written.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let never = config_at(elsewhere.path());
+        self::settings(&never).reclaim();
+        assert!(!never.config_file().exists());
+    }
+
+    /// A core `relay init` manages writes Devin's config only once Devin is
+    /// chosen: `relay init --tools claude` on a computer where Devin has run
+    /// leaves `~/.config/devin` as it was. Turned on, the question hook comes
+    /// with the delivery hooks and reclaim keeps it there.
+    #[test]
+    fn a_cli_managed_core_leaves_devin_alone_until_it_is_chosen() {
+        use crate::relay::agents::SettingsExtension;
+        let temp = tempfile::tempdir().unwrap();
+        let config = config(temp.path());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let settings = settings(&config).with_question_hook_unasked(false);
+        settings.reclaim();
+        assert!(!config.config_file().exists(), "reclaim wrote config.json");
+        assert_eq!(settings.get()[SETTING], serde_json::Value::Bool(false));
+
+        settings
+            .set(SETTING, &serde_json::json!(true))
+            .unwrap()
+            .unwrap();
+        let read = || -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(config.config_file()).unwrap()).unwrap()
+        };
+        // Another process took the question hook out: reclaim puts it back.
+        let mut file = read();
+        let groups = file["hooks"][QUESTION_EVENT].as_array_mut().unwrap();
+        groups.retain(|group| !settings.is_a_question_hook(group));
+        std::fs::write(config.config_file(), file.to_string()).unwrap();
+        assert!(settings.missing_question_hook());
+        settings.reclaim();
+        assert!(!settings.missing_question_hook());
+        // Turned off, every hook of this build's goes, the question hook
+        // too, and reclaim does not bring it back.
+        settings
+            .set(SETTING, &serde_json::json!(false))
+            .unwrap()
+            .unwrap();
+        settings.reclaim();
+        assert!(!std::fs::read_to_string(config.config_file())
+            .unwrap()
+            .contains(HOOK_SUBCOMMAND));
+        // A reclaim that saw delivery on before it was turned off rechecks
+        // under the lock and writes nothing.
+        settings.add_question_hook_to_file().unwrap();
+        assert!(!std::fs::read_to_string(config.config_file())
+            .unwrap()
+            .contains(HOOK_SUBCOMMAND));
     }
 
     /// Reclaim adds the question hook in place: the person's own hooks and
-    /// this build's keep their order. A PreToolUse value that is not a list
-    /// keeps direct delivery working without the question hook.
+    /// this build's keep their order. A PreToolUse value that is one group
+    /// is merged into a list that keeps it first; any other value that is
+    /// not a list keeps direct delivery working without the question hook.
     #[test]
     fn the_question_hook_is_best_effort_and_keeps_the_order() {
         use crate::relay::agents::SettingsExtension;
@@ -1715,22 +2098,49 @@ mod tests {
             after["hooks"][QUESTION_EVENT],
             serde_json::json!([settings.question_entry()])
         );
-        // Not a list: the hooks still turn on, without the question hook.
+        let read = || -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(config.config_file()).unwrap()).unwrap()
+        };
+        // One group, or null: merged, the person's group kept first.
+        let group = serde_json::json!({"matcher": "exec", "hooks": [{"type": "command",
+            "command": "./scripts/check.sh"}]});
+        for (value, merged) in [
+            (
+                group.clone(),
+                serde_json::json!([group, settings.question_entry()]),
+            ),
+            (
+                serde_json::Value::Null,
+                serde_json::json!([settings.question_entry()]),
+            ),
+        ] {
+            std::fs::write(
+                config.config_file(),
+                serde_json::json!({"hooks": {"PreToolUse": value}}).to_string(),
+            )
+            .unwrap();
+            assert!(settings.missing_question_hook());
+            settings.reclaim();
+            assert_eq!(read()["hooks"]["PreToolUse"], merged);
+            settings
+                .set(SETTING, &serde_json::json!(true))
+                .unwrap()
+                .unwrap();
+            assert_eq!(read()["hooks"]["PreToolUse"], merged, "one question hook");
+            assert_eq!(settings.get()[SETTING], serde_json::Value::Bool(true));
+        }
+        // Neither a list nor a group: the hooks still turn on, without the
+        // question hook.
         std::fs::write(
             config.config_file(),
-            serde_json::json!({"hooks": {"PreToolUse": {"odd": true}}}).to_string(),
+            serde_json::json!({"hooks": {"PreToolUse": "odd"}}).to_string(),
         )
         .unwrap();
         settings
             .set(SETTING, &serde_json::json!(true))
             .unwrap()
             .unwrap();
-        let written: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(config.config_file()).unwrap()).unwrap();
-        assert_eq!(
-            written["hooks"]["PreToolUse"],
-            serde_json::json!({"odd": true})
-        );
+        assert_eq!(read()["hooks"]["PreToolUse"], "odd");
         assert_eq!(settings.get()[SETTING], serde_json::Value::Bool(true));
         assert!(
             !settings.missing_question_hook(),
@@ -1824,16 +2234,27 @@ mod tests {
             .to_string()
             .contains("echo hi"));
         assert_eq!(written["theme_mode"], "dark");
-        // Off removes ours everywhere, keeps the user's, and a second off
-        // is a no-op.
+        // Off keeps the user's hooks, and a second off is a no-op.
         settings
             .set(SETTING, &serde_json::json!(false))
             .unwrap()
             .unwrap();
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(config.config_file()).unwrap()).unwrap();
-        let ours = written["hooks"].to_string();
-        assert!(!ours.contains("agent-relay-probe"));
+        // Off removes our delivery hooks everywhere; the question hook alone
+        // stays.
+        for event in HOOK_EVENTS {
+            assert!(
+                !written["hooks"][event]
+                    .to_string()
+                    .contains("agent-relay-probe"),
+                "{event}"
+            );
+        }
+        assert_eq!(
+            written["hooks"][QUESTION_EVENT],
+            serde_json::json!([settings.question_entry()])
+        );
         assert!(written["hooks"]["UserPromptSubmit"]
             .to_string()
             .contains("echo hi"));
@@ -1887,7 +2308,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(settings.get()[SETTING], false);
-        assert!(!settings.read_object().unwrap().contains_key("hooks"));
+        assert_eq!(
+            settings.read_object().unwrap()["hooks"],
+            serde_json::json!({QUESTION_EVENT: [settings.question_entry()]}),
+            "off keeps the question hook alone"
+        );
     }
 
     #[test]
@@ -1940,6 +2365,20 @@ mod tests {
             "'/Applications/Agent Relay Dev.app/Contents/Helpers/Agent Relay Dev Helper' devin-hook --dev"
         ));
         assert!(!settings.is_ours("/opt/probe devin-hook --dev"));
+        // The question hook's own command is ours; a build from before it
+        // (which matched `devin-hook` alone) does not count it as delivery.
+        let question = settings.question_entry()["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            question.ends_with(" devin-hook --question || exit 1"),
+            "{question}"
+        );
+        assert!(settings.is_ours(&question));
+        assert!(!hook_command::is_ours_running(&question, HOOK_SUBCOMMAND));
+        assert!(!settings.is_ours("echo devin-hook --question"));
+        assert!(!settings.is_ours("/opt/relay/agent-relay-probe devin-hook--question"));
         assert!(!settings.is_ours("/opt/relay/agent-relay-probe devin-hook --dev --dev"));
     }
 
@@ -1986,7 +2425,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(settings.get()[SETTING], false);
-        assert!(!settings.read_object().unwrap().contains_key("hooks"));
+        assert_eq!(
+            settings.read_object().unwrap()["hooks"],
+            serde_json::json!({QUESTION_EVENT: [settings.question_entry()]}),
+            "off keeps the question hook alone"
+        );
     }
 
     /// A symlink whose target is a `pipe:[N]` name, like `/proc/pid/fd`
@@ -2075,7 +2518,10 @@ mod tests {
         });
         let (output, consumed) = hook_answer_in(&legacy_inbox, &payload).unwrap();
         assert_eq!(output["decision"], "block");
-        assert_eq!(consumed, vec![legacy_inbox.join(&file_name)]);
+        assert_eq!(
+            consumed,
+            vec![legacy_inbox.join("claimed").join(&file_name)]
+        );
 
         // Simulate Dev startup migrating `inbox-dev.d` -> `inbox.d` while the
         // hook still holds the pre-migration path to settle.

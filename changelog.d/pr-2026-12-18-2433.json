@@ -1,0 +1,10 @@
+{
+  "number": 2433,
+  "title": "fix(sdk): count Unicode code points for action string limits",
+  "author": "DivyamTalwar",
+  "mergedAt": "2026-12-18T10:08:45Z",
+  "mergeCommit": "d8bc90ff089491c3bea1b4c893e58486d5ba0ece",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

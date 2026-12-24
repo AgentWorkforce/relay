@@ -1,0 +1,10 @@
+{
+  "number": 2524,
+  "title": "fix(relay-node): attribute Antigravity callers across long sibling turns",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-22T07:06:31Z",
+  "mergeCommit": "6e0e8d31bb40e2182192921b13e364514bffa421",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

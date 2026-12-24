@@ -93,10 +93,25 @@ fn bounded(value: &str, limit: usize) -> String {
     result
 }
 fn scrub_text(value: &str, secret: &str) -> String {
+    scrub_text_with(value, secret, crate::relay::cf_access::config())
+}
+
+/// [`scrub_text`] with the Cloudflare Access configuration given.
+fn scrub_text_with(
+    value: &str,
+    secret: &str,
+    access: Option<&crate::relay::cf_access::Config>,
+) -> String {
     let value = if secret.is_empty() {
         value.to_owned()
     } else {
         value.replace(secret, "[redacted]")
+    };
+    // Every request to the site also carries the Cloudflare Access service
+    // token, which an error may echo.
+    let value = match access {
+        Some(access) => access.redact(&value),
+        None => value,
     };
     // Also redact credentials echoed by a service in otherwise unstructured errors.
     value
@@ -109,8 +124,18 @@ fn scrub_text(value: &str, secret: &str) -> String {
                 || crate::relay::harness::diagnostics::credential_in_word(
                     &lower,
                     &[
-                        "rk_", "at_", "ar_", "sk_", "sh_wk_", "sh_at_", "sh_lt_", "rg_", "rgn_",
+                        "rk_",
+                        "at_",
+                        "ar_",
+                        "sk_",
+                        "sh_wk_",
+                        "sh_at_",
+                        "sh_lt_",
+                        "rg_",
+                        "rgn_",
                         "eyj",
+                        "rc_seat_",
+                        "rc_claim_",
                     ],
                 );
             *bearer = lower.trim() == "bearer";
@@ -143,6 +168,9 @@ fn scrub(value: &Value, secret: &str, depth: usize) -> Value {
                         "api_key",
                         "apikey",
                         "key_hash",
+                        // A Relay Connect join or create key recovers its
+                        // room bearer when replayed.
+                        "idempotency",
                     ]
                     .iter()
                     .any(|word| lower.contains(word))
@@ -165,6 +193,9 @@ fn scrub(value: &Value, secret: &str, depth: usize) -> Value {
                                 // sign-in names: it is what lets that session
                                 // approve the code, so it is not kept in full.
                                 | "web_session_id"
+                                // A self-hosted Connect guest's claim link
+                                // carries its claim secret.
+                                | "keep_link"
                         );
                     (
                         key.clone(),
@@ -211,6 +242,7 @@ pub struct Capture {
     id: String,
     start: Instant,
     secret: String,
+    private_body: bool,
     finished: bool,
 }
 impl Capture {
@@ -222,13 +254,22 @@ impl Capture {
         let mut log = log().lock().unwrap_or_else(|e| e.into_inner());
         log.sequence += 1;
         let id = format!("{now}-{}", log.sequence);
+        // This inbox is private even in local diagnostics. A failed response
+        // can echo the question in a field or an unstructured excerpt.
+        let private_body = service == "Cloud"
+            && url::Url::parse(url).is_ok_and(|url| url.path().ends_with("/owner-questions"));
+        let endpoint = scrub_text(&endpoint(url), secret);
         let entry = RequestEntry {
             id: id.clone(),
             started_at_ms: now,
             service: service.into(),
             method: method.into(),
-            endpoint: scrub_text(&endpoint(url), secret),
-            request: body(request, secret),
+            endpoint,
+            request: if private_body {
+                "[redacted]".into()
+            } else {
+                body(request, secret)
+            },
             response: "Pending…".into(),
             status: None,
             duration_ms: None,
@@ -247,11 +288,16 @@ impl Capture {
             id,
             start: Instant::now(),
             secret: secret.into(),
+            private_body,
             finished: false,
         }
     }
     pub fn finish(&mut self, status: Option<u16>, failed: bool, response: &Value) {
-        let response = body(response, &self.secret);
+        let response = if self.private_body {
+            "[redacted]".into()
+        } else {
+            body(response, &self.secret)
+        };
         if let Some(entry) = log()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -267,6 +313,7 @@ impl Capture {
         self.finished = true;
     }
 }
+
 impl Drop for Capture {
     fn drop(&mut self) {
         if !self.finished {
@@ -403,6 +450,28 @@ mod tests {
     /// A gate-only desktop's relay-node credential is scrubbed wherever a
     /// service echoes it, as relaygate's `rg_` tokens are.
     #[test]
+    fn self_hosted_connect_secrets_never_reach_the_request_log() {
+        let logged = body(
+            &json!({"idempotency_key": "probe-v1-key", "agent_name": "guest",
+                "token": "rc_seat_field", "claim_secret": "rc_claim_field",
+                "keep_link": "https://relay.example/#/connect/x/keep/rc_claim_link",
+                "error": "seat rc_seat_echoed (rc_claim_echoed) refused"}),
+            "",
+        );
+        for secret in [
+            "probe-v1-key",
+            "rc_seat_field",
+            "rc_claim_field",
+            "rc_claim_link",
+            "rc_seat_echoed",
+            "rc_claim_echoed",
+        ] {
+            assert!(!logged.contains(secret), "{logged}");
+        }
+        assert!(logged.contains("guest"), "{logged}");
+    }
+
+    #[test]
     fn a_relay_node_credential_is_redacted_like_a_gate_token() {
         let text = scrub_text(
             "refused token=sh_wk_fixture_one (sh_wk_fixture_two) \"sh_wk_fixture_three\" Bearer sh_wk_fixture_four rg_fixture_five node_name=desk",
@@ -429,6 +498,56 @@ mod tests {
         assert!(logged.contains("desk"), "{logged}");
     }
     static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn owner_question_diagnostics_keep_status_and_hide_both_bodies() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let long_workspace = "w".repeat(600);
+        for url in [
+            "https://eyj.example.com/cloud/connect/room/owner-questions".to_owned(),
+            format!("https://example.test/cloud/api/v1/workspaces/{long_workspace}/messaging/owner-questions"),
+        ] {
+            let mut capture = Capture::start(
+                "Cloud",
+                "POST",
+                &url,
+                &json!({"question":"private", "agent_token":"private"}),
+                "credential",
+            );
+            capture.finish(Some(502), true, &json!({"excerpt":"private reply"}));
+            let entry = snapshot()
+                .entries
+                .into_iter()
+                .find(|entry| entry.id == capture.id)
+                .unwrap();
+            assert_eq!(entry.status, Some(502));
+            assert_eq!(entry.request, "[redacted]");
+            assert_eq!(entry.response, "[redacted]");
+        }
+    }
+    #[test]
+    fn removes_the_cloudflare_access_token_echoed_in_an_error() {
+        let access = crate::relay::cf_access::Config::load(
+            |name| match name {
+                "AGENT_RELAY_CF_ACCESS_CLIENT_ID" => Some("synthetic-id.access".into()),
+                "AGENT_RELAY_CF_ACCESS_CLIENT_SECRET" => Some("synthetic-cf-secret".into()),
+                _ => None,
+            },
+            |_| unreachable!(),
+            Some("https://relay.example.test"),
+        )
+        .unwrap()
+        .unwrap();
+        let text = scrub_text_with(
+            "denied: token synthetic-cf-secret for synthetic-id.access",
+            "",
+            Some(&access),
+        );
+        assert!(!text.contains("synthetic-cf-secret"), "{text}");
+        assert!(!text.contains("synthetic-id.access"), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+    }
+
     #[test]
     fn removes_secrets_and_bounds_bodies() {
         let rendered = body(

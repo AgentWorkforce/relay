@@ -337,9 +337,9 @@ pub struct IntegrationChange {
 
 mod settings;
 pub use settings::{
-    history_retention, AgentSettingsChange, ClaudeConfigDir, ClaudeConfigDirChange,
-    OrganizationPolicyState, QuestionCoverage, QuestionCoverageState, SettingsChange,
-    SettingsValues, SpawnHarnessSettings, TrustedWorkspaceMember, WorkspaceLeader,
+    history_retention, AgentSettingsChange, ClaudeConfigDir, ClaudeConfigDirChange, CodexHome,
+    CodexHomeChange, OrganizationPolicyState, QuestionCoverage, QuestionCoverageState,
+    SettingsChange, SettingsValues, SpawnHarnessSettings, TrustedWorkspaceMember, WorkspaceLeader,
     WorkspaceLeaders,
 };
 

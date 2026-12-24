@@ -349,6 +349,30 @@ pub fn read_one(config: &CodexConfig, id: &str) -> Option<CodexThread> {
     read_thread(config, id, false)
 }
 
+/// Visible catalog rows matching a bounded set of already verified native IDs.
+pub(super) fn catalog_ids(
+    config: &CodexConfig,
+    ids: impl IntoIterator<Item = String>,
+) -> HashSet<String> {
+    let ids: Vec<_> = ids.into_iter().collect();
+    if ids.is_empty() {
+        return HashSet::new();
+    }
+    with_connection(config, Duration::from_secs(2), |connection| {
+        let mut statement = connection
+            .prepare_cached(
+                "SELECT lower(t.id) FROM json_each(?1) AS requested
+             JOIN threads t ON t.id IN (requested.value, upper(requested.value))
+             WHERE +t.archived = 0 AND +t.source IN ('cli', 'vscode', 'exec')",
+            )
+            .ok()?;
+        let ids = serde_json::to_string(&ids).ok()?;
+        let rows = statement.query_map([ids], |row| row.get(0)).ok()?;
+        rows.collect::<Result<HashSet<_>, _>>().ok()
+    })
+    .unwrap_or_default()
+}
+
 /// The unarchived thread `id` of any source, for forking: a session an app
 /// server created is listed under its own source label, which
 /// [`read_one`] leaves out.
@@ -430,6 +454,40 @@ pub fn contains_unarchived(config: &CodexConfig, id: &str) -> Option<bool> {
     })
 }
 
+/// Those of `ids` with an unarchived catalog row, read over one connection
+/// ([`contains_unarchived`] for many): `None` when the catalog, or any one
+/// id's row, cannot be read, so a caller proving that a thread is in one
+/// Codex home only is never handed a partial answer.
+pub fn unarchived_ids_checked<'a>(
+    config: &CodexConfig,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Option<HashSet<String>> {
+    let ids: Vec<&str> = ids
+        .into_iter()
+        .filter(|id| crate::relay::store::is_uuid(id))
+        .collect();
+    if ids.is_empty() {
+        return Some(HashSet::new());
+    }
+    with_connection(config, Duration::from_secs(2), |connection| {
+        let columns = columns(connection)?;
+        if !["id", "archived"]
+            .iter()
+            .all(|column| columns.contains(*column))
+        {
+            return None;
+        }
+        let mut statement = connection.prepare_cached(&exists_sql(false)).ok()?;
+        let mut held = HashSet::new();
+        for id in ids {
+            if statement.query_row([id], |row| row.get(0)).ok()? {
+                held.insert(id.to_string());
+            }
+        }
+        Some(held)
+    })
+}
+
 /// Those of `ids` whose catalog row says the thread is archived, read over
 /// one connection. A missing row is not archived, and an unreadable
 /// catalog archives nothing, so neither ever retires an agent.
@@ -437,12 +495,22 @@ pub fn archived_ids<'a>(
     config: &CodexConfig,
     ids: impl IntoIterator<Item = &'a str>,
 ) -> HashSet<String> {
+    archived_ids_checked(config, ids).unwrap_or_default()
+}
+
+/// [`archived_ids`] that keeps a failed read: `None` when the catalog, or
+/// any one id's row, cannot be read, so a caller that needs every home's
+/// answer is never handed a partial one.
+pub fn archived_ids_checked<'a>(
+    config: &CodexConfig,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Option<HashSet<String>> {
     let ids: Vec<&str> = ids
         .into_iter()
         .filter(|id| crate::relay::store::is_uuid(id))
         .collect();
     if ids.is_empty() {
-        return HashSet::new();
+        return Some(HashSet::new());
     }
     with_connection(config, Duration::from_secs(2), |connection| {
         let columns = columns(connection)?;
@@ -453,14 +521,14 @@ pub fn archived_ids<'a>(
             return None;
         }
         let mut statement = connection.prepare_cached(&exists_sql(true)).ok()?;
-        Some(
-            ids.into_iter()
-                .filter(|id| statement.query_row([id], |row| row.get(0)).unwrap_or(false))
-                .map(str::to_string)
-                .collect(),
-        )
+        let mut archived = HashSet::new();
+        for id in ids {
+            if statement.query_row([id], |row| row.get(0)).ok()? {
+                archived.insert(id.to_string());
+            }
+        }
+        Some(archived)
     })
-    .unwrap_or_default()
 }
 
 /// The thread's recorded rollout path.
@@ -715,6 +783,23 @@ pub(crate) mod tests {
             ),
             HashSet::from(["10000000-0000-0000-0000-000000000002".to_string()]),
             "only an existing archived row is archived"
+        );
+        assert_eq!(
+            archived_ids_checked(&config, ["10000000-0000-0000-0000-000000000002"]),
+            Some(HashSet::from([
+                "10000000-0000-0000-0000-000000000002".to_string()
+            ])),
+        );
+        // A catalog that cannot be read is no answer, not "none archived".
+        let unreadable = tempfile::tempdir().unwrap();
+        std::fs::write(unreadable.path().join("state_5.sqlite"), "not a database").unwrap();
+        let unreadable_config = super::tests::config(unreadable.path());
+        assert_eq!(
+            archived_ids_checked(&unreadable_config, ["10000000-0000-0000-0000-000000000002"]),
+            None
+        );
+        assert!(
+            archived_ids(&unreadable_config, ["10000000-0000-0000-0000-000000000002"]).is_empty()
         );
         for missing in [
             "00000000-0000-0000-0000-999999999999",

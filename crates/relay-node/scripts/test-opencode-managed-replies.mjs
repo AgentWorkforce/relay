@@ -72,6 +72,208 @@ test('managed V1 and V2 keep exact shell tags without a duplicate delivery socke
   }
 });
 
+test(
+  'managed V1 and V2 run the confined owner tools with the verified tool session',
+  {
+    skip: process.platform === 'win32',
+  },
+  async (t) => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-opencode-owner-'));
+    const modulePath = path.join(folder, 'plugin.mjs');
+    const runtime = path.join(folder, 'runtime');
+    const config = path.join(folder, 'config');
+    const probe = path.join(folder, 'probe fixture');
+    const socket = path.join(folder, 'relay.sock');
+    const env = {
+      XDG_CONFIG_HOME: config,
+      AGENT_RELAY_MANAGED_SESSION_MARKER: 'synthetic-owner-marker',
+      AGENT_RELAY_OPENCODE_OWNER_PROBE: probe,
+      AGENT_RELAY_OPENCODE_OWNER_SOCKET: socket,
+      AGENT_RELAY_OPENCODE_SESSION: 'ses_inherited',
+    };
+    const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+    Object.assign(process.env, env);
+    t.after(() => {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      fs.rmSync(folder, { recursive: true, force: true });
+    });
+    const sdk = path.join(config, 'opencode', 'node_modules', '@opencode-ai', 'plugin');
+    fs.mkdirSync(sdk, { recursive: true });
+    fs.writeFileSync(
+      path.join(sdk, 'package.json'),
+      JSON.stringify({ exports: { './tool': { import: './tool.mjs' } } })
+    );
+    fs.writeFileSync(
+      path.join(sdk, 'tool.mjs'),
+      `
+    const field = (shape) => ({
+      ...shape,
+      optional() { return field({ ...shape, isOptional: true }); },
+      min(n) { return field({ ...shape, minItems: n }); },
+      max(n) { return field({ ...shape, maxItems: n }); },
+    });
+    export const tool = Object.assign((definition) => definition, {
+      schema: {
+        string: () => field({ type: 'string' }),
+        boolean: () => field({ type: 'boolean' }),
+        number: () => {
+          const number = field({ type: 'number' });
+          number.int = () => {
+            const int = field({ type: 'integer' });
+            int.min = (min) => {
+              const ranged = field({ type: 'integer', minimum: min });
+              ranged.max = (max) => field({ type: 'integer', minimum: min, maximum: max });
+              return ranged;
+            };
+            return int;
+          };
+          return number;
+        },
+        enum: (values) => field({ enum: values }),
+        array: (items) => field({ type: 'array', items }),
+        object: (properties) => field({ type: 'object', properties }),
+      },
+    });
+  `
+    );
+    fs.writeFileSync(
+      probe,
+      `#!/usr/bin/env node
+    const fs = require('node:fs');
+    process.stdout.write(JSON.stringify({
+      args: process.argv.slice(2),
+      session: process.env.AGENT_RELAY_OPENCODE_SESSION,
+      body: fs.readFileSync(0, 'utf8'),
+    }));
+  `,
+      { mode: 0o700 }
+    );
+    fs.writeFileSync(
+      modulePath,
+      template.replaceAll('__RUNTIME__', JSON.stringify(runtime)).replaceAll('__VERSION__', String(version))
+    );
+    const plugin = (await import(pathToFileURL(modulePath).href)).default;
+
+    const session = { sessionID: 'ses_verified' };
+    const requestID = 'huq_fixture01';
+    const question = 'Which branch should I use?\nThe selection blocks my work.';
+    const ask = { question, severity: 'blocking', idempotency_key: '-retry', sessionID: 'ses_spoofed' };
+    const read = { request_id: requestID, sessionID: 'ses_spoofed' };
+    const names = ['ask_owner_question', 'get_owner_question'];
+    const checkTransport = async (call) => {
+      assert.deepEqual(JSON.parse(await call(names[0], ask, session)), {
+        args: [
+          'ask-owner-question',
+          '--socket',
+          socket,
+          '--severity',
+          'blocking',
+          '--idempotency-key=-retry',
+        ],
+        session: session.sessionID,
+        body: question,
+      });
+      const structured = {
+        ...ask,
+        severity: 'normal',
+        choices: [
+          { id: 'main', label: 'Use main', description: '--the default' },
+          { id: 'next', label: 'Use =next' },
+        ],
+        multi_select: true,
+        allow_other: true,
+        expires_in_minutes: 240,
+      };
+      assert.deepEqual(JSON.parse(await call(names[0], structured, session)).args.slice(3), [
+        '--severity',
+        'normal',
+        '--idempotency-key=-retry',
+        '--choice=main=Use main',
+        '--choice=next=Use =next',
+        '--describe=main=--the default',
+        '--multi-select',
+        '--allow-other',
+        '--expires-in-minutes=240',
+      ]);
+      for (const choices of [
+        'main,next',
+        [
+          { id: 'a=b', label: 'A' },
+          { id: 'c', label: 'C' },
+        ],
+        [
+          { id: 7, label: 'Seven' },
+          { id: 'c', label: 'C' },
+        ],
+      ]) {
+        await assert.rejects(async () => call(names[0], { ...ask, choices }, session), /choice/);
+      }
+      await assert.rejects(
+        async () => call(names[0], { ...ask, expires_in_minutes: 2000 }, session),
+        /1-1440/
+      );
+      assert.deepEqual(JSON.parse(await call(names[0], { ...ask, yes_no: true }, session)).args.slice(-1), [
+        '--yes-no',
+      ]);
+      assert.deepEqual(JSON.parse(await call(names[1], read, session)), {
+        args: ['get-owner-question', '--socket', socket, requestID],
+        session: session.sessionID,
+        body: '',
+      });
+      await assert.rejects(async () => call(names[0], ask, {}), /could not identify this OpenCode session/);
+    };
+
+    const v1 = await plugin.server({});
+    try {
+      assert.deepEqual(Object.keys(v1.tool).sort(), names);
+      const args = v1.tool.ask_owner_question.args;
+      assert.equal(args.question.isOptional, undefined);
+      assert.equal(args.yes_no.isOptional, true);
+      assert.deepEqual(args.severity.enum, ['blocking', 'urgent', 'normal']);
+      assert.equal(args.choices.maxItems, 10);
+      assert.equal(args.expires_in_minutes.maximum, 1440);
+      assert.equal(args.choices.items.properties.description.isOptional, true);
+      await checkTransport((name, args, context) => v1.tool[name].execute(args, context));
+    } finally {
+      await v1.dispose();
+    }
+
+    const v2 = new Map();
+    const disposeV2 = await plugin.setup({
+      shell: { hook: async () => ({ dispose() {} }) },
+      tool: {
+        transform: async (register) => {
+          register({ add: (tool) => v2.set(tool.name, tool) });
+          return { dispose() {} };
+        },
+      },
+    });
+    try {
+      assert.deepEqual([...v2.keys()].sort(), names);
+      assert.deepEqual(v2.get('ask_owner_question').input.required, [
+        'question',
+        'severity',
+        'idempotency_key',
+      ]);
+      await checkTransport(
+        async (name, args, context) => (await v2.get(name).execute(args, context)).content
+      );
+    } finally {
+      await disposeV2();
+    }
+    fs.unlinkSync(path.join(sdk, 'package.json'));
+    const withoutSdk = await plugin.server({});
+    try {
+      assert.deepEqual(withoutSdk.tool, {});
+    } finally {
+      await withoutSdk.dispose();
+    }
+  }
+);
+
 test('native title route updates V1 and V2 metadata without prompting and rejects other mutations', async () => {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-opencode-titles-'));
   const runtime = path.join(folder, 'runtime');

@@ -62,7 +62,11 @@ fn tagging_ready(config: &OpenCodeConfig, table: &dyn ProcessTable, binding: &Bi
     else {
         return false;
     };
-    value["version"] == super::PLUGIN_VERSION
+    // Version 7's attestation is the same: a server spawned before an
+    // upgrade keeps its proof until it restarts.
+    value["version"]
+        .as_u64()
+        .is_some_and(|version| version == 7 || version == u64::from(super::PLUGIN_VERSION))
         && value["pid"] == binding.server_pid
         && value["marker_sha256"].as_str()
             == Some(format!("{:x}", Sha256::digest(marker.as_bytes())).as_str())

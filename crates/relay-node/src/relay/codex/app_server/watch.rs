@@ -70,6 +70,8 @@ const FIRST_ID: i64 = 1000;
 #[derive(Debug, Clone)]
 struct Announced {
     thread: String,
+    /// Provider-announced turn, never a tool process's environment claim.
+    turn: Option<String>,
     /// The command line Codex ran, split as a shell would.
     argv: Vec<String>,
     /// When Codex started it, in milliseconds since the epoch.
@@ -237,6 +239,7 @@ impl Watch {
                     call.to_string(),
                     Announced {
                         thread,
+                        turn: thread_id(&params["turnId"]),
                         argv,
                         started_ms,
                         bound: None,
@@ -312,6 +315,11 @@ impl Watch {
         }
     }
 
+    fn consuming_turn(&mut self, thread: &str, call: &str, spawned: &Spawned) -> Option<String> {
+        self.vouch(thread, call, spawned).then_some(())?;
+        self.running.get(call)?.turn.clone()
+    }
+
     #[cfg(test)]
     pub(crate) fn knows(&self, call: &str) -> bool {
         self.running.contains_key(call)
@@ -340,6 +348,10 @@ pub fn runs_command(announced: &[String], argv: &[String]) -> bool {
         && name(&argv[0]) == name(shell)
         && matches!(argv[argv.len() - 2].as_str(), "-c" | "-lc")
         && argv[argv.len() - 1] == *script;
+    #[cfg(target_os = "macos")]
+    if name(shell) == "zsh" && super::matches_retained_zsh_script(script, argv) {
+        return true;
+    }
     as_shell || shell_words::split(script).is_ok_and(|words| words == argv)
 }
 
@@ -418,7 +430,15 @@ pub fn ensure(executable: &Path, home: &Path, sqlite_home: &Path) {
         let shared = Arc::clone(shared);
         let spawned = std::thread::Builder::new()
             .name("codex-command-watch".into())
-            .spawn(move || run(&shared, &SystemRunner));
+            .spawn(move || {
+                // Trust is checked again at each launch: a Codex trusted only
+                // through a watched home's grant (Linux) is not run once that
+                // grant is withdrawn.
+                let table = crate::relay::process::SystemProcesses::default();
+                run(&shared, &SystemRunner, &|executable: &Path| {
+                    crate::relay::process::ProcessTable::is_trusted_codex(&table, executable)
+                })
+            });
         if let Err(error) = spawned {
             crate::relay::diagnostics::write(format_args!(
                 "codex command watch did not start: {error}"
@@ -454,6 +474,17 @@ pub fn vouch(thread: &str, call: &str, spawned: &Spawned, wait: Duration) -> boo
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
+}
+
+/// A live command's provider-confirmed turn after the same kernel/process
+/// proof as ordinary caller attribution. Missing turn metadata stays unknown.
+pub(crate) fn consuming_turn(thread: &str, call: &str, spawned: &Spawned) -> Option<String> {
+    shared()
+        .watch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()?
+        .consuming_turn(thread, call, spawned)
 }
 
 /// Arm an exact turn after its `turn/start` response has confirmed the Relay
@@ -495,6 +526,7 @@ pub(crate) fn seed(thread: &str, call: &str, argv: &[&str], started_ms: i64) {
         call.to_string(),
         Announced {
             thread: thread.to_lowercase(),
+            turn: None,
             argv: argv.iter().map(|word| word.to_string()).collect(),
             started_ms,
             bound: None,
@@ -504,17 +536,23 @@ pub(crate) fn seed(thread: &str, call: &str, argv: &[&str], started_ms: i64) {
     shared.changed.notify_all();
 }
 
-fn run(shared: &Shared, runner: &dyn CodexRunner) {
+#[cfg(test)]
+pub(crate) fn seed_turn(thread: &str, call: &str, argv: &[&str], started_ms: i64, turn: &str) {
+    seed(thread, call, argv, started_ms);
+    if let Some(watch) = shared()
+        .watch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        watch.running.get_mut(call).unwrap().turn = Some(turn.to_string());
+    }
+}
+
+fn run(shared: &Shared, runner: &dyn CodexRunner, trusted: &dyn Fn(&Path) -> bool) {
     let mut failures = 0usize;
     loop {
-        let outcome = match current_target(shared) {
-            Some(target) => runner
-                .proxy_in_home(&target.executable, &target.home, &target.sqlite_home)
-                .and_then(|mut stream| {
-                    watch_until_closed(shared, stream.as_mut(), &target, &mut failures)
-                }),
-            None => Err(io::Error::new(ErrorKind::NotFound, "no Codex to ask")),
-        };
+        let outcome = connect(shared, runner, trusted, &mut failures);
         *shared.watch.lock().unwrap_or_else(|e| e.into_inner()) = None;
         shared
             .answers
@@ -538,6 +576,33 @@ fn run(shared: &Shared, runner: &dyn CodexRunner) {
         std::thread::sleep(RECONNECT[failures.min(RECONNECT.len() - 1)]);
         failures += 1;
     }
+}
+
+/// Launches the proxy for the current target and watches over it. A target
+/// whose executable is no longer a trusted Codex is cleared, not launched:
+/// discovery sets it again once a trusted app-server is found.
+fn connect(
+    shared: &Shared,
+    runner: &dyn CodexRunner,
+    trusted: &dyn Fn(&Path) -> bool,
+    failures: &mut usize,
+) -> io::Result<()> {
+    let Some(target) = current_target(shared) else {
+        return Err(io::Error::new(ErrorKind::NotFound, "no Codex to ask"));
+    };
+    if !trusted(&target.executable) {
+        let mut current = shared.target.lock().unwrap_or_else(|e| e.into_inner());
+        if current.as_ref() == Some(&target) {
+            *current = None;
+        }
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "the shared app-server's Codex is no longer trusted",
+        ));
+    }
+    runner
+        .proxy_in_home(&target.executable, &target.home, &target.sqlite_home)
+        .and_then(|mut stream| watch_until_closed(shared, stream.as_mut(), &target, failures))
 }
 
 /// Watches over one proxy connection until it fails, or until the target

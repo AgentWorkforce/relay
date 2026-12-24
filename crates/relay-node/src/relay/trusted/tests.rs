@@ -3,6 +3,7 @@ use crate::relay::agents::SettingsExtension;
 
 fn dm<'a>(sender: &'a str, address: &'a str) -> DeliveryRoute<'a> {
     DeliveryRoute {
+        require_native: false,
         delivery_id: "del_1",
         message_id: "m-1",
         reason: Some("dm"),

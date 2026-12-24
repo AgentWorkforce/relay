@@ -211,6 +211,11 @@ impl Installations {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_target(&self, target: Target) {
+        self.state.lock().unwrap().targets.insert(target);
+    }
+
     pub(crate) fn contains(&self, target: &Target) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.uncertain.is_none()
