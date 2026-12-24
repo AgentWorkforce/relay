@@ -1,8 +1,8 @@
 //! The process table on Linux, read from `/proc`.
 
 use super::*;
-use std::fs;
 use std::os::unix::fs::MetadataExt;
+use std::{fs, io};
 
 fn proc(pid: i32) -> PathBuf {
     PathBuf::from(format!("/proc/{pid}"))
@@ -10,11 +10,17 @@ fn proc(pid: i32) -> PathBuf {
 
 fn descriptor_files(
     fd_dir: &Path,
-) -> std::io::Result<impl Iterator<Item = std::io::Result<OpenedFile>>> {
-    Ok(fs::read_dir(fd_dir)?.filter_map(|entry| {
+    mut read_link: impl FnMut(&Path) -> io::Result<PathBuf>,
+) -> io::Result<impl Iterator<Item = io::Result<OpenedFile>>> {
+    Ok(fs::read_dir(fd_dir)?.filter_map(move |entry| {
         let file = || {
             let fd = entry?.path();
-            let path = fs::read_link(&fd)?;
+            let path = match read_link(&fd) {
+                Ok(path) => path,
+                // A descriptor closed after enumeration no longer holds a file.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            };
             if !path.is_absolute() {
                 return Ok(None);
             }
@@ -189,7 +195,7 @@ impl ProcessTable for SystemProcesses {
     }
 
     fn opened_files(&self, pid: i32) -> Vec<OpenedFile> {
-        descriptor_files(&proc(pid).join("fd"))
+        descriptor_files(&proc(pid).join("fd"), |fd| fs::read_link(fd))
             .map(|files| files.flatten().collect())
             .unwrap_or_default()
     }
@@ -203,7 +209,15 @@ impl ProcessTable for SystemProcesses {
     }
 
     fn scan_opened_files(&self, pid: i32) -> Result<Vec<OpenedFile>, OpenFilesError> {
-        scan_descriptor_files(&proc(pid).join("fd"))
+        let before = self.process(pid).ok_or(OpenFilesError::Unavailable)?;
+        scan_descriptor_files(
+            &proc(pid).join("fd"),
+            |fd| fs::read_link(fd),
+            || {
+                self.process(pid)
+                    .is_some_and(|after| after.start == before.start && after.uid == before.uid)
+            },
+        )
     }
 
     fn cwd(&self, pid: i32) -> Option<PathBuf> {
@@ -270,10 +284,19 @@ impl ProcessTable for SystemProcesses {
     }
 }
 
-fn scan_descriptor_files(fd_dir: &Path) -> Result<Vec<OpenedFile>, OpenFilesError> {
-    descriptor_files(fd_dir)
+fn scan_descriptor_files(
+    fd_dir: &Path,
+    read_link: impl FnMut(&Path) -> io::Result<PathBuf>,
+    is_current: impl FnOnce() -> bool,
+) -> Result<Vec<OpenedFile>, OpenFilesError> {
+    let files = descriptor_files(fd_dir, read_link)
         .and_then(Iterator::collect)
-        .map_err(|_| OpenFilesError::Unavailable)
+        .map_err(|_| OpenFilesError::Unavailable)?;
+    // Only accept the observation for the process whose fd directory we read.
+    if !is_current() {
+        return Err(OpenFilesError::Unavailable);
+    }
+    Ok(files)
 }
 
 /// Whether `pid`'s running image is the file at `executable`: the inode
@@ -549,29 +572,87 @@ mod tests {
 
         let temporary = tempfile::tempdir().unwrap();
         let fd_dir = temporary.path().join("fd");
-        assert!(matches!(
-            scan_descriptor_files(&fd_dir),
-            Err(OpenFilesError::Unavailable)
-        ));
+        let scan = || scan_descriptor_files(&fd_dir, |fd| fs::read_link(fd), || true);
+        assert!(matches!(scan(), Err(OpenFilesError::Unavailable)));
 
         fs::create_dir(&fd_dir).unwrap();
-        assert!(scan_descriptor_files(&fd_dir).unwrap().is_empty());
+        assert!(scan().unwrap().is_empty());
         symlink("socket:[123]", fd_dir.join("1")).unwrap();
-        assert!(scan_descriptor_files(&fd_dir).unwrap().is_empty());
+        assert!(scan().unwrap().is_empty());
 
         let path = temporary.path().join("held.lock");
         fs::File::create(&path).unwrap();
         symlink(&path, fd_dir.join("2")).unwrap();
-        let files = scan_descriptor_files(&fd_dir).unwrap();
+        let files = scan().unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, path);
 
-        fs::File::create(fd_dir.join("3")).unwrap();
+        let unreadable = fd_dir.join("1");
         assert!(matches!(
-            scan_descriptor_files(&fd_dir),
+            scan_descriptor_files(
+                &fd_dir,
+                |fd| {
+                    if fd == unreadable {
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                    fs::read_link(fd)
+                },
+                || true,
+            ),
             Err(OpenFilesError::Unavailable)
         ));
-        assert_eq!(descriptor_files(&fd_dir).unwrap().flatten().count(), 1);
+
+        fs::File::create(fd_dir.join("3")).unwrap();
+        assert!(matches!(scan(), Err(OpenFilesError::Unavailable)));
+        assert_eq!(
+            descriptor_files(&fd_dir, |fd| fs::read_link(fd))
+                .unwrap()
+                .flatten()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_closed_descriptor_leaves_other_locks_visible_to_the_strict_scan() {
+        use std::os::unix::fs::symlink;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let fd_dir = temporary.path().join("fd");
+        fs::create_dir(&fd_dir).unwrap();
+        let lock_dir = temporary.path().join("thread-writer-locks");
+        fs::create_dir(&lock_dir).unwrap();
+        let lock = lock_dir.join("11111111-2222-3333-4444-555555555555.lock");
+        fs::File::create(&lock).unwrap();
+        symlink(&lock, fd_dir.join("1")).unwrap();
+
+        let closed = fd_dir.join("2");
+        for is_current in [true, false] {
+            symlink("socket:[123]", &closed).unwrap();
+            let files = scan_descriptor_files(
+                &fd_dir,
+                |fd| {
+                    if fd == closed {
+                        // The iterator has yielded this entry. Close it
+                        // before the lookup so read_link reports NotFound.
+                        fs::remove_file(fd)?;
+                    }
+                    fs::read_link(fd)
+                },
+                || is_current,
+            );
+            assert!(
+                !closed.is_symlink(),
+                "the scan attempted the closed descriptor"
+            );
+            if is_current {
+                let files = files.unwrap();
+                assert_eq!(files.len(), 1);
+                assert_eq!(files[0].path, lock);
+            } else {
+                assert!(matches!(files, Err(OpenFilesError::Unavailable)));
+            }
+        }
     }
 
     #[test]
