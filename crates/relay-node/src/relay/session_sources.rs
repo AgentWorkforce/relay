@@ -92,10 +92,13 @@ impl RemoteSources {
     /// Whether a listed remote session may join by itself: what its source
     /// says, or no.
     pub fn may_join(&self, session: &DiscoveredSession) -> bool {
-        self.0
-            .iter()
-            .find_map(|source| source.may_join(session))
-            .unwrap_or(false)
+        self.admission(session).unwrap_or(false)
+    }
+
+    /// A source's explicit admission decision, preserving `None` so local
+    /// session checks still run when no remote source claims the session.
+    pub fn admission(&self, session: &DiscoveredSession) -> Option<bool> {
+        self.0.iter().find_map(|source| source.may_join(session))
     }
 
     pub fn send(&self, config: &LocalConfig, target: &Target, text: &str) -> Option<InjectOutcome> {

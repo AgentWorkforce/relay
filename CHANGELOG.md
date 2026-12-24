@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - fix(relay-node): limit Windows handle scans before Codex delivery (#2542, AgentRelayBot, 2026-12-24)
 - fix(relay-node): keep words typed beside owner-inbox choices (#2540, miyaontherelay, 2026-12-23)
 - fix(relay-node): tell apart Antigravity chats that start a command moments apart (#2539, khaliqgant, 2026-12-23)
+- `agent-relay-node` honors remote sources’ automatic join and delivery hooks for cloud chats without a local working directory or separately installed provider CLI.
+
 - fix(relay-node): name the calling Antigravity chat on Windows (#2535, khaliqgant, 2026-12-23)
 - fix(relay-node): relay init --tools leaves Devin&#39;s config alone unless Devin is selected (#2528, replicas-connector&#91;bot&#93;, 2026-12-23)
 - fix(relay-node): stop a background command from blocking other Antigravity chats (#2534, khaliqgant, 2026-12-23)
