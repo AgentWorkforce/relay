@@ -22,11 +22,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - feat(relay-node): keep a Cloud answer&#39;s Retry-After (#2513, miyaontherelay, 2026-12-21)
 - feat(relay-node): accept an optional source on SessionOverviewParams (#2511, miyaontherelay, 2026-12-21)
 
-### Changed
-
-- Existing Antigravity sessions require Cloud to verify the sender and recipient belong to the same person before delivering a Relay message.
-- `relay init` now explains that users are responsible for their agents’ actions and that Relay content delivered through Antigravity goes to Google.
-
 ### Fixed
 
 - fix(relay-node): keep words typed beside owner-inbox choices (#2540, miyaontherelay, 2026-12-23)
