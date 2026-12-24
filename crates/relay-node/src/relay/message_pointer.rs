@@ -54,6 +54,12 @@ pub struct Kept {
     /// in-memory key (`seal`). Absent in older files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seal: Option<String>,
+    /// The sender an owner delegate line named, exactly as the line named
+    /// it. The text is kept without the line (`policy::as_worded_before`),
+    /// and a core that proves the record puts it back for this name. Sealed
+    /// with the rest; absent for every other message and in older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_delegate: Option<String>,
 }
 
 /// How a relayed message was framed for the session it was handed to, which
@@ -176,6 +182,7 @@ impl Kept {
             self.text,
             self.kept_at_ms,
             self.framing,
+            self.owner_delegate,
         ]))
         .unwrap_or_default()
     }
@@ -218,9 +225,13 @@ impl Kept {
         // Kept without its owner delegate line (`policy::as_worded_before`):
         // the proven framing puts it back.
         if framing == Framing::OwnerDelegate {
-            return crate::relay::delivery::policy::with_owner_delegate_line_again(
-                &crate::relay::delivery::policy::as_worded_now(&self.text),
-            );
+            let text = crate::relay::delivery::policy::as_worded_now(&self.text);
+            return match &self.owner_delegate {
+                Some(name) => {
+                    crate::relay::delivery::policy::with_owner_delegate_line_again(&text, name)
+                }
+                None => text,
+            };
         }
         if framing != Framing::Peer || Framing::of(&self.text) == Framing::Peer {
             return crate::relay::delivery::policy::as_worded_now(&self.text);
@@ -376,6 +387,7 @@ impl DeliveredTexts {
             // the core computed for this delivery.
             framing: Some(Framing::of(text).as_str().to_string()),
             seal: None,
+            owner_delegate: crate::relay::delivery::policy::owner_delegate_name(text),
         };
         // Without a random key nothing is sealed (`seal_key`).
         kept.seal = seal_key().map(|key| kept.seal_with(key));
@@ -635,7 +647,12 @@ pub fn answer(
 /// (it was kept before this core started, or written by anything else). Such
 /// a message may be checked again against Relaycast (`rechecked`).
 pub fn needs_recheck(kept: &Kept) -> bool {
-    kept.verified_framing() == Framing::Peer && Framing::of(&kept.text) != Framing::Peer
+    // An owner delegate's message is kept without its line, so only the
+    // recorded framing says so. It proves nothing: it only asks Relaycast
+    // and Cloud again, whose answer alone frames the text (`rechecked`).
+    kept.verified_framing() == Framing::Peer
+        && (Framing::of(&kept.text) != Framing::Peer
+            || Framing::parse(kept.framing.as_deref()) == Framing::OwnerDelegate)
 }
 
 /// A kept message as a re-check against Relaycast rebuilt it.
@@ -1152,6 +1169,7 @@ mod tests {
                 kept_at_ms: NOW,
                 framing: Some(Framing::of(&text).as_str().into()),
                 seal: Some("another core's".into()),
+                owner_delegate: None,
             };
             assert!(needs_recheck(&record), "{text}");
             assert_eq!(record.verified_framing(), Framing::Peer);
@@ -1208,6 +1226,7 @@ mod tests {
             kept_at_ms: NOW,
             framing: Some(Framing::OwnerAuthority.as_str().into()),
             seal: None,
+            owner_delegate: None,
         };
         record.seal = Some(record.seal_with(&[0u8; 32]));
         assert_eq!(
@@ -1269,6 +1288,7 @@ mod tests {
             kept_at_ms: NOW,
             framing: Some("delegate".into()),
             seal: None,
+            owner_delegate: None,
         };
         assert_eq!(record.verified_framing(), Framing::Peer);
         let shown = record.shown_text();
@@ -1323,12 +1343,21 @@ mod tests {
             kept_at_ms: NOW,
             framing: Some("owner_delegate".into()),
             seal: None,
+            owner_delegate: None,
         };
         assert_eq!(record.verified_framing(), Framing::Peer);
         let shown = record.shown_text();
         assert!(!owner_delegate_framed(&shown), "{shown}");
         assert_eq!(shown, relayed("m11"));
         assert!(needs_recheck(&record));
+        // The file as this core keeps it has no line, but its recorded
+        // framing still asks for a re-check once its seal cannot prove it.
+        let mut kept_copy = on_disk.clone();
+        kept_copy.seal = None;
+        assert_eq!(Framing::of(&kept_copy.text), Framing::Peer);
+        assert!(needs_recheck(&kept_copy));
+        assert_eq!(kept_copy.shown_text(), relayed("m11"));
+        assert_eq!(on_disk.owner_delegate.as_deref(), Some("alice"));
         // The note keeps every gate.
         for gated in [
             "Gated merges",

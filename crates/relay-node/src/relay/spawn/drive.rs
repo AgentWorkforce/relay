@@ -1503,19 +1503,21 @@ impl Core {
     /// or for another owner's bot. The owner's own message is not one: it
     /// is the person's, not a delegate's. Anything short of a current
     /// positive verdict (an ordinary peer, a refusal, an outage, a timeout)
-    /// is `false`, so the message stays a peer's. Selects nothing and
-    /// grants no approval: it only decides `policy::owner_delegate_line`.
+    /// is `None`, so the message stays a peer's. `Some` holds when the
+    /// verdict expires; the line is handed over only before then
+    /// (`Core::owner_delegate_current`). Selects nothing and grants no
+    /// approval: it only decides `policy::owner_delegate_line`.
     pub(crate) async fn owner_delegate_sent(
         &self,
         registration: &Registration,
         delivery: &Delivery,
-    ) -> bool {
+    ) -> Option<i64> {
         if !direct_from(delivery, delivery.sender_id.as_deref())
             || self
                 .current_identity()
                 .is_some_and(|person| delivery.sender_id.as_deref() == Some(&person.agent_id))
         {
-            return false;
+            return None;
         }
         // The line is never worth holding a peer's message up for: past
         // the wait the message goes on as a peer's.
@@ -1524,9 +1526,12 @@ impl Core {
             self.native_input_authority_checked_selected(registration, delivery, false),
         )
         .await;
-        matches!(verdict, Ok(Ok(authority))
-            if authority.expires_at_ms.is_some()
-                && !direct_from(delivery, Some(&authority.owner_agent_id)))
+        match verdict {
+            Ok(Ok(authority)) if !direct_from(delivery, Some(&authority.owner_agent_id)) => {
+                authority.expires_at_ms
+            }
+            _ => None,
+        }
     }
 
     pub(crate) async fn native_input_authority(

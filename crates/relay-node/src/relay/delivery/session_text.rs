@@ -390,6 +390,11 @@ impl Core {
             if let Some(waiting) = core.hand_over_held(&held, &routed) {
                 return waiting;
             }
+            // Only a verdict current at the hand-over keeps its line.
+            let text = match source {
+                InputSource::Peer => core.owner_delegate_current(&routed.id, text),
+                _ => text,
+            };
             // A teammate's turn that lost its plugin between classification
             // and delivery goes the peer way, as its text already says.
             let native = matches!(
@@ -742,12 +747,17 @@ impl Core {
         // takes such a bot's message on its inbox route as a peer's
         // (`owner_route_absent`); elsewhere the same verdict already made
         // it the owner's native input, or proved an ordinary peer.
-        let owner_delegate = relayed
+        let owner_delegate = match relayed
             && !native
+            && !teammate
             && !from_requester
             && leader.is_none()
+            && delivery.sender.is_some()
             && self.owner_route_absent(registration).await
-            && self.owner_delegate_sent(registration, delivery).await;
+        {
+            true => self.owner_delegate_sent(registration, delivery).await,
+            false => None,
+        };
         let text = injected_text(message, &registration.name, via_webhook, lines.as_deref());
         let text = if native || teammate {
             text.replacen(super::policy::PEER_HEADER, super::policy::NATIVE_HEADER, 1)
@@ -771,7 +781,10 @@ impl Core {
         // Named as the attribution names the sender, which a kept copy
         // reads back (`policy::with_owner_delegate_line_again`).
         let text = match (owner_delegate, delivery.sender.as_deref()) {
-            (true, Some(name)) => with_owner_delegate_line(&text, name),
+            (Some(expires_at_ms), Some(name)) => {
+                self.remember_owner_delegate(&delivery.id, expires_at_ms);
+                with_owner_delegate_line(&text, name)
+            }
             _ => text,
         };
         let source = if native {
@@ -784,6 +797,37 @@ impl Core {
             InputSource::Peer
         };
         (text, hint, source)
+    }
+
+    /// Remembers when the verdict behind `delivery_id`'s owner delegate line
+    /// expires, forgetting every verdict that already has.
+    fn remember_owner_delegate(&self, delivery_id: &str, expires_at_ms: i64) {
+        let now = self.owner_input_now_ms();
+        let mut state = self.receipt_state();
+        state.owner_delegate_expiry.retain(|_, at| *at > now);
+        state
+            .owner_delegate_expiry
+            .insert(delivery_id.to_string(), expires_at_ms);
+    }
+
+    /// `text` as it may be handed over now: without its owner delegate line
+    /// once the verdict behind it expired (or was never recorded here), so
+    /// only a current verdict reaches the session with the line. The route
+    /// stays the peer's either way. Called right before the hand-over.
+    pub(crate) fn owner_delegate_current(&self, delivery_id: &str, text: String) -> String {
+        if !super::policy::owner_delegate_framed(&text) {
+            return text;
+        }
+        let now = self.owner_input_now_ms();
+        let current = self
+            .receipt_state()
+            .owner_delegate_expiry
+            .remove(delivery_id)
+            .is_some_and(|at| at > now);
+        match current {
+            true => text,
+            false => super::policy::without_owner_delegate_line(&text),
+        }
     }
 
     /// The delivery state for a native receipt, still usable after a thread

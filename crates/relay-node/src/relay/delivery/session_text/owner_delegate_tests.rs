@@ -252,3 +252,48 @@ async fn a_session_with_an_owner_route_takes_the_attested_bot_as_owner_input() {
         assert!(!owner_delegate_framed(&text), "{text}");
     }
 }
+
+// Only a verdict still current at the hand-over keeps the line: one that
+// expired while the message waited reaches the session as a peer's, on
+// the same peer route.
+#[tokio::test]
+async fn a_verdict_that_expires_before_the_hand_over_drops_the_line() {
+    let f = host_owned(SessionKind::ClaudeTerminal).await;
+    let grok = bot(&f, "integrationsgrok");
+    let now = crate::relay::state::now_ms();
+    f.core.owner_input_clock.store(now, Ordering::SeqCst);
+    let mut proof = proof(&f, &grok);
+    proof.expires_at_ms = now + 30_000;
+    set_verdict(&f, OwnerInputVerdict::Verified(proof));
+    let (text, _, source) = f
+        .core
+        .session_text(&f.registration, (&grok, None), false, false)
+        .await;
+    assert_eq!(source, InputSource::Peer);
+    assert!(owner_delegate_framed(&text), "{text}");
+    f.core
+        .owner_input_clock
+        .store(now + 30_000, Ordering::SeqCst);
+    assert_eq!(
+        f.core
+            .deliver_session_text(&f.registration, &grok, text.clone(), source)
+            .await,
+        InjectOutcome::Delivered
+    );
+    let delivered = f.routes.peer.lock().unwrap().clone();
+    assert_eq!(delivered.len(), 1);
+    assert!(!owner_delegate_framed(&delivered[0]), "{}", delivered[0]);
+    assert_eq!(
+        delivered[0],
+        crate::relay::delivery::policy::without_owner_delegate_line(&text)
+    );
+    // A framed text the core recorded no verdict for loses the line too.
+    let other = again(&grok, "unrecorded");
+    let framed = crate::relay::delivery::policy::with_owner_delegate_line(
+        &injected_text(&other, &f.registration.name, false, None),
+        "integrationsgrok",
+    );
+    assert!(!owner_delegate_framed(
+        &f.core.owner_delegate_current(&other.id, framed)
+    ));
+}

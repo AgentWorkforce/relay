@@ -318,6 +318,7 @@ fn unsealed(text: &str) -> message_pointer::Kept {
         kept_at_ms: 0,
         framing: None,
         seal: None,
+        owner_delegate: None,
     }
 }
 
