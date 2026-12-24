@@ -3473,6 +3473,61 @@ async fn setup_status_names_a_renamed_session_as_whoami_does() {
 }
 
 #[tokio::test]
+async fn a_workspace_key_rotation_keeps_the_codex_join_link_and_sender() {
+    let cloud = Arc::new(support::bridge::FakeCloud::new("user-1"));
+    let h = Harness::start_inner(true, false, true, false, Some(cloud)).await;
+    let original = h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    let renamed = h.register(IN_CODEX, json!({"name": "codex-renamed"})).await;
+    let old_agent = h.fake.agent("codex-api").unwrap();
+    let rotated = Secret::new("rk_live_rotated_fixture");
+    h.core.verify_workspace().await.unwrap();
+    h.core
+        .store
+        .update(|store| store.cloud.as_mut().unwrap().key = rotated.clone())
+        .unwrap();
+    h.core.refresh_workspace().await;
+
+    let synced_address = h.core.store.read(|store| {
+        let registered = store.registration_named("codex-api").unwrap();
+        assert_eq!(registered.workspace_key.as_ref(), Some(&rotated));
+        assert_eq!(registered.agent_id, old_agent.id);
+        assert_eq!(store.tokens["codex-api"].expose(), old_agent.token);
+        assert_eq!(
+            store.owner_of(&registered.agent_id).unwrap().user_id,
+            "user-1"
+        );
+        // Desktop sync builds its identity row from this root registration.
+        registered.direct_address(&h.core.machine_prefix)
+    });
+    let status = h
+        .call(IN_CODEX, "GET", "/setup/status", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(status["session"]["link_address"], synced_address);
+    assert_eq!(original["address"], synced_address);
+    let hook = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/codex/stop-hook",
+            json!({"session_id": CODEX, "hook_event_name": "SessionStart"}),
+        )
+        .await
+        .unwrap();
+    let guidance = hook["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(guidance.contains(&format!("join_relay desktop_address=\"{synced_address}\"")));
+    let joined = h.register(IN_CODEX, json!({})).await;
+    assert_eq!(joined["already_registered"], true);
+    assert_eq!(joined["address"], renamed["address"]);
+    assert_eq!(status["session"]["address"], joined["address"]);
+    assert_ne!(joined["address"], synced_address);
+    assert_eq!(h.fake.calls("POST", "/v1/agents").len(), 2);
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_self_rename_keeps_the_mcp_it_declares() {
     let h = Harness::start().await;
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;

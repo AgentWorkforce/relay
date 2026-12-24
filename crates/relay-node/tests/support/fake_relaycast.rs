@@ -225,6 +225,7 @@ struct World {
 struct Gate {
     recoveries: BTreeMap<String, (String, u64)>,
     expiries: BTreeMap<String, chrono::DateTime<chrono::Utc>>,
+    user_id: Option<String>,
     /// How long an issued token lives; one hour when unset.
     ttl: Option<chrono::TimeDelta>,
     next_gid: u64,
@@ -835,6 +836,11 @@ impl FakeRelaycast {
             Some(chrono::TimeDelta::from_std(ttl).unwrap());
     }
 
+    /// The person relaygate authenticated independently of the local install.
+    pub fn set_gate_user_id(&self, user_id: &str) {
+        self.shared.lock().unwrap().world.gate.user_id = Some(user_id.into());
+    }
+
     /// Carries out each `POST /v1/register` but answers it 503, as if the
     /// answer was lost on the way back.
     pub fn lose_gate_register_replies(&self, lose: bool) {
@@ -979,7 +985,7 @@ fn gate_register(world: &mut World, bearer: &str, body: &Value) -> (u16, Value) 
             "gid": gid,
             "token": token,
             "expires_at": expires.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            "user_id": "user_fake",
+            "user_id": world.gate.user_id.as_deref().unwrap_or("user-1"),
         }),
     )
 }

@@ -6442,6 +6442,57 @@ fn gate_registers(fake: &FakeRelaycast) -> Vec<support::fake_relaycast::Recorded
 }
 
 #[tokio::test]
+async fn pending_codex_owner_does_not_spend_admission_but_gate_rejections_do() {
+    let h = gate_harness(true).await;
+    h.sessions
+        .0
+        .lock()
+        .unwrap()
+        .retain(|session| session.target.kind == SessionKind::Codex);
+    let cloud = h.cloud.as_ref().unwrap();
+    let workspace_id = {
+        let mut account = cloud.account.lock().unwrap();
+        let account = account.as_mut().unwrap();
+        account.user_id = None;
+        account.workspace_id.clone()
+    };
+    h.core
+        .store
+        .update(|store| store.cloud.as_mut().unwrap().account_workspace_id = Some(workspace_id))
+        .unwrap();
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    client
+        .ok("settings.set", json!({"auto_activate": true}))
+        .await;
+    eventually("pending owner reported", || {
+        h.store()["autoActivationFailures"]
+            .as_object()
+            .is_some_and(|failures| !failures.is_empty())
+    })
+    .await;
+    assert!(gate_registers(&h.fake).is_empty());
+    assert!(h.store()["autoActivationEvents"].is_null());
+
+    h.fake.set_api_error(
+        "POST /v1/register",
+        Some((401, "relaygate_unauthenticated")),
+    );
+    cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("user-1".into());
+    eventually("five attempted gate registrations", || {
+        gate_registers(&h.fake).len() == 5
+    })
+    .await;
+    assert_eq!(
+        h.store()["autoActivationEvents"].as_array().unwrap().len(),
+        5
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(gate_registers(&h.fake).len(), 5);
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_gate_install_uses_its_bound_owner_and_ignores_a_leftover_workspace_key() {
     let h = gate_harness(true).await;
     let cloud = h.cloud.as_ref().unwrap();
@@ -6906,6 +6957,101 @@ async fn a_gate_registration_publishes_the_owner_it_was_enrolled_for() {
     for patch in h.fake.calls("PATCH", "/v1/agent") {
         assert_eq!(patch.body["metadata"]["cloud_user_id"], "user-1");
     }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_gate_registration_refuses_a_different_authenticated_owner() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    h.fake.set_gate_user_id("other-user");
+    let (kind, _) = client
+        .error(
+            "agents.register",
+            json!({"target": {"kind": "codex", "id": CODEX}, "name": "codex-api"}),
+        )
+        .await;
+    assert_eq!(kind, "not_signed_in");
+    assert_eq!(gate_registers(&h.fake).len(), 1);
+    assert_eq!(h.fake.calls("DELETE", "/v1/agent").len(), 1);
+    assert!(h.fake.calls("PATCH", "/v1/agent").is_empty());
+    assert!(h.fake.agent("codex-api").is_none());
+    assert!(h.store()["registrations"]
+        .as_array()
+        .is_none_or(Vec::is_empty));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_fresh_gate_alias_requires_the_parent_registrations_owner() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    let params = json!({"name": "codex-api", "new_name": "codex-renamed"});
+    let cloud = h.cloud.as_ref().unwrap();
+    cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("other-user".into());
+    let (kind, _) = client.error("agents.rename", params.clone()).await;
+    assert_eq!(kind, "not_signed_in");
+    assert_eq!(gate_registers(&h.fake).len(), 1);
+
+    cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("user-1".into());
+    h.fake.set_gate_user_id("other-user");
+    let (kind, _) = client.error("agents.rename", params).await;
+    assert_eq!(kind, "not_signed_in");
+    assert_eq!(gate_registers(&h.fake).len(), 2);
+    assert_eq!(h.fake.calls("DELETE", "/v1/agent").len(), 1);
+    assert!(h.fake.agent("codex-renamed").is_none());
+    assert!(h.store()["registrations"][0]["alias"].is_null());
+    assert!(h.fake.agent("codex-api").is_some());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_gate_publication_does_not_retry_with_a_successor_agents_token() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    let release = h.fake.hold("PATCH /v1/agent");
+    let registering = tokio::spawn(async move {
+        client
+            .ok(
+                "agents.register",
+                json!({"target": {"kind": "codex", "id": CODEX}, "name": "codex-api"}),
+            )
+            .await
+    });
+    eventually("first gate publication in flight", || {
+        h.fake.held("PATCH /v1/agent") == 1
+    })
+    .await;
+
+    // Another writer replaced the registration while the old PATCH was in
+    // flight. The name, target and gate are the same, but the agent is new.
+    h.core
+        .store
+        .update(|store| {
+            let mut successor = store.registration_named("codex-api").unwrap().clone();
+            successor.agent_id = "successor-agent".into();
+            store.update(successor);
+            store.tokens.insert(
+                "codex-api".into(),
+                agent_relay_node::relay::workspace::Secret::new("rg_successor"),
+            );
+        })
+        .unwrap();
+    h.fake
+        .set_api_error("PATCH /v1/agent", Some((401, "relaygate_unauthenticated")));
+    release.send(true).unwrap();
+    registering.await.unwrap();
+
+    let patches = h.fake.calls("PATCH", "/v1/agent");
+    assert!(!patches.is_empty());
+    assert!(patches
+        .iter()
+        .all(|patch| { patch.authorization.as_deref() != Some("Bearer rg_successor") }));
     h.stop().await;
 }
 

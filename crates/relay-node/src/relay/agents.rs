@@ -1080,7 +1080,13 @@ impl Core {
             // A gate-only install enrols at relaygate with the device token;
             // there is no workspace key to register with.
             Some(gate_url) => {
-                let (issued, enrolment) = self.enrol_at_gate(gate_url, name).await?;
+                let (issued, enrolment) = self
+                    .enrol_at_gate(
+                        gate_url,
+                        name,
+                        owner.as_ref().map(|owner| owner.user_id.as_str()),
+                    )
+                    .await?;
                 let agent = crate::relay::sdk_gaps::RegisteredAgent {
                     // relaygate's answer names no agent: it is the name asked for.
                     name: name.to_string(),
