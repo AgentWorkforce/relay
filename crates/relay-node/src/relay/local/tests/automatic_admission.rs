@@ -849,4 +849,88 @@ fn source_admission_handles_cloud_chats_without_local_directories() {
         !world.sessions.auto_activates(&row),
         "unclaimed rows retain ordinary admission checks"
     );
+    row.target = Target::new(SessionKind::Codex, THREAD);
+    row.directory = Some("/source-admission/allowed".into());
+    world.sessions.config.auto_activate_excluded_dirs = vec!["/source-admission/excluded".into()];
+    assert!(
+        world.sessions.auto_activates(&row),
+        "an unclaimed live local row passes ordinary admission"
+    );
+    world.sessions.config.sources.remote = RemoteSources(vec![Arc::new(Source(Some(false)))]);
+    assert!(
+        !world.sessions.auto_activates(&row),
+        "an explicit source veto must override otherwise admissible local policy"
+    );
+}
+
+#[tokio::test]
+async fn source_authority_is_rechecked_after_workspace_refresh_before_registration() {
+    use crate::relay::session_sources::{RemoteSessions, RemoteSources};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Source {
+        checks: AtomicUsize,
+        after_two: Option<bool>,
+        row: DiscoveredSession,
+    }
+    impl RemoteSessions for Source {
+        fn sessions(&self, _: &LocalConfig, kind: SessionKind) -> Vec<DiscoveredSession> {
+            if kind == SessionKind::ClaudeCloud {
+                vec![self.row.clone()]
+            } else {
+                Vec::new()
+            }
+        }
+        fn may_join(&self, row: &DiscoveredSession) -> Option<bool> {
+            if row.target != self.row.target {
+                return None;
+            }
+            // Discovery and the first admission check succeed. Authority is
+            // revoked or withdrawn when registration rechecks after refresh.
+            if self.checks.fetch_add(1, Ordering::SeqCst) < 2 {
+                Some(true)
+            } else {
+                self.after_two
+            }
+        }
+    }
+    for after_two in [Some(true), Some(false), None] {
+        let mut world = world();
+        let target = Target::new(SessionKind::ClaudeCloud, "cse_01AbCdEfGhIjKlMn");
+        let source = Arc::new(Source {
+            checks: AtomicUsize::new(0),
+            after_two,
+            row: DiscoveredSession {
+                target: target.clone(),
+                title: "Cloud chat".into(),
+                directory: None,
+                updated_at_ms: Some(1),
+                host: Some("claude.ai".into()),
+                live: true,
+                holder: None,
+            },
+        });
+        world.sessions.config.sources.remote = RemoteSources(vec![source.clone()]);
+        let fake = fake_relaycast::FakeRelaycast::start(Default::default()).await;
+        let (core, _signals) = core_over(world._temp.path(), &fake, Arc::new(world.sessions));
+        core.store
+            .update(|store| store.auto_activate = Some(true))
+            .unwrap();
+        core.activate_new_sessions().await;
+        assert!(
+            source.checks.load(Ordering::SeqCst) >= 3,
+            "final admission check must run: {after_two:?}"
+        );
+        let allowed = after_two == Some(true);
+        assert_eq!(
+            fake.calls("POST", "/v1/agents").len(),
+            usize::from(allowed),
+            "stale source authority: {after_two:?}"
+        );
+        assert_eq!(
+            core.store
+                .read(|store| store.registration_for(&target).is_some()),
+            allowed,
+            "stale registration: {after_two:?}"
+        );
+    }
 }
