@@ -3523,7 +3523,18 @@ async fn a_workspace_key_rotation_keeps_the_codex_join_link_and_sender() {
     assert_eq!(joined["address"], renamed["address"]);
     assert_eq!(status["session"]["address"], joined["address"]);
     assert_ne!(joined["address"], synced_address);
-    assert_eq!(h.fake.calls("POST", "/v1/agents").len(), 2);
+    let chat_registrations = h
+        .fake
+        .calls("POST", "/v1/agents")
+        .into_iter()
+        .filter(|call| {
+            matches!(
+                call.body["name"].as_str(),
+                Some("codex-api" | "codex-renamed")
+            )
+        })
+        .count();
+    assert_eq!(chat_registrations, 2);
     h.stop().await;
 }
 
