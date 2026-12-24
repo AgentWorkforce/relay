@@ -179,6 +179,10 @@ fn choose_leader(
     preferred_socket: Option<&Path>,
 ) -> Result<Binding, String> {
     let mut candidates = candidates;
+    candidates.retain(|candidate| {
+        crate::relay::process::unified_grok_version(&candidate.executable).is_none()
+            || preferred_socket == Some(candidate.socket_path.as_path())
+    });
     if candidates.len() > 1 {
         if let Some(preferred) = preferred_socket {
             candidates.retain(|candidate| candidate.socket_path == preferred);
@@ -187,7 +191,7 @@ fn choose_leader(
     match candidates.len() {
         1 => Ok(candidates.remove(0)),
         0 => Err(
-            "No Grok leader is running for this session. Turn on Grok leader mode in Settings, then restart Grok."
+            "No Grok leader is running for this session. Turn on Grok leader mode in Settings, then restart Grok with grok --leader."
                 .into(),
         ),
         _ => Err("More than one Grok leader is open; this session cannot be bound to one.".into()),
@@ -255,8 +259,8 @@ pub(crate) fn register_open_leader_preferring(
     let candidates: Vec<Binding> = processes
         .all_pids()
         .into_iter()
-        .filter_map(|pid| {
-            candidate_binding(
+        .flat_map(|pid| {
+            candidate_bindings(
                 &*processes,
                 request,
                 &directory,
@@ -285,54 +289,55 @@ pub(crate) fn register_open_leader_preferring(
     Ok(binding)
 }
 
-fn candidate_binding(
+fn candidate_bindings(
     processes: &dyn ProcessTable,
     request: &OpenLeaderRequest,
     directory: &Path,
     excluded: &HashSet<(i32, u64)>,
     authority: &dyn Authority,
     pid: i32,
-) -> Option<Binding> {
-    let process = processes.process(pid)?;
+) -> Vec<Binding> {
+    let Some(process) = processes.process(pid) else {
+        return Vec::new();
+    };
     if process.uid != request.owner_uid
         || excluded.contains(&(process.pid, process.start))
         || grok::carries_managed_marker(processes, pid) != Some(false)
     {
-        return None;
+        return Vec::new();
     }
-    // A leader spawned by `grok --leader` names no socket in argv; it
-    // listens on its own home's `leader.sock`, read from its environment.
-    let default_socket = grok::default_leader_socket(processes, pid);
-    let socket_path = grok::leader_socket(&processes.arguments(pid), default_socket.as_deref())?;
-    let (Some(executable), Ok(socket)) = (
-        processes.executable(pid),
-        fs::symlink_metadata(&socket_path),
-    ) else {
-        return None;
+    let Some(executable) = processes.executable(pid) else {
+        return Vec::new();
     };
-    let mut candidate = Binding {
-        provider: Provider::Grok,
-        transport: Transport::Acp,
-        workspace_id: request.workspace_id.clone(),
-        session_id: request.session_id.clone(),
-        endpoint_id: String::new(),
-        owner_id: request.owner_id.clone(),
-        credential_reference: String::new(),
-        owner_uid: request.owner_uid,
-        auth_id: String::new(),
-        protocol_id: String::new(),
-        cwd: directory.to_path_buf(),
-        model_id: "pending-readback".into(),
-        agent_version: "pending-readback".into(),
-        executable,
-        leader_pid: process.pid,
-        leader_start: process.start,
-        socket_path,
-        socket_device: socket.dev(),
-        socket_inode: socket.ino(),
-    };
-    candidate.credential_reference = grok::existing_reference(&candidate);
-    authority.verify(&candidate).then_some(candidate)
+    grok::leader_socket_paths(processes, pid, true)
+        .into_iter()
+        .filter_map(|socket_path| {
+            let socket = fs::symlink_metadata(&socket_path).ok()?;
+            let mut candidate = Binding {
+                provider: Provider::Grok,
+                transport: Transport::Acp,
+                workspace_id: request.workspace_id.clone(),
+                session_id: request.session_id.clone(),
+                endpoint_id: String::new(),
+                owner_id: request.owner_id.clone(),
+                credential_reference: String::new(),
+                owner_uid: request.owner_uid,
+                auth_id: String::new(),
+                protocol_id: String::new(),
+                cwd: directory.to_path_buf(),
+                model_id: "pending-readback".into(),
+                agent_version: "pending-readback".into(),
+                executable: executable.clone(),
+                leader_pid: process.pid,
+                leader_start: process.start,
+                socket_path,
+                socket_device: socket.dev(),
+                socket_inode: socket.ino(),
+            };
+            candidate.credential_reference = grok::existing_reference(&candidate);
+            authority.verify(&candidate).then_some(candidate)
+        })
+        .collect()
 }
 
 #[cfg(test)]

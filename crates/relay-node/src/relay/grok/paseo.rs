@@ -1,6 +1,6 @@
 //! Paseo-hosted `grok agent stdio` discovery and leader-socket attachment checks.
 
-use super::{active_sessions, is_grok_process, ActiveSession, GrokConfig};
+use super::{active_sessions, is_grok_process, is_unified_client, ActiveSession, GrokConfig};
 use crate::relay::existing_session::platform;
 use crate::relay::process::ProcessTable;
 use std::collections::HashSet;
@@ -26,18 +26,7 @@ fn is_stdio_agent(arguments: &[String]) -> bool {
 /// keeps [`preferred_leader_socket`], which does not treat `--no-leader` as
 /// detachment.
 pub(crate) fn attached_leader_socket(table: &dyn ProcessTable, pid: i32) -> Option<PathBuf> {
-    let arguments = table.arguments(pid);
-    if arguments.iter().any(|argument| argument == "--no-leader") {
-        return None;
-    }
-    let mut named = arguments
-        .windows(2)
-        .filter(|pair| pair[0] == "--leader-socket")
-        .map(|pair| PathBuf::from(&pair[1]));
-    match named.next() {
-        Some(socket) => named.next().is_none().then_some(socket),
-        None => crate::relay::existing_session::grok::default_leader_socket(table, pid),
-    }
+    crate::relay::existing_session::grok::socket_for_client(table, pid)
 }
 
 /// The socket registration prefers for a Grok client already listed as
@@ -46,6 +35,9 @@ pub(crate) fn attached_leader_socket(table: &dyn ProcessTable, pid: i32) -> Opti
 /// started that way is left out of `open_sessions` before this is asked, so
 /// a TUI that passes the flag still prefers its own home.
 pub(crate) fn preferred_leader_socket(table: &dyn ProcessTable, pid: i32) -> Option<PathBuf> {
+    if is_unified_client(table, pid) {
+        return attached_leader_socket(table, pid);
+    }
     let arguments = table.arguments(pid);
     let named = arguments
         .windows(2)
@@ -56,18 +48,14 @@ pub(crate) fn preferred_leader_socket(table: &dyn ProcessTable, pid: i32) -> Opt
 
 /// Whether a leader of `uid` is serving the socket `pid` is attached to.
 /// A `--no-leader` client, or a client whose socket no leader has, is not.
-pub(super) fn client_reaches_leader(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
+fn client_reaches_leader(table: &dyn ProcessTable, uid: u32, pid: i32) -> bool {
     let Some(socket) = attached_leader_socket(table, pid) else {
         return false;
     };
-    use crate::relay::existing_session::grok::{
-        default_leader_socket, leader_socket, open_leader_pids,
-    };
-    open_leader_pids(table, uid).into_iter().any(|leader| {
-        let default = default_leader_socket(table, leader);
-        leader_socket(&table.arguments(leader), default.as_deref())
-            .is_some_and(|served| served == socket)
-    })
+    use crate::relay::existing_session::grok::{leader_socket_paths, open_leader_pids};
+    open_leader_pids(table, uid)
+        .into_iter()
+        .any(|leader| leader_socket_paths(table, leader, true).contains(&socket))
 }
 
 fn paseo_session_for_pid(table: &dyn ProcessTable, uid: u32, pid: i32) -> Option<ActiveSession> {

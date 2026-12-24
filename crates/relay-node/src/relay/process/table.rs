@@ -197,6 +197,11 @@ pub trait ProcessTable: Send + Sync {
     /// process. Provider adapters use this in addition to argv and
     /// authentication so a stale or port-stealing process cannot inherit a
     /// credentialed loopback route.
+    /// The listen addresses and connected peer addresses reported by the kernel.
+    fn unix_socket_paths(&self, _pid: i32) -> super::UnixSocketPaths {
+        super::UnixSocketPaths::default()
+    }
+
     fn owns_tcp_listener(&self, _pid: i32, _host: &str, _port: u16) -> bool {
         false
     }

@@ -270,7 +270,7 @@ impl LocalSessions {
         ) {
             return Err(reason);
         }
-        let preferred = self.session_leader_socket(&request.session_id);
+        let preferred = self.session_leader_socket(&request.session_id)?;
         let binding = enablement::register_open_leader_preferring(
             &registry,
             self.table.clone(),
@@ -291,13 +291,8 @@ impl LocalSessions {
     /// shares a running leader) and that process's own argv and environment.
     /// `None` when Grok does not list the session as deliverable, including
     /// a Paseo client started with `--no-leader`.
-    fn session_leader_socket(&self, session_id: &str) -> Option<PathBuf> {
-        let tui =
-            crate::relay::grok::open_sessions(&self.config.grok, &*self.table, self.config.uid)
-                .into_iter()
-                .find(|session| session.session_id == session_id)?
-                .pid;
-        session_leader_socket_of(&*self.table, tui)
+    fn session_leader_socket(&self, session_id: &str) -> Result<Option<PathBuf>, String> {
+        session_leader_socket(&self.config, &*self.table, session_id)
     }
 }
 
@@ -336,11 +331,7 @@ impl LocalInjector {
         let registry = enablement::Registry::open(&paths.bindings)
             .map_err(|_| "The registered Grok binding store is unavailable.".to_string())?;
         let inspect = self.grok_inspect.clone();
-        let preferred =
-            crate::relay::grok::open_sessions(&self.config.grok, &*self.table, self.config.uid)
-                .into_iter()
-                .find(|session| session.session_id == target.id)
-                .and_then(|session| session_leader_socket_of(&*self.table, session.pid));
+        let preferred = session_leader_socket(&self.config, &*self.table, &target.id)?;
         enablement::rebind_replaced_leader(
             &registry,
             self.table.clone(),
@@ -444,6 +435,11 @@ impl LocalInjector {
                 ) {
                     return InjectOutcome::Refused(reason);
                 }
+                if crate::relay::grok::unified_delivery_block(
+                    &self.config.grok, &*self.table, self.config.uid, &target.id, &binding.socket_path,
+                ) {
+                    return InjectOutcome::Refused("This Grok session no longer uses its registered shared leader.".into());
+                }
                 self.deliver_existing_grok(target, delivery_id, message_id, text, pinned)
             }
             Ok(false) => InjectOutcome::Refused(
@@ -468,6 +464,17 @@ impl LocalInjector {
             .is_some_and(|cwd| self.grok_session_open(&target.id, Some(&cwd)));
         match self.rebind_open_grok(target) {
             Ok(Some(_)) => {
+                if crate::relay::grok::unified_delivery_block(
+                    &self.config.grok,
+                    &*self.table,
+                    self.config.uid,
+                    &target.id,
+                    &binding.socket_path,
+                ) {
+                    return InjectOutcome::Refused(
+                        "This Grok session no longer uses its registered shared leader.".into(),
+                    );
+                }
                 self.deliver_existing_grok(target, delivery_id, message_id, text, pinned)
             }
             Ok(None) if still_open => InjectOutcome::Waiting(
@@ -528,4 +535,25 @@ impl LocalInjector {
             }
         }
     }
+}
+
+fn session_leader_socket(
+    config: &LocalConfig,
+    table: &dyn ProcessTable,
+    session_id: &str,
+) -> Result<Option<PathBuf>, String> {
+    let session = crate::relay::grok::open_sessions(&config.grok, table, config.uid)
+        .into_iter()
+        .find(|session| session.session_id == session_id);
+    let Some(session) = session else {
+        return Ok(None);
+    };
+    let socket = session_leader_socket_of(table, session.pid);
+    if socket.is_none() && crate::relay::grok::is_unified_client(table, session.pid) {
+        return Err(
+            "This Grok session has no verified shared leader. Restart it with grok --leader."
+                .into(),
+        );
+    }
+    Ok(socket)
 }

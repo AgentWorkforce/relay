@@ -157,11 +157,7 @@ fn trusted_program_file(path: &Path) -> bool {
 /// executable is named `grok` or `grok-…` (a versioned build) and is a
 /// trusted program file.
 pub fn trusted_grok_executable(executable: &Path) -> bool {
-    executable
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name == "grok" || name.starts_with("grok-"))
-        && trusted_program_file(executable)
+    is_grok_executable(executable) && trusted_program_file(executable)
 }
 
 /// The file that makes `pid` Claude Code, from the kernel's executable: the
@@ -270,4 +266,35 @@ pub fn codex_selection_is_ambiguous(table: &dyn ProcessTable, pid: i32, uid: u32
         current = process.parent;
     }
     false
+}
+
+pub(crate) fn unified_grok_version(executable: &Path) -> Option<(u32, u32, u32)> {
+    if executable.parent()?.file_name()? != "downloads" {
+        return None;
+    }
+    let (version, platform) = executable
+        .file_name()?
+        .to_str()?
+        .strip_prefix("agent-host-")?
+        .split_once('-')?;
+    if !matches!(
+        platform,
+        "linux-x86_64" | "linux-aarch64" | "macos-x86_64" | "macos-aarch64"
+    ) {
+        return None;
+    }
+    let mut parts = version.split('.');
+    let found = (
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    );
+    parts.next().is_none().then_some(found)
+}
+pub(crate) fn is_grok_executable(executable: &Path) -> bool {
+    executable
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "grok" || name.starts_with("grok-"))
+        || unified_grok_version(executable).is_some()
 }

@@ -19,6 +19,9 @@ pub fn too_old(version: (u32, u32, u32)) -> String {
 /// installed some other way. Files only: Grok is never run to ask.
 pub fn version_of(executable: &Path) -> Option<(u32, u32, u32)> {
     let resolved = std::fs::canonicalize(executable).ok()?;
+    if let Some(version) = crate::relay::process::unified_grok_version(&resolved) {
+        return Some(version);
+    }
     let name = resolved.file_name()?.to_str()?;
     let version = name.strip_prefix("grok-")?.split('-').next()?;
     let mut parts = version.split('.').map(|part| part.parse::<u32>().ok());

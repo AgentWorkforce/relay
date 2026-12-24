@@ -4,6 +4,7 @@
 use super::OpenFilesError;
 use std::ffi::c_int;
 use std::mem::size_of;
+use std::path::PathBuf;
 
 pub(super) const PROC_ALL_PIDS: u32 = 1;
 pub(super) const PROC_PIDVNODEPATHINFO: c_int = 9;
@@ -18,13 +19,13 @@ const TSI_S_LISTEN: i32 = 1;
 pub(super) const SOCKET_INFO_SIZE: usize = 1024;
 const SOI_PROTOCOL: usize = 180;
 const SOI_FAMILY: usize = 184;
-const SOI_KIND: usize = 256;
+pub(super) const SOI_KIND: usize = 256;
 const TCP_LOCAL_PORT: usize = 268;
 const TCP_VFLAG: usize = 288;
 const TCP_LOCAL_ADDRESS: usize = 312;
 pub(super) const TCP_STATE: usize = 344;
 
-fn i32_at(bytes: &[u8], offset: usize) -> Option<i32> {
+pub(super) fn i32_at(bytes: &[u8], offset: usize) -> Option<i32> {
     Some(i32::from_ne_bytes(
         bytes.get(offset..offset + 4)?.try_into().ok()?,
     ))
@@ -87,4 +88,21 @@ pub(super) fn fd_list_count(
         return Err(OpenFilesError::Unavailable);
     }
     Ok(bytes / size)
+}
+
+pub(super) const SOI_OPTIONS: usize = 188;
+pub(super) const SOCKINFO_UN: i32 = 3;
+pub(super) const UNIX_LOCAL_ADDRESS: usize = 280;
+pub(super) const UNIX_PEER_ADDRESS: usize = 535;
+pub(super) fn unix_address(bytes: &[u8], offset: usize) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let length = usize::from(*bytes.get(offset)?);
+    if length <= 2 || bytes.get(offset + 1).copied()? != libc::AF_UNIX as u8 {
+        return None;
+    }
+    let address = bytes.get(offset + 2..offset + length)?;
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(
+        address.split(|b| *b == 0).next()?,
+    ));
+    path.is_absolute().then_some(path)
 }
