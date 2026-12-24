@@ -4,6 +4,8 @@ use super::*;
 use std::os::unix::fs::MetadataExt;
 use std::{fs, io};
 
+mod unix_diag;
+
 fn proc(pid: i32) -> PathBuf {
     PathBuf::from(format!("/proc/{pid}"))
 }
@@ -222,6 +224,17 @@ impl ProcessTable for SystemProcesses {
 
     fn cwd(&self, pid: i32) -> Option<PathBuf> {
         fs::read_link(proc(pid).join("cwd")).ok()
+    }
+
+    fn unix_socket_paths(&self, pid: i32) -> UnixSocketPaths {
+        let Some(process) = self.process(pid) else {
+            return UnixSocketPaths::default();
+        };
+        let paths = unix_diag::socket_paths(&proc(pid).join("fd"));
+        if self.process(pid) != Some(process) {
+            return UnixSocketPaths::default();
+        }
+        paths
     }
 
     fn owns_tcp_listener(&self, pid: i32, host: &str, port: u16) -> bool {

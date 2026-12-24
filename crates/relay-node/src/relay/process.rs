@@ -84,6 +84,32 @@ pub enum StartClock {
     Windows,
 }
 
+/// Filesystem paths from Unix stream descriptors of one process.
+#[derive(Clone, Debug, Default)]
+pub struct UnixSocketPaths {
+    pub listening: Vec<PathBuf>,
+    pub connected_to: Vec<PathBuf>,
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn unix_socket_paths_report_the_listener_and_the_connected_peer() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("daemon.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let client = UnixStream::connect(&path).unwrap();
+    let _server = listener.accept().unwrap();
+    let table = SystemProcesses::default();
+    let pid = std::process::id() as i32;
+    let paths = table.unix_socket_paths(pid);
+    assert!(paths.listening.contains(&path), "{paths:?}");
+    assert!(paths.connected_to.contains(&path), "{paths:?}");
+    drop(client);
+    assert!(!table.unix_socket_paths(pid).connected_to.contains(&path));
+}
+
 pub trait ProcessTable: Send + Sync {
     /// An authoritative view for caller authentication. Discovery snapshots
     /// may retain facts from before a native session opened its descriptor.
@@ -113,8 +139,9 @@ pub trait ProcessTable: Send + Sync {
     /// installers put it (`process::linux::in_codex_install`), owned by root
     /// or this user and writable by no one else.
     fn is_trusted_codex(&self, executable: &Path) -> bool;
-    /// Whether `executable` is a Grok CLI this user may trust: named `grok`
-    /// or `grok-…`, owned by root or this user and writable by no one else
+    /// Whether `executable` is a Grok CLI this user may trust: a legacy
+    /// binary or a unified installer download, owned by root or this user
+    /// and writable by no one else
     /// (`trusted_grok_executable`). A `grok agent leader` is recognised by
     /// this, never by its argv alone.
     fn is_trusted_grok(&self, executable: &Path) -> bool {
@@ -258,6 +285,11 @@ pub trait ProcessTable: Send + Sync {
     /// process. Provider adapters use this in addition to argv and
     /// authentication so a stale or port-stealing process cannot inherit a
     /// credentialed loopback route.
+    /// The listen addresses and connected peer addresses the kernel reports.
+    fn unix_socket_paths(&self, _pid: i32) -> UnixSocketPaths {
+        UnixSocketPaths::default()
+    }
+
     fn owns_tcp_listener(&self, _pid: i32, _host: &str, _port: u16) -> bool {
         false
     }
@@ -411,15 +443,44 @@ fn trusted_program_file(path: &Path) -> bool {
     })
 }
 
-/// Whether `executable` is a Grok CLI this user may trust: the kernel's
-/// executable is named `grok` or `grok-…` (a versioned build) and is a
-/// trusted program file.
-pub fn trusted_grok_executable(executable: &Path) -> bool {
+/// The unified installer keeps one executable behind its Grok and Cursor CLI
+/// aliases. Require the installed download layout as well as the filename.
+pub(crate) fn unified_grok_version(executable: &Path) -> Option<(u32, u32, u32)> {
+    if executable.parent()?.file_name()? != "downloads" {
+        return None;
+    }
+    let (version, platform) = executable
+        .file_name()?
+        .to_str()?
+        .strip_prefix("agent-host-")?
+        .split_once('-')?;
+    if !matches!(
+        platform,
+        "linux-x86_64" | "linux-aarch64" | "macos-x86_64" | "macos-aarch64"
+    ) {
+        return None;
+    }
+    let mut parts = version.split('.');
+    let found = (
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    );
+    parts.next().is_none().then_some(found)
+}
+
+pub(crate) fn is_grok_executable(executable: &Path) -> bool {
     executable
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name == "grok" || name.starts_with("grok-"))
-        && trusted_program_file(executable)
+        || unified_grok_version(executable).is_some()
+}
+
+/// Whether the kernel's executable is an installed Grok CLI and the program
+/// file is owned by root or this user and writable by no one else.
+pub fn trusted_grok_executable(executable: &Path) -> bool {
+    is_grok_executable(executable) && trusted_program_file(executable)
 }
 
 /// The file that makes `pid` Claude Code, from the kernel's executable: the
@@ -1136,6 +1197,7 @@ mod macos {
     // documented scalar fields at their stable offsets; the buffer is larger
     // than the current structure on both supported macOS architectures.
     const SOCKET_INFO_SIZE: usize = 1024;
+    const SOI_OPTIONS: usize = 188;
     const SOI_PROTOCOL: usize = 180;
     const SOI_FAMILY: usize = 184;
     const SOI_KIND: usize = 256;
@@ -1143,6 +1205,64 @@ mod macos {
     const TCP_VFLAG: usize = 288;
     const TCP_LOCAL_ADDRESS: usize = 312;
     const TCP_STATE: usize = 344;
+    const SOCKINFO_UN: i32 = 3;
+    // socket_fdinfo.psi.soi_proto.pri_un, with sockaddr_un's length
+    // and family bytes before sun_path.
+    const UNIX_LOCAL_ADDRESS: usize = 280;
+    const UNIX_PEER_ADDRESS: usize = 535;
+
+    fn unix_address(bytes: &[u8], offset: usize) -> Option<PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        let length = usize::from(*bytes.get(offset)?);
+        if length <= 2 || bytes.get(offset + 1).copied()? != libc::AF_UNIX as u8 {
+            return None;
+        }
+        let address = bytes.get(offset + 2..offset + length)?;
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(
+            address.split(|b| *b == 0).next()?,
+        ));
+        path.is_absolute().then_some(path)
+    }
+
+    fn visit_socket_fds(pid: i32, mut visit: impl FnMut(&[u8]) -> bool) -> bool {
+        let bytes =
+            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        if bytes <= 0 {
+            return false;
+        }
+        let count = bytes as usize / size_of::<libc::proc_fdinfo>() + 16;
+        let mut descriptors: Vec<libc::proc_fdinfo> =
+            (0..count).map(|_| unsafe { zeroed() }).collect();
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                descriptors.as_mut_ptr().cast(),
+                (count * size_of::<libc::proc_fdinfo>()) as c_int,
+            )
+        };
+        if read <= 0 {
+            return false;
+        }
+        descriptors.truncate(read as usize / size_of::<libc::proc_fdinfo>());
+        descriptors
+            .iter()
+            .filter(|descriptor| descriptor.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
+            .any(|descriptor| {
+                let mut info = [0u8; SOCKET_INFO_SIZE];
+                let read = unsafe {
+                    libc::proc_pidfdinfo(
+                        pid,
+                        descriptor.proc_fd,
+                        PROC_PIDFDSOCKETINFO,
+                        info.as_mut_ptr().cast(),
+                        info.len() as c_int,
+                    )
+                };
+                read > 0 && visit(&info[..read as usize])
+            })
+    }
 
     fn i32_at(bytes: &[u8], offset: usize) -> Option<i32> {
         Some(i32::from_ne_bytes(
@@ -1531,46 +1651,34 @@ mod macos {
                 .flatten()
         }
 
+        fn unix_socket_paths(&self, pid: i32) -> UnixSocketPaths {
+            let Some(process) = self.process(pid) else {
+                return UnixSocketPaths::default();
+            };
+            let mut paths = UnixSocketPaths::default();
+            visit_socket_fds(pid, |info| {
+                if i32_at(info, SOI_KIND) == Some(SOCKINFO_UN) {
+                    if info.get(SOI_OPTIONS..SOI_OPTIONS + 2).is_some_and(|bytes| {
+                        i16::from_ne_bytes([bytes[0], bytes[1]]) & libc::SO_ACCEPTCONN as i16 != 0
+                    }) {
+                        paths
+                            .listening
+                            .extend(unix_address(info, UNIX_LOCAL_ADDRESS));
+                    }
+                    paths
+                        .connected_to
+                        .extend(unix_address(info, UNIX_PEER_ADDRESS));
+                }
+                false
+            });
+            if self.process(pid) != Some(process) {
+                return UnixSocketPaths::default();
+            }
+            paths
+        }
+
         fn owns_tcp_listener(&self, pid: i32, host: &str, port: u16) -> bool {
-            let bytes = unsafe {
-                libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0)
-            };
-            if bytes <= 0 {
-                return false;
-            }
-            let count = bytes as usize / size_of::<libc::proc_fdinfo>() + 16;
-            let mut descriptors: Vec<libc::proc_fdinfo> =
-                (0..count).map(|_| unsafe { zeroed() }).collect();
-            let read = unsafe {
-                libc::proc_pidinfo(
-                    pid,
-                    libc::PROC_PIDLISTFDS,
-                    0,
-                    descriptors.as_mut_ptr().cast(),
-                    (count * size_of::<libc::proc_fdinfo>()) as c_int,
-                )
-            };
-            if read <= 0 {
-                return false;
-            }
-            descriptors.truncate(read as usize / size_of::<libc::proc_fdinfo>());
-            descriptors
-                .iter()
-                .filter(|descriptor| descriptor.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
-                .any(|descriptor| {
-                    let mut info = [0u8; SOCKET_INFO_SIZE];
-                    let read = unsafe {
-                        libc::proc_pidfdinfo(
-                            pid,
-                            descriptor.proc_fd,
-                            PROC_PIDFDSOCKETINFO,
-                            info.as_mut_ptr().cast(),
-                            info.len() as c_int,
-                        )
-                    };
-                    read > TCP_STATE as c_int + 4
-                        && macos_listener(&info[..read as usize], host, port)
-                })
+            visit_socket_fds(pid, |info| macos_listener(info, host, port))
         }
 
         fn has_terminal(&self, pid: i32) -> bool {

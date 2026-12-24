@@ -19,6 +19,7 @@ pub struct FakeProcess {
     /// swapped still lists its old birth here.
     pub opened_files: Option<Vec<OpenedFile>>,
     pub cwd: Option<PathBuf>,
+    pub unix_sockets: super::UnixSocketPaths,
     pub tcp_listeners: Vec<(String, u16)>,
     pub has_terminal: bool,
     pub terminal_path: Option<PathBuf>,
@@ -293,6 +294,15 @@ impl ProcessTable for FakeProcesses {
     fn cwd(&self, pid: i32) -> Option<PathBuf> {
         self.with(pid, |p| p.cwd.clone()).flatten()
     }
+    fn unix_socket_paths(&self, pid: i32) -> super::UnixSocketPaths {
+        self.processes
+            .lock()
+            .unwrap()
+            .get(&pid)
+            .map(|process| process.unix_sockets.clone())
+            .unwrap_or_default()
+    }
+
     fn owns_tcp_listener(&self, pid: i32, host: &str, port: u16) -> bool {
         self.with(pid, |process| {
             process

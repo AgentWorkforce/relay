@@ -335,6 +335,10 @@ impl ProcessTable for ProcessSnapshot {
             .clone()
     }
 
+    fn unix_socket_paths(&self, pid: i32) -> super::UnixSocketPaths {
+        self.inner.unix_socket_paths(pid)
+    }
+
     fn owns_tcp_listener(&self, pid: i32, host: &str, port: u16) -> bool {
         self.inner.owns_tcp_listener(pid, host, port)
     }

@@ -17,8 +17,8 @@ pub(crate) fn verify_title_binding(processes: &dyn ProcessTable, binding: &Bindi
 }
 
 /// `default_socket` lets a leader whose argv names no `--leader-socket`
-/// prove the binding of its home's `leader.sock`: the leader a `grok --leader`
-/// TUI spawns for itself. The managed route never allows it, since every
+/// prove the binding of its default socket, including a unified daemon's
+/// companion leader socket. The managed route never allows it, since every
 /// leader it launches names its private socket.
 pub(super) fn leader_proves(
     processes: &dyn ProcessTable,
@@ -50,11 +50,9 @@ pub(super) fn leader_proves(
     if !trusted_executable {
         return false;
     }
-    let arguments = processes.arguments(binding.leader_pid);
-    let default = default_socket
-        .then(|| default_leader_socket(processes, binding.leader_pid))
-        .flatten();
-    if !leader_arguments_match(&arguments, &binding.socket_path, default.as_deref()) {
+    if !leader_socket_paths(processes, binding.leader_pid, default_socket)
+        .contains(&binding.socket_path)
+    {
         return false;
     }
     let socket = fs::symlink_metadata(&binding.socket_path);
@@ -65,6 +63,6 @@ pub(super) fn leader_proves(
             && metadata.dev() == binding.socket_device
             && metadata.ino() == binding.socket_inode
     }) && cwd.is_ok_and(|metadata| metadata.is_dir() && metadata.uid() == binding.owner_uid)
-        && socket_peer_matches(binding)
+        && socket_peer_matches(&binding.socket_path, binding.owner_uid, binding.leader_pid)
         && processes.process(binding.leader_pid) == Some(process)
 }
