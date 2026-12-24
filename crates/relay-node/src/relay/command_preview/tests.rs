@@ -793,3 +793,28 @@ fn code_after_a_secret_in_a_quoted_script_stays_visible() {
     assert!(!out.contains("hunter2"), "{out}");
     assert!(out.contains("os.remove"), "{out}");
 }
+
+// Review findings on 3b1f5a12 (#2548).
+#[test]
+fn a_value_never_runs_past_the_quote_it_sits_in() {
+    assert_eq!(
+        r("bash -c 'curl -u admin:hunter2' ; rm -rf /tmp/work"),
+        "bash -c 'curl -u admin:[REDACTED]' ; rm -rf /tmp/work"
+    );
+    assert_eq!(
+        r("bash -c 'mysql -phunter2' ; rm -rf /tmp/work"),
+        "bash -c 'mysql -p[REDACTED]' ; rm -rf /tmp/work"
+    );
+    assert_eq!(
+        r("bash -c 'gh secret set X --body=hunter2' ; rm -rf /tmp/work"),
+        "bash -c 'gh secret set X --body=[REDACTED]' ; rm -rf /tmp/work"
+    );
+    // A joined part inside the script is still followed.
+    hides("bash -c 'curl -u admin:\"two words\"more x'", "more");
+}
+
+#[test]
+fn a_remote_commands_later_words_stay_its_own() {
+    hides("ssh host 'redis-cli' -a hunter2", "hunter2");
+    hides("ssh host 'mysql' -p hunter2", "hunter2");
+}
