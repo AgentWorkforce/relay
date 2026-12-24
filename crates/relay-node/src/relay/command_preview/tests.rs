@@ -682,3 +682,52 @@ fn secrets_set_by_name_are_hidden() {
     assert_eq!(redact("gh pr create --body 'fix token refresh'").1, 0);
     assert_eq!(redact("grep -rn api_key_name src").1, 0);
 }
+
+// Review findings on e0acf896 (#2548).
+#[test]
+fn every_joined_part_after_the_colon_is_hidden() {
+    for command in [
+        "curl -u admin:'first'last https://host",
+        "curl -u admin:''hunter2 https://host",
+        "curl -uadmin:''hunter2 https://host",
+        "curl --user=admin:''hunter2 https://host",
+        "curl --proxy-user=admin:''hunter2 https://host",
+    ] {
+        let out = r(command);
+        assert!(!out.contains("last") && !out.contains("hunter2"), "{out}");
+        assert!(out.ends_with(" https://host"), "{out}");
+    }
+}
+
+#[test]
+fn a_file_named_password_does_not_swallow_a_credential_flag() {
+    hides("curl -o password -u admin:hunter2 https://host", "hunter2");
+    hides("echo password hunter2", "hunter2");
+}
+
+#[test]
+fn only_a_shell_takes_a_script_after_dash_c() {
+    hides("mysql -c 'git' -phunter2", "hunter2");
+    assert_eq!(redact("bash -lc 'cargo test -p relay-node'").1, 0);
+    assert_eq!(redact("/bin/sh -c 'cargo test -p relay-node'").1, 0);
+}
+
+#[test]
+fn a_pending_value_ends_with_its_line() {
+    hides("cargo test --password\nmysql -p hunter2", "hunter2");
+    assert!(r("tool --token\nls -la").ends_with("ls -la"));
+}
+
+#[test]
+fn attached_secret_bodies_are_hidden() {
+    hides("gh secret set FOO --body=hunter2", "hunter2");
+    hides("gh secret set FOO -bhunter2", "hunter2");
+    hides("gh secret set FOO --body='two words'", "two words");
+}
+
+#[test]
+fn a_reference_in_a_quoted_script_stays_visible() {
+    assert_eq!(redact("bash -c 'PASSWORD=$DB_PASSWORD ./run'").1, 0);
+    assert_eq!(redact("bash -c 'PASSWORD=$DB_PASSWORD'").1, 0);
+    hides("env 'PASSWORD=$ABC' ./run", "$ABC");
+}

@@ -457,6 +457,9 @@ enum Next {
     UnlessNumber,
     /// Hides what follows its `:` (`-u user:pass`).
     AfterColon,
+    /// Hides it unless it is a flag: a word that may name a credential
+    /// (`password`) may just as well be a file name (`-o password -u …`).
+    Named,
 }
 
 /// For each byte of `text`, whether it is inside quotes (or escaped), as a
@@ -530,6 +533,7 @@ fn words(text: &str, spans: &mut Vec<Range<usize>>) {
     let mut new_segment = true;
     let mut previous_end = 0;
     let mut previous_core = "";
+    let mut before_previous = "";
     for (index, word) in words.iter().enumerate() {
         let core = &text[word.core.clone()];
         let lower = core.to_ascii_lowercase();
@@ -539,24 +543,30 @@ fn words(text: &str, spans: &mut Vec<Range<usize>>) {
         let starts_nested = raw.starts_with(['(', '`'])
             || raw.starts_with("$(")
             || (raw.starts_with(['"', '\''])
-                && (script_flag(previous_core)
+                && ((script_flag(previous_core) && shell(before_previous))
                     || program
                         .as_deref()
                         .is_some_and(|p| QUOTED_COMMAND.contains(&p))));
+        before_previous = previous_core;
         previous_core = core;
         if ends_command(previous_end..word.range.start, text, &quoted) {
             new_segment = true;
+            // A flag at a line's end took no value.
+            next = None;
         }
         previous_end = word.range.end;
 
         // A long option right after a flag means the flag took no value:
         // read it as a flag in its own right. A short one may be the value
         // (`--password -hunter2`).
-        if let Some(pending) = next.take().filter(|_| !raw.starts_with("--")) {
+        let pending = next.take().filter(|pending| {
+            !raw.starts_with("--") && !(*pending == Next::Named && raw.starts_with('-'))
+        });
+        if let Some(pending) = pending {
             match pending {
                 Next::AfterColon => after_colon(text, word, word.range.start, spans),
                 Next::UnlessNumber if port_like(core) || raw.starts_with('-') => {}
-                Next::Value | Next::UnlessNumber => hide_word(text, word, spans),
+                Next::Value | Next::UnlessNumber | Next::Named => hide_word(text, word, spans),
             }
             // A value is never a program.
             new_segment = false;
@@ -602,13 +612,27 @@ fn words(text: &str, spans: &mut Vec<Range<usize>>) {
                 || lower == "bearer"
                 || (lower == "-a" && program.as_deref() == Some("redis-cli"))
                 // `gh secret set NAME --body VALUE`
-                || (sets_secret && matches!(lower.as_str(), "--body" | "-b" | "--value"))
-                // `aws configure set aws_secret_access_key VALUE`,
-                // `npm config set //host/:_authToken VALUE`, a netrc's
-                // `password VALUE`: a credential's name, then its value.
-                || secret_name(core, sets_value);
+                || (sets_secret && matches!(lower.as_str(), "--body" | "-b" | "--value"));
+        // `gh secret set NAME --body=VALUE` or `-bVALUE`.
+        let attached_secret = sets_secret
+            .then(|| {
+                ["--body=", "--value="]
+                    .iter()
+                    .find(|flag| lower.starts_with(*flag))
+                    .map(|flag| flag.len())
+                    .or((lower.starts_with("-b") && core.len() > 2).then_some(2))
+            })
+            .flatten();
         if secret_flag {
             next = Some(Next::Value);
+        } else if let Some(skip) = attached_secret {
+            let (span, single) = shell_value(text, word.core.start + skip, word.core.end);
+            push_value(text, span, single, spans);
+        } else if secret_name(core, sets_value) {
+            // `aws configure set aws_secret_access_key VALUE`,
+            // `npm config set //host/:_authToken VALUE`, a netrc's
+            // `password VALUE`: a credential's name, then its value.
+            next = Some(Next::Named);
         } else if core == "-p" {
             next = dash_p(program.as_deref(), logs_in);
         } else if matches!(lower.as_str(), "-u" | "--user" | "--proxy-user") {
@@ -656,6 +680,15 @@ fn secret_name(core: &str, sets: bool) -> bool {
         || (sets && start > 0 && core.as_bytes()[start - 1] == b':' && sensitive(name))
 }
 
+/// Whether `core` names a shell, whose `-c` takes a script.
+fn shell(core: &str) -> bool {
+    let name = core.rsplit('/').next().unwrap_or_default();
+    matches!(
+        name,
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish" | "mksh" | "busybox"
+    )
+}
+
 /// Whether `core` is a shell's flag whose next word is a script
 /// (`-c`, `-lc`, `-ec`).
 fn script_flag(core: &str) -> bool {
@@ -685,11 +718,11 @@ fn dash_p(program: Option<&str>, logs_in: bool) -> Option<Next> {
 fn after_colon(text: &str, word: &Word, start: usize, spans: &mut Vec<Range<usize>>) {
     let bytes = text.as_bytes();
     let (mut from, mut end) = (start, word.core.end.max(start));
-    if let Some(open) = (word.range.start..=start.min(word.range.end - 1))
+    let enclosing = (word.range.start..=start.min(word.range.end - 1))
         .rev()
         .find(|&i| matches!(bytes[i], b'"' | b'\''))
-        .filter(|&open| closing_quote(text, open) >= word.core.end)
-    {
+        .filter(|&open| closing_quote(text, open) >= word.core.end);
+    if let Some(open) = enclosing {
         from = from.max(open + 1);
         end = closing_quote(text, open);
     }
@@ -697,12 +730,14 @@ fn after_colon(text: &str, word: &Word, start: usize, spans: &mut Vec<Range<usiz
         return;
     }
     if let Some(colon) = text[from..end].find(':').map(|i| from + i) {
-        // `user:'two word secret'`: a quote opening after the colon runs
-        // to its own close.
-        if matches!(bytes.get(colon + 1), Some(b'"' | b'\'')) {
-            push_value(text, colon + 2..closing_quote(text, colon + 1), true, spans);
-        } else {
+        if enclosing.is_some() {
+            // `'user:two word secret'`: to the enclosing quote's close.
             push_value(text, colon + 1..end, true, spans);
+        } else {
+            // `user:'two words'more`, `user:''x`: every part the shell
+            // joins into the password.
+            let (span, _) = shell_value(text, colon + 1, end);
+            push_value(text, span, true, spans);
         }
     }
 }
@@ -777,7 +812,11 @@ fn assignments(text: &str, word: &Word, spans: &mut Vec<Range<usize>>) {
             }
         }
         // Inside single quotes (`'PASSWORD=$ABC'`), `$ABC` is literal text.
-        let single = single || text.as_bytes()[word.range.start] == b'\'';
+        // Inside single quotes (`'PASSWORD=$ABC'`), `$ABC` is literal text,
+        // unless the quotes hold a script whose shell expands it
+        // (`bash -c 'PASSWORD=$ABC ./run'`).
+        let script = words_before(text, word.range.start).is_some_and(script_flag);
+        let single = single || (text.as_bytes()[word.range.start] == b'\'' && !script);
         push_value(text, span, single, spans);
     }
 }
