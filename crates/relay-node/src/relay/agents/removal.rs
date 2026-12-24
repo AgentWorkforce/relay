@@ -32,6 +32,12 @@ impl RemovalMode {
     fn removes_integrations(self) -> bool {
         self != RemovalMode::User
     }
+
+    /// A person or an agent took the session off the relay: its thread is
+    /// retired. Archived and spawned sessions leave for their own reasons.
+    fn retires_thread(self) -> bool {
+        matches!(self, RemovalMode::User | RemovalMode::UploadExcluded)
+    }
 }
 
 impl Core {
@@ -56,7 +62,27 @@ impl Core {
     /// or take over; removal's delivery locks keep a new turn from starting
     /// between the last check and the stop.
     pub async fn end_spawned_agent(&self, name: &str) -> Result<(), RpcError> {
+        self.end_spawned_agent_if_id(name, None).await
+    }
+
+    /// The approved bridge path pins the target identity while the action
+    /// lock is held, so a renamed or replaced registration cannot spend an
+    /// approval for another agent.
+    pub async fn end_spawned_agent_if_id(
+        &self,
+        name: &str,
+        expected_id: Option<&str>,
+    ) -> Result<(), RpcError> {
         let _agent = self.lock_spawn_action(name).await;
+        if let Some(expected_id) = expected_id {
+            let current = self.registration_named(name)?;
+            if current.agent_id != expected_id {
+                return Err(RpcError::new(
+                    ErrorKind::Refused,
+                    "The approved agent changed before it could be ended.",
+                ));
+            }
+        }
         self.unregister_with_integrations(name, RemovalMode::EndSpawned)
             .await
     }
@@ -125,11 +151,20 @@ impl Core {
         } else if !launched_at_gate {
             self.remove_with_key(&registration, name).await?;
         }
+        // An explicit unregister retires a Codex thread, so automatic
+        // activation does not put it straight back (`retired_threads`).
+        let retires = mode.retires_thread() && registration.archived_at.is_none();
+        let now = crate::relay::state::now_ms();
         // A launched agent of a gate-only install has no workspace key: its
         // relaygate registration is ended with its own token once the
         // registration is dropped (`release_launch_gate`, below).
         self.store
-            .update(|store| store.remove(name))
+            .update(|store| {
+                store.remove(name);
+                if retires {
+                    store.retire_codex_thread(&registration.target, now);
+                }
+            })
             .map_err(|error| {
                 RpcError::new(
                     ErrorKind::StoreFailed,

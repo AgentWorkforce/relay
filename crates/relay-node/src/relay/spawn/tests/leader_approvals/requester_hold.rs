@@ -233,8 +233,9 @@ async fn a_hold_that_begins_during_the_open_request_read_makes_no_approver() {
 const OWNER_ONLY: &str = "Only the signed-in machine owner may answer.";
 
 // Under a hold a spawning agent that is not one of the organization's
-// admins by name is not named and is sent no copy; the owner's copy alone
-// marks the request forwarded.
+// admins by name is not named and is sent no copy; since no one else could
+// answer, the owner is sent it instead and that copy marks the request
+// forwarded.
 #[tokio::test]
 async fn under_a_hold_notices_name_and_reach_the_spawning_agent_only_when_it_is_an_admin() {
     let f = fixture().await;
@@ -271,7 +272,8 @@ async fn under_a_hold_notices_name_and_reach_the_spawning_agent_only_when_it_is_
     );
     assert!(requests::unforwarded(SESSION).is_empty(), "forwarded");
 
-    // Named among the admins: named, and sent a copy.
+    // Named among the admins: named, and sent it (the spawning agent only,
+    // never also the owner).
     organization_holds(&f, &["someone-else", "grokbot"]);
     let notice = codex_request(THREAD, 1152);
     f.core.forward_to_owner(&codex, &f.token(), &notice).await;
@@ -288,7 +290,7 @@ async fn under_a_hold_notices_name_and_reach_the_spawning_agent_only_when_it_is_
             "{text}"
         );
     }
-    assert_eq!(copies_to(&f, "owner")[2..].len(), 2);
+    assert_eq!(copies_to(&f, "owner").len(), 2, "{:?}", f.approval_dms());
     requests::forget(SESSION);
 }
 
@@ -351,8 +353,8 @@ async fn under_a_hold_the_owners_own_reply_still_answers() {
     requests::forget(SESSION);
 }
 
-// Without a hold nothing changes: the same text, the owner and the spawning
-// agent, the same keys; and the spawning agent answers.
+// Without a hold nothing changes: the same text, sent to the spawning agent
+// only, under the same keys; and the spawning agent answers.
 #[tokio::test]
 async fn without_a_hold_notices_and_answers_are_unchanged_byte_for_byte() {
     let f = fixture().await;
@@ -376,10 +378,7 @@ async fn without_a_hold_notices_and_answers_are_unchanged_byte_for_byte() {
     let key = |id: &str| format!("spawn-approval-{reference}-{}", MessageRef::of(id));
     assert_eq!(
         f.approval_dms(),
-        vec![
-            ("owner".into(), expected.clone(), key(&f.owner.id)),
-            ("grokbot".into(), expected, key(&f.requester.id)),
-        ]
+        vec![("grokbot".into(), expected, key(&f.requester.id))]
     );
     let reply = from_requester(&f, "no-hold", &format!("approve {reference}"));
     assert_eq!(
@@ -401,11 +400,8 @@ async fn without_a_hold_notices_and_answers_are_unchanged_byte_for_byte() {
     );
     let key = |id: &str| format!("spawn-approval-{reference}-{}", MessageRef::of(id));
     assert_eq!(
-        f.approval_dms()[2..].to_vec(),
-        vec![
-            ("owner".into(), expected.clone(), key(&f.owner.id)),
-            ("grokbot".into(), expected, key(&f.requester.id)),
-        ]
+        f.approval_dms()[1..].to_vec(),
+        vec![("grokbot".into(), expected, key(&f.requester.id))]
     );
     let reply = from_requester(&f, "no-hold-claude", &format!("approve {reference}"));
     assert_eq!(
@@ -417,7 +413,8 @@ async fn without_a_hold_notices_and_answers_are_unchanged_byte_for_byte() {
 
 // The hold is read again once Relaycast has said whose the requester's name
 // is, just before the sends: a hold that begins during that lookup sends
-// the spawning agent no copy, and the owner's copy marks it forwarded.
+// the spawning agent no copy, so the owner is sent it and that copy marks
+// it forwarded.
 #[tokio::test]
 async fn a_hold_that_begins_during_the_name_check_sends_the_spawning_agent_no_copy() {
     let f = fixture().await;

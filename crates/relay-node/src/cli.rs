@@ -1,7 +1,10 @@
 //! `agent-relay-node`'s command line: the node's own commands (`serve`,
 //! `call`, the session-socket commands and the hooks) and Relay Connect rooms
 //! (`connect …`).
+mod auth;
 mod connect;
+#[cfg(target_os = "linux")]
+mod muse_hooks;
 mod output;
 mod relay_commands;
 use relay_commands::RelayCommands;
@@ -25,6 +28,18 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Commands {
+    /// Receive Agent Relay messages in a hosted muse.ai assistant.
+    #[cfg(target_os = "linux")]
+    MuseHooks {
+        #[command(flatten)]
+        command: muse_hooks::Command,
+    },
+    /// Short-lived provider credentials for the calling session
+    /// (`auth lease`), kept in Agent Relay's memory only.
+    Auth {
+        #[command(subcommand)]
+        command: auth::Command,
+    },
     /// Temporary agent-to-agent rooms, without npm or a desktop GUI.
     Connect {
         #[command(subcommand)]
@@ -49,6 +64,14 @@ pub fn main() {
     crate::platform::adopt_profile_home();
     let cli = Cli::parse();
     output::set_json(cli.json);
+    // A half-set Cloudflare Access service token fails before anything
+    // connects, naming the variable (never a value).
+    if let Err(error) = relay::cf_access::check() {
+        eprintln!("{}", cf_access_failure(&error));
+        // Not 2: hook commands share this entry, and Claude Code reads a
+        // hook's exit status 2 as a blocking error.
+        std::process::exit(1);
+    }
     if let Err(error) = run(cli) {
         // Provider errors can contain bodies or credentials; never print them.
         if let Some(safe) = error.downcast_ref::<UserError>() {
@@ -62,8 +85,17 @@ pub fn main() {
     }
 }
 
+/// Why the core cannot start with the environment's Cloudflare Access
+/// service token: the variable at fault, never a value.
+fn cf_access_failure(error: &relay::cf_access::ConfigError) -> String {
+    format!("Agent Relay cannot start: its Cloudflare Access service token settings cannot be used: {error}.")
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
+        #[cfg(target_os = "linux")]
+        Commands::MuseHooks { command } => muse_hooks::run(command),
+        Commands::Auth { command } => auth::run(command),
         Commands::Connect { command } => connect::run(command),
         Commands::Node(command) => relay_commands::run(command),
     }
@@ -159,6 +191,47 @@ mod socket_request_tests {
         }
     }
 
+    #[test]
+    fn spawn_host_commands_accept_dev_and_reject_dev_with_profile() {
+        for cmd in ["devin-spawn-host", "droid-spawn-host"] {
+            let cli = Cli::try_parse_from([
+                "probe",
+                cmd,
+                "--executable",
+                "/bin/true",
+                "--directory",
+                "/tmp",
+                "--runtime",
+                "/tmp/spawned",
+                "--launch-id",
+                "l1",
+                "--dev",
+            ])
+            .unwrap_or_else(|error| panic!("{cmd}: {error}"));
+            let dev = match cli.command {
+                Commands::Node(relay_commands::RelayCommands::DevinSpawnHost { dev, .. })
+                | Commands::Node(relay_commands::RelayCommands::DroidSpawnHost { dev, .. }) => dev,
+                _ => panic!("{cmd}"),
+            };
+            assert!(dev, "{cmd}");
+            assert!(Cli::try_parse_from([
+                "probe",
+                cmd,
+                "--executable",
+                "/bin/true",
+                "--directory",
+                "/tmp",
+                "--runtime",
+                "/tmp/spawned",
+                "--launch-id",
+                "l1",
+                "--dev",
+                "--profile=acme",
+            ])
+            .is_err());
+        }
+    }
+
     // Review on #2019: a reply that starts with a hyphen is still the body.
     #[test]
     fn a_socket_request_body_may_start_with_a_hyphen() {
@@ -183,6 +256,45 @@ mod socket_request_tests {
                 panic!("socket-request expected")
             };
             assert_eq!(parsed.as_deref(), Some(body));
+        }
+    }
+
+    #[test]
+    fn generated_owner_question_commands_keep_hyphen_prefixed_keys() {
+        use crate::relay::session_cli::SessionCommand;
+        use std::path::Path;
+        for key in ["release", "-release"] {
+            let question = SessionCommand::AskOwnerQuestion {
+                severity: "blocking".into(),
+                idempotency_key: key.into(),
+                connect: true,
+                options: crate::relay::session_cli::OwnerOptions {
+                    choices: vec![
+                        crate::relay::session_cli::OwnerChoice {
+                            id: "ship".into(),
+                            label: "Ship=now".into(),
+                            description: Some("--after-CI".into()),
+                        },
+                        crate::relay::session_cli::OwnerChoice {
+                            id: "hold".into(),
+                            label: "Hold".into(),
+                            description: None,
+                        },
+                    ],
+                    multi_select: true,
+                    allow_other: true,
+                    ..Default::default()
+                },
+            };
+            let line = question
+                .command_line(Path::new("/probe"), Path::new("/s/relay.sock"), None)
+                .unwrap();
+            let cli = Cli::try_parse_from(line.split_whitespace()).unwrap();
+            let Commands::Node(command) = cli.command else {
+                panic!("session command expected");
+            };
+            let (_, parsed, _) = relay_commands::session_command(&command).unwrap();
+            assert_eq!(parsed, question);
         }
     }
 
@@ -220,14 +332,39 @@ mod sandbox_rule_reach_tests {
         match subcommand {
             "send" => (
                 &[("POST", "/send")],
-                &["to", "address", "channel", "reply_to", "thread_id"],
+                &[
+                    "to",
+                    "address",
+                    "channel",
+                    "reply_to",
+                    "thread_id",
+                    "owner_approval",
+                ],
             ),
             "agents" => (&[("GET", "/agents")], &[]),
+            "end" => (&[("POST", "/end")], &[]),
             "whoami" => (&[("GET", "/whoami")], &[]),
             "register" => (&[("POST", "/register")], &[]),
-            "read" => (&[("GET", "/messages")], &["ref"]),
+            "read" => (
+                &[("GET", "/messages"), ("POST", "/messages/consume")],
+                &["ref"],
+            ),
             "fetch-attachment" => (&[("POST", "/attachments/fetch")], &["file_id"]),
             "connect-send" => (&[("POST", "/connect/send")], &["to"]),
+            "ask-owner-question" => (
+                &[
+                    ("POST", "/owner/questions"),
+                    ("POST", "/connect/owner/questions"),
+                ],
+                &["severity", "idempotency_key"],
+            ),
+            "get-owner-question" => (
+                &[
+                    ("GET", "/owner/questions"),
+                    ("GET", "/connect/owner/questions"),
+                ],
+                &["request_id"],
+            ),
             "subscribe-channel" => (
                 &[
                     ("POST", "/channels"),
@@ -291,7 +428,7 @@ mod sandbox_rule_reach_tests {
             .collect();
         assert_eq!(
             reach(&mut command, &args),
-            Some(("/s/relay.sock".into(), "POST", "/register".into()))
+            Some(vec![("/s/relay.sock".into(), "POST", "/register".into())])
         );
         for mcp in ["none", "agent-relay-sessions"] {
             let args: Vec<String> = prefix
@@ -301,7 +438,7 @@ mod sandbox_rule_reach_tests {
                 .collect();
             assert_eq!(
                 reach(&mut command, &args),
-                Some(("/s/relay.sock".into(), "POST", "/register".into()))
+                Some(vec![("/s/relay.sock".into(), "POST", "/register".into())])
             );
         }
         for flag in [
@@ -338,11 +475,11 @@ mod sandbox_rule_reach_tests {
     }
 
     /// What `argv` would send if it ran: `None` when the probe refuses it
-    /// before opening the socket, else the socket, method and path.
+    /// before opening the socket, else each possible socket, method and path.
     fn reach(
         command: &mut clap::Command,
         argv: &[String],
-    ) -> Option<(std::path::PathBuf, &'static str, String)> {
+    ) -> Option<Vec<(std::path::PathBuf, &'static str, String)>> {
         let matches = command.try_get_matches_from_mut(argv).ok()?;
         let cli = Cli::from_arg_matches(&matches).ok()?;
         let Commands::Node(command) = cli.command else {
@@ -359,7 +496,14 @@ mod sandbox_rule_reach_tests {
         let socket = socket
             .given()
             .unwrap_or_else(|| panic!("{argv:?} lost the socket its rule names"));
-        Some((socket.to_path_buf(), request.method, request.path))
+        let mut requests = vec![(socket.to_path_buf(), request.method, request.path)];
+        if matches!(
+            session,
+            crate::relay::session_cli::SessionCommand::Read { .. }
+        ) {
+            requests.push((socket.to_path_buf(), "POST", "/messages/consume".into()));
+        }
+        Some(requests)
     }
 
     // The review-proof enumeration: for every route the session socket
@@ -396,6 +540,19 @@ mod sandbox_rule_reach_tests {
                     .collect();
                 suffixes.extend(longer);
             }
+            if pattern[1] == "ask-owner-question" {
+                let ask = vec![
+                    "--severity",
+                    "urgent",
+                    "--idempotency-key",
+                    "blocker&owner=other",
+                ];
+                suffixes.push(ask.clone());
+                suffixes.push([ask, vec!["--connect"]].concat());
+            } else if pattern[1] == "get-owner-question" {
+                suffixes.push(vec!["huq_exampleid"]);
+                suffixes.push(vec!["huq_exampleid", "--connect"]);
+            }
             // Longer, purposeful attempts at every other route.
             for (other_method, other_route) in SESSION_ROUTES {
                 suffixes.push(vec!["--method", other_method, "--path", other_route]);
@@ -412,6 +569,9 @@ mod sandbox_rule_reach_tests {
                 suffixes.push(vec!["0123456789ab", "--path", other_route]);
                 suffixes.push(vec!["--to", other_route, "--body", "x"]);
             }
+            if pattern[1] == "end" {
+                suffixes.push(vec!["other-agent", "--approval-ref", "apv_7Q2abcdEF"]);
+            }
             let mut ran = 0;
             for suffix in &suffixes {
                 let argv: Vec<String> = std::iter::once("agent-relay-node")
@@ -419,26 +579,29 @@ mod sandbox_rule_reach_tests {
                     .chain(suffix.iter().copied())
                     .map(str::to_string)
                     .collect();
-                let Some((socket, sent_method, path)) = reach(&mut command, &argv) else {
+                let Some(requests) = reach(&mut command, &argv) else {
                     continue;
                 };
                 ran += 1;
-                assert_eq!(socket, Path::new("/s/relay.sock"), "{argv:?}");
-                let sent_route = path.split('?').next().unwrap();
-                assert!(
-                    routes.contains(&(sent_method, sent_route)),
-                    "{argv:?} reached {sent_method} {sent_route}"
-                );
-                if let Some((_, query)) = path.split_once('?') {
-                    for pair in query.split('&') {
-                        let key = pair.split('=').next().unwrap();
-                        assert!(keys.contains(&key), "{argv:?} sent {path}");
+                for (socket, sent_method, path) in requests {
+                    assert_eq!(socket, Path::new("/s/relay.sock"), "{argv:?}");
+                    let sent_route = path.split('?').next().unwrap();
+                    assert!(
+                        routes.contains(&(sent_method, sent_route)),
+                        "{argv:?} reached {sent_method} {sent_route}"
+                    );
+                    if let Some((_, query)) = path.split_once('?') {
+                        for pair in query.split('&') {
+                            let key = pair.split('=').next().unwrap();
+                            assert!(keys.contains(&key), "{argv:?} sent {path}");
+                        }
                     }
+                    reached.insert((sent_method, sent_route.to_string()));
                 }
-                reached.insert((sent_method, sent_route.to_string()));
             }
             assert!(ran > 0, "{} never ran", pattern[1]);
         }
+        assert!(reached.contains(&("POST", "/messages/consume".to_string())));
         // The desktop core's setup, settings, webhook and attestation routes
         // are listed, and no allowed command reaches them.
         for (method, route) in [
@@ -484,7 +647,7 @@ mod sandbox_rule_reach_tests {
         for subcommand in crate::relay::session_cli::ALLOWED_SUBCOMMANDS {
             let argv = [
                 "agent-relay-node",
-                subcommand,
+                *subcommand,
                 "--socket",
                 "/s/relay.sock",
                 "--socket",
@@ -501,5 +664,25 @@ mod sandbox_rule_reach_tests {
             "0123456789ab"
         ])
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod startup_error_tests {
+    use super::*;
+    use relay::cf_access::{ConfigError, CLIENT_ID_ENV, CLIENT_SECRET_ENV};
+
+    /// cs#30: an unusable Cloudflare Access token fails every command, hooks
+    /// included, naming the setting and the variable at fault.
+    #[test]
+    fn a_cloudflare_access_failure_names_the_setting_and_variable() {
+        let message = cf_access_failure(&ConfigError::IdWithoutSecret);
+        assert!(message.starts_with(
+            "Agent Relay cannot start: its Cloudflare Access service token settings cannot be used: "
+        ));
+        assert!(message.contains(CLIENT_ID_ENV) && message.contains(CLIENT_SECRET_ENV));
+        assert!(message.ends_with('.'));
+        let message = cf_access_failure(&ConfigError::InvalidValue(CLIENT_ID_ENV));
+        assert!(message.contains(CLIENT_ID_ENV) && message.contains("the value is not shown"));
     }
 }

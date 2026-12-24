@@ -1,0 +1,10 @@
+{
+  "number": 2478,
+  "title": "feat(spawn-placement): rank and admit targets by harness subscription usage",
+  "author": "agent-relay-code[bot]",
+  "mergedAt": "2026-12-17T09:26:44Z",
+  "mergeCommit": "41ae8807df70fa1b80db13ff6caa749559d95bbd",
+  "section": "Added",
+  "severity": "Minor",
+  "visible": true
+}

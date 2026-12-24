@@ -257,12 +257,19 @@ fn a_server_at_the_url_is_reused_whatever_its_name() {
     assert!(calls[0].starts_with("mcp login relay |"), "{calls:?}");
     // Stopping the login stops what the launcher started too (OpenClaw's
     // launcher runs the CLI in a child that holds the callback port).
+    // The fake launcher may create the file before it writes the pid: wait
+    // for a whole pid, not just the file.
     let file = fixture.bin.join("login.child");
     let end = Instant::now() + Duration::from_secs(5);
-    while !file.exists() && Instant::now() < end {
+    let child = loop {
+        let child = std::fs::read_to_string(&file)
+            .map(|text| text.trim().to_string())
+            .unwrap_or_default();
+        if child.parse::<i32>().is_ok() || Instant::now() >= end {
+            break child;
+        }
         std::thread::sleep(Duration::from_millis(20));
-    }
-    let child = std::fs::read_to_string(&file).unwrap().trim().to_string();
+    };
     let pid: i32 = child.parse().unwrap();
     // Alive, and (where /proc exists) not a zombie waiting to be reaped.
     let running = || {

@@ -15,7 +15,7 @@
 //! as a direct-message `reply_to` is.
 
 use super::{
-    payload, probe_socket_command, query_encode, shell_quote, Outbound, OutboundError, Purpose,
+    curl_hint, payload, probe_socket_command, query_encode, Outbound, OutboundError, Purpose,
     Request,
 };
 use crate::relay::client;
@@ -170,19 +170,54 @@ impl Outbound {
     }
 
     /// `POST /send`: a channel thread reply when both `channel` and
-    /// `thread_id` are named, otherwise [`Outbound::send`].
+    /// `thread_id` are named, otherwise [`Outbound::send`]. Each one is
+    /// logged and has a deadline (`send_trace`, #2289).
     pub(super) async fn send_route(
         &self,
         pid: i32,
         uid: u32,
         request: &Request,
     ) -> Result<Value, OutboundError> {
-        let fields = payload(request, Purpose::Send)?;
+        let key = request.header("idempotency-key");
+        super::send_trace::Trace::start(key)
+            .run(
+                super::send_trace::DEADLINE,
+                self.traced_send(pid, uid, request),
+            )
+            .await
+    }
+
+    async fn traced_send(
+        &self,
+        pid: i32,
+        uid: u32,
+        request: &Request,
+    ) -> Result<Value, OutboundError> {
+        let mut fields = payload(request, Purpose::Send)?;
         let key = request.header("idempotency-key").map(str::to_string);
-        if fields.contains_key("channel") && fields.contains_key("thread_id") {
-            return self.send_thread_reply(pid, uid, &fields, key).await;
-        }
-        self.send(pid, uid, &fields, key).await
+        // A send token (`relay::session_tokens`) is the request's, never a
+        // message field: in a header or the query.
+        let from_query = fields
+            .remove(crate::relay::session_tokens::QUERY)
+            .and_then(|value| value.as_str().map(str::to_string));
+        let token = request
+            .header(crate::relay::session_tokens::HEADER)
+            .map(str::to_string)
+            .or(from_query);
+        super::with_send_token(token, async {
+            if fields.contains_key("channel") && fields.contains_key("thread_id") {
+                if fields.contains_key("owner_approval") {
+                    return Err(OutboundError::new(
+                        400,
+                        "invalid_owner_approval",
+                        "An owner approval goes on a direct message or channel post, not a reply.",
+                    ));
+                }
+                return self.send_thread_reply(pid, uid, &fields, key).await;
+            }
+            self.send(pid, uid, &fields, key).await
+        })
+        .await
     }
 
     async fn send_thread_reply(
@@ -193,6 +228,7 @@ impl Outbound {
         key: Option<String>,
     ) -> Result<Value, OutboundError> {
         let (channel, thread, text) = thread_reply_fields(fields)?;
+        super::send_trace::recipient(&format!("#{channel}"));
         let (session, registration, token) = self.authorize_sender(pid, uid).await?;
         let route = thread_route(&channel, &thread);
         if !self.core.reply_parents(&registration.name).contains(&route) {
@@ -203,9 +239,10 @@ impl Outbound {
             ));
         }
         self.admit(&session.target.key())?;
-        let sent = client::reply(&registration.base_url, &token, &thread, &text, key)
-            .await
-            .map_err(|error| OutboundError::relaycast(&error))?;
+        super::send_trace::mark(super::send_trace::Stage::Writing);
+        let sent = client::reply(&registration.base_url, &token, &thread, &text, key).await;
+        super::send_trace::mark(super::send_trace::Stage::Receipt);
+        let sent = sent.map_err(|error| OutboundError::relaycast(&error))?;
         Ok(json!({
             "from": registration.name,
             "channel": channel,
@@ -370,7 +407,7 @@ impl Outbound {
 
     /// Takes every forwarding name out of `channel` once the current one is
     /// in it (or on leaving), so each post reaches the session once.
-    async fn leave_as_forwarder(&self, current: &Registration, channel: &str) {
+    pub(super) async fn leave_as_forwarder(&self, current: &Registration, channel: &str) {
         for token in self.forwarder_tokens(current) {
             let _ = client::leave_channel(&current.base_url, &token, channel).await;
         }
@@ -400,7 +437,7 @@ impl Outbound {
     }
 }
 
-fn not_a_member(error: &relaycast::RelayError) -> bool {
+pub(super) fn not_a_member(error: &relaycast::RelayError) -> bool {
     matches!(error, relaycast::RelayError::Api { status: 403, code, .. } if code == "not_channel_member")
 }
 
@@ -451,13 +488,7 @@ pub fn socket_command(
     if let Some(body) = body {
         parts.extend(["--data-binary", body]);
     }
-    Some(
-        parts
-            .iter()
-            .map(|part| shell_quote(part))
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+    Some(curl_hint(&parts, kind))
 }
 
 /// The reply route a channel post opens: its thread, in its channel. A
@@ -476,15 +507,35 @@ pub fn channel_reply_command(
     kind: SessionKind,
     needs_probe: bool,
 ) -> Option<String> {
-    let request_path = format!(
+    channel_reply_command_with_token(socket, channel, thread_id, kind, needs_probe, None)
+}
+
+/// [`channel_reply_command`] carrying the session's send token, when one is
+/// given (`relay::session_tokens`).
+pub fn channel_reply_command_with_token(
+    socket: &Path,
+    channel: &str,
+    thread_id: &str,
+    kind: SessionKind,
+    needs_probe: bool,
+    session_token: Option<&str>,
+) -> Option<String> {
+    let session_token =
+        session_token.filter(|token| crate::relay::session_tokens::well_formed(token));
+    let mut request_path = format!(
         "/send?channel={}&thread_id={}",
         query_encode(channel),
         query_encode(thread_id)
     );
+    if let Some(token) = session_token {
+        request_path.push_str(&format!("&{}={token}", crate::relay::session_tokens::QUERY));
+    }
     let reply = SessionCommand::Send {
         recipient: Recipient::Channel(channel.to_string()),
         reply_to: None,
         thread: Some(thread_id.to_string()),
+        owner_approval: None,
+        session_token: session_token.map(str::to_string),
     };
     socket_command(
         socket,
@@ -654,17 +705,28 @@ mod tests {
         let socket = PathBuf::from("/run/user/1000/agent-relay/relay.sock");
         let reply =
             channel_reply_command(&socket, "swarm", "123", SessionKind::Codex, false).unwrap();
+        let command = |line: &str| {
+            if cfg!(target_os = "linux") {
+                format!("eval {}", super::super::shell_quote(line))
+            } else {
+                line.to_string()
+            }
+        };
         assert_eq!(
             reply,
-            "curl -s -X POST --unix-socket /run/user/1000/agent-relay/relay.sock \
-             'http://relay/send?channel=swarm&thread_id=123' --data-binary 'your reply'"
+            command(
+                "curl -s -X POST --unix-socket /run/user/1000/agent-relay/relay.sock \
+                     'http://relay/send?channel=swarm&thread_id=123' --data-binary 'your reply'"
+            )
         );
         let leave =
             channel_subscription_command(&socket, "a b", false, SessionKind::Codex, false).unwrap();
         assert_eq!(
             leave,
-            "curl -s -X DELETE --unix-socket /run/user/1000/agent-relay/relay.sock \
-             'http://relay/channels/subscribe?channel=a%20b'"
+            command(
+                "curl -s -X DELETE --unix-socket /run/user/1000/agent-relay/relay.sock \
+                     'http://relay/channels/subscribe?channel=a%20b'"
+            )
         );
     }
 

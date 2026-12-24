@@ -65,6 +65,10 @@ pub enum RelayCommands {
     #[command(hide = true)]
     DevinSpawnHost {
         #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        reasoning_effort: Option<String>,
+        #[arg(long)]
         executable: PathBuf,
         #[arg(long)]
         directory: PathBuf,
@@ -74,9 +78,13 @@ pub enum RelayCommands {
         launch_id: String,
         #[arg(long)]
         full_access: bool,
+        /// Agent Relay Dev spawned this host; its MCP server sends through
+        /// Dev's pointer.
+        #[arg(long)]
+        dev: bool,
         /// The profile build that spawned this host; its MCP server sends
         /// through that build's pointer.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "dev")]
         profile: Option<String>,
     },
     /// Make a session-scoped request to the local relay socket.
@@ -92,6 +100,10 @@ pub enum RelayCommands {
     #[command(hide = true)]
     DroidSpawnHost {
         #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        reasoning_effort: Option<String>,
+        #[arg(long)]
         executable: PathBuf,
         #[arg(long)]
         directory: PathBuf,
@@ -99,8 +111,11 @@ pub enum RelayCommands {
         runtime: PathBuf,
         #[arg(long)]
         launch_id: String,
-        /// The profile build that owns this host and its MCP pointer.
+        /// Agent Relay Dev owns this host and its MCP pointer.
         #[arg(long)]
+        dev: bool,
+        /// The profile build that owns this host and its MCP pointer.
+        #[arg(long, conflicts_with = "dev")]
         profile: Option<String>,
     },
     /// Private bounded relay-send transport for a spawned Factory Droid session.
@@ -110,6 +125,14 @@ pub enum RelayCommands {
         dev: bool,
         #[arg(long, conflicts_with = "dev")]
         profile: Option<String>,
+    },
+    /// End a locally spawned agent using an owner approval for its exact id.
+    End {
+        name: String,
+        #[arg(long)]
+        approval_ref: String,
+        #[command(flatten)]
+        target: SessionSocket,
     },
     /// Print the relayed message whose pointer names this `REF`.
     Read {
@@ -156,6 +179,14 @@ pub enum RelayCommands {
         /// The channel thread this answers in.
         #[arg(long, requires = "channel")]
         thread: Option<String>,
+        /// A delegate's structured owner approval, as a JSON object
+        /// (`owner_approval`, wire contract v1), sent with the message
+        /// exactly as given.
+        #[arg(long, value_name = "JSON", conflicts_with_all = ["reply_to", "thread"])]
+        owner_approval: Option<String>,
+        /// The session's send token, as its reply command names it.
+        #[arg(long)]
+        session_token: Option<String>,
         /// The message; read from standard input when omitted. It may start
         /// with a hyphen (`- first item`).
         #[arg(long, allow_hyphen_values = true)]
@@ -189,11 +220,26 @@ pub enum RelayCommands {
         #[arg(long, value_parser = ["agent-relay-sessions", "none"])]
         mcp: Option<String>,
     },
+    /// Repair the calling chat's Desktop registration after a workspace or site move.
+    Relink {
+        #[command(flatten)]
+        target: SessionSocket,
+        /// The Cloud workspace UUID this computer is already signed in to.
+        #[arg(long)]
+        workspace: String,
+    },
     /// Fetch an attachment the calling session was sent but did not get in
     /// time (`POST /attachments/fetch`).
     FetchAttachment {
         #[arg(value_name = "FILE_ID")]
         file_id: String,
+        #[command(flatten)]
+        target: SessionSocket,
+    },
+    /// Query persisted delivery evidence for a message sent by this session.
+    SentDeliveries {
+        #[arg(value_name = "MESSAGE_ID")]
+        message_id: String,
         #[command(flatten)]
         target: SessionSocket,
     },
@@ -208,6 +254,53 @@ pub enum RelayCommands {
         /// The message; read from standard input when omitted.
         #[arg(long, allow_hyphen_values = true)]
         body: Option<String>,
+    },
+    /// Raise a blocker in the calling session's owner's Agent Relay inbox.
+    AskOwnerQuestion {
+        #[command(flatten)]
+        target: SessionSocket,
+        /// blocking when dependent work has stopped, urgent when the answer
+        /// is time-sensitive, normal otherwise.
+        #[arg(long, value_parser = ["blocking", "urgent", "normal"])]
+        severity: String,
+        /// Reuse the same key when retrying the same question.
+        #[arg(long, allow_hyphen_values = true)]
+        idempotency_key: String,
+        /// Offer Yes and No as the answers (choice ids yes and no).
+        #[arg(long, conflicts_with = "choice")]
+        yes_no: bool,
+        /// One answer to offer, as ID=LABEL (2–10 of them; the id is 1–64
+        /// letters, digits, _ or -).
+        #[arg(long, value_parser = id_and_text, allow_hyphen_values = true)]
+        choice: Vec<(String, String)>,
+        /// A choice's description, as ID=TEXT.
+        #[arg(long, value_parser = id_and_text, allow_hyphen_values = true)]
+        describe: Vec<(String, String)>,
+        /// Let the owner pick several choices.
+        #[arg(long)]
+        multi_select: bool,
+        /// Let the owner answer in words instead of a choice.
+        #[arg(long)]
+        allow_other: bool,
+        /// How long the question waits for its answer, 1–1440 minutes
+        /// (60 when omitted). Ask again with a new key once it expires.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=1440))]
+        expires_in_minutes: Option<u64>,
+        /// Ask through the Relay Connect room the calling session joined.
+        #[arg(long)]
+        connect: bool,
+        /// The question. Read from standard input when omitted.
+        #[arg(long, allow_hyphen_values = true)]
+        body: Option<String>,
+    },
+    /// Read a question the calling session sent to its owner's inbox.
+    GetOwnerQuestion {
+        #[command(flatten)]
+        target: SessionSocket,
+        request_id: String,
+        /// Read the question through the calling session's Relay Connect room.
+        #[arg(long)]
+        connect: bool,
     },
     /// Join one channel as the calling session, so its posts are delivered
     /// (`POST /channels/subscribe`), or leave it with `--remove`. With
@@ -281,6 +374,10 @@ pub enum RelayCommands {
         /// Read Agent Relay Dev's inbox instead of Agent Relay's.
         #[arg(long)]
         dev: bool,
+        /// The question hook: hands `ask_user_question` over, and nothing
+        /// else.
+        #[arg(long)]
+        question: bool,
     },
     /// Copilot's native lifecycle hook, installed by Agent Relay setup.
     CopilotHook {
@@ -288,6 +385,23 @@ pub enum RelayCommands {
         dev: bool,
         #[arg(long, value_parser = ["start", "before", "tool", "stop"])]
         event: String,
+    },
+    /// Antigravity's native lifecycle hook (`~/.gemini/config/hooks.json`).
+    AntigravityHook {
+        #[arg(long)]
+        dev: bool,
+        #[arg(long, conflicts_with = "dev")]
+        profile: Option<String>,
+        #[arg(long, value_parser = ["start", "pre", "post", "stop", "question"])]
+        event: String,
+    },
+    /// Antigravity App's managed idle-wake sidecar.
+    #[command(hide = true)]
+    AntigravitySidecar {
+        #[arg(long)]
+        dev: bool,
+        #[arg(long, conflicts_with = "dev")]
+        profile: Option<String>,
     },
     /// Agent Relay's Cursor CLI hook, which Cursor runs after each tool call,
     /// when a turn ends and before a prompt starts one: hands the session
@@ -457,6 +571,52 @@ impl SocketTarget<'_> {
 /// `whoami`, `register`, `read --socket`, `fetch-attachment`, `connect-send` and
 /// `subscribe-channel`. `None` for every
 /// other command.
+/// `ID=TEXT`, split at its first `=`.
+fn id_and_text(value: &str) -> std::result::Result<(String, String), String> {
+    match value.split_once('=') {
+        Some((id, text)) if !id.is_empty() => Ok((id.to_string(), text.to_string())),
+        _ => Err("use ID=TEXT, for example deploy=Deploy now".into()),
+    }
+}
+
+/// The structured options `--yes-no`, `--choice`, `--describe`,
+/// `--multi-select` and `--allow-other` give. A description naming no
+/// choice becomes a choice without a label, which the check refuses.
+fn owner_options(
+    yes_no: bool,
+    choices: &[(String, String)],
+    descriptions: &[(String, String)],
+    multi_select: bool,
+    allow_other: bool,
+) -> crate::relay::session_cli::OwnerOptions {
+    use crate::relay::session_cli::{OwnerChoice, OwnerOptions};
+    let mut choices: Vec<OwnerChoice> = choices
+        .iter()
+        .map(|(id, label)| OwnerChoice {
+            id: id.clone(),
+            label: label.clone(),
+            description: None,
+        })
+        .collect();
+    for (id, text) in descriptions {
+        match choices.iter_mut().find(|choice| choice.id == *id) {
+            Some(choice) => choice.description = Some(text.clone()),
+            None => choices.push(OwnerChoice {
+                id: id.clone(),
+                label: String::new(),
+                description: Some(text.clone()),
+            }),
+        }
+    }
+    OwnerOptions {
+        yes_no,
+        choices,
+        multi_select,
+        allow_other,
+        expires_in_minutes: None,
+    }
+}
+
 pub fn session_command(
     command: &RelayCommands,
 ) -> Option<(SocketTarget<'_>, SessionCommand, Option<&str>)> {
@@ -468,6 +628,8 @@ pub fn session_command(
             channel,
             reply_to,
             thread,
+            owner_approval,
+            session_token,
             body,
         } => {
             let recipient = match (to, address, channel) {
@@ -482,6 +644,8 @@ pub fn session_command(
                     recipient,
                     reply_to: reply_to.clone(),
                     thread: thread.clone(),
+                    owner_approval: owner_approval.clone(),
+                    session_token: session_token.clone(),
                 },
                 body.as_deref(),
             )
@@ -489,9 +653,28 @@ pub fn session_command(
         RelayCommands::Agents { target } => {
             (SocketTarget::Default(target), SessionCommand::Agents, None)
         }
+        RelayCommands::End {
+            target,
+            name,
+            approval_ref,
+        } => (
+            SocketTarget::Default(target),
+            SessionCommand::End {
+                name: name.clone(),
+                approval_ref: approval_ref.clone(),
+            },
+            None,
+        ),
         RelayCommands::Whoami { target } => {
             (SocketTarget::Default(target), SessionCommand::Whoami, None)
         }
+        RelayCommands::Relink { target, workspace } => (
+            SocketTarget::Default(target),
+            SessionCommand::Relink {
+                workspace: workspace.clone(),
+            },
+            None,
+        ),
         RelayCommands::Webhook { socket, revoke } => (
             SocketTarget::Given(socket),
             SessionCommand::Webhook { revoke: *revoke },
@@ -539,10 +722,54 @@ pub fn session_command(
             },
             None,
         ),
+        RelayCommands::SentDeliveries { target, message_id } => (
+            SocketTarget::Default(target),
+            SessionCommand::SentDeliveries {
+                message_id: message_id.clone(),
+            },
+            None,
+        ),
         RelayCommands::ConnectSend { target, to, body } => (
             SocketTarget::Default(target),
             SessionCommand::ConnectSend { to: to.clone() },
             body.as_deref(),
+        ),
+        RelayCommands::AskOwnerQuestion {
+            target,
+            severity,
+            idempotency_key,
+            yes_no,
+            choice,
+            describe,
+            multi_select,
+            allow_other,
+            expires_in_minutes,
+            connect,
+            body,
+        } => (
+            SocketTarget::Default(target),
+            SessionCommand::AskOwnerQuestion {
+                severity: severity.clone(),
+                idempotency_key: idempotency_key.clone(),
+                connect: *connect,
+                options: crate::relay::session_cli::OwnerOptions {
+                    expires_in_minutes: *expires_in_minutes,
+                    ..owner_options(*yes_no, choice, describe, *multi_select, *allow_other)
+                },
+            },
+            body.as_deref(),
+        ),
+        RelayCommands::GetOwnerQuestion {
+            target,
+            request_id,
+            connect,
+        } => (
+            SocketTarget::Default(target),
+            SessionCommand::GetOwnerQuestion {
+                request_id: request_id.clone(),
+                connect: *connect,
+            },
+            None,
         ),
         RelayCommands::Read {
             socket: Some(socket),
@@ -569,14 +796,20 @@ pub fn run(command: RelayCommands) -> Result<()> {
     match command {
         RelayCommands::Send { .. }
         | RelayCommands::Agents { .. }
+        | RelayCommands::End { .. }
         | RelayCommands::Whoami { .. }
+        | RelayCommands::Relink { .. }
         | RelayCommands::Webhook { .. }
         | RelayCommands::Register { .. }
         | RelayCommands::SubscribeChannel { .. }
         | RelayCommands::FetchAttachment { .. }
+        | RelayCommands::SentDeliveries { .. }
         | RelayCommands::ConnectSend { .. } => Err(user_error(
             "Name exactly one of --to, --address or --channel.",
         )),
+        RelayCommands::AskOwnerQuestion { .. } | RelayCommands::GetOwnerQuestion { .. } => {
+            unreachable!("owner question commands are handled by session_command")
+        }
         RelayCommands::Serve {
             socket,
             app_data_dir,
@@ -609,17 +842,24 @@ pub fn run(command: RelayCommands) -> Result<()> {
             Ok(())
         }
         RelayCommands::DevinSpawnHost {
+            model,
+            reasoning_effort,
             executable,
             directory,
             runtime,
             launch_id,
             full_access,
+            dev,
             profile,
         } => {
-            // Which build spawned this host: its `--profile`, else Dev's
-            // runtime folder, else Agent Relay.
-            let development = profile.is_none() && runtime.ends_with("spawned-dev");
+            // Which build spawned this host: `--profile`, `--dev` (or a
+            // legacy `spawned-dev` runtime folder), else Agent Relay.
+            let development = dev || (profile.is_none() && runtime.ends_with("spawned-dev"));
             relay::harness::devin::host::run(
+                &relay::spawn::wire::ModelOptions {
+                    model,
+                    reasoning_effort,
+                },
                 &executable,
                 &directory,
                 &runtime,
@@ -632,14 +872,21 @@ pub fn run(command: RelayCommands) -> Result<()> {
             relay::harness::devin::mcp::run(&build(dev, profile)?)
         }
         RelayCommands::DroidSpawnHost {
+            model,
+            reasoning_effort,
             executable,
             directory,
             runtime,
             launch_id,
+            dev,
             profile,
         } => {
-            let development = profile.is_none() && runtime.ends_with("spawned-dev");
+            let development = dev || (profile.is_none() && runtime.ends_with("spawned-dev"));
             relay::harness::droid::host::run(
+                &relay::spawn::wire::ModelOptions {
+                    model,
+                    reasoning_effort,
+                },
                 &executable,
                 &directory,
                 &runtime,
@@ -672,9 +919,17 @@ pub fn run(command: RelayCommands) -> Result<()> {
             dev,
             socket,
             profile,
-        } => relay::cli::codex_stop_hook(socket.as_deref(), &build(dev, profile)?),
-        RelayCommands::DevinHook { dev } => relay::cli::devin_hook(dev),
+        } => relay::cli::codex_stop_hook(socket.as_deref(), &codex_hook_build(dev, profile)?),
+        RelayCommands::DevinHook { dev, question } => relay::cli::devin_hook(dev, question),
         RelayCommands::CopilotHook { dev, event } => relay::cli::copilot_hook(dev, &event),
+        RelayCommands::AntigravityHook {
+            dev,
+            profile,
+            event,
+        } => relay::cli::antigravity_hook(dev, profile.as_deref(), &event),
+        RelayCommands::AntigravitySidecar { dev, profile } => {
+            relay::cli::antigravity_sidecar(dev, profile.as_deref())
+        }
         RelayCommands::CursorHook { dev, wait } => relay::cli::cursor_hook(dev, wait),
         RelayCommands::ClaudeSessionHook {
             dev,
@@ -721,6 +976,17 @@ fn build(development: bool, profile: Option<String>) -> Result<relay::outbound::
     relay::outbound::Build::named(development, profile.as_deref()).map_err(user_error)
 }
 
+/// [`build`] for Agent Relay's Codex hook, whose failure says that the
+/// hook's own command line is at fault (never the value it names).
+fn codex_hook_build(development: bool, profile: Option<String>) -> Result<relay::outbound::Build> {
+    relay::outbound::Build::named(development, profile.as_deref()).map_err(|reason| {
+        relay::daemon::SafeError(format!(
+            "Agent Relay's Codex hook could not start: its command names no valid build. {reason}"
+        ))
+        .into()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::RelayCommands;
@@ -742,14 +1008,62 @@ mod tests {
     const DEFAULTED: &[&[&str]] = &[
         &["whoami"],
         &["agents"],
+        &["end", "other-agent", "--approval-ref", "apv_7Q2abcdEF"],
         &["send", "--to", "ada", "--body", "hi"],
         &["read", "0123456789ab"],
         &["fetch-attachment", "f1"],
         &["connect-send", "--body", "hi"],
+        &[
+            "ask-owner-question",
+            "--severity",
+            "blocking",
+            "--idempotency-key",
+            "one",
+            "--body",
+            "Which branch?",
+        ],
+        &["get-owner-question", "huq_exampleid"],
         &["subscribe-channel", "planning"],
         &["subscribe", "owner/repo#1"],
         &["socket-request", "--method", "GET", "--path", "/whoami"],
     ];
+
+    #[test]
+    fn send_takes_an_owner_approval_but_not_on_a_reply() {
+        let approval = r#"{"v":1,"owner_id":"hum_owner","actions":[]}"#;
+        let command = parse(&["send", "--to", "ada", "--owner-approval", approval]).unwrap();
+        let (_, session, _) = super::session_command(&command).unwrap();
+        assert_eq!(
+            session,
+            super::SessionCommand::Send {
+                recipient: super::Recipient::To("ada".into()),
+                reply_to: None,
+                thread: None,
+                owner_approval: Some(approval.into()),
+                session_token: None,
+            }
+        );
+        assert!(parse(&[
+            "send",
+            "--to",
+            "ada",
+            "--reply-to",
+            "m1",
+            "--owner-approval",
+            "{}"
+        ])
+        .is_err());
+        assert!(parse(&[
+            "send",
+            "--channel",
+            "c",
+            "--thread",
+            "m1",
+            "--owner-approval",
+            "{}"
+        ])
+        .is_err());
+    }
 
     #[test]
     fn session_commands_run_without_a_socket() {
@@ -835,5 +1149,45 @@ mod tests {
             }
             _ => panic!("subscribe-channel"),
         }
+    }
+
+    #[test]
+    fn antigravity_profile_commands_accept_leading_hyphens_and_refuse_dev() {
+        for command in ["antigravity-hook", "antigravity-sidecar"] {
+            let args = if command == "antigravity-hook" {
+                vec![command, "--event", "stop", "--profile=-acme"]
+            } else {
+                vec![command, "--profile=-acme"]
+            };
+            assert!(parse(&args).is_ok());
+            let mut conflicting = args;
+            conflicting.push("--dev");
+            assert!(parse(&conflicting).is_err());
+        }
+    }
+
+    /// cs#30: a Codex hook command with an invalid build says that the
+    /// hook's command is at fault, never the value it names.
+    #[test]
+    fn an_invalid_codex_hook_build_names_the_hook_command() {
+        let text = |result: anyhow::Result<crate::relay::outbound::Build>| {
+            result
+                .unwrap_err()
+                .downcast::<crate::relay::daemon::SafeError>()
+                .unwrap()
+                .0
+        };
+        let both = text(super::codex_hook_build(true, Some("acme".into())));
+        assert_eq!(
+            both,
+            "Agent Relay's Codex hook could not start: its command names no valid build. \
+             Pass --dev or --profile, not both."
+        );
+        let bad = text(super::codex_hook_build(false, Some("not a/profile".into())));
+        assert!(bad.starts_with(
+            "Agent Relay's Codex hook could not start: its command names no valid build. --profile"
+        ));
+        assert!(!bad.contains("not a/profile"));
+        assert!(super::codex_hook_build(false, None).is_ok());
     }
 }

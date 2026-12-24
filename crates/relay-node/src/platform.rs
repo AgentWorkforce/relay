@@ -8,7 +8,7 @@
 
 pub mod exe;
 pub mod fs;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub mod pipe;
 pub mod process;
 

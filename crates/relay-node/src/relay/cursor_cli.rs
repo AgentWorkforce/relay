@@ -49,9 +49,10 @@ pub struct CursorConfig {
     /// The user's home. Cursor reads user hooks from `~/.cursor/hooks.json`
     /// whatever the data and config directories are.
     pub home: PathBuf,
-    /// Agent Relay Dev stages and drains its own inbox, so neither build's
-    /// hook consumes the other's messages.
-    pub development: bool,
+    /// Optional inbox override used by legacy `--dev` hooks to run the full
+    /// hook lifecycle against an unmigrated `inbox-dev.d` without reading
+    /// production's `inbox.d`.
+    inbox_override: Option<PathBuf>,
 }
 
 impl CursorConfig {
@@ -68,13 +69,15 @@ impl CursorConfig {
                 .or_else(|| set("XDG_CONFIG_HOME").map(|dir| dir.join("cursor")))
                 .unwrap_or_else(|| home.join(".cursor")),
             home: home.to_path_buf(),
-            development: false,
+            inbox_override: None,
         }
     }
 
-    /// This configuration selecting Agent Relay Dev's inbox.
-    pub fn development(mut self, development: bool) -> CursorConfig {
-        self.development = development;
+    /// Directs this config at a specific inbox directory (used by legacy
+    /// `--dev` hooks to keep the full hook lifecycle against an unmigrated
+    /// `inbox-dev.d` without reading production's `inbox.d`).
+    pub(crate) fn with_inbox(mut self, inbox: PathBuf) -> Self {
+        self.inbox_override = Some(inbox);
         self
     }
 
@@ -88,19 +91,15 @@ impl CursorConfig {
         self.home.join(".cursor").join("hooks.json")
     }
 
-    /// The queue this build's hook drains: `inbox.d` for Agent Relay,
-    /// `inbox-dev.d` for Agent Relay Dev.
+    /// The queue hooks drain into the conversation.
     pub fn inbox(&self) -> PathBuf {
-        let name = if self.development {
-            "inbox-dev.d"
-        } else {
-            "inbox.d"
-        };
-        self.home
-            .join(".agentworkforce")
-            .join("desktop")
-            .join("cursor")
-            .join(name)
+        self.inbox_override.clone().unwrap_or_else(|| {
+            self.home
+                .join(".agentworkforce")
+                .join("desktop")
+                .join("cursor")
+                .join("inbox.d")
+        })
     }
 
     /// Cursor CLI has run on this computer (it writes `cli-config.json`),
@@ -658,7 +657,8 @@ fn answer_now(
 /// (`editor::claim`), or nobody. A tool naming its conversation vouches for
 /// it as a hook it ran itself would, so a new conversation's first tool
 /// call can put it on the relay before Cursor writes the transcript a hook
-/// that names none needs.
+/// that names none needs. While the window holds another live conversation
+/// (`editor::holds_another`), nobody.
 pub fn editor_caller(
     config: &CursorConfig,
     table: &dyn ProcessTable,
@@ -669,6 +669,18 @@ pub fn editor_caller(
         return None;
     }
     let session_id = editor::tool_conversation(table, pid, host)?;
+    // With several conversations live in this window, the tag picks among
+    // them unproven: the caller is nobody until the others go idle or the
+    // window closes. A window with one conversation is unaffected.
+    if editor::holds_another(
+        config,
+        table,
+        crate::relay::peer::current_uid(),
+        host,
+        &session_id,
+    ) {
+        return None;
+    }
     let workspace = table
         .cwd(pid)
         .map(|path| path.to_string_lossy().into_owned());

@@ -20,6 +20,9 @@
 //! - `POST /v1/agents`: `CreateAgentRequest` has no `direct_machine_prefix`
 //!   or `auto_join_general`.
 //! - `GET /v1/agents` and `GET /v1/agents/{name}`: `Agent` has no `address`.
+//! - `GET /v1/deliveries/capabilities`, `POST /v1/deliveries/{id}/settle`
+//!   and `/consume` have no public methods for negotiated native acceptance
+//!   and separate explicit consumption.
 //! - `GET /v1/deliveries`: `DeliveryMessage` has no `agent_address` or
 //!   `metadata` (the relayfile path), and requires fields older servers omit.
 //! - `POST /v1/agents/{name}/subscription-channel` and
@@ -34,6 +37,9 @@
 //!   the immutable `agent_id` exact-address proof needs.
 //! - `GET /v1/dm/{id}/messages` and `GET /v1/messages/{id}`:
 //!   `MessageWithMeta` has no `agent_address` or `thread_id`.
+//! - `GET /v1/inbox`: `UnreadDm.last_message` is a string where Relaycast
+//!   sends `{id, text, created_at}`, so the SDK cannot read an inbox with an
+//!   unread DM in it.
 //! - `RelayCast` and `AgentClient` cannot set the origin client and version;
 //!   the clients here send `relay-desktop` and the desktop's version.
 //!
@@ -59,7 +65,10 @@ use relaycast::{AgentClient, ClientOptions, RelayError, RequestOptions};
 use serde_json::{json, Map, Value};
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    tungstenite::{client::IntoClientRequest, Message},
+    MaybeTlsStream, WebSocketStream,
+};
 
 /// Seconds between `node.heartbeat` frames on a direct node socket.
 pub const NODE_HEARTBEAT_SECONDS: u64 = 15;
@@ -101,6 +110,105 @@ pub fn route_http(route: &WorkspaceRoute) -> relaycast::Result<HttpClient> {
 #[allow(clippy::result_large_err)] // the SDK's own error type
 pub fn workspace_http(workspace: &Workspace) -> relaycast::Result<HttpClient> {
     route_http(&workspace.route())
+}
+
+const SETTLEMENT_V1: &str = "delivery.settle_without_read.v1";
+
+/// A successful discovery without the capability, or a server that does not
+/// implement the discovery route. Other failures leave capability unknown.
+pub async fn supports_delivery_settlement(http: &HttpClient) -> relaycast::Result<bool> {
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct Capabilities {
+        capabilities: Vec<String>,
+    }
+    match http
+        .get::<Capabilities>("/v1/deliveries/capabilities", None, None)
+        .await
+    {
+        Ok(data) => Ok(data.capabilities.iter().any(|name| name == SETTLEMENT_V1)),
+        Err(RelayError::Api {
+            status: 404 | 501, ..
+        }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Attested adapter evidence saved before the first settlement attempt.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct NativeDeliveryAcceptance {
+    pub message_id: String,
+    pub evidence_id: String,
+    pub adapter: String,
+    pub session_id: String,
+    pub turn_id: Option<String>,
+    pub source_at: Option<String>,
+    pub source_authority: Option<String>,
+    pub observed_at: String,
+}
+
+/// A separate explicit helper action. Original acceptance scope is retained;
+/// the provider's later consuming turn is a distinct field.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct NativeDeliveryConsumption {
+    #[serde(flatten)]
+    pub evidence: NativeDeliveryAcceptance,
+    pub consume_turn_id: String,
+}
+
+pub async fn consume_native_delivery(
+    http: &HttpClient,
+    delivery_id: &str,
+    consumption: &NativeDeliveryConsumption,
+) -> relaycast::Result<Value> {
+    if !crate::relay::delivery::policy::is_plain_id(delivery_id) {
+        return Err(RelayError::InvalidResponse(
+            "invalid delivery identifier".into(),
+        ));
+    }
+    #[derive(serde::Serialize)]
+    struct Consumption<'a> {
+        kind: &'static str,
+        #[serde(flatten)]
+        consumption: &'a NativeDeliveryConsumption,
+    }
+    http.post(
+        &format!("/v1/deliveries/{delivery_id}/consume"),
+        Some(Consumption {
+            kind: "explicit_consume",
+            consumption,
+        }),
+        None,
+    )
+    .await
+}
+
+/// Settle one delivery as the recipient. The caller must replay the original
+/// saved evidence on retry. A failed response never authorizes a legacy ACK.
+pub async fn settle_native_delivery(
+    http: &HttpClient,
+    delivery_id: &str,
+    acceptance: &NativeDeliveryAcceptance,
+) -> relaycast::Result<Value> {
+    if !crate::relay::delivery::policy::is_plain_id(delivery_id) {
+        return Err(RelayError::InvalidResponse(
+            "invalid delivery identifier".into(),
+        ));
+    }
+    #[derive(serde::Serialize)]
+    struct Settlement<'a> {
+        kind: &'static str,
+        #[serde(flatten)]
+        acceptance: &'a NativeDeliveryAcceptance,
+    }
+    http.post(
+        &format!("/v1/deliveries/{delivery_id}/settle"),
+        Some(Settlement {
+            kind: "native_accepted",
+            acceptance,
+        }),
+        None,
+    )
+    .await
 }
 
 /// The workspace a key belongs to: `GET /v1/workspace`, read leniently, as
@@ -391,6 +499,24 @@ pub async fn dm_address(
         .await
 }
 
+/// `POST path` with `body` exactly as given: a direct message (`/v1/dm`) or
+/// channel post (`/v1/channels/{name}/messages`) carrying a delegate's
+/// `owner_approval`, which the SDK's typed sends do not take.
+pub async fn post_message(
+    agent: &HttpClient,
+    path: &str,
+    body: Value,
+    idempotency_key: Option<String>,
+) -> relaycast::Result<Value> {
+    agent
+        .post(
+            path,
+            Some(body),
+            idempotency_key.map(RequestOptions::with_idempotency_key),
+        )
+        .await
+}
+
 /// `POST /v1/dm` by name or exact address, carrying uploaded files.
 pub async fn dm_with_attachments(
     agent: &HttpClient,
@@ -481,6 +607,31 @@ pub async fn dm_messages(
 pub async fn message(agent: &HttpClient, id: &str) -> relaycast::Result<Value> {
     agent
         .get(&format!("/v1/messages/{}", segment(id)), None, None)
+        .await
+}
+
+/// `GET /v1/inbox` with an agent token, raw: what Relaycast counts as
+/// unread for the caller (`unread_dms`, `unread_channels`, `mentions`).
+pub async fn inbox(agent: &HttpClient) -> relaycast::Result<Value> {
+    let data: Value = agent.get("/v1/inbox", None, None).await?;
+    if data.is_object() {
+        Ok(data)
+    } else {
+        Err(RelayError::InvalidResponse("unreadable inbox".into()))
+    }
+}
+
+/// `GET /v1/deliveries/by-message/{id}` with an agent token: the calling
+/// agent's own queued or delivered, unacknowledged delivery of one message,
+/// with its `owner_approval` (or `null`). `404 delivery_not_found` once it is
+/// acknowledged or expired, or for anyone else's.
+pub async fn delivery_by_message(agent: &HttpClient, id: &str) -> relaycast::Result<Value> {
+    agent
+        .get(
+            &format!("/v1/deliveries/by-message/{}", segment(id)),
+            None,
+            None,
+        )
         .await
 }
 
@@ -659,8 +810,23 @@ pub async fn open_node_socket(
     machine_id: &str,
     instance_id: &str,
 ) -> Result<NodeSocket, tokio_tungstenite::tungstenite::Error> {
-    let url = node_socket_url(base_url, &node.token, version);
-    let (mut socket, _) = crate::relay::websocket_tls::connect(url, None).await?;
+    let receive_only = node.token.starts_with("nt_hook_");
+    let url = if receive_only {
+        broker_node_socket_url(base_url, version)
+    } else {
+        node_socket_url(base_url, &node.token, version)
+    };
+    let mut request = url.into_client_request()?;
+    if receive_only {
+        let bearer = format!("Bearer {}", node.token).parse().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Invalid receiver credential",
+            )
+        })?;
+        request.headers_mut().insert("Authorization", bearer);
+    }
+    let (mut socket, _) = crate::relay::websocket_tls::connect(request, None).await?;
     let register = register_frame(node, version, machine_id, instance_id);
     send_frame(&mut socket, &register).await?;
     Ok(socket)

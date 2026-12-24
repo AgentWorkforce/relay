@@ -108,6 +108,7 @@ mod tests {
             executable: home.path().join("opencode"),
             directory: home.path().join("project"),
             project_id: "project".into(),
+            model_options: Default::default(),
             opencode_workspace_id: None,
             credential_reference: format!("probe:opencode:{}", "a".repeat(64)),
         });

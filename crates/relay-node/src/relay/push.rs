@@ -45,6 +45,7 @@ use crate::relay::integrations::retry_after_seconds;
 use crate::relay::machine::machine_name;
 use crate::relay::sdk_gaps::{self, NodeClose, NodeRead, NODE_HEARTBEAT_SECONDS};
 use crate::relay::workspace::Secret;
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -191,6 +192,12 @@ pub fn busy_spread(delay: Duration, jitter: f64) -> Duration {
     delay.mul_f64(3.0 - 2.0 * jitter.clamp(0.5, 1.0))
 }
 
+pub(crate) type HostedMint = Arc<
+    dyn Fn() -> BoxFuture<'static, relaycast::Result<relaycast::types::DirectNodeToken>>
+        + Send
+        + Sync,
+>;
+
 /// Everything a channel needs besides its target.
 #[derive(Clone)]
 pub struct PushContext {
@@ -241,8 +248,27 @@ pub struct PushChannel {
 
 impl PushChannel {
     pub fn spawn(target: PushTarget, context: PushContext) -> PushChannel {
+        Self::spawn_inner(target, context, None)
+    }
+
+    /// Hosted Muse lets Cloud mint the node token while keeping the connector's
+    /// agent credential on the server.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn spawn_with_hosted_mint(
+        target: PushTarget,
+        context: PushContext,
+        mint: HostedMint,
+    ) -> PushChannel {
+        Self::spawn_inner(target, context, Some(mint))
+    }
+
+    fn spawn_inner(
+        target: PushTarget,
+        context: PushContext,
+        mint: Option<HostedMint>,
+    ) -> PushChannel {
         let (stop, stopped) = watch::channel(false);
-        let task = tokio::spawn(run(target.clone(), context, stopped));
+        let task = tokio::spawn(run(target.clone(), context, mint, stopped));
         PushChannel { target, stop, task }
     }
 
@@ -396,7 +422,12 @@ fn record_overload(context: &PushContext, target: &PushTarget, error: &tungsteni
         .record_write_pause(&target.workspace, retry_after);
 }
 
-async fn run(target: PushTarget, context: PushContext, mut stopped: watch::Receiver<bool>) {
+async fn run(
+    target: PushTarget,
+    context: PushContext,
+    mint: Option<HostedMint>,
+    mut stopped: watch::Receiver<bool>,
+) {
     let signal = |signal: PushSignal| {
         let _ = context.signals.send(signal);
     };
@@ -425,7 +456,7 @@ async fn run(target: PushTarget, context: PushContext, mut stopped: watch::Recei
             }
         }
         state(PushState::Connecting);
-        let ended = connect_once(&target, &context, &mut stopped).await;
+        let ended = connect_once(&target, &context, mint.as_ref(), &mut stopped).await;
         if matches!(ended, Ended::Stopped) || *stopped.borrow() {
             break;
         }
@@ -510,13 +541,11 @@ async fn run(target: PushTarget, context: PushContext, mut stopped: watch::Recei
 async fn connect_once(
     target: &PushTarget,
     context: &PushContext,
+    mint: Option<&HostedMint>,
     stopped: &mut watch::Receiver<bool>,
 ) -> Ended {
-    let Ok(agent) = super::client::agent_client(&target.base_url, &target.token) else {
-        return FAILED;
-    };
     let node = tokio::select! {
-        node = context.tokens.get(target, context, &agent) => match node {
+        node = context.tokens.get(target, context, mint) => match node {
             Some(node) => node,
             None => return FAILED,
         },

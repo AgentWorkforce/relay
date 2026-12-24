@@ -391,6 +391,7 @@ async fn a_displaced_identity_deleted_after_the_save_is_owed_no_more() {
 /// The removal recorded for `solo` at `base_url`, as the spawn saves it.
 fn solo_cleanup(core: &Core, base_url: &str) -> crate::relay::store::PendingCleanup {
     let cleanup = crate::relay::store::PendingCleanup {
+        agent_id: None,
         kind: crate::relay::store::CleanupKind::Agent,
         name: "solo".into(),
         base_url: base_url.into(),

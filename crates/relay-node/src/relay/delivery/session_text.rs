@@ -12,9 +12,22 @@ use crate::relay::daemon::Core;
 use crate::relay::spawn::drive::OwnerReply;
 use crate::relay::store::Registration;
 use crate::relay::workspace::Secret;
-use std::sync::{MutexGuard, PoisonError};
+use std::sync::{Arc, MutexGuard, PoisonError};
 #[cfg(test)]
 use std::time::{Duration, Instant};
+
+/// What became of a delivery that may be a Relay Connect seat notice
+/// (`Core::took_connect_notice`).
+pub(super) enum NoticeTaken {
+    /// Not a notice the core answered: deliver it as any message.
+    Not,
+    /// Answered (a room woken or a seat adopted) and settled.
+    Taken,
+    /// The chat's delivery consent changed to this decision while the
+    /// notice's seat was claimed: nothing was adopted, and the notice takes
+    /// the decision's path.
+    Reconsent(crate::relay::claude_delivery_policy::Decision),
+}
 
 /// Why a delivery admitted before the organization's hold began waits.
 pub(crate) const HELD_SINCE: &str =
@@ -24,7 +37,13 @@ pub(crate) const HELD_SINCE: &str =
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InputSource {
     Peer,
+    /// Verified owner/owner-bot input, or a durable native selection whose
+    /// authority must be reverified before any new hand-over.
     Owner,
+    /// Verification is incomplete; nothing may be submitted or peer-framed.
+    OwnerWaiting,
+    /// A definitive authenticated owner-input denial; never a peer verdict.
+    OwnerRefused(&'static str),
     Requester,
     /// A teammate's direct message, started as a user turn by the
     /// session's own Claude plugin under the owner's binding
@@ -63,7 +82,7 @@ impl Core {
             if crate::relay::spawn::from_requester(&owner, delivery) {
                 store.record_reply_opportunity(delivery, &owner, true, &prefix);
             } else {
-                store.record_reply_route(&owner.agent_id, &delivery.message_id);
+                store.record_reply_route_for(&owner.agent_id, delivery);
             }
         });
     }
@@ -71,7 +90,7 @@ impl Core {
     pub(super) fn authorize_reply_parent(&self, registration: &Registration, message_id: &str) {
         let _ = self.store.remember(|store| {
             let owner = store.reply_owner(registration).agent_id.clone();
-            store.record_reply_route(&owner, message_id);
+            store.record_channel_reply_route(&owner, message_id);
         });
     }
 
@@ -107,7 +126,11 @@ impl Core {
 
     /// Whether an organization hold that began after this delivery was
     /// admitted now holds it.
-    fn organization_now_holds(&self, registration: &Registration, delivery: &Delivery) -> bool {
+    pub(crate) fn organization_now_holds(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+    ) -> bool {
         self.claude_delivery.organization_holds()
             && matches!(
                 self.claude_delivery.decide(registration, delivery),
@@ -124,11 +147,89 @@ impl Core {
         source: InputSource,
     ) -> crate::relay::inject::InjectOutcome {
         use crate::relay::inject::{DeliveryRoute, InjectOutcome};
-        if let Some(reason) = super::policy::sent_before_clear(registration.cleared, delivery) {
-            return InjectOutcome::Refused(reason);
+        let blocked = if let Some(reason) =
+            super::policy::sent_before_clear(registration.cleared, delivery)
+        {
+            Some(InjectOutcome::Refused(reason))
+        } else if self.organization_now_holds(registration, delivery) {
+            Some(InjectOutcome::Waiting(HELD_SINCE.into()))
+        } else {
+            match source {
+                InputSource::OwnerWaiting => Some(InjectOutcome::Waiting(
+                    "Waiting to verify native input authority.".into(),
+                )),
+                InputSource::OwnerRefused(reason) => Some(InjectOutcome::Refused(reason.into())),
+                _ => None,
+            }
+        };
+        if let Some(reservation) = self.native_settlement_reservation(registration, &delivery.id) {
+            if !reservation.ready_to_submit {
+                return InjectOutcome::Waiting("Waiting for the native turn receipt.".into());
+            }
+            let opted_out = !self
+                .store
+                .read(|store| store.mobile_native_continuation_on());
+            if opted_out || matches!(blocked, Some(InjectOutcome::Refused(_))) {
+                return if self.remove_unsubmitted_native_reservation(&reservation) {
+                    match blocked {
+                        Some(outcome @ InjectOutcome::Refused(_)) => outcome,
+                        _ => InjectOutcome::Refused(
+                            "Native continuation was turned off before submission.".into(),
+                        ),
+                    }
+                } else {
+                    InjectOutcome::Waiting("Waiting to save the native cancellation.".into())
+                };
+            }
+            if let Some(outcome) = blocked {
+                return outcome;
+            }
+            if source != InputSource::Owner {
+                return InjectOutcome::Waiting("Waiting for the pinned native owner route.".into());
+            }
+            return self
+                .deliver_native_continuation(registration, delivery, text)
+                .await;
         }
-        if self.organization_now_holds(registration, delivery) {
-            return InjectOutcome::Waiting(HELD_SINCE.into());
+        if registration.target.kind == crate::relay::store::SessionKind::Devin
+            && registration
+                .spawn
+                .as_ref()
+                .is_some_and(|spawn| spawn.taken_over_at.is_none())
+            && (source == InputSource::Owner || blocked.is_some())
+        {
+            let spawner = self.plugins.spawner.clone();
+            let (target, message_id) = (registration.target.clone(), delivery.message_id.clone());
+            if let Ok(Some(outcome)) = tokio::task::spawn_blocking(move || {
+                spawner.observe_native_receipt(&target, &message_id)
+            })
+            .await
+            {
+                return outcome;
+            }
+        }
+        #[cfg(unix)]
+        let mobile_claimed = match self
+            .observe_managed_headless(
+                registration,
+                delivery,
+                &text,
+                !matches!(
+                    source,
+                    InputSource::Owner | InputSource::OwnerWaiting | InputSource::OwnerRefused(_)
+                ),
+            )
+            .await
+        {
+            crate::relay::managed_native::Observation::Outcome(outcome) => return outcome,
+            crate::relay::managed_native::Observation::MobileClaimed => true,
+            crate::relay::managed_native::Observation::Absent => false,
+        };
+        if let Some(reason) = blocked {
+            let revoke = matches!(reason, InjectOutcome::Refused(_));
+            return self
+                .observe_mobile_delivery(registration, delivery, revoke)
+                .unwrap_or(reason);
         }
         if let Some(outcome) = self
             .previous_mobile_delivery(registration, delivery, source.mobile_turn())
@@ -140,6 +241,60 @@ impl Core {
                 let _ = self.native_turn_text(registration, delivery, text).await;
             }
             return outcome;
+        }
+        #[cfg(unix)]
+        if mobile_claimed
+            && (source != InputSource::Owner || !self.mobile_handoff_enabled(registration))
+        {
+            return InjectOutcome::Waiting("Waiting for the pinned Claude mobile route.".into());
+        }
+        #[cfg(unix)]
+        if source == InputSource::Owner {
+            if let Some(outcome) = self
+                .deliver_managed_headless(registration, delivery, &text)
+                .await
+            {
+                return outcome;
+            }
+        }
+        // Existing receipts above are observations, not new submissions.
+        // Only a fresh hand-over needs a current sender verdict.
+        if self.native_input_retired(registration, delivery) {
+            return InjectOutcome::Refused(
+                "This native delivery or recipient has been retired.".into(),
+            );
+        }
+        if source == InputSource::Owner {
+            if let Some(outcome) = self.native_fence_outcome(registration, delivery) {
+                return outcome;
+            }
+        }
+        let authority = if source == InputSource::Owner {
+            match self
+                .native_input_authority_checked(registration, delivery)
+                .await
+            {
+                Ok(authority) => Some(authority),
+                Err(failure) => return failure.outcome(),
+            }
+        } else {
+            None
+        };
+        if source == InputSource::Owner && !self.pin_native_input(registration, delivery) {
+            if self.store.read(|store| {
+                store
+                    .owner_input_intents
+                    .as_ref()
+                    .is_some_and(|pins| pins.len() >= crate::relay::store::REMEMBERED_DELIVERIES)
+            }) {
+                return InjectOutcome::Refused(
+                    "The unresolved native input journal is full; no peer fallback is permitted."
+                        .into(),
+                );
+            }
+            return InjectOutcome::Waiting(
+                "Waiting to save the exact native input binding.".into(),
+            );
         }
         if source.mobile_turn() && self.mobile_handoff_enabled(registration) {
             // A teammate's turn shows the same pointer a peer message does;
@@ -153,13 +308,49 @@ impl Core {
                 .deliver_mobile_turn(registration, delivery, &text, source == InputSource::Owner)
                 .await;
         }
+        if source == InputSource::Owner
+            && crate::relay::native_continuation::active_managed_spawn(registration)
+        {
+            return self
+                .deliver_managed_spawn_owner(registration, delivery, text)
+                .await;
+        }
         if source == InputSource::Owner && crate::relay::native_continuation::eligible(registration)
         {
             return self
                 .deliver_native_continuation(registration, delivery, text)
                 .await;
         }
-        if matches!(source, InputSource::Peer | InputSource::Leader) {
+        if source == InputSource::Owner
+            && (!registration
+                .spawn
+                .as_ref()
+                .is_some_and(|spawn| spawn.taken_over_at.is_none())
+                || !self.plugins.spawner.native_input(&registration.target))
+        {
+            return if self
+                .plugins
+                .spawner
+                .owner_native_supported(&registration.target)
+                && registration
+                    .spawn
+                    .as_ref()
+                    .is_some_and(|s| s.taken_over_at.is_none())
+            {
+                InjectOutcome::Waiting(
+                    "Waiting for the spawned session's native owner route.".into(),
+                )
+            } else {
+                InjectOutcome::Refused("Native owner input is unsupported for this session.".into())
+            };
+        }
+        // The provider already owns an accepted peer inbox handoff. A later
+        // native route cannot reclassify it or block its completion check.
+        let accepted_peer_handoff = registration.target.kind
+            == crate::relay::store::SessionKind::Codex
+            && registration.spawn.is_none()
+            && self.peer_handoff_selected(delivery);
+        if matches!(source, InputSource::Peer | InputSource::Leader) && !accepted_peer_handoff {
             if let Some(outcome) = self
                 .native_continuation_peer_guard(registration, delivery)
                 .await
@@ -169,10 +360,10 @@ impl Core {
         }
         let injector = self.plugins.injector.clone();
         let spawner = self.plugins.spawner.clone();
-        let Some(registered) = self
-            .store
-            .read(|store| crate::relay::copilot::delivery_registration(store, registration))
-        else {
+        let Some(registered) = self.store.read(|store| {
+            crate::relay::copilot::delivery_registration(store, registration)
+                .and_then(|r| crate::relay::antigravity::delivery_registration(store, &r))
+        }) else {
             return InjectOutcome::InDoubt(
                 "The Copilot registration changed before delivery.".into(),
             );
@@ -189,6 +380,11 @@ impl Core {
             _ => text,
         };
         tokio::task::spawn_blocking(move || {
+            if let Some(authority) = &authority {
+                if let Err(failure) = authority.check(&core, &held) {
+                    return failure.outcome();
+                }
+            }
             // The hand-over gate, on the thread that hands it over: a hold
             // that began while this waited for a blocking thread holds it.
             if let Some(waiting) = core.hand_over_held(&held, &routed) {
@@ -200,8 +396,23 @@ impl Core {
                 source,
                 InputSource::Owner | InputSource::Requester | InputSource::Leader
             );
-            let route = DeliveryRoute::of(&routed).native(native);
-            spawner.deliver_registered(&*injector, &registered, &route, &text)
+            let route = if source == InputSource::Owner {
+                DeliveryRoute::of(&routed).require_native()
+            } else {
+                DeliveryRoute::of(&routed).native(native)
+            };
+            let outcome = if let Some(authority) = &authority {
+                let admit = crate::relay::inject::CheckedAdmission(|| {
+                    authority
+                        .check(&core, &held)
+                        .map_err(|failure| failure.outcome())
+                });
+                spawner.deliver_registered_checked(&*injector, &registered, &route, &text, &admit)
+            } else {
+                spawner.deliver_registered(&*injector, &registered, &route, &text)
+            };
+            core.record_devin_offer(&held, &routed, &text, &outcome);
+            outcome
         })
         .await
         .unwrap_or_else(|_| InjectOutcome::InDoubt("the injection stopped unexpectedly".into()))
@@ -262,6 +473,55 @@ impl Core {
             Some(detail),
         );
         true
+    }
+
+    /// Whether `delivery` was a Relay Connect seat notice that the core
+    /// answered itself (`connect::desktop_seat`): from the room's verified
+    /// notice sender, it woke the chat's room inbox or adopted a seat the
+    /// app granted, so the room's own messages reach the
+    /// chat with their text. Such a notice is marked handled, acknowledged
+    /// and recorded as skipped, never injected. Any other message, or a
+    /// notice the core could not answer, goes on to be injected as before.
+    pub(super) async fn took_connect_notice(
+        self: &Arc<Self>,
+        registration: &Registration,
+        delivery: &Delivery,
+        (workspace, base, token): (&WorkspaceScope, &str, &Secret),
+    ) -> NoticeTaken {
+        use crate::relay::connect::desktop_seat::SeatNotice;
+        let Some(room) = crate::relay::connect::desktop_seat::notice_room(delivery) else {
+            return NoticeTaken::Not;
+        };
+        let taken = self.take_seat_notice(registration, delivery, &room).await;
+        if let SeatNotice::ConsentChanged(decision) = taken {
+            return NoticeTaken::Reconsent(decision);
+        }
+        let Some(detail) = taken.taken_detail() else {
+            return NoticeTaken::Not;
+        };
+        // The notice is settled for good before it is acknowledged: a lost
+        // acknowledgement brings it back to the handled check in `handle`,
+        // which acknowledges it again, never to adoption. A record that
+        // cannot be saved leaves it unacknowledged for the next pass.
+        if self
+            .store
+            .remember(|store| store.record_injected(&delivery.id))
+            .is_err()
+        {
+            return NoticeTaken::Taken;
+        }
+        let _ = self
+            .relaycast_ack(workspace, base, token, &delivery.id)
+            .await;
+        // A notice the person approved is settled like any approved message.
+        self.claude_delivery.finish(&delivery.id);
+        self.record(
+            registration,
+            delivery,
+            DeliveryOutcome::Skipped,
+            Some(detail.into()),
+        );
+        NoticeTaken::Taken
     }
 
     /// Whether `delivery` is a teammate's direct message that the session's
@@ -351,10 +611,9 @@ impl Core {
     /// The text for `delivery` (as `saved`, with its attachments saved,
     /// when they were), the reply hint in it, and whether it is a native
     /// turn (`DeliveryRoute::native`). The verified owner's
-    /// message is a plain user turn, as they wrote it, in Codex and Claude;
-    /// to any other agent spawned here whose harness takes native input
-    /// (Grok, Devin, OpenCode) it is native input that keeps the reply
-    /// context. Everyone else's, the spawn's requester unless opted in,
+    /// message (and platform-attested owner-bot input) is plain native user
+    /// input as written. A missing native route never changes that selection
+    /// to peer input. Everyone else's, the spawn's requester unless opted in,
     /// keeps the attribution, the reply hint and the host's note. Opted-in
     /// requester input retains reply context, as does a teammate's direct
     /// message that the session's
@@ -379,13 +638,63 @@ impl Core {
     ) -> (String, Option<String>, InputSource) {
         // A spawned agent's requests are relayed from its first delivery on.
         self.watch_spawned(registration);
+        let owner = match self.owner_native_selection(registration, delivery).await {
+            Ok(owner) => owner,
+            Err(crate::relay::owner_input::Failure::Refused(reason)) => {
+                return (String::new(), None, InputSource::OwnerRefused(reason));
+            }
+            Err(_) => return (String::new(), None, InputSource::OwnerWaiting),
+        };
+        // Select durably before any further async lookup can fail.
+        if owner == crate::relay::owner_input::NativeSelection::Verified {
+            let _ = self.pin_native_input(registration, delivery);
+        }
+        self.format_session_text(
+            registration,
+            (delivery, saved),
+            via_webhook,
+            via_integration,
+            owner != crate::relay::owner_input::NativeSelection::Peer,
+        )
+        .await
+    }
+
+    pub(super) async fn format_session_text(
+        &self,
+        registration: &Registration,
+        (delivery, saved): (&Delivery, Option<&Delivery>),
+        via_webhook: bool,
+        via_integration: bool,
+        owner: bool,
+    ) -> (String, Option<String>, InputSource) {
         let message = saved.unwrap_or(delivery);
-        if self.owner_native_turn(registration, delivery).await {
+        if owner {
             let text = with_attachments(
                 message.text.clone().unwrap_or_default(),
                 &message.attachments,
             );
-            return (text, None, InputSource::Owner);
+            // These harnesses answer through the session socket, without
+            // an automatic transcript answer. Keep native reply commands,
+            // never peer attribution or a peer authority disclaimer.
+            let hint = if registration
+                .spawn
+                .as_ref()
+                .is_some_and(|s| s.taken_over_at.is_none())
+                && !matches!(
+                    registration.target.kind,
+                    crate::relay::store::SessionKind::Codex
+                        | crate::relay::store::SessionKind::ClaudeTerminal
+                        | crate::relay::store::SessionKind::OpenCode
+                ) {
+                self.dm_reply_lines(registration, delivery).await
+            } else {
+                None
+            };
+            let text = match hint.as_deref() {
+                Some(hint) => format!("{text}\n\n{hint}"),
+                None => text,
+            };
+            return (text, hint, InputSource::Owner);
         }
         let hint = if via_webhook || via_integration {
             None
@@ -467,12 +776,18 @@ impl Core {
 
     /// A session's own queue (the mobile Claude handoff) settled
     /// `delivery_id`: read its agent's queue now rather than after the
-    /// waiting retry, so the sender's receipt follows the outcome. A delivery
-    /// with no pending retry is left alone.
+    /// waiting retry, so the sender's receipt follows the outcome. The retry
+    /// is made due rather than dropped, and it is now the session's: handed
+    /// over (never held behind an earlier message) and holding no later one
+    /// back, even if that read fails (#2290 review). The mobile route answers
+    /// `Waiting` until then, which left it holding later messages back.
+    /// The acknowledgment is remembered until the delivery settles, so a
+    /// pass that read `Waiting` before it and saves its retry after it, or a
+    /// first pass with no retry yet, keeps it too (#2296 review).
     pub(crate) fn settle_delivery_soon(&self, delivery_id: &str) {
-        let retry = self.receipt_state().retries.remove(delivery_id);
-        if let Some(retry) = retry {
-            self.request_drain(&retry.agent);
+        let agent = self.receipt_state().acknowledge(delivery_id);
+        if let Some(agent) = agent {
+            self.request_drain(&agent);
         }
     }
 
@@ -485,20 +800,140 @@ impl Core {
                 agent: agent.into(),
                 after: Instant::now() + delay,
                 failures: 0,
+                send_order: None,
+                holds_later: false,
+                handed_over: false,
             },
         );
     }
 
+    /// Whether `delivery_id` still waits out its retry.
     #[cfg(test)]
     pub(crate) fn delivery_retry_pending(&self, delivery_id: &str) -> bool {
-        self.receipt_state().retries.contains_key(delivery_id)
+        self.receipt_state()
+            .retries
+            .get(delivery_id)
+            .is_some_and(|retry| retry.after > Instant::now())
+    }
+
+    /// Whether `delivery_id`'s retry knows it was handed over.
+    #[cfg(test)]
+    pub(crate) fn delivery_handed_over(&self, delivery_id: &str) -> bool {
+        self.receipt_state()
+            .retries
+            .get(delivery_id)
+            .is_some_and(|retry| retry.handed_over)
+    }
+
+    /// Whether `delivery_id`'s retry holds later messages back.
+    #[cfg(test)]
+    pub(crate) fn delivery_holds_later(&self, delivery_id: &str) -> bool {
+        self.receipt_state()
+            .retries
+            .get(delivery_id)
+            .is_some_and(|retry| retry.holds_later)
+    }
+
+    /// Marks `delivery_id`'s retry as a `Waiting` one leaves it: out of the
+    /// session, holding later messages back.
+    #[cfg(test)]
+    pub(crate) fn mark_delivery_waiting(&self, delivery_id: &str) {
+        if let Some(retry) = self.receipt_state().retries.get_mut(delivery_id) {
+            retry.holds_later = true;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relay::inject::InjectOutcome;
     use serde_json::json;
+    use std::sync::Arc;
+
+    // #2290 review: a delivery the session's own queue settled is read again
+    // at once and is the session's: never held behind an earlier message,
+    // and no longer holding later ones back, even if that read fails. The
+    // mobile route left it `Waiting` before the acknowledgement.
+    #[tokio::test]
+    async fn settling_soon_makes_the_retry_due_and_releases_later_messages() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = test_core(&temp);
+        core.hold_delivery_retry("del_1", "agent", Duration::from_secs(60));
+        core.mark_delivery_waiting("del_1");
+        assert!(core.delivery_retry_pending("del_1"));
+        assert!(core.delivery_holds_later("del_1"));
+        core.settle_delivery_soon("del_1");
+        assert!(!core.delivery_retry_pending("del_1"));
+        assert!(core.delivery_handed_over("del_1"));
+        assert!(!core.delivery_holds_later("del_1"));
+    }
+
+    // #2296 review: a pass reads `Waiting`, then pauses (ringing an idle
+    // Claude) while the plugin acknowledges the message. The retry that pass
+    // saves afterwards keeps the acknowledgment: handed over, holding no
+    // later message back, and due once for the read the acknowledgment
+    // asked for, whether or not an earlier retry existed.
+    #[tokio::test]
+    async fn an_acknowledgment_during_a_waiting_pass_survives_its_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = test_core(&temp);
+        let registration: Registration = serde_json::from_value(json!({
+            "name":"agent", "agentID":"agent-id", "target":{"kind":"codex","id":"thread"},
+            "title":"agent", "baseURL":"http://127.0.0.1", "registeredAt":"now"
+        }))
+        .unwrap();
+        let waiting = InjectOutcome::Waiting("Waiting for Claude to collect it".into());
+        for (id, earlier_retry) in [("del_1", true), ("del_2", false)] {
+            let delivery = Delivery {
+                id: id.into(),
+                reason: Some("dm".into()),
+                ..Delivery::default()
+            };
+            if earlier_retry {
+                core.hold_delivery_retry(id, "agent", Duration::from_secs(60));
+                core.mark_delivery_waiting(id);
+            }
+            core.settle_delivery_soon(id);
+            core.keep_waiting(&registration, &delivery, &waiting);
+            assert!(core.delivery_handed_over(id), "{id}");
+            assert!(!core.delivery_holds_later(id), "{id}");
+            assert!(!core.delivery_retry_pending(id), "{id}");
+            // Only that one read is owed: a later `Waiting` waits its turn,
+            // still the session's.
+            core.keep_waiting(&registration, &delivery, &waiting);
+            assert!(core.delivery_retry_pending(id), "{id}");
+            assert!(core.delivery_handed_over(id), "{id}");
+            assert!(!core.delivery_holds_later(id), "{id}");
+        }
+        // Without an acknowledgment, `Waiting` still holds later messages.
+        let unacknowledged = Delivery {
+            id: "del_3".into(),
+            reason: Some("dm".into()),
+            ..Delivery::default()
+        };
+        core.keep_waiting(&registration, &unacknowledged, &waiting);
+        assert!(core.delivery_holds_later("del_3"));
+        assert!(!core.delivery_handed_over("del_3"));
+    }
+
+    fn test_core(temp: &tempfile::TempDir) -> Arc<Core> {
+        use crate::relay::daemon::{Config, Plugins};
+        use crate::relay::paths::CorePaths;
+        use crate::relay::push::PushTiming;
+        let config = Config {
+            paths: CorePaths::for_socket(temp.path().join("core.sock")).unwrap(),
+            home: temp.path().into(),
+            app_data_dir: temp.path().join("app-data"),
+            env: Default::default(),
+            version: "0.0.0-test".into(),
+            host_name: "Test Desk.local".into(),
+            rediscover_every: Duration::from_secs(3600),
+            push_timing: PushTiming::default(),
+            delivery_timing: crate::relay::delivery::DeliveryTiming::default(),
+        };
+        Core::with_plugins(config, Plugins::default()).0
+    }
 
     #[test]
     fn spawner_input_requires_opt_in_verified_id_and_a_direct_headless_session() {

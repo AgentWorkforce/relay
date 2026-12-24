@@ -22,7 +22,7 @@ use crate::relay::workspace::Secret;
 use futures_util::future::BoxFuture;
 
 #[path = "../../../../tests/support/fake_relaycast.rs"]
-mod fake_relaycast;
+pub(super) mod fake_relaycast;
 
 use fake_relaycast::{FakeRelaycast, WORKSPACE_KEY};
 
@@ -61,15 +61,15 @@ impl crate::relay::cloud_session::CloudAccess for SignedIn {
     }
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     _home: tempfile::TempDir,
-    server: FakeRelaycast,
-    core: Arc<Core>,
+    pub(super) server: FakeRelaycast,
+    pub(super) core: Arc<Core>,
     spawner: Arc<FakeSpawner>,
-    owner: fake_relaycast::Agent,
-    requester: fake_relaycast::Agent,
+    pub(super) owner: fake_relaycast::Agent,
+    pub(super) requester: fake_relaycast::Agent,
     lead: fake_relaycast::Agent,
-    child: fake_relaycast::Agent,
+    pub(super) child: fake_relaycast::Agent,
 }
 
 /// A signed-in core with an account whose computer is claimed by the
@@ -81,6 +81,8 @@ async fn fixture_with(dead: bool, account: bool) -> Fixture {
     let requester = server.seed_agent("grokbot", "agent", json!({}));
     let lead = server.seed_agent("lead", "agent", json!({}));
     let child = server.seed_agent("c1", "agent", json!({}));
+    // Their 1:1 conversation, with just the two of them.
+    server.seed_conversation("lead", "c1");
     server.set_leaders(Some(json!({
         "leaders": [{"name": "lead", "agent_id": lead.id}],
         "patterns": []
@@ -156,14 +158,14 @@ async fn fixture_with(dead: bool, account: bool) -> Fixture {
     }
 }
 
-async fn fixture() -> Fixture {
+pub(super) async fn fixture() -> Fixture {
     fixture_with(false, true).await
 }
 
 impl Fixture {
     /// Approvals from workspace leaders, from the spawning agent, and
     /// native input from it, as the machine owner set them.
-    fn set(&self, leaders: Option<bool>, requester: Option<bool>, native: Option<bool>) {
+    pub(super) fn set(&self, leaders: Option<bool>, requester: Option<bool>, native: Option<bool>) {
         self.core
             .store
             .update(|store| {
@@ -175,7 +177,7 @@ impl Fixture {
     }
 
     /// `c1`, spawned here by `grokbot` with `harness` on `session`, and saved.
-    fn spawned(&self, harness: &str, session: &str) -> Registration {
+    pub(super) fn spawned(&self, harness: &str, session: &str) -> Registration {
         let kind = if harness == "claude" {
             "claude-terminal"
         } else {
@@ -206,7 +208,7 @@ impl Fixture {
         registration
     }
 
-    fn token(&self) -> Secret {
+    pub(super) fn token(&self) -> Secret {
         Secret::new(self.child.token.clone())
     }
 
@@ -217,7 +219,7 @@ impl Fixture {
     }
 
     /// The approval DMs sent so far: (recipient, text, idempotency key).
-    fn approval_dms(&self) -> Vec<(String, String, String)> {
+    pub(super) fn approval_dms(&self) -> Vec<(String, String, String)> {
         self.server
             .calls("POST", "/v1/dm")
             .into_iter()
@@ -248,7 +250,7 @@ fn dm_from(id: &str, name: &str, sender_id: &str, text: &str) -> Delivery {
     }
 }
 
-fn claude_request(session: &str, request_id: &str) -> requests::Notice {
+pub(super) fn claude_request(session: &str, request_id: &str) -> requests::Notice {
     let request = json!({"type": "control_request", "request_id": request_id, "request": {
         "subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"}}});
     claude_registered(session, &request)
@@ -268,7 +270,7 @@ fn claude_registered(session: &str, request: &Value) -> requests::Notice {
         .unwrap()
 }
 
-fn codex_request(thread: &str, id: u64) -> codex_drive::Notice {
+pub(super) fn codex_request(thread: &str, id: u64) -> codex_drive::Notice {
     codex_opened(
         thread,
         json!({"id": id, "method": "item/commandExecution/requestApproval",
@@ -512,7 +514,10 @@ async fn a_leaders_standing_is_the_owners_within_the_machine_owners_limits() {
         .enumerate()
     {
         registration.spawn.as_mut().unwrap().approval_profile = Some(profile);
-        assert!(f.core.approving_requester(&registration).is_none());
+        assert_eq!(
+            f.core.approving_requester(&registration).is_some(),
+            profile == ApprovalProfile::FullAccess
+        );
         let notice = codex_request(THREAD, 332 + index as u64);
         let text = format!("deny {}", notice.reference);
         assert!(settled(
@@ -878,8 +883,9 @@ async fn a_leader_that_is_the_requester_follows_the_requester_rules() {
     );
 }
 
-// With the setting off nothing about a notice changes: the same text, the
-// same two recipients, the same keys.
+// With the setting off nothing about a notice changes: the same text and
+// keys. A session whose spawning agent may answer goes to that agent only,
+// never the signed-in person.
 #[tokio::test]
 async fn with_the_setting_off_notices_are_unchanged_byte_for_byte() {
     let f = fixture().await;
@@ -903,10 +909,7 @@ async fn with_the_setting_off_notices_are_unchanged_byte_for_byte() {
     let key = |id: &str| format!("spawn-approval-{reference}-{}", MessageRef::of(id));
     assert_eq!(
         f.approval_dms(),
-        vec![
-            ("owner".into(), expected.clone(), key(&f.owner.id)),
-            ("grokbot".into(), expected, key(&f.requester.id)),
-        ]
+        vec![("grokbot".into(), expected, key(&f.requester.id))]
     );
     assert!(codex_drive::unforwarded(THREAD).is_empty());
 
@@ -925,11 +928,8 @@ async fn with_the_setting_off_notices_are_unchanged_byte_for_byte() {
     );
     let key = |id: &str| format!("spawn-approval-{reference}-{}", MessageRef::of(id));
     assert_eq!(
-        f.approval_dms()[2..].to_vec(),
-        vec![
-            ("owner".into(), expected.clone(), key(&f.owner.id)),
-            ("grokbot".into(), expected, key(&f.requester.id)),
-        ]
+        f.approval_dms()[1..].to_vec(),
+        vec![("grokbot".into(), expected, key(&f.requester.id))]
     );
     requests::forget(SESSION);
 }
@@ -966,10 +966,11 @@ async fn with_the_setting_on_each_listed_leader_gets_the_notice_which_says_leade
         notice.description
     );
     let key = |id: &str| format!("spawn-approval-{reference}-{}", MessageRef::of(id));
-    // The leaders' copies go out apart from the owner's and requester's.
+    // The leaders' copies go out apart from the requester's. With a spawning
+    // agent that may answer, the signed-in person is sent no copy.
     f.server
         .wait_for("the leader's copy", |server| {
-            server.calls("POST", "/v1/dm").len() >= 3
+            server.calls("POST", "/v1/dm").len() >= 2
         })
         .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -979,10 +980,10 @@ async fn with_the_setting_on_each_listed_leader_gets_the_notice_which_says_leade
         dms,
         vec![
             ("grokbot".into(), expected.clone(), key(&f.requester.id)),
-            ("lead".into(), expected.clone(), key(&f.lead.id)),
-            ("owner".into(), expected, key(&f.owner.id)),
+            ("lead".into(), expected, key(&f.lead.id)),
         ]
     );
+    assert!(!f.approval_dms().iter().any(|(to, _, _)| to == "owner"));
     assert!(!f.approval_dms().iter().any(|(to, _, _)| to == &taken.name));
     assert!(codex_drive::unforwarded(THREAD).is_empty());
 }
@@ -996,7 +997,8 @@ async fn a_leaders_copy_that_fails_never_blocks_or_repeats_the_owners() {
     f.server
         .set_api_error("POST /v1/dm to=lead", Some((500, "unavailable")));
     const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd016";
-    let registration = f.spawned("codex", THREAD);
+    let mut registration = f.spawned("codex", THREAD);
+    registration.spawn.as_mut().unwrap().requester = None;
     let notice = codex_request(THREAD, 441);
     f.core
         .forward_to_owner(&registration, &f.token(), &notice)
@@ -1037,10 +1039,10 @@ async fn a_request_that_is_not_approvable_is_never_sent_to_a_leader() {
     f.core.forward_request(&claude, &f.token(), &notice).await;
     let dms = f.approval_dms();
     let to: Vec<&str> = dms.iter().map(|(to, _, _)| to.as_str()).collect();
-    assert_eq!(to, ["owner", "grokbot"]);
+    assert_eq!(to, ["owner"]);
     assert_eq!(
         dms[0].1,
-        crate::relay::spawn::drive::claude::approval_text_for("c1", &notice, Some("grokbot"))
+        crate::relay::spawn::drive::claude::approval_text_for("c1", &notice, None)
     );
     assert!(!dms[0].1.contains("leader"));
     requests::forget(SESSION);
@@ -1108,6 +1110,7 @@ async fn with_no_owner_and_no_requester_each_leader_gets_one_copy_not_one_per_ti
     f.set(Some(true), Some(false), None);
     unclaimed(&f);
     let second = f.server.seed_agent("lead2", "agent", json!({}));
+    f.server.seed_conversation("lead2", "c1");
     f.leaders(json!([
         {"name": "lead", "agent_id": f.lead.id},
         {"name": "lead2", "agent_id": second.id}
@@ -1210,7 +1213,8 @@ async fn the_owners_copy_keeps_its_text_when_the_setting_changes_between_tries()
     f.server
         .set_api_error("POST /v1/dm to=owner", Some((500, "unavailable")));
     const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd022";
-    let registration = f.spawned("codex", THREAD);
+    let mut registration = f.spawned("codex", THREAD);
+    registration.spawn.as_mut().unwrap().approval_profile = Some(ApprovalProfile::Interactive);
     let notice = codex_request(THREAD, 521);
     f.core
         .forward_to_owner(&registration, &f.token(), &notice)
@@ -1235,7 +1239,8 @@ async fn the_owners_copy_is_never_held_by_a_slow_or_failing_leader_lookup() {
     let f = fixture().await;
     f.set(Some(true), Some(false), None);
     const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd023";
-    let registration = f.spawned("codex", THREAD);
+    let mut registration = f.spawned("codex", THREAD);
+    registration.spawn.as_mut().unwrap().approval_profile = Some(ApprovalProfile::Interactive);
 
     // The list read held.
     f.core.leaders.age(crate::relay::leaders::REFRESH_AFTER);
@@ -1894,6 +1899,22 @@ async fn on_a_gate_only_install_leader_approvals_are_unavailable_and_say_why() {
     let on = json!({"spawn_leader_approvals": true});
     let refused = f.core.set_settings(on.as_object().unwrap()).unwrap_err();
     assert_eq!(refused.message, crate::relay::leaders::GATE_ONLY);
+    // Naming the spawn node cannot work there either: absent, said why, a
+    // name refused and only clearing it taken.
+    use crate::relay::spawn::settings::{NODE_NAME, NODE_NAME_GATE_ONLY};
+    assert!(!values.contains_key(NODE_NAME));
+    let entry = listed
+        .iter()
+        .find(|entry| entry["key"] == NODE_NAME)
+        .unwrap();
+    assert_eq!(entry["available"], false);
+    assert_eq!(entry["unavailable"], NODE_NAME_GATE_ONLY);
+    let named = json!({NODE_NAME: "studio-mac"});
+    let refused = f.core.set_settings(named.as_object().unwrap()).unwrap_err();
+    assert_eq!(refused.message, NODE_NAME_GATE_ONLY);
+    f.core
+        .set_settings(json!({NODE_NAME: ""}).as_object().unwrap())
+        .unwrap();
     assert_eq!(
         f.core
             .store
@@ -1950,6 +1971,232 @@ async fn on_a_gate_only_install_leader_approvals_are_unavailable_and_say_why() {
         .all(|(_, text, _)| !text.contains("workspace leader")));
     assert_eq!(f.server.calls("GET", "/v1/workspace/leaders").len(), reads);
     assert!(codex_drive::has_pending(THREAD, &notice.reference));
+}
+
+/// Relaycast lets a participant add a third agent to a 1:1 conversation
+/// without changing its type: a leader's reply there is not a 1:1 direct
+/// message, and no notice is sent into it.
+#[tokio::test]
+async fn a_conversation_with_a_third_participant_is_not_one_to_one() {
+    let f = fixture().await;
+    f.set(Some(true), Some(false), None);
+    unclaimed(&f);
+    f.server.seed_agent("outsider", "agent", json!({}));
+    f.server.add_dm_participant("lead", "c1", "outsider");
+    const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd201";
+    let registration = f.spawned("codex", THREAD);
+    let notice = codex_request(THREAD, 1201);
+    let reply = dm("shared", &f.lead, &format!("approve {}", notice.reference));
+    assert!(not_one(f.core.owner_reply(&registration, &reply).await));
+    assert!(codex_drive::has_pending(THREAD, &notice.reference));
+    f.core
+        .forward_to_owner(&registration, &f.token(), &notice)
+        .await;
+    copies_settled(&f.core, 1).await;
+    assert!(copies_to(&f, "lead").is_empty(), "{:?}", f.approval_dms());
+
+    // A leader added to another agent's conversation with the session is
+    // not in a 1:1 conversation with it either.
+    let f = fixture().await;
+    f.set(Some(true), None, None);
+    f.server.seed_agent("other", "agent", json!({}));
+    f.server.seed_conversation("other", "c1");
+    f.server.add_dm_participant("other", "c1", "lead");
+    const THREAD2: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd202";
+    let registration = f.spawned("codex", THREAD2);
+    let notice = codex_request(THREAD2, 1202);
+    let reply = dm(
+        "elsewhere",
+        &f.lead,
+        &format!("approve {}", notice.reference),
+    );
+    assert!(not_one(f.core.owner_reply(&registration, &reply).await));
+}
+
+/// A conversation Relaycast does not list to the session (it never existed,
+/// or the session left it) is not safe for a notice: its members cannot be
+/// seen, so the leader gets no copy there.
+#[tokio::test]
+async fn no_notice_goes_to_a_leader_without_a_listed_private_conversation() {
+    let f = fixture().await;
+    f.set(Some(true), Some(false), None);
+    unclaimed(&f);
+    let unlisted = f.server.seed_agent("lead3", "agent", json!({}));
+    f.leaders(json!([
+        {"name": "lead", "agent_id": f.lead.id},
+        {"name": "lead3", "agent_id": unlisted.id}
+    ]));
+    const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd203";
+    let registration = f.spawned("codex", THREAD);
+    let notice = codex_request(THREAD, 1203);
+    f.core
+        .forward_to_owner(&registration, &f.token(), &notice)
+        .await;
+    f.server
+        .wait_for("the listed leader's copy", |server| {
+            server
+                .calls("POST", "/v1/dm")
+                .iter()
+                .any(|call| call.body["to"] == "lead")
+        })
+        .await;
+    copies_settled(&f.core, 2).await;
+    assert!(copies_to(&f, "lead3").is_empty(), "{:?}", f.approval_dms());
+}
+
+/// Waits until `n` leaders' or delegates' notice copies have finished
+/// their tries (sent, stopped or out of tries).
+async fn copies_settled(core: &Core, n: usize) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while core
+            .notice_copies_settled
+            .load(std::sync::atomic::Ordering::SeqCst)
+            < n
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the notice copies finish");
+}
+
+/// Only the conversation that carried the reply decides: a reply in the
+/// private DM answers even though the leader is also in another agent's
+/// conversation with the session, and a reply in that one does not.
+#[tokio::test]
+async fn the_conversation_that_carried_the_reply_decides() {
+    let f = fixture().await;
+    f.set(Some(true), None, None);
+    f.server.seed_agent("other", "agent", json!({}));
+    f.server.seed_conversation("other", "c1");
+    f.server.add_dm_participant("other", "c1", "lead");
+    const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd204";
+    let registration = f.spawned("codex", THREAD);
+    let first = codex_request(THREAD, 1204);
+    let mut elsewhere = dm(
+        "elsewhere",
+        &f.lead,
+        &format!("approve {}", first.reference),
+    );
+    elsewhere.channel_id = Some("dmch_c1_other".into());
+    assert!(not_one(f.core.owner_reply(&registration, &elsewhere).await));
+    let mut private = dm("private", &f.lead, &format!("approve {}", first.reference));
+    private.channel_id = Some("dmch_c1_lead".into());
+    assert!(settled(f.core.owner_reply(&registration, &private).await).ends_with("Answered"));
+}
+
+#[tokio::test]
+async fn a_known_requester_receives_full_access_approvals_when_allowed() {
+    let f = fixture().await;
+    const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd0f1";
+    let mut registration = f.spawned("codex", THREAD);
+    registration.spawn.as_mut().unwrap().approval_profile =
+        Some(crate::relay::spawn::wire::ApprovalProfile::FullAccess);
+
+    let first = codex_request(THREAD, 901);
+    f.core
+        .forward_to_owner(&registration, &f.token(), &first)
+        .await;
+    assert_eq!(f.approval_dms().len(), 1);
+    assert_eq!(f.approval_dms()[0].0, f.requester.name);
+    assert!(codex_drive::unforwarded(THREAD).is_empty());
+
+    // With approvals from the spawning agent turned off, the machine owner
+    // asked for them: the owner is sent it, not left to expire unanswered.
+    f.set(None, Some(false), None);
+    let second = codex_request(THREAD, 902);
+    f.core
+        .forward_to_owner(&registration, &f.token(), &second)
+        .await;
+    assert_eq!(f.approval_dms().len(), 2);
+    assert_eq!(f.approval_dms()[1].0, f.owner.name);
+    assert!(codex_drive::unforwarded(THREAD).is_empty());
+}
+
+/// A requester lookup that fails is tried again later, never sent to the
+/// owner. A requester whose name Relaycast now gives another agent is gone:
+/// it can never answer, so the owner is sent it rather than the request
+/// expiring unanswered, and the name's new holder never is.
+#[tokio::test]
+async fn a_requester_lookup_failure_waits_and_a_gone_requester_falls_back_to_the_owner() {
+    let f = fixture().await;
+    const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd0f2";
+    let mut registration = f.spawned("codex", THREAD);
+    let lookup = format!("GET /v1/agents/{}", f.requester.name);
+    let notice = codex_request(THREAD, 903);
+
+    f.server.set_api_error(&lookup, Some((503, "unavailable")));
+    f.core
+        .forward_to_owner(&registration, &f.token(), &notice)
+        .await;
+    assert!(f.approval_dms().is_empty());
+    assert_eq!(codex_drive::unforwarded(THREAD).len(), 1);
+
+    f.server.set_api_error(&lookup, None);
+    let mut gone = registration.clone();
+    gone.spawn
+        .as_mut()
+        .unwrap()
+        .requester
+        .as_mut()
+        .unwrap()
+        .agent_id = "previous-requester-id".into();
+    f.core.forward_to_owner(&gone, &f.token(), &notice).await;
+    assert_eq!(f.approval_dms().len(), 1);
+    assert_eq!(f.approval_dms()[0].0, f.owner.name);
+    assert!(codex_drive::unforwarded(THREAD).is_empty());
+
+    registration
+        .spawn
+        .as_mut()
+        .unwrap()
+        .requester
+        .as_mut()
+        .unwrap()
+        .agent_id = f.requester.id.clone();
+    let next = codex_request(THREAD, 905);
+    f.core
+        .forward_to_owner(&registration, &f.token(), &next)
+        .await;
+    assert_eq!(f.approval_dms().len(), 2);
+    assert_eq!(f.approval_dms()[1].0, f.requester.name);
+    assert!(codex_drive::unforwarded(THREAD).is_empty());
+}
+
+#[tokio::test]
+async fn interactive_approvals_and_full_access_choices_go_to_the_owner() {
+    let f = fixture().await;
+    f.core
+        .store
+        .update(|store| store.extras.question_escalation = Some(false))
+        .unwrap();
+    const THREAD: &str = "01a1235e-70e1-7cb1-8619-e2c8bf3bd0f3";
+    let mut registration = f.spawned("codex", THREAD);
+    registration.spawn.as_mut().unwrap().approval_profile =
+        Some(crate::relay::spawn::wire::ApprovalProfile::Interactive);
+    let notice = codex_request(THREAD, 904);
+    f.core
+        .forward_to_owner(&registration, &f.token(), &notice)
+        .await;
+
+    registration.spawn.as_mut().unwrap().approval_profile =
+        Some(crate::relay::spawn::wire::ApprovalProfile::FullAccess);
+    let choice = codex_drive::open_request(
+        THREAD,
+        json!({"id": 905, "method": "item/tool/requestUserInput", "params": {
+            "threadId": THREAD,
+            "questions": [{"id": "decision", "header": "Confirm", "question": "Continue?",
+                "options": [{"label": "Continue", "description": "Proceed"},
+                    {"label": "Cancel", "description": "Stop"}]}]
+        }}),
+    );
+    f.core
+        .forward_to_owner(&registration, &f.token(), &choice)
+        .await;
+
+    let recipients: Vec<String> = f.approval_dms().into_iter().map(|(to, _, _)| to).collect();
+    assert_eq!(recipients, [f.owner.name.clone(), f.owner.name.clone()]);
+    assert!(codex_drive::unforwarded(THREAD).is_empty());
 }
 
 // The same hold for the agent that spawned the session.

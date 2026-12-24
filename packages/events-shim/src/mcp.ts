@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 
 import { EVENTS_SHIM_LIMITS } from './limits.js';
+import { wakeAgentName } from './agent-name.js';
 import { drainStalledWakes, publicEvent, type EventsShimDeps } from './service.js';
 import type { EventsShimStore, ShimEvent, ShimRecord, ShimUrls, WakeTarget } from './types.js';
 import { deliverInBackground, deliverPending } from './delivery.js';
@@ -89,7 +90,7 @@ function wakeState(shim: ShimRecord): 'linked' | 'broken' | 'none' {
  * taking the link for its own.
  */
 function linkedTo(wake: WakeTarget): string[] {
-  const who = wake.agent;
+  const who = wakeAgentName(wake.agent);
   return who
     ? [
         `This inbox is linked to the Agent Relay agent "${who}" (since ${wake.linkedAt}): each post is injected into that agent's session and wakes it. One inbox wakes one session, and while this link works no other session (Claude Code's wake hooks, listen, wait_for_webhook) receives its posts.`,
@@ -177,7 +178,7 @@ export function registerEventsShimTools(server: McpServer, ctx: EventsShimMcpCon
         state === 'linked'
           ? [
               ...linkedTo(ctx.shim.wake!),
-              'Give the person (or whoever sends the webhooks) webhook_url: anyone holding it can post. For a sender that signs its posts (GitHub, Stripe, Linear) or sends a bearer token, use the matching verified_urls entry instead, once its secret is set on the page that created this inbox (until then that URL refuses posts with 409).',
+              'Give the person (or whoever sends the webhooks) webhook_url: anyone holding it can post. For a sender that signs its posts (GitHub, Stripe, Linear, MCP Events webhooks) or sends a bearer token, use the matching verified_urls entry instead, once its secret is set on the page that created this inbox (until then that URL refuses posts with 409).',
               'If the link is yours, tell the person you are watching, then end your turn. Do not poll.',
             ]
           : [
@@ -186,7 +187,7 @@ export function registerEventsShimTools(server: McpServer, ctx: EventsShimMcpCon
                     `Your relay link stopped working (${ctx.shim.wake?.brokenReason ?? 'refused'}). Relink it:`,
                   ]
                 : []),
-              'Give the person (or whoever sends the webhooks) webhook_url: anyone holding it can post. For a sender that signs its posts (GitHub, Stripe, Linear) or sends a bearer token, use the matching verified_urls entry instead, once its secret is set on the page that created this inbox.',
+              'Give the person (or whoever sends the webhooks) webhook_url: anyone holding it can post. For a sender that signs its posts (GitHub, Stripe, Linear, MCP Events webhooks) or sends a bearer token, use the matching verified_urls entry instead, once its secret is set on the page that created this inbox.',
               `If this session runs under Agent Relay (it has a relay socket, e.g. a SessionStart hook named agent-relay-probe or messages with a [reply: …] hint), make your session's relay webhook: run \`${RELAY_WEBHOOK_COMMAND}\` with the socket path you were given. It prints a url and a secret.`,
               "If the probe answers that it has no webhook command (an older Agent Relay), run `agent-relay-probe socket-request --socket <your relay socket> --method POST --path /webhooks --body '{}'` instead; the url and secret are under data.",
               'Then call link_relay_wake with that url, that secret and agent: your own Agent Relay agent name (so the inbox can say which session it wakes). If the probe printed created:false and no secret, the session already has a webhook whose secret was shown earlier: delete it (add --revoke, or the older probe: --method DELETE --path /webhooks), make it again, and use the new secret.',
@@ -201,11 +202,12 @@ export function registerEventsShimTools(server: McpServer, ctx: EventsShimMcpCon
           stripe: ctx.urls.hookUrl(ctx.shim.hookToken, 'stripe'),
           linear: ctx.urls.hookUrl(ctx.shim.hookToken, 'linear'),
           bearer: ctx.urls.hookUrl(ctx.shim.hookToken, 'bearer'),
+          mcp: ctx.urls.hookUrl(ctx.shim.hookToken, 'mcp'),
         },
         wake: state,
         // Which session the link wakes: only that agent's session gets the posts.
         ...(ctx.shim.wake
-          ? { linked_agent: ctx.shim.wake.agent ?? null, linked_at: ctx.shim.wake.linkedAt }
+          ? { linked_agent: wakeAgentName(ctx.shim.wake.agent) ?? null, linked_at: ctx.shim.wake.linkedAt }
           : {}),
         waiting,
         next_steps: nextSteps,
@@ -240,7 +242,11 @@ export function registerEventsShimTools(server: McpServer, ctx: EventsShimMcpCon
           .string()
           .trim()
           .min(1)
-          .max(100)
+          .max(129)
+          .regex(
+            /^@?[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u,
+            'agent must be an Agent Relay agent name: letters, digits, dots, dashes and underscores.'
+          )
           .optional()
           .describe(
             "Your own Agent Relay agent name (this session's name on the relay). Recorded so watch_webhooks can say which session the inbox wakes."
@@ -258,7 +264,7 @@ export function registerEventsShimTools(server: McpServer, ctx: EventsShimMcpCon
         url: checked.url,
         secret: input.secret,
         linkedAt: at,
-        ...(input.agent ? { agent: input.agent } : {}),
+        ...(wakeAgentName(input.agent) ? { agent: wakeAgentName(input.agent) } : {}),
       };
       // Prove the link before storing it: a test post the session will see.
       const probe = await forwardWake({
@@ -301,12 +307,14 @@ export function registerEventsShimTools(server: McpServer, ctx: EventsShimMcpCon
       const moved =
         before && before.url !== target.url
           ? [
-              `The inbox no longer wakes ${before.agent ? `"${before.agent}"` : 'the session it was linked to before'}: one inbox wakes one session, and that session gets no more posts from it.`,
+              `The inbox no longer wakes ${wakeAgentName(before.agent) ? `"${wakeAgentName(before.agent)}"` : 'the session it was linked to before'}: one inbox wakes one session, and that session gets no more posts from it.`,
             ]
           : [];
       const named = {
-        linked_agent: target.agent ?? null,
-        ...(before && before.url !== target.url ? { replaced_agent: before.agent ?? null } : {}),
+        linked_agent: wakeAgentName(target.agent) ?? null,
+        ...(before && before.url !== target.url
+          ? { replaced_agent: wakeAgentName(before.agent) ?? null }
+          : {}),
       };
       if (pass.stalled) {
         return result({

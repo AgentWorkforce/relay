@@ -188,6 +188,7 @@ fn open_with(
 ) -> Result<(Opened, Outcome), OpenError> {
     let socket = world.path().join("leader.sock");
     let open = SessionOpen {
+        options: &Default::default(),
         executable,
         socket: &socket,
         directory,
@@ -362,6 +363,7 @@ fn a_fork_that_grok_did_not_answer_removes_nothing() {
     };
     let socket = world.path().join("leader.sock");
     let open = SessionOpen {
+        options: &Default::default(),
         executable: &executable,
         socket: &socket,
         directory: &project,
@@ -717,6 +719,7 @@ fn a_real_grok_forks_a_real_session() {
     let pid = SystemLeaders
         .start(
             &LeaderStart {
+                options: &Default::default(),
                 executable: &executable,
                 socket: &socket,
                 directory: &cwd,
@@ -731,6 +734,7 @@ fn a_real_grok_forks_a_real_session() {
         std::thread::sleep(Duration::from_millis(100));
     }
     let open = SessionOpen {
+        options: &Default::default(),
         executable: &executable,
         socket: &socket,
         directory: &cwd,

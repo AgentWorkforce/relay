@@ -43,8 +43,9 @@ use tokio::sync::{mpsc, watch};
 pub mod key_rotation;
 mod plugins;
 pub use plugins::{
-    AccountPlugin, CallContext, ConnectionCaller, ExternalCaller, MethodExtension, Permit, Plugins,
-    SessionPolicy, SpawnCall, SpawnCallers, SpawnRequest, TurnEndAdvisories, TurnEndAdvisory,
+    AccountPlugin, CallContext, ConnectSeats, ConnectionCaller, ExternalCaller, MethodExtension,
+    NoConnectSeats, Permit, Plugins, SessionPolicy, SpawnCall, SpawnCallers, SpawnRequest,
+    TurnEndAdvisories, TurnEndAdvisory,
 };
 mod relaycast_writes;
 mod workspace_verification;
@@ -156,6 +157,23 @@ pub struct Core {
     pub store: StoreHandle,
     #[doc(hidden)]
     pub plugins: Plugins,
+    pub(crate) native_input_cursor: std::sync::atomic::AtomicUsize,
+    pub(crate) native_recovery_cursor: std::sync::atomic::AtomicUsize,
+    pub(crate) native_unsaved_inputs: Mutex<
+        std::collections::BTreeMap<
+            std::path::PathBuf,
+            crate::relay::native_consumption::RecoveredInput,
+        >,
+    >,
+    /// Retry fences for native selections whose durable save failed.
+    /// Separate from the store so a failed pin cannot poison later writes.
+    pub(crate) owner_input_unsaved: Mutex<std::collections::BTreeSet<(String, String, String)>>,
+    #[cfg(test)]
+    pub(crate) owner_input_clock: std::sync::atomic::AtomicI64,
+    #[cfg(test)]
+    pub(crate) owner_input_before_mobile_journal: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(all(test, unix))]
+    pub(crate) owner_input_before_mobile_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Project metadata shared by local discovery and upload history.
     #[doc(hidden)]
     pub project_names: crate::relay::project::Names,
@@ -217,6 +235,8 @@ pub struct Core {
     /// Accountless Connect credentials are isolated from workspace registrations.
     pub(crate) connect: Mutex<ConnectState>,
     pub(crate) connect_lifetime: super::connect_lifetime::ConnectLifetime,
+    /// Per-session send tokens handed out while `session_send_tokens` is on.
+    pub(crate) session_tokens: super::session_tokens::SessionTokens,
     #[doc(hidden)]
     pub messaging: Mutex<MessagingState>,
     /// One relayfile subscription change at a time: they share workspace
@@ -230,6 +250,16 @@ pub struct Core {
     pub(crate) spawn_node: tokio::sync::Mutex<Option<crate::relay::spawn::node::SpawnNode>>,
     /// The workspace's leaders, read on first need (`relay::leaders`).
     pub(crate) leaders: crate::relay::leaders::Cache,
+    /// Cloud's delegation keys, read on first need (`relay::delegation`).
+    pub(crate) delegation_keys: crate::relay::delegation::Keys,
+    /// Which of a session's identities received each verified approval.
+    pub(crate) delegation_recipients: crate::relay::delegation::Recipients,
+    /// Provider credentials leased to this computer's sessions, in memory
+    /// only (`relay::credential_lease`).
+    pub(crate) credential_leases: crate::relay::credential_lease::Leases,
+    /// Leaders' and delegates' approval DM copies whose tries are over.
+    #[cfg(test)]
+    pub(crate) notice_copies_settled: std::sync::atomic::AtomicUsize,
     pub(crate) me: std::sync::Weak<Core>,
 }
 
@@ -319,6 +349,16 @@ impl Core {
             session_snapshot: Default::default(),
             runtime_presence: Default::default(),
             roster_revision: std::sync::atomic::AtomicU64::new(0),
+            native_input_cursor: Default::default(),
+            native_recovery_cursor: Default::default(),
+            native_unsaved_inputs: Default::default(),
+            owner_input_unsaved: Mutex::default(),
+            #[cfg(test)]
+            owner_input_clock: std::sync::atomic::AtomicI64::new(0),
+            #[cfg(test)]
+            owner_input_before_mobile_journal: Mutex::new(None),
+            #[cfg(all(test, unix))]
+            owner_input_before_mobile_commit: Mutex::new(None),
             codex_discovery_refresh: std::sync::atomic::AtomicBool::new(false),
             target_locks: KeyedLocks::default(),
             agent_locks: KeyedLocks::default(),
@@ -338,11 +378,17 @@ impl Core {
             relaycast_backoff,
             connect: Mutex::new(connect),
             connect_lifetime: Default::default(),
+            session_tokens: Default::default(),
             messaging: Mutex::default(),
             integration_lock: tokio::sync::Mutex::new(()),
             integration_defaults: std::sync::atomic::AtomicBool::new(true),
             spawn_node: tokio::sync::Mutex::new(None),
             leaders: Default::default(),
+            delegation_keys: Default::default(),
+            delegation_recipients: Default::default(),
+            credential_leases: Default::default(),
+            #[cfg(test)]
+            notice_copies_settled: Default::default(),
             me: me.clone(),
         });
         if let Some(trusted) = &core.plugins.trusted {
@@ -541,7 +587,7 @@ impl Core {
 
     /// Reconciles the spawn node in the background, when there is a
     /// runtime to do it on.
-    fn sync_spawn_node_soon(&self) {
+    pub(crate) fn sync_spawn_node_soon(&self) {
         if let (Some(core), Ok(runtime)) = (self.arc(), tokio::runtime::Handle::try_current()) {
             runtime.spawn(async move { core.sync_spawn_node().await });
         }
@@ -598,6 +644,8 @@ impl Core {
 
     /// Stops every push channel and tells clients the daemon is going.
     pub async fn stop(&self) {
+        // Leased provider credentials never outlive the core.
+        self.credential_leases.close();
         self.hub.shutting_down();
         self.push.lock().await.stop().await;
         self.stop_spawn_node().await;
@@ -771,7 +819,7 @@ pub fn serve_with(options: ServeOptions, build: PluginBuilder) -> Result<()> {
         // started. Once the app's launchd core is registered for this HOME,
         // yield the socket so its KeepAlive job can take over.
         #[cfg(target_os = "macos")]
-        if options.headless {
+        if options.headless && !options.connect_ephemeral {
             watch_macos_app_takeover(core.clone());
         }
         if options.connect_ephemeral {
@@ -908,6 +956,10 @@ async fn run_with(
     let watchers = watchers::start(&core);
 
     tokio::spawn(crate::relay::trusted::keep_members_current(core.clone()));
+    // Questions a managed OpenCode session's question tool asks.
+    tokio::spawn(core.clone().opencode_question_loop());
+    // Owner-inbox items an earlier run left open, with nothing to read them.
+    tokio::spawn(core.clone().cancel_left_inbox_items_loop());
     let _ = stopping.wait_for(|stop| *stop).await;
 
     if let Some(relay_send) = relay_send {
@@ -1092,14 +1144,33 @@ struct OwnDefaults {
 /// relay CLI manages it, since the CLI turns on only what the person chose.
 fn own_defaults(options: &ServeOptions) -> OwnDefaults {
     OwnDefaults {
-        agent_led: options.headless && !options.cli_managed,
-        integration: !options.cli_managed,
+        agent_led: options.headless && !options.cli_managed && !options.connect_ephemeral,
+        integration: !options.cli_managed && !options.connect_ephemeral,
     }
 }
 
 #[cfg(test)]
 mod connect_startup_tests {
     use super::*;
+
+    #[test]
+    fn an_ephemeral_connect_core_changes_no_automatic_settings() {
+        let options = ServeOptions {
+            socket: None,
+            app_data_dir: None,
+            exit_on_stdin_eof: false,
+            headless: true,
+            connect_ephemeral: true,
+            cli_managed: false,
+        };
+        assert_eq!(
+            own_defaults(&options),
+            OwnDefaults {
+                agent_led: false,
+                integration: false,
+            }
+        );
+    }
 
     #[test]
     fn a_cli_managed_core_turns_nothing_on_by_itself() {
@@ -1168,6 +1239,7 @@ mod key_migration_tests {
 
     fn registration(name: &str, key: &str) -> Registration {
         Registration {
+            owner_input_generation: None,
             name: name.into(),
             agent_id: format!("agent-{name}"),
             // Distinct session per registration: a merge keeps only one

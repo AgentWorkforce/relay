@@ -36,6 +36,18 @@ Modes: `off` (today's behavior), `observe` (default: assess and report only),
 `rank` (memory changes order and alternatives) and `enforce` (also refuses
 with `spawn_memory_low`).
 
+## Subscription usage
+
+Adapters may set `usage` on a candidate from each `spawn:<harness>`
+capability's `metadata.live.usage`, through `parseHarnessUsage` (or
+`parseHarnessUsageEntry` for one capability), which drops anything outside
+relay-node's bounds. Only the requested harness's reading counts: when it is
+`exhausted` and `limited_until` is absent or later than `now`, the target is
+`limited` and not admissible, and sorts after every other allowed target.
+Otherwise lower `used_percent` ranks first, just ahead of load; a target with
+no reading sorts as 0%. This applies in every mode, `off` and `observe`
+included, whenever a candidate carries `usage`; without it the order is unchanged.
+
 ## Parity
 
 `@agent-relay/spawn-placement/fixtures` exports `GOLDEN_FIXTURES`: raw

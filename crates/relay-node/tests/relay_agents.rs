@@ -5,6 +5,9 @@
 //! roster, settings and links. No broker, PTY runtime or agent harness is
 //! ever started.
 
+// The settings round trip names every setting in one `json!`.
+#![recursion_limit = "256"]
+
 mod support {
     pub mod bridge;
     pub mod fake_relaycast;
@@ -1623,6 +1626,219 @@ async fn a_message_handed_over_after_waiting_is_not_counted() {
     h.stop().await;
 }
 
+/// Timing for the ordering tests: a `Waiting` message is tried again after
+/// 500 ms, while the queue is read every 100 ms, so reads come while it waits.
+fn ordering_timing() -> DeliveryTiming {
+    DeliveryTiming {
+        safety_poll: Duration::from_millis(100),
+        fast_poll: Duration::from_millis(100),
+        heartbeat: Duration::from_secs(30),
+        retry_unit: Duration::from_millis(100),
+        replies: Duration::from_millis(50),
+        ..DeliveryTiming::default()
+    }
+}
+
+/// The message ids the injector was asked to take, in order.
+fn attempts(h: &Harness) -> Vec<String> {
+    h.injector
+        .injected()
+        .into_iter()
+        .map(|i| i.message_id)
+        .collect()
+}
+
+// #2288: a direct message sent after one that is waiting (the session was
+// busy) used to take the session's next turn while the first sat on its
+// retry timer, and land first. It waits behind the first instead.
+#[tokio::test]
+async fn a_message_sent_after_a_waiting_one_does_not_go_in_first() {
+    let h = Harness::start_with_timing(|_| None, |_, _| {}, ordering_timing()).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.injector
+        .then(InjectOutcome::Waiting("Waiting — session busy".into()));
+    let (first, m1) = h.fake.send_dm("alice", "codex-api", "the original");
+    eventually("the first waits", || attempts(&h).len() == 1).await;
+    let (second, m2) = h.fake.send_dm("alice", "codex-api", "the follow-up");
+    eventually("both acked", || {
+        delivered(&h.fake, &first).as_deref() == Some("acked")
+            && delivered(&h.fake, &second).as_deref() == Some("acked")
+    })
+    .await;
+    assert_eq!(attempts(&h), [m1.clone(), m1, m2]);
+    h.stop().await;
+}
+
+// The hold ends with the earlier message: refused, it no longer keeps the
+// later one out.
+#[tokio::test]
+async fn a_refused_earlier_message_releases_the_later_one() {
+    let h = Harness::start_with_timing(|_| None, |_, _| {}, ordering_timing()).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.injector
+        .then(InjectOutcome::Waiting("Waiting — session busy".into()));
+    h.injector
+        .then(InjectOutcome::Refused("no such session".into()));
+    let (first, m1) = h.fake.send_dm("alice", "codex-api", "the original");
+    eventually("the first waits", || attempts(&h).len() == 1).await;
+    let (second, m2) = h.fake.send_dm("alice", "codex-api", "the follow-up");
+    eventually("the later one acked", || {
+        delivered(&h.fake, &second).as_deref() == Some("acked")
+    })
+    .await;
+    assert_eq!(attempts(&h), [m1.clone(), m1, m2]);
+    assert_ne!(delivered(&h.fake, &first).as_deref(), Some("acked"));
+    h.stop().await;
+}
+
+// And expired from the queue, it no longer keeps the later one out either,
+// so one message the session never takes cannot block it for good.
+#[tokio::test]
+async fn an_expired_earlier_message_releases_the_later_one() {
+    let h = Harness::start_with_timing(|_| None, |_, _| {}, ordering_timing()).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    for _ in 0..3 {
+        h.injector
+            .then(InjectOutcome::Waiting("Waiting — session busy".into()));
+    }
+    let (first, m1) = h.fake.send_dm("alice", "codex-api", "the original");
+    eventually("the first waits", || attempts(&h).len() == 1).await;
+    let (second, m2) = h.fake.send_dm("alice", "codex-api", "the follow-up");
+    eventually("the first waits again", || attempts(&h).len() == 2).await;
+    assert!(!attempts(&h).contains(&m2), "held behind the first");
+    assert!(h.fake.expire_delivery(&first));
+    eventually("the later one acked", || {
+        delivered(&h.fake, &second).as_deref() == Some("acked")
+    })
+    .await;
+    let tried = attempts(&h);
+    let last_first = tried.iter().rposition(|id| *id == m1).unwrap();
+    let first_second = tried.iter().position(|id| *id == m2).unwrap();
+    assert!(last_first < first_second, "{tried:?}");
+    h.stop().await;
+}
+
+// #2288 (B): a queue read that was asked for goes before a message pushed
+// meanwhile, so a message only the read has (its push was missed) is not
+// overtaken by a later pushed one, and the pushed copy is not handled again.
+#[tokio::test]
+async fn a_requested_queue_read_goes_before_a_later_push() {
+    let h = Harness::start_with_timing(|_| None, |_, _| {}, ordering_timing()).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    // Keep the agent's delivery line busy with a first message.
+    h.injector.hold.store(true, Ordering::SeqCst);
+    let (_, m0) = h.fake.send_dm("alice", "codex-api", "busy");
+    eventually("the line is busy", || {
+        h.injector.holding.load(Ordering::SeqCst)
+    })
+    .await;
+    // Meanwhile: one message only a queue read finds, then a later one that
+    // is also pushed.
+    let (_, m1) = h.fake.send_dm("alice", "codex-api", "the original");
+    h.core.request_drain("codex-api");
+    let (second, m2) = h.fake.send_dm("alice", "codex-api", "the follow-up");
+    h.core.wake(
+        "codex-api".into(),
+        Some(json!({"type": "deliver", "delivery_id": second, "msg_id": m2,
+            "payload": {"type": "dm.received", "data": {"message": {"id": m2, "agent_name": "alice", "text": "the follow-up"}}}})),
+    );
+    h.injector.hold.store(false, Ordering::SeqCst);
+    eventually("the follow-up acked", || {
+        delivered(&h.fake, &second).as_deref() == Some("acked")
+    })
+    .await;
+    // Settle any duplicate before reading the attempts.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(attempts(&h), [m0, m1, m2]);
+    h.stop().await;
+}
+
+// #2290 review: a message the provider holds behind another one it already
+// has (Codex's hidden history) holds nothing back in the delivery core, so
+// the later message can finish the handoff the provider began instead of
+// both waiting on each other.
+#[tokio::test]
+async fn a_message_the_provider_holds_back_does_not_hold_later_ones() {
+    use agent_relay_node::relay::codex::router::BEHIND_HIDDEN;
+    let h = Harness::start_with_timing(|_| None, |_, _| {}, ordering_timing()).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.injector
+        .then(InjectOutcome::Waiting(BEHIND_HIDDEN.into()));
+    let (first, m1) = h.fake.send_dm("alice", "codex-api", "the original");
+    eventually("the first waits", || attempts(&h).len() == 1).await;
+    let (second, m2) = h.fake.send_dm("alice", "codex-api", "the follow-up");
+    eventually("both acked", || {
+        delivered(&h.fake, &first).as_deref() == Some("acked")
+            && delivered(&h.fake, &second).as_deref() == Some("acked")
+    })
+    .await;
+    assert_eq!(attempts(&h), [m1.clone(), m2, m1]);
+    h.stop().await;
+}
+
+// #2290 review: after a full page, a pushed message does not go before the
+// messages queued after the page and before it: the next read hands them
+// over in order.
+#[tokio::test]
+async fn a_push_does_not_overtake_messages_beyond_a_full_page() {
+    // No periodic read comes along to cover for it: only the reads asked for.
+    let timing = DeliveryTiming {
+        safety_poll: Duration::from_secs(60),
+        fast_poll: Duration::from_secs(60),
+        ..ordering_timing()
+    };
+    let h = Harness::start_with_timing(|_| None, |_, _| {}, timing).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.injector.hold.store(true, Ordering::SeqCst);
+    let (_, m0) = h.fake.send_dm("alice", "codex-api", "busy");
+    h.core.request_drain("codex-api");
+    eventually("the line is busy", || {
+        h.injector.holding.load(Ordering::SeqCst)
+    })
+    .await;
+    // One more than a page, read only from the queue, then a pushed one.
+    let page = agent_relay_node::relay::client::QUEUE_PAGE as usize;
+    let texts: Vec<String> = (0..=page).map(|n| format!("backlog {n}")).collect();
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let backlog = h.fake.send_dms("alice", "codex-api", &texts);
+    h.core.request_drain("codex-api");
+    let (last, m_last) = h.fake.send_dm("alice", "codex-api", "the follow-up");
+    h.core.wake(
+        "codex-api".into(),
+        Some(json!({"type": "deliver", "delivery_id": last, "msg_id": m_last,
+            "payload": {"type": "dm.received", "data": {"message": {"id": m_last, "agent_name": "alice", "text": "the follow-up"}}}})),
+    );
+    h.injector.hold.store(false, Ordering::SeqCst);
+    eventually("the follow-up acked", || {
+        delivered(&h.fake, &last).as_deref() == Some("acked")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut expected = vec![m0];
+    expected.extend(backlog.into_iter().map(|(_, message)| message));
+    expected.push(m_last);
+    assert_eq!(attempts(&h), expected);
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn own_and_empty_messages_are_acked_without_injecting() {
     // An ordinary channel post reaches an agent only from a channel it
@@ -2360,6 +2576,203 @@ async fn a_replaced_name_is_released_after_a_day_and_retried_until_gone() {
     h.stop().await;
 }
 
+/// Renames a session A -> B -> C -> D, each time by its current name, as a
+/// session renaming itself does.
+async fn rename_through_three_hops(client: &mut Client) {
+    for (from, to) in [("hop-a", "hop-b"), ("hop-b", "hop-c"), ("hop-c", "hop-d")] {
+        let renamed = client
+            .ok("agents.rename", json!({"name": from, "new_name": to}))
+            .await;
+        assert_eq!(renamed["name"], to);
+    }
+}
+
+/// Every name that reaches the session forwards a DM from `alice` into it.
+async fn each_forwards(h: &Harness, names: &[&str], round: &str) {
+    for name in names {
+        let text = format!("{round} to {name}");
+        let (delivery, _) = h.fake.send_dm("alice", name, &text);
+        eventually(&format!("@{name} forwards ({round})"), || {
+            delivered(&h.fake, &delivery).as_deref() == Some("acked")
+        })
+        .await;
+        assert!(
+            h.injector.injected().iter().any(|i| i.text.contains(&text)),
+            "@{name} did not reach the session ({round})"
+        );
+    }
+}
+
+// Multi-hop guarantee: after A -> B -> C -> D, every alias Relaycast holds
+// names the root registration (`alias_of == "hop-a"`), never the hop it
+// replaced, both at registration and in its published marker.
+#[tokio::test]
+async fn every_alias_of_a_multi_hop_rename_names_the_root_registration() {
+    let h = Harness::start(|_| {}).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("hop-a")).await;
+    rename_through_three_hops(&mut client).await;
+
+    for alias in ["hop-b", "hop-c", "hop-d"] {
+        let registered: Vec<_> = h
+            .fake
+            .calls("POST", "/v1/agents")
+            .into_iter()
+            .filter(|r| r.body["name"] == alias)
+            .collect();
+        assert_eq!(registered.len(), 1, "@{alias} registered once");
+        assert_eq!(
+            registered[0].body["metadata"]["alias_of"], "hop-a",
+            "@{alias} registered as an alias of the root"
+        );
+        assert_eq!(
+            h.fake.agent(alias).unwrap().metadata["alias_of"],
+            "hop-a",
+            "@{alias} names the root"
+        );
+    }
+    // The root is no one's alias.
+    assert!(h
+        .fake
+        .agent("hop-a")
+        .unwrap()
+        .metadata
+        .get("alias_of")
+        .is_none());
+    let store = h.store();
+    assert_eq!(store["registrations"][0]["name"], "hop-a");
+    assert_eq!(store["registrations"][0]["alias"]["name"], "hop-d");
+    h.stop().await;
+}
+
+// The same guarantee for a gate agent, whose aliases enrol at relaygate and
+// publish `alias_of` with their own tokens.
+#[tokio::test]
+async fn every_alias_of_a_multi_hop_gate_rename_names_the_root_registration() {
+    let h = gate_harness(true).await;
+    let mut client = h.client().await;
+    client.ok("status.get", json!({})).await;
+    h.register(&mut client, "codex", CODEX, Some("hop-a")).await;
+    rename_through_three_hops(&mut client).await;
+
+    for alias in ["hop-b", "hop-c", "hop-d"] {
+        eventually(&format!("@{alias} publishes its root"), || {
+            h.fake
+                .agent(alias)
+                .is_some_and(|agent| agent.metadata.get("alias_of").is_some())
+        })
+        .await;
+        assert_eq!(
+            h.fake.agent(alias).unwrap().metadata["alias_of"],
+            "hop-a",
+            "@{alias} names the root"
+        );
+    }
+    assert!(h
+        .fake
+        .agent("hop-a")
+        .unwrap()
+        .metadata
+        .get("alias_of")
+        .is_none());
+    h.stop().await;
+}
+
+// Multi-hop guarantee: the root name resolves and forwards across every hop
+// and after the replaced aliases' `RETIRED_FORWARDING` has passed. Expiry
+// releases only the replaced aliases (B, C); the root and the current alias
+// are released when the agent leaves the relay.
+#[tokio::test]
+async fn the_root_name_forwards_across_every_hop_until_the_agent_leaves() {
+    let h = Harness::start(|_| {}).await;
+    let mut client = h.client().await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    h.register(&mut client, "codex", CODEX, Some("hop-a")).await;
+
+    // Not yet released: after each hop the root and every name so far
+    // forward into the session.
+    let mut names = vec!["hop-a"];
+    for (from, to) in [("hop-a", "hop-b"), ("hop-b", "hop-c"), ("hop-c", "hop-d")] {
+        client
+            .ok("agents.rename", json!({"name": from, "new_name": to}))
+            .await;
+        names.push(to);
+        each_forwards(&h, &names, &format!("after @{to}")).await;
+        assert_eq!(
+            h.fake.agent("hop-a").unwrap().metadata["renamed_to"],
+            to,
+            "the root points at the current name"
+        );
+    }
+    let store = h.store();
+    let retired: Vec<&str> = store["registrations"][0]["retiredAliases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["alias"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(retired.len(), 2);
+    assert!(retired.contains(&"hop-b") && retired.contains(&"hop-c"));
+
+    // Expiry: the replaced aliases are released after their day; the root
+    // and the current alias are not.
+    a_day_passes(&h, &mut client).await;
+    eventually("replaced aliases released", || {
+        h.fake.agent("hop-b").is_none() && h.fake.agent("hop-c").is_none()
+    })
+    .await;
+    eventually("no longer retired", || {
+        h.store()["registrations"][0]
+            .get("retiredAliases")
+            .is_none()
+    })
+    .await;
+    assert!(h.fake.agent("hop-a").is_some(), "the root outlives expiry");
+    let store = h.store();
+    assert_eq!(store["registrations"][0]["name"], "hop-a");
+    assert_eq!(store["registrations"][0]["alias"]["name"], "hop-d");
+    each_forwards(&h, &["hop-a", "hop-d"], "after expiry").await;
+    let resolved = client
+        .ok(
+            "agents.rename",
+            json!({"name": "hop-a", "new_name": "hop-d"}),
+        )
+        .await;
+    assert_eq!(resolved["name"], "hop-d", "the root still resolves");
+
+    // Leave: the root and the current alias are released together.
+    client
+        .ok("agents.unregister", json!({"name": "hop-a"}))
+        .await;
+    for name in ["hop-a", "hop-b", "hop-c", "hop-d"] {
+        assert!(h.fake.agent(name).is_none(), "@{name} released on leave");
+    }
+    assert!(h.store()["registrations"]
+        .as_array()
+        .is_none_or(Vec::is_empty));
+    h.stop().await;
+}
+
+// Leaving before any replaced alias expires releases the root and every
+// alias, replaced or current, at once.
+#[tokio::test]
+async fn leaving_mid_forwarding_releases_the_root_and_every_hop() {
+    let h = Harness::start(|_| {}).await;
+    let mut client = h.client().await;
+    h.register(&mut client, "codex", CODEX, Some("hop-a")).await;
+    rename_through_three_hops(&mut client).await;
+    for name in ["hop-a", "hop-b", "hop-c", "hop-d"] {
+        assert!(h.fake.agent(name).is_some(), "@{name} still forwarding");
+    }
+    client
+        .ok("agents.unregister", json!({"name": "hop-a"}))
+        .await;
+    for name in ["hop-a", "hop-b", "hop-c", "hop-d"] {
+        assert!(h.fake.agent(name).is_none(), "@{name} released on leave");
+    }
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn a_pending_cleanup_never_removes_a_name_registered_meanwhile() {
     let h = Harness::start(|_| {}).await;
@@ -2608,11 +3021,20 @@ async fn a_session_that_can_reply_itself_is_told_how_and_gets_no_automatic_answe
     let text = &h.injector.injected()[0].text;
     assert!(
         text.contains(&format!(
-            "\n[reply: curl relay] to=- address={} reply_to={message}\n{}\n\nhi",
+            "\n[reply: curl relay] to=- address={} reply_to={message}\n{}\n",
             alice.address,
             agent_relay_node::relay::hosted_mcp::ROUTE_LINE
         )),
         "{text}"
+    );
+    assert!(
+        text.contains("\n\nhi\n[end of Agent Relay message"),
+        "{text}"
+    );
+    let (header, _) = text.split_once("\n\n").unwrap();
+    assert_eq!(
+        header.contains("shell set to /bin/bash and login set to false"),
+        cfg!(target_os = "macos")
     );
     let store = h.store();
     assert_eq!(store["replyRoutes"][0]["messageID"], message);
@@ -2670,11 +3092,16 @@ async fn a_host_note_follows_the_reply_hint_before_the_message() {
     let text = &h.injector.injected()[0].text;
     assert!(
         text.contains(&format!(
-            "reply_to={message}\n{}\n[conductor: quote it]\n\nhi",
+            "reply_to={message}\n{}\n",
             agent_relay_node::relay::hosted_mcp::ROUTE_LINE
         )),
         "{text}"
     );
+    let route = text
+        .find(agent_relay_node::relay::hosted_mcp::ROUTE_LINE)
+        .unwrap();
+    let note = text.find("[conductor: quote it]\n\nhi").unwrap();
+    assert!(route < note, "{text}");
     // Without a reply hint the note still precedes the message.
     *h.injector.hint.lock().unwrap() = None;
     let (delivery, _) = h.fake.send_dm("alice", "codex-api", "again");
@@ -2935,14 +3362,14 @@ async fn settings_round_trip_and_refuse_unknown_keys() {
         settings,
         json!({
             "allow_self_registration": true, "auto_activate": false, "show_relay_messages": false,
-            "auto_join_general": false, "auto_join_repositories": [], "mobile_claude_handoff": false, "mobile_claude_handoff_supported": cfg!(unix), "mobile_native_continuation": false, "mobile_native_continuation_supported": cfg!(unix), "teammate_native_input": true, "pi_auto_activate": false, "opencode_auto_activate": false, "agent_changes": [],
+            "auto_join_general": false, "auto_join_repositories": [], "mobile_claude_handoff": false, "mobile_claude_handoff_supported": cfg!(unix), "mobile_native_continuation": false, "mobile_native_continuation_supported": cfg!(unix), "teammate_native_input": true, "pi_auto_activate": false, "opencode_auto_activate": false, "session_send_tokens": false, "agent_changes": [],
             "connect_detected_tools": true, "detected_tools": [],
             "question_escalation": "on", "question_escalation_inbox": "",
             "question_escalation_status": agent_relay_node::relay::question::coverage::status_text(),
             "question_escalation_coverage": agent_relay_node::relay::question::coverage::value(),
-            "accept_spawns": true, "spawn_max_agents": 0,
+            "accept_spawns": true, "spawn_max_agents": 0, "spawn_node_name": "",
             "spawn_full_access_codex": true, "spawn_full_access_claude": true,
-            "spawn_allow_teammates": false, "spawn_native_input": true, "spawn_requester_approvals": true, "spawn_leader_approvals": false,
+            "spawn_allow_teammates": false, "spawn_native_input": true, "spawn_requester_approvals": true, "spawn_leader_approvals": false, "spawn_share_usage": true, "delegated_approvals_from": "code_owners", "spawn_delegate_approvals": true,
             "spawn_billing_codex": "unspecified", "spawn_billing_claude": "unspecified",
             "spawn_repositories": [],
             "spawn_harnesses": {
@@ -2953,6 +3380,7 @@ async fn settings_round_trip_and_refuse_unknown_keys() {
                 "muse": {"full_access": false, "billing": "unspecified"},
                 "devin": {"full_access": false, "billing": "unspecified"},
                 "droid": {"billing": "unspecified"},
+                "agy": {"full_access": true, "billing": "unspecified"},
             },
         })
     );
@@ -7507,5 +7935,156 @@ async fn the_gate_backoff_holds_across_the_first_device_token_read() {
     let held = h.fake.calls("GET", "/v1/deliveries").len();
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(h.fake.calls("GET", "/v1/deliveries").len(), held);
+    h.stop().await;
+}
+
+const OMP_A: &str = "c3d4e5f6-0000-4000-8000-0000000000c1";
+const OMP_B: &str = "c3d4e5f6-0000-4000-8000-0000000000c2";
+
+/// Two registered Oh My Pi sessions, as the app adds them: each listed with
+/// a live extension binding.
+async fn two_omp_sessions(h: &Harness, client: &mut Client) {
+    for (id, name) in [(OMP_A, "omp-a"), (OMP_B, "omp-b")] {
+        let target = Target::new(SessionKind::Omp, id);
+        h.sessions
+            .0
+            .lock()
+            .unwrap()
+            .push(session(SessionKind::Omp, id, "/work/invented"));
+        h.sessions.bind_route(
+            target,
+            &format!("omp:{}:1:0123456789abcdef0123456789abcdef", 4800),
+        );
+        h.register(client, "omp", id, Some(name)).await;
+    }
+}
+
+/// omp-a's message to omp-b, delivered, and omp-b's turn finished with an
+/// answer. The reply route a forwarded answer would use.
+async fn omp_b_answers(h: &Harness) -> String {
+    let (delivery, message) = h.fake.send_dm("omp-a", "omp-b", "an invented question");
+    eventually("acked", || {
+        delivered(&h.fake, &delivery).as_deref() == Some("acked")
+    })
+    .await;
+    let reference = agent_relay_node::relay::delivery::policy::MessageRef::of(&message);
+    h.injector
+        .answers
+        .lock()
+        .unwrap()
+        .insert(reference, "an invented answer".into());
+    format!("/v1/messages/{message}/replies")
+}
+
+#[tokio::test]
+async fn two_registered_omp_sessions_do_not_answer_each_other_automatically() {
+    let h = Harness::start(|_| {}).await;
+    let mut client = h.client().await;
+    two_omp_sessions(&h, &mut client).await;
+    let replies = omp_b_answers(&h).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(h.fake.calls("POST", &replies).is_empty(), "no answer back");
+    assert!(h.fake.calls("POST", "/v1/dm").len() <= 1, "no exchange");
+    // Other kinds keep their default.
+    h.register(&mut client, "codex", CODEX, Some("codex-api"))
+        .await;
+    h.fake.seed_agent("alice", "agent", json!({}));
+    let (delivery, message) = h.fake.send_dm("alice", "codex-api", "an invented question");
+    eventually("acked", || {
+        delivered(&h.fake, &delivery).as_deref() == Some("acked")
+    })
+    .await;
+    h.injector.answers.lock().unwrap().insert(
+        agent_relay_node::relay::delivery::policy::MessageRef::of(&message),
+        "an invented answer".into(),
+    );
+    let codex = format!("/v1/messages/{message}/replies");
+    eventually("answered", || !h.fake.calls("POST", &codex).is_empty()).await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_omp_session_with_automatic_answers_turned_on_still_answers() {
+    let h = Harness::start(|_| {}).await;
+    let mut client = h.client().await;
+    two_omp_sessions(&h, &mut client).await;
+    client
+        .ok(
+            "agents.reply_setting",
+            json!({"name": "omp-b", "enabled": true}),
+        )
+        .await;
+    let replies = omp_b_answers(&h).await;
+    eventually("answered", || !h.fake.calls("POST", &replies).is_empty()).await;
+    assert_eq!(
+        h.fake.calls("POST", &replies)[0].body["text"],
+        "an invented answer"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_omp_answer_queued_under_the_old_default_is_not_sent() {
+    let h = Harness::start(|_| {}).await;
+    let mut client = h.client().await;
+    two_omp_sessions(&h, &mut client).await;
+    // Queued while answers were on, as every one was before this default,
+    // then left at the default.
+    client
+        .ok(
+            "agents.reply_setting",
+            json!({"name": "omp-b", "enabled": true}),
+        )
+        .await;
+    let (delivery, message) = h.fake.send_dm("omp-a", "omp-b", "an invented question");
+    eventually("acked", || {
+        delivered(&h.fake, &delivery).as_deref() == Some("acked")
+    })
+    .await;
+    eventually("queued", || {
+        h.store()["replies"]
+            .as_array()
+            .is_some_and(|replies| !replies.is_empty())
+    })
+    .await;
+    client
+        .ok(
+            "agents.reply_setting",
+            json!({"name": "omp-b", "enabled": null}),
+        )
+        .await;
+    // Dropped by the setting change itself, before any reply pass: the
+    // queued answer is claimed at once.
+    let replies = h.store()["replies"].clone();
+    let queued = replies
+        .as_array()
+        .and_then(|replies| replies.iter().find(|r| r["messageID"] == message.as_str()));
+    assert_eq!(
+        queued.map(|reply| reply["claimed"].clone()),
+        Some(json!(true)),
+        "{replies}"
+    );
+    h.injector.answers.lock().unwrap().insert(
+        agent_relay_node::relay::delivery::policy::MessageRef::of(&message),
+        "an invented answer".into(),
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(h
+        .fake
+        .calls("POST", &format!("/v1/messages/{message}/replies"))
+        .is_empty());
+    // Back at the default, the queued answer was dropped: turning answers
+    // on again does not send it.
+    client
+        .ok(
+            "agents.reply_setting",
+            json!({"name": "omp-b", "enabled": true}),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(h
+        .fake
+        .calls("POST", &format!("/v1/messages/{message}/replies"))
+        .is_empty());
     h.stop().await;
 }

@@ -7,8 +7,10 @@ name: Detect Changes
 #   sdk_swift_changed — Swift SDK jobs (swift build/test)
 #
 # crates/relay-node/ selects none of these, because Relay node CI covers it on its own
-# paths. The exceptions are protocol.rs, which selects node_changed, and the
-# generated contract/CoreContract.swift, which selects sdk_swift_changed.
+# paths. The exceptions are the relay-node files Node tests read (protocol.rs,
+# the bridge contract structs in src/relay/contract/, spawn/control.rs and
+# tests/fixtures/), which select node_changed, and the generated
+# contract/CoreContract.swift, which selects sdk_swift_changed.
 #
 # When the change scope is unknown (API failure, truncated file list,
 # unexpected event) every output is true — fail open, never silently skip.
@@ -107,11 +109,19 @@ jobs:
               (/\.mdx?$/i.test(file) && !file.includes('/'));
 
             // The core reaches Node only through the pinned release, so Relay
-            // node CI covers it. The bridge protocol stays Node-affecting:
-            // relay-node.test.ts reads it.
+            // node CI covers it. Files Node tests read stay Node-affecting:
+            // relay-node.test.ts reads the bridge protocol, core-bridge's
+            // contract drift tests read the contract structs and
+            // spawn/control.rs, and Node tests load shared fixtures. Missing
+            // one let a contract change (#2499) skip the drift test until
+            // publish.
             const isCore = (file) => file.startsWith('crates/relay-node/');
-            const isCoreOnly = (file) =>
-              isCore(file) && file !== 'crates/relay-node/src/relay/protocol.rs';
+            const isNodeReadCore = (file) =>
+              file === 'crates/relay-node/src/relay/protocol.rs' ||
+              file.startsWith('crates/relay-node/src/relay/contract/') ||
+              file === 'crates/relay-node/src/relay/spawn/control.rs' ||
+              file.startsWith('crates/relay-node/tests/fixtures/');
+            const isCoreOnly = (file) => isCore(file) && !isNodeReadCore(file);
 
             const classifyFiles = (changedFiles) => ({
               nodeChanged: changedFiles.some(
@@ -135,6 +145,13 @@ jobs:
               agentRuntimeProbe.sdkSwiftChanged
             ) {
               throw new Error('Agent-only scope probe must select only Node jobs');
+            }
+            // A bridge contract change must select the Node drift tests.
+            const contractProbe = classifyFiles([
+              'crates/relay-node/src/relay/contract/spawn_control.rs',
+            ]);
+            if (!contractProbe.nodeChanged) {
+              throw new Error('Relay node contract scope probe must select Node jobs');
             }
 
             const detectedScope = classifyFiles(files);

@@ -1,0 +1,10 @@
+{
+  "number": 2475,
+  "title": "fix(relay-node): keep Codex SessionStart hook within its limit and name hook failures (cs#30)",
+  "author": "agent-relay-code[bot]",
+  "mergedAt": "2026-12-20T13:12:08Z",
+  "mergeCommit": "66307fa0e93b9229d6dff78bde556d7ec7b0eecc",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

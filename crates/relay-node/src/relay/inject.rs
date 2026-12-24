@@ -10,6 +10,30 @@ use crate::relay::outbound;
 use crate::relay::store::{Registration, Target};
 use std::path::PathBuf;
 
+/// Original provider stores captured from the route that took the input.
+/// Read-only observation must never resolve a replacement worker's home.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum InputStore {
+    Codex { home: PathBuf, sqlite_home: PathBuf },
+    Unavailable,
+}
+
+impl InputStore {
+    pub(crate) fn checked(self) -> Self {
+        match &self {
+            Self::Codex { home, sqlite_home }
+                if home.is_absolute()
+                    && sqlite_home.is_absolute()
+                    && home.to_str().is_some()
+                    && sqlite_home.to_str().is_some() =>
+            {
+                self
+            }
+            _ => Self::Unavailable,
+        }
+    }
+}
+
 /// What happened to one injection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InjectOutcome {
@@ -49,10 +73,17 @@ pub struct DeliveryRoute<'a> {
     /// The sender's Relaycast agent id, as Relaycast stamped it.
     pub sender_id: Option<&'a str>,
     pub sender_address: Option<&'a str>,
-    /// From the machine's verified owner, by a direct message: the text is
-    /// theirs alone, for a spawned agent's own user turn
-    /// (`spawn::launch::Message::native`).
+    /// Native provider input (`spawn::launch::Message::native`). Transport
+    /// alone grants no authority; Core classifies the authenticated sender.
     pub native: bool,
+    /// Native owner input must not use the ordinary injection fallback if
+    /// the selected spawned harness disappears before hand-over.
+    pub require_native: bool,
+    /// Monotonic deadline until which Cloud permits the Fast tier for this
+    /// exact post-send voice message and native session. `None` means ordinary
+    /// service. Core sets this only after its authenticated Cloud lookup, never
+    /// from sender metadata alone.
+    pub voice_fast_until: Option<std::time::Instant>,
 }
 
 impl<'a> DeliveryRoute<'a> {
@@ -66,12 +97,55 @@ impl<'a> DeliveryRoute<'a> {
             sender_id: delivery.sender_id.as_deref(),
             sender_address: delivery.sender_address.as_deref(),
             native: false,
+            require_native: false,
+            voice_fast_until: None,
         }
     }
 
     /// The same route, as a native turn or not.
     pub fn native(self, native: bool) -> DeliveryRoute<'a> {
         DeliveryRoute { native, ..self }
+    }
+
+    pub fn require_native(self) -> DeliveryRoute<'a> {
+        DeliveryRoute {
+            native: true,
+            require_native: true,
+            ..self
+        }
+    }
+
+    pub fn voice_fast_until(
+        self,
+        voice_fast_until: Option<std::time::Instant>,
+    ) -> DeliveryRoute<'a> {
+        DeliveryRoute {
+            voice_fast_until,
+            ..self
+        }
+    }
+}
+
+/// The last pre-submission admission can wait without creating a terminal
+/// refusal. Legacy Boolean guards retain their permanent-denial contract.
+pub trait NativeAdmission {
+    fn check(&self) -> Result<(), InjectOutcome>;
+}
+impl<F: Fn() -> bool + ?Sized> NativeAdmission for F {
+    fn check(&self) -> Result<(), InjectOutcome> {
+        if self() {
+            Ok(())
+        } else {
+            Err(InjectOutcome::Refused(
+                "Native input authorization changed.".into(),
+            ))
+        }
+    }
+}
+pub struct CheckedAdmission<F>(pub F);
+impl<F: Fn() -> Result<(), InjectOutcome>> NativeAdmission for CheckedAdmission<F> {
+    fn check(&self) -> Result<(), InjectOutcome> {
+        (self.0)()
     }
 }
 
@@ -116,9 +190,75 @@ pub trait Injector: Send + Sync + 'static {
         _registration: &Registration,
         _route: &DeliveryRoute<'_>,
         _text: &str,
-        _admit: &(dyn Fn() -> bool + Send + Sync),
+        _admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
     ) -> InjectOutcome {
         InjectOutcome::Refused("Native mobile continuation is unavailable for this session.".into())
+    }
+
+    /// This adapter can report an exact native turn for this route.
+    fn native_turn_receipts(&self, _registration: &Registration) -> bool {
+        false
+    }
+
+    fn inject_native_with_receipt(
+        &self,
+        registration: &Registration,
+        route: &DeliveryRoute<'_>,
+        text: &str,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+        _accepted: &(dyn Fn(crate::relay::codex::TurnReceipt) + Send + Sync),
+    ) -> InjectOutcome {
+        self.inject_native(registration, route, text, admit)
+    }
+
+    /// Provider-confirmed full input item in this exact session and turn.
+    /// Queue acceptance, hidden history and socket writes cannot implement this.
+    fn consumed_input(&self, _target: &Target, _message_id: &str, _text: &str) -> Option<String> {
+        None
+    }
+
+    fn input_store(&self, _target: &Target, _message_id: &str) -> Option<InputStore> {
+        None
+    }
+
+    /// Resolve and freeze the actual input route before its first submission.
+    fn prepare_input_store(&self, target: &Target, message_id: &str) -> Option<InputStore> {
+        self.input_store(target, message_id)
+    }
+
+    /// Release a receipt-only route pin when admission falls back before dispatch.
+    fn abandon_input_store_preparation(
+        &self,
+        _target: &Target,
+        _message_id: &str,
+        _not_submitted: bool,
+    ) {
+    }
+
+    /// The original binding is durable; pending route tracking can be freed.
+    fn input_store_persisted(&self, _target: &Target, _message_id: &str) {}
+
+    /// Progress only the original handoff. New submissions require positive
+    /// provider proof that its original offer was not taken; otherwise observe.
+    fn progress_input_handoff(
+        &self,
+        _target: &Target,
+        _message_id: &str,
+        _text: &str,
+        _store: Option<&InputStore>,
+        _resume_untaken_offer: bool,
+    ) -> Option<InjectOutcome> {
+        None
+    }
+
+    fn consumed_input_in_store(
+        &self,
+        target: &Target,
+        message_id: &str,
+        text: &str,
+        _store: Option<&InputStore>,
+    ) -> Option<String> {
+        self.consumed_input(target, message_id, text)
     }
 
     /// Puts `text` into the session through the session's own route.
@@ -204,12 +344,31 @@ pub trait Injector: Send + Sync + 'static {
         text: &str,
         spawned: &dyn Fn() -> Option<InjectOutcome>,
     ) -> InjectOutcome {
+        self.inject_spawned_checked(registration, route, text, spawned, None)
+    }
+
+    fn inject_spawned_checked(
+        &self,
+        registration: &Registration,
+        route: &DeliveryRoute<'_>,
+        text: &str,
+        spawned: &dyn Fn() -> Option<InjectOutcome>,
+        admit: Option<&(dyn NativeAdmission + Send + Sync)>,
+    ) -> InjectOutcome {
         let outcome = registration
             .spawn
             .as_ref()
             .filter(|spawn| spawn.harness != "codex" || spawn.taken_over_at.is_none())
             .and_then(|_| spawned())
-            .unwrap_or_else(|| self.inject_routed(registration, route, text));
+            .unwrap_or_else(|| {
+                if route.require_native {
+                    InjectOutcome::Waiting(
+                        "Waiting for the original native owner input route.".into(),
+                    )
+                } else {
+                    self.inject_routed(registration, route, text)
+                }
+            });
         if registration.target.kind != crate::relay::store::SessionKind::Codex {
             return outcome;
         }
@@ -218,8 +377,19 @@ pub trait Injector: Send + Sync + 'static {
             // plain wait from the router would revoke its reply permission,
             // so only an outcome recovery settled replaces it.
             InjectOutcome::WaitingForTurn(_) => {
-                match self.waiting_codex_turn(registration, route.message_id, text) {
+                let recovered = if route.require_native {
+                    admit.and_then(|admit| {
+                        self.waiting_codex_turn_checked(registration, route.message_id, text, admit)
+                    })
+                } else {
+                    self.waiting_codex_turn(registration, route.message_id, text)
+                };
+                match recovered {
                     None | Some(InjectOutcome::Waiting(_)) => outcome,
+                    Some(refused @ InjectOutcome::Refused(_)) => {
+                        self.forget_codex_wait(&registration.target, route.message_id);
+                        refused
+                    }
                     Some(recovered) => recovered,
                 }
             }
@@ -254,8 +424,29 @@ pub trait Injector: Send + Sync + 'static {
         address: Option<&str>,
         reply_to: &str,
     ) -> Option<String> {
+        self.reply_hint_with_token(target, to, address, reply_to, None)
+    }
+
+    /// [`Self::reply_hint`] whose send command carries `session_token`, the
+    /// session's own send token (`relay::session_tokens`), when one is given.
+    fn reply_hint_with_token(
+        &self,
+        target: &Target,
+        to: Option<&str>,
+        address: Option<&str>,
+        reply_to: &str,
+        session_token: Option<&str>,
+    ) -> Option<String> {
         let (socket, needs_probe) = self.relay_socket(target)?;
-        outbound::reply_hint(&socket, to, address, reply_to, target.kind, needs_probe)
+        outbound::reply_hint_with_token(
+            &socket,
+            to,
+            address,
+            reply_to,
+            target.kind,
+            needs_probe,
+            session_token,
+        )
     }
 
     /// The command this session can run to fetch attachment `file_id`
@@ -324,6 +515,16 @@ pub trait Injector: Send + Sync + 'static {
         None
     }
 
+    fn waiting_codex_turn_checked(
+        &self,
+        _registration: &Registration,
+        _message_id: &str,
+        _text: &str,
+        _admit: &(dyn NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        None
+    }
+
     fn forget_codex_wait(&self, _target: &Target, _message_id: &str) {}
 
     /// Whether a relayed message started `turn` of the Codex thread
@@ -344,6 +545,27 @@ pub trait Injector: Send + Sync + 'static {
         message_ref: &str,
     ) -> Option<String> {
         self.final_answer(&registration.target, message_ref)
+    }
+
+    /// The questions OpenCode's question tool is waiting on in a managed
+    /// OpenCode session's own server (`opencode_existing::pending_questions`);
+    /// `None` for any other session, or when the server cannot be proven or
+    /// read.
+    fn opencode_questions(&self, _registration: &Registration) -> Option<Vec<serde_json::Value>> {
+        None
+    }
+
+    /// Answers a managed OpenCode session's pending question once, through
+    /// its own server (`opencode_existing::reply_question`), only while
+    /// `proceed` still answers true right before the reply goes.
+    fn opencode_reply(
+        &self,
+        _registration: &Registration,
+        _request_id: &str,
+        _answers: &serde_json::Value,
+        _proceed: &(dyn Fn() -> bool + Send + Sync),
+    ) -> crate::relay::opencode_existing::ReplyOutcome {
+        crate::relay::opencode_existing::ReplyOutcome::Unavailable
     }
 
     /// The last `max` bytes of a terminal Claude Code session's transcript,
@@ -372,5 +594,37 @@ impl Injector for NoInjector {
 
     fn final_answer(&self, _: &Target, _: &str) -> Option<String> {
         None
+    }
+}
+
+#[cfg(test)]
+mod native_route_tests {
+    use super::*;
+
+    struct NoPeer;
+    impl Injector for NoPeer {
+        fn inject(&self, _: &Target, _: &str, _: &str) -> InjectOutcome {
+            panic!("native owner input must never reach the peer injector")
+        }
+        fn final_answer(&self, _: &Target, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_vanished_spawn_native_route_never_falls_back_to_peer_injection() {
+        let registration: Registration = serde_json::from_value(serde_json::json!({
+            "name":"lead", "agentID":"lead-id", "target":{"kind":"claude-terminal","id":"session"},
+            "title":"lead", "baseURL":"https://relay.example", "registeredAt":"2026-12-06T00:00:00Z",
+            "spawn":{"nodeID":"node", "nodeName":"desk", "invocationID":"inv", "harness":"claude"}
+        })).unwrap();
+        let delivery = crate::relay::delivery::policy::Delivery {
+            id: "d".into(),
+            message_id: "m".into(),
+            ..Default::default()
+        };
+        let route = DeliveryRoute::of(&delivery).require_native();
+        let observed = NoPeer.inject_spawned(&registration, &route, "owner words", &|| None);
+        assert!(matches!(observed, InjectOutcome::Waiting(_)));
     }
 }

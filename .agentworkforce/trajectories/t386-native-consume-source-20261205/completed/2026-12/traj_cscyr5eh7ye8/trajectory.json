@@ -1,0 +1,79 @@
+{
+  "id": "traj_cscyr5eh7ye8",
+  "version": 1,
+  "task": {
+    "title": "Retire replaced native receipt origins without losing retained scopes",
+    "source": {
+      "system": "github",
+      "id": "2344",
+      "url": "https://github.com/AgentWorkforce/relay/issues/2344"
+    }
+  },
+  "status": "completed",
+  "startedAt": "2026-12-05T09:20:22.698Z",
+  "completedAt": "2026-12-05T09:26:00.884Z",
+  "agents": [
+    {
+      "name": "layered-owner-two",
+      "role": "lead",
+      "joinedAt": "2026-12-05T09:20:22.735Z"
+    }
+  ],
+  "chapters": [
+    {
+      "id": "chap_i94mcyeqen1b",
+      "title": "Initial work",
+      "agentName": "layered-owner-two",
+      "startedAt": "2026-12-05T09:20:22.735Z",
+      "endedAt": "2026-12-05T09:26:00.884Z",
+      "events": [
+        {
+          "ts": 1796462607812,
+          "type": "decision",
+          "content": "Retire replacement scopes by origin, recipient and session rather than recipient ID alone: Retire replacement scopes by origin, recipient and session rather than recipient ID alone",
+          "raw": {
+            "question": "Retire replacement scopes by origin, recipient and session rather than recipient ID alone",
+            "chosen": "Retire replacement scopes by origin, recipient and session rather than recipient ID alone",
+            "alternatives": [],
+            "reasoning": "Independent review exposed a valid same-ID/new-origin replacement; the focused regression reproduced one failure before repair. Shared full-scope subtraction now covers direct Store.add and concurrent-registration loser cleanup. Scope resolution uses the exact registration launch route instead of a global ID lookup; retained gate scope and same-scope token refresh must preserve pending evidence. Actual native/Engine/reconnect/iPad qualification remains pending."
+          },
+          "significance": "high"
+        },
+        {
+          "ts": 1796462752585,
+          "type": "decision",
+          "content": "Publish the full-scope retirement repair after regression verification: Publish the full-scope retirement repair after regression verification",
+          "raw": {
+            "question": "Publish the full-scope retirement repair after regression verification",
+            "chosen": "Publish the full-scope retirement repair after regression verification",
+            "alternatives": [],
+            "reasoning": "The same-ID/new-origin test failed before repair. All 163 targeted native/store/alias tests now pass, including both replacement paths, stale merges, same-scope token refresh and retained effective gate scope. Locked no-default-features library check passed with two pre-existing Grok imports. Formal review, fresh CI and real native/Engine/reconnect/iPad proof remain pending."
+          },
+          "significance": "high"
+        }
+      ]
+    }
+  ],
+  "retrospective": {
+    "summary": "Full-scope retirement source repair verified and committed. Same-ID/new-origin replacement retires only the removed scope; unchanged token/gate scope retains pending evidence. Overall T386 remains pending for formal review, fresh CI and genuine native/Engine/reconnect/iPad proof.",
+    "approach": "Share origin/recipient/session scope subtraction across direct replacement and concurrent registration cleanup. Resolve launch origins through the exact registration. Reproduced the missed retirement before the fix; verified 163 targeted tests and locked no-default-features library check.",
+    "confidence": 0.9
+  },
+  "commits": [
+    "b6fe851ca"
+  ],
+  "filesChanged": [
+    ".agentworkforce/trajectories/t386-native-consume-source-20261205/active/traj_cscyr5eh7ye8/trajectory.json",
+    "crates/relay-node/README.md",
+    "crates/relay-node/src/relay/native_consumption.rs",
+    "crates/relay-node/src/relay/store.rs",
+    "crates/relay-node/src/relay/store/merge.rs"
+  ],
+  "projectId": "AgentWorkforce/relay",
+  "tags": [],
+  "_trace": {
+    "startRef": "71d92a57eceee3c7d3af4cfa87a410d2a74b925a",
+    "endRef": "b6fe851cac0ca70b50851533fe3904c6852cd1de",
+    "traceId": "a84bb9e5-c86d-4410-a860-11e76d22fa71"
+  }
+}

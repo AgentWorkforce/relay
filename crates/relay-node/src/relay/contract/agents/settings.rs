@@ -69,8 +69,13 @@ pub struct SettingsValues {
     pub spawn_native_input: Option<bool>,
     /// The agent that spawned a session may answer its permission and
     /// approval requests by direct message, as the machine owner may; the
-    /// first answer counts. Needs `spawn_native_input`. On unless the machine
-    /// owner turns it off. Absent in older cores.
+    /// first answer counts. While it is on, a non-interactive spawn's
+    /// approvable requests are sent to the spawning agent only, not also to
+    /// the machine owner, unless the spawning agent is gone or Relaycast
+    /// records none, or lookups of it keep failing. Turned off, they go to
+    /// the machine owner instead. `interactive` spawns, and choices, forms,
+    /// input and local verification, always go to the machine owner. Needs `spawn_native_input`. On unless the machine owner
+    /// turns it off. Absent in older cores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawn_requester_approvals: Option<bool>,
     /// Whether workspace leaders may approve or deny permission requests of
@@ -84,6 +89,47 @@ pub struct SettingsValues {
     /// install, where it cannot work and turning it on is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawn_leader_approvals: Option<bool>,
+    /// Whether this computer's spawn node advertises how much of each
+    /// harness's subscription its login has left (percent used per limit
+    /// window and when each resets), so agents can spawn where a plan has
+    /// room. On unless turned off; an agent may turn it off, only the
+    /// person turns it on. Absent in older cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_share_usage: Option<bool>,
+    /// Whether a Claude spawn that names no account starts on the shared,
+    /// signed-in Claude login with the most usage left
+    /// (`spawn::account::AccountChooser`). On unless turned off. Owned by
+    /// the desktop's chooser: absent in a core without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_account_most_usage_claude: Option<bool>,
+    /// The same for a Codex spawn and the shared, signed-in Codex homes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_account_most_usage_codex: Option<bool>,
+    /// Whose delegates' approvals this computer's sessions accept: `off`,
+    /// `own_owner` (delegates of the person who owns this computer or the
+    /// spawn) or `code_owners` (also delegates of any code owner of each
+    /// action's target). A delegate is an agent an owner named in Agent Relay Cloud
+    /// to relay their approval for named actions; with a choice other than
+    /// `off`, a message carrying such an approval that Cloud attests is
+    /// delivered with a `[delegate approval: …]` line naming those actions
+    /// only. `code_owners` unless the person changes it; only the person may
+    /// widen it. Absent in older cores, and on a gate-only install, where it
+    /// cannot work and only `off` is taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_approvals_from: Option<String>,
+    /// Whether the machine owner's delegates may approve or deny permission
+    /// requests of agents spawned on this computer. A delegate's 1:1 direct
+    /// message `approve <ref>` or `deny <ref>` whose owner approval Agent
+    /// Relay Cloud attests as one `prompt_approval` action naming this
+    /// session and request answers it, as the machine owner could, Codex
+    /// extra-permission requests included; choices, forms, input and local
+    /// verification stay with the owner. Independent of
+    /// `spawn_leader_approvals` and `spawn_native_input`; needs
+    /// `delegated_approvals_from` other than `off`. On unless the person
+    /// turns it off. Absent in older cores, and on a gate-only install,
+    /// where it cannot work and turning it on is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_delegate_approvals: Option<bool>,
     /// The workspace's leaders as Relaycast last listed them
     /// (`GET /v1/workspace/leaders`): a leader's direct message to a
     /// spawned agent (with `spawn_native_input` on) or to a Claude Code
@@ -104,6 +150,15 @@ pub struct SettingsValues {
     /// it is released.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawn_max_agents: Option<u32>,
+    /// The name Agent Relay lists this computer's spawn node under, and the
+    /// machine half of every spawned agent's address (`name@<node name>`):
+    /// lowercase letters, digits and dashes, at most 63 characters. Empty
+    /// means the computer's own (`<machine prefix>-desktop`). The node is
+    /// renamed under its own id, so its claim and agents stay with it; a
+    /// name another node holds is refused and the node keeps its name
+    /// (`spawn.name_note`). Absent in older cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_node_name: Option<String>,
     /// How spawned Codex is paid for, as advertised to requesters:
     /// `unspecified`, `subscription` or `api`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,12 +177,16 @@ pub struct SettingsValues {
     pub spawn_harnesses: Option<BTreeMap<String, SpawnHarnessSettings>>,
     /// Question escalation, `off` or `on`; on unless turned off. On, a
     /// question a covered session asks its user (Claude Code, Codex, Devin,
-    /// Copilot: see `question_escalation_coverage`) is sent over Agent Relay to
-    /// `question_escalation_inbox` instead,
-    /// the session keeps working, and the reply (`answer <ref> <n|text>`) is
+    /// Copilot, OpenCode, Pi, Oh My Pi: see `question_escalation_coverage`) is
+    /// sent over Agent Relay to `question_escalation_inbox` instead, the
+    /// session keeps working, and the reply (`answer <ref> <n|text>`) is
     /// delivered to it; an unanswered question expires after 30 minutes. A
-    /// question that cannot be sent is asked in the session as usual. Absent
-    /// in older cores.
+    /// question that cannot be sent is asked in the session as usual. Two
+    /// OpenCode exceptions: an agent Agent Relay spawned waits for the
+    /// answer as its tool's result, and a question that cannot be sent, is
+    /// turned off or expires is answered with no answer so it goes on; in a
+    /// person's managed session the question also stays in OpenCode's
+    /// dialog and the first answer wins. Absent in older cores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question_escalation: Option<String>,
     /// The agent escalated questions go to, by name; empty means the
@@ -167,6 +226,11 @@ pub struct SettingsValues {
     /// its Keychain item). Off unless turned on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_cloud_sessions: Option<bool>,
+    /// Every Codex home (`CODEX_HOME`) this computer watches, the desktop's
+    /// own first; read-only here, and `codex_homes` in a change sets the
+    /// homes added in Settings. Absent from an older core.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_homes: Option<Vec<CodexHome>>,
     /// Whether Agent Relay sends usage analytics (`telemetry`). On unless
     /// turned off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -204,6 +268,15 @@ pub struct SettingsValues {
     /// joins only when added. Absent in older cores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode_auto_activate: Option<bool>,
+    /// Whether each registered session gets a send token, carried in the
+    /// reply commands handed to that session, that names it on the session
+    /// socket when its tool runs under a host process holding several
+    /// sessions (a Codex app-server, an OpenCode, a Cursor window). Off
+    /// unless the person turns it on; tokens are kept in memory and change
+    /// when the core restarts or the session registers again. Absent in
+    /// older cores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_send_tokens: Option<bool>,
     /// Whether Agent Relay lists the agents of the local OpenClaw Gateway
     /// and delivers to them, each relay sender in a session of its own.
     /// Absent where OpenClaw is not set up.
@@ -256,6 +329,12 @@ pub struct SettingsValues {
     /// never run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_direct_delivery: Option<bool>,
+    /// Whether Agent Relay's lifecycle hooks are in Antigravity's
+    /// `~/.gemini/config/hooks.json`, so an Antigravity conversation gets its
+    /// messages between invocations or when its turn ends. Off unless turned
+    /// on. Absent where Antigravity has never run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_direct_delivery: Option<bool>,
     /// Whether agents registered from now on join #general, so its posts
     /// reach them as turns. Off unless turned on; agents already registered
     /// keep the channels they are in. Absent in older cores.
@@ -406,6 +485,31 @@ pub struct ClaudeConfigDir {
     pub shared: bool,
 }
 
+/// One watched Codex home (`CODEX_HOME`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CodexHome {
+    pub path: String,
+    /// Why it is watched: `default` (`CODEX_HOME`, else `~/.codex`),
+    /// `sibling` (a `.codex-<name>` folder beside it holding Codex state or
+    /// a login), `environment` (`AGENT_RELAY_CODEX_HOMES`), `added` (in
+    /// Settings) or `running` (a running Codex's `CODEX_HOME`).
+    pub origin: String,
+    /// Its sessions may be put on the relay. On unless turned off.
+    pub shared: bool,
+}
+
+/// A change to one watched Codex home. Each choice is optional; one left
+/// out is unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CodexHomeChange {
+    /// The home, as `codex_homes` lists it.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<bool>,
+}
+
 /// A change to one watched Claude Code config folder. Each choice is
 /// optional; one left out is unchanged.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -504,6 +608,62 @@ pub struct SettingsChange {
         skip_serializing_if = "Option::is_none"
     )]
     #[schemars(with = "bool")]
+    pub spawn_share_usage: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub spawn_account_most_usage_claude: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub spawn_account_most_usage_codex: Option<bool>,
+    /// Whose delegates' approvals this computer's sessions accept: `off`,
+    /// `own_owner` (delegates of the person who owns this computer or the
+    /// spawn) or `code_owners` (also delegates of any code owner of each
+    /// action's target). A delegate is an agent an owner named in Agent Relay Cloud
+    /// to relay their approval for named actions; with a choice other than
+    /// `off`, a message carrying such an approval that Cloud attests is
+    /// delivered with a `[delegate approval: …]` line naming those actions
+    /// only. `code_owners` unless the person changes it; only the person may
+    /// widen it. Absent in older cores, and on a gate-only install, where it
+    /// cannot work and only `off` is taken.
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String")]
+    pub delegated_approvals_from: Option<String>,
+    /// Whether the machine owner's delegates may approve or deny permission
+    /// requests of agents spawned on this computer. A delegate's 1:1 direct
+    /// message `approve <ref>` or `deny <ref>` whose owner approval Agent
+    /// Relay Cloud attests as one `prompt_approval` action naming this
+    /// session and request answers it, as the machine owner could, Codex
+    /// extra-permission requests included; choices, forms, input and local
+    /// verification stay with the owner. Independent of
+    /// `spawn_leader_approvals` and `spawn_native_input`; needs
+    /// `delegated_approvals_from` other than `off`. On unless the person
+    /// turns it off. Absent in older cores, and on a gate-only install,
+    /// where it cannot work and turning it on is refused.
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub spawn_delegate_approvals: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
     pub teammate_native_input: Option<bool>,
     #[serde(
         default,
@@ -512,6 +672,15 @@ pub struct SettingsChange {
     )]
     #[schemars(with = "u32")]
     pub spawn_max_agents: Option<u32>,
+    /// A new name for this computer's spawn node, or `""` for the
+    /// computer's own.
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String")]
+    pub spawn_node_name: Option<String>,
     #[serde(
         default,
         deserialize_with = "given",
@@ -599,6 +768,23 @@ pub struct SettingsChange {
     )]
     #[schemars(with = "ClaudeConfigDirChange")]
     pub claude_config_dir: Option<ClaudeConfigDirChange>,
+    /// The Codex homes added in Settings, replacing the last list. Each
+    /// must be an existing folder.
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Vec<String>")]
+    pub codex_homes: Option<Vec<String>>,
+    /// Changes one watched Codex home, such as whether it is shared.
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "CodexHomeChange")]
+    pub codex_home: Option<CodexHomeChange>,
     #[serde(
         default,
         deserialize_with = "given",
@@ -660,6 +846,14 @@ pub struct SettingsChange {
     )]
     #[schemars(with = "bool")]
     pub opencode_auto_activate: Option<bool>,
+    /// Turns per-session send tokens on or off. Only the person turns it on.
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub session_send_tokens: Option<bool>,
     /// Turns the OpenClaw Gateway route on or off.
     #[serde(
         default,
@@ -736,6 +930,15 @@ pub struct SettingsChange {
     )]
     #[schemars(with = "bool")]
     pub cursor_direct_delivery: Option<bool>,
+    /// Adds or removes Agent Relay's lifecycle hooks in Antigravity's
+    /// `~/.gemini/config/hooks.json`.
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub antigravity_direct_delivery: Option<bool>,
     /// Whether agents registered from now on join #general.
     #[serde(
         default,

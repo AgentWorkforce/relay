@@ -212,9 +212,21 @@ impl GrokAdapter {
             Some(version) if version < MIN_VERSION => {
                 Err(LaunchError::Unavailable(too_old(version)))
             }
-            _ => std::fs::canonicalize(&executable).map_err(|error| {
-                LaunchError::Failed(format!("Grok's executable cannot be read: {error}"))
-            }),
+            _ => {
+                let canonical = std::fs::canonicalize(&executable).map_err(|error| {
+                    LaunchError::Failed(format!("Grok's executable cannot be read: {error}"))
+                })?;
+                // The same rule the session socket recognises a leader by
+                // (`process::trusted_grok_executable`): a leader it would not
+                // recognise could never name its own session's tools.
+                if !crate::relay::process::trusted_grok_executable(&canonical) {
+                    return Err(LaunchError::Unavailable(format!(
+                        "Grok's executable {} is not one Agent Relay trusts: it must be named grok or grok-…, owned by you or root, and writable by no one else",
+                        canonical.display()
+                    )));
+                }
+                Ok(canonical)
+            }
         }
     }
 
@@ -331,6 +343,14 @@ impl GrokAdapter {
     /// journal: a receipt is never sent twice, and a send that may have
     /// reached Grok stays in doubt.
     fn deliver_to(&self, record: &SpawnedGrok, message: &Message) -> InjectOutcome {
+        self.deliver_to_checked(record, message, None)
+    }
+    fn deliver_to_checked(
+        &self,
+        record: &SpawnedGrok,
+        message: &Message,
+        admit: Option<&(dyn crate::relay::inject::NativeAdmission + Send + Sync)>,
+    ) -> InjectOutcome {
         let binding = &record.binding;
         let route = Arc::new(GrokRoute::new(
             binding.workspace_id.clone(),
@@ -356,7 +376,10 @@ impl GrokAdapter {
             text: message.text,
             timeout: DELIVERY_TIMEOUT,
         };
-        match coordinator.inject(&request) {
+        match match admit {
+            Some(admit) => coordinator.inject_checked(&request, admit),
+            None => coordinator.inject(&request),
+        } {
             Outcome::Delivered { .. } => InjectOutcome::Delivered,
             Outcome::Retry(_) => {
                 InjectOutcome::Retry("The spawned Grok leader is unavailable.".into())
@@ -438,6 +461,7 @@ impl SpawnFacet for GrokAdapter {
         let environment = self.leader_environment(launch.full_access, &marker);
         let log = self.folder.join(format!("{}.log", launch.session_id));
         let request = LeaderStart {
+            options: &launch.model_options,
             executable: &executable,
             socket: &socket,
             directory: &directory,
@@ -453,7 +477,7 @@ impl SpawnFacet for GrokAdapter {
             None => start(None),
         }
         .map_err(|error| {
-            let args = leader::leader_arguments(&socket)
+            let args = leader::leader_arguments(&socket, request.options)
                 .iter()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect::<Vec<_>>();
@@ -472,7 +496,7 @@ impl SpawnFacet for GrokAdapter {
         let reason = |fallback: String| {
             let reason =
                 diagnostics::startup_error(&diagnostic_home, pid, launch_ms).unwrap_or(fallback);
-            let args = leader::leader_arguments(&socket)
+            let args = leader::leader_arguments(&socket, request.options)
                 .iter()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect::<Vec<_>>();
@@ -545,6 +569,7 @@ impl SpawnFacet for GrokAdapter {
             accepted
         };
         let open = SessionOpen {
+            options: &launch.model_options,
             executable: &executable,
             socket: &socket,
             directory: &directory,
@@ -622,6 +647,17 @@ impl SpawnFacet for GrokAdapter {
         agents.iter().map(|agent| self.observe_one(agent)).collect()
     }
 
+    fn deliver_checked(
+        &self,
+        target: &Target,
+        message: &Message,
+        admit: &(dyn crate::relay::inject::NativeAdmission + Send + Sync),
+    ) -> Option<InjectOutcome> {
+        Some(match record::read(&self.folder, &target.id) {
+            Some(record) => self.deliver_to_checked(&record, message, Some(admit)),
+            None => InjectOutcome::Waiting("The spawned Grok leader is unavailable.".into()),
+        })
+    }
     fn deliver(&self, target: &Target, message: &Message) -> Option<InjectOutcome> {
         Some(match record::read(&self.folder, &target.id) {
             Some(record) => self.deliver_to(&record, message),
