@@ -38,6 +38,7 @@ mod activation_journal;
 mod gate_enrolment;
 pub(crate) use gate_enrolment::{GateCleanup, GateRenewals, Renewal};
 mod naming;
+mod owner_recovery;
 mod registration_routes;
 mod removal;
 mod reply_setting;
@@ -383,7 +384,9 @@ impl Core {
 
     /// Account changes never transfer ownership of an existing agent.
     pub async fn credit_agents(&self) {
+        // What waits on the account does not wait for Relaycast.
         self.agents_changed();
+        self.recover_codex_owners().await;
     }
 
     /// A Codex chat on a Cloud-linked workspace must be able to sync as its
@@ -518,6 +521,7 @@ impl Core {
             }
         } else if let Some(registration) = self.store.read(|s| s.registration_for(target).cloned())
         {
+            self.recover_codex_owner_soon(&registration);
             return Ok(already_registered(&registration, &self.machine_prefix));
         }
         let sessions = self.plugins.sessions.clone();
@@ -794,6 +798,7 @@ impl Core {
             if is_managed(target.kind) {
                 self.verify_managed_registration_authority(target).await?;
             }
+            self.recover_codex_owner_soon(&existing);
             return self.answer_registered(existing, raw_name, _changing).await;
         }
         // A session a spawn here has started is that spawn's agent: its own
