@@ -1223,7 +1223,7 @@ fn the_owned_sidecar_nudges_only_an_idle_chat_with_an_offered_message() {
     let binding = "agent-1:100";
     assert!(matches!(
         send(&config, &table, 501, SID_A, binding, "msg-1", "Hello"),
-        crate::relay::inject::InjectOutcome::Waiting(_)
+        crate::relay::inject::InjectOutcome::WaitingForTurn(_)
     ));
     let allowed = |sid: &str, thread: &str| sid == SID_A && thread == binding;
     let sidecar_config = config.config_dir.join("config.json");
@@ -1295,7 +1295,7 @@ fn the_owned_sidecar_nudges_only_an_idle_chat_with_an_offered_message() {
             "msg-2",
             "Another message"
         ),
-        crate::relay::inject::InjectOutcome::Waiting(_)
+        crate::relay::inject::InjectOutcome::WaitingForTurn(_)
     ));
     assert!(wake_candidate(&config, &table, 501, 210, &allowed, &|| true).is_none());
 }
