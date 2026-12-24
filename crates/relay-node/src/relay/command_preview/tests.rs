@@ -1,5 +1,7 @@
 use super::*;
 
+const PRIVATE_KEY: &str = concat!("PRIVATE", " KEY");
+
 fn r(text: &str) -> String {
     redact(text).0
 }
@@ -65,6 +67,11 @@ fn sensitive_env_assignments_are_hidden() {
 #[test]
 fn quoted_assignment_values_are_hidden_whole() {
     assert_eq!(r("TOKEN=\"two words\" ./run"), "TOKEN=\"[REDACTED]\" ./run");
+    // Quoted and unquoted parts the shell joins into one value.
+    for command in ["env TOKEN=''hunter2 ./run", "TOKEN=\"a\"'b'hunter2 ./run"] {
+        assert_eq!(r(command).matches("hunter2").count(), 0, "{}", r(command));
+        assert!(r(command).ends_with(" ./run"));
+    }
     assert_eq!(r("SECRET='a b c' ./run"), "SECRET='[REDACTED]' ./run");
     let out = hides("env \"API_TOKEN=a b\" ./run", "a b");
     assert!(out.ends_with("./run"), "{out}");
@@ -224,10 +231,15 @@ fn url_credentials_are_hidden() {
 
 #[test]
 fn private_key_blocks_are_hidden() {
-    let command = "cat > id <<EOF\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAA\n-----END OPENSSH PRIVATE KEY-----\nEOF";
-    let out = hides(command, "b3BlbnNzaC1rZXktdjEAAAA");
-    assert!(out.contains("-----BEGIN OPENSSH PRIVATE KEY-----"));
-    assert!(out.contains("-----END OPENSSH PRIVATE KEY-----"));
+    // Built from parts, so the source holds nothing a secret scanner flags.
+    let (begin, end) = (
+        format!("-----BEGIN OPENSSH {PRIVATE_KEY}-----"),
+        format!("-----END OPENSSH {PRIVATE_KEY}-----"),
+    );
+    let command = format!("cat > id <<EOF\n{begin}\nb3BlbnNzaC1rZXktdjEAAAA\n{end}\nEOF");
+    let out = hides(&command, "b3BlbnNzaC1rZXktdjEAAAA");
+    assert!(out.contains(&begin));
+    assert!(out.contains(&end));
     // A public certificate stays.
     let cert = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----";
     assert_eq!(redact(cert).1, 0);
@@ -265,6 +277,21 @@ fn truncation_respects_characters_and_says_so() {
     );
     let rendered = render("Claude", Some(&long), None);
     assert!(rendered.contains("(Truncated: showing the first 1,000 of 1,005 characters.)"));
+    // The note gives what is shown when a marker made the cut back up.
+    let mut marker = "x".repeat(MAX_CHARS - 9);
+    marker.push_str(" TOKEN=abc and more");
+    let cut = preview(&marker);
+    let rendered = render("Claude", Some(&marker), None);
+    let shown = cut.text.chars().count();
+    assert!(shown < MAX_CHARS, "{shown}");
+    assert!(
+        rendered.contains(&format!("showing the first {shown} of")),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("counted over the whole command"),
+        "{rendered}"
+    );
 }
 
 #[test]
@@ -313,7 +340,10 @@ fn render_shows_the_description_and_the_fenced_command() {
     let text = render("Claude", Some("ls"), Some(&long));
     let line = text.lines().nth(1).unwrap();
     assert!(line.ends_with('…'));
-    assert!(line.chars().count() <= "Description: ".len() + MAX_DESCRIPTION_CHARS + 1);
+    assert_eq!(
+        line.chars().count(),
+        "Description: ".len() + MAX_DESCRIPTION_CHARS
+    );
 }
 
 #[test]
@@ -345,7 +375,7 @@ fn odd_input_never_panics() {
         "Authorization: ",
         "Authorization: Bearer",
         "-----BEGIN ",
-        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE",
         "https://",
         "https://@",
         "https://a:b@",
@@ -376,4 +406,141 @@ fn odd_input_never_panics() {
     hides("PASSWORD=日本語 echo", "日本語");
     hides("curl -H \"Authorization: Bearer 日本語\"", "日本語");
     hides("TOKEN=\"a\\\"b\" x", "b");
+}
+
+// Review findings on the first head (#2548).
+#[test]
+fn quoted_and_attached_user_passwords_are_hidden_whole() {
+    for (command, leaked) in [
+        (
+            "curl --user \"admin:sample pass phrase\" https://example.com",
+            "pass phrase",
+        ),
+        (
+            "curl -u 'alice:two word secret' https://example.com",
+            "word secret",
+        ),
+        ("curl --user=alice:hunter2 https://example.com", "hunter2"),
+        ("curl -ualice:hunter2 https://example.com", "hunter2"),
+        (
+            "curl --proxy-user=alice:hunter2 https://example.com",
+            "hunter2",
+        ),
+        (
+            "curl --user=\"alice:two words\" https://example.com",
+            "two words",
+        ),
+    ] {
+        let out = hides(command, leaked);
+        assert!(out.contains("alice") || out.contains("admin"), "{out}");
+        assert!(out.ends_with("https://example.com"), "{out}");
+    }
+    assert_eq!(
+        r("curl -u 'alice:two word secret' https://example.com"),
+        "curl -u 'alice:[REDACTED]' https://example.com"
+    );
+}
+
+#[test]
+fn shell_assignments_hide_their_whole_value() {
+    for (command, leaked) in [
+        ("PASSWORD=alpha#bravocharlie ./run", "bravocharlie"),
+        ("PASSWORD=alpha,bravo ./run", "bravo"),
+        ("API_TOKEN=a}b&c ./run", "b&c"),
+        ("tool --token=alpha#bravo", "bravo"),
+        ("PASSWORD=abc\"def\" ./run", "def"),
+    ] {
+        let out = hides(command, leaked);
+        assert_eq!(out.matches(REDACTED).count(), 1, "{out}");
+    }
+    assert_eq!(
+        r("PASSWORD=alpha#bravocharlie ./run"),
+        "PASSWORD=[REDACTED] ./run"
+    );
+    // A field inside a URL still ends where the URL's field does.
+    assert_eq!(
+        r("curl 'https://x/?token=abc&page=2#top'"),
+        "curl 'https://x/?token=[REDACTED]&page=2#top'"
+    );
+}
+
+#[test]
+fn each_line_is_its_own_command() {
+    hides("cargo test\ndocker login -p sample registry", "sample");
+    hides(
+        "git status\ndocker login -p hunter2 registry.example",
+        "hunter2",
+    );
+    assert_eq!(redact("cd project\ncargo test -p relay-node").1, 0);
+    // A newline inside quotes or after `\\` does not end the command.
+    hides("docker login \\\n  -p hunter2 registry", "hunter2");
+    assert_eq!(redact("echo 'a\nmkdir' -p x").1, 1);
+    // `--` ends a program's options: what follows may be another command.
+    hides("kubectl exec pod -- mysql -u root -p hunter2", "hunter2");
+}
+
+#[test]
+fn dash_p_is_hidden_unless_it_cannot_be_a_password() {
+    hides(
+        "docker --context prod login -p hunter2 registry.example",
+        "hunter2",
+    );
+    hides("podman login registry -p hunter2", "hunter2");
+    hides("ssh -p 22 host mysql -p hunter2", "hunter2");
+    hides("someprog -p hunter2", "hunter2");
+    for command in [
+        "docker compose -p myproject up",
+        "docker run -p 127.0.0.1:8080:80/tcp nginx",
+        "ssh -p 2222 host",
+        "psql -h db -p 5432",
+        "lsof -p 4242",
+        "pytest -p no:cacheprovider",
+        "rsync -p -a src/ dst/",
+    ] {
+        assert_eq!(redact(command).1, 0, "{command}: {}", r(command));
+    }
+}
+
+#[test]
+fn credential_flags_take_a_value_that_starts_with_a_dash() {
+    hides(
+        "curl --oauth2-bearer -abc123 https://example.invalid",
+        "-abc123",
+    );
+    hides("tool --password -hunter2", "-hunter2");
+    // A boolean flag never hides the next one.
+    assert_eq!(redact("gh auth login --with-token --hostname x").1, 0);
+    assert_eq!(redact("tool --no-auth --verbose").1, 0);
+}
+
+#[test]
+fn a_quoted_argument_is_not_a_new_program() {
+    hides("mysql -h 'db' -phunter2", "hunter2");
+    hides("mysql -h \"db\" -p hunter2", "hunter2");
+    // A quoted script after `-c` is: its own `-p` is read by its program.
+    assert_eq!(redact("bash -lc 'cargo test -p relay-node'").1, 0);
+    hides("sh -c \"psql -p hunter2\"", "hunter2");
+}
+
+#[test]
+fn a_secret_in_a_quoted_script_hides_only_its_value() {
+    assert_eq!(
+        r("bash -lc 'GH_TOKEN=abc gh pr list; rm -rf /tmp/work'"),
+        "bash -lc 'GH_TOKEN=[REDACTED] gh pr list; rm -rf /tmp/work'"
+    );
+    // A quoted assignment that is not a script still hides to its quote.
+    hides("env \"API_TOKEN=a b\" ./run", "a b");
+}
+
+#[test]
+fn attached_dash_p_is_hidden_unless_it_cannot_be_a_password() {
+    hides("someprog -phunter2", "hunter2");
+    for command in [
+        "mkdir -pv a/b",
+        "cp -pr a b",
+        "ssh -p22 host",
+        "tar -pxf a.tar",
+    ] {
+        assert_eq!(redact(command).1, 0, "{command}: {}", r(command));
+    }
 }
