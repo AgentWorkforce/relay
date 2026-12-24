@@ -443,6 +443,12 @@ const CONTAINER_TOOLS: [&str; 5] = ["docker", "podman", "nerdctl", "helm", "oras
 /// (`ssh host 'redis-cli -a …'`).
 const QUOTED_COMMAND: [&str; 3] = ["ssh", "eval", "watch"];
 
+/// Programs that carry another command: shells and remote runners.
+const RUNNERS: [&str; 13] = [
+    "sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "mksh", "busybox", "ssh", "eval", "watch",
+    "su",
+];
+
 /// Words that only wrap the program that follows.
 const WRAPPERS: [&str; 8] = [
     "sudo", "env", "exec", "time", "nice", "nohup", "command", "xargs",
@@ -546,9 +552,12 @@ fn words(text: &str, spans: &mut Vec<Range<usize>>) {
     let words = split_words(text);
     let quoted_map = quoted_bytes(text);
     let region_ends = quote_region_ends(text);
+    let bytes = text.as_bytes();
     let mut next: Option<Next> = None;
-    // The current command's program, and whether it logs in.
-    let mut program: Option<String> = None;
+    // Every program the current command may run (`docker exec db sh -c
+    // 'mysql …'` runs docker, sh and mysql), and whether it logs in. A
+    // password rule applies if any of them matches; an exemption needs all.
+    let mut programs: Vec<String> = Vec::new();
     let mut logs_in = false;
     // Whether the current command sets a secret (`gh secret set`) or a
     // setting (`aws configure set`, `npm config set`).
@@ -557,44 +566,36 @@ fn words(text: &str, spans: &mut Vec<Range<usize>>) {
     let mut new_segment = true;
     let mut previous_end = 0;
     let mut previous_core = "";
-    // The quote holding a nested command, and the outer command's state.
-    #[allow(clippy::type_complexity)]
-    let mut nested: Option<(usize, (Option<String>, bool, bool, bool))> = None;
     for (index, word) in words.iter().enumerate() {
         let core = &text[word.core.clone()];
         let lower = core.to_ascii_lowercase();
         let raw = &text[word.range.clone()];
         // No value runs past the close of the quote this word sits in
-        // (`bash -c 'curl -u admin:pw' ; rm …`).
-        let hard = region_ends[word.range.start];
-        // The command a quote held is over once the quote closes: the
-        // outer one's program applies again (`mysql -c 'git' -pX`).
-        if let Some((close, outer)) = nested.take() {
-            if word.range.start > close {
-                (program, logs_in, sets_secret, sets_value) = outer;
-            } else {
-                nested = Some((close, outer));
-            }
-        }
+        // (`bash -c 'curl -u admin:pw' ; rm …`), unless the word's own
+        // quote closes inside it and the word goes on (`"TOKEN=abc"def`).
+        let opener = matches!(bytes[word.range.start], b'"' | b'\'')
+            && region_ends[word.range.start] == closing_quote(text, word.range.start);
+        let joined = opener
+            && bytes
+                .get(region_ends[word.range.start] + 1)
+                .is_some_and(|b| {
+                    !b.is_ascii_whitespace() && !matches!(b, b';' | b'|' | b'&' | b')')
+                });
+        let hard = if joined {
+            text.len()
+        } else {
+            region_ends[word.range.start]
+        };
         // A quoted script after a `-c`-style flag (`bash -c '…'`,
         // `docker exec db bash --noprofile -c '…'`, `python -c '…'`), or a
-        // quoted remote command (`ssh host '…'`), is read as a command of
-        // its own, inside its quotes only.
+        // quoted remote command (`ssh host '…'`), is read as a command too.
         let quoted = raw.starts_with(['"', '\'']);
         let script = quoted && script_flag(previous_core);
         let quoted_command = script
             || (quoted
-                && program
-                    .as_deref()
-                    .is_some_and(|p| QUOTED_COMMAND.contains(&p)));
-        // A remote command's later words are still its own
-        // (`ssh host 'redis-cli' -a …`): only a script ends with its quote.
-        if script && nested.is_none() {
-            nested = Some((
-                closing_quote(text, word.range.start),
-                (program.clone(), logs_in, sets_secret, sets_value),
-            ));
-        }
+                && programs
+                    .iter()
+                    .any(|p| QUOTED_COMMAND.contains(&p.as_str())));
         let starts_nested = raw.starts_with(['(', '`']) || raw.starts_with("$(") || quoted_command;
         previous_core = core;
         if ends_command(previous_end..word.range.start, text, &quoted_map) {
@@ -636,10 +637,13 @@ fn words(text: &str, spans: &mut Vec<Range<usize>>) {
             let candidate = lower.rsplit('/').next().unwrap_or_default().to_string();
             let assignment = core.contains('=') && !core.starts_with('-');
             if !assignment && !WRAPPERS.contains(&candidate.as_str()) && !candidate.is_empty() {
-                program = Some(candidate);
-                logs_in = false;
-                sets_secret = false;
-                sets_value = false;
+                if new_segment {
+                    programs.clear();
+                    logs_in = false;
+                    sets_secret = false;
+                    sets_value = false;
+                }
+                programs.push(candidate);
                 new_segment = false;
             }
         }
@@ -663,7 +667,7 @@ fn words(text: &str, spans: &mut Vec<Range<usize>>) {
         let boolean = lower.starts_with("--no-") || lower.starts_with("--with-");
         let secret_flag = (lower.starts_with("--") && !lower.contains('=') && !boolean && sensitive(&lower))
                 || lower == "bearer"
-                || (lower == "-a" && program.as_deref() == Some("redis-cli"))
+                || (lower == "-a" && programs.iter().any(|p| p == "redis-cli"))
                 // `gh secret set NAME --body VALUE`
                 || (sets_secret && matches!(lower.as_str(), "--body" | "-b" | "--value"));
         // `gh secret set NAME --body=VALUE` or `-bVALUE`.
@@ -679,12 +683,7 @@ fn words(text: &str, spans: &mut Vec<Range<usize>>) {
         if secret_flag {
             next = Some(Next::Value);
         } else if let Some(skip) = attached_secret {
-            let (span, single) = shell_value(
-                text,
-                word.core.start + skip,
-                arg_end(text, word, hard),
-                hard,
-            );
+            let (span, single) = attached(text, word, word.core.start + skip, hard);
             push_value(text, span, single, spans);
         } else if secret_name(core, sets_value) {
             // `aws configure set aws_secret_access_key VALUE`,
@@ -692,7 +691,7 @@ fn words(text: &str, spans: &mut Vec<Range<usize>>) {
             // `password VALUE`: a credential's name, then its value.
             next = Some(Next::Named);
         } else if core == "-p" {
-            next = dash_p(program.as_deref(), logs_in);
+            next = dash_p(&programs, logs_in);
         } else if matches!(lower.as_str(), "-u" | "--user" | "--proxy-user") {
             next = Some(Next::AfterColon);
         } else if let Some(value) = ["--user=", "--proxy-user="]
@@ -706,14 +705,13 @@ fn words(text: &str, spans: &mut Vec<Range<usize>>) {
         } else if core.len() > 2
             && core.starts_with("-p")
             && !core.starts_with("--")
-            && match dash_p(program.as_deref(), logs_in) {
+            && match dash_p(&programs, logs_in) {
                 Some(Next::UnlessNumber) => !port_like(&core[2..]),
                 Some(_) => true,
                 None => false,
             }
         {
-            let (span, single) =
-                shell_value(text, word.core.start + 2, arg_end(text, word, hard), hard);
+            let (span, single) = attached(text, word, word.core.start + 2, hard);
             push_value(text, span, single, spans);
         }
     }
@@ -739,15 +737,14 @@ fn secret_name(core: &str, sets: bool) -> bool {
         || (sets && start > 0 && core.as_bytes()[start - 1] == b':' && sensitive(name))
 }
 
-/// Where an attached value in `word` may run to: its enclosing quote's
-/// close when the word opens with one, else as far as the shell word goes
-/// (`--body='two words'more`) within the quote it sits in (`hard`).
-fn arg_end(text: &str, word: &Word, hard: usize) -> usize {
-    if text.as_bytes()[word.range.start] == b'"' || text.as_bytes()[word.range.start] == b'\'' {
-        word.core.end
-    } else {
-        hard
-    }
+/// An attached value from `start` in `word` (`-pVALUE`, `--body=VALUE`):
+/// inside the word's own quote when it opens with one (`"-pabc"def`), and
+/// every part the shell joins to it, within `hard`.
+fn attached(text: &str, word: &Word, start: usize, hard: usize) -> (Range<usize>, bool) {
+    let first = text.as_bytes()[word.range.start];
+    let inside = (matches!(first, b'"' | b'\'') && closing_quote(text, word.range.start) >= start)
+        .then_some(first);
+    shell_value(text, start, hard, hard, inside)
 }
 
 /// Whether `core` is a shell's flag whose next word is a script
@@ -760,16 +757,36 @@ fn script_flag(core: &str) -> bool {
         && core[1..].bytes().all(|b| b.is_ascii_lowercase())
 }
 
-/// What `-p` of `program` does to the next word. It is hidden unless the
-/// program's `-p` takes no value or names a package, a container tool's
-/// command does not log in, or the value is a port or process id.
-fn dash_p(program: Option<&str>, logs_in: bool) -> Option<Next> {
-    match program {
-        Some(p) if FLAG_DASH_P.contains(&p) || PACKAGE_DASH_P.contains(&p) => None,
-        Some(p) if CONTAINER_TOOLS.contains(&p) && !logs_in => None,
-        Some(p) if PORT_DASH_P.contains(&p) => Some(Next::UnlessNumber),
+/// What `-p` does to the next word in a command that may run `programs`.
+/// It is hidden unless, for every one of them, `-p` takes no value or
+/// names a package, a container tool's command does not log in, or the
+/// value is a port or process id.
+fn dash_p(programs: &[String], logs_in: bool) -> Option<Next> {
+    let one = |p: &str| match p {
+        p if FLAG_DASH_P.contains(&p) || PACKAGE_DASH_P.contains(&p) => None,
+        p if CONTAINER_TOOLS.contains(&p) && !logs_in => None,
+        p if PORT_DASH_P.contains(&p) => Some(Next::UnlessNumber),
         // A number may be a password too (`docker login -p 123456`).
         _ => Some(Next::Value),
+    };
+    // A shell or remote runner only carries the command whose `-p` it is
+    // (`bash -lc 'cargo test -p x'`), unless it is all there is.
+    let carried: Vec<&String> = programs
+        .iter()
+        .filter(|p| !RUNNERS.contains(&p.as_str()))
+        .collect();
+    let considered: Vec<&String> = if carried.is_empty() {
+        programs.iter().collect()
+    } else {
+        carried
+    };
+    let each: Vec<Option<Next>> = considered.iter().map(|p| one(p)).collect();
+    if each.is_empty() || each.contains(&Some(Next::Value)) {
+        Some(Next::Value)
+    } else if each.contains(&Some(Next::UnlessNumber)) {
+        Some(Next::UnlessNumber)
+    } else {
+        None
     }
 }
 
@@ -797,7 +814,7 @@ fn after_colon(text: &str, word: &Word, start: usize, hard: usize, spans: &mut V
         } else {
             // `user:'two words'more`, `user:''x`: every part the shell
             // joins into the password.
-            let (span, _) = shell_value(text, colon + 1, hard, hard);
+            let (span, _) = shell_value(text, colon + 1, hard, hard, None);
             push_value(text, span, true, spans);
         }
     }
@@ -848,8 +865,17 @@ fn assignments(text: &str, word: &Word, script: bool, hard: usize, spans: &mut V
         } else {
             word.range.end
         };
+        let first = bytes[word.range.start];
+        // A script's own shell reads its words (`bash -c 'T=a b'`), so
+        // only a plain argument's quote holds the whole value.
+        let inside = (shell_level
+            && !script
+            && matches!(first, b'"' | b'\'')
+            && word.range.start < name_start
+            && closing_quote(text, word.range.start) > eq)
+            .then_some(first);
         let (mut span, single) = if shell_level {
-            shell_value(text, eq + 1, limit, hard)
+            shell_value(text, eq + 1, limit, hard, inside)
         } else {
             value_span(text, eq + 1, limit, delimiters)
         };
@@ -871,10 +897,8 @@ fn assignments(text: &str, word: &Word, script: bool, hard: usize, spans: &mut V
                 span.end = closing_quote(text, open);
             }
         }
-        // Inside single quotes (`'PASSWORD=$ABC'`), `$ABC` is literal text.
-        // Inside single quotes (`'PASSWORD=$ABC'`), `$ABC` is literal text,
-        // unless the quotes hold a script whose shell expands it
-        // (`bash -c 'PASSWORD=$ABC ./run'`).
+        // Inside single quotes (`'PASSWORD=$ABC'`), `$ABC` may be literal
+        // text, so it is hidden.
         let single = single || text.as_bytes()[word.range.start] == b'\'';
         push_value(text, span, single, spans);
     }
@@ -884,12 +908,40 @@ fn assignments(text: &str, word: &Word, script: bool, hard: usize, spans: &mut V
 /// the shell joins into one word (`''hunter2`, `"a"'b'c`), up to `limit`
 /// outside quotes. A value that is one quoted part keeps its quotes
 /// visible. The bool says whether that part was single-quoted.
-fn shell_value(text: &str, start: usize, limit: usize, hard: usize) -> (Range<usize>, bool) {
+fn shell_value(
+    text: &str,
+    start: usize,
+    limit: usize,
+    hard: usize,
+    inside: Option<u8>,
+) -> (Range<usize>, bool) {
     let bytes = text.as_bytes();
     let hard = hard.min(bytes.len());
     let mut i = start;
     let mut limit = limit.min(hard);
+    // Inside the word's own quote (`"TOKEN=a b"def`): to that quote's
+    // close whatever it holds, then on through the parts joined to it.
+    let mut open = inside;
+    let mut closed_at = None;
     while i < bytes.len() {
+        if let Some(q) = open {
+            if i >= hard {
+                break;
+            }
+            match bytes[i] {
+                b'\\' if q == b'"' => i += 2,
+                b if b == q => {
+                    open = None;
+                    closed_at = Some(i);
+                    i += 1;
+                    limit = (i..hard)
+                        .find(|&j| bytes[j].is_ascii_whitespace())
+                        .unwrap_or(hard);
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
         match bytes[i] {
             // An escaped character (`a\ b`) is part of the value, and the
             // word it joins is too.
@@ -913,6 +965,11 @@ fn shell_value(text: &str, start: usize, limit: usize, hard: usize) -> (Range<us
             b if b.is_ascii_whitespace() || matches!(b, b';' | b'|' | b')' | b'`') => break,
             _ => i += 1,
         }
+    }
+    let i = i.min(bytes.len());
+    // Nothing joined after the word's own quote: that quote stays visible.
+    if closed_at.is_some_and(|close| close + 1 == i) {
+        return (start..i - 1, inside == Some(b'\''));
     }
     let single_part = bytes.get(start).is_some_and(|b| matches!(b, b'"' | b'\''))
         && closing_quote(text, start) + 1 == i;

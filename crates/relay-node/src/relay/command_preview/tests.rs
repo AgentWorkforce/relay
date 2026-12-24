@@ -818,3 +818,34 @@ fn a_remote_commands_later_words_stay_its_own() {
     hides("ssh host 'redis-cli' -a hunter2", "hunter2");
     hides("ssh host 'mysql' -p hunter2", "hunter2");
 }
+
+// Review findings on 988aa808 (#2548).
+#[test]
+fn a_joined_argument_hides_its_suffix() {
+    for (command, leaked) in [
+        ("env \"TOKEN=abc\"def ./run", "def"),
+        ("mysql \"-pabc\"def", "def"),
+        ("env \"TOKEN=a b\"def ./run", "def"),
+    ] {
+        let out = hides(command, leaked);
+        assert!(!out.contains(" b"), "{out}");
+    }
+    assert!(r("env \"TOKEN=abc\"def ./run").ends_with(" ./run"));
+    assert_eq!(
+        r("env \"TOKEN=abc\" ./run"),
+        "env \"TOKEN=[REDACTED]\" ./run"
+    );
+}
+
+#[test]
+fn every_program_a_command_may_run_counts() {
+    hides("ssh host 'cd /tmp;' 'redis-cli -a hunter2'", "hunter2");
+    hides("ssh host 'redis-cli' -a hunter2", "hunter2");
+    hides("mysql -c 'git' -phunter2", "hunter2");
+    // An exemption needs every program to grant it.
+    assert_eq!(
+        redact("docker exec db sh -c 'cargo test -p relay-node'").1,
+        0
+    );
+    hides("docker exec db sh -c 'psql -p hunter2'", "hunter2");
+}
