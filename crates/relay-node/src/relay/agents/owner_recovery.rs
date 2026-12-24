@@ -1,0 +1,290 @@
+//! Restore an existing Codex registration's Relaycast owner from the owner
+//! captured when this Desktop registered the immutable agent ID.
+//!
+//! Only the registered agent is recovered. Desktop syncs that one to Cloud
+//! (`link_address`), whatever a rename shows. An alias made while the owner
+//! was missing keeps its own metadata.
+
+use crate::relay::cloud_session::{AgentOwner, CloudAccount};
+use crate::relay::daemon::Core;
+use crate::relay::node_credential::rejects_credential;
+use crate::relay::sdk_gaps;
+use crate::relay::state::{Level, Verification};
+use crate::relay::store::{Registration, SessionKind, Store};
+use crate::relay::workspace::{Secret, Workspace};
+use relaycast::RelayError;
+use serde_json::{json, Value};
+
+/// How one attempt ended.
+enum Recovery {
+    /// Relaycast names the registered owner after this attempt.
+    Recovered,
+    /// Nothing to recover, or Relaycast refused: another try with the same
+    /// registration and account changes nothing. A sign-in or a reopened
+    /// chat starts a new attempt.
+    Settled,
+    /// Nothing was decided: signed out, unverified, paused or out of reach.
+    Pending,
+}
+
+impl Core {
+    /// Tells the account of each recovered owner as it comes back.
+    pub(super) async fn recover_codex_owners(&self) {
+        let registrations = self.store.read(|store| {
+            store
+                .registrations
+                .iter()
+                .filter(|row| {
+                    row.target.kind == SessionKind::Codex
+                        && store.agent_owners.contains_key(&row.agent_id)
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        for registration in registrations {
+            if self.recover_codex_owner(&registration).await {
+                self.agents_changed();
+            }
+        }
+    }
+
+    pub(super) fn recover_codex_owner_soon(&self, registration: &Registration) {
+        if registration.target.kind != SessionKind::Codex {
+            return;
+        }
+        let Some(core) = self.arc() else { return };
+        let registration = registration.clone();
+        tokio::spawn(async move {
+            if core.recover_codex_owner(&registration).await {
+                core.agents_changed();
+            }
+        });
+    }
+
+    /// Starts another attempt for every recovery an earlier one left
+    /// undecided. Each leaves the list here and returns to it if it is
+    /// undecided again, so a slow attempt is never started twice.
+    pub(super) fn retry_codex_owners(&self) {
+        let pending = std::mem::take(
+            &mut *self
+                .codex_recovery_pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for agent_id in pending {
+            let registration = self.store.read(|store| {
+                let mut rows = store.registrations.iter();
+                rows.find(|row| row.agent_id == agent_id).cloned()
+            });
+            if let Some(registration) = registration {
+                self.recover_codex_owner_soon(&registration);
+            }
+        }
+    }
+
+    /// Whether the owner was recovered; an undecided attempt is kept for
+    /// [`Core::retry_codex_owners`].
+    async fn recover_codex_owner(&self, registration: &Registration) -> bool {
+        let outcome = self.try_recover_codex_owner(registration).await;
+        let mut pending = self
+            .codex_recovery_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(outcome, Recovery::Pending) {
+            pending.insert(registration.agent_id.clone());
+        } else {
+            pending.remove(&registration.agent_id);
+        }
+        matches!(outcome, Recovery::Recovered)
+    }
+
+    /// The token proves the exact agent and its address. The historical
+    /// owner, independent of the token, must match the current account.
+    /// Relaycast checks the row and its owner again in the same update.
+    async fn try_recover_codex_owner(&self, registration: &Registration) -> Recovery {
+        let Some(account) = self.plugins.cloud.account() else {
+            return Recovery::Pending;
+        };
+        let generation = self.plugins.cloud.identity_sync_generation();
+        let Some(workspace) = self.workspace() else {
+            return Recovery::Pending;
+        };
+        let Some(workspace_id) = workspace.workspace_id.as_deref() else {
+            return Recovery::Pending;
+        };
+        let verified = || {
+            let status = self.status().workspace;
+            status.verification == Verification::Verified
+                && status.workspace_id.as_deref() == Some(workspace_id)
+                && status.base_url.as_deref() == Some(workspace.base_url.as_str())
+        };
+        if !verified() || !self.plugins.cloud.may_sync_identities() {
+            return Recovery::Pending;
+        }
+        let candidate = || {
+            self.store.read(|store| {
+                let row = store.registration_named(&registration.name)?;
+                if row.agent_id != registration.agent_id || row.target != registration.target {
+                    return None;
+                }
+                let (owner, token) =
+                    recoverable_owner(store, row, &account, &workspace, &self.machine_prefix)?;
+                Some((owner.clone(), token.clone()))
+            })
+        };
+        let Some((owner, token)) = candidate() else {
+            return Recovery::Settled;
+        };
+        let scope = self.relaycast_scope(&workspace.base_url, &workspace.key);
+        if !self.relaycast_poll_allowed(&scope) {
+            return Recovery::Pending;
+        }
+        let Ok(agent) = sdk_gaps::http(&workspace.base_url, &token) else {
+            return Recovery::Settled;
+        };
+        let result = agent.get::<Value>("/v1/agent", None, None).await;
+        // A refused agent token says nothing about the workspace key, which
+        // `observe_relaycast_result` would have checked again for it.
+        if !result.as_ref().is_err_and(rejects_credential) {
+            self.observe_relaycast_result(&scope, &result);
+        }
+        let record = match result {
+            Ok(record) => record,
+            Err(error) => return after(&error),
+        };
+        let address = registration.direct_address(&self.machine_prefix);
+        if !owner_missing(&record, registration, &address, &owner) {
+            return Recovery::Settled;
+        }
+        // Only the write excludes this agent's other roster updates: a slow
+        // read must not hold up its presence, or the pass that publishes it.
+        let roster_lock = self.roster_locks.get(&registration.name);
+        let _publishing = roster_lock.lock().await;
+        if !self.relaycast_write_allowed(&scope)
+            || !verified()
+            || self.workspace().as_ref() != Some(&workspace)
+            || self.plugins.cloud.account().as_ref() != Some(&account)
+            || self.plugins.cloud.identity_sync_generation() != generation
+            || !self.plugins.cloud.may_sync_identities()
+            || candidate().as_ref() != Some(&(owner.clone(), token))
+        {
+            // Changed while Relaycast was asked: the next pass starts over.
+            return Recovery::Pending;
+        }
+
+        let Ok(client) = sdk_gaps::workspace_http(&workspace) else {
+            return Recovery::Settled;
+        };
+        let result = client
+            .post::<Value>(
+                &format!(
+                    "/v1/agents/{}/desktop-owner-recovery",
+                    crate::relay::cloud_session::segment(&registration.name)
+                ),
+                Some(json!({
+                    "expected_agent_id": registration.agent_id,
+                    "expected_address": address,
+                    "expected_session_id": registration.target.id,
+                    "expected_workspace_id": workspace_id,
+                    "cloud_user_id": owner.user_id,
+                    "cloud_workspace_id": account.workspace_id,
+                })),
+                None,
+            )
+            .await;
+        self.observe_relaycast_write_result(&scope, &result);
+        let receipt = match result {
+            Ok(receipt) => receipt,
+            Err(error) => return after(&error),
+        };
+        if receipt["agent_id"].as_str() != Some(registration.agent_id.as_str()) {
+            return Recovery::Settled;
+        }
+        match receipt["recovered"].as_bool() {
+            Some(true)
+                if receipt["audit_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty()) =>
+            {
+                self.hub.activity(
+                    Level::Info,
+                    format!("Restored the registered owner of @{}.", registration.name),
+                );
+                Recovery::Recovered
+            }
+            Some(false) => Recovery::Recovered,
+            _ => Recovery::Settled,
+        }
+    }
+}
+
+/// A refusal stands until something here changes. An outage, a rate limit
+/// or an unreadable answer decided nothing.
+fn after(error: &RelayError) -> Recovery {
+    match error {
+        RelayError::Api { status, .. }
+            if (400..500).contains(status) && !matches!(status, 408 | 425 | 429) =>
+        {
+            Recovery::Settled
+        }
+        _ => Recovery::Pending,
+    }
+}
+
+fn owner_missing(
+    record: &Value,
+    registration: &Registration,
+    address: &str,
+    owner: &AgentOwner,
+) -> bool {
+    let metadata = &record["metadata"];
+    let unset = |field: &str| metadata[field].is_null() || metadata[field].as_str() == Some("");
+    record["id"].as_str() == Some(registration.agent_id.as_str())
+        && record["name"].as_str() == Some(registration.name.as_str())
+        && record["address"].as_str() == Some(address)
+        && metadata["source"] == "relay-desktop"
+        && metadata["session_kind"] == "codex"
+        && metadata["session_id"].as_str() == Some(registration.target.id.as_str())
+        && unset("owner_hash")
+        && (unset("cloud_user_id") || metadata["cloud_user_id"].as_str() == Some(&owner.user_id))
+        && (unset("cloud_workspace_id")
+            || metadata["cloud_workspace_id"].as_str() == owner.workspace_id.as_deref())
+}
+
+fn recoverable_owner<'a>(
+    store: &'a Store,
+    registration: &Registration,
+    account: &CloudAccount,
+    workspace: &Workspace,
+    machine_prefix: &str,
+) -> Option<(&'a AgentOwner, &'a Secret)> {
+    let cloud = store.cloud.as_ref()?;
+    let owner = store.agent_owners.get(&registration.agent_id)?;
+    let cloud_workspace = Some(account.workspace_id.as_str());
+    let relay_workspace = workspace.workspace_id.as_deref();
+    if registration.target.kind != SessionKind::Codex
+        || registration.spawn.is_some()
+        || registration.gate.is_some()
+        || registration.archived_at.is_some()
+        || registration.missing_since.is_some()
+        || registration.machine_prefix.as_deref() != Some(machine_prefix)
+        || registration.base_url != workspace.base_url
+        || registration.workspace_key.as_ref() != Some(&workspace.key)
+        || workspace.is_gate_only()
+        || workspace.node_scoped()
+        || !workspace.source.is_cloud()
+        || cloud.gate_url.is_some()
+        || cloud.base_url != workspace.base_url
+        || cloud.key != workspace.key
+        || relay_workspace.is_none_or(str::is_empty)
+        || cloud.workspace_id.as_deref() != relay_workspace
+        || cloud.account_workspace_id.as_deref() != cloud_workspace
+        || owner.workspace_id.as_deref() != cloud_workspace
+        || owner.user_id.is_empty()
+        || Some(owner.user_id.as_str()) != account.user_id.as_deref()
+    {
+        return None;
+    }
+    let token = store.tokens.get(&registration.name)?;
+    (!token.expose().is_empty()).then_some((owner, token))
+}

@@ -173,6 +173,13 @@ pub trait CloudAccess: Send + Sync + 'static {
     /// person, or `None` while no install is attached.
     fn agent_owner(&self) -> Option<AgentOwner>;
 
+    /// Whether this build can attach an owner at all. `false` means
+    /// `agent_owner` is `None` for good, so nothing may wait for one; `true`
+    /// with no owner means sign-in has not supplied it yet.
+    fn can_attach_owner(&self) -> bool {
+        true
+    }
+
     /// Attests that the stored message's immutable sender is an active
     /// owner-operated bot subscribed by this exact owner in this workspace.
     /// Implementations must verify the stored message and recipient/session
@@ -278,7 +285,7 @@ pub trait CloudAccess: Send + Sync + 'static {
     }
 }
 
-/// Not signed in.
+/// Not signed in, in a build with no account to sign in to.
 pub struct SignedOut;
 
 impl CloudAccess for SignedOut {
@@ -288,6 +295,10 @@ impl CloudAccess for SignedOut {
 
     fn agent_owner(&self) -> Option<AgentOwner> {
         None
+    }
+
+    fn can_attach_owner(&self) -> bool {
+        false
     }
 
     fn request(
