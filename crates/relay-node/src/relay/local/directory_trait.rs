@@ -809,18 +809,17 @@ impl LocalSessions {
             if !session.live {
                 return false;
             }
-            // A Devin Cloud row's `live` already proved this machine's
-            // sign-in can reach it — the caller proof a local lock
-            // proves for a local row — so it activates the same way,
-            // and a remote directory has nothing local to exclude, but
-            // only while its source says it may (one active recently): an
-            // untouched cloud session has nobody to talk to and would only
-            // heartbeat Relaycast. Leaving this set is what takes an
-            // automatic one off the relay after the grace period.
+            // A remote source supplies its own provider-backed admission
+            // proof; a remote chat need not have a local working directory.
+            // Keep `None` distinct from an explicit veto so ordinary local
+            // sessions still use their process and directory checks below.
+            if let Some(admitted) = self.config.sources.remote.admission(session) {
+                return admitted;
+            }
             if session.target.kind == SessionKind::Devin
                 && session.host.as_deref() == Some(crate::relay::devin_cloud::CLOUD_HOST)
             {
-                return self.config.sources.remote.may_join(session);
+                return false;
             }
             if let Some(admitted) = self.gateway_admits(session.target.kind) {
                 return admitted;

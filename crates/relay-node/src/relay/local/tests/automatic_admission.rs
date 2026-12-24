@@ -645,8 +645,7 @@ async fn with_the_budget_spent_only_an_unheld_session_waits() {
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         core.store
             .update(|s| {
-                s.auto_activation_events =
-                    Some(vec![
+                s.auto_activation_events = Some(vec![
                         now;
                         crate::relay::agents::AUTO_ACTIVATE_MAX_PER_WINDOW
                     ])
@@ -810,4 +809,44 @@ async fn builds_without_shared_claims_each_activate_a_session() {
     for core in [&one, &two] {
         assert!(core.store.read(|s| s.registration_for(&target).is_some()));
     }
+}
+
+#[test]
+fn source_admission_handles_cloud_chats_without_local_directories() {
+    use crate::relay::session_sources::{RemoteSessions, RemoteSources};
+    struct Source(Option<bool>);
+    impl RemoteSessions for Source {
+        fn sessions(&self, _: &LocalConfig, _: SessionKind) -> Vec<DiscoveredSession> {
+            Vec::new()
+        }
+        fn may_join(&self, _: &DiscoveredSession) -> Option<bool> {
+            self.0
+        }
+    }
+    let mut world = world();
+    let mut row = DiscoveredSession {
+        target: Target::new(SessionKind::ClaudeCloud, "cse_test_chat"),
+        title: "Chat".into(),
+        directory: None,
+        updated_at_ms: Some(1),
+        host: Some("claude.ai".into()),
+        live: true,
+        holder: None,
+    };
+    assert!(!world.sessions.auto_activates(&row));
+    world.sessions.config.sources.remote = RemoteSources(vec![Arc::new(Source(Some(true)))]);
+    assert!(world.sessions.auto_activates(&row));
+    row.live = false;
+    assert!(
+        !world.sessions.auto_activates(&row),
+        "a source cannot resurrect a non-live row"
+    );
+    row.live = true;
+    world.sessions.config.sources.remote = RemoteSources(vec![Arc::new(Source(Some(false)))]);
+    assert!(!world.sessions.auto_activates(&row));
+    world.sessions.config.sources.remote = RemoteSources(vec![Arc::new(Source(None))]);
+    assert!(
+        !world.sessions.auto_activates(&row),
+        "unclaimed rows retain ordinary admission checks"
+    );
 }
