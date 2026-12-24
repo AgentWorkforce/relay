@@ -294,11 +294,26 @@ export function legacyCodexWarning(ctx: ToolContext): string | undefined {
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
     if (!stat?.isFile() || stat.size > 1024 * 1024 || realpath(file) === realpath(global)) return;
     const text = readText(file);
-    if (!text || !tomlEntry(text)?.managed) return;
+    if (!text || !legacyCodexEntryManaged(text)) return;
     return `An older Relay install in ${file} may prevent Codex from starting or override the global config. Back up the file and remove only the [mcp_servers.agent-relay] and [mcp_servers.agent-relay.env] sections marked AGENT_RELAY_MANAGED_BY = "relay-init".`;
   } catch {
     return `Could not check ${file} for an older Relay install. Check for [mcp_servers.agent-relay] if Codex fails to start.`;
   }
+}
+
+// Valid TOML is read as TOML, so an example table inside a string is not an
+// install. Only a file Codex cannot parse falls back to the line scanner.
+function legacyCodexEntryManaged(text: string): boolean {
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = parseToml(text);
+  } catch {
+    return tomlEntry(text)?.managed === true;
+  }
+  const servers = parsed.mcp_servers as Record<string, unknown> | undefined;
+  const entry = servers?.[MCP_SERVER_NAME] as Record<string, unknown> | undefined;
+  const env = entry?.env as Record<string, unknown> | undefined;
+  return env?.[MANAGED_ENV_KEY] === MANAGED_ENV_VALUE;
 }
 
 /** Look up a supported tool. */

@@ -110,8 +110,10 @@ Claude Code asks you to approve a project `.mcp.json` server the first time it
 opens the folder. Pi reads `.pi/mcp.json` only once you trust the project, which
 it asks about on first run.
 
-Codex installs and uninstalls use `$CODEX_HOME/config.toml` (default
-`~/.codex/config.toml`), even with `--scope project`. If Relay warns about an
+Codex installs use `$CODEX_HOME/config.toml` (default
+`~/.codex/config.toml`), even with `--scope project`. Every project shares
+that file, so `relay init --uninstall --scope project` leaves its Relay entry
+in place; `relay init --uninstall --scope global --tools codex` removes it. If Relay warns about an
 older install in the project's `.codex/config.toml`, back up that file and
 remove only the `[mcp_servers.agent-relay]` and `[mcp_servers.agent-relay.env]`
 sections marked `AGENT_RELAY_MANAGED_BY = "relay-init"`. Restart Codex.

@@ -2231,17 +2231,26 @@ async function uninstall(deps: InitCommandDependencies, o: InitOptions): Promise
   // home) there is no project scope: its paths would be the user's own global
   // configs (~/.grok/config.toml), which only the global scope may touch.
   const noProject = isHomeProjectRoot(ctx.projectRoot);
+  // Codex has only the user config, which every project shares: only the
+  // global scope removes Relay from it.
+  const codexKeptNote = () =>
+    `Codex uses your user config (${displayPath(findToolTarget('codex')!.configPath('global', ctx), ctx)}) ` +
+    `for every project, so its Relay entry was left in place. To remove it, run: ${relayCommand(
+      'init --uninstall --scope global --tools codex'
+    )}`;
   if (noProject && o.scope === 'project') {
     deps.log('Not inside a project, so there is no project scope to remove Relay from.');
-    if (!o.tools?.includes('codex')) return;
+    if (o.tools?.includes('codex')) deps.log(`  ! ${codexKeptNote()}`);
+    return;
   }
   const scopes: InstallScope[] = o.scope ? [o.scope] : noProject ? ['global'] : ['project', 'global'];
-  const tools: ToolId[] = noProject && o.scope === 'project' ? ['codex'] : (o.tools ?? [...TOOL_IDS]);
+  const tools: ToolId[] = o.tools ?? [...TOOL_IDS];
   const warning = tools.includes('codex') && legacyCodexWarning(ctx);
   if (warning) deps.log(`  ! ${warning}`);
+  if (tools.includes('codex') && !scopes.includes('global')) deps.log(`  ! ${codexKeptNote()}`);
   const results = scopes.flatMap((scope) =>
     tools
-      .filter((id) => id !== 'codex' || scope === 'global' || scopes.length === 1)
+      .filter((id) => id !== 'codex' || scope === 'global')
       .map((id) => uninstallTool(findToolTarget(id)!, { ctx, scope }))
   );
   const shown = results.filter((result) => result.status !== 'absent');

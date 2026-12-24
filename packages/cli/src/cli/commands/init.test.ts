@@ -814,7 +814,39 @@ describe('relay init agent tools (non-interactive)', () => {
     expect(fs.readFileSync(global, 'utf8')).toContain('[mcp_servers.agent-relay]');
     expect(fs.readFileSync(file, 'utf8')).toBe(original);
     await run('--uninstall', '--tools', 'codex', '--scope', 'project');
+    // The user config is every project's: a project uninstall leaves it.
+    expect(fs.readFileSync(global, 'utf8')).toContain('[mcp_servers.agent-relay]');
+    expect(logs.join('\n')).toContain('its Relay entry was left in place');
+    expect(logs.join('\n')).toContain('init --uninstall --scope global --tools codex');
+    await run('--uninstall', '--tools', 'codex', '--scope', 'global');
     expect(fs.existsSync(global)).toBe(false);
+    expect(fs.readFileSync(file, 'utf8')).toBe(original);
+  });
+
+  it('keeps the user-wide Codex entry on a project-scope uninstall of every tool', async () => {
+    const tools = { toolContext: () => ({ projectRoot: project, home: toolHome, env: { PATH: '' } }) };
+    await setup(tools).run('--delivery', 'mcp', '--tools', 'codex', '--scope', 'project');
+    const global = path.join(toolHome, '.codex', 'config.toml');
+    expect(fs.readFileSync(global, 'utf8')).toContain('[mcp_servers.agent-relay]');
+    const projectOnly = setup(tools);
+    await projectOnly.run('--uninstall', '--scope', 'project');
+    expect(fs.readFileSync(global, 'utf8')).toContain('[mcp_servers.agent-relay]');
+    expect(projectOnly.logs.join('\n')).toContain('its Relay entry was left in place');
+    const everywhere = setup(tools);
+    await everywhere.run('--uninstall');
+    expect(everywhere.logs.join('\n')).not.toContain('its Relay entry was left in place');
+    expect(fs.existsSync(global)).toBe(false);
+  });
+
+  it('does not warn about an example Relay table inside a valid project config string', async () => {
+    const file = path.join(project, '.codex', 'config.toml');
+    fs.mkdirSync(path.dirname(file));
+    const original =
+      "developer_instructions = '''\n[mcp_servers.agent-relay.env]\nAGENT_RELAY_MANAGED_BY = \"relay-init\"\n'''\n";
+    fs.writeFileSync(file, original);
+    const { run, logs } = setup();
+    await run('--delivery', 'mcp', '--tools', 'codex', '--scope', 'project');
+    expect(logs.join('\n')).not.toContain('An older Relay install');
     expect(fs.readFileSync(file, 'utf8')).toBe(original);
   });
 
@@ -3682,7 +3714,11 @@ describe('relay init outside a project', () => {
       const codex = path.join(toolHome, '.codex', 'config.toml');
       fs.mkdirSync(path.dirname(codex), { recursive: true });
       fs.writeFileSync(codex, '[mcp_servers.agent-relay.env]\nAGENT_RELAY_MANAGED_BY = "relay-init"\n');
-      await setup(inHome).run('--uninstall', '--scope', 'project', '--tools', 'codex');
+      const projectOnly = setup(inHome);
+      await projectOnly.run('--uninstall', '--scope', 'project', '--tools', 'codex');
+      expect(fs.readFileSync(codex, 'utf8')).toContain('AGENT_RELAY_MANAGED_BY');
+      expect(projectOnly.logs.join('\n')).toContain('its Relay entry was left in place');
+      await setup(inHome).run('--uninstall', '--scope', 'global', '--tools', 'codex');
       expect(fs.existsSync(codex)).toBe(false);
       const scoped = setup(inHome);
       await scoped.run('--uninstall', '--scope', 'project');
