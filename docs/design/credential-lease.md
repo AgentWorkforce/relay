@@ -180,6 +180,7 @@ Answers:
   an approval's own id (`apv_…`). An `apq_…` request id is not presented as
   redeemable: once the owner approves, retry with `--approval-ref` and the
   approval's `apv_` id. Control also resolves `--approval-ref apq_…` itself.
+  A `pending` answer names its ids the same way.
 - `403` (or `400` for `invalid_target`) `{"v": 1, "status": "denied", "reason": …}`.
   Reasons: `not_enabled`, `not_delegate`, `out_of_scope`, `wrong_machine`,
   `ttl_exceeded`, `tier_o_required`, `no_approval`, `expired`, `revoked`,

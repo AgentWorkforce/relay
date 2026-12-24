@@ -573,5 +573,22 @@ mod tests {
             "{}",
             printed.stderr
         );
+        // Nor while the owner has not decided yet.
+        let pending = json!({"ok": false, "status": "pending",
+            "approval_request_id": "apq_9Zx8Yw7Vu6", "approval_ref": null});
+        let printed = print_lease(&pending, Format::Env).unwrap();
+        assert_eq!(printed.exit, APPROVAL_EXIT);
+        assert!(
+            printed.stderr.contains("request apq_9Zx8Yw7Vu6"),
+            "{}",
+            printed.stderr
+        );
+        assert!(
+            !printed
+                .stderr
+                .contains("run this again with --approval-ref apq_"),
+            "{}",
+            printed.stderr
+        );
     }
 }

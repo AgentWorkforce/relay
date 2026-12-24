@@ -1007,6 +1007,28 @@ async fn an_approval_request_id_is_not_offered_as_redeemable() {
         .await;
     assert_eq!(asked["approval_request_id"], "apq_9Zx8Yw7Vu6");
     assert_eq!(asked["approval_ref"], Value::Null);
+    // Nor while the owner has not decided yet.
+    f.broker.answer(
+        202,
+        json!({"v": 1, "status": "pending", "approval_request_id": "apq_9Zx8Yw7Vu6"}),
+    );
+    let waiting = f
+        .core
+        .lease_credential(&f.registration, &f.token, &request("gcp:prod:write"))
+        .await;
+    assert_eq!(waiting["status"], "pending");
+    assert_eq!(waiting["approval_request_id"], "apq_9Zx8Yw7Vu6");
+    assert_eq!(waiting["approval_ref"], Value::Null);
+    // An approval's own id stays redeemable.
+    f.broker.answer(
+        202,
+        json!({"v": 1, "status": "pending", "approval_request_id": "apv_7Q2abcdEF"}),
+    );
+    let pending = f
+        .core
+        .lease_credential(&f.registration, &f.token, &request("gcp:prod:write"))
+        .await;
+    assert_eq!(pending["approval_ref"], "apv_7Q2abcdEF");
 }
 
 #[tokio::test]

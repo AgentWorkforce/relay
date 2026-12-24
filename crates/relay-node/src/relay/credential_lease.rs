@@ -990,8 +990,12 @@ impl Core {
                     "approval_ref": is_approval_ref(&approval_ref).then_some(&approval_ref),
                     "approve_url": approve_url, "expires_at": expires_at})
             }
+            // Named as for `approval_required`: a request id is never offered
+            // as the ref to retry with.
             Minted::Pending { approval_ref } => {
-                json!({"ok": false, "status": "pending", "approval_ref": approval_ref})
+                json!({"ok": false, "status": "pending",
+                    "approval_request_id": approval_ref,
+                    "approval_ref": is_approval_ref(&approval_ref).then_some(&approval_ref)})
             }
             Minted::Denied { reason } => {
                 log(format_args!(
