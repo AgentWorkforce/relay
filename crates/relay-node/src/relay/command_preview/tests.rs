@@ -849,3 +849,19 @@ fn every_program_a_command_may_run_counts() {
     );
     hides("docker exec db sh -c 'psql -p hunter2'", "hunter2");
 }
+
+// Review findings on e4a42714 (#2548).
+#[test]
+fn a_boundary_inside_a_quote_keeps_the_outer_command() {
+    hides("mysql -c 'true; git status' -phunter2", "hunter2");
+    // A real boundary still starts a new command.
+    assert_eq!(redact("mysql -e 'select 1'; git add -p file").1, 0);
+}
+
+#[test]
+fn a_redirection_is_not_a_joined_argument() {
+    assert_eq!(
+        r("bash -c 'TOKEN=abc'>/tmp/log ; rm -rf /tmp/work"),
+        "bash -c 'TOKEN=[REDACTED]'>/tmp/log ; rm -rf /tmp/work"
+    );
+}

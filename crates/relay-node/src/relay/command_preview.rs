@@ -564,6 +564,9 @@ fn words(text: &str, spans: &mut Vec<Range<usize>>) {
     let mut sets_secret = false;
     let mut sets_value = false;
     let mut new_segment = true;
+    // A boundary inside a quoted argument (`mysql -c 'true; git' -pX`)
+    // starts another program without ending the outer command.
+    let mut quoted_boundary = false;
     let mut previous_end = 0;
     let mut previous_core = "";
     for (index, word) in words.iter().enumerate() {
@@ -579,7 +582,8 @@ fn words(text: &str, spans: &mut Vec<Range<usize>>) {
             && bytes
                 .get(region_ends[word.range.start] + 1)
                 .is_some_and(|b| {
-                    !b.is_ascii_whitespace() && !matches!(b, b';' | b'|' | b'&' | b')')
+                    !b.is_ascii_whitespace()
+                        && !matches!(b, b';' | b'|' | b'&' | b')' | b'<' | b'>')
                 });
         let hard = if joined {
             text.len()
@@ -637,7 +641,7 @@ fn words(text: &str, spans: &mut Vec<Range<usize>>) {
             let candidate = lower.rsplit('/').next().unwrap_or_default().to_string();
             let assignment = core.contains('=') && !core.starts_with('-');
             if !assignment && !WRAPPERS.contains(&candidate.as_str()) && !candidate.is_empty() {
-                if new_segment {
+                if new_segment && !quoted_boundary {
                     programs.clear();
                     logs_in = false;
                     sets_secret = false;
@@ -645,6 +649,7 @@ fn words(text: &str, spans: &mut Vec<Range<usize>>) {
                 }
                 programs.push(candidate);
                 new_segment = false;
+                quoted_boundary = false;
             }
         }
         if lower == "login" {
@@ -659,6 +664,7 @@ fn words(text: &str, spans: &mut Vec<Range<usize>>) {
         if raw.ends_with(';') || matches!(raw, "&&" | "||" | "|" | ";" | "&") || raw.ends_with("&&")
         {
             new_segment = true;
+            quoted_boundary = quoted_map[word.range.end - 1];
         }
 
         assignments(text, word, script, hard, spans);
