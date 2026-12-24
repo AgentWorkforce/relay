@@ -462,10 +462,10 @@ fn the_config_never_prints_the_environment_values() {
     );
     config
         .env
-        .insert("RELAY_WORKSPACE_KEY".into(), "rk_live_envsecret0".into());
+        .insert("RELAY_WORKSPACE_KEY".into(), "rk_live_env_secret".into());
     let printed = format!("{config:?}");
     assert!(printed.contains("RELAY_WORKSPACE_KEY"), "{printed}");
-    assert!(!printed.contains("envsecret0"), "{printed}");
+    assert!(!printed.contains("env_secret"), "{printed}");
 }
 
 #[test]

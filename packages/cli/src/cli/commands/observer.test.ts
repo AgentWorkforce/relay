@@ -14,7 +14,7 @@ class ExitSignal extends Error {
   }
 }
 
-const WORKSPACE_KEY = 'rk_live_workspacekey000000';
+const WORKSPACE_KEY = 'rk_live_workspace_key';
 const FIXED_NOW = Date.parse('2026-08-03T00:00:00.000Z');
 
 function createdToken(overrides: Record<string, unknown> = {}) {
@@ -176,12 +176,12 @@ describe('agent-relay observer', () => {
       listObserverTokens: vi.fn(async () => [createdToken({ token: undefined })]) as never,
     });
 
-    await program.parseAsync(['observer', 'list', '--json', '--workspace-key', 'rk_live_explicitkey00000'], {
+    await program.parseAsync(['observer', 'list', '--json', '--workspace-key', 'rk_live_explicit_key'], {
       from: 'user',
     });
 
     const [call] = listObserverTokens.mock.calls as unknown as [[Record<string, unknown>]];
-    expect(call[0].workspaceKey).toBe('rk_live_explicitkey00000');
+    expect(call[0].workspaceKey).toBe('rk_live_explicit_key');
     expect(() => JSON.parse(logs.join('\n'))).not.toThrow();
   });
 

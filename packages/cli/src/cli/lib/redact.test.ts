@@ -93,7 +93,7 @@ describe('maskSecret', () => {
   });
 
   it('keeps a known prefix and the last four characters', () => {
-    expect(maskSecret('rk_live_0123456789abcdef')).toBe('rk_live_…cdef');
+    expect(maskSecret('rk_live_fixture_key_abcdef')).toBe('rk_live_…cdef');
     expect(maskSecret('rjt_live_0123456789abcdef')).toBe('rjt_live_…cdef');
     expect(maskSecret('at_live_0123456789abcdef')).toBe('at_live_…cdef');
     expect(maskSecret('nt_live_0123456789abcdef')).toBe('nt_live_…cdef');

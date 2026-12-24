@@ -1459,7 +1459,7 @@ fn route(
             status => (
                 status,
                 json!({"ok": false, "error": {"code": "unauthorized",
-                    "message": "key rk_live_secret0000 is revoked"}}),
+                    "message": "key rk_live_secret_key is revoked"}}),
             ),
         },
         ("POST", ["v1", "register"]) => {
