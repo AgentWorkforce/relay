@@ -115,10 +115,11 @@ impl Core {
         {
             Ok(_) => ActivationAttempt::Attempted(Ok(())),
             Err(error) => {
-                // Fleet ownership is a preflight refusal: no Relaycast
-                // registration was attempted, so it must not spend the
-                // outbound admission budget while a broker is unavailable.
-                if error.data.kind == ErrorKind::FleetUnavailable {
+                // Neither a missing signed-in owner nor unavailable fleet
+                // ownership reaches Relaycast. Give their admission back so
+                // registration can proceed as soon as the owner is known.
+                let waiting_for_sign_in = error.data.kind == ErrorKind::NotSignedIn;
+                if waiting_for_sign_in || error.data.kind == ErrorKind::FleetUnavailable {
                     let _ = self.store.update(|store| {
                         if let Some(events) = store.auto_activation_events.as_mut() {
                             if let Some(index) = events.iter().rposition(|event| event == now_text)
@@ -131,7 +132,11 @@ impl Core {
                         }
                     });
                 }
-                ActivationAttempt::Attempted(Err(error.message))
+                if waiting_for_sign_in {
+                    ActivationAttempt::Paused(error.message)
+                } else {
+                    ActivationAttempt::Attempted(Err(error.message))
+                }
             }
         }
     }

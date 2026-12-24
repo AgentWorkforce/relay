@@ -3533,6 +3533,50 @@ async fn auto_activation_puts_new_live_sessions_on_the_relay() {
 }
 
 #[tokio::test]
+async fn auto_activation_waits_for_the_cloud_owner_without_spending_admission() {
+    let h = Harness::signed_in().await;
+    let cloud = h.cloud.as_ref().unwrap();
+    let workspace_id = cloud
+        .account
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .workspace_id
+        .clone();
+    h.core
+        .store
+        .update(|store| store.cloud.as_mut().unwrap().account_workspace_id = Some(workspace_id))
+        .unwrap();
+    cloud.account.lock().unwrap().as_mut().unwrap().user_id = None;
+    let mut client = h.client().await;
+    client
+        .ok("settings.set", json!({"auto_activate": true}))
+        .await;
+    eventually("owner pending in activation journal", || {
+        h.store()["autoActivationFailures"]
+            .as_object()
+            .is_some_and(|failures| !failures.is_empty())
+    })
+    .await;
+    assert!(h.fake.calls("POST", "/v1/agents").is_empty());
+    assert!(h.store()["autoActivationEvents"].is_null());
+
+    cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("bound-user".into());
+    eventually("registered after owner attaches", || {
+        h.fake.agent_names().len() == 2
+    })
+    .await;
+    eventually("admission spent on registrations only", || {
+        h.store()["autoActivationEvents"]
+            .as_array()
+            .is_some_and(|events| events.len() == 2)
+    })
+    .await;
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_devin_session_joins_without_the_auto_activate_setting() {
     let h = Harness::start(|home| {
         let data = home.join("app-data");
