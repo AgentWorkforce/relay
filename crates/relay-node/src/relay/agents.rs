@@ -725,6 +725,23 @@ impl Core {
         .await
     }
 
+    fn automatic_activation_enabled(&self, session: &DiscoveredSession) -> bool {
+        !self.store.read(|store| {
+            store.codex_thread_held(
+                &session.target,
+                session.updated_at_ms,
+                crate::relay::state::now_ms(),
+            )
+        }) && (auto_activation::activation_applies(
+            &self.store.read(auto_activation::ActivationSettings::of),
+            session.target.kind,
+        ) || crate::relay::repositories::matched(
+            &self.forced_repositories(),
+            session.directory.as_deref(),
+        )
+        .is_some())
+    }
+
     async fn register_session_authorized(
         &self,
         session: &DiscoveredSession,
@@ -829,25 +846,32 @@ impl Core {
                 "This session was taken off the relay and has no new activity since.",
             ));
         }
-        if candidate.is_some()
-            && (!still_admitted
-                || !(auto_activation::activation_applies(
-                    &self.store.read(auto_activation::ActivationSettings::of),
-                    target.kind,
-                ) || crate::relay::repositories::matched(
-                    &self.forced_repositories(),
-                    session.directory.as_deref(),
-                )
-                .is_some()))
-        {
+        if candidate.is_some() && (!still_admitted || !self.automatic_activation_enabled(session)) {
             return Err(RpcError::new(
                 ErrorKind::Refused,
                 "Automatic admission is disabled or its runtime proof expired.",
             ));
         }
+        let retry_admission = candidate.cloned();
         let mut candidate = name;
         let mut attempt = 1;
         let registration = loop {
+            if attempt > 1 {
+                if let Some(automatic) = retry_admission.clone() {
+                    let directory = self.plugins.sessions.clone();
+                    let current = tokio::task::spawn_blocking(move || {
+                        directory.automatic_candidate_current(&automatic)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if !current || !self.automatic_activation_enabled(session) {
+                        return Err(RpcError::new(
+                            ErrorKind::Refused,
+                            "Automatic admission is disabled or its runtime proof expired.",
+                        ));
+                    }
+                }
+            }
             let result = if let Some(holder) = self
                 .store
                 .read(|s| s.name_holder(&candidate, target).cloned())
