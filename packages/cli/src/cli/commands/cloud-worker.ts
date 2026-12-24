@@ -4,7 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { Command, Option } from 'commander';
-import { extract } from 'tar';
 
 import {
   cloudWorkerStateDir,
@@ -20,6 +19,7 @@ import {
 
 import { defaultExit } from '../lib/exit.js';
 import { explicitUrlOption } from '../lib/explicit-url-option.js';
+import { extractCodeSnapshot } from '../lib/cloud-worker-archive.js';
 import { prepareWorkerAuthoredRuntime } from '../lib/cloud-worker-authored-runtime.js';
 import {
   readWorkerEnrollmentToken,
@@ -163,12 +163,7 @@ async function materializeArchive(input: {
   await fsp.chmod(input.archivePath, 0o600).catch(() => undefined);
   await fsp.mkdir(input.destinationDir, { recursive: true, mode: 0o700 });
   await fsp.chmod(input.destinationDir, 0o700).catch(() => undefined);
-  await extract({
-    file: input.archivePath,
-    cwd: input.destinationDir,
-    strict: true,
-    preservePaths: false,
-  });
+  await extractCodeSnapshot(input.archivePath, input.destinationDir);
 }
 
 async function materializeCodeMounts(input: {
