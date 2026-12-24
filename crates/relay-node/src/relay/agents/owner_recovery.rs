@@ -1,5 +1,9 @@
 //! Restore an existing Codex registration's Relaycast owner from the owner
 //! captured when this Desktop registered the immutable agent ID.
+//!
+//! Only the registered agent is recovered. Desktop syncs that one to Cloud
+//! (`link_address`), whatever a rename shows. An alias made while the owner
+//! was missing keeps its own metadata.
 
 use crate::relay::cloud_session::{AgentOwner, CloudAccount};
 use crate::relay::daemon::Core;

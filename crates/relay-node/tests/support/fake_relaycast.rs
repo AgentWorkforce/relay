@@ -213,6 +213,8 @@ struct World {
     gate: Gate,
     /// `GET /v1/workspace/leaders`'s data, once set; 404 before.
     leaders: Option<Value>,
+    /// The agent id owner-recovery receipts name instead of the real one.
+    recovery_receipt_agent: Option<String>,
     /// `GET /v1/actions/spawn/invocations/<id>`'s data, by invocation id;
     /// 404 for any other.
     invocations: HashMap<String, Value>,
@@ -805,6 +807,12 @@ impl FakeRelaycast {
             Some(data) => invocations.insert(id.to_string(), data),
             None => invocations.remove(id),
         };
+    }
+
+    /// Makes owner-recovery receipts name `agent_id` instead of the agent
+    /// that was recovered; `None` answers truthfully.
+    pub fn set_recovery_receipt_agent(&self, agent_id: Option<&str>) {
+        self.shared.lock().unwrap().world.recovery_receipt_agent = agent_id.map(str::to_owned);
     }
 
     /// What `GET /v1/workspace/leaders` answers as its data, with the
@@ -1556,7 +1564,8 @@ fn route(
             metadata["owner_hash"] = json!(owner_hash);
             metadata["cloud_user_id"] = body["cloud_user_id"].clone();
             metadata["cloud_workspace_id"] = body["cloud_workspace_id"].clone();
-            ok(json!({"agent_id": agent.id, "recovered": true, "audit_id": "fixture-audit"}))
+            let named = world.recovery_receipt_agent.as_ref().unwrap_or(&agent.id);
+            ok(json!({"agent_id": named, "recovered": true, "audit_id": "fixture-audit"}))
         }
         ("GET", ["v1", "agents"]) if workspace_key || caller.is_some() => {
             let wanted = query_value(query, "status").unwrap_or("all");

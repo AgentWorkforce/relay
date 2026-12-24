@@ -3,6 +3,7 @@ use agent_relay_node::relay::{
     local_methods::discovered_sessions, people::identity_hash, sdk_gaps, workspace::Secret,
 };
 use serde_json::Value;
+use std::sync::atomic::Ordering;
 
 const NAME: &str = "codex-incumbent";
 const RECOVER: &str = "/v1/agents/codex-incumbent/desktop-owner-recovery";
@@ -184,6 +185,120 @@ async fn a_refused_agent_token_leaves_the_workspace_verified() {
     assert!(harness.fake.calls("POST", RECOVER).is_empty());
     let status = client.ok("status.get", json!({})).await;
     assert_eq!(status["workspace"]["verification"], "verified", "{status}");
+    harness.stop().await;
+}
+
+/// The row has no owner hash, but still names someone or somewhere else.
+#[tokio::test]
+async fn never_overwrites_a_row_that_names_another_person_or_workspace() {
+    let harness = incumbent().await;
+    for (field, other) in [
+        ("cloud_user_id", "other-owner"),
+        ("cloud_workspace_id", "other-workspace"),
+    ] {
+        harness.fake.change_agent_metadata(NAME, |metadata| {
+            metadata[field] = json!(other);
+        });
+        let reads = harness.fake.calls("GET", "/v1/agent").len();
+        harness.core.credit_agents().await;
+        assert!(harness.fake.calls("GET", "/v1/agent").len() > reads);
+        // Refused here, without leaving it to Relaycast's own check.
+        assert!(harness.fake.calls("POST", RECOVER).is_empty(), "{field}");
+        let metadata = harness.fake.agent(NAME).unwrap().metadata;
+        assert_eq!(metadata[field], other);
+        assert!(metadata["owner_hash"].is_null());
+        harness.fake.change_agent_metadata(NAME, |metadata| {
+            metadata.as_object_mut().unwrap().remove(field);
+        });
+    }
+    // The same row without the conflict is recovered.
+    harness.core.credit_agents().await;
+    assert_eq!(harness.fake.calls("POST", RECOVER).len(), 1);
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn what_changes_while_relaycast_is_asked_stops_the_recovery() {
+    type Change = fn(&Harness, &str);
+    let changes: [(&str, Change); 4] = [
+        ("the account", |harness, _| {
+            let cloud = harness.cloud.as_ref().unwrap();
+            cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("other-owner".into());
+        }),
+        ("the sign-in", |harness, _| {
+            let cloud = harness.cloud.as_ref().unwrap();
+            cloud.sync_generation.fetch_add(1, Ordering::SeqCst);
+        }),
+        ("the saved owner", |harness, agent_id| {
+            harness
+                .core
+                .store
+                .update(|store| store.agent_owners.remove(agent_id))
+                .unwrap();
+        }),
+        ("the agent token", |harness, _| {
+            harness
+                .core
+                .store
+                .update(|store| store.tokens.insert(NAME.into(), Secret::new("at_live_new")))
+                .unwrap();
+        }),
+    ];
+    for (what, change) in changes {
+        let harness = incumbent().await;
+        let agent_id = harness.fake.agent(NAME).unwrap().id;
+        let release = harness.fake.hold("GET /v1/agent");
+        let core = harness.core.clone();
+        let recovering = tokio::spawn(async move { core.credit_agents().await });
+        eventually("the agent being read", || {
+            harness.fake.held("GET /v1/agent") == 1
+        })
+        .await;
+        change(&harness, &agent_id);
+        // Any later attempt waits here, so only the first one is judged.
+        let _later = harness.fake.hold("GET /v1/agent");
+        release.send(true).unwrap();
+        recovering.await.unwrap();
+        assert!(harness.fake.calls("POST", RECOVER).is_empty(), "{what}");
+        assert!(harness.fake.agent(NAME).unwrap().metadata["owner_hash"].is_null());
+        harness.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_receipt_for_another_agent_is_not_reported_as_a_recovery() {
+    let harness = incumbent().await;
+    let mut client = harness.client().await;
+    client
+        .ok("subscribe", json!({"topics": ["activity"]}))
+        .await;
+    harness
+        .fake
+        .set_recovery_receipt_agent(Some("agent_someone_else"));
+    harness.core.credit_agents().await;
+    assert_eq!(harness.fake.calls("POST", RECOVER).len(), 1);
+
+    // A truthful receipt afterwards is reported, once.
+    harness.fake.set_recovery_receipt_agent(None);
+    harness.fake.change_agent_metadata(NAME, |metadata| {
+        metadata.as_object_mut().unwrap().remove("owner_hash");
+    });
+    harness.core.credit_agents().await;
+    assert_eq!(harness.fake.calls("POST", RECOVER).len(), 2);
+    let restored = |events: &[Value]| {
+        events
+            .iter()
+            .filter(|event| event.to_string().contains("Restored the registered owner"))
+            .count()
+    };
+    for _ in 0..100 {
+        client.ok("status.get", json!({})).await;
+        if restored(&client.events) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(restored(&client.events), 1);
     harness.stop().await;
 }
 
