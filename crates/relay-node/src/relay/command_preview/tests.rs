@@ -731,3 +731,25 @@ fn a_reference_in_a_quoted_script_stays_visible() {
     assert_eq!(redact("bash -c 'PASSWORD=$DB_PASSWORD'").1, 0);
     hides("env 'PASSWORD=$ABC' ./run", "$ABC");
 }
+
+// Review findings on 626f2e76 (#2548).
+#[test]
+fn a_shell_script_is_found_past_the_shells_options() {
+    hides("bash --noprofile -c 'redis-cli -a hunter2'", "hunter2");
+    hides("docker exec db sh -c 'mysql -u root -p hunter2'", "hunter2");
+}
+
+#[test]
+fn a_dash_led_password_after_its_name_is_hidden() {
+    hides(
+        "echo 'machine h login u password -hunter2' > ~/.netrc",
+        "-hunter2",
+    );
+    hides("curl -o password -u admin:hunter2 https://host", "hunter2");
+}
+
+#[test]
+fn only_a_confirmed_shell_script_keeps_a_single_quoted_reference() {
+    hides("grep -c 'PASSWORD=$ABC' .env", "$ABC");
+    assert_eq!(redact("bash -c 'PASSWORD=$DB_PASSWORD'").1, 0);
+}

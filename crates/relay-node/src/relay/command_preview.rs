@@ -540,13 +540,18 @@ fn words(text: &str, spans: &mut Vec<Range<usize>>) {
         let raw = &text[word.range.clone()];
         // A subshell, a substitution, or a quoted script (`bash -c '…'`)
         // starts a command; any other quoted word is an argument.
+        // A quoted script after a shell's `-c` (`bash -c '…'`, `bash
+        // --noprofile -c '…'`, `docker exec db sh -c '…'`).
+        let script = raw.starts_with(['"', '\''])
+            && script_flag(previous_core)
+            && (shell(before_previous) || program.as_deref().is_some_and(shell));
         let starts_nested = raw.starts_with(['(', '`'])
             || raw.starts_with("$(")
+            || script
             || (raw.starts_with(['"', '\''])
-                && ((script_flag(previous_core) && shell(before_previous))
-                    || program
-                        .as_deref()
-                        .is_some_and(|p| QUOTED_COMMAND.contains(&p))));
+                && program
+                    .as_deref()
+                    .is_some_and(|p| QUOTED_COMMAND.contains(&p)));
         before_previous = previous_core;
         previous_core = core;
         if ends_command(previous_end..word.range.start, text, &quoted) {
@@ -559,18 +564,23 @@ fn words(text: &str, spans: &mut Vec<Range<usize>>) {
         // A long option right after a flag means the flag took no value:
         // read it as a flag in its own right. A short one may be the value
         // (`--password -hunter2`).
-        let pending = next.take().filter(|pending| {
-            !raw.starts_with("--") && !(*pending == Next::Named && raw.starts_with('-'))
-        });
+        let pending = next
+            .take()
+            .filter(|pending| *pending == Next::Named || !raw.starts_with("--"));
         if let Some(pending) = pending {
             match pending {
                 Next::AfterColon => after_colon(text, word, word.range.start, spans),
                 Next::UnlessNumber if port_like(core) || raw.starts_with('-') => {}
                 Next::Value | Next::UnlessNumber | Next::Named => hide_word(text, word, spans),
             }
-            // A value is never a program.
-            new_segment = false;
-            continue;
+            // A word that may name a credential (`password`) may be a file
+            // name too: a flag after it is hidden as the possible password
+            // and still read as a flag (`-o password -u admin:pw`).
+            if !(pending == Next::Named && raw.starts_with('-')) {
+                // A value is never a program.
+                new_segment = false;
+                continue;
+            }
         }
 
         // `--` ends a program's options: what follows may be another
@@ -604,7 +614,7 @@ fn words(text: &str, spans: &mut Vec<Range<usize>>) {
             new_segment = true;
         }
 
-        assignments(text, word, spans);
+        assignments(text, word, script, spans);
         headers(text, word, &words[index + 1..], spans);
 
         let boolean = lower.starts_with("--no-") || lower.starts_with("--with-");
@@ -762,7 +772,7 @@ fn hide_word(text: &str, word: &Word, spans: &mut Vec<Range<usize>>) {
 
 /// `NAME=value`, `--flag=value` and `?name=value` in `word` whose name is
 /// sensitive.
-fn assignments(text: &str, word: &Word, spans: &mut Vec<Range<usize>>) {
+fn assignments(text: &str, word: &Word, script: bool, spans: &mut Vec<Range<usize>>) {
     let bytes = text.as_bytes();
     let mut search = word.range.start;
     while let Some(offset) = text[search..word.range.end].find('=') {
@@ -799,8 +809,7 @@ fn assignments(text: &str, word: &Word, spans: &mut Vec<Range<usize>>) {
         // `"TOKEN=a b"`: the whole assignment is quoted, so its value runs
         // to that quote's end; in a quoted script (`bash -c '…'`) it ends
         // with its word, as that script's shell reads it.
-        let in_script = open_quote(text, word).is_some()
-            && words_before(text, word.range.start).is_some_and(script_flag);
+        let in_script = script && open_quote(text, word).is_some();
         let reaches_end = span.end == word.range.end
             || span.end == limit
             || bytes
@@ -815,7 +824,6 @@ fn assignments(text: &str, word: &Word, spans: &mut Vec<Range<usize>>) {
         // Inside single quotes (`'PASSWORD=$ABC'`), `$ABC` is literal text,
         // unless the quotes hold a script whose shell expands it
         // (`bash -c 'PASSWORD=$ABC ./run'`).
-        let script = words_before(text, word.range.start).is_some_and(script_flag);
         let single = single || (text.as_bytes()[word.range.start] == b'\'' && !script);
         push_value(text, span, single, spans);
     }
@@ -857,18 +865,6 @@ fn shell_value(text: &str, start: usize, limit: usize) -> (Range<usize>, bool) {
         return value_span(text, start, i, b"");
     }
     (start..i, false)
-}
-
-/// The core of the word that ends right before `start`, if any.
-fn words_before(text: &str, start: usize) -> Option<&str> {
-    let before = text[..start].trim_end();
-    let word_start = before
-        .char_indices()
-        .rev()
-        .find(|(_, c)| c.is_whitespace())
-        .map_or(0, |(i, c)| i + c.len_utf8());
-    let word = &before[word_start..];
-    (!word.is_empty()).then_some(word)
 }
 
 /// `Authorization: value`, `"token": "value"` and other sensitive headers
