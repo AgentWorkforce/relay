@@ -738,13 +738,16 @@ describe('runWorkflow code sync', () => {
       await writeFile(archivePath, s3SendMock.mock.calls[0][0].input.Body);
       const cwd = path.join(outDir, 'out');
       await mkdir(cwd);
-      // Same options as the cloud worker, which unpacks this archive.
+      // The cloud worker also unpacks this archive with these safety options.
       await tar.extract({ file: archivePath, cwd, strict: true, preservePaths: false });
       const entries = await readdir(cwd, { recursive: true, withFileTypes: true });
       const files = entries.filter((entry) => entry.isFile()).map((e) => path.join(e.parentPath, e.name));
       return Object.fromEntries(
         await Promise.all(
-          files.map(async (file) => [path.relative(cwd, file), await readFile(file, 'utf-8')] as const)
+          files.map(async (file) => {
+            const name = path.relative(cwd, file).split(path.sep).join('/');
+            return [name, await readFile(file, 'utf-8')] as const;
+          })
         )
       );
     } finally {
