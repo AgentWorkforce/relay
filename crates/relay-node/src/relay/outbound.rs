@@ -59,6 +59,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 mod caller;
+pub(crate) use caller::WAIT as CALLER_CONTEST_WAIT;
 pub mod channels;
 mod connect_send;
 mod credential_lease;

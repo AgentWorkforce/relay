@@ -1,0 +1,10 @@
+{
+  "number": 2559,
+  "title": "fix(relay-node): verify the Antigravity app once per caller lookup",
+  "author": "khaliqgant",
+  "mergedAt": "2026-12-24T14:04:24Z",
+  "mergeCommit": "8574d2fa7be98db7b4c6e3825ae2982397743503",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

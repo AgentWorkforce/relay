@@ -50,6 +50,8 @@ pub struct FakeProcesses {
     pub trusted_copilot_bundles: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_antigravity: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_antigravity_bundles: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    /// How often an Antigravity bundle was verified.
+    pub antigravity_bundle_checks: std::sync::atomic::AtomicUsize,
     /// Executables that count as Google's `agy` CLI.
     pub trusted_antigravity_cli: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     pub trusted_cursor: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
@@ -172,6 +174,8 @@ impl ProcessTable for FakeProcesses {
             .contains(executable)
     }
     fn is_trusted_antigravity_bundle(&self, bundle: &Path) -> bool {
+        self.antigravity_bundle_checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.trusted_antigravity_bundles
             .lock()
             .unwrap_or_else(|e| e.into_inner())
