@@ -64,6 +64,12 @@ impl LocalSessions {
             .environment_var(holder.pid, crate::relay::opencode_serve::MARKER)
             .is_some()
         {
+            // A managed binding can exist without an agent registration.
+            // Keep native-only claims on the session route so the bridge
+            // cannot treat an unregistered managed shell as the person.
+            if caller_use == CallerUse::PersonGuard && relay.is_none() {
+                return None;
+            }
             return crate::relay::opencode::managed::caller(
                 self.managed.as_deref()?,
                 &self.config.opencode,

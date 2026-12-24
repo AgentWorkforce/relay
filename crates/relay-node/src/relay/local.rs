@@ -8116,6 +8116,21 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
             sessions.caller_for_person_guard(670),
             Err(CallerMiss::Unattributed)
         ));
+        // The walk captured the holder before its PID was reused. The
+        // old registry and caller still exist when we check the binding.
+        let caller = world.table.process(670).unwrap();
+        let holder = world.table.process(600).unwrap();
+        let original = world.table.process_record(600).unwrap();
+        let mut restarted = original.clone();
+        restarted.start += 1;
+        world.table.insert(600, restarted);
+        assert!(
+            sessions
+                .opencode_caller(caller, holder, CallerUse::Session)
+                .is_none(),
+            "a plugin record cannot vouch for a reused holder PID"
+        );
+        world.table.insert(600, original);
         world.table.insert(671, shell(671, Some(outer)));
         assert!(matches!(
             sessions.caller(671),
@@ -8526,6 +8541,14 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
         assert!(sessions.caller_target(612).is_err());
         assert_eq!(sessions.caller(610).unwrap().target, target);
         assert_eq!(sessions.caller(613).unwrap().target, target);
+        assert_eq!(
+            sessions.caller_for_person_guard(610).unwrap().target,
+            target
+        );
+        assert!(matches!(
+            sessions.caller_for_person_guard(613),
+            Err(CallerMiss::Unattributed)
+        ));
         assert!(sessions.caller_target(614).is_err());
         // A nested OpenCode can inherit the native ID from its parent. The
         // unchanged value does not identify a tool of this server.
@@ -8559,6 +8582,17 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
         world.table.insert(617, v2_tool);
         assert!(matches!(
             sessions.caller_target(617),
+            Err(CallerMiss::Unattributed)
+        ));
+        // Even a Relay tag that matches the binding cannot win an
+        // unexplained conflict with a fresh, different native ID.
+        let mut conflicting = tool(Some("ses_exact"));
+        conflicting
+            .environment
+            .insert("OPENCODE_SESSION_ID".into(), "ses_unknown".into());
+        world.table.insert(618, conflicting);
+        assert!(matches!(
+            sessions.caller(618),
             Err(CallerMiss::Unattributed)
         ));
         let injector = LocalInjector::new(

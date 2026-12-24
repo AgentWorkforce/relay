@@ -19,6 +19,9 @@ is missing or inherited from an outer session, and verifies it against the
 nearest OpenCode process's plugin record or managed binding. A process
 holding several sessions needs a session send token. A reply recovered from
 conflicting tags still requires session-level authorization.
+On a managed server, a native ID alone identifies replies through the
+session socket. The person-action bridge refuses a managed shell that
+supplies only a native ID.
 
 ## Questions on a server Agent Relay runs
 
