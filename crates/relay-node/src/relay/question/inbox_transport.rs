@@ -782,6 +782,25 @@ signed in"
             .read(|store| store.registration_for(&target).cloned())
             .filter(|registration| registration.agent_id == agent_id)
         else {
+            // A spawn that sent the question as its agent before saving its
+            // registration (`spawn::intents::started_unsaved`) still holds
+            // the session: the answer waits for that registration, until
+            // the question expires.
+            let (app_data_dir, held) = (self.config.app_data_dir.clone(), target.clone());
+            let starting = tokio::task::spawn_blocking(move || {
+                crate::relay::spawn::intents::started_unsaved(&app_data_dir, &held)
+            })
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|(registration, _)| registration.agent_id == agent_id);
+            if starting {
+                if reopen(reference) {
+                    self.expire_question(reference).await;
+                    return Delivered::Done;
+                }
+                return Delivered::Later;
+            }
             // The session is gone, or is another agent now: nobody to tell.
             if let Some(record) = records().get_mut(reference) {
                 record.state = State::Expired;
@@ -1105,6 +1124,84 @@ filed them and nothing here reads their answer now"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An owner can answer a question a spawned agent asked as its spawn's
+    /// agent before the spawn saved its registration: the answer waits for
+    /// that registration while the spawn's intent holds the session, and is
+    /// dropped as before once nothing holds it.
+    #[tokio::test]
+    async fn an_answer_before_the_spawn_saves_its_registration_waits_for_it() {
+        use crate::relay::question::tests::{core_with, registration, relaycast};
+        use crate::relay::spawn::intents;
+        use crate::relay::store::Target;
+        let (base, _hits) = relaycast(false);
+        let target = Target::new(SessionKind::Grok, "01a2ac49-1111-7c12-84ab-3ea665a6557d");
+        let asker = registration("asker-early", target.clone(), &base);
+        let (core, _temp) = core_with(
+            &base,
+            &asker,
+            true,
+            crate::relay::daemon::Plugins::default(),
+        );
+        core.store
+            .remember(|store| store.registrations.retain(|r| r.target != target))
+            .unwrap();
+        let open = |base_key: &str| {
+            let record = Record {
+                target: target.clone(),
+                agent_id: asker.agent_id.clone(),
+                agent: asker.name.clone(),
+                inbox: owner_inbox::INBOX.into(),
+                inbox_id: String::new(),
+                base_key: base_key.into(),
+                input_hash: "early".into(),
+                expires: Instant::now() + TTL,
+                state: State::Open,
+                questions: Vec::new(),
+                via: Via::Session,
+                sending: false,
+                notified: false,
+                answered_in_session: false,
+                items: Vec::new(),
+            };
+            match reserve(record).unwrap() {
+                Reserved::Send { reference, .. } => {
+                    opened(&reference);
+                    reference
+                }
+                _ => panic!("not reserved"),
+            }
+        };
+        let answer = vec![text::Answer {
+            values: vec!["Yes".into()],
+            shown: "Yes".into(),
+            brief: None,
+        }];
+
+        // The spawn still holds the session as this agent: kept for later.
+        let mut intent = intents::tests::intent("asker-early");
+        intent.target = Some(target.clone());
+        intent.created_ms = chrono::Utc::now().timestamp_millis();
+        intent.agent_id = Some(asker.agent_id.clone());
+        intent.token = Some(crate::relay::workspace::Secret::new("at_live_early"));
+        intents::put(&core.config.app_data_dir, &intent).unwrap();
+        let waiting = open("question-early-1");
+        assert!(matches!(
+            core.deliver_inbox_answers(&waiting, &answer).await,
+            Delivered::Later
+        ));
+        assert_eq!(records().get(&waiting).map(|r| r.state), Some(State::Open));
+
+        // Nothing holds it any more: nobody to tell, as before.
+        intent.ended = true;
+        intents::put(&core.config.app_data_dir, &intent).unwrap();
+        let gone = open("question-early-2");
+        assert!(matches!(
+            core.deliver_inbox_answers(&gone, &answer).await,
+            Delivered::Done
+        ));
+        assert_eq!(records().get(&gone).map(|r| r.state), Some(State::Expired));
+    }
 
     #[test]
     fn failing_reads_back_off_but_not_near_the_end() {

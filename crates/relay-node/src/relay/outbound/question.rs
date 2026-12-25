@@ -77,7 +77,12 @@ impl Outbound {
                 });
                 match tokio::time::timeout(INTENT_READ, read).await {
                     Ok(Ok(Some((registration, token)))) => (registration, Some(token)),
-                    _ => return Err(error),
+                    // The spawn may have saved its registration and ended
+                    // its intent between the two reads: one last look.
+                    _ => match lookup(&session.target) {
+                        Some(registration) => (registration, None),
+                        None => return Err(error),
+                    },
                 }
             }
             Err(error) => return Err(error),
