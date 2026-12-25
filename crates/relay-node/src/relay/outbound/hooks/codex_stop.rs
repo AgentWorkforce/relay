@@ -241,7 +241,7 @@ impl Outbound {
             .get("turn_id")
             .and_then(Value::as_str)
             .filter(|turn| !turn.is_empty())
-            .ok_or_else(OutboundError::not_a_session)?
+            .ok_or_else(|| OutboundError::not_a_session())?
             .to_string();
         let directory = self.core.plugins.sessions.clone();
         let injector = self.core.plugins.injector.clone();
@@ -326,7 +326,7 @@ impl Outbound {
     }
 
     /// Agent Relay's Codex hook at PreToolUse, which `hooks.json` runs for
-    /// `request_user_input` alone: with question escalation on, the question
+    /// `request_user_input` and 0.180's `request_user_input_async` alone: with question escalation on, the question
     /// goes to the question inbox and the tool call is refused with the
     /// reason, so the session keeps working and the answer arrives as a
     /// message. Only the thread's running turn, held by the trusted Codex
@@ -343,8 +343,12 @@ impl Outbound {
         budget: std::time::Duration,
         arrived: std::time::Instant,
     ) -> Result<Value, OutboundError> {
-        use crate::relay::codex::stop_hook::QUESTION_TOOL;
-        if fields.get("tool_name").and_then(Value::as_str) != Some(QUESTION_TOOL) {
+        use crate::relay::codex::stop_hook::QUESTION_TOOLS;
+        if !fields
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .is_some_and(|tool| QUESTION_TOOLS.contains(&tool))
+        {
             return Ok(json!({}));
         }
         let Some(input) = fields.get("tool_input").filter(|input| input.is_object()) else {
@@ -358,7 +362,7 @@ impl Outbound {
             .get("turn_id")
             .and_then(Value::as_str)
             .filter(|turn| !turn.is_empty())
-            .ok_or_else(OutboundError::not_a_session)?
+            .ok_or_else(|| OutboundError::not_a_session())?
             .to_string();
         let directory = self.core.plugins.sessions.clone();
         let caller = thread.clone();
@@ -577,7 +581,7 @@ impl Outbound {
             (_, None) => Ok(default),
             (Some(homes), Some(claim)) => homes
                 .for_claim(Some(&claim))
-                .ok_or_else(OutboundError::not_a_session),
+                .ok_or_else(|| OutboundError::not_a_session()),
             // A core that manages one Codex home alone has one inbox: every
             // hook, which now always names its home, is answered from it,
             // as before homes were named. The thread proof still applies.
@@ -1544,6 +1548,46 @@ mod tests {
                 store.extras.question_escalation_inbox = Some("triage".into());
             })
             .unwrap();
+    }
+
+    /// Codex 0.180's `request_user_input_async` (`fixtures/questions/codex-
+    /// 0.180-...`, captured live from an app-server thread): its question is
+    /// sent and the tool refused with the reason, as `request_user_input`'s
+    /// is. Unrefused, Codex answers `{"accepted":true}` and raises no
+    /// request any other route could take.
+    #[tokio::test]
+    async fn the_question_hook_takes_codex_0_180s_async_question() {
+        let (base, hits) = crate::relay::question::tests::relaycast(false);
+        let (_temp, outbound, _) = fixture();
+        let captured: Value = serde_json::from_str(include_str!(
+            "../../fixtures/questions/codex-0.180-pre-tool-use-request-user-input-async.json"
+        ))
+        .unwrap();
+        let tool = captured["input"]["tool_name"].as_str().unwrap();
+        assert_eq!(tool, "request_user_input_async");
+        let input = captured["input"]["tool_input"].clone();
+        register(&outbound, &base);
+        let answer = outbound
+            .codex_stop_hook(
+                42,
+                outbound.uid,
+                &question(tool, input, Some("question-turn")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert!(answer["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .starts_with("Sent to @triage over Agent Relay as question q"));
+        let sent = hits
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|hit| hit.starts_with("POST /v1/dm"))
+            .cloned()
+            .expect("sent");
+        assert!(sent.contains("Pick a colour?"), "{sent}");
     }
 
     #[tokio::test]

@@ -1,0 +1,10 @@
+{
+  "number": 2565,
+  "title": "fix(relay-node): send a spawned Grok's first-turn question at once as its spawn's agent",
+  "author": "miyaontherelay",
+  "mergedAt": "2026-12-25T12:47:51Z",
+  "mergeCommit": "fa4aa93b20217ccc8e75bd5ad1adbeeca89f41e4",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}

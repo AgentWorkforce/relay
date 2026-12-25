@@ -105,7 +105,7 @@ pub(crate) fn redact(message: &str) -> String {
     redact_uncapped(message).chars().take(1024).collect()
 }
 
-fn redact_uncapped(message: &str) -> String {
+pub(crate) fn redact_uncapped(message: &str) -> String {
     let secrets = std::env::vars().filter_map(|(key, value)| {
         let key = key.to_ascii_lowercase();
         (sensitive(&key) && value.len() >= 4).then_some(value)

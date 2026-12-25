@@ -216,10 +216,13 @@ pub fn codex_questions(params: &Value) -> Option<Vec<Question>> {
 /// The questions in Codex's `request_user_input` arguments, as its
 /// PreToolUse hook gives them (`tool_input`): `{questions: [{id, header,
 /// question, options: [{label, description}]}]}`. Codex adds a free-text
-/// choice to every one itself, so each takes text. `None` for anything
-/// else, so the question is shown as usual.
+/// choice to every one itself, so each takes text. Codex 0.180's
+/// `request_user_input_async` arguments (`codex_async_questions`) are read
+/// too. `None` for anything else, so the question is shown as usual.
 pub fn codex_tool_questions(input: &Value) -> Option<Vec<Question>> {
-    let questions = codex_questions(input)?;
+    let Some(questions) = codex_questions(input) else {
+        return codex_async_questions(input);
+    };
     Some(
         questions
             .into_iter()
@@ -229,6 +232,51 @@ pub fn codex_tool_questions(input: &Value) -> Option<Vec<Question>> {
             })
             .collect(),
     )
+}
+
+/// The questions in Codex 0.180's `request_user_input_async` arguments, as
+/// its PreToolUse hook gives them: `{questions: [{title, options: [label]}]}`.
+/// The answer reaches Codex as the person's next message, so each question
+/// takes text. Strict: any other shape, or a question with no title, is
+/// `None`, and the tool runs as usual.
+fn codex_async_questions(input: &Value) -> Option<Vec<Question>> {
+    let asked = input["questions"].as_array()?;
+    if asked.is_empty() || asked.len() > MAX_QUESTIONS {
+        return None;
+    }
+    asked
+        .iter()
+        .map(|question| {
+            let text = string(&question["title"]);
+            if text.is_empty() {
+                return None;
+            }
+            let options = match question.get("options") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(options)) if options.len() <= MAX_OPTIONS => options
+                    .iter()
+                    .map(|option| {
+                        option.as_str().map(|label| Choice {
+                            label: label.trim().to_string(),
+                            description: String::new(),
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?
+                    .into_iter()
+                    .filter(|choice| !choice.label.is_empty())
+                    .collect(),
+                Some(_) => return None,
+            };
+            Some(Question {
+                id: String::new(),
+                header: String::new(),
+                text,
+                options,
+                multi: false,
+                free: true,
+            })
+        })
+        .collect()
 }
 
 /// The questions in Antigravity's `ask_question` arguments (agy 1.6.1):

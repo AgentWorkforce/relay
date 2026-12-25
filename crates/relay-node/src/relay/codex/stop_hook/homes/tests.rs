@@ -148,7 +148,7 @@ fn every_shared_home_gets_the_join_matcher_for_this_builds_mcp_entry() {
             serde_json::from_slice(&std::fs::read(home.join("hooks.json")).unwrap()).unwrap();
         assert_eq!(
             hooks["hooks"][super::super::QUESTION_EVENT][0]["matcher"],
-            "^(request_user_input|mcp__agent[-_]relay[-_]alpha__join_relay)$",
+            "^(request_user_input(_async)?|mcp__agent[-_]relay[-_]alpha__join_relay)$",
             "{}",
             home.display()
         );

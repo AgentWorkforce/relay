@@ -720,7 +720,7 @@ mod tests {
             .collect();
         assert_eq!(
             matchers,
-            ["^(request_user_input|mcp__agent[-_]relay[-_]alpha__join_relay)$"],
+            ["^(request_user_input(_async)?|mcp__agent[-_]relay[-_]alpha__join_relay)$"],
             "{hooks}"
         );
     }

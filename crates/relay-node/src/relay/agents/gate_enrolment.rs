@@ -115,22 +115,43 @@ impl GateCleanup {
 impl Core {
     /// Enrols `name` at `gate_url` for a new registration: a fresh recovery
     /// proof, the device token as the bearer. Nothing is sent for a `ctl:`
-    /// name (relaygate's reserved control names) or when signed out.
+    /// name (relaygate's reserved control names) or when signed out. An
+    /// attributed registration must match the person relaygate authenticated.
     pub(crate) async fn enrol_at_gate(
         &self,
         gate_url: &str,
         name: &str,
+        expected_user_id: Option<&str>,
     ) -> Result<(crate::relay::sdk_gaps::GateRegistration, GateEnrolment), RpcError> {
         if name.starts_with("ctl:") {
             return Err(RpcError::invalid_params(format!(
                 "@{name} is reserved: names starting with ctl: cannot be registered."
             )));
         }
+        let generation = self.plugins.cloud.identity_sync_generation();
         let device = self.device_token().await?;
+        let owner_changed = || {
+            RpcError::new(
+                ErrorKind::NotSignedIn,
+                "Sign in as this agent's registered owner to enrol it through relaygate.",
+            )
+        };
+        if expected_user_id.is_some_and(|user_id| {
+            self.agent_owner()
+                .is_none_or(|owner| owner.user_id != user_id)
+                || self.plugins.cloud.identity_sync_generation() != generation
+        }) {
+            return Err(owner_changed());
+        }
         let recovery = self.gate_recovery_for(gate_url, name)?;
         let issued = gate_register(gate_url, &device, name, recovery.expose())
             .await
             .map_err(|error| gate_rpc_error(&error, name))?;
+        if expected_user_id.is_some_and(|user_id| issued.user_id != user_id) {
+            self.undo_gate_enrolment(gate_url, &issued.token, name, &issued.agent_id)
+                .await;
+            return Err(owner_changed());
+        }
         let enrolment = GateEnrolment::issued(recovery, chrono::Utc::now(), issued.expires_at);
         Ok((issued, enrolment))
     }
@@ -222,7 +243,14 @@ impl Core {
         registration: &Registration,
         alias: &str,
     ) -> Result<AgentAlias, RpcError> {
-        let (issued, enrolment) = self.enrol_at_gate(&registration.base_url, alias).await?;
+        let owner = self.registered_owner(registration);
+        let (issued, enrolment) = self
+            .enrol_at_gate(
+                &registration.base_url,
+                alias,
+                owner.as_ref().map(|owner| owner.user_id.as_str()),
+            )
+            .await?;
         Ok(AgentAlias {
             owner_input_generation: None,
             name: alias.to_owned(),
@@ -354,8 +382,11 @@ impl Core {
     }
 
     fn gate_agent_held(&self, agent_id: &str) -> bool {
-        self.store
-            .read(|s| s.registrations.iter().any(|r| r.agent_id == agent_id))
+        self.store.read(|s| {
+            s.registrations
+                .iter()
+                .any(|r| r.agent_ids().iter().any(|id| id == agent_id))
+        })
     }
 
     /// Whether a registration here holds gate agent `agent_id` or the name
@@ -772,7 +803,9 @@ impl Core {
 
     /// Tells relaygate what gate agent `registration` is (`PATCH
     /// /v1/agent` with its own token): the session metadata a workspace-key
-    /// install sends with its register, plus `extra` and its status. Each
+    /// install sends with its register, the owner it was registered for
+    /// included (never whoever is signed in now), plus `extra` and its
+    /// status. Each
     /// of its names patches itself (relaygate lets an agent change itself
     /// only): an alias with its own token, naming the agent it is an alias
     /// of. A name it does not hold answers `Ok` with nothing sent. A token
@@ -786,10 +819,26 @@ impl Core {
         extra: Option<Map<String, Value>>,
         status: &str,
     ) -> relaycast::Result<()> {
+        let agent_id = if name == registration.name {
+            &registration.agent_id
+        } else if let Some(alias) = registration
+            .alias
+            .iter()
+            .chain(registration.retired())
+            .find(|alias| alias.name == name)
+        {
+            &alias.agent_id
+        } else {
+            return Ok(());
+        };
         let held_token = || {
             self.store.read(|s| {
                 s.credential_named(name)
-                    .filter(|(held, _)| held.target == registration.target)
+                    .filter(|(held, _)| {
+                        held.target == registration.target
+                            && &held.agent_id == agent_id
+                            && held.base_url == registration.base_url
+                    })
                     .map(|(_, token)| token)
             })
         };
@@ -810,7 +859,7 @@ impl Core {
                 "relaygate asked to wait before the next update".into(),
             ));
         }
-        let owner = self.agent_owner();
+        let owner = self.registered_owner(registration);
         let mut metadata = self.metadata(
             &registration.target,
             &registration.title,
@@ -832,6 +881,11 @@ impl Core {
             // the patch stays pending and is sent on a later pass.
             let lock = self.gate_locks.get(name);
             if let Ok(_renewing) = lock.clone().try_lock_owned() {
+                // The failed patch may have outlived this registration. A
+                // new token is usable only for the same gate agent.
+                if held_token().is_none() {
+                    return Ok(());
+                }
                 if self.renew_gate_locked(name, Some(&token)).await == Renewal::Renewed {
                     if let Some(next) = held_token() {
                         result = gate_patch_self(base, &next, &patch).await;

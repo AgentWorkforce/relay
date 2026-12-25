@@ -13,27 +13,27 @@
 //! - **arguments**: the kernel's command line, split with
 //!   `CommandLineToArgvW`. **Environment and folder** still use sysinfo,
 //!   which reads them from the process's PEB.
-//! - **open files**: the system handle table, each of the process's handles
+//! - **open files**: a fresh snapshot of the process's handles. Handles are
 //!   duplicated into this one; only disk files are named (`GetFileType`
 //!   first, so a pipe, whose name query can block, is never asked), and
 //!   their creation time is read from the duplicated handle, so a path
 //!   replaced since cannot change it. The walk runs on a thread of its own
-//!   and is abandoned after `OPEN_FILES_TIMEOUT`.
+//!   within a shared concurrency limit and is abandoned after `OPEN_FILES_TIMEOUT`.
 //! - **TCP listeners**: `GetExtendedTcpTable`.
 //! - **terminal**: see `has_terminal`.
 
 use super::*;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStringExt;
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{mpsc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, LocalFree, DUPLICATE_SAME_ACCESS, FILETIME, HANDLE,
-    UNICODE_STRING, WAIT_OBJECT_0,
+    CloseHandle, DuplicateHandle, LocalFree, DUPLICATE_SAME_ACCESS, ERROR_NO_MORE_ITEMS,
+    ERROR_SUCCESS, FILETIME, HANDLE, UNICODE_STRING, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
@@ -43,15 +43,62 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileTime, GetFileType, GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, FILE_TYPE_DISK,
     SYNCHRONIZE, VOLUME_NAME_DOS,
 };
+use windows_sys::Win32::System::Diagnostics::ProcessSnapshotting::{
+    PssCaptureSnapshot, PssFreeSnapshot, PssWalkMarkerCreate, PssWalkMarkerFree, PssWalkSnapshot,
+    HPSS, HPSSWALK, PSS_CAPTURE_HANDLES, PSS_HANDLE_ENTRY, PSS_WALK_HANDLES,
+};
 use windows_sys::Win32::System::ProcessStatus::K32EnumProcesses;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
-    WaitForSingleObject, PROCESS_DUP_HANDLE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    WaitForSingleObject, PROCESS_DUP_HANDLE, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
-/// How long one walk of a process's open handles may take.
+/// How long a caller can wait for a slot and a walk of a process's handles.
 const OPEN_FILES_TIMEOUT: Duration = Duration::from_secs(5);
+/// A file-name query can still block in a filesystem driver after its caller
+/// times out. Keep its slot occupied until the worker actually exits.
+const MAX_OPEN_FILES_WALKS: usize = 8;
+static OPEN_FILES_WALKS: OpenFilesWalks = OpenFilesWalks {
+    active: Mutex::new(0),
+    available: Condvar::new(),
+};
+
+#[derive(Default)]
+struct OpenFilesWalks {
+    active: Mutex<usize>,
+    available: Condvar,
+}
+
+struct OpenFilesSlot<'a>(&'a OpenFilesWalks);
+
+impl OpenFilesWalks {
+    fn acquire(&self, deadline: Instant) -> Result<OpenFilesSlot<'_>, OpenFilesError> {
+        let mut active = self.active.lock().unwrap();
+        while *active >= MAX_OPEN_FILES_WALKS {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(OpenFilesError::Saturated)?;
+            active = self.available.wait_timeout(active, remaining).unwrap().0;
+        }
+        if Instant::now() >= deadline {
+            // We may be the only waiter a finished walk woke. Pass that
+            // wake to another waiter while the slot is still free.
+            self.available.notify_one();
+            return Err(OpenFilesError::TimedOut);
+        }
+        *active += 1;
+        Ok(OpenFilesSlot(self))
+    }
+}
+
+impl Drop for OpenFilesSlot<'_> {
+    fn drop(&mut self) {
+        *self.0.active.lock().unwrap() -= 1;
+        self.0.available.notify_one();
+    }
+}
 
 /// `OpenProcess`'s error for a pid no process has.
 const ERROR_INVALID_PARAMETER: i32 = windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER as i32;
@@ -322,6 +369,65 @@ fn creation_ns(handle: HANDLE) -> Option<i128> {
         .map(|ticks| i128::from(ticks) * 100)
 }
 
+struct HandleSnapshot(HPSS);
+
+impl Drop for HandleSnapshot {
+    fn drop(&mut self) {
+        // SAFETY: the snapshot was captured into the current process.
+        unsafe { PssFreeSnapshot(GetCurrentProcess(), self.0) };
+    }
+}
+
+struct HandleWalk(HPSSWALK);
+
+impl Drop for HandleWalk {
+    fn drop(&mut self) {
+        // SAFETY: this is the walk marker created for this walk.
+        unsafe { PssWalkMarkerFree(self.0) };
+    }
+}
+
+/// Get just this process's handle values. Do not capture names in the
+/// snapshot: the file type must be checked before asking for a name.
+fn process_handles(process: &Owned, deadline: Instant) -> Result<Vec<usize>, OpenFilesError> {
+    let mut snapshot = std::ptr::null_mut();
+    // SAFETY: process is live as a handle and snapshot points to writable storage.
+    if unsafe { PssCaptureSnapshot(process.0, PSS_CAPTURE_HANDLES, 0, &mut snapshot) }
+        != ERROR_SUCCESS
+    {
+        return Err(OpenFilesError::Unavailable);
+    }
+    let snapshot = HandleSnapshot(snapshot);
+
+    let mut walk = std::ptr::null_mut();
+    // SAFETY: null chooses the default allocator. The output is writable.
+    if unsafe { PssWalkMarkerCreate(std::ptr::null(), &mut walk) } != ERROR_SUCCESS {
+        return Err(OpenFilesError::Unavailable);
+    }
+    let walk = HandleWalk(walk);
+    let mut handles = Vec::new();
+    let mut entry = PSS_HANDLE_ENTRY::default();
+    while Instant::now() < deadline {
+        // SAFETY: the snapshot and marker are owned for this walk. The buffer
+        // is a writable PSS_HANDLE_ENTRY, as required by PSS_WALK_HANDLES.
+        let status = unsafe {
+            PssWalkSnapshot(
+                snapshot.0,
+                PSS_WALK_HANDLES,
+                walk.0,
+                (&mut entry as *mut PSS_HANDLE_ENTRY).cast(),
+                std::mem::size_of::<PSS_HANDLE_ENTRY>() as u32,
+            )
+        };
+        match status {
+            ERROR_SUCCESS => handles.push(entry.Handle as usize),
+            ERROR_NO_MORE_ITEMS => return Ok(handles),
+            _ => return Err(OpenFilesError::Unavailable),
+        }
+    }
+    Err(OpenFilesError::TimedOut)
+}
+
 /// `SystemExtendedHandleInformation`, the handle table with full-width
 /// pids and handle values.
 const SYSTEM_EXTENDED_HANDLE_INFORMATION: i32 = 64;
@@ -353,9 +459,9 @@ struct HandleTableHeader {
 }
 
 /// The handle values `pid` holds, from the system handle table.
-fn handles_of(pid: u32) -> Vec<usize> {
+fn system_handles_of(pid: u32, deadline: Instant) -> Result<Vec<usize>, OpenFilesError> {
     let mut size: usize = 4 << 20;
-    loop {
+    while Instant::now() < deadline {
         let mut buffer = vec![0u64; size / 8];
         let mut needed = 0u32;
         // SAFETY: the buffer holds `size` bytes, aligned for the table.
@@ -370,41 +476,56 @@ fn handles_of(pid: u32) -> Vec<usize> {
         if status == STATUS_INFO_LENGTH_MISMATCH {
             size = (size * 2).max(needed as usize + (1 << 20));
             if size > MAX_HANDLE_TABLE {
-                return Vec::new();
+                return Err(OpenFilesError::Unavailable);
             }
             continue;
         }
         if status < 0 {
-            return Vec::new();
+            return Err(OpenFilesError::Unavailable);
         }
         let header = std::mem::size_of::<HandleTableHeader>();
         let room = (buffer.len() * 8).saturating_sub(header) / std::mem::size_of::<HandleEntry>();
-        // SAFETY: the kernel wrote a header and `count` entries, bounded by
-        // what the buffer can hold; entries start 8-byte aligned.
+        // SAFETY: the kernel wrote a header. Validate its entry count
+        // before reading the aligned entries.
         let entries = unsafe {
-            let count = (*(buffer.as_ptr() as *const HandleTableHeader))
-                .count
-                .min(room);
+            let count = (*(buffer.as_ptr() as *const HandleTableHeader)).count;
+            if count > room {
+                return Err(OpenFilesError::Unavailable);
+            }
             let first = (buffer.as_ptr() as *const u8).add(header) as *const HandleEntry;
             std::slice::from_raw_parts(first, count)
         };
-        return entries
+        return Ok(entries
             .iter()
             .filter(|entry| entry.process == pid as usize)
             .map(|entry| entry.handle)
-            .collect();
+            .collect());
     }
+    Err(OpenFilesError::TimedOut)
 }
 
 /// The disk files `pid` has open, with the creation time of each.
-fn open_disk_files(pid: u32) -> Vec<OpenedFile> {
-    let Some(process) = Owned::process(pid, PROCESS_DUP_HANDLE) else {
-        return Vec::new();
+fn open_disk_files(pid: u32, deadline: Instant) -> Result<Vec<OpenedFile>, OpenFilesError> {
+    let snapshot_process = Owned::process(pid, PROCESS_DUP_HANDLE | PROCESS_QUERY_INFORMATION);
+    let native_handles = snapshot_process
+        .as_ref()
+        .map_or(Err(OpenFilesError::Unavailable), |process| {
+            process_handles(process, deadline)
+        });
+    // Preserve evidence for a process that allows duplication but denies the
+    // query right, or if its per-process snapshot cannot be taken.
+    let process = snapshot_process
+        .or_else(|| Owned::process(pid, PROCESS_DUP_HANDLE))
+        .ok_or(OpenFilesError::Unavailable)?;
+    let handles = match native_handles {
+        Err(OpenFilesError::Unavailable) => system_handles_of(pid, deadline)?,
+        result => result?,
     };
     // SAFETY: the pseudo-handle of this process needs no closing.
     let me = unsafe { GetCurrentProcess() };
-    handles_of(pid)
+    let files = handles
         .into_iter()
+        .take_while(|_| Instant::now() < deadline)
         .filter_map(|handle| {
             let mut copy: HANDLE = std::ptr::null_mut();
             // SAFETY: duplicating a handle value of a process opened for it
@@ -436,7 +557,12 @@ fn open_disk_files(pid: u32) -> Vec<OpenedFile> {
                 path,
             })
         })
-        .collect()
+        .collect();
+    // An incomplete list cannot be used to prove a process holds one thread.
+    if Instant::now() >= deadline {
+        return Err(OpenFilesError::TimedOut);
+    }
+    Ok(files)
 }
 
 /// The listening TCP sockets of `family` (`AF_INET` or `AF_INET6`) as the
@@ -744,26 +870,50 @@ impl ProcessTable for SystemProcesses {
     }
 
     fn open_files(&self, pid: i32) -> Vec<PathBuf> {
-        self.opened_files(pid)
-            .into_iter()
-            .map(|file| file.path)
-            .collect()
+        self.scan_open_files(pid).unwrap_or_default()
     }
 
     fn opened_files(&self, pid: i32) -> Vec<OpenedFile> {
-        let Some(raw) = u32::try_from(pid).ok().filter(|pid| *pid > 0) else {
-            return Vec::new();
-        };
+        self.scan_opened_files(pid).unwrap_or_default()
+    }
+
+    fn scan_open_files(&self, pid: i32) -> Result<Vec<PathBuf>, OpenFilesError> {
+        Ok(self
+            .scan_opened_files(pid)?
+            .into_iter()
+            .map(|file| file.path)
+            .collect())
+    }
+
+    fn scan_opened_files(&self, pid: i32) -> Result<Vec<OpenedFile>, OpenFilesError> {
+        self.scan_opened_files_before(pid, Instant::now() + OPEN_FILES_TIMEOUT)
+    }
+
+    fn scan_opened_files_before(
+        &self,
+        pid: i32,
+        deadline: Instant,
+    ) -> Result<Vec<OpenedFile>, OpenFilesError> {
+        let raw = u32::try_from(pid)
+            .ok()
+            .filter(|pid| *pid > 0)
+            .ok_or(OpenFilesError::Unavailable)?;
+        let deadline = deadline.min(Instant::now() + OPEN_FILES_TIMEOUT);
+        let slot = OPEN_FILES_WALKS.acquire(deadline)?;
         let (send, receive) = mpsc::channel();
-        let started = std::thread::Builder::new()
+        let _worker = std::thread::Builder::new()
             .name("process-open-files".into())
             .spawn(move || {
-                let _ = send.send(open_disk_files(raw));
-            });
-        if started.is_err() {
-            return Vec::new();
-        }
-        receive.recv_timeout(OPEN_FILES_TIMEOUT).unwrap_or_default()
+                let _slot = slot;
+                let _ = send.send(open_disk_files(raw, deadline));
+            })
+            .map_err(|_| OpenFilesError::Unavailable)?;
+        receive
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => OpenFilesError::TimedOut,
+                mpsc::RecvTimeoutError::Disconnected => OpenFilesError::Unavailable,
+            })?
     }
 
     fn cwd(&self, pid: i32) -> Option<PathBuf> {
@@ -956,6 +1106,55 @@ mod tests {
 
     const FAKE_CODEX_LOCK: &str = "RELAY_TEST_FAKE_CODEX_LOCK";
     const FAKE_CODEX_THREAD: &str = "01A0E91E-DA81-7632-8367-789D27AF58BD";
+
+    #[test]
+    fn a_timed_out_handle_walk_holds_its_slot_until_it_exits() {
+        let walks = OpenFilesWalks::default();
+        let deadline = || Instant::now() + OPEN_FILES_TIMEOUT;
+        let _other_slots: Vec<_> = (1..MAX_OPEN_FILES_WALKS)
+            .map(|_| walks.acquire(deadline()).unwrap())
+            .collect();
+        std::thread::scope(|scope| {
+            let (entered, ready) = mpsc::channel();
+            let (release, finish) = mpsc::channel();
+            let (done, complete) = mpsc::channel();
+            let walks = &walks;
+            scope.spawn(move || {
+                let slot = walks.acquire(deadline()).unwrap();
+                entered.send(()).unwrap();
+                let _ = finish.recv();
+                drop(slot);
+                let _ = done.send(());
+            });
+            ready.recv_timeout(OPEN_FILES_TIMEOUT).unwrap();
+            assert_eq!(
+                complete.recv_timeout(Duration::ZERO),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            assert!(matches!(
+                walks.acquire(Instant::now() + Duration::from_millis(20)),
+                Err(OpenFilesError::Saturated)
+            ));
+            release.send(()).unwrap();
+            complete.recv_timeout(OPEN_FILES_TIMEOUT).unwrap();
+            assert!(walks.acquire(deadline()).is_ok());
+        });
+    }
+
+    #[test]
+    fn a_process_snapshot_includes_its_open_file_handle() {
+        use std::os::windows::io::AsRawHandle;
+
+        let process = Owned::process(
+            std::process::id(),
+            PROCESS_DUP_HANDLE | PROCESS_QUERY_INFORMATION,
+        )
+        .expect("the test process can be queried");
+        let file = tempfile::tempfile().unwrap();
+        let handles = process_handles(&process, Instant::now() + OPEN_FILES_TIMEOUT)
+            .expect("per-process snapshot");
+        assert!(handles.contains(&(file.as_raw_handle() as usize)));
+    }
 
     /// relay#2239: a real process image named `codex.exe` (this test binary,
     /// copied under a mixed-case folder with a space) holding a Codex writer

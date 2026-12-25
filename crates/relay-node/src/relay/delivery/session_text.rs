@@ -670,7 +670,9 @@ impl Core {
         let message = saved.unwrap_or(delivery);
         if owner {
             let text = with_attachments(
-                message.text.clone().unwrap_or_default(),
+                // Native messages have no attribution header. Keep a copied
+                // approval line in their body from becoming a core frame.
+                super::policy::frame::body(message.text.as_deref().unwrap_or_default()),
                 &message.attachments,
             );
             // These harnesses answer through the session socket, without

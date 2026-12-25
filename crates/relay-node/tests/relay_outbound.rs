@@ -279,6 +279,105 @@ async fn socket_owner_questions_use_the_calling_registration_and_private_cloud_i
     h.stop().await;
 }
 
+/// A renamed session asks with its alias's own id and token; its owner is
+/// still the one its registration was made for.
+#[tokio::test]
+async fn a_renamed_session_asks_owner_questions_only_as_its_registered_owner() {
+    let cloud = Arc::new(support::bridge::FakeCloud::new("test-owner"));
+    let h = Harness::start_inner(true, false, true, false, Some(cloud.clone())).await;
+    let sid = "1069773c-0824-4fad-b7f9-d3dc3c4ed149";
+    let chat = session(SessionKind::Copilot, sid, "/fixture/copilot-vscode");
+    h.sessions.0.lock().unwrap().push(chat.clone());
+    h.sessions.call_from(4500, chat.clone());
+    h.core
+        .register_session(&chat, Some("copilot-first"), None, false)
+        .await
+        .unwrap();
+    h.core
+        .register_session(&chat, Some("copilot-renamed"), None, false)
+        .await
+        .unwrap();
+    let alias = h.fake.agent("copilot-renamed").unwrap();
+    let path = "/workspaces/50587328-441d-4acb-b8f3-dbe1b3c5de99/messaging/owner-questions";
+    cloud.answer(
+        "POST",
+        path,
+        Ok(json!({"request_id":"huq_copilot1","status":"pending"})),
+    );
+    let ask = json!({
+        "sessionId": sid, "relayEvent": "before", "toolName": "ask_user",
+        "toolArgs": {"question":
+            r#"ask_owner_question {"question":"Which scope?","severity":"urgent","idempotency_key":"scope"}"#},
+    });
+    let asked = || -> Vec<Value> {
+        let calls = cloud.calls.lock().unwrap();
+        calls
+            .iter()
+            .filter_map(|(_, called, body)| (called == path).then(|| body.clone().unwrap()))
+            .collect()
+    };
+
+    let _ = h.call(4500, "POST", "/copilot/hook", ask.clone()).await;
+    assert_eq!(asked().len(), 1);
+    assert_eq!(asked()[0]["agent_id"], alias.id);
+
+    cloud.account.lock().unwrap().as_mut().unwrap().user_id = Some("other-owner".into());
+    let _ = h.call(4500, "POST", "/copilot/hook", ask).await;
+    assert_eq!(
+        asked().len(),
+        1,
+        "another person asked as the owner's agent"
+    );
+    h.stop().await;
+}
+
+/// An owner saved before their Cloud workspace was attached names no
+/// workspace. The same person may still ask; nobody else may.
+#[tokio::test]
+async fn an_owner_saved_without_a_workspace_can_still_ask_owner_questions() {
+    let cloud = Arc::new(support::bridge::FakeCloud::new("test-owner"));
+    let h = Harness::start_inner(true, false, true, false, Some(cloud.clone())).await;
+    h.register(IN_CODEX, json!({"name":"test-codex","mcp":"none"}))
+        .await;
+    let agent = h.fake.agent("test-codex").unwrap();
+    let cloud_path = "/workspaces/50587328-441d-4acb-b8f3-dbe1b3c5de99/messaging/owner-questions";
+    cloud.answer(
+        "POST",
+        cloud_path,
+        Ok(json!({"request_id": "huq_native01", "status": "pending", "severity": "normal"})),
+    );
+    let ask = "/owner/questions?severity=normal&idempotency_key=scope";
+    let saved = |user: &str, workspace: Option<&str>| {
+        h.core
+            .store
+            .update(|store| {
+                let owner = store.agent_owners.get_mut(&agent.id).unwrap();
+                owner.user_id = user.into();
+                owner.workspace_id = workspace.map(str::to_owned);
+            })
+            .unwrap();
+    };
+
+    saved("test-owner", None);
+    let result = h
+        .call_text(IN_CODEX, "POST", ask, "Which scope?")
+        .await
+        .unwrap();
+    assert_eq!(result["request_id"], "huq_native01");
+
+    for (user, workspace) in [
+        ("other-owner", None),
+        ("test-owner", Some("other-workspace")),
+    ] {
+        saved(user, workspace);
+        assert_eq!(
+            code(h.call_text(IN_CODEX, "POST", ask, "Which scope?").await),
+            (403, "owner_inbox_unavailable".into())
+        );
+    }
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn workspace_owner_questions_forward_only_the_retry_after_cloud_sent() {
     use agent_relay_node::relay::cloud_http::Answer;
@@ -3370,6 +3469,72 @@ async fn setup_status_names_a_renamed_session_as_whoami_does() {
     let link = status["session"]["link_address"].as_str().unwrap();
     assert!(link.starts_with("claude-first@"), "{link}");
     assert_ne!(status["session"]["link_address"], me["address"]);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_workspace_key_rotation_keeps_the_codex_join_link_and_sender() {
+    let cloud = Arc::new(support::bridge::FakeCloud::new("user-1"));
+    let h = Harness::start_inner(true, false, true, false, Some(cloud)).await;
+    let original = h.register(IN_CODEX, json!({"name": "codex-api"})).await;
+    let renamed = h.register(IN_CODEX, json!({"name": "codex-renamed"})).await;
+    let old_agent = h.fake.agent("codex-api").unwrap();
+    let rotated = Secret::new("rk_live_rotated_fixture");
+    h.core.verify_workspace().await.unwrap();
+    h.core
+        .store
+        .update(|store| store.cloud.as_mut().unwrap().key = rotated.clone())
+        .unwrap();
+    h.core.refresh_workspace().await;
+
+    let synced_address = h.core.store.read(|store| {
+        let registered = store.registration_named("codex-api").unwrap();
+        assert_eq!(registered.workspace_key.as_ref(), Some(&rotated));
+        assert_eq!(registered.agent_id, old_agent.id);
+        assert_eq!(store.tokens["codex-api"].expose(), old_agent.token);
+        assert_eq!(
+            store.owner_of(&registered.agent_id).unwrap().user_id,
+            "user-1"
+        );
+        // Desktop sync builds its identity row from this root registration.
+        registered.direct_address(&h.core.machine_prefix)
+    });
+    let status = h
+        .call(IN_CODEX, "GET", "/setup/status", Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(status["session"]["link_address"], synced_address);
+    assert_eq!(original["address"], synced_address);
+    let hook = h
+        .call(
+            IN_CODEX,
+            "POST",
+            "/codex/stop-hook",
+            json!({"session_id": CODEX, "hook_event_name": "SessionStart"}),
+        )
+        .await
+        .unwrap();
+    let guidance = hook["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(guidance.contains(&format!("join_relay desktop_address=\"{synced_address}\"")));
+    let joined = h.register(IN_CODEX, json!({})).await;
+    assert_eq!(joined["already_registered"], true);
+    assert_eq!(joined["address"], renamed["address"]);
+    assert_eq!(status["session"]["address"], joined["address"]);
+    assert_ne!(joined["address"], synced_address);
+    let chat_registrations = h
+        .fake
+        .calls("POST", "/v1/agents")
+        .into_iter()
+        .filter(|call| {
+            matches!(
+                call.body["name"].as_str(),
+                Some("codex-api" | "codex-renamed")
+            )
+        })
+        .count();
+    assert_eq!(chat_registrations, 2);
     h.stop().await;
 }
 
@@ -7433,6 +7598,24 @@ async fn a_renamed_gate_agent_sends_as_its_new_name() {
 // the session once and acknowledged over HTTP; nothing is ever deferred,
 // and a group DM the gate filtered never arrives.
 #[tokio::test]
+async fn a_gate_chat_waits_for_its_account_workspace_binding() {
+    let h = Harness::start_gate().await;
+    h.core
+        .store
+        .update(|store| store.cloud.as_mut().unwrap().account_workspace_id = None)
+        .unwrap();
+    let error = h
+        .call(IN_CODEX, "POST", "/register", json!({"name": "codex-api"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, 401);
+    assert_eq!(error.code, "not_signed_in");
+    assert!(h.fake.calls("POST", "/v1/register").is_empty());
+    assert!(h.fake.calls("POST", "/v1/agents").is_empty());
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_gate_agent_goes_live_through_the_gate_and_acks_over_http() {
     let h = Harness::start_gate().await;
     h.register(IN_CODEX, json!({"name": "codex-api"})).await;
@@ -9537,5 +9720,51 @@ async fn a_hold_that_starts_while_the_seat_is_claimed_adopts_nothing_and_holds_t
         h.fake.delivery_state(&notice).map(|d| d.state).as_deref(),
         Some("acked")
     );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn shared_codex_witness_refusals_keep_legacy_wire_errors_and_distinct_reasons() {
+    use agent_relay_node::relay::sessions::{CallerMiss, CodexWitnessRefusal as Witness};
+    let h = Harness::start().await;
+    for (refusal, reason) in [
+        (Witness::ConflictingRollouts, "codex_rollouts_conflict"),
+        (
+            Witness::RecordedWithoutRollout,
+            "codex_recorded_rollout_unavailable",
+        ),
+        (Witness::UninspectableStore, "codex_store_uninspectable"),
+        (Witness::HeldChatsChanged, "codex_held_chats_changed"),
+        (Witness::NoOpenRollout, "codex_rollout_unavailable"),
+        (Witness::UnreadableTranscript, "codex_transcript_unreadable"),
+        (Witness::CommandNotSeen, "codex_command_not_seen"),
+        (Witness::OtherChats, "codex_command_ambiguous"),
+        (Witness::AlreadyBound, "codex_command_already_bound"),
+    ] {
+        h.sessions
+            .15
+            .lock()
+            .unwrap()
+            .insert(IN_CODEX, CallerMiss::CodexWitness(refusal));
+        for (method, path) in [
+            ("GET", "/setup/status"),
+            ("POST", "/integrations/subscribe"),
+            ("GET", "/connect/local-state"),
+        ] {
+            let error = h.call(IN_CODEX, method, path, json!({})).await.unwrap_err();
+            assert_eq!(
+                (error.status, error.code.as_str()),
+                (403, "not_a_relay_session"),
+                "{refusal:?}: {path}"
+            );
+            assert!(
+                error.message.contains(reason),
+                "{refusal:?}: {}",
+                error.message
+            );
+            assert!(!error.message.contains(CODEX));
+        }
+    }
+    assert!(h.fake.calls("POST", "/v1/agents").is_empty());
     h.stop().await;
 }

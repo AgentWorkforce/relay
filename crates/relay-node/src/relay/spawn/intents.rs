@@ -279,6 +279,60 @@ pub fn load(app_data_dir: &Path) -> Vec<Intent> {
     intents
 }
 
+/// The identity of a spawn in flight that has started `target`'s session
+/// (its launch's `started` callback recorded it) but has not saved its
+/// registration yet: the registration its intent makes, with the Relaycast
+/// agent id and token the spawn registered before launching. The session
+/// runs its first task from that moment, before the launch returns and the
+/// registration reaches the store; Grok, for one, acknowledges that task
+/// only once a question it asks there has returned, so the registration
+/// cannot be saved before the question is answered. A call the session
+/// makes then (a question, say) is made as this identity instead.
+///
+/// Only an intent created within `STARTED_UNSAVED_WINDOW` counts: one left
+/// unended by a launch that settled as still running, a dropped spawn or a
+/// core restart speaks for no session. An intent without the agent's id or
+/// token gives none, and neither does a gate launch's: that agent acts only
+/// through relaygate, never with the Relaycast token saved beside it.
+///
+/// A launch that settled as still running (`LaunchFailure::Running`) leaves
+/// its intent unended for recovery: for the rest of the window its session
+/// still speaks as its own agent, which recovery then takes off the node.
+pub fn started_unsaved(app_data_dir: &Path, target: &Target) -> Option<(Registration, Secret)> {
+    started_unsaved_at(app_data_dir, target, chrono::Utc::now().timestamp_millis())
+}
+
+/// How recently an intent must have been created to speak for a session
+/// its spawn has not saved: longer than any harness's launch takes to save
+/// its registration.
+pub const STARTED_UNSAVED_WINDOW: std::time::Duration = std::time::Duration::from_secs(180);
+
+fn started_unsaved_at(
+    app_data_dir: &Path,
+    target: &Target,
+    now_ms: i64,
+) -> Option<(Registration, Secret)> {
+    let window = STARTED_UNSAVED_WINDOW.as_millis() as i64;
+    load(app_data_dir).into_iter().find_map(|intent| {
+        let live = !intent.ended
+            && !intent.launch_failed
+            && !intent.gate_launch
+            && intent.target.as_ref() == Some(target)
+            && now_ms.saturating_sub(intent.created_ms) <= window;
+        if !live {
+            return None;
+        }
+        let (agent_id, token) = (intent.agent_id.clone()?, intent.token.clone()?);
+        let registration = intent.registration(
+            &agent_id,
+            target.clone(),
+            intent.process,
+            (&intent.node_id, &intent.node_name),
+        );
+        Some((registration, token))
+    })
+}
+
 /// Changes the intents in one whole write. Held records it wrote are on
 /// disk now; one it could not write stays held as the change left it.
 fn change(app_data_dir: &Path, change: impl FnOnce(&mut Vec<Intent>)) -> std::io::Result<()> {
@@ -540,8 +594,48 @@ impl Drop for InFlight {
 mod attempt_tests;
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_recent_unended_intent_holding_the_target_and_its_agent_speaks_for_it() {
+        use crate::relay::store::SessionKind;
+        let temp = tempfile::tempdir().unwrap();
+        let target = Target::new(SessionKind::Grok, "01a2ac49-9115-7c12-84ab-3ea665a6557d");
+        let now = 10_000_000_000_i64;
+        let mut held = intent("held");
+        held.target = Some(target.clone());
+        held.created_ms = now - 1_000;
+        // Not registered at Relaycast yet: nothing to speak as.
+        put(temp.path(), &held).unwrap();
+        assert!(started_unsaved_at(temp.path(), &target, now).is_none());
+        held.agent_id = Some("agent_held".into());
+        held.token = Some(Secret::new("at_live_held"));
+        put(temp.path(), &held).unwrap();
+        let (registration, token) = started_unsaved_at(temp.path(), &target, now).unwrap();
+        assert_eq!(registration.name, "held");
+        assert_eq!(registration.agent_id, "agent_held");
+        assert_eq!(registration.target, target);
+        assert_eq!(token, Secret::new("at_live_held"));
+        let other = Target::new(SessionKind::Grok, "01a2ac49-0000-7c12-84ab-3ea665a6557d");
+        assert!(started_unsaved_at(temp.path(), &other, now).is_none());
+        let stale = now + STARTED_UNSAVED_WINDOW.as_millis() as i64;
+        assert!(started_unsaved_at(temp.path(), &target, stale).is_none());
+        held.gate_launch = true;
+        put(temp.path(), &held).unwrap();
+        assert!(
+            started_unsaved_at(temp.path(), &target, now).is_none(),
+            "gate launch"
+        );
+        held.gate_launch = false;
+        held.ended = true;
+        put(temp.path(), &held).unwrap();
+        assert!(started_unsaved_at(temp.path(), &target, now).is_none());
+        held.ended = false;
+        held.launch_failed = true;
+        put(temp.path(), &held).unwrap();
+        assert!(started_unsaved_at(temp.path(), &target, now).is_none());
+    }
     use crate::relay::harness::claude;
     use crate::relay::store::SessionKind;
 

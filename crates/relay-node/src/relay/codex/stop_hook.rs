@@ -63,19 +63,28 @@ pub const HELD: &str = "Waiting — handed over when the Conductor chat's turn e
 /// The Codex hook events the hook runs for, as `hooks.json` names them.
 /// At SessionStart it gives the session its Agent Relay preamble
 /// (`hosted_mcp::codex_preamble`). At PreToolUse, it hands
-/// `request_user_input` to question escalation (`relay::question`) and gives
+/// Codex's question tools (`QUESTION_TOOLS`) to question escalation
+/// (`relay::question`) and gives
 /// Desktop the active chat's first Relay MCP `join_relay` call.
 const EVENTS: [&str; 4] = ["Stop", "PostToolUse", "SessionStart", QUESTION_EVENT];
 
 /// The event the question hook runs at, as `hooks.json` names it.
 pub const QUESTION_EVENT: &str = "PreToolUse";
 
-/// Codex's ask-the-user tool, checked as an exact name by question escalation. Codex
-/// 0.154 runs PreToolUse for every function tool, this one included, and a
-/// deny reaches the model as the tool's result instead of the dialog.
-pub const QUESTION_TOOL: &str = "request_user_input";
+/// Codex's ask-the-user tools, checked as exact names by question escalation.
+/// Codex 0.154 runs PreToolUse for every function tool, these included, and
+/// a deny reaches the model as the tool's result instead of the dialog.
+/// Codex 0.180 gives the model `request_user_input_async` in its place: it
+/// posts the question as an `agentMessage` item, returns `{"accepted":true}`
+/// at once and raises no `item/tool/requestUserInput`, so only this hook can
+/// hand its question to the owner's inbox.
+pub const QUESTION_TOOLS: [&str; 2] = ["request_user_input", "request_user_input_async"];
+/// The PreToolUse matcher's question part, covering both `QUESTION_TOOLS`.
+const QUESTION_MATCHER: &str = "request_user_input(_async)?";
+/// The PreToolUse matcher for the stock `agent-relay` MCP entry; a profile's
+/// entry gets its own (`CodexStopHookSettings::entry`).
 #[cfg(test)]
-const PRETOOL_MATCHER: &str = "^(request_user_input|mcp__agent[-_]relay__join_relay)$";
+const PRETOOL_MATCHER: &str = "^(request_user_input(_async)?|mcp__agent[-_]relay__join_relay)$";
 
 /// Whether this tool is the hosted join for this build's MCP entry. Codex can
 /// spell the hyphens in an MCP entry name as underscores in its tool names.
@@ -563,11 +572,11 @@ impl CodexStopHookSettings {
     }
 
     /// The group the hook adds for `event`: its PreToolUse matcher covers the
-    /// question tool and the managed Relay MCP join, with a longer timeout.
+    /// question tools and the managed Relay MCP join, with a longer timeout.
     fn entry(&self, event: &str) -> Value {
         if event == QUESTION_EVENT {
             let server = self.mcp_server.replace('-', "[-_]");
-            let matcher = format!("^({QUESTION_TOOL}|mcp__{server}__join_relay)$");
+            let matcher = format!("^({QUESTION_MATCHER}|mcp__{server}__join_relay)$");
             return json!({"matcher": matcher, "hooks": [{"type": "command",
                 "command": self.command, "timeout": QUESTION_TIMEOUT_SECS}]});
         }
@@ -1247,6 +1256,50 @@ mod tests {
         for event in ["Stop", "PostToolUse", "SessionStart"] {
             assert!(value["hooks"].get(event).is_none(), "{event}");
         }
+    }
+
+    /// Codex 0.180 asks with `request_user_input_async`: an install whose
+    /// PreToolUse matcher names only `request_user_input` (as every build
+    /// before this one wrote it) is not current, and a refresh rewrites the
+    /// group with the matcher covering both and trusts it again, so the new
+    /// hash Codex computes for it is approved.
+    #[test]
+    fn an_install_matching_only_the_sync_question_tool_is_brought_up_to_date() {
+        assert_eq!(
+            PRETOOL_MATCHER,
+            "^(request_user_input(_async)?|mcp__agent[-_]relay__join_relay)$"
+        );
+        assert_eq!(
+            QUESTION_TOOLS,
+            ["request_user_input", "request_user_input_async"]
+        );
+        let home = tempfile::tempdir().unwrap();
+        let codex = home.path().join(".codex");
+        std::fs::create_dir_all(&codex).unwrap();
+        let entry = json!({"hooks": [{"type": "command", "command": ours(), "timeout": 10}]});
+        let old = json!({"matcher": "^(request_user_input|mcp__agent[-_]relay__join_relay)$",
+            "hooks": [{"type": "command", "command": ours(), "timeout": 30}]});
+        let earlier = json!({"hooks": {
+            "Stop": [entry], "PostToolUse": [entry], "SessionStart": [entry],
+            "PreToolUse": [old],
+        }});
+        std::fs::write(
+            codex.join("hooks.json"),
+            serde_json::to_vec_pretty(&earlier).unwrap(),
+        )
+        .unwrap();
+        let (settings, trusted, _inbox) = settings(home.path());
+        assert!(!settings.current(), "the sync-only matcher is not current");
+        settings.refresh();
+        let value: Value =
+            serde_json::from_slice(&std::fs::read(codex.join("hooks.json")).unwrap()).unwrap();
+        assert_eq!(
+            value["hooks"][QUESTION_EVENT],
+            json!([{"matcher": PRETOOL_MATCHER, "hooks": [{"type": "command",
+                "command": ours(), "timeout": 30}]}])
+        );
+        assert_eq!(trusted.lock().unwrap().as_slice(), [ours()]);
+        assert!(settings.current());
     }
 
     /// The question hook waits longer than the hook client, which waits
@@ -2037,7 +2090,7 @@ mod tests {
         assert_eq!(groups[0]["matcher"], PRETOOL_MATCHER);
         assert_eq!(
             groups[1]["matcher"],
-            "^(request_user_input|mcp__agent[-_]relay[-_]alpha__join_relay)$"
+            "^(request_user_input(_async)?|mcp__agent[-_]relay[-_]alpha__join_relay)$"
         );
         for (tool, stock, alpha) in [
             ("mcp__agent_relay__join_relay", true, false),
@@ -2090,7 +2143,7 @@ mod tests {
         // This is the name the Desktop MCP installer writes for acme.eu.
         assert_eq!(
             groups[1]["matcher"],
-            "^(request_user_input|mcp__agent[-_]relay[-_]6a5e7a0e28ce__join_relay)$"
+            "^(request_user_input(_async)?|mcp__agent[-_]relay[-_]6a5e7a0e28ce__join_relay)$"
         );
     }
 
