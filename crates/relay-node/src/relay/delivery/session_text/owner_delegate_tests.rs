@@ -409,10 +409,10 @@ async fn a_lapse_before_the_hand_over_keeps_a_message_the_session_already_holds(
         .session_text(&f.registration, (&grok, None), false, false)
         .await;
     assert!(owner_delegate_framed(&text), "{text}");
-    // An earlier pass left it with the session's own queue.
+    // An earlier pass left it with the session's own queue. Seeded
+    // without a queue read, which could settle the retry meanwhile.
     f.core
-        .hold_delivery_retry(&grok.id, &f.registration.name, Duration::from_secs(60));
-    f.core.settle_delivery_soon(&grok.id);
+        .hold_handed_over_retry(&grok.id, &f.registration.name);
     assert!(f.core.delivery_handed_over(&grok.id));
     f.core
         .owner_input_clock

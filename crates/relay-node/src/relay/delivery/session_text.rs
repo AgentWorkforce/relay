@@ -950,6 +950,16 @@ impl Core {
         );
     }
 
+    /// Records `delivery_id` as handed over by an earlier pass, as a
+    /// provider's acknowledgment does, without asking for a queue read.
+    #[cfg(test)]
+    pub(crate) fn hold_handed_over_retry(&self, delivery_id: &str, agent: &str) {
+        self.hold_delivery_retry(delivery_id, agent, Duration::from_secs(60));
+        if let Some(retry) = self.receipt_state().retries.get_mut(delivery_id) {
+            retry.handed_over = true;
+        }
+    }
+
     /// Whether `delivery_id` still waits out its retry.
     #[cfg(test)]
     pub(crate) fn delivery_retry_pending(&self, delivery_id: &str) -> bool {
