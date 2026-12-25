@@ -471,6 +471,23 @@ pub fn write_atomic_outcome(path: &Path, body: &[u8]) -> Result<(), AtomicWriteE
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    // tempfile passes these paths directly to Win32 when it persists a file.
+    // Rust's ordinary file APIs accept long paths, but MoveFileExW needs the
+    // extended path form. Resolve the existing parent before creating the
+    // temporary file, so both sides of the rename use that form even though
+    // the destination does not exist yet.
+    #[cfg(windows)]
+    let (parent, path) = {
+        let parent = std::fs::canonicalize(parent).map_err(NotReplaced)?;
+        let name = path.file_name().ok_or_else(|| {
+            NotReplaced(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "atomic write requires a file name",
+            ))
+        })?;
+        let path = parent.join(name);
+        (parent, path)
+    };
     // The rename is durable only once the directory is synced; callers rely
     // on it (a recovery intent must outlive a crash). The directory is
     // opened before the rename, so one that cannot be opened fails the
@@ -519,6 +536,30 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_creates_and_replaces_files_beyond_max_path() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root
+            .path()
+            .join("journal")
+            .join("a".repeat(96))
+            .join("b".repeat(96));
+        std::fs::create_dir_all(&parent).unwrap();
+        let path = parent.join(format!(
+            "{}_{}.verified.json",
+            "b".repeat(64),
+            "c".repeat(36)
+        ));
+        assert!(path.as_os_str().len() > 260);
+
+        write_atomic(&path, b"first selection").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first selection");
+        write_atomic(&path, b"verified selection").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"verified selection");
+        assert_eq!(std::fs::read_dir(parent).unwrap().count(), 1);
+    }
 
     /// A directory that cannot be opened for its sync fails the write
     /// before the rename: the old file stays, and nothing was replaced.
