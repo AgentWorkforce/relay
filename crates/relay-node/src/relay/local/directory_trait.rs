@@ -445,16 +445,11 @@ impl SessionDirectory for LocalSessions {
     }
 
     fn caller(&self, pid: i32) -> Result<DiscoveredSession, CallerMiss> {
-        // Everything under this user's OpenClaw Gateway (its Codex runtime
-        // and the shells that runs, included) is the Gateway's agent, so
-        // an inherited Codex thread tag never names the caller.
-        crate::relay::antigravity::proof::lookup(&*self.table, || {
-            let target = match self.openclaw_caller(pid) {
-                Some(caller) => caller?,
-                None => self.caller_target(pid)?,
-            };
-            Ok(self.caller_row(target))
-        })
+        self.caller_for(pid, CallerUse::Session)
+    }
+
+    fn caller_for_person_guard(&self, pid: i32) -> Result<DiscoveredSession, CallerMiss> {
+        self.caller_for(pid, CallerUse::PersonGuard)
     }
 
     fn caller_process(&self, pid: i32) -> Option<ProcessInfo> {
@@ -654,8 +649,19 @@ fn fallback_title(kind: SessionKind) -> &'static str {
 }
 
 impl LocalSessions {
-    /// The row for a caller's session `target`: named from the session's own
-    /// state, never by scanning every process.
+    fn caller_for(&self, pid: i32, caller_use: CallerUse) -> Result<DiscoveredSession, CallerMiss> {
+        // Everything under this user's OpenClaw Gateway is the Gateway's
+        // agent, including its Codex runtime and the shells that it runs.
+        crate::relay::antigravity::proof::lookup(&*self.table, || {
+            let target = match self.openclaw_caller(pid) {
+                Some(caller) => caller?,
+                None => self.caller_target_for(pid, caller_use)?,
+            };
+            Ok(self.caller_row(target))
+        })
+    }
+
+    /// The row for a caller's session `target`, named from its own state.
     fn caller_row(&self, target: Target) -> DiscoveredSession {
         // Named from the session's own state, never by scanning every
         // process: identifying a caller reads only its ancestry.

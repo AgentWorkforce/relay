@@ -11,7 +11,7 @@ const template = fs.readFileSync(path.join(root, 'src/relay/opencode/agent-relay
 const rust = fs.readFileSync(path.join(root, 'src/relay/opencode.rs'), 'utf8');
 const version = Number(rust.match(/PLUGIN_VERSION: u32 = (\d+)/)[1]);
 
-test('managed V1 and V2 keep exact shell tags without a duplicate delivery socket', async () => {
+test('managed V1 and V2 register shell hooks without a duplicate delivery socket', async () => {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-opencode-tags-'));
   const runtime = path.join(folder, 'runtime');
   const modulePath = path.join(folder, 'plugin.mjs');
@@ -57,6 +57,11 @@ test('managed V1 and V2 keep exact shell tags without a duplicate delivery socke
     const event = { env: { OPENCODE_SESSION_ID: 'ses_second' } };
     hook(event);
     assert.equal(event.env.AGENT_RELAY_OPENCODE_SESSION, 'ses_second');
+    // OpenCode 2.6.7 supplies the native ID after create.before returns.
+    const v267 = { command: 'echo session', cwd: folder, timeout: 0, shell: '/bin/sh', env: {} };
+    hook(v267);
+    v267.env.OPENCODE_SESSION_ID = 'ses_current';
+    assert.deepEqual(v267.env, { OPENCODE_SESSION_ID: 'ses_current' });
     assert.equal(fs.existsSync(recordPath), true);
     assert.equal(
       fs.readdirSync(runtime).some((name) => name.endsWith('.sock')),

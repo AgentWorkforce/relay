@@ -42,7 +42,11 @@ async fn caller(core: &Core, context: &CallContext) -> Caller {
     let Some(pid) = context.peer_pid else {
         return Caller::Person;
     };
-    match caller_session(core, pid).await {
+    let directory = core.plugins.sessions.clone();
+    match tokio::task::spawn_blocking(move || directory.caller_for_person_guard(pid))
+        .await
+        .unwrap_or(Err(CallerMiss::Unattributed))
+    {
         Ok(session) => {
             let registered = core
                 .once_spawns_save(|store| store.registration_for(&session.target).map(|_| ()))
@@ -276,6 +280,7 @@ mod tests {
     const OUTSIDE: i32 = 4104;
     const UNATTRIBUTED: i32 = 4105;
     const CODEX_HISTORY_UNAVAILABLE: i32 = 4106;
+    const NESTED_OPENCODE: i32 = 4107;
 
     /// Callers by pid, and every pid the guard asked about.
     #[derive(Default)]
@@ -314,6 +319,13 @@ mod tests {
                 .get(&pid)
                 .cloned()
                 .ok_or(CallerMiss::NotASession)
+        }
+
+        fn caller_for_person_guard(&self, pid: i32) -> Result<DiscoveredSession, CallerMiss> {
+            if pid == NESTED_OPENCODE {
+                return Err(CallerMiss::Unattributed);
+            }
+            self.caller(pid)
         }
     }
 
@@ -426,6 +438,24 @@ mod tests {
             *callers.asked.lock().unwrap(),
             [REGISTERED, UNREADABLE, UNREGISTERED, OUTSIDE, OUTSIDE]
         );
+    }
+
+    #[tokio::test]
+    async fn an_attributed_nested_reply_does_not_admit_a_person_action() {
+        let home = tempfile::tempdir().unwrap();
+        let mut inner = session("ses_inner");
+        inner.target.kind = SessionKind::OpenCodeOpen;
+        let core = core(
+            home.path(),
+            Arc::new(Callers {
+                sessions: HashMap::from([(NESTED_OPENCODE, inner.clone())]),
+                ..Callers::default()
+            }),
+        );
+        assert_eq!(caller_session(&core, NESTED_OPENCODE).await.unwrap(), inner);
+        let context = from(Some(NESTED_OPENCODE));
+        assert!(admit_person_send(&core, &context).await.is_err());
+        assert!(admit_person_control(&core, &context).await.is_err());
     }
 
     #[tokio::test]
