@@ -36,7 +36,9 @@ pub const MCP: &str = "agent-relay";
 /// A `com.agentrelay.desktop.` directory whose rest is lower-case letters,
 /// digits and `-` (at most 20 characters) is named as written, as
 /// `agent-relay-alpha`; any other rest is the first 12 hex digits of its
-/// SHA-256, the name Desktop already installs. A directory without that
+/// SHA-256, the name Desktop already installs. So is a rest that is itself
+/// 12 lower-case hex digits, which would otherwise read as another
+/// profile's digest (`6a5e7a0e28ce` is `acme.eu`'s). A directory without that
 /// prefix is another build, as [`Build::profile_id`] has it, so even a bare
 /// `alpha` is the first 24 hex digits of the whole name's SHA-256: longer
 /// than either packaged form, it can never name a packaged profile's entry.
@@ -47,6 +49,8 @@ pub fn server_for(config: &crate::relay::daemon::Config) -> String {
     use sha2::{Digest, Sha256};
 
     const PROFILE_ID_MAX: usize = 20;
+    // The digest a profile not named as written gets.
+    const DIGEST_LEN: usize = 12;
     // Longer than any written id and than a packaged digest, so a bare
     // directory's id never equals either.
     const BARE_ID_LEN: usize = 24;
@@ -79,11 +83,16 @@ pub fn server_for(config: &crate::relay::daemon::Config) -> String {
             && profile
                 .bytes()
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            // Never the form of a digest, which only a hashed name has.
+            && !(profile.len() == DIGEST_LEN
+                && profile
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
     });
     let id = match (written, bundle.strip_prefix(prefix)) {
         (Some(profile), _) => profile.to_string(),
         (None, Some(profile)) => {
-            format!("{:x}", Sha256::digest(profile.as_bytes()))[..12].to_string()
+            format!("{:x}", Sha256::digest(profile.as_bytes()))[..DIGEST_LEN].to_string()
         }
         // A bare directory is another build than the packaged profile of
         // the same name: it never takes that profile's name or digest.
@@ -1575,6 +1584,30 @@ mod tests {
         let packaged_digest = server_for(&config("com.agentrelay.desktop.acme.eu"));
         assert_eq!(packaged_digest, "agent-relay-6a5e7a0e28ce");
         assert_ne!(server_for(&config("acme.eu")), packaged_digest);
+        // A readable rest in the form of a digest is hashed too, so the
+        // profile `6a5e7a0e28ce` never takes `acme.eu`'s entry, and each
+        // profile's join hook matches only its own (#2424 review).
+        let lookalike = server_for(&config("com.agentrelay.desktop.6a5e7a0e28ce"));
+        assert_ne!(lookalike, packaged_digest);
+        let id = lookalike.strip_prefix("agent-relay-").unwrap();
+        assert_eq!(id.len(), 12);
+        assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(id, "6a5e7a0e28ce");
+        // Every other readable name is still as written, hex-looking ones of
+        // another length included.
+        for profile in [
+            "alpha",
+            "12345678901",
+            "6a5e7a0e28c",
+            "6a5e7a0e28cef",
+            "6a5e7a0e28cg",
+        ] {
+            assert_eq!(
+                server_for(&config(&format!("com.agentrelay.desktop.{profile}"))),
+                format!("agent-relay-{profile}"),
+                "{profile}"
+            );
+        }
     }
 
     #[test]
