@@ -59,7 +59,7 @@ async fn post(cloud: &dyn CloudAccess, bound: &Bound, body: Value) -> Result<Val
         let hash: String = sha2::Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
         let keys: Vec<&str> = body.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
         crate::relay::diagnostics::write(format_args!(
-            "EXPERIMENT inbox post path={path} agent_id={} token={} gen={} keys={keys:?}",
+            "EXPERIMENT inbox post path={path} agent_id={} th={} gen={} keys={keys:?}",
             body["agent_id"], &hash[..12], bound.generation
         ));
     }
