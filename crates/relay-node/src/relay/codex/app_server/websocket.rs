@@ -42,6 +42,8 @@ pub struct Decoder {
     buffer: Vec<u8>,
     upgraded: bool,
     closed: bool,
+    /// The close frame's payload: a status code, then a UTF-8 reason.
+    close: Vec<u8>,
     pings: Vec<Vec<u8>>,
 }
 
@@ -55,6 +57,26 @@ impl Decoder {
 
     pub fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    /// Why the server closed the WebSocket, as its close frame says: the
+    /// status code and any reason. `None` before a close frame, or for an
+    /// empty one.
+    pub fn close_reason(&self) -> Option<String> {
+        if !self.closed {
+            return None;
+        }
+        let [high, low, reason @ ..] = self.close.as_slice() else {
+            return None;
+        };
+        let code = u16::from_be_bytes([*high, *low]);
+        let reason = String::from_utf8_lossy(reason);
+        let reason = reason.trim();
+        Some(if reason.is_empty() {
+            format!("code {code}")
+        } else {
+            format!("code {code}: {reason}")
+        })
     }
 
     pub fn buffered(&self) -> &[u8] {
@@ -99,7 +121,10 @@ impl Decoder {
             match opcode {
                 0x01 => payloads.push(payload),
                 0x09 => self.pings.push(payload),
-                0x08 => self.closed = true,
+                0x08 => {
+                    self.closed = true;
+                    self.close = payload;
+                }
                 _ => {}
             }
         }
