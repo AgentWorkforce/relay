@@ -62,7 +62,6 @@ impl Outbound {
         // waiting for the harness's receipt, before the spawn saves its
         // registration: a question asked then waits for it, while the
         // spawn's intent holds this session and a send still fits after.
-        let waited_from = std::time::Instant::now();
         let registration = match first {
             Ok(registration) => registration,
             // With escalation off the question would be asked in the
@@ -82,7 +81,6 @@ impl Outbound {
             }
             Err(error) => return Err(error),
         };
-        let waited = waited_from.elapsed();
         // A Pi or omp session asks through the extension, whose process is
         // the caller: its registration must speak for that live binding (pid,
         // start time and instance): pinned to it, or handed to it by a
@@ -110,10 +108,10 @@ impl Outbound {
         // omp extension, which shares its time across cores) says so: the
         // question is sent only while a full send still fits in what is
         // left of it, caller checks included.
-        // Time spent waiting for a spawn's registration comes out of the
-        // route's own limit too.
+        // All time since the question arrived (any wait for a spawn's
+        // registration included) comes out of the route's own limit too.
         let Some(limit) = send_limit(&fields, arrived.elapsed())
-            .map(|limit| limit.min(question::ROUTE_LIMIT.saturating_sub(waited)))
+            .map(|limit| limit.min(question::ROUTE_LIMIT.saturating_sub(arrived.elapsed())))
             .filter(|limit| *limit >= MIN_SEND)
         else {
             return Ok(serde_json::json!({"escalated": false,
@@ -216,9 +214,14 @@ async fn await_registration(
         if now >= deadline {
             return None;
         }
-        let holds = tokio::task::spawn_blocking(in_flight.clone())
-            .await
-            .unwrap_or(false);
+        // A stalled read must not hold the route past its deadline.
+        let holds =
+            match tokio::time::timeout_at(deadline, tokio::task::spawn_blocking(in_flight.clone()))
+                .await
+            {
+                Ok(joined) => joined.unwrap_or(false),
+                Err(_) => return lookup(),
+            };
         if !holds {
             return lookup();
         }
