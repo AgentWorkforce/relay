@@ -63,18 +63,23 @@ pub const HELD: &str = "Waiting — handed over when the Conductor chat's turn e
 /// The Codex hook events the hook runs for, as `hooks.json` names them.
 /// At SessionStart it gives the session its Agent Relay preamble
 /// (`hosted_mcp::codex_preamble`). At PreToolUse, it hands
-/// `request_user_input` to question escalation (`relay::question`) and gives
+/// Codex's question tools (`QUESTION_TOOLS`) to question escalation
+/// (`relay::question`) and gives
 /// Desktop the active chat's first Relay MCP `join_relay` call.
 const EVENTS: [&str; 4] = ["Stop", "PostToolUse", "SessionStart", QUESTION_EVENT];
 
 /// The event the question hook runs at, as `hooks.json` names it.
 pub const QUESTION_EVENT: &str = "PreToolUse";
 
-/// Codex's ask-the-user tool, checked as an exact name by question escalation. Codex
-/// 0.154 runs PreToolUse for every function tool, this one included, and a
-/// deny reaches the model as the tool's result instead of the dialog.
-pub const QUESTION_TOOL: &str = "request_user_input";
-pub const PRETOOL_MATCHER: &str = "^(request_user_input|mcp__agent[-_]relay__join_relay)$";
+/// Codex's ask-the-user tools, checked as exact names by question escalation.
+/// Codex 0.154 runs PreToolUse for every function tool, these included, and
+/// a deny reaches the model as the tool's result instead of the dialog.
+/// Codex 0.180 gives the model `request_user_input_async` in its place: it
+/// posts the question as an `agentMessage` item, returns `{"accepted":true}`
+/// at once and raises no `item/tool/requestUserInput`, so only this hook can
+/// hand its question to the owner's inbox.
+pub const QUESTION_TOOLS: [&str; 2] = ["request_user_input", "request_user_input_async"];
+pub const PRETOOL_MATCHER: &str = "^(request_user_input(_async)?|mcp__agent[-_]relay__join_relay)$";
 
 /// How long Codex waits for the question hook, in seconds: past the hook
 /// client's own wait (`cli::codex_stop_hook`, 25 s), which is past the
@@ -1220,6 +1225,50 @@ mod tests {
         for event in ["Stop", "PostToolUse", "SessionStart"] {
             assert!(value["hooks"].get(event).is_none(), "{event}");
         }
+    }
+
+    /// Codex 0.180 asks with `request_user_input_async`: an install whose
+    /// PreToolUse matcher names only `request_user_input` (as every build
+    /// before this one wrote it) is not current, and a refresh rewrites the
+    /// group with the matcher covering both and trusts it again, so the new
+    /// hash Codex computes for it is approved.
+    #[test]
+    fn an_install_matching_only_the_sync_question_tool_is_brought_up_to_date() {
+        assert_eq!(
+            PRETOOL_MATCHER,
+            "^(request_user_input(_async)?|mcp__agent[-_]relay__join_relay)$"
+        );
+        assert_eq!(
+            QUESTION_TOOLS,
+            ["request_user_input", "request_user_input_async"]
+        );
+        let home = tempfile::tempdir().unwrap();
+        let codex = home.path().join(".codex");
+        std::fs::create_dir_all(&codex).unwrap();
+        let entry = json!({"hooks": [{"type": "command", "command": ours(), "timeout": 10}]});
+        let old = json!({"matcher": "^(request_user_input|mcp__agent[-_]relay__join_relay)$",
+            "hooks": [{"type": "command", "command": ours(), "timeout": 30}]});
+        let earlier = json!({"hooks": {
+            "Stop": [entry], "PostToolUse": [entry], "SessionStart": [entry],
+            "PreToolUse": [old],
+        }});
+        std::fs::write(
+            codex.join("hooks.json"),
+            serde_json::to_vec_pretty(&earlier).unwrap(),
+        )
+        .unwrap();
+        let (settings, trusted, _inbox) = settings(home.path());
+        assert!(!settings.current(), "the sync-only matcher is not current");
+        settings.refresh();
+        let value: Value =
+            serde_json::from_slice(&std::fs::read(codex.join("hooks.json")).unwrap()).unwrap();
+        assert_eq!(
+            value["hooks"][QUESTION_EVENT],
+            json!([{"matcher": PRETOOL_MATCHER, "hooks": [{"type": "command",
+                "command": ours(), "timeout": 30}]}])
+        );
+        assert_eq!(trusted.lock().unwrap().as_slice(), [ours()]);
+        assert!(settings.current());
     }
 
     /// The question hook waits longer than the hook client, which waits
