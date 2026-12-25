@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- fix(relay-node): send a spawned agent&#39;s first-turn question instead of dropping it (#2564, miyaontherelay, 2026-12-25)
 - fix(relay-node): bind all Desktop registrations to Cloud owner (#2558, khaliqgant, 2026-12-24)
 - fix(relay-node): recover historically owned Codex Desktop registrations (#2425, AgentRelayBot, 2026-12-24)
 - fix(relay-node): preserve ownership of Codex Desktop registrations (#2411, khaliqgant, 2026-12-24)
