@@ -292,7 +292,12 @@ pub fn load(app_data_dir: &Path) -> Vec<Intent> {
 /// Only an intent created within `STARTED_UNSAVED_WINDOW` counts: one left
 /// unended by a launch that settled as still running, a dropped spawn or a
 /// core restart speaks for no session. An intent without the agent's id or
-/// token (a gate-only launch keeps its credential elsewhere) gives none.
+/// token gives none, and neither does a gate launch's: that agent acts only
+/// through relaygate, never with the Relaycast token saved beside it.
+///
+/// A launch that settled as still running (`LaunchFailure::Running`) leaves
+/// its intent unended for recovery: for the rest of the window its session
+/// still speaks as its own agent, which recovery then takes off the node.
 pub fn started_unsaved(app_data_dir: &Path, target: &Target) -> Option<(Registration, Secret)> {
     started_unsaved_at(app_data_dir, target, chrono::Utc::now().timestamp_millis())
 }
@@ -311,6 +316,7 @@ fn started_unsaved_at(
     load(app_data_dir).into_iter().find_map(|intent| {
         let live = !intent.ended
             && !intent.launch_failed
+            && !intent.gate_launch
             && intent.target.as_ref() == Some(target)
             && now_ms.saturating_sub(intent.created_ms) <= window;
         if !live {
@@ -615,6 +621,13 @@ pub(crate) mod tests {
         assert!(started_unsaved_at(temp.path(), &other, now).is_none());
         let stale = now + STARTED_UNSAVED_WINDOW.as_millis() as i64;
         assert!(started_unsaved_at(temp.path(), &target, stale).is_none());
+        held.gate_launch = true;
+        put(temp.path(), &held).unwrap();
+        assert!(
+            started_unsaved_at(temp.path(), &target, now).is_none(),
+            "gate launch"
+        );
+        held.gate_launch = false;
         held.ended = true;
         put(temp.path(), &held).unwrap();
         assert!(started_unsaved_at(temp.path(), &target, now).is_none());

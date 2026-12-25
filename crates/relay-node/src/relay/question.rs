@@ -858,6 +858,8 @@ impl Core {
             .agent_credential(&registration.name)
             .filter(|(current, _)| current.agent_id == registration.agent_id)
             .map(|(current, token)| (current.base_url, token))
+            // A saved agent of the same name but another id is not this
+            // one: `held` is this intent's own agent's token.
             .or_else(|| held.map(|token| (registration.base_url.clone(), token)))
         else {
             return Escalation::Failed(format!("@{} is not registered", registration.name));

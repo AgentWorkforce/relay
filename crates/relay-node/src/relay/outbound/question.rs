@@ -109,8 +109,8 @@ impl Outbound {
         // omp extension, which shares its time across cores) says so: the
         // question is sent only while a full send still fits in what is
         // left of it, caller checks included.
-        // All time since the question arrived (any wait for a spawn's
-        // registration included) comes out of the route's own limit too.
+        // All time since the question arrived (the read of a spawn's
+        // intent included) comes out of the route's own limit too.
         let Some(limit) = send_limit(&fields, arrived.elapsed())
             .map(|limit| limit.min(question::ROUTE_LIMIT.saturating_sub(arrived.elapsed())))
             .filter(|limit| *limit >= MIN_SEND)
