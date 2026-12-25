@@ -18,6 +18,7 @@ pub mod caller;
 mod delivery;
 #[cfg(all(test, target_os = "macos"))]
 mod live_tests;
+pub(crate) mod ownership;
 pub mod proof;
 mod receipts;
 mod sessions;
@@ -27,6 +28,7 @@ mod sidecar_settings;
 mod tests;
 mod wake;
 
+pub(crate) use delivery::withdraw;
 pub use delivery::{
     claim_input, release_input, send, send_connect, InputClaim, InputTaken, CONNECT_BINDING,
 };
