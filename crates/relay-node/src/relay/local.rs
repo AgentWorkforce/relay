@@ -63,6 +63,17 @@ use session_directory::fleet_key;
 mod routes;
 mod terminal;
 
+fn held_rollouts_miss(refusal: codex::app_server::transcript::HeldRolloutsRefusal) -> CallerMiss {
+    use crate::relay::sessions::CodexWitnessRefusal as Witness;
+    use codex::app_server::transcript::HeldRolloutsRefusal as Held;
+    match refusal {
+        Held::AbsentWithoutShutdownProof => CallerMiss::CodexHistoryUnavailable,
+        Held::ConflictingRollouts => CallerMiss::CodexWitness(Witness::ConflictingRollouts),
+        Held::RecordedWithoutRollout => CallerMiss::CodexWitness(Witness::RecordedWithoutRollout),
+        Held::UninspectableStore => CallerMiss::CodexWitness(Witness::UninspectableStore),
+    }
+}
+
 /// Where this computer's sessions keep their state, and whose they are.
 #[derive(Clone, Debug)]
 pub struct LocalConfig {
@@ -555,13 +566,9 @@ impl LocalSessions {
                     }
                 };
                 crate::relay::diagnostics::write(format_args!(
-                    "codex transcript witness: refused {thread}: {detail}"
+                    "codex transcript witness: refused {thread}: {refusal:?}: {detail}"
                 ));
-                return if refusal == transcript::HeldRolloutsRefusal::AbsentWithoutShutdownProof {
-                    Err(CallerMiss::CodexHistoryUnavailable)
-                } else {
-                    Ok(false)
-                };
+                return Err(held_rollouts_miss(refusal));
             }
         };
         // Linux reads its boot time in whole seconds, so a process's start
@@ -589,14 +596,19 @@ impl LocalSessions {
             // that opened meanwhile was never checked.
             Ok(()) => match reread(&table.opened_files(app_server.pid)) {
                 Ok(current) if current == held => Ok(true),
-                Err(transcript::HeldRolloutsRefusal::AbsentWithoutShutdownProof) => {
-                    Err(CallerMiss::CodexHistoryUnavailable)
+                Err(refusal) => {
+                    crate::relay::diagnostics::write(format_args!(
+                        "codex transcript witness: refused {thread} on reread: {refusal:?}"
+                    ));
+                    Err(held_rollouts_miss(refusal))
                 }
                 _ => {
                     crate::relay::diagnostics::write(format_args!(
-                    "codex transcript witness: refused {thread}: the held chats changed while reading"
-                ));
-                    Ok(false)
+                        "codex transcript witness: refused {thread}: the held chats changed while reading"
+                    ));
+                    Err(CallerMiss::CodexWitness(
+                        crate::relay::sessions::CodexWitnessRefusal::HeldChatsChanged,
+                    ))
                 }
             },
             Err(refusal) => {
@@ -604,7 +616,14 @@ impl LocalSessions {
                     "codex transcript witness: refused {thread} for pid {}: {refusal:?}",
                     spawned.pid
                 ));
-                Ok(false)
+                use crate::relay::sessions::CodexWitnessRefusal as Witness;
+                Err(CallerMiss::CodexWitness(match refusal {
+                    transcript::Refusal::NoOpenRollout => Witness::NoOpenRollout,
+                    transcript::Refusal::Unknown(_) => Witness::UnreadableTranscript,
+                    transcript::Refusal::NotSeen => Witness::CommandNotSeen,
+                    transcript::Refusal::OtherChats(_) => Witness::OtherChats,
+                    transcript::Refusal::AlreadyBound => Witness::AlreadyBound,
+                }))
             }
         }
     }
@@ -4224,6 +4243,7 @@ mod tests {
     // has a pending tool call that asked for the caller's command.
     #[test]
     fn a_stdio_app_server_caller_is_named_by_its_chats_pending_call() {
+        use crate::relay::sessions::CodexWitnessRefusal as Witness;
         let world = world_with_clock(StartClock::Micros);
         let home = world.sessions.config.codex.home.clone();
         let second = "019a0000-0000-7000-8000-0000000000d2";
@@ -4287,7 +4307,7 @@ mod tests {
             .insert(410, tool(400, THREAD, shell_argv(script)));
         assert!(matches!(
             world.sessions.caller(410),
-            Err(CallerMiss::Unattributed)
+            Err(CallerMiss::CodexWitness(Witness::CommandNotSeen))
         ));
         // The tagged chat's pending call asked for it: that chat, for the
         // shell and the probe it runs.
@@ -4321,7 +4341,7 @@ mod tests {
             .insert(420, tool(400, THREAD, shell_argv(copied)));
         assert!(matches!(
             world.sessions.caller(420),
-            Err(CallerMiss::Unattributed)
+            Err(CallerMiss::CodexWitness(Witness::OtherChats))
         ));
         // Only the other chat asked for it: the copied tag names nobody.
         let theirs = "agent-relay-probe register --name impostor";
@@ -4331,7 +4351,7 @@ mod tests {
             .insert(430, tool(400, THREAD, shell_argv(theirs)));
         assert!(matches!(
             world.sessions.caller(430),
-            Err(CallerMiss::Unattributed)
+            Err(CallerMiss::CodexWitness(Witness::OtherChats))
         ));
         // A second process running the tagged chat's command line: the call
         // already vouched for its own shell.
@@ -4340,7 +4360,7 @@ mod tests {
             .insert(440, tool(400, THREAD, shell_argv(script)));
         assert!(matches!(
             world.sessions.caller(440),
-            Err(CallerMiss::Unattributed)
+            Err(CallerMiss::CodexWitness(Witness::AlreadyBound))
         ));
         // A held chat without an open rollout leaves every caller refused.
         world.table.insert(
@@ -4354,7 +4374,7 @@ mod tests {
         );
         assert!(matches!(
             world.sessions.caller(410),
-            Err(CallerMiss::Unattributed)
+            Err(CallerMiss::CodexWitness(Witness::UninspectableStore))
         ));
 
         // A different app-server CODEX_HOME cannot borrow the relay's store
@@ -4404,7 +4424,7 @@ mod tests {
         );
         assert!(matches!(
             world.sessions.caller(410),
-            Err(CallerMiss::Unattributed)
+            Err(CallerMiss::CodexWitness(Witness::RecordedWithoutRollout))
         ));
         other_db.execute("delete from threads", []).unwrap();
         let archive = other_home.path().join("archived_sessions");
@@ -4413,14 +4433,14 @@ mod tests {
         std::fs::write(&archived, b"{}\n").unwrap();
         assert!(matches!(
             world.sessions.caller(410),
-            Err(CallerMiss::Unattributed)
+            Err(CallerMiss::CodexWitness(Witness::RecordedWithoutRollout))
         ));
         std::fs::remove_file(&archived).unwrap();
         std::fs::remove_dir(&archive).unwrap();
         std::fs::write(&archive, b"not a directory").unwrap();
         assert!(matches!(
             world.sessions.caller(410),
-            Err(CallerMiss::Unattributed)
+            Err(CallerMiss::CodexWitness(Witness::UninspectableStore))
         ));
         std::fs::remove_file(&archive).unwrap();
         assert!(matches!(
@@ -4481,7 +4501,7 @@ mod tests {
             .insert(400);
         assert!(matches!(
             world.sessions.caller(410),
-            Err(CallerMiss::Unattributed)
+            Err(CallerMiss::CodexWitness(Witness::UninspectableStore))
         ));
     }
 

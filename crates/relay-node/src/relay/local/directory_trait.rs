@@ -490,7 +490,8 @@ impl SessionDirectory for LocalSessions {
                 self.caller(pid),
                 Err(CallerMiss::Unattributed
                     | CallerMiss::Contested(_)
-                    | CallerMiss::CodexHistoryUnavailable)
+                    | CallerMiss::CodexHistoryUnavailable
+                    | CallerMiss::CodexWitness(_))
             )
         {
             return None;

@@ -678,6 +678,17 @@ impl FakeRelaycast {
         delivery.item["message"]["channel_id"] = Value::Null;
     }
 
+    /// Attach an approval to the queue and the pending by-message proof.
+    pub fn attach_owner_approval(&self, id: &str) {
+        let mut shared = self.shared.lock().unwrap();
+        for delivery in shared.world.deliveries.values_mut().flatten() {
+            if delivery.item["id"] == id {
+                delivery.item["has_owner_approval"] = json!(true);
+                delivery.item["owner_approval"] = json!({"v": 1});
+            }
+        }
+    }
+
     /// Keep the raw queue row but make it undecodable as a delivery.
     pub fn clear_delivery_message_id(&self, id: &str) {
         let mut shared = self.shared.lock().unwrap();
@@ -2084,6 +2095,17 @@ fn route(
                     "content_type": file.content_type, "size_bytes": file.size_bytes,
                     "status": file.status, "download_url": blob_url(&shared.base_url, &file.id)})),
                 None => error(404, "file_not_found"),
+            }
+        }
+        ("GET", ["v1", "deliveries", "by-message", id]) => {
+            let Some(recipient) = caller else {
+                return error(401, "unauthorized");
+            };
+            match world.deliveries.get(&recipient.name).into_iter().flatten().find(|d| {
+                d.item["message_id"] == *id && matches!(d.state.as_str(), "queued" | "delivered")
+            }) {
+                Some(delivery) => ok(delivery.item.clone()),
+                None => error(404, "delivery_not_found"),
             }
         }
         ("GET", ["v1", "messages", id, "deliveries"]) => {

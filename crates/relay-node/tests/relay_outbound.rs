@@ -9722,3 +9722,52 @@ async fn a_hold_that_starts_while_the_seat_is_claimed_adopts_nothing_and_holds_t
     );
     h.stop().await;
 }
+
+#[tokio::test]
+async fn shared_codex_witness_refusals_keep_distinct_socket_errors() {
+    use agent_relay_node::relay::sessions::{CallerMiss, CodexWitnessRefusal as Witness};
+    let h = Harness::start().await;
+    for (refusal, status, code) in [
+        (Witness::ConflictingRollouts, 409, "codex_rollouts_conflict"),
+        (
+            Witness::RecordedWithoutRollout,
+            409,
+            "codex_recorded_rollout_unavailable",
+        ),
+        (
+            Witness::UninspectableStore,
+            409,
+            "codex_store_uninspectable",
+        ),
+        (Witness::HeldChatsChanged, 409, "codex_held_chats_changed"),
+        (Witness::NoOpenRollout, 409, "codex_rollout_unavailable"),
+        (
+            Witness::UnreadableTranscript,
+            409,
+            "codex_transcript_unreadable",
+        ),
+        (Witness::CommandNotSeen, 403, "codex_command_not_seen"),
+        (Witness::OtherChats, 403, "codex_command_ambiguous"),
+        (Witness::AlreadyBound, 403, "codex_command_already_bound"),
+    ] {
+        h.sessions
+            .15
+            .lock()
+            .unwrap()
+            .insert(IN_CODEX, CallerMiss::CodexWitness(refusal));
+        for (method, path) in [
+            ("GET", "/setup/status"),
+            ("POST", "/integrations/subscribe"),
+        ] {
+            let error = h.call(IN_CODEX, method, path, json!({})).await.unwrap_err();
+            assert_eq!(
+                (error.status, error.code.as_str()),
+                (status, code),
+                "{refusal:?}: {path}"
+            );
+            assert!(!error.message.contains(CODEX));
+        }
+    }
+    assert!(h.fake.calls("POST", "/v1/agents").is_empty());
+    h.stop().await;
+}

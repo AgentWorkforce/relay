@@ -662,6 +662,13 @@ impl Outbound {
                 Some(session) => Ok(session),
                 None => Err(OutboundError::codex_history_unavailable()),
             },
+            Err(CallerMiss::CodexWitness(refusal)) => match self.token_caller(original).await {
+                Some(session) => Ok(session),
+                None => {
+                    let (status, code, message) = refusal.diagnostic();
+                    Err(OutboundError::new(status, code, message))
+                }
+            },
             Err(CallerMiss::Unattributed) => match self.token_caller(original).await {
                 Some(session) => Ok(session),
                 None => Err(OutboundError::not_a_session()),
