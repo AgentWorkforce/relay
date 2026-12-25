@@ -777,36 +777,48 @@ signed in"
         let Some((target, agent_id, questions, via)) = take(reference) else {
             return Delivered::Done;
         };
-        let Some(registration) = self
-            .store
-            .read(|store| store.registration_for(&target).cloned())
-            .filter(|registration| registration.agent_id == agent_id)
-        else {
-            // A spawn that sent the question as its agent before saving its
-            // registration (`spawn::intents::started_unsaved`) still holds
-            // the session: the answer waits for that registration, until
-            // the question expires.
-            let (app_data_dir, held) = (self.config.app_data_dir.clone(), target.clone());
-            let starting = tokio::task::spawn_blocking(move || {
-                crate::relay::spawn::intents::started_unsaved(&app_data_dir, &held)
-            })
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|(registration, _)| registration.agent_id == agent_id);
-            if starting {
-                if reopen(reference) {
-                    self.expire_question(reference).await;
-                    return Delivered::Done;
+        let saved = || {
+            self.store
+                .read(|store| store.registration_for(&target).cloned())
+                .filter(|registration| registration.agent_id == agent_id)
+        };
+        let registration = match saved() {
+            Some(registration) => registration,
+            None => {
+                // A spawn that sent the question as its agent before saving
+                // its registration (`spawn::intents::started_unsaved`) still
+                // holds the session: the answer waits for that registration,
+                // until the question expires.
+                let (app_data_dir, held) = (self.config.app_data_dir.clone(), target.clone());
+                let starting = tokio::task::spawn_blocking(move || {
+                    crate::relay::spawn::intents::started_unsaved(&app_data_dir, &held)
+                })
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|(registration, _)| registration.agent_id == agent_id);
+                if starting {
+                    if reopen(reference) {
+                        self.expire_question(reference).await;
+                        return Delivered::Done;
+                    }
+                    return Delivered::Later;
                 }
-                return Delivered::Later;
+                // The spawn may have saved its registration and ended its
+                // intent between the two reads: one last look.
+                match saved() {
+                    Some(registration) => registration,
+                    None => {
+                        // The session is gone, or is another agent now:
+                        // nobody to tell.
+                        if let Some(record) = records().get_mut(reference) {
+                            record.state = State::Expired;
+                            record.notified = true;
+                        }
+                        return Delivered::Done;
+                    }
+                }
             }
-            // The session is gone, or is another agent now: nobody to tell.
-            if let Some(record) = records().get_mut(reference) {
-                record.state = State::Expired;
-                record.notified = true;
-            }
-            return Delivered::Done;
         };
         let closed = |reference: &str| {
             if let Some(record) = records().get_mut(reference) {
