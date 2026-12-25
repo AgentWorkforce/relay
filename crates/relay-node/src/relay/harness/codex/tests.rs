@@ -1145,3 +1145,86 @@ fn an_only_usable_home_whose_daemon_carries_a_key_still_refuses_an_account_spawn
         assert!(runner.proxies.lock().unwrap().is_empty(), "{case}");
     }
 }
+
+/// A proxy that exits before answering, as `codex app-server proxy` does
+/// when no daemon runs.
+struct ExitedProxy;
+
+impl crate::relay::codex::runner::ProxyStream for ExitedProxy {
+    fn write_all(&mut self, _: &[u8], _: std::time::Instant) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn read(&mut self, _: std::time::Instant) -> std::io::Result<Vec<u8>> {
+        Ok(Vec::new())
+    }
+    fn closed_reason(&mut self) -> Option<String> {
+        Some("exit status 1; stderr: Error: failed to connect to socket".into())
+    }
+}
+
+/// linuyc (#2567): the home's managed package is gone, so a version-managed
+/// codex-cli 0.154 cannot start the daemon, and the proxy then finds no
+/// control socket. The spawn's failure carries both answers.
+#[test]
+fn a_spawn_whose_daemon_cannot_start_says_why() {
+    use crate::relay::codex::runner::RunOutcome;
+    let home = tempfile::tempdir().unwrap();
+    let mut codex = config(home.path());
+    codex.executable = Some(PathBuf::from("/home/u/.local/bin/codex"));
+    // A control socket link left behind by a daemon that has since died.
+    let socket = codex
+        .home
+        .join("app-server-control/app-server-control.sock");
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    std::fs::write(&socket, "").unwrap();
+    let runner = FakeRunner::answering([RunOutcome::Exited {
+        code: 1,
+        stdout: String::new(),
+        stderr: "Error: managed standalone Codex install not found at /home/u/.codex/packages/standalone/current/codex; reinstall with: curl -fsSL https://chatgpt.com/codex/install.sh | sh\n".into(),
+    }]);
+    runner
+        .streams
+        .lock()
+        .unwrap()
+        .push_back(Box::new(ExitedProxy));
+    let launched = adapter(codex, Arc::new(runner)).launch(&launch(home.path()), &|_, _| {});
+    let Err(LaunchError::Failed(reason)) = launched else {
+        panic!("the spawn must fail: {:?}", launched.err());
+    };
+    assert!(
+        reason.starts_with(
+            "Codex did not start a thread: Codex app-server closed the proxy (proxy exit status 1; stderr: Error: failed to connect to socket); "
+        ),
+        "{reason}"
+    );
+    assert!(
+        reason.contains(
+            "`/home/u/.local/bin/codex app-server daemon start` exited 1: Error: managed standalone Codex install not found at /home/u/.codex/packages/standalone/current/codex"
+        ),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_daemon_start_that_succeeds_adds_nothing() {
+    use crate::relay::codex::runner::RunOutcome;
+    let starter = Path::new("/c/codex");
+    let exited = |code: i32, stdout: &str, stderr: &str| RunOutcome::Exited {
+        code,
+        stdout: stdout.into(),
+        stderr: stderr.into(),
+    };
+    assert_eq!(daemon_start_problem(starter, &exited(0, "", "warn")), None);
+    assert_eq!(
+        daemon_start_problem(starter, &exited(2, "only stdout\n", " ")).as_deref(),
+        Some("`/c/codex app-server daemon start` exited 2: only stdout")
+    );
+    assert_eq!(
+        daemon_start_problem(starter, &exited(3, "", "")).as_deref(),
+        Some("`/c/codex app-server daemon start` exited 3 with no output")
+    );
+    assert_eq!(
+        daemon_start_problem(starter, &RunOutcome::TimedOut).as_deref(),
+        Some("`/c/codex app-server daemon start` did not finish within 20s")
+    );
+}

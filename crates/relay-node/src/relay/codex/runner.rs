@@ -9,6 +9,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How one command run ended.
@@ -35,6 +36,70 @@ pub trait ProxyStream: Send {
     /// The next bytes, empty at end of stream; a `TimedOut` error once
     /// `deadline` passes with nothing read.
     fn read(&mut self, deadline: Instant) -> io::Result<Vec<u8>>;
+    /// Why the proxy ended its output, once it has: its exit status and
+    /// the end of what it wrote to stderr (for example that no app-server
+    /// control socket exists). `None` when this stream cannot say.
+    fn closed_reason(&mut self) -> Option<String> {
+        None
+    }
+}
+
+/// How much of the proxy's stderr is kept: its end, where the error is.
+const PROXY_STDERR_KEPT: usize = 4096;
+/// How many characters of a stderr tail a reason carries.
+const REASON_TAIL_CHARS: usize = 320;
+/// How long a proxy that ended its output gets to exit and finish stderr.
+const PROXY_EXIT_WAIT: Duration = Duration::from_secs(1);
+
+/// The end of `stderr` as one redacted line, at most `REASON_TAIL_CHARS`
+/// characters: whitespace and colour codes collapse, and a credential in
+/// it is replaced before it is cut.
+pub(crate) fn stderr_tail(stderr: &str) -> String {
+    let plain = strip_ansi(stderr);
+    let line = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    // The whole line is redacted before its end is kept: the capped
+    // `redact` keeps the start and would drop the final error.
+    let redacted = crate::relay::harness::diagnostics::redact_uncapped(&line);
+    let count = redacted.chars().count();
+    redacted
+        .chars()
+        .skip(count.saturating_sub(REASON_TAIL_CHARS))
+        .collect()
+}
+
+fn strip_ansi(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                // Parameters and intermediates, up to the final byte.
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        plain.push(c);
+    }
+    plain
+}
+
+/// A proxy's end in words: `exit status 1; stderr: Error: …`.
+pub(crate) fn describe_proxy_exit(code: Option<i32>, stderr: &str) -> String {
+    let status = match code {
+        Some(code) => format!("exit status {code}"),
+        None => "still running".to_string(),
+    };
+    let tail = stderr_tail(stderr);
+    if tail.is_empty() {
+        format!("{status}; stderr empty")
+    } else {
+        format!("{status}; stderr: {tail}")
+    }
 }
 
 pub trait CodexRunner: Send + Sync {
@@ -419,10 +484,12 @@ impl SystemRunner {
     }
 
     fn proxy_command(&self, mut command: Command) -> io::Result<Box<dyn ProxyStream>> {
+        // Its stderr is kept (its end only) so a proxy that exits says why:
+        // no control socket, no daemon, a Codex that cannot run.
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()?;
         let group = Group::of(&child);
         let input = child.stdin.take().map(proxy_input);
@@ -430,11 +497,14 @@ impl SystemRunner {
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("no proxy output"))?;
+        let stderr = child.stderr.take().map(StderrTail::new);
         Ok(Box::new(ChildProxy {
             child,
             group,
             input,
             output: ChannelReader::new(output),
+            stderr,
+            reason: None,
         }))
     }
 }
@@ -478,11 +548,62 @@ impl ChannelReader {
     }
 }
 
+/// The end of a stream, drained by a thread so the writer never blocks
+/// on a full pipe; only the last `PROXY_STDERR_KEPT` bytes are kept.
+struct StderrTail {
+    kept: Arc<Mutex<Vec<u8>>>,
+    done: Receiver<()>,
+    finished: bool,
+}
+
+impl StderrTail {
+    fn new(mut source: impl Read + Send + 'static) -> StderrTail {
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let (sender, done) = mpsc::channel();
+        let shared = kept.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match source.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        let mut kept = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        kept.extend_from_slice(&chunk[..count]);
+                        let over = kept.len().saturating_sub(PROXY_STDERR_KEPT);
+                        kept.drain(..over);
+                    }
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = sender.send(());
+        });
+        StderrTail {
+            kept,
+            done,
+            finished: false,
+        }
+    }
+
+    /// What was kept, once the stream ended or `deadline` passed.
+    fn text(&mut self, deadline: Instant) -> String {
+        if !self.finished {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            self.finished = self.done.recv_timeout(remaining).is_ok();
+        }
+        let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&kept).into_owned()
+    }
+}
+
 struct ChildProxy {
     child: Child,
     group: Group,
     input: Option<ProxyInput>,
     output: ChannelReader,
+    stderr: Option<StderrTail>,
+    /// The reason once read: a closed proxy is asked once.
+    reason: Option<String>,
 }
 
 impl ProxyStream for ChildProxy {
@@ -496,6 +617,22 @@ impl ProxyStream for ChildProxy {
 
     fn read(&mut self, deadline: Instant) -> io::Result<Vec<u8>> {
         self.output.read(deadline)
+    }
+
+    fn closed_reason(&mut self) -> Option<String> {
+        if let Some(reason) = &self.reason {
+            return Some(reason.clone());
+        }
+        let deadline = Instant::now() + PROXY_EXIT_WAIT;
+        let code = wait_until(&mut self.child, deadline);
+        let stderr = self
+            .stderr
+            .as_mut()
+            .map(|tail| tail.text(deadline))
+            .unwrap_or_default();
+        let reason = describe_proxy_exit(code, &stderr);
+        self.reason = Some(reason.clone());
+        Some(reason)
     }
 }
 
@@ -613,6 +750,67 @@ pub(crate) mod tests {
             self.account_homes.lock().unwrap().push(home.to_path_buf());
             self.proxy_in_home(executable, home, sqlite_home)
         }
+    }
+
+    /// linuyc (#2567): with no app-server daemon, `codex app-server proxy`
+    /// prints why on stderr and exits 1. The closed proxy carries that.
+    #[cfg(unix)]
+    #[test]
+    fn a_proxy_that_exits_says_why_with_its_status_and_stderr() {
+        let mut command = command(
+            Path::new("/bin/sh"),
+            &[
+                "-c".into(),
+                "printf 'Error: failed to connect to socket at /h/.codex/app-server-control/app-server-control.sock\\n\\nCaused by:\\n    No such file or directory (os error 2)\\n' >&2; exit 1".into(),
+            ],
+        );
+        command.stdin(Stdio::null());
+        let mut stream = SystemRunner.proxy_command(command).unwrap();
+        let error = crate::relay::codex::app_server::try_loaded_threads(
+            stream.as_mut(),
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.starts_with("Codex app-server closed the proxy (proxy exit status 1; stderr: Error: failed to connect to socket at"),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("Caused by: No such file or directory (os error 2))"),
+            "{message}"
+        );
+        // Asked again, the same answer at once.
+        assert_eq!(
+            stream.closed_reason().as_deref(),
+            Some(
+                message
+                    .strip_prefix("Codex app-server closed the proxy (proxy ")
+                    .unwrap()
+                    .strip_suffix(')')
+                    .unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn a_proxy_exit_is_one_short_redacted_line() {
+        assert_eq!(
+            describe_proxy_exit(Some(1), ""),
+            "exit status 1; stderr empty"
+        );
+        assert_eq!(
+            describe_proxy_exit(None, "\u{1b}[31mERROR\u{1b}[0m  no\n daemon\n"),
+            "still running; stderr: ERROR no daemon"
+        );
+        let long = format!("{}THE END", "x ".repeat(1000));
+        let tail = stderr_tail(&long);
+        assert!(tail.ends_with("THE END"));
+        assert_eq!(tail.chars().count(), REASON_TAIL_CHARS);
+        assert!(
+            !stderr_tail("Authorization: Bearer sk-live-abcdefghijklmnop")
+                .contains("sk-live-abcdefghijklmnop")
+        );
     }
 
     #[cfg(unix)]

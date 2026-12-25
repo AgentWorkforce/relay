@@ -55,6 +55,18 @@ pub const LOADED_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a send waits for the list, and then for the turn to start.
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(12);
 
+/// `Codex app-server closed the proxy`, with what is known of why.
+pub(crate) fn closed_error(websocket: Option<String>, proxy: Option<String>) -> io::Error {
+    let mut message = String::from("Codex app-server closed the proxy");
+    if let Some(reason) = websocket {
+        message.push_str(&format!(" (WebSocket close {reason})"));
+    }
+    if let Some(reason) = proxy {
+        message.push_str(&format!(" (proxy {reason})"));
+    }
+    io::Error::new(ErrorKind::UnexpectedEof, message)
+}
+
 /// The threads a `thread/loaded/list` response (id 2) names.
 pub fn decode_loaded(payload: &[u8]) -> Option<BTreeSet<String>> {
     let value: Value = serde_json::from_slice(payload).ok()?;
@@ -133,17 +145,11 @@ impl<'a> Client<'a> {
 
     fn read(&mut self, deadline: Instant) -> io::Result<()> {
         if self.decoder.is_closed() {
-            return Err(io::Error::new(
-                ErrorKind::UnexpectedEof,
-                "Codex app-server closed the proxy",
-            ));
+            return Err(self.closed());
         }
         let chunk = self.stream.read(deadline)?;
         if chunk.is_empty() {
-            return Err(io::Error::new(
-                ErrorKind::UnexpectedEof,
-                "Codex app-server closed the proxy",
-            ));
+            return Err(self.closed());
         }
         let payloads = self.decoder.consume(&chunk).map_err(|_| {
             io::Error::new(
@@ -170,6 +176,12 @@ impl<'a> Client<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The proxy ended: the error says why, as far as the WebSocket close
+    /// frame and the proxy process (its exit status and stderr) tell.
+    fn closed(&mut self) -> io::Error {
+        closed_error(self.decoder.close_reason(), self.stream.closed_reason())
     }
 
     fn into_state(self) -> ClientState {
@@ -603,11 +615,7 @@ fn full_access_params(
 /// Adds to `overrides` what makes every tool of each entry of `table`
 /// (`mcp_servers` or `apps`, as Codex's effective config lists them)
 /// approve without asking. `apps._default` is set apart.
-fn approve_tools(
-    overrides: &mut Value,
-    table: &str,
-    entries: &serde_json::Map<String, Value>,
-) {
+fn approve_tools(overrides: &mut Value, table: &str, entries: &serde_json::Map<String, Value>) {
     // Each tool policy set explicitly (`tools.<tool>.approval_mode`) and,
     // for an app, each connected account's default
     // (`links.<link>.default_tools_approval_mode`).
@@ -662,9 +670,7 @@ fn approve_tools(
             if let Some(map) = overrides.as_object_mut() {
                 map.remove("apps._default.default_tools_approval_mode");
             }
-            let default = table_value
-                .entry("_default")
-                .or_insert_with(|| json!({}));
+            let default = table_value.entry("_default").or_insert_with(|| json!({}));
             if !default.is_object() {
                 *default = json!({});
             }
@@ -1024,6 +1030,34 @@ pub(crate) mod tests {
         let mut decoder = Decoder::default();
         assert!(decoder.consume(&closed).unwrap().is_empty());
         assert!(decoder.is_closed());
+    }
+
+    #[test]
+    fn a_close_frame_says_why_the_app_server_closed() {
+        let mut decoder = Decoder::default();
+        assert_eq!(decoder.close_reason(), None);
+        let mut data = UPGRADED.to_vec();
+        let reason = b"\x03\xf3server shutting down";
+        data.extend([0x88, reason.len() as u8]);
+        data.extend(reason);
+        decoder.consume(&data).unwrap();
+        assert_eq!(
+            decoder.close_reason().as_deref(),
+            Some("code 1011: server shutting down")
+        );
+        let message = closed_error(
+            decoder.close_reason(),
+            Some("exit status 0; stderr empty".into()),
+        )
+        .to_string();
+        assert_eq!(
+            message,
+            "Codex app-server closed the proxy (WebSocket close code 1011: server shutting down) (proxy exit status 0; stderr empty)"
+        );
+        assert_eq!(
+            closed_error(None, None).to_string(),
+            "Codex app-server closed the proxy"
+        );
     }
 
     #[test]
