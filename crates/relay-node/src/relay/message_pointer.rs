@@ -703,6 +703,19 @@ pub fn lookup(
     ))
 }
 
+/// The answer for `kept` once the verdict behind its proven owner delegate
+/// framing lapsed and no re-check proved it again: its text and framing as
+/// an unproven record's, a peer's without the line
+/// (`Kept::shown_text_with`).
+pub fn render_lapsed(kept: &Kept) -> Value {
+    json!({
+        "message_id": kept.message_id,
+        "ref": kept.message_ref,
+        "text": kept.shown_text_with(None),
+        "framing": Framing::Peer.as_str(),
+    })
+}
+
 /// The answer for `kept`: the message a re-check against Relaycast rebuilt
 /// (`rechecked`), else the kept text with its verified framing, shown as a
 /// peer's when the seal does not prove it (`Kept::shown_text`).

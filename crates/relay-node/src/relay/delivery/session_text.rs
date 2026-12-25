@@ -67,6 +67,23 @@ fn requester_native_input(enabled: bool, registration: &Registration, delivery: 
     enabled && crate::relay::spawn::from_requester(registration, delivery)
 }
 
+/// What a hand-over refused for a lapsed owner delegate verdict reports:
+/// handed over when the session already holds the message from an earlier
+/// pass, so nothing new goes in and the provider keeps it; else waiting.
+fn owner_delegate_lapsed_outcome(already_held: bool) -> crate::relay::inject::InjectOutcome {
+    use crate::relay::inject::InjectOutcome;
+    match already_held {
+        true => InjectOutcome::Accepted(
+            "The session already holds this message; the owner delegate verdict lapsed, \
+             so nothing new goes in."
+                .into(),
+        ),
+        false => {
+            InjectOutcome::Waiting("The owner delegate verdict lapsed; verifying it again.".into())
+        }
+    }
+}
+
 impl Core {
     /// Allows `message_id` as a reply parent before the prompt is handed
     /// over. Injection can return only after the session has already read
@@ -391,12 +408,19 @@ impl Core {
                 return waiting;
             }
             // Only a verdict current at the hand-over reaches the session.
-            // A lapsed one waits, as a hold does: the retry formats the
-            // message again, with a fresh verdict or as a peer's, so the
-            // text handed over is always the one its receipt recorded.
+            // A lapsed one goes no further, as a hold does: the retry formats
+            // the message again, with a fresh verdict or as a peer's, so the
+            // text handed over is always the one its receipt recorded. When
+            // the session already holds the message from an earlier pass,
+            // that refusal before sending keeps it the provider's: it stays
+            // handed over (and its reply allowed), and the retry observes it.
             if source == InputSource::Peer && core.owner_delegate_lapsed(&routed.id, &text) {
-                return InjectOutcome::Waiting(
-                    "The owner delegate verdict lapsed; verifying it again.".into(),
+                return owner_delegate_lapsed_outcome(
+                    core.peer_handoff_selected(&routed)
+                        || injector.codex_recorded(
+                            &held.target,
+                            &super::policy::MessageRef::of(&routed.message_id),
+                        ),
                 );
             }
             // A teammate's turn that lost its plugin between classification
@@ -788,7 +812,7 @@ impl Core {
         // reads back (`policy::with_owner_delegate_line_again`).
         let text = match (owner_delegate, delivery.sender.as_deref()) {
             (Some(expires_at_ms), Some(name)) => {
-                self.remember_owner_delegate(&delivery.id, expires_at_ms);
+                self.remember_owner_delegate(delivery, expires_at_ms);
                 with_owner_delegate_line(&text, name)
             }
             _ => text,
@@ -805,15 +829,42 @@ impl Core {
         (text, hint, source)
     }
 
-    /// Remembers when the verdict behind `delivery_id`'s owner delegate line
-    /// expires, forgetting every verdict that already has.
-    fn remember_owner_delegate(&self, delivery_id: &str, expires_at_ms: i64) {
+    /// Remembers when the verdict behind `delivery`'s owner delegate line
+    /// expires, forgetting every verdict that already has. Recorded under
+    /// its delivery id, which delivery checks, and under its message id,
+    /// which a kept copy's `read` checks (`Core::kept_owner_delegate_lapsed`);
+    /// a re-check rebuilds a kept message with its message id as both.
+    fn remember_owner_delegate(&self, delivery: &Delivery, expires_at_ms: i64) {
         let now = self.owner_input_now_ms();
         let mut state = self.receipt_state();
         state.owner_delegate_expiry.retain(|_, at| *at > now);
-        state
+        for id in [&delivery.id, &delivery.message_id] {
+            state
+                .owner_delegate_expiry
+                .insert(id.to_string(), expires_at_ms);
+        }
+    }
+
+    /// Whether a verdict recorded for `id` (a delivery or message id) is
+    /// still current.
+    fn owner_delegate_verdict_current(&self, id: &str) -> bool {
+        let now = self.owner_input_now_ms();
+        self.receipt_state()
             .owner_delegate_expiry
-            .insert(delivery_id.to_string(), expires_at_ms);
+            .get(id)
+            .is_some_and(|at| *at > now)
+    }
+
+    /// Whether `kept`'s proven owner delegate framing outlived its verdict.
+    /// The seal proves only what this core wrote, not that the verdict
+    /// behind it is still current, so a sealed read checks it as delivery
+    /// does.
+    pub(crate) fn kept_owner_delegate_lapsed(
+        &self,
+        kept: &crate::relay::message_pointer::Kept,
+    ) -> bool {
+        kept.verified_framing() == crate::relay::message_pointer::Framing::OwnerDelegate
+            && !self.owner_delegate_verdict_current(&kept.message_id)
     }
 
     /// Whether `text` carries an owner delegate line whose verdict expired,
@@ -822,15 +873,8 @@ impl Core {
     /// one message each see it; `remember_owner_delegate` drops it once it
     /// expires, and every new attempt records its own.
     pub(crate) fn owner_delegate_lapsed(&self, delivery_id: &str, text: &str) -> bool {
-        if !super::policy::owner_delegate_framed(text) {
-            return false;
-        }
-        let now = self.owner_input_now_ms();
-        !self
-            .receipt_state()
-            .owner_delegate_expiry
-            .get(delivery_id)
-            .is_some_and(|at| *at > now)
+        super::policy::owner_delegate_framed(text)
+            && !self.owner_delegate_verdict_current(delivery_id)
     }
 
     /// `text` as a read may show it now: without its owner delegate line

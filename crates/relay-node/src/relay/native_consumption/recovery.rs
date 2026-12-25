@@ -486,7 +486,11 @@ impl Core {
         let account = entry.binding.account();
         let proof = tokio::task::spawn_blocking(move || {
             // Recheck on the blocking thread that may finish an untaken
-            // offer, immediately before the original route is called.
+            // offer, immediately before the original route is called. An
+            // owner delegate line in the recorded text needs its verdict
+            // still current, as a fresh hand-over does
+            // (`Core::owner_delegate_lapsed`); without it the offer is only
+            // observed, never advanced.
             let resume_untaken_offer = resume.as_ref().is_some_and(|delivery| {
                 core.as_ref().is_some_and(|core| {
                     !core.stopping()
@@ -495,6 +499,7 @@ impl Core {
                             .store
                             .read(|store| input_recipient_current(store, &original))
                         && core.hand_over_held(&original, delivery).is_none()
+                        && !core.owner_delegate_lapsed(&delivery.id, &text)
                 })
             });
             matches!(

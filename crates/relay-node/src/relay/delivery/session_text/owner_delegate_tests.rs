@@ -333,3 +333,94 @@ async fn concurrent_rechecks_each_keep_a_current_verdict_and_drop_a_lapsed_one()
         assert_eq!(Framing::of(&shown), Framing::Peer, "{shown}");
     }
 }
+
+// A kept copy's seal proves only what this core wrote, not that the verdict
+// behind its owner delegate line is still current. Once it lapses a `read`
+// asks Relaycast and Cloud again, and with no fresh verdict shows the
+// message as a peer's: no line, and no framing that selects the owner
+// delegate's read note (#2552 review).
+#[tokio::test]
+async fn a_sealed_kept_read_drops_the_owner_delegate_line_once_its_verdict_lapses() {
+    let f = host_owned(SessionKind::ClaudeTerminal).await;
+    let grok = bot(&f, "integrationsgrok");
+    let now = crate::relay::state::now_ms();
+    f.core.owner_input_clock.store(now, Ordering::SeqCst);
+    let mut proof = proof(&f, &grok);
+    proof.expires_at_ms = now + 30_000;
+    set_verdict(&f, OwnerInputVerdict::Verified(proof));
+    let (text, _, _) = f
+        .core
+        .session_text(&f.registration, (&grok, None), false, false)
+        .await;
+    assert!(owner_delegate_framed(&text), "{text}");
+    let dir = tempfile::tempdir().unwrap();
+    let kept = message_pointer::DeliveredTexts::under(dir.path());
+    let owner = f.registration.target.key();
+    message_pointer::prepare(
+        &kept,
+        &owner,
+        &grok.message_id,
+        &text,
+        SessionKind::ClaudeTerminal,
+        Some("read-command"),
+        now,
+    )
+    .unwrap();
+    let message_ref = crate::relay::delivery::policy::MessageRef::of(&grok.message_id);
+    let record = kept.read(&owner, &message_ref, now).unwrap();
+    assert_eq!(record.verified_framing(), Framing::OwnerDelegate);
+    assert!(!message_pointer::needs_recheck(&record));
+    let token = Secret::new("at_session");
+    let current = f.core.kept_answer(&f.registration, &token, &record).await;
+    assert_eq!(current["framing"], "owner_delegate");
+    assert_eq!(current["text"], text.as_str());
+    // The verdict lapses and Cloud gives no new one.
+    f.core
+        .owner_input_clock
+        .store(now + 30_000, Ordering::SeqCst);
+    set_verdict(&f, OwnerInputVerdict::Refused);
+    let lapsed = f.core.kept_answer(&f.registration, &token, &record).await;
+    assert_eq!(lapsed["framing"], "peer", "{lapsed}");
+    let shown = lapsed["text"].as_str().unwrap();
+    assert!(!owner_delegate_framed(shown), "{shown}");
+    assert!(!shown.contains("[owner delegate:"), "{shown}");
+    assert!(shown.contains(TASK), "{shown}");
+    assert_eq!(
+        shown,
+        crate::relay::delivery::policy::without_owner_delegate_line(&text)
+    );
+}
+
+// A verdict that lapses before the hand-over refuses it before anything is
+// sent. When an earlier pass already handed the message over, that refusal
+// keeps it the provider's: handed over, not a plain wait that would revoke
+// its reply and hold later messages behind it (#2552 review).
+#[tokio::test]
+async fn a_lapse_before_the_hand_over_keeps_a_message_the_session_already_holds() {
+    let f = host_owned(SessionKind::ClaudeTerminal).await;
+    let grok = bot(&f, "integrationsgrok");
+    let now = crate::relay::state::now_ms();
+    f.core.owner_input_clock.store(now, Ordering::SeqCst);
+    let mut proof = proof(&f, &grok);
+    proof.expires_at_ms = now + 30_000;
+    set_verdict(&f, OwnerInputVerdict::Verified(proof));
+    let (text, _, source) = f
+        .core
+        .session_text(&f.registration, (&grok, None), false, false)
+        .await;
+    assert!(owner_delegate_framed(&text), "{text}");
+    // An earlier pass left it with the session's own queue.
+    f.core
+        .hold_delivery_retry(&grok.id, &f.registration.name, Duration::from_secs(60));
+    f.core.settle_delivery_soon(&grok.id);
+    assert!(f.core.delivery_handed_over(&grok.id));
+    f.core
+        .owner_input_clock
+        .store(now + 30_000, Ordering::SeqCst);
+    let outcome = f
+        .core
+        .deliver_session_text(&f.registration, &grok, text, source)
+        .await;
+    assert!(matches!(outcome, InjectOutcome::Accepted(_)), "{outcome:?}");
+    assert!(f.routes.peer.lock().unwrap().is_empty());
+}

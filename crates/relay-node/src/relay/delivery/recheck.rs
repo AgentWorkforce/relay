@@ -24,6 +24,28 @@ impl Core {
     /// origin is not the registration's pinned one
     /// (`workspace::pinned_origin`), the read fails or times out, or the
     /// server's message is another one.
+    /// The answer `read` gives for `kept`. A framing the seal cannot prove
+    /// (kept before this core started) is checked again against Relaycast,
+    /// as the session's own agent. So is a proven owner delegate framing
+    /// whose verdict lapsed (`Core::kept_owner_delegate_lapsed`): only a
+    /// fresh verdict shows its line again, else it reads as a peer's.
+    pub(crate) async fn kept_answer(
+        &self,
+        registration: &Registration,
+        token: &Secret,
+        kept: &Kept,
+    ) -> serde_json::Value {
+        let lapsed = self.kept_owner_delegate_lapsed(kept);
+        let rechecked = match message_pointer::needs_recheck(kept) || lapsed {
+            true => self.recheck_kept_framing(registration, token, kept).await,
+            false => None,
+        };
+        match (lapsed, rechecked) {
+            (true, None) => message_pointer::render_lapsed(kept),
+            (_, rechecked) => message_pointer::render(kept, rechecked.as_ref()),
+        }
+    }
+
     pub(crate) async fn recheck_kept_framing(
         &self,
         registration: &Registration,
