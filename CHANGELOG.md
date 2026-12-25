@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- fix(relay-node): say why a Codex spawn&#39;s app-server closed the proxy (#2569, miyaontherelay, 2026-12-25)
 - fix(relay-node): start OpenCode spawns on nodes that launch OpenCode through a shim (#2568, miyaontherelay, 2026-12-25)
 - fix(relay-node): send a spawned Grok&#39;s first-turn question at once as its spawn&#39;s agent (#2565, miyaontherelay, 2026-12-25)
 - fix(relay-node): native owner approvals, replies and caller diagnostics (#2563, kjgbot, 2026-12-25)

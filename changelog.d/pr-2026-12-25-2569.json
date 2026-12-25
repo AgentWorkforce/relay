@@ -1,0 +1,10 @@
+{
+  "number": 2569,
+  "title": "fix(relay-node): say why a Codex spawn's app-server closed the proxy",
+  "author": "miyaontherelay",
+  "mergedAt": "2026-12-25T15:38:06Z",
+  "mergeCommit": "be692334c73e8aad65c7db26cb8a2afcc288c802",
+  "section": "Fixed",
+  "severity": "Patch",
+  "visible": true
+}
