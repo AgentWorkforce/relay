@@ -65,13 +65,16 @@ impl Outbound {
         let waited_from = std::time::Instant::now();
         let registration = match first {
             Ok(registration) => registration,
-            Err(error) if looked_up => {
+            // With escalation off the question would be asked in the
+            // session anyway, so it is not kept waiting for a registration.
+            Err(error) if looked_up && self.core.store.read(question::settings::on) => {
                 let app_data_dir = self.core.config.app_data_dir.clone();
                 let target = session.target.clone();
                 let budget = spawn_wait(&fields, arrived.elapsed());
+                let held = target.clone();
                 await_registration(
                     || lookup(&target),
-                    || crate::relay::spawn::intents::started_unsaved(&app_data_dir, &target),
+                    move || crate::relay::spawn::intents::started_unsaved(&app_data_dir, &held),
                     budget,
                 )
                 .await
@@ -195,9 +198,13 @@ fn spawn_wait(fields: &Map<String, Value>, elapsed: std::time::Duration) -> std:
 /// `budget`. `None` at once when there is none and no spawn holds it, as
 /// for any unregistered session; `None` too when the spawn ends without
 /// saving one, or the budget runs out.
+///
+/// `in_flight` reads the intents file, so it runs off the async workers. A
+/// spawn that saves its registration and ends its intent between the two
+/// reads is caught by one last look once `in_flight` says no.
 async fn await_registration(
     lookup: impl Fn() -> Option<crate::relay::store::Registration>,
-    in_flight: impl Fn() -> bool,
+    in_flight: impl Fn() -> bool + Clone + Send + 'static,
     budget: std::time::Duration,
 ) -> Option<crate::relay::store::Registration> {
     let deadline = tokio::time::Instant::now() + budget;
@@ -206,8 +213,14 @@ async fn await_registration(
             return Some(found);
         }
         let now = tokio::time::Instant::now();
-        if now >= deadline || !in_flight() {
+        if now >= deadline {
             return None;
+        }
+        let holds = tokio::task::spawn_blocking(in_flight.clone())
+            .await
+            .unwrap_or(false);
+        if !holds {
+            return lookup();
         }
         tokio::time::sleep_until((now + SPAWN_POLL).min(deadline)).await;
     }
@@ -711,6 +724,37 @@ mod tests {
         assert_eq!(sent["escalated"], true, "{sent}");
         assert_eq!(sent["inbox"], "triage");
         assert_eq!(dm_count(&hits), 1);
+    }
+
+    /// A spawn that saves its registration and ends its intent between the
+    /// wait's two reads is still found: the last look comes after the
+    /// intent is gone.
+    #[tokio::test]
+    async fn a_registration_saved_as_the_intent_ends_is_still_found() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let target = Target::new(SessionKind::Grok, "01a2ac49-9115-7c12-84ab-3ea665a6557d");
+        let saved = Arc::new(AtomicBool::new(false));
+        let found = crate::relay::question::tests::registration(
+            "asker",
+            target.clone(),
+            "https://cast.example",
+        );
+        let lookup = {
+            let saved = saved.clone();
+            move || saved.load(Ordering::SeqCst).then(|| found.clone())
+        };
+        // The spawn saves its registration and ends its intent together,
+        // as `in_flight` is asked.
+        let in_flight = {
+            let saved = saved.clone();
+            move || {
+                saved.store(true, Ordering::SeqCst);
+                false
+            }
+        };
+        let got = await_registration(lookup, in_flight, std::time::Duration::from_secs(5)).await;
+        assert_eq!(got.map(|r| r.target), Some(target));
     }
 
     /// The wait leaves a full send inside the route's and the caller's time.
