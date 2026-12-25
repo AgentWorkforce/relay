@@ -1157,7 +1157,7 @@ impl crate::relay::codex::runner::ProxyStream for ExitedProxy {
     fn read(&mut self, _: std::time::Instant) -> std::io::Result<Vec<u8>> {
         Ok(Vec::new())
     }
-    fn closed_reason(&mut self) -> Option<String> {
+    fn closed_reason(&mut self, _: std::time::Instant) -> Option<String> {
         Some("exit status 1; stderr: Error: failed to connect to socket".into())
     }
 }
