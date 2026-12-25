@@ -225,6 +225,7 @@ impl SessionDirectory for LocalSessions {
             SessionPartition::CursorCli,
             SessionPartition::Copilot,
             SessionPartition::Antigravity,
+            SessionPartition::Aside,
             SessionPartition::OpenClaw,
             SessionPartition::Hermes,
         ]
@@ -247,6 +248,15 @@ impl SessionDirectory for LocalSessions {
     }
 
     fn find_session(&self, target: &Target) -> Option<DiscoveredSession> {
+        // Looked up by id: the listing holds only the newest chats.
+        if target.kind == SessionKind::Aside {
+            return crate::relay::aside::session(
+                &self.config.aside,
+                &*self.table,
+                self.config.uid,
+                &target.id,
+            );
+        }
         // Explicit registration does not trust presentation's retained rows.
         self.refresh_fleet_ownership();
         self.without_fleet_owned(self.provider_sessions(SessionPartition::for_target(target))?)
@@ -337,7 +347,8 @@ impl SessionDirectory for LocalSessions {
 
     /// A hand-registered Codex thread stays present while a trusted Codex of
     /// this user holds its writer lock: the proof its registration accepted.
-    /// A fleet-owned thread is not, as in `present_targets`.
+    /// A fleet-owned thread is not, as in `present_targets`. An Aside chat is
+    /// looked up by id, since the listing holds only the newest ones.
     fn registered_present(&self, targets: &[Target]) -> HashSet<Target> {
         let codex: Vec<&Target> = {
             let owned = self
@@ -366,6 +377,16 @@ impl SessionDirectory for LocalSessions {
                     .cloned(),
             );
         }
+        let (aside, uid) = (&self.config.aside, self.config.uid);
+        present.extend(
+            targets
+                .iter()
+                .filter(|t| {
+                    t.kind == SessionKind::Aside
+                        && crate::relay::aside::present(aside, &*self.table, uid, &t.id)
+                })
+                .cloned(),
+        );
         present
     }
 
@@ -416,6 +437,8 @@ impl SessionDirectory for LocalSessions {
         );
         let opencode = of_kind(&[SessionKind::OpenCode, SessionKind::OpenCodeOpen]);
         let opencode = crate::relay::opencode::archived_ids(&self.config.opencode, opencode);
+        let aside =
+            crate::relay::aside::archived_ids(&self.config.aside, &of_kind(&[SessionKind::Aside]));
         // A Claude app session's archive is learned from the send it
         // refuses; the other kinds have no archive.
         targets
@@ -423,6 +446,7 @@ impl SessionDirectory for LocalSessions {
             .filter(|target| match target.kind {
                 SessionKind::Codex => codex.contains(&target.id),
                 SessionKind::OpenCode | SessionKind::OpenCodeOpen => opencode.contains(&target.id),
+                SessionKind::Aside => aside.contains(&target.id),
                 _ => false,
             })
             .cloned()
@@ -501,6 +525,30 @@ impl SessionDirectory for LocalSessions {
         let row = self.caller_row(claimed.clone());
         // Still the same caller once its row is read.
         (self.table.process(pid) == Some(original)).then_some(row)
+    }
+
+    fn aside_bridge_caller(&self, pid: i32, session_id: &str) -> Option<DiscoveredSession> {
+        // A caller the kernel can name is that session, whatever it claims:
+        // an agent Aside's daemon runs, say.
+        if !matches!(self.caller(pid), Err(CallerMiss::Unattributed)) {
+            return None;
+        }
+        crate::relay::aside::bridge_session(
+            &self.config.aside,
+            &*self.table,
+            self.config.uid,
+            pid,
+            session_id,
+        )
+    }
+
+    fn aside_bridge_unsupported(&self) -> Option<&'static str> {
+        self.config.aside.platform.unsupported()
+    }
+
+    fn aside_opens_for(&self, may: crate::relay::aside::MayOpen) {
+        // The injector's copy of the configuration shares this opener.
+        self.config.aside.opener.allow(may);
     }
 
     fn opencode_plugin_caller(&self, pid: i32, session_id: &str) -> Option<DiscoveredSession> {
@@ -646,6 +694,7 @@ fn fallback_title(kind: SessionKind) -> &'static str {
         SessionKind::CursorCli => "Cursor CLI session",
         SessionKind::Copilot => "Copilot chat",
         SessionKind::Antigravity => "Antigravity session",
+        SessionKind::Aside => "Aside chat",
         SessionKind::OpenClaw => "OpenClaw agent",
         SessionKind::Hermes => "Hermes",
         SessionKind::Pi => "Pi session",
@@ -730,6 +779,12 @@ impl LocalSessions {
             ),
             SessionKind::Antigravity => crate::relay::antigravity::session(
                 &self.config.antigravity,
+                &*self.table,
+                self.config.uid,
+                &target.id,
+            ),
+            SessionKind::Aside => crate::relay::aside::session(
+                &self.config.aside,
                 &*self.table,
                 self.config.uid,
                 &target.id,
@@ -914,6 +969,10 @@ impl LocalSessions {
                 // proof; like Codex, it joins only with the opt-in.
                 SessionKind::CursorCli | SessionKind::Copilot | SessionKind::Antigravity => true,
                 SessionKind::OpenClaw | SessionKind::Hermes => false,
+                // Never by itself: a message in an Aside chat acts with that
+                // chat's signed-in browser, so only the person puts one on
+                // the relay (`relay::aside`).
+                SessionKind::Aside => false,
             }
         }
     }

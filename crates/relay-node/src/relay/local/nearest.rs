@@ -84,6 +84,7 @@ impl LocalSessions {
                         current,
                         self.config.uid,
                     )
+                    || crate::relay::aside::is_daemon(table, current)
                     || super::pi_caller::is_holder(&self.config, table, current);
                 if agent {
                     return false;
@@ -95,7 +96,7 @@ impl LocalSessions {
     }
 
     /// Whether the nearest agent process of this user's above `pid` (itself
-    /// included) is Factory Droid, Devin, Cursor CLI/editor, VS Code Copilot,
+    /// included) is Factory Droid, Devin, Cursor CLI/editor, VS Code Copilot, Aside's daemon,
     /// or a Pi or Oh My Pi harness holding its extension registry, rather than a Claude Code session, a trusted Codex, a Grok
     /// leader, OpenCode or Muse. It is what stops an environment tag a nested
     /// Droid, Devin, Cursor, Copilot, Pi or Oh My Pi session inherited from an enclosing agent naming that
@@ -127,6 +128,7 @@ impl LocalSessions {
                         current,
                         self.config.uid,
                     )
+                    || crate::relay::aside::is_daemon(table, current)
                     || super::pi_caller::is_holder(&self.config, table, current)
                 {
                     return true;

@@ -157,6 +157,12 @@ pub trait ProcessTable: Send + Sync {
     fn is_trusted_antigravity(&self, _pid: i32, _executable: &Path) -> bool {
         false
     }
+    /// Aside's own daemon, checked against its live process: on macOS validly
+    /// signed by Aside's developer (team `8CPD4K4TBB`) as its daemon.
+    /// Nowhere else, unless a table says.
+    fn is_trusted_aside_daemon(&self, _pid: i32, _executable: &Path) -> bool {
+        false
+    }
     /// The install folder (`Antigravity.app`, `/opt/Antigravity`,
     /// `…\Programs\antigravity`) as a whole.
     fn is_trusted_antigravity_bundle(&self, _bundle: &Path) -> bool {
@@ -260,6 +266,12 @@ pub trait ProcessTable: Send + Sync {
     /// credentialed loopback route.
     fn owns_tcp_listener(&self, _pid: i32, _host: &str, _port: u16) -> bool {
         false
+    }
+    /// The process holding the TCP listener at `host`:`port`.
+    fn tcp_listener(&self, host: &str, port: u16) -> Option<i32> {
+        self.all_pids()
+            .into_iter()
+            .find(|pid| self.owns_tcp_listener(*pid, host, port))
     }
     /// Whether the process is attached to a terminal. Pipe-driven agent
     /// commands also publish session records, but they are not interactive
@@ -1099,6 +1111,8 @@ pub struct SystemProcesses {
     antigravity_signatures: macos_signing::SignatureCache,
     #[cfg(target_os = "macos")]
     antigravity_cli_signatures: macos_signing::SignatureCache,
+    #[cfg(target_os = "macos")]
+    aside_signatures: macos_signing::SignatureCache,
     #[cfg(windows)]
     windows_signatures: windows_signing::SignatureCache,
 }
@@ -1434,6 +1448,10 @@ mod macos {
             self.antigravity_cli_signatures
                 .trusted_antigravity_cli(executable)
                 && macos_signing::trusted_antigravity_cli_process(pid)
+        }
+        fn is_trusted_aside_daemon(&self, pid: i32, executable: &Path) -> bool {
+            self.aside_signatures.trusted_aside(executable)
+                && macos_signing::trusted_aside_process(pid)
         }
         fn is_trusted_copilot_bundle(&self, bundle: &Path) -> bool {
             macos_signing::trusted_copilot_bundle(bundle)

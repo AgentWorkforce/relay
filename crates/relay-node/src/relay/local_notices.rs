@@ -27,6 +27,11 @@ pub(crate) fn provider_key(advisory_id: &str) -> Option<String> {
     is_plain_id(&key).then_some(key)
 }
 
+/// Whether `id`, a message's id, is an automated notice's.
+pub(crate) fn is_notice(id: &str) -> bool {
+    id.starts_with(KEY_PREFIX)
+}
+
 /// Gateway routes create a conversation for the sender rather than carrying
 /// a party-less notice into the exact existing chat. Future kinds need review.
 fn supported(kind: SessionKind) -> bool {
@@ -46,7 +51,8 @@ fn supported(kind: SessionKind) -> bool {
         | SessionKind::Devin
         | SessionKind::CursorCli
         | SessionKind::Copilot
-        | SessionKind::Antigravity => true,
+        | SessionKind::Antigravity
+        | SessionKind::Aside => true,
     }
 }
 

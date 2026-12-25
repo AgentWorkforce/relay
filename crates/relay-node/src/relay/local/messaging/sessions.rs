@@ -1,5 +1,5 @@
 //! Local session messaging runtimes: Codex, Devin, Cursor CLI, Factory Droid,
-//! Copilot, Antigravity, Pi, and Oh My Pi.
+//! Copilot, Antigravity, Aside, Pi, and Oh My Pi.
 
 use super::super::{CodexRoute, LocalInjector};
 use crate::relay::harness::messaging::{
@@ -445,6 +445,68 @@ impl MessagingHarness for AntigravityHarness {
         _framing: FramingPolicy,
     ) -> InjectOutcome {
         self.deliver_antigravity(target, payload)
+    }
+}
+
+/// A chat in the Aside browser, through `aside session queue`. A message
+/// always waits for the running turn to end: Aside also has `session steer`,
+/// which Agent Relay never uses, so another agent cannot redirect a turn
+/// that is already acting in the person's browser.
+pub(super) struct AsideHarness {
+    injector: Arc<LocalInjector>,
+}
+
+impl AsideHarness {
+    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
+        Self { injector }
+    }
+
+    fn deliver_aside(&self, target: &Target, payload: &MessagePayload) -> InjectOutcome {
+        crate::relay::aside::send(
+            &self.injector.config.aside,
+            &*self.injector.table,
+            self.injector.config.uid,
+            &target.id,
+            &payload.id,
+            &payload.text,
+        )
+    }
+}
+
+impl MessagingHarness for AsideHarness {
+    fn runtime_id(&self) -> &'static str {
+        "aside"
+    }
+
+    fn matches(&self, target: &Target) -> bool {
+        target.kind == SessionKind::Aside
+    }
+
+    fn capabilities(&self, _target: &Target) -> MessagingCapabilities {
+        capabilities_with_queue(
+            "aside session queue",
+            DeliverySupport::native("aside session queue"),
+            "Agent Relay never interrupts an Aside turn that is using the person's browser",
+            "Agent Relay does not steer Aside turns; messages wait for the turn to end",
+        )
+    }
+
+    fn wake(
+        &self,
+        target: &Target,
+        payload: &MessagePayload,
+        _framing: FramingPolicy,
+    ) -> InjectOutcome {
+        self.deliver_aside(target, payload)
+    }
+
+    fn queue_next_message(
+        &self,
+        target: &Target,
+        payload: &MessagePayload,
+        _framing: FramingPolicy,
+    ) -> InjectOutcome {
+        self.deliver_aside(target, payload)
     }
 }
 

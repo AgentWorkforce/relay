@@ -144,6 +144,12 @@ pub fn plugins_with_options(
             .join("existing-muse-sessions")
             .join("journal")
     });
+    local.aside.journal = Some(
+        config
+            .app_data_dir
+            .join("existing-aside-sessions")
+            .join("journal"),
+    );
     // Actions (injection, launches, stops) read the kernel directly; scans
     // share one time-bounded snapshot over the same table.
     let table: Arc<dyn ProcessTable> = Arc::new(SystemProcesses::default());

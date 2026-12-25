@@ -93,6 +93,12 @@ pub enum SessionKind {
     /// `~/.gemini/config/hooks.json` (`relay::antigravity`).
     #[serde(rename = "antigravity")]
     Antigravity,
+    /// A chat a person started in the Aside browser, held by Aside's local
+    /// daemon and reached through its CLI's `session queue`
+    /// (`relay::aside`). It joins only when the person turns it on: a
+    /// message there acts with the chat's signed-in browser.
+    #[serde(rename = "aside")]
+    Aside,
 }
 
 impl SessionKind {
@@ -115,6 +121,7 @@ impl SessionKind {
             SessionKind::Pi => "pi",
             SessionKind::Omp => "omp",
             SessionKind::Antigravity => "antigravity",
+            SessionKind::Aside => "aside",
         }
     }
 
@@ -135,13 +142,13 @@ impl Target {
     /// The `SOURCE:ID` key the uploader lists this session under: each route
     /// names a session by its harness's own id. A Claude app session's
     /// transcript lives in Anthropic's cloud, OpenClaw and Hermes target an
-    /// agent or profile, and Pi and omp are not matched yet, so they have none.
+    /// agent or profile, and Pi, omp and Aside are not matched yet, so they have none.
     /// A host-specific discovered session uses `LocalSession::upload_key`
     /// instead.
     pub fn upload_key(&self) -> Option<String> {
         match self.kind {
             SessionKind::ClaudeCloud | SessionKind::OpenClaw | SessionKind::Hermes => None,
-            SessionKind::Pi | SessionKind::Omp => None,
+            SessionKind::Pi | SessionKind::Omp | SessionKind::Aside => None,
             kind => Some(format!("{}:{}", kind.source(), self.id)),
         }
     }

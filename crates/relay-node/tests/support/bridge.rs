@@ -139,6 +139,10 @@ pub struct FakeSessions(
     pub Mutex<HashMap<i32, ProcessInfo>>,
     /// Stops one caller lookup so a test can replace its process.
     pub Mutex<HashMap<i32, CallerGate>>,
+    /// The core's answer to which Aside chats a message may open Aside for.
+    pub Mutex<Option<agent_relay_node::relay::aside::MayOpen>>,
+    /// Why this pretend computer has no Aside.
+    pub Mutex<Option<&'static str>>,
 );
 
 pub struct CallerGate {
@@ -163,6 +167,8 @@ impl FakeSessions {
             Mutex::new(sessions),
             Mutex::default(),
             Mutex::new(Ok(Vec::new())),
+            Mutex::default(),
+            Mutex::default(),
             Mutex::default(),
             Mutex::default(),
             Mutex::default(),
@@ -392,6 +398,22 @@ impl SessionDirectory for FakeSessions {
         (self.process_at(original.pid) == original)
             .then_some(found)
             .flatten()
+    }
+
+    /// The Aside chats the daemon above `pid` is running (`.13`).
+    fn aside_bridge_caller(&self, pid: i32, session_id: &str) -> Option<DiscoveredSession> {
+        self.caller_among_held(
+            self.process_at(pid),
+            &Target::new(SessionKind::Aside, session_id),
+        )
+    }
+
+    fn aside_bridge_unsupported(&self) -> Option<&'static str> {
+        *self.19.lock().unwrap()
+    }
+
+    fn aside_opens_for(&self, may: agent_relay_node::relay::aside::MayOpen) {
+        *self.18.lock().unwrap() = Some(may);
     }
 
     /// Activation admits a session the test names (`.8`) once it is live

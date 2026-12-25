@@ -1726,6 +1726,8 @@ impl Core {
         let manual = hint.is_some();
         if manual {
             self.authorize_dm_reply(registration, delivery);
+        } else if registration.target.kind == SessionKind::Aside {
+            self.authorize_bridge_reply(registration, delivery);
         }
         // Whether this injection's outcome is journalled is decided before it
         // starts, so a hold lifted meanwhile cannot drop the marker of a

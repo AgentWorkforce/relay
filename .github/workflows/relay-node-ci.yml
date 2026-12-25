@@ -303,6 +303,12 @@ jobs:
           relay::antigravity::tests::windows_
           relay::antigravity::tests::install_layouts_
           relay::antigravity::tests::recorded::
+      # Aside on Windows: its paths, and a delivery through a real program with
+      # the receipt journal on disk. The Authenticode and listener checks run
+      # with windows_signing and relay::process::windows above.
+      - name: Test Windows Aside delivery
+        shell: bash
+        run: 'cargo test --locked --lib -- relay::aside::'
       - name: Test Windows Antigravity wake sidecar
         run: 'cargo test --locked --lib relay::cli::antigravity_sidecar::tests::'
 

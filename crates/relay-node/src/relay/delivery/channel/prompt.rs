@@ -109,6 +109,9 @@ impl Core {
                 .read(|store| store.link_address_for(registration, &self.machine_prefix))
         });
         let access = self.relay_mcp_access(&registration.target);
+        if kind == SessionKind::Aside && access != hosted_mcp::McpAccess::Declared {
+            return hosted_mcp::aside_channel_lines(channel, thread);
+        }
         let lines = ChannelReply {
             access,
             channel,

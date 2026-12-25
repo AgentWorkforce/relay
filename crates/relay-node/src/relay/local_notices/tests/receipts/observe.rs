@@ -543,6 +543,7 @@ fn the_local_injector_observes_only_the_codex_router_route() {
         SessionKind::Devin,
         SessionKind::CursorCli,
         SessionKind::Copilot,
+        SessionKind::Aside,
         SessionKind::OpenClaw,
         SessionKind::Hermes,
     ] {

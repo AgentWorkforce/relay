@@ -129,6 +129,7 @@ pub enum SessionPartition {
     CursorCli,
     Copilot,
     Antigravity,
+    Aside,
     OpenClaw,
     Hermes,
 }
@@ -147,6 +148,7 @@ impl SessionPartition {
             SessionKind::CursorCli => Self::CursorCli,
             SessionKind::Copilot => Self::Copilot,
             SessionKind::Antigravity => Self::Antigravity,
+            SessionKind::Aside => Self::Aside,
             SessionKind::OpenClaw => Self::OpenClaw,
             SessionKind::Hermes => Self::Hermes,
         }
@@ -434,6 +436,23 @@ pub trait SessionDirectory: Send + Sync + 'static {
     ) -> Option<DiscoveredSession> {
         None
     }
+
+    /// The Aside chat `session_id`, when `pid` is a direct child of this
+    /// user's Aside daemon and that chat has a turn running
+    /// (`relay::aside::bridge_session`, which says what this cannot show).
+    /// May block.
+    fn aside_bridge_caller(&self, _pid: i32, _session_id: &str) -> Option<DiscoveredSession> {
+        None
+    }
+
+    /// Why no Aside chat can call on this platform, where none can.
+    fn aside_bridge_unsupported(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Sets which Aside chats a waiting message may open Aside for
+    /// (`relay::aside::opener`).
+    fn aside_opens_for(&self, _may: crate::relay::aside::MayOpen) {}
 
     /// The OpenCode session `session_id`, when `pid` is itself an OpenCode
     /// process of this user's running Agent Relay's plugin (not a process

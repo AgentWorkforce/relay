@@ -60,6 +60,7 @@ pub mod admission;
 pub mod agents;
 pub mod antigravity;
 pub mod app_store;
+pub mod aside;
 pub mod automatic_edit;
 pub mod backoff;
 pub mod cf_access;
