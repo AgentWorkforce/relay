@@ -791,7 +791,23 @@ impl Core {
         asked: Asked<'_>,
         limit: Duration,
     ) -> Escalation {
-        match tokio::time::timeout(limit, self.escalate_question(registration, asked)).await {
+        self.escalate_question_within_as(registration, None, asked, limit)
+            .await
+    }
+
+    /// `escalate_question_within`, sent with `held`, the token of a spawn
+    /// that has not saved `registration` yet, when the store holds none
+    /// for it.
+    pub(crate) async fn escalate_question_within_as(
+        &self,
+        registration: &Registration,
+        held: Option<Secret>,
+        asked: Asked<'_>,
+        limit: Duration,
+    ) -> Escalation {
+        match tokio::time::timeout(limit, self.escalate_question_as(registration, held, asked))
+            .await
+        {
             Ok(escalation) => escalation,
             Err(_) => {
                 crate::relay::diagnostics::write(format_args!(
@@ -813,6 +829,15 @@ impl Core {
         registration: &Registration,
         asked: Asked<'_>,
     ) -> Escalation {
+        self.escalate_question_as(registration, None, asked).await
+    }
+
+    async fn escalate_question_as(
+        &self,
+        registration: &Registration,
+        held: Option<Secret>,
+        asked: Asked<'_>,
+    ) -> Escalation {
         if !self.store.read(settings::on) || asked.questions.is_empty() {
             return Escalation::Off;
         }
@@ -827,10 +852,13 @@ impl Core {
         if let Some((reference, inbox)) = open_for(&base_key, &registration.agent_id) {
             return Escalation::Sent { reference, inbox };
         }
-        // A launched agent acts through its relaygate registration.
-        let Some((acting, token)) = self
+        // A launched agent acts through its relaygate registration; a
+        // spawn that has not saved it yet, through the token it holds.
+        let Some((base_url, token)) = self
             .agent_credential(&registration.name)
             .filter(|(current, _)| current.agent_id == registration.agent_id)
+            .map(|(current, token)| (current.base_url, token))
+            .or_else(|| held.map(|token| (registration.base_url.clone(), token)))
         else {
             return Escalation::Failed(format!("@{} is not registered", registration.name));
         };
@@ -844,10 +872,7 @@ impl Core {
                 return escalation;
             }
         }
-        let (inbox, inbox_id) = match self
-            .question_inbox(registration, (&acting.base_url, &token))
-            .await
-        {
+        let (inbox, inbox_id) = match self.question_inbox(registration, (&base_url, &token)).await {
             Ok(inbox) => inbox,
             Err(error) => return Escalation::Failed(error),
         };
@@ -893,7 +918,7 @@ impl Core {
             TTL.as_secs() / 60,
         );
         let sent = client::send_dm(
-            &acting.base_url,
+            &base_url,
             &token,
             &Endpoint::Name(inbox.clone()),
             &message,

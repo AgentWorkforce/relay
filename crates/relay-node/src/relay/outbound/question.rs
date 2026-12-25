@@ -37,7 +37,7 @@ impl Outbound {
         self.admit(&session.target.key())?;
         let cwd = question_cwd(&fields, session.directory.as_deref());
         // A hook that handed over no whole question is refused before any
-        // wait for a spawn's registration.
+        // look for a spawn's identity.
         let input = fields.get("tool_input").unwrap_or(&Value::Null);
         let questions = route_questions(&fields, session.target.kind);
         if questions.is_empty() {
@@ -60,24 +60,25 @@ impl Outbound {
         });
         // A spawned session runs its first task while its launch is still
         // waiting for the harness's receipt, before the spawn saves its
-        // registration: a question asked then waits for it, while the
-        // spawn's intent holds this session and a send still fits after.
-        let registration = match first {
-            Ok(registration) => registration,
+        // registration; Grok sends that receipt only once a question asked
+        // in the task returns. A question then is sent as the identity the
+        // spawn's intent holds for this session, with the token it holds.
+        let (registration, held) = match first {
+            Ok(registration) => (registration, None),
             // With escalation off the question would be asked in the
-            // session anyway, so it is not kept waiting for a registration.
+            // session anyway, so no spawn's identity is looked for.
             Err(error) if looked_up && self.core.store.read(question::settings::on) => {
                 let app_data_dir = self.core.config.app_data_dir.clone();
                 let target = session.target.clone();
-                let budget = spawn_wait(&fields, arrived.elapsed());
-                let held = target.clone();
-                await_registration(
-                    || lookup(&target),
-                    move || crate::relay::spawn::intents::started_unsaved(&app_data_dir, &held),
-                    budget,
-                )
-                .await
-                .ok_or(error)?
+                // The intents file is read off the async workers, and a
+                // stalled read cannot hold the route.
+                let read = tokio::task::spawn_blocking(move || {
+                    crate::relay::spawn::intents::started_unsaved(&app_data_dir, &target)
+                });
+                match tokio::time::timeout(INTENT_READ, read).await {
+                    Ok(Ok(Some((registration, token)))) => (registration, Some(token)),
+                    _ => return Err(error),
+                }
             }
             Err(error) => return Err(error),
         };
@@ -119,7 +120,7 @@ impl Outbound {
         };
         Ok(self
             .core
-            .escalate_question_within(&registration, asked, limit)
+            .escalate_question_within_as(&registration, held, asked, limit)
             .await
             .response())
     }
@@ -174,62 +175,8 @@ fn send_limit(
     (left >= MIN_SEND).then_some(left)
 }
 
-/// How often a question from a spawn in flight looks for its registration.
-const SPAWN_POLL: std::time::Duration = std::time::Duration::from_millis(100);
-
-/// How long a question from a spawn in flight may wait for its
-/// registration, `elapsed` after it arrived: whatever leaves a full
-/// `MIN_SEND` of the send limit afterwards (and so of the route's own
-/// limit and the caller's `budget_ms`); zero when nothing is left.
-fn spawn_wait(fields: &Map<String, Value>, elapsed: std::time::Duration) -> std::time::Duration {
-    send_limit(fields, elapsed)
-        // Time already spent since arrival counts against the route's own
-        // limit too, with or without a caller budget.
-        .map(|limit| limit.min(question::ROUTE_LIMIT.saturating_sub(elapsed + SEND_MARGIN)))
-        .map_or(std::time::Duration::ZERO, |limit| {
-            // One poll of margin: a registration found on the last poll
-            // still leaves a full `MIN_SEND`.
-            limit.saturating_sub(MIN_SEND + SPAWN_POLL)
-        })
-}
-
-/// The registration `lookup` finds, looked for again every `SPAWN_POLL`
-/// while `in_flight` says a spawn still holds the session, for at most
-/// `budget`. `None` at once when there is none and no spawn holds it, as
-/// for any unregistered session; `None` too when the spawn ends without
-/// saving one, or the budget runs out.
-///
-/// `in_flight` reads the intents file, so it runs off the async workers. A
-/// spawn that saves its registration and ends its intent between the two
-/// reads is caught by one last look once `in_flight` says no.
-async fn await_registration(
-    lookup: impl Fn() -> Option<crate::relay::store::Registration>,
-    in_flight: impl Fn() -> bool + Clone + Send + 'static,
-    budget: std::time::Duration,
-) -> Option<crate::relay::store::Registration> {
-    let deadline = tokio::time::Instant::now() + budget;
-    loop {
-        if let Some(found) = lookup() {
-            return Some(found);
-        }
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return None;
-        }
-        // A stalled read must not hold the route past its deadline.
-        let holds =
-            match tokio::time::timeout_at(deadline, tokio::task::spawn_blocking(in_flight.clone()))
-                .await
-            {
-                Ok(joined) => joined.unwrap_or(false),
-                Err(_) => return lookup(),
-            };
-        if !holds {
-            return lookup();
-        }
-        tokio::time::sleep_until((now + SPAWN_POLL).min(deadline)).await;
-    }
-}
+/// The longest the route reads the spawn intents for a session's identity.
+const INTENT_READ: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The questions in a hook's `fields`. A hook that cut the input short
 /// (Grok's `toolInputTruncated`) does not hand over the whole question, so
@@ -632,14 +579,13 @@ mod tests {
     }
 
     /// A spawned session runs its first task while its launch still waits
-    /// for the harness's receipt, so its question can arrive before the
-    /// spawn saves its registration (seen live: a spawned Grok's first tool
-    /// call at 08:20:35.8Z, its registration at 08:20:38Z). While the
-    /// spawn's intent holds the session, the question waits and is sent
-    /// once the registration is saved. With no spawn holding it, an
-    /// unregistered session is refused at once, as before.
+    /// for the harness's receipt, so its question arrives before the spawn
+    /// saves its registration, and Grok sends that receipt only once the
+    /// question returns. While the spawn's intent holds the session and its
+    /// agent, the question is sent at once as that agent. With no spawn
+    /// holding it, an unregistered session is refused at once, as before.
     #[tokio::test]
-    async fn a_question_from_a_spawn_in_flight_waits_for_its_registration() {
+    async fn a_first_turn_question_from_a_spawn_in_flight_is_sent_as_its_agent() {
         use crate::relay::question::tests::{core_with, dm_count, registration, relaycast};
         use crate::relay::spawn::intents;
         use crate::relay::workspace::Secret;
@@ -703,92 +649,29 @@ mod tests {
         assert_eq!(refused.code, "question_session_unknown");
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
 
-        // The spawn has started the session and saves its registration
-        // about 200 ms after the question arrives.
+        // The spawn has started the session, registered the agent at
+        // Relaycast and not saved its registration: Grok acknowledges the
+        // first task only after this question returns (seen live with
+        // Grok 1.0.116: registration saved 0.04 s after the hook gave up).
         intent.ended = false;
         intents::put(&app_data_dir, &intent).unwrap();
-        let saver = {
-            let (core, asker) = (core.clone(), asker.clone());
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                // As the spawn saves it: the registration with its token.
-                core.store
-                    .remember(|store| {
-                        store
-                            .tokens
-                            .insert(asker.name.clone(), Secret::new("at_live_asker"));
-                        store.registrations.push(asker);
-                    })
-                    .unwrap();
-            })
-        };
+        let refused = outbound.handle(HOOK, uid, &post).await.unwrap_err();
+        assert_eq!(refused.code, "question_session_unknown", "no agent yet");
+        intent.agent_id = Some(asker.agent_id.clone());
+        intent.token = Some(Secret::new("at_live_asker"));
+        intent.base_url = base.clone();
+        intent.workspace_key = asker.workspace_key.clone().unwrap();
+        intents::put(&app_data_dir, &intent).unwrap();
         let started = std::time::Instant::now();
         let sent = outbound.handle(HOOK, uid, &post).await.unwrap();
-        saver.await.unwrap();
-        assert!(started.elapsed() >= std::time::Duration::from_millis(200));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert_eq!(sent["escalated"], true, "{sent}");
         assert_eq!(sent["inbox"], "triage");
         assert_eq!(dm_count(&hits), 1);
-    }
-
-    /// A spawn that saves its registration and ends its intent between the
-    /// wait's two reads is still found: the last look comes after the
-    /// intent is gone.
-    #[tokio::test]
-    async fn a_registration_saved_as_the_intent_ends_is_still_found() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-        let target = Target::new(SessionKind::Grok, "01a2ac49-9115-7c12-84ab-3ea665a6557d");
-        let saved = Arc::new(AtomicBool::new(false));
-        let found = crate::relay::question::tests::registration(
-            "asker",
-            target.clone(),
-            "https://cast.example",
-        );
-        let lookup = {
-            let saved = saved.clone();
-            move || saved.load(Ordering::SeqCst).then(|| found.clone())
-        };
-        // The spawn saves its registration and ends its intent together,
-        // as `in_flight` is asked.
-        let in_flight = {
-            let saved = saved.clone();
-            move || {
-                saved.store(true, Ordering::SeqCst);
-                false
-            }
-        };
-        let got = await_registration(lookup, in_flight, std::time::Duration::from_secs(5)).await;
-        assert_eq!(got.map(|r| r.target), Some(target));
-    }
-
-    /// The wait leaves a full send inside the route's and the caller's time.
-    #[test]
-    fn a_spawn_wait_leaves_room_for_the_send() {
-        let none = Map::new();
-        assert_eq!(
-            spawn_wait(&none, std::time::Duration::ZERO),
-            question::ROUTE_LIMIT - SEND_MARGIN - MIN_SEND - SPAWN_POLL
-        );
-        // Time spent before the wait comes out of it, even with no budget.
-        assert_eq!(
-            spawn_wait(&none, std::time::Duration::from_secs(3)),
-            question::ROUTE_LIMIT
-                - std::time::Duration::from_secs(3)
-                - SEND_MARGIN
-                - MIN_SEND
-                - SPAWN_POLL
-        );
-        let mut short = Map::new();
-        short.insert("budget_ms".into(), json!(5_000));
-        assert_eq!(
-            spawn_wait(&short, std::time::Duration::from_secs(1)),
-            std::time::Duration::from_secs(1) - SPAWN_POLL
-        );
-        short.insert("budget_ms".into(), json!(2_500));
-        assert_eq!(
-            spawn_wait(&short, std::time::Duration::ZERO),
-            std::time::Duration::ZERO
+        assert!(
+            core.store
+                .read(|store| store.registration_for(&target).is_none()),
+            "the question saves no registration of its own"
         );
     }
 
