@@ -95,9 +95,72 @@ pub enum CallerMiss {
     /// durable record. It is still an agent caller, never the person; no
     /// chat can be named without proof that the missing runtime stopped.
     CodexHistoryUnavailable,
+    /// A shared Codex transcript witness refused to attribute this caller.
+    /// Keep its reason through the socket boundary; it grants no identity.
+    CodexWitness(CodexWitnessRefusal),
     /// The nearest session around the caller is running, but its own
     /// registry file does not parse.
     Unreadable(UnreadableSessionFile),
+}
+
+/// Distinct failures of the shared stdio Codex transcript witness. These
+/// contain no command text, paths or sibling chat identities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodexWitnessRefusal {
+    ConflictingRollouts,
+    RecordedWithoutRollout,
+    UninspectableStore,
+    HeldChatsChanged,
+    NoOpenRollout,
+    UnreadableTranscript,
+    CommandNotSeen,
+    OtherChats,
+    AlreadyBound,
+}
+
+impl CodexWitnessRefusal {
+    /// Internal diagnostic reason, never the public wire error code. Published
+    /// clients require HTTP 403 / not_a_relay_session for these refusals.
+    pub(crate) fn diagnostic(self) -> (&'static str, &'static str) {
+        match self {
+            Self::ConflictingRollouts => (
+                "codex_rollouts_conflict",
+                "The shared Codex host has conflicting open rollouts.",
+            ),
+            Self::RecordedWithoutRollout => (
+                "codex_recorded_rollout_unavailable",
+                "A chat held by the shared Codex host has recorded history but no open rollout.",
+            ),
+            Self::UninspectableStore => (
+                "codex_store_uninspectable",
+                "A chat held by the shared Codex host has no open rollout and its stores cannot be inspected.",
+            ),
+            Self::HeldChatsChanged => (
+                "codex_held_chats_changed",
+                "The shared Codex host changed its held chats while Agent Relay was checking the command. Retry the command.",
+            ),
+            Self::NoOpenRollout => (
+                "codex_rollout_unavailable",
+                "The calling Codex chat has no open rollout.",
+            ),
+            Self::UnreadableTranscript => (
+                "codex_transcript_unreadable",
+                "A transcript held by the shared Codex host could not be read completely.",
+            ),
+            Self::CommandNotSeen => (
+                "codex_command_not_seen",
+                "No pending call in the calling Codex chat proves this command.",
+            ),
+            Self::OtherChats => (
+                "codex_command_ambiguous",
+                "Another chat held by the shared Codex host also requested this command; the calling chat cannot be verified.",
+            ),
+            Self::AlreadyBound => (
+                "codex_command_already_bound",
+                "The pending Codex command is already bound to another process.",
+            ),
+        }
+    }
 }
 
 /// What a lookup proved about a caller that several of an agent's sessions may

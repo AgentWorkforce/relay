@@ -1808,3 +1808,21 @@ fn the_log_shows_clouds_reason_code_and_never_its_text() {
         assert_eq!(super::reason_code(text), "no reason code");
     }
 }
+
+#[test]
+fn native_approval_frames_open_before_the_body_and_strip_cleanly() {
+    let claims: Claims = serde_json::from_value(claims()).unwrap();
+    for body in ["", "One line", "First line\nSecond line"] {
+        let text = with_delegate_line(body, "assistant", &claims);
+        assert!(text.starts_with("[delegate approval:"));
+        assert_eq!(text.split('\n').nth(1), Some(""));
+        assert!(delegate_framed(&text));
+        assert_eq!(without_delegate_line(&text), body);
+        let notice = crate::relay::delivery::policy::with_unverified_approval_line(
+            body,
+            VerificationFailure::CloudUnavailable,
+        );
+        assert!(!delegate_framed(&notice));
+        assert!(crate::relay::delivery::policy::unverified_approval_line(&notice).is_some());
+    }
+}

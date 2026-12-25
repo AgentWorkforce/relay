@@ -893,28 +893,58 @@ pub enum CodexTag {
 /// so a chat opened between two reads can neither pass the gate nor be
 /// picked.
 pub fn codex_tagged_caller(table: &dyn ProcessTable, pid: i32, uid: u32) -> CodexTag {
-    let Some(caller) = table.process(pid).filter(|p| p.uid == uid) else {
-        return CodexTag::Nobody;
+    let (tag, reason) = codex_tagged_caller_diagnostic(table, pid, uid);
+    if let Some(reason) = reason {
+        crate::relay::diagnostics::attribution_refused(pid, reason);
+    }
+    tag
+}
+
+/// Same decision and process reads as `codex_tagged_caller`, with the exact
+/// refusal check retained for diagnostics. No tag or command text escapes.
+fn codex_tagged_caller_diagnostic(
+    table: &dyn ProcessTable,
+    pid: i32,
+    uid: u32,
+) -> (CodexTag, Option<&'static str>) {
+    let refuse = |tag, reason| (tag, Some(reason));
+    let Some(caller) = table.process(pid) else {
+        return refuse(CodexTag::Nobody, "codex_tag_caller_unreadable");
     };
-    let Some(thread) = table
-        .environment_var(pid, "CODEX_THREAD_ID")
-        .map(|thread| thread.to_lowercase())
-        .filter(|thread| crate::relay::store::is_uuid(thread))
-    else {
-        return CodexTag::Nobody;
+    if caller.uid != uid {
+        return refuse(CodexTag::Nobody, "codex_tag_caller_wrong_user");
+    }
+    let Some(thread) = table.environment_var(pid, "CODEX_THREAD_ID") else {
+        return refuse(CodexTag::Nobody, "codex_tag_thread_id_unreadable");
     };
+    let thread = thread.to_lowercase();
+    if !crate::relay::store::is_uuid(&thread) {
+        return refuse(CodexTag::Nobody, "codex_tag_thread_id_invalid");
+    }
     let mut current = pid;
+    let mut untrusted_codex = false;
     for _ in 0..MAX_ANCESTRY {
         if current <= 1 {
-            return CodexTag::Nobody;
+            return refuse(
+                CodexTag::Nobody,
+                if untrusted_codex {
+                    "codex_tag_executable_untrusted"
+                } else {
+                    "codex_tag_no_trusted_ancestor"
+                },
+            );
         }
-        let Some(process) = table.process(current).filter(|p| p.uid == uid) else {
-            return CodexTag::Nobody;
+        let Some(process) = table.process(current) else {
+            return refuse(CodexTag::Nobody, "codex_tag_ancestor_unreadable");
         };
-        if table
-            .executable(current)
-            .is_some_and(|exe| table.is_trusted_codex(&exe))
-        {
+        if process.uid != uid {
+            return refuse(CodexTag::Nobody, "codex_tag_ancestor_wrong_user");
+        }
+        let executable = table.executable(current);
+        let named_codex = executable
+            .as_ref()
+            .is_some_and(|exe| exe.file_stem().is_some_and(|n| n == "codex"));
+        if executable.is_some_and(|exe| table.is_trusted_codex(&exe)) {
             let files = table.opened_files(current);
             let app_server = table
                 .arguments(current)
@@ -924,28 +954,33 @@ pub fn codex_tagged_caller(table: &dyn ProcessTable, pid: i32, uid: u32) -> Code
             let same =
                 table.process(current) == Some(process) && table.process(pid) == Some(caller);
             if !same {
-                return CodexTag::Nobody;
+                return refuse(CodexTag::Nobody, "codex_tag_process_changed");
             }
             if app_server && locks.len() > 1 {
                 return match table.executable(current) {
-                    Some(executable) if locks.contains(&thread) => CodexTag::Shared {
-                        thread,
-                        executable,
-                        app_server: process,
-                        caller,
-                    },
-                    _ => CodexTag::Ambiguous,
+                    Some(executable) if locks.contains(&thread) => (
+                        CodexTag::Shared {
+                            thread,
+                            executable,
+                            app_server: process,
+                            caller,
+                        },
+                        None,
+                    ),
+                    Some(_) => refuse(CodexTag::Ambiguous, "codex_tag_thread_lock_missing"),
+                    None => refuse(CodexTag::Ambiguous, "codex_tag_executable_unreadable"),
                 };
             }
             return if vouches_from(&files, &locks, app_server, &thread) {
-                CodexTag::Named(thread)
+                (CodexTag::Named(thread), None)
             } else {
-                CodexTag::Nobody
+                refuse(CodexTag::Nobody, "codex_tag_thread_not_vouched")
             };
         }
+        untrusted_codex |= named_codex;
         current = process.parent;
     }
-    CodexTag::Nobody
+    refuse(CodexTag::Nobody, "codex_tag_ancestry_limit")
 }
 
 fn subagent_chain_reaches(
@@ -1708,6 +1743,70 @@ mod tests {
             },
         );
         table
+    }
+
+    #[test]
+    fn codex_tag_refusals_identify_checks_before_the_transcript_witness() {
+        let table = table();
+        assert_eq!(codex_tagged_caller_diagnostic(&table, 200, UID).1, None);
+        assert_eq!(
+            codex_tagged_caller_diagnostic(&table, 999, UID).1,
+            Some("codex_tag_caller_unreadable")
+        );
+        assert_eq!(
+            codex_tagged_caller_diagnostic(&table, 200, UID + 1).1,
+            Some("codex_tag_caller_wrong_user")
+        );
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&200)
+            .unwrap()
+            .environment
+            .clear();
+        assert_eq!(
+            codex_tagged_caller_diagnostic(&table, 200, UID).1,
+            Some("codex_tag_thread_id_unreadable")
+        );
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&200)
+            .unwrap()
+            .environment
+            .insert("CODEX_THREAD_ID".into(), "invalid".into());
+        assert_eq!(
+            codex_tagged_caller_diagnostic(&table, 200, UID).1,
+            Some("codex_tag_thread_id_invalid")
+        );
+        table
+            .processes
+            .lock()
+            .unwrap()
+            .get_mut(&200)
+            .unwrap()
+            .environment
+            .insert("CODEX_THREAD_ID".into(), OTHER.into());
+        assert_eq!(
+            codex_tagged_caller_diagnostic(&table, 200, UID).1,
+            Some("codex_tag_thread_not_vouched")
+        );
+        {
+            let mut all = table.processes.lock().unwrap();
+            let host = all.get_mut(&100).unwrap();
+            host.arguments = vec!["codex".into(), "app-server".into()];
+            host.open_files = vec![lock(THREAD), lock("019a0000-0000-7000-8000-000000000003")];
+        }
+        let (tag, reason) = codex_tagged_caller_diagnostic(&table, 200, UID);
+        assert_eq!(tag, CodexTag::Ambiguous);
+        assert_eq!(reason, Some("codex_tag_thread_lock_missing"));
+        table.trusted_codex.lock().unwrap().clear();
+        assert_eq!(
+            codex_tagged_caller_diagnostic(&table, 200, UID).1,
+            Some("codex_tag_executable_untrusted")
+        );
     }
 
     // OutboundTests.testDirectCodexResolutionUsesThePeerThreadEnvironment,

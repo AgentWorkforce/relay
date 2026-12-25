@@ -25,6 +25,10 @@ use std::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(90);
+/// The core may retry a contested Antigravity caller. Leave room for its
+/// first lookup and the response after its retry budget has elapsed.
+const CALLER_SOCKET_TIMEOUT: Duration =
+    Duration::from_secs(crate::relay::outbound::CALLER_CONTEST_WAIT.as_secs() + 8);
 
 mod host_state;
 mod self_hosted;
@@ -370,7 +374,7 @@ fn has_connect_state(data: &Path, id: &str) -> Result<bool> {
 
 fn connect_caller(socket: &Path) -> Result<(String, Option<i32>)> {
     let (status, reply, peer) =
-        cli::socket_response_with_peer(socket, "GET", "/whoami", &[], Duration::from_secs(5), &[])?;
+        cli::socket_response_with_peer(socket, "GET", "/whoami", &[], CALLER_SOCKET_TIMEOUT, &[])?;
     let identity = decode_socket_reply(status, &reply)?;
     let id = identity["session_id"]
         .as_str()
@@ -398,7 +402,7 @@ fn local_connect_state(socket: &Path) -> Result<Option<LocalState>> {
         "GET",
         "/connect/local-state",
         &[],
-        Duration::from_secs(5),
+        CALLER_SOCKET_TIMEOUT,
         &[],
     )?;
     let value: Value = serde_json::from_slice(&body)
@@ -1147,6 +1151,11 @@ fn run_inner(command: Command) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn caller_probe_outlives_the_cores_contested_lookup() {
+        assert!(CALLER_SOCKET_TIMEOUT > crate::relay::outbound::CALLER_CONTEST_WAIT);
+    }
+
     #[cfg(unix)]
     fn answer_gets(
         listener: std::os::unix::net::UnixListener,
@@ -1526,6 +1535,51 @@ mod tests {
         .unwrap();
         assert_eq!(selected, Some(socket));
         server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn witness_rejection_keeps_local_state_inactive_for_existing_clients() {
+        use crate::relay::sessions::CodexWitnessRefusal as Witness;
+        use std::os::unix::net::UnixListener;
+        for refusal in [
+            Witness::ConflictingRollouts,
+            Witness::RecordedWithoutRollout,
+            Witness::UninspectableStore,
+            Witness::HeldChatsChanged,
+            Witness::NoOpenRollout,
+            Witness::UnreadableTranscript,
+            Witness::CommandNotSeen,
+            Witness::OtherChats,
+            Witness::AlreadyBound,
+        ] {
+            let rejection =
+                crate::relay::outbound::OutboundError::codex_witness_refused(4242, refusal);
+            assert_eq!(
+                (rejection.status, rejection.code.as_str()),
+                (403, "not_a_relay_session")
+            );
+            let home = tempfile::tempdir().unwrap();
+            let socket = home.path().join("compat.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            platform::fs::set_mode(&socket, 0o600).unwrap();
+            let response =
+                json!({"ok":false,"error":{"code":rejection.code,"message":rejection.message}});
+            let server = std::thread::spawn(move || {
+                answer_gets(
+                    listener,
+                    [("/connect/local-state", "403 Forbidden", response)],
+                )
+            });
+            assert_eq!(
+                local_connect_state(&socket).unwrap(),
+                Some(LocalState {
+                    active: false,
+                    antigravity_hooks: false
+                })
+            );
+            server.join().unwrap();
+        }
     }
 
     #[cfg(unix)]

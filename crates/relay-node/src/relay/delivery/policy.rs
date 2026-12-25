@@ -986,19 +986,29 @@ still applies without it.]";
 /// The notice under the attribution or the core's authority line. A copy
 /// in the message body must stay in the body when delivery compacts it.
 pub(crate) fn unverified_approval_line(text: &str) -> Option<&str> {
+    let notice = |line: &&str| {
+        line.starts_with(UNVERIFIED_APPROVAL_START) && line.ends_with(UNVERIFIED_APPROVAL_END)
+    };
     let mut lines = text.lines();
-    if !lines.next().is_some_and(relayed_input) {
+    let first = lines.next()?;
+    if notice(&first) && lines.next() == Some("") {
+        return Some(first);
+    }
+    if !relayed_input(first) {
         return None;
     }
     if framed_by_core(text) {
         lines.next();
     }
-    lines.next().filter(|line| {
-        line.starts_with(UNVERIFIED_APPROVAL_START) && line.ends_with(UNVERIFIED_APPROVAL_END)
-    })
+    lines.next().filter(notice)
 }
 
 fn with_approval_line(text: &str, line: &str) -> String {
+    // Owner-native input has no attribution. Its approval opens the frame,
+    // before a blank line and the (already defanged) message body.
+    if !text.lines().next().is_some_and(relayed_input) {
+        return format!("{line}\n\n{text}");
+    }
     // Under the core's own owner, leader or owner delegate line when there is one, so both
     // signals survive (design §9.1): the delegate line is then the third.
     if framed_by_core(text) {
@@ -1033,7 +1043,8 @@ fn is_delegate_line(line: &str) -> bool {
 /// Whether `text` is framed as a delegate's attested approval: a relay
 /// attribution, a peer's or a native turn's ([`RELAYED_PREFIXES`]), with a
 /// [`delegate_line`] right under it, or right under the core's own owner or
-/// leader line. The line anywhere else, in the body included, is not.
+/// leader line. Owner-native input opens with the delegate line and a blank
+/// separator instead. The line anywhere else in the body is not framing.
 pub fn delegate_framed(text: &str) -> bool {
     delegate_approval_line(text).is_some()
 }
@@ -1042,7 +1053,11 @@ pub fn delegate_framed(text: &str) -> bool {
 /// approval ID. A line inside the message body is never part of this frame.
 pub(crate) fn delegate_approval_line(text: &str) -> Option<&str> {
     let mut lines = text.split('\n');
-    if !lines.next().is_some_and(relayed_input) {
+    let first = lines.next()?;
+    if is_delegate_line(first) && lines.next() == Some("") {
+        return Some(first);
+    }
+    if !relayed_input(first) {
         return None;
     }
     match lines.next() {
@@ -1060,6 +1075,9 @@ pub fn without_delegate_line(text: &str) -> String {
         return text.to_string();
     }
     let lines: Vec<&str> = text.split('\n').collect();
+    if is_delegate_line(lines[0]) {
+        return lines[2..].join("\n");
+    }
     let at = if is_delegate_line(lines[1]) { 1 } else { 2 };
     lines
         .iter()

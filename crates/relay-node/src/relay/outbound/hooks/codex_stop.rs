@@ -240,7 +240,7 @@ impl Outbound {
             .get("turn_id")
             .and_then(Value::as_str)
             .filter(|turn| !turn.is_empty())
-            .ok_or_else(OutboundError::not_a_session)?
+            .ok_or_else(|| OutboundError::not_a_session())?
             .to_string();
         let directory = self.core.plugins.sessions.clone();
         let injector = self.core.plugins.injector.clone();
@@ -357,7 +357,7 @@ impl Outbound {
             .get("turn_id")
             .and_then(Value::as_str)
             .filter(|turn| !turn.is_empty())
-            .ok_or_else(OutboundError::not_a_session)?
+            .ok_or_else(|| OutboundError::not_a_session())?
             .to_string();
         let directory = self.core.plugins.sessions.clone();
         let caller = thread.clone();
@@ -574,7 +574,7 @@ impl Outbound {
             (_, None) => Ok(default),
             (Some(homes), Some(claim)) => homes
                 .for_claim(Some(&claim))
-                .ok_or_else(OutboundError::not_a_session),
+                .ok_or_else(|| OutboundError::not_a_session()),
             // A core that manages one Codex home alone has one inbox: every
             // hook, which now always names its home, is answered from it,
             // as before homes were named. The thread proof still applies.
