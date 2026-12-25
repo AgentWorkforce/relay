@@ -1539,6 +1539,51 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn witness_rejection_keeps_local_state_inactive_for_existing_clients() {
+        use crate::relay::sessions::CodexWitnessRefusal as Witness;
+        use std::os::unix::net::UnixListener;
+        for refusal in [
+            Witness::ConflictingRollouts,
+            Witness::RecordedWithoutRollout,
+            Witness::UninspectableStore,
+            Witness::HeldChatsChanged,
+            Witness::NoOpenRollout,
+            Witness::UnreadableTranscript,
+            Witness::CommandNotSeen,
+            Witness::OtherChats,
+            Witness::AlreadyBound,
+        ] {
+            let rejection =
+                crate::relay::outbound::OutboundError::codex_witness_refused(4242, refusal);
+            assert_eq!(
+                (rejection.status, rejection.code.as_str()),
+                (403, "not_a_relay_session")
+            );
+            let home = tempfile::tempdir().unwrap();
+            let socket = home.path().join("compat.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            platform::fs::set_mode(&socket, 0o600).unwrap();
+            let response =
+                json!({"ok":false,"error":{"code":rejection.code,"message":rejection.message}});
+            let server = std::thread::spawn(move || {
+                answer_gets(
+                    listener,
+                    [("/connect/local-state", "403 Forbidden", response)],
+                )
+            });
+            assert_eq!(
+                local_connect_state(&socket).unwrap(),
+                Some(LocalState {
+                    active: false,
+                    antigravity_hooks: false
+                })
+            );
+            server.join().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn local_state_finds_custom_desktop_room_without_peer_pid() {
         use std::os::unix::net::UnixListener;
         let home = tempfile::tempdir_in("/tmp").unwrap();

@@ -253,7 +253,18 @@ pub struct OutboundError {
 }
 
 impl OutboundError {
+    #[track_caller]
     pub fn new(status: u16, code: &str, message: impl Into<String>) -> OutboundError {
+        // Some registration/setup/credential gates construct this code
+        // directly rather than using not_a_session(). Cover those too.
+        if code == "not_a_relay_session" {
+            let at = std::panic::Location::caller();
+            crate::relay::diagnostics::write(format_args!(
+                "session attribution: not_a_relay_session callsite={}:{}",
+                at.file(),
+                at.line()
+            ));
+        }
         OutboundError {
             status,
             code: code.into(),
@@ -284,11 +295,29 @@ impl OutboundError {
         )
     }
 
+    #[track_caller]
     pub fn not_a_session() -> OutboundError {
         OutboundError::new(
             403,
             "not_a_relay_session",
             "This command is not running inside a supported live Agent Relay session.",
+        )
+    }
+
+    /// Published Connect clients recognize this exact wire status/code as a
+    /// live probe rejecting its caller. Keep the reason separate from that
+    /// compatibility discriminator so a refusal cannot trigger an install.
+    #[track_caller]
+    pub(crate) fn codex_witness_refused(
+        pid: i32,
+        refusal: crate::relay::sessions::CodexWitnessRefusal,
+    ) -> OutboundError {
+        let (reason, detail) = refusal.diagnostic();
+        crate::relay::diagnostics::attribution_refused(pid, reason);
+        OutboundError::new(
+            403,
+            "not_a_relay_session",
+            format!("Agent Relay cannot verify this Codex caller ({reason}). {detail}"),
         )
     }
 
@@ -319,6 +348,7 @@ impl OutboundError {
         )
     }
 
+    #[track_caller]
     pub fn not_registered() -> OutboundError {
         OutboundError::new(
             403,
@@ -662,24 +692,47 @@ impl Outbound {
                 Some(session) => Ok(session),
                 None => Err(OutboundError::codex_history_unavailable()),
             },
+            Err(CallerMiss::CodexWitness(refusal)) => match self.token_caller(original).await {
+                Some(session) => Ok(session),
+                None => Err(OutboundError::codex_witness_refused(pid, refusal)),
+            },
             Err(CallerMiss::Unattributed) => match self.token_caller(original).await {
                 Some(session) => Ok(session),
-                None => Err(OutboundError::not_a_session()),
+                None => {
+                    crate::relay::diagnostics::attribution_refused(
+                        pid,
+                        "socket_caller_unattributed",
+                    );
+                    Err(OutboundError::not_a_session())
+                }
             },
             // The token is not tried again after the wait. A token-bearing
             // request whose caller changed during the first look is refused.
             Err(CallerMiss::Contested(contest)) => {
                 if has_token && original != Some(contest.caller) {
+                    crate::relay::diagnostics::attribution_refused(
+                        pid,
+                        "socket_contested_caller_changed",
+                    );
                     return Err(OutboundError::not_a_session());
                 }
                 match self.token_caller(original).await {
                     Some(session) => Ok(session),
                     None => caller::settled(&self.core.plugins.sessions, *contest, give_up)
                         .await
-                        .map_err(|_| OutboundError::not_a_session()),
+                        .map_err(|_| {
+                            crate::relay::diagnostics::attribution_refused(
+                                pid,
+                                "socket_contested_caller_unsettled",
+                            );
+                            OutboundError::not_a_session()
+                        }),
                 }
             }
-            Err(CallerMiss::NotASession) => Err(OutboundError::not_a_session()),
+            Err(CallerMiss::NotASession) => {
+                crate::relay::diagnostics::attribution_refused(pid, "socket_no_session_ancestor");
+                Err(OutboundError::not_a_session())
+            }
         }
     }
 
@@ -1880,7 +1933,7 @@ impl Outbound {
             .core
             .once_spawns_save(|store| store.registration_for(&session.target).cloned())
             .await
-            .ok_or_else(OutboundError::not_registered)?;
+            .ok_or_else(|| OutboundError::not_registered())?;
         let (registration, token) =
             self.core
                 .agent_credential(&registration.name)
@@ -2079,7 +2132,7 @@ impl Outbound {
                         && current.target == registration.target
                 })
                 .map(|(_, token)| token)
-                .ok_or_else(OutboundError::not_registered)
+                .ok_or_else(|| OutboundError::not_registered())
         };
         let mut token = match &registration.gate {
             Some(_) => gate_token()?,

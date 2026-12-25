@@ -79,15 +79,10 @@ impl Core {
             // for the same sources as at delivery (`Core::with_delegation`);
             // a failed verification gets a notice when we can prove the flag.
             let framed = match source {
-                crate::relay::delivery::session_text::InputSource::Owner => {
-                    if delivery.has_owner_approval {
-                        crate::relay::delegation::approval_failure_notice(
-                            framed,
-                            crate::relay::delegation::VerificationFailure::UnsupportedSource,
-                        )
-                    } else {
-                        framed
-                    }
+                crate::relay::delivery::session_text::InputSource::Owner
+                    if !delivery.has_owner_approval =>
+                {
+                    framed
                 }
                 _ => {
                     self.with_delegation(registration, &delivery, token, framed)
