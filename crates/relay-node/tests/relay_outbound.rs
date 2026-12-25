@@ -9724,31 +9724,22 @@ async fn a_hold_that_starts_while_the_seat_is_claimed_adopts_nothing_and_holds_t
 }
 
 #[tokio::test]
-async fn shared_codex_witness_refusals_keep_distinct_socket_errors() {
+async fn shared_codex_witness_refusals_keep_legacy_wire_errors_and_distinct_reasons() {
     use agent_relay_node::relay::sessions::{CallerMiss, CodexWitnessRefusal as Witness};
     let h = Harness::start().await;
-    for (refusal, status, code) in [
-        (Witness::ConflictingRollouts, 409, "codex_rollouts_conflict"),
+    for (refusal, reason) in [
+        (Witness::ConflictingRollouts, "codex_rollouts_conflict"),
         (
             Witness::RecordedWithoutRollout,
-            409,
             "codex_recorded_rollout_unavailable",
         ),
-        (
-            Witness::UninspectableStore,
-            409,
-            "codex_store_uninspectable",
-        ),
-        (Witness::HeldChatsChanged, 409, "codex_held_chats_changed"),
-        (Witness::NoOpenRollout, 409, "codex_rollout_unavailable"),
-        (
-            Witness::UnreadableTranscript,
-            409,
-            "codex_transcript_unreadable",
-        ),
-        (Witness::CommandNotSeen, 403, "codex_command_not_seen"),
-        (Witness::OtherChats, 403, "codex_command_ambiguous"),
-        (Witness::AlreadyBound, 403, "codex_command_already_bound"),
+        (Witness::UninspectableStore, "codex_store_uninspectable"),
+        (Witness::HeldChatsChanged, "codex_held_chats_changed"),
+        (Witness::NoOpenRollout, "codex_rollout_unavailable"),
+        (Witness::UnreadableTranscript, "codex_transcript_unreadable"),
+        (Witness::CommandNotSeen, "codex_command_not_seen"),
+        (Witness::OtherChats, "codex_command_ambiguous"),
+        (Witness::AlreadyBound, "codex_command_already_bound"),
     ] {
         h.sessions
             .15
@@ -9758,12 +9749,18 @@ async fn shared_codex_witness_refusals_keep_distinct_socket_errors() {
         for (method, path) in [
             ("GET", "/setup/status"),
             ("POST", "/integrations/subscribe"),
+            ("GET", "/connect/local-state"),
         ] {
             let error = h.call(IN_CODEX, method, path, json!({})).await.unwrap_err();
             assert_eq!(
                 (error.status, error.code.as_str()),
-                (status, code),
+                (403, "not_a_relay_session"),
                 "{refusal:?}: {path}"
+            );
+            assert!(
+                error.message.contains(reason),
+                "{refusal:?}: {}",
+                error.message
             );
             assert!(!error.message.contains(CODEX));
         }

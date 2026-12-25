@@ -304,6 +304,23 @@ impl OutboundError {
         )
     }
 
+    /// Published Connect clients recognize this exact wire status/code as a
+    /// live probe rejecting its caller. Keep the reason separate from that
+    /// compatibility discriminator so a refusal cannot trigger an install.
+    #[track_caller]
+    pub(crate) fn codex_witness_refused(
+        pid: i32,
+        refusal: crate::relay::sessions::CodexWitnessRefusal,
+    ) -> OutboundError {
+        let (reason, detail) = refusal.diagnostic();
+        crate::relay::diagnostics::attribution_refused(pid, reason);
+        OutboundError::new(
+            403,
+            "not_a_relay_session",
+            format!("Agent Relay cannot verify this Codex caller ({reason}). {detail}"),
+        )
+    }
+
     fn codex_history_unavailable() -> OutboundError {
         OutboundError::new(
             409,
@@ -331,6 +348,7 @@ impl OutboundError {
         )
     }
 
+    #[track_caller]
     pub fn not_registered() -> OutboundError {
         OutboundError::new(
             403,
@@ -676,11 +694,7 @@ impl Outbound {
             },
             Err(CallerMiss::CodexWitness(refusal)) => match self.token_caller(original).await {
                 Some(session) => Ok(session),
-                None => {
-                    let (status, code, message) = refusal.diagnostic();
-                    crate::relay::diagnostics::attribution_refused(pid, code);
-                    Err(OutboundError::new(status, code, message))
-                }
+                None => Err(OutboundError::codex_witness_refused(pid, refusal)),
             },
             Err(CallerMiss::Unattributed) => match self.token_caller(original).await {
                 Some(session) => Ok(session),
@@ -1919,7 +1933,7 @@ impl Outbound {
             .core
             .once_spawns_save(|store| store.registration_for(&session.target).cloned())
             .await
-            .ok_or_else(OutboundError::not_registered)?;
+            .ok_or_else(|| OutboundError::not_registered())?;
         let (registration, token) =
             self.core
                 .agent_credential(&registration.name)
@@ -2118,7 +2132,7 @@ impl Outbound {
                         && current.target == registration.target
                 })
                 .map(|(_, token)| token)
-                .ok_or_else(OutboundError::not_registered)
+                .ok_or_else(|| OutboundError::not_registered())
         };
         let mut token = match &registration.gate {
             Some(_) => gate_token()?,

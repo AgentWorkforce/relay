@@ -395,7 +395,7 @@ impl Outbound {
         let workspace = self
             .core
             .workspace()
-            .ok_or_else(OutboundError::not_registered)?;
+            .ok_or_else(|| OutboundError::not_registered())?;
         let (registration, token) = self
             .core
             .store
@@ -409,7 +409,7 @@ impl Outbound {
                             && self.core.key_for(registered).as_ref() == Some(&workspace.key)
                     })
             })
-            .ok_or_else(OutboundError::not_registered)?;
+            .ok_or_else(|| OutboundError::not_registered())?;
         self.workspace_owner_question(registration, token, body)
             .await
     }

@@ -431,7 +431,7 @@ impl LocalSessions {
         let stop_at_grok_leaders =
             self.config.existing_grok.is_some() || self.config.spawned_grok.is_some();
         let found = self.walk_caller(pid, &claude, stop_at_grok_leaders);
-        if found.is_err() {
+        if matches!(&found, Err(miss) if !matches!(miss, CallerMiss::NotASession)) {
             if let Err(reason) = codex_tag_gate {
                 crate::relay::diagnostics::attribution_refused(pid, reason);
             }
@@ -718,8 +718,10 @@ impl LocalSessions {
         // the person).
         let mut under_codex = false;
         let outside = |under_codex: bool, reason| {
-            crate::relay::diagnostics::attribution_refused(pid, reason);
+            // An ordinary caller outside every session is the person at the
+            // bridge, not a rejected agent. Only agent-bound refusals log.
             if under_codex {
+                crate::relay::diagnostics::attribution_refused(pid, reason);
                 crate::relay::diagnostics::attribution_refused(
                     pid,
                     "codex_walk_executable_untrusted",
@@ -2879,6 +2881,54 @@ mod tests {
 
     fn seed_codex_thread(home: &Path, thread: &str) {
         seed_codex_thread_with_source(home, thread, "cli");
+    }
+
+    #[test]
+    fn ordinary_person_lookups_are_quiet_but_agent_refusals_remain_visible() {
+        for kind in ["person", "agent"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "relay::local::tests::emit_plain_person_lookup",
+                    "--nocapture",
+                ])
+                .env("RELAY_TEST_CALLER_LOG_KIND", kind)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{kind}: {stderr}");
+            if kind == "person" {
+                assert!(!stderr.contains("session attribution:"), "{stderr}");
+            } else {
+                assert!(stderr.contains("codex_walk_resume_unproven"), "{stderr}");
+            }
+        }
+    }
+
+    #[test]
+    fn emit_plain_person_lookup() {
+        let Ok(kind) = std::env::var("RELAY_TEST_CALLER_LOG_KIND") else {
+            return;
+        };
+        let world = world();
+        let executable = if kind == "agent" {
+            codex_exe()
+        } else {
+            PathBuf::from("/bin/bash")
+        };
+        world.table.insert(
+            500,
+            FakeProcess {
+                executable: Some(executable),
+                ..process(1, 900)
+            },
+        );
+        let found = world.sessions.caller(500);
+        if kind == "person" {
+            assert!(matches!(found, Err(CallerMiss::NotASession)));
+        } else {
+            assert!(matches!(found, Err(CallerMiss::Unattributed)));
+        }
     }
 
     /// A Claude Code session (pid 300, started at tick 100) with a shell

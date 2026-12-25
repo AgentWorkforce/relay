@@ -222,16 +222,15 @@ mod tests {
             .lines()
             .filter_map(|line| line.split_once("callsite=").map(|(_, at)| at))
             .collect();
-        assert_eq!(calls.len(), 5);
+        assert_eq!(calls.len(), 6);
         assert_eq!(
             calls
                 .iter()
                 .collect::<std::collections::BTreeSet<_>>()
                 .len(),
-            5
+            6
         );
-        assert!(calls[..4].iter().all(|at| at.contains("diagnostics.rs:")));
-        assert!(calls[4].contains("outbound.rs:"));
+        assert!(calls.iter().all(|at| at.contains("diagnostics.rs:")));
     }
 
     #[test]
@@ -251,6 +250,7 @@ mod tests {
             "fixture manual registration gate",
         );
         let _ = crate::relay::outbound::OutboundError::not_registered();
+        let _ = None::<()>.ok_or_else(|| crate::relay::outbound::OutboundError::not_registered());
     }
 
     #[test]

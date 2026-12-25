@@ -1376,6 +1376,46 @@ describe('probe installer', () => {
     });
   });
 
+  it.each([
+    'codex_rollouts_conflict',
+    'codex_recorded_rollout_unavailable',
+    'codex_store_uninspectable',
+    'codex_held_chats_changed',
+    'codex_rollout_unavailable',
+    'codex_transcript_unreadable',
+    'codex_command_not_seen',
+    'codex_command_ambiguous',
+    'codex_command_already_bound',
+  ])('keeps witness reason %s compatible without starting an install', async (reason) => {
+    const rejection = {
+      ok: false,
+      error: {
+        code: 'not_a_relay_session',
+        message: `Agent Relay cannot verify this Codex caller (${reason}).`,
+      },
+    };
+    const { home, socketPath } = await listen((_request, response) => {
+      json(response, rejection, 403);
+    });
+    await expect(findLiveSocket(home)).resolves.toMatchObject({ socketPath, sessionRejected: true });
+    await expect(
+      ensureProbe({
+        home,
+        platform: 'darwin',
+        acquire: async () => {
+          throw new Error('must not acquire an install lock');
+        },
+        installMacProbeFn: async () => {
+          throw new Error('must not install');
+        },
+      })
+    ).resolves.toMatchObject({ socketPath, installed: false, sessionRejected: true });
+    const result = await runCli(home, ['status']);
+    expect(result.code).toBe(6);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain("Run it from the agent's own shell tool");
+  });
+
   it('reports an unidentified session inline, as a fresh-HOME probe answers it', async () => {
     // A just-started probe that cannot tie the caller to a live session (as on
     // a fresh HOME) answers every route, /setup/status included, this way.

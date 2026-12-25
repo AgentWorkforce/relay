@@ -119,50 +119,43 @@ pub enum CodexWitnessRefusal {
 }
 
 impl CodexWitnessRefusal {
-    pub(crate) fn diagnostic(self) -> (u16, &'static str, &'static str) {
+    /// Internal diagnostic reason, never the public wire error code. Published
+    /// clients require HTTP 403 / not_a_relay_session for these refusals.
+    pub(crate) fn diagnostic(self) -> (&'static str, &'static str) {
         match self {
             Self::ConflictingRollouts => (
-                409,
                 "codex_rollouts_conflict",
                 "The shared Codex host has conflicting open rollouts.",
             ),
             Self::RecordedWithoutRollout => (
-                409,
                 "codex_recorded_rollout_unavailable",
                 "A chat held by the shared Codex host has recorded history but no open rollout.",
             ),
             Self::UninspectableStore => (
-                409,
                 "codex_store_uninspectable",
                 "A chat held by the shared Codex host has no open rollout and its stores cannot be inspected.",
             ),
             Self::HeldChatsChanged => (
-                409,
                 "codex_held_chats_changed",
                 "The shared Codex host changed its held chats while Agent Relay was checking the command. Retry the command.",
             ),
             Self::NoOpenRollout => (
-                409,
                 "codex_rollout_unavailable",
                 "The calling Codex chat has no open rollout.",
             ),
             Self::UnreadableTranscript => (
-                409,
                 "codex_transcript_unreadable",
                 "A transcript held by the shared Codex host could not be read completely.",
             ),
             Self::CommandNotSeen => (
-                403,
                 "codex_command_not_seen",
                 "No pending call in the calling Codex chat proves this command.",
             ),
             Self::OtherChats => (
-                403,
                 "codex_command_ambiguous",
                 "Another chat held by the shared Codex host also requested this command; the calling chat cannot be verified.",
             ),
             Self::AlreadyBound => (
-                403,
                 "codex_command_already_bound",
                 "The pending Codex command is already bound to another process.",
             ),
