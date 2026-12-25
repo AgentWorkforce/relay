@@ -253,7 +253,18 @@ pub struct OutboundError {
 }
 
 impl OutboundError {
+    #[track_caller]
     pub fn new(status: u16, code: &str, message: impl Into<String>) -> OutboundError {
+        // Some registration/setup/credential gates construct this code
+        // directly rather than using not_a_session(). Cover those too.
+        if code == "not_a_relay_session" {
+            let at = std::panic::Location::caller();
+            crate::relay::diagnostics::write(format_args!(
+                "session attribution: not_a_relay_session callsite={}:{}",
+                at.file(),
+                at.line()
+            ));
+        }
         OutboundError {
             status,
             code: code.into(),
@@ -286,14 +297,6 @@ impl OutboundError {
 
     #[track_caller]
     pub fn not_a_session() -> OutboundError {
-        // Cover every constructor branch, including hooks and provider paths
-        // outside identify(). No request text or environment is logged.
-        let at = std::panic::Location::caller();
-        crate::relay::diagnostics::write(format_args!(
-            "session attribution: not_a_relay_session callsite={}:{}",
-            at.file(),
-            at.line()
-        ));
         OutboundError::new(
             403,
             "not_a_relay_session",

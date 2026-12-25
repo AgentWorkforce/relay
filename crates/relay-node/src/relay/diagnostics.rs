@@ -222,15 +222,16 @@ mod tests {
             .lines()
             .filter_map(|line| line.split_once("callsite=").map(|(_, at)| at))
             .collect();
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.len(), 5);
         assert_eq!(
             calls
                 .iter()
                 .collect::<std::collections::BTreeSet<_>>()
                 .len(),
-            3
+            5
         );
-        assert!(calls.iter().all(|at| at.contains("diagnostics.rs:")));
+        assert!(calls[..4].iter().all(|at| at.contains("diagnostics.rs:")));
+        assert!(calls[4].contains("outbound.rs:"));
     }
 
     #[test]
@@ -244,6 +245,12 @@ mod tests {
         let _ = crate::relay::outbound::OutboundError::not_a_session();
         let _ = crate::relay::outbound::OutboundError::not_a_session();
         let _ = None::<()>.ok_or_else(|| crate::relay::outbound::OutboundError::not_a_session());
+        let _ = crate::relay::outbound::OutboundError::new(
+            403,
+            "not_a_relay_session",
+            "fixture manual registration gate",
+        );
+        let _ = crate::relay::outbound::OutboundError::not_registered();
     }
 
     #[test]
