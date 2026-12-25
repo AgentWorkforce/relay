@@ -183,7 +183,9 @@ const SPAWN_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 /// limit and the caller's `budget_ms`); zero when nothing is left.
 fn spawn_wait(fields: &Map<String, Value>, elapsed: std::time::Duration) -> std::time::Duration {
     send_limit(fields, elapsed)
-        .map(|limit| limit.min(question::ROUTE_LIMIT.saturating_sub(SEND_MARGIN)))
+        // Time already spent since arrival counts against the route's own
+        // limit too, with or without a caller budget.
+        .map(|limit| limit.min(question::ROUTE_LIMIT.saturating_sub(elapsed + SEND_MARGIN)))
         .map_or(std::time::Duration::ZERO, |limit| {
             // One poll of margin: a registration found on the last poll
             // still leaves a full `MIN_SEND`.
@@ -767,6 +769,15 @@ mod tests {
         assert_eq!(
             spawn_wait(&none, std::time::Duration::ZERO),
             question::ROUTE_LIMIT - SEND_MARGIN - MIN_SEND - SPAWN_POLL
+        );
+        // Time spent before the wait comes out of it, even with no budget.
+        assert_eq!(
+            spawn_wait(&none, std::time::Duration::from_secs(3)),
+            question::ROUTE_LIMIT
+                - std::time::Duration::from_secs(3)
+                - SEND_MARGIN
+                - MIN_SEND
+                - SPAWN_POLL
         );
         let mut short = Map::new();
         short.insert("budget_ms".into(), json!(5_000));
