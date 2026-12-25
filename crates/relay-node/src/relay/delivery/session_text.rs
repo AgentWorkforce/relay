@@ -845,6 +845,30 @@ impl Core {
         }
     }
 
+    /// Asks Cloud again for the verdict behind `text`'s owner delegate line
+    /// when the one recorded here lapsed, or none is (after a restart), and
+    /// records a positive one, as formatting `delivery` would
+    /// (`Core::owner_delegate_sent`). For recovery of an offer handed over
+    /// with that text, which advances it only on a current verdict. The line
+    /// must name `delivery`'s own sender, and the session still have no
+    /// owner route.
+    pub(crate) async fn refresh_owner_delegate(
+        &self,
+        registration: &Registration,
+        delivery: &Delivery,
+        text: &str,
+    ) {
+        if !self.owner_delegate_lapsed(&delivery.id, text)
+            || super::policy::owner_delegate_name(text).as_deref() != delivery.sender.as_deref()
+            || !self.owner_route_absent(registration).await
+        {
+            return;
+        }
+        if let Some(expires_at_ms) = self.owner_delegate_sent(registration, delivery).await {
+            self.remember_owner_delegate(delivery, expires_at_ms);
+        }
+    }
+
     /// Whether a verdict recorded for `id` (a delivery or message id) is
     /// still current.
     fn owner_delegate_verdict_current(&self, id: &str) -> bool {

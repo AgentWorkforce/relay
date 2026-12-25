@@ -476,6 +476,13 @@ impl Core {
         let Some(text) = entry.binding.input_text.clone() else {
             return entry.clone();
         };
+        // An owner delegate line in the recorded text advances an untaken
+        // offer only on a current verdict; a restarted core holds none, so
+        // it asks Cloud again for this exact message first.
+        if let Some(delivery) = resume_delivery {
+            self.refresh_owner_delegate(registration, delivery, &text)
+                .await;
+        }
         let injector = self.plugins.injector.clone();
         let target = registration.target.clone();
         let message = entry.attempt.message_id.clone();

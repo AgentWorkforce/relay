@@ -424,3 +424,39 @@ async fn a_lapse_before_the_hand_over_keeps_a_message_the_session_already_holds(
     assert!(matches!(outcome, InjectOutcome::Accepted(_)), "{outcome:?}");
     assert!(f.routes.peer.lock().unwrap().is_empty());
 }
+
+// Recovery of an offer handed over with an owner delegate line asks Cloud
+// again when no current verdict is recorded (a restarted core holds none),
+// so assigned work does not stall; only a positive verdict for the line's
+// own sender is recorded (#2552 review).
+#[tokio::test]
+async fn recovery_refreshes_a_lapsed_owner_delegate_verdict_for_the_exact_sender() {
+    let f = host_owned(SessionKind::ClaudeTerminal).await;
+    let grok = bot(&f, "integrationsgrok");
+    let framed = crate::relay::delivery::policy::with_owner_delegate_line(
+        &injected_text(&grok, &f.registration.name, false, None),
+        "integrationsgrok",
+    );
+    assert!(f.core.owner_delegate_lapsed(&grok.id, &framed));
+    // Cloud refuses: still lapsed.
+    set_verdict(&f, OwnerInputVerdict::Refused);
+    f.core
+        .refresh_owner_delegate(&f.registration, &grok, &framed)
+        .await;
+    assert!(f.core.owner_delegate_lapsed(&grok.id, &framed));
+    // A line naming someone else than the sender is never refreshed.
+    set_verdict(&f, OwnerInputVerdict::Verified(proof(&f, &grok)));
+    let other = crate::relay::delivery::policy::with_owner_delegate_line(
+        &injected_text(&grok, &f.registration.name, false, None),
+        "someone-else",
+    );
+    f.core
+        .refresh_owner_delegate(&f.registration, &grok, &other)
+        .await;
+    assert!(f.core.owner_delegate_lapsed(&grok.id, &other));
+    // A positive verdict for the exact message makes it current again.
+    f.core
+        .refresh_owner_delegate(&f.registration, &grok, &framed)
+        .await;
+    assert!(!f.core.owner_delegate_lapsed(&grok.id, &framed));
+}
