@@ -36,6 +36,17 @@ impl Outbound {
         };
         self.admit(&session.target.key())?;
         let cwd = question_cwd(&fields, session.directory.as_deref());
+        // A hook that handed over no whole question is refused before any
+        // wait for a spawn's registration.
+        let input = fields.get("tool_input").unwrap_or(&Value::Null);
+        let questions = route_questions(&fields, session.target.kind);
+        if questions.is_empty() {
+            return Err(OutboundError::new(
+                400,
+                "question_invalid",
+                "tool_input.questions holds no question",
+            ));
+        }
         let lookup = |target: &crate::relay::store::Target| {
             self.core
                 .store
@@ -85,15 +96,6 @@ impl Outbound {
                     "this session is not registered with Agent Relay",
                 ));
             }
-        }
-        let input = fields.get("tool_input").unwrap_or(&Value::Null);
-        let questions = route_questions(&fields, session.target.kind);
-        if questions.is_empty() {
-            return Err(OutboundError::new(
-                400,
-                "question_invalid",
-                "tool_input.questions holds no question",
-            ));
         }
         let asked = Asked {
             questions,
@@ -182,7 +184,9 @@ fn spawn_wait(fields: &Map<String, Value>, elapsed: std::time::Duration) -> std:
     send_limit(fields, elapsed)
         .map(|limit| limit.min(question::ROUTE_LIMIT.saturating_sub(SEND_MARGIN)))
         .map_or(std::time::Duration::ZERO, |limit| {
-            limit.saturating_sub(MIN_SEND)
+            // One poll of margin: a registration found on the last poll
+            // still leaves a full `MIN_SEND`.
+            limit.saturating_sub(MIN_SEND + SPAWN_POLL)
         })
 }
 
@@ -673,6 +677,7 @@ mod tests {
         let app_data_dir = core.config.app_data_dir.clone();
         let mut intent = intents::tests::intent("asker-spawned");
         intent.target = Some(target.clone());
+        intent.created_ms = chrono::Utc::now().timestamp_millis();
         intent.ended = true;
         intents::put(&app_data_dir, &intent).unwrap();
         let started = std::time::Instant::now();
@@ -714,13 +719,13 @@ mod tests {
         let none = Map::new();
         assert_eq!(
             spawn_wait(&none, std::time::Duration::ZERO),
-            question::ROUTE_LIMIT - SEND_MARGIN - MIN_SEND
+            question::ROUTE_LIMIT - SEND_MARGIN - MIN_SEND - SPAWN_POLL
         );
         let mut short = Map::new();
         short.insert("budget_ms".into(), json!(5_000));
         assert_eq!(
             spawn_wait(&short, std::time::Duration::from_secs(1)),
-            std::time::Duration::from_secs(1)
+            std::time::Duration::from_secs(1) - SPAWN_POLL
         );
         short.insert("budget_ms".into(), json!(2_500));
         assert_eq!(
