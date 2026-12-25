@@ -279,6 +279,17 @@ pub fn load(app_data_dir: &Path) -> Vec<Intent> {
     intents
 }
 
+/// Whether a spawn in flight has started `target`'s session (its launch's
+/// `started` callback recorded it) and has not saved its registration yet.
+/// The session runs its first task from that moment, before the launch
+/// returns and the registration reaches the store, so a call it makes then
+/// (a question, say) can be told to wait for it rather than refused.
+pub fn started_unsaved(app_data_dir: &Path, target: &Target) -> bool {
+    load(app_data_dir).iter().any(|intent| {
+        !intent.ended && !intent.launch_failed && intent.target.as_ref() == Some(target)
+    })
+}
+
 /// Changes the intents in one whole write. Held records it wrote are on
 /// disk now; one it could not write stays held as the change left it.
 fn change(app_data_dir: &Path, change: impl FnOnce(&mut Vec<Intent>)) -> std::io::Result<()> {
@@ -540,7 +551,7 @@ impl Drop for InFlight {
 mod attempt_tests;
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::relay::harness::claude;
     use crate::relay::store::SessionKind;

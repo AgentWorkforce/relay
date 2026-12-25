@@ -36,11 +36,39 @@ impl Outbound {
         };
         self.admit(&session.target.key())?;
         let cwd = question_cwd(&fields, session.directory.as_deref());
-        let registration = question_registration(&fields, &session.target, |target| {
+        let lookup = |target: &crate::relay::store::Target| {
             self.core
                 .store
                 .read(|store| store.registration_for(target).cloned())
-        })?;
+        };
+        // Set once every other check passed and only the store was asked.
+        let mut looked_up = false;
+        let first = question_registration(&fields, &session.target, |target| {
+            looked_up = true;
+            lookup(target)
+        });
+        // A spawned session runs its first task while its launch is still
+        // waiting for the harness's receipt, before the spawn saves its
+        // registration: a question asked then waits for it, while the
+        // spawn's intent holds this session and a send still fits after.
+        let waited_from = std::time::Instant::now();
+        let registration = match first {
+            Ok(registration) => registration,
+            Err(error) if looked_up => {
+                let app_data_dir = self.core.config.app_data_dir.clone();
+                let target = session.target.clone();
+                let budget = spawn_wait(&fields, arrived.elapsed());
+                await_registration(
+                    || lookup(&target),
+                    || crate::relay::spawn::intents::started_unsaved(&app_data_dir, &target),
+                    budget,
+                )
+                .await
+                .ok_or(error)?
+            }
+            Err(error) => return Err(error),
+        };
+        let waited = waited_from.elapsed();
         // A Pi or omp session asks through the extension, whose process is
         // the caller: its registration must speak for that live binding (pid,
         // start time and instance): pinned to it, or handed to it by a
@@ -77,7 +105,12 @@ impl Outbound {
         // omp extension, which shares its time across cores) says so: the
         // question is sent only while a full send still fits in what is
         // left of it, caller checks included.
-        let Some(limit) = send_limit(&fields, arrived.elapsed()) else {
+        // Time spent waiting for a spawn's registration comes out of the
+        // route's own limit too.
+        let Some(limit) = send_limit(&fields, arrived.elapsed())
+            .map(|limit| limit.min(question::ROUTE_LIMIT.saturating_sub(waited)))
+            .filter(|limit| *limit >= MIN_SEND)
+        else {
             return Ok(serde_json::json!({"escalated": false,
                 "reason": "too little of the caller's time is left to send the question"}));
         };
@@ -136,6 +169,44 @@ fn send_limit(
         .checked_sub(elapsed + SEND_MARGIN)?
         .min(question::ROUTE_LIMIT);
     (left >= MIN_SEND).then_some(left)
+}
+
+/// How often a question from a spawn in flight looks for its registration.
+const SPAWN_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How long a question from a spawn in flight may wait for its
+/// registration, `elapsed` after it arrived: whatever leaves a full
+/// `MIN_SEND` of the send limit afterwards (and so of the route's own
+/// limit and the caller's `budget_ms`); zero when nothing is left.
+fn spawn_wait(fields: &Map<String, Value>, elapsed: std::time::Duration) -> std::time::Duration {
+    send_limit(fields, elapsed)
+        .map(|limit| limit.min(question::ROUTE_LIMIT.saturating_sub(SEND_MARGIN)))
+        .map_or(std::time::Duration::ZERO, |limit| {
+            limit.saturating_sub(MIN_SEND)
+        })
+}
+
+/// The registration `lookup` finds, looked for again every `SPAWN_POLL`
+/// while `in_flight` says a spawn still holds the session, for at most
+/// `budget`. `None` at once when there is none and no spawn holds it, as
+/// for any unregistered session; `None` too when the spawn ends without
+/// saving one, or the budget runs out.
+async fn await_registration(
+    lookup: impl Fn() -> Option<crate::relay::store::Registration>,
+    in_flight: impl Fn() -> bool,
+    budget: std::time::Duration,
+) -> Option<crate::relay::store::Registration> {
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        if let Some(found) = lookup() {
+            return Some(found);
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline || !in_flight() {
+            return None;
+        }
+        tokio::time::sleep_until((now + SPAWN_POLL).min(deadline)).await;
+    }
 }
 
 /// The questions in a hook's `fields`. A hook that cut the input short
@@ -536,6 +607,126 @@ mod tests {
                 sent["reason"]
             );
         }
+    }
+
+    /// A spawned session runs its first task while its launch still waits
+    /// for the harness's receipt, so its question can arrive before the
+    /// spawn saves its registration (seen live: a spawned Grok's first tool
+    /// call at 08:20:35.8Z, its registration at 08:20:38Z). While the
+    /// spawn's intent holds the session, the question waits and is sent
+    /// once the registration is saved. With no spawn holding it, an
+    /// unregistered session is refused at once, as before.
+    #[tokio::test]
+    async fn a_question_from_a_spawn_in_flight_waits_for_its_registration() {
+        use crate::relay::question::tests::{core_with, dm_count, registration, relaycast};
+        use crate::relay::spawn::intents;
+        use crate::relay::workspace::Secret;
+        const HOOK: i32 = 4343;
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../fixtures/questions/grok-1.0.116-acp-pre-tool-use-ask-user-question.json"
+        ))
+        .unwrap();
+        let input = fixture["input"].clone();
+        let target = Target::new(SessionKind::Grok, input["session_id"].as_str().unwrap());
+        let (base, hits) = relaycast(false);
+        let asker = registration("asker-spawned", target.clone(), &base);
+        let session = crate::relay::sessions::DiscoveredSession {
+            target: target.clone(),
+            title: "Grok".into(),
+            directory: input["cwd"].as_str().map(str::to_string),
+            updated_at_ms: None,
+            host: None,
+            live: true,
+            holder: None,
+        };
+        let (core, _temp) = core_with(
+            &base,
+            &asker,
+            true,
+            crate::relay::daemon::Plugins {
+                sessions: std::sync::Arc::new(GrokCaller { pid: HOOK, session }),
+                ..crate::relay::daemon::Plugins::default()
+            },
+        );
+        // Not saved yet: the spawn is still launching.
+        core.store
+            .remember(|store| store.registrations.retain(|r| r.target != target))
+            .unwrap();
+        let outbound = Outbound::new(core.clone(), std::sync::Arc::new(NoDirect));
+        let post = super::super::Request {
+            method: "POST".into(),
+            path: "/claude/question".into(),
+            query: vec![],
+            headers: Default::default(),
+            body: serde_json::to_vec(&input).unwrap(),
+        };
+        let uid = crate::relay::peer::current_uid();
+
+        // No spawn holds the session: refused without waiting.
+        let started = std::time::Instant::now();
+        let refused = outbound.handle(HOOK, uid, &post).await.unwrap_err();
+        assert_eq!(refused.status, 404);
+        assert_eq!(refused.code, "question_session_unknown");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+        // A spawn that ended without saving one is no reason to wait.
+        let app_data_dir = core.config.app_data_dir.clone();
+        let mut intent = intents::tests::intent("asker-spawned");
+        intent.target = Some(target.clone());
+        intent.ended = true;
+        intents::put(&app_data_dir, &intent).unwrap();
+        let started = std::time::Instant::now();
+        let refused = outbound.handle(HOOK, uid, &post).await.unwrap_err();
+        assert_eq!(refused.code, "question_session_unknown");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+        // The spawn has started the session and saves its registration
+        // about 200 ms after the question arrives.
+        intent.ended = false;
+        intents::put(&app_data_dir, &intent).unwrap();
+        let saver = {
+            let (core, asker) = (core.clone(), asker.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                // As the spawn saves it: the registration with its token.
+                core.store
+                    .remember(|store| {
+                        store
+                            .tokens
+                            .insert(asker.name.clone(), Secret::new("at_live_asker"));
+                        store.registrations.push(asker);
+                    })
+                    .unwrap();
+            })
+        };
+        let started = std::time::Instant::now();
+        let sent = outbound.handle(HOOK, uid, &post).await.unwrap();
+        saver.await.unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(200));
+        assert_eq!(sent["escalated"], true, "{sent}");
+        assert_eq!(sent["inbox"], "triage");
+        assert_eq!(dm_count(&hits), 1);
+    }
+
+    /// The wait leaves a full send inside the route's and the caller's time.
+    #[test]
+    fn a_spawn_wait_leaves_room_for_the_send() {
+        let none = Map::new();
+        assert_eq!(
+            spawn_wait(&none, std::time::Duration::ZERO),
+            question::ROUTE_LIMIT - SEND_MARGIN - MIN_SEND
+        );
+        let mut short = Map::new();
+        short.insert("budget_ms".into(), json!(5_000));
+        assert_eq!(
+            spawn_wait(&short, std::time::Duration::from_secs(1)),
+            std::time::Duration::from_secs(1)
+        );
+        short.insert("budget_ms".into(), json!(2_500));
+        assert_eq!(
+            spawn_wait(&short, std::time::Duration::ZERO),
+            std::time::Duration::ZERO
+        );
     }
 
     /// Grok 1.0.116 over ACP, as Agent Relay runs it, from a live transcript
