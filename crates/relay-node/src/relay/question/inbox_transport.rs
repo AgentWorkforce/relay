@@ -53,6 +53,16 @@ impl Bound {
 /// is signed in now): the JSON of a 2xx answer, else why not.
 async fn post(cloud: &dyn CloudAccess, bound: &Bound, body: Value) -> Result<Value, CloudError> {
     let path = owner_inbox::route(bound.workspace());
+    {
+        use sha2::Digest;
+        let token = body["agent_token"].as_str().unwrap_or("");
+        let hash: String = sha2::Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        let keys: Vec<&str> = body.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
+        crate::relay::diagnostics::write(format_args!(
+            "EXPERIMENT inbox post path={path} agent_id={} token={} gen={} keys={keys:?}",
+            body["agent_id"], &hash[..12], bound.generation
+        ));
+    }
     let answer = cloud
         .request_for_account(&bound.account, bound.generation, "POST", path, body)
         .await?;
