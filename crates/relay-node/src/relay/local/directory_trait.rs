@@ -470,7 +470,13 @@ impl SessionDirectory for LocalSessions {
         // Still the same caller once its row is read.
         match self.table.process(caller.pid) == Some(caller) {
             true => found,
-            false => Err(CallerMiss::Unattributed),
+            false => {
+                crate::relay::diagnostics::attribution_refused(
+                    caller.pid,
+                    "caller_recheck_process_changed",
+                );
+                Err(CallerMiss::Unattributed)
+            }
         }
     }
 

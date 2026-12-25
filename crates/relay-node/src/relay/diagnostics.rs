@@ -38,6 +38,8 @@ fn directory(home: &Path, data: &Path, macos: bool) -> PathBuf {
 
 /// Keep existing stderr consumers (including journald), and persist only the
 /// explicitly emitted diagnostic after the shared credential redactor runs.
+/// This is not gated by tracing/RUST_LOG. Persistence needs initialize(); a
+/// failed append (including a busy rotation lock) still leaves stderr.
 pub fn write(arguments: std::fmt::Arguments<'_>) {
     let message = arguments.to_string();
     let _ = writeln!(io::stderr().lock(), "{message}");
@@ -47,6 +49,14 @@ pub fn write(arguments: std::fmt::Arguments<'_>) {
             .unwrap_or_else(|error| error.into_inner())
             .append(&message);
     }
+}
+
+/// A fixed refusal code and kernel caller pid correlate the process, provider
+/// witness and socket boundary without logging commands, tags or environment.
+pub(crate) fn attribution_refused(pid: i32, code: &'static str) {
+    write(format_args!(
+        "session attribution: refused pid {pid}: {code}"
+    ));
 }
 
 struct Log {
@@ -186,6 +196,57 @@ mod tests {
     }
 
     #[test]
+    fn attribution_codes_and_refusal_callsites_survive_disabled_tracing() {
+        use std::process::{Command, Stdio};
+        let temp = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "relay::diagnostics::tests::emit_attribution_failure",
+            ])
+            .env("AGENT_RELAY_TEST_LOG_HOME", temp.path())
+            .env("RUST_LOG", "off")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let dir = directory(
+            temp.path(),
+            &temp.path().join("data"),
+            cfg!(target_os = "macos"),
+        );
+        let saved = fs::read_to_string(dir.join("core.log")).unwrap();
+        assert!(saved.contains("refused pid 4242: codex_shared_tool_call_id_unreadable"));
+        let calls: Vec<_> = saved
+            .lines()
+            .filter_map(|line| line.split_once("callsite=").map(|(_, at)| at))
+            .collect();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            3
+        );
+        assert!(calls.iter().all(|at| at.contains("diagnostics.rs:")));
+    }
+
+    #[test]
+    fn emit_attribution_failure() {
+        let Some(home) = std::env::var_os("AGENT_RELAY_TEST_LOG_HOME") else {
+            return;
+        };
+        let home = PathBuf::from(home);
+        initialize(&home, &home.join("data"));
+        attribution_refused(4242, "codex_shared_tool_call_id_unreadable");
+        let _ = crate::relay::outbound::OutboundError::not_a_session();
+        let _ = crate::relay::outbound::OutboundError::not_a_session();
+        let _ = None::<()>.ok_or_else(|| crate::relay::outbound::OutboundError::not_a_session());
+    }
+
+    #[test]
     fn log_locations_separate_production_and_development() {
         let home = Path::new("/home/person");
         let data = home.join("data/com.agentrelay.desktop");
@@ -200,6 +261,14 @@ mod tests {
                 true
             ),
             home.join("Library/Logs/Agent Relay Dev")
+        );
+        assert_eq!(
+            directory(
+                home,
+                &data.with_file_name("com.agentrelay.desktop.alpha"),
+                true
+            ),
+            home.join("Library/Logs/Agent Relay")
         );
         assert_eq!(directory(home, &data, false), data.join("logs"));
     }

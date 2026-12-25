@@ -158,6 +158,7 @@ pub(super) fn session(
     })
 }
 
+#[cfg(test)]
 pub(super) fn codex_tag_names_caller(
     table: &dyn ProcessTable,
     pid: i32,
@@ -165,11 +166,32 @@ pub(super) fn codex_tag_names_caller(
     opencode_nearest: bool,
     devin_nearest: bool,
 ) -> bool {
-    !opencode_nearest
-        && !devin_nearest
-        && !muse_precedes_codex(table, pid, uid)
-        && !leader_argv_precedes_codex(table, pid, uid)
-        && table.environment_var(pid, "CODEX_THREAD_ID").is_some()
+    codex_tag_gate(table, pid, uid, opencode_nearest, devin_nearest).is_ok()
+}
+
+pub(super) fn codex_tag_gate(
+    table: &dyn ProcessTable,
+    pid: i32,
+    uid: u32,
+    opencode_nearest: bool,
+    devin_nearest: bool,
+) -> Result<(), &'static str> {
+    if opencode_nearest {
+        return Err("codex_tag_gate_nearer_opencode");
+    }
+    if devin_nearest {
+        return Err("codex_tag_gate_nearer_devin");
+    }
+    if muse_precedes_codex(table, pid, uid) {
+        return Err("codex_tag_gate_nearer_muse");
+    }
+    if leader_argv_precedes_codex(table, pid, uid) {
+        return Err("codex_tag_gate_nearer_grok_leader");
+    }
+    if table.environment_var(pid, "CODEX_THREAD_ID").is_none() {
+        return Err("codex_tag_gate_thread_id_unreadable");
+    }
+    Ok(())
 }
 
 /// Whether a process of this user's with a `grok agent leader` argv is

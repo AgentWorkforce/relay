@@ -354,7 +354,9 @@ impl LocalSessions {
         // `GROK_SESSION_ID` names nobody either: the walk below must reach
         // that ancestor and let the file it holds decide.
         let devin_nearest = self.devin_is_nearest(pid, &claude);
-        if grok_caller::codex_tag_names_caller(table, pid, uid, opencode_nearest, devin_nearest) {
+        let codex_tag_gate =
+            grok_caller::codex_tag_gate(table, pid, uid, opencode_nearest, devin_nearest);
+        if codex_tag_gate.is_ok() {
             // An app-server running several chats holds every one of their
             // locks, so the tag alone picks among them unproven. Such a
             // caller is named only when the app-server itself reports the
@@ -395,7 +397,10 @@ impl LocalSessions {
         {
             return self
                 .grok_target(pid, &session_id)
-                .ok_or_else(|| self.tag_miss(pid, &claude));
+                .ok_or_else(|| self.tag_miss(pid, &claude))
+                .inspect_err(|_| {
+                    crate::relay::diagnostics::attribution_refused(pid, "grok_tag_unproven")
+                });
         }
         // OpenCode's shells carry `AGENT_RELAY_OPENCODE_SESSION`, which
         // Agent Relay's plugin sets from OpenCode's own `shell.env` hook.
@@ -411,7 +416,10 @@ impl LocalSessions {
         {
             return self
                 .opencode_caller(pid, Some(&session_id))
-                .ok_or(CallerMiss::Unattributed);
+                .ok_or(CallerMiss::Unattributed)
+                .inspect_err(|_| {
+                    crate::relay::diagnostics::attribution_refused(pid, "opencode_tag_unproven")
+                });
         }
         // One Grok leader can hold several sessions, and without
         // `GROK_SESSION_ID` nothing in a tool process says which one started
@@ -422,7 +430,13 @@ impl LocalSessions {
         // failure can let the walk past a leader.
         let stop_at_grok_leaders =
             self.config.existing_grok.is_some() || self.config.spawned_grok.is_some();
-        self.walk_caller(pid, &claude, stop_at_grok_leaders)
+        let found = self.walk_caller(pid, &claude, stop_at_grok_leaders);
+        if found.is_err() {
+            if let Err(reason) = codex_tag_gate {
+                crate::relay::diagnostics::attribution_refused(pid, reason);
+            }
+        }
+        found
     }
 
     /// Whether the shared Codex app-server's chat `thread` started the
@@ -443,8 +457,12 @@ impl LocalSessions {
     ) -> Result<bool, CallerMiss> {
         let table = &*self.table;
         let pid = caller.pid;
+        let refused = |code| {
+            crate::relay::diagnostics::attribution_refused(pid, code);
+            Ok(false)
+        };
         if table.process(pid) != Some(*caller) {
-            return Ok(false);
+            return refused("codex_shared_caller_changed");
         }
         // The caller's ancestor whose parent is the app-server: the process
         // the app-server started for a command.
@@ -454,13 +472,13 @@ impl LocalSessions {
             steps += 1;
             match table.process(spawned.parent) {
                 Some(parent) if steps < MAX_ANCESTRY && parent.pid > 1 => spawned = parent,
-                _ => return Ok(false),
+                _ => return refused("codex_shared_ancestry_unproven"),
             }
         }
         let Some(start_ms) =
             crate::relay::claude::clear::start_epoch_ms(table.start_clock(), &spawned)
         else {
-            return Ok(false);
+            return refused("codex_shared_start_time_unavailable");
         };
         let witness = codex::app_server::watch::Spawned {
             pid: spawned.pid,
@@ -473,36 +491,42 @@ impl LocalSessions {
                 .environment_var(pid, "CODEX_TOOL_CALL_ID")
                 .map(|call| call.trim().to_string())
             else {
-                return Ok(false);
+                return refused("codex_shared_tool_call_id_unreadable");
             };
             // The one command watcher follows the default home's app-server
             // (`watch::ensure` reconnects on another target), so a chat
             // proven in another Codex home, or not proven in one, is not
             // vouched for here.
             if !self.codex_in_default_home(thread) {
-                return Ok(false);
+                return refused("codex_shared_non_default_home");
             }
             codex::app_server::watch::ensure(
                 executable,
                 &self.config.codex.home,
                 &self.config.codex.sqlite_home,
             );
-            Ok(codex::app_server::watch::vouch(
+            match codex::app_server::watch::vouch_diagnostic(
                 thread,
                 &call,
                 &witness,
                 codex::app_server::watch::ANNOUNCE_WAIT,
-            ))
+            ) {
+                Ok(()) => Ok(true),
+                Err(reason) => refused(reason),
+            }
         } else {
             self.transcript_vouches(app_server, thread, &witness)
         };
         // The recovery reason, like a positive identity, must describe the
         // same native caller and host inspected above.
-        if table.process(pid) != Some(*caller)
-            || table.process(spawned.pid) != Some(spawned)
-            || table.process(app_server.pid) != Some(*app_server)
-        {
-            return Ok(false);
+        if table.process(pid) != Some(*caller) {
+            return refused("codex_shared_caller_changed_after_witness");
+        }
+        if table.process(spawned.pid) != Some(spawned) {
+            return refused("codex_shared_child_changed_after_witness");
+        }
+        if table.process(app_server.pid) != Some(*app_server) {
+            return refused("codex_shared_host_changed_after_witness");
         }
         vouched
     }
@@ -525,6 +549,10 @@ impl LocalSessions {
             .filter_map(|file| crate::relay::process::codex_thread_of_lock(&file.path))
             .collect();
         if !locks.contains(thread) {
+            crate::relay::diagnostics::attribution_refused(
+                spawned.pid,
+                "codex_transcript_thread_lock_missing",
+            );
             return Ok(false);
         }
         let history = |threads: &BTreeSet<String>| {
@@ -689,17 +717,28 @@ impl LocalSessions {
         // unattributed, not `NotASession` (`person_guard` would serve it as
         // the person).
         let mut under_codex = false;
-        let outside = |under_codex: bool| match under_codex {
-            true => CallerMiss::Unattributed,
-            false => CallerMiss::NotASession,
+        let outside = |under_codex: bool, reason| {
+            crate::relay::diagnostics::attribution_refused(pid, reason);
+            if under_codex {
+                crate::relay::diagnostics::attribution_refused(
+                    pid,
+                    "codex_walk_executable_untrusted",
+                );
+            }
+            match under_codex {
+                true => CallerMiss::Unattributed,
+                false => CallerMiss::NotASession,
+            }
         };
         for _ in 0..MAX_ANCESTRY {
             if current <= 1 {
-                return Err(outside(under_codex));
+                return Err(outside(under_codex, "caller_walk_no_session_ancestor"));
             }
             // An intermediate of another user (a `sudo`, say) is walked
             // past; only a session of this user's can be the caller's.
-            let process = table.process(current).ok_or_else(|| outside(under_codex))?;
+            let process = table
+                .process(current)
+                .ok_or_else(|| outside(under_codex, "caller_walk_process_unreadable"))?;
             let caller = *caller.get_or_insert(process);
             #[cfg(test)]
             if current == pid {
@@ -710,7 +749,12 @@ impl LocalSessions {
                 .then(|| self.claude_caller(claude, process, below.as_ref()))
                 .flatten()
             {
-                return found;
+                return found.inspect_err(|_| {
+                    crate::relay::diagnostics::attribution_refused(
+                        pid,
+                        "caller_walk_claude_refused",
+                    )
+                });
             }
             // This process is a running Claude Code session whose own
             // registry file does not parse. It is the caller's nearest
@@ -720,6 +764,10 @@ impl LocalSessions {
                 return Err(CallerMiss::Unreadable(file.clone()));
             }
             if own && lock_held::unattributed_runtime(table, current, stop_at_grok_leaders) {
+                crate::relay::diagnostics::attribution_refused(
+                    pid,
+                    "caller_walk_unattributed_runtime",
+                );
                 return Err(CallerMiss::Unattributed);
             }
             // Under OpenCode, without a session tag that can be read, the
@@ -729,7 +777,13 @@ impl LocalSessions {
             if own && crate::relay::opencode::is_opencode_process(table, current) {
                 return self
                     .opencode_caller(pid, None)
-                    .ok_or(CallerMiss::Unattributed);
+                    .ok_or(CallerMiss::Unattributed)
+                    .inspect_err(|_| {
+                        crate::relay::diagnostics::attribution_refused(
+                            pid,
+                            "caller_walk_opencode_unproven",
+                        )
+                    });
             }
             // Muse gives a tool process no session id, only a call id, but
             // its runtime registry records each open TUI's pid, and a Paseo
@@ -746,21 +800,41 @@ impl LocalSessions {
                 return session
                     .filter(|_| same)
                     .map(|session| Target::new(SessionKind::MuseOpen, session.session_id))
-                    .ok_or(CallerMiss::Unattributed);
+                    .ok_or(CallerMiss::Unattributed)
+                    .inspect_err(|_| {
+                        crate::relay::diagnostics::attribution_refused(
+                            pid,
+                            "caller_walk_muse_unproven",
+                        )
+                    });
             }
             // A Pi or Oh My Pi harness running Agent Relay's extension: the
             // one binding it is the proven live holder of, or nobody.
             if let Some(caller) =
                 pi_caller::caller(&self.config, table, current, process, below.as_ref())
             {
-                return caller;
+                return caller.inspect_err(|_| {
+                    crate::relay::diagnostics::attribution_refused(pid, "caller_walk_pi_unproven")
+                });
             }
             if own && crate::relay::antigravity::proof::is_antigravity_process(table, current, uid)
             {
-                return self.antigravity_caller(caller, process, below, &[]);
+                return self
+                    .antigravity_caller(caller, process, below, &[])
+                    .inspect_err(|_| {
+                        crate::relay::diagnostics::attribution_refused(
+                            pid,
+                            "caller_walk_antigravity_unproven",
+                        )
+                    });
             }
             if let Some(caller) = lock_held::caller(&self.config, table, pid, current, process) {
-                return caller;
+                return caller.inspect_err(|_| {
+                    crate::relay::diagnostics::attribution_refused(
+                        pid,
+                        "caller_walk_lock_holder_unproven",
+                    )
+                });
             }
             let trusted = own
                 && table
@@ -775,6 +849,14 @@ impl LocalSessions {
                     .filter(|id| is_uuid(id))
                     .filter(|id| codex_process_vouches_for_thread(table, current, id));
                 let same = table.process(current) == Some(process);
+                if !same {
+                    crate::relay::diagnostics::attribution_refused(pid, "codex_walk_host_changed");
+                } else if thread.is_none() {
+                    crate::relay::diagnostics::attribution_refused(
+                        pid,
+                        "codex_walk_resume_unproven",
+                    );
+                }
                 return thread
                     .filter(|_| same)
                     .map(|id| Target::new(SessionKind::Codex, id))
@@ -787,7 +869,7 @@ impl LocalSessions {
             current = process.parent;
             below = Some(process);
         }
-        Err(outside(under_codex))
+        Err(outside(under_codex, "caller_walk_ancestry_limit"))
     }
 }
 

@@ -284,7 +284,16 @@ impl OutboundError {
         )
     }
 
+    #[track_caller]
     pub fn not_a_session() -> OutboundError {
+        // Cover every constructor branch, including hooks and provider paths
+        // outside identify(). No request text or environment is logged.
+        let at = std::panic::Location::caller();
+        crate::relay::diagnostics::write(format_args!(
+            "session attribution: not_a_relay_session callsite={}:{}",
+            at.file(),
+            at.line()
+        ));
         OutboundError::new(
             403,
             "not_a_relay_session",
@@ -666,27 +675,47 @@ impl Outbound {
                 Some(session) => Ok(session),
                 None => {
                     let (status, code, message) = refusal.diagnostic();
+                    crate::relay::diagnostics::attribution_refused(pid, code);
                     Err(OutboundError::new(status, code, message))
                 }
             },
             Err(CallerMiss::Unattributed) => match self.token_caller(original).await {
                 Some(session) => Ok(session),
-                None => Err(OutboundError::not_a_session()),
+                None => {
+                    crate::relay::diagnostics::attribution_refused(
+                        pid,
+                        "socket_caller_unattributed",
+                    );
+                    Err(OutboundError::not_a_session())
+                }
             },
             // The token is not tried again after the wait. A token-bearing
             // request whose caller changed during the first look is refused.
             Err(CallerMiss::Contested(contest)) => {
                 if has_token && original != Some(contest.caller) {
+                    crate::relay::diagnostics::attribution_refused(
+                        pid,
+                        "socket_contested_caller_changed",
+                    );
                     return Err(OutboundError::not_a_session());
                 }
                 match self.token_caller(original).await {
                     Some(session) => Ok(session),
                     None => caller::settled(&self.core.plugins.sessions, *contest, give_up)
                         .await
-                        .map_err(|_| OutboundError::not_a_session()),
+                        .map_err(|_| {
+                            crate::relay::diagnostics::attribution_refused(
+                                pid,
+                                "socket_contested_caller_unsettled",
+                            );
+                            OutboundError::not_a_session()
+                        }),
                 }
             }
-            Err(CallerMiss::NotASession) => Err(OutboundError::not_a_session()),
+            Err(CallerMiss::NotASession) => {
+                crate::relay::diagnostics::attribution_refused(pid, "socket_no_session_ancestor");
+                Err(OutboundError::not_a_session())
+            }
         }
     }
 
