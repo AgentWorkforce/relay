@@ -279,6 +279,33 @@ pub fn load(app_data_dir: &Path) -> Vec<Intent> {
     intents
 }
 
+/// Whether a spawn in flight has started `target`'s session (its launch's
+/// `started` callback recorded it) and has not saved its registration yet.
+/// The session runs its first task from that moment, before the launch
+/// returns and the registration reaches the store, so a call it makes then
+/// (a question, say) can be told to wait for it rather than refused.
+///
+/// Only an intent created within `STARTED_UNSAVED_WINDOW` counts: one left
+/// unended by a launch that settled as still running, a dropped spawn or a
+/// core restart is no reason to make every question that session asks wait.
+pub fn started_unsaved(app_data_dir: &Path, target: &Target) -> bool {
+    started_unsaved_at(app_data_dir, target, chrono::Utc::now().timestamp_millis())
+}
+
+/// How recently an intent must have been created to make a question wait:
+/// longer than any harness's launch takes to save its registration.
+pub const STARTED_UNSAVED_WINDOW: std::time::Duration = std::time::Duration::from_secs(180);
+
+fn started_unsaved_at(app_data_dir: &Path, target: &Target, now_ms: i64) -> bool {
+    let window = STARTED_UNSAVED_WINDOW.as_millis() as i64;
+    load(app_data_dir).iter().any(|intent| {
+        !intent.ended
+            && !intent.launch_failed
+            && intent.target.as_ref() == Some(target)
+            && now_ms.saturating_sub(intent.created_ms) <= window
+    })
+}
+
 /// Changes the intents in one whole write. Held records it wrote are on
 /// disk now; one it could not write stays held as the change left it.
 fn change(app_data_dir: &Path, change: impl FnOnce(&mut Vec<Intent>)) -> std::io::Result<()> {
@@ -540,8 +567,26 @@ impl Drop for InFlight {
 mod attempt_tests;
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_recent_unended_intent_holding_the_target_is_started_unsaved() {
+        use crate::relay::store::SessionKind;
+        let temp = tempfile::tempdir().unwrap();
+        let target = Target::new(SessionKind::Grok, "01a2ac49-9115-7c12-84ab-3ea665a6557d");
+        let now = 10_000_000_000_i64;
+        let mut held = intent("held");
+        held.target = Some(target.clone());
+        held.created_ms = now - 1_000;
+        put(temp.path(), &held).unwrap();
+        assert!(started_unsaved_at(temp.path(), &target, now));
+        let stale = now + STARTED_UNSAVED_WINDOW.as_millis() as i64;
+        assert!(!started_unsaved_at(temp.path(), &target, stale));
+        held.launch_failed = true;
+        put(temp.path(), &held).unwrap();
+        assert!(!started_unsaved_at(temp.path(), &target, now));
+    }
     use crate::relay::harness::claude;
     use crate::relay::store::SessionKind;
 
