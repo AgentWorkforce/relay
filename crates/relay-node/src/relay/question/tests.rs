@@ -2469,6 +2469,97 @@ fn codex_hook_payloads_keep_their_shape_across_versions() {
     }
 }
 
+/// Codex 0.180's `request_user_input_async` (captured live from an
+/// app-server thread) asks `{questions: [{title, options: [label]}]}`: read
+/// whole, each question taking an answer in the person's own words. Any
+/// other shape is not read, and Codex runs the tool.
+#[test]
+fn codex_0_180_async_questions_are_read() {
+    let input = question_fixture(include_str!(
+        "../fixtures/questions/codex-0.180-pre-tool-use-request-user-input-async.json"
+    ));
+    assert_eq!(input["hook_event_name"], "PreToolUse");
+    assert_eq!(input["tool_name"], "request_user_input_async");
+    let tool = input["tool_name"].as_str().unwrap();
+    assert!(crate::relay::codex::stop_hook::QUESTION_TOOLS.contains(&tool));
+    let questions = text::codex_tool_questions(&input["tool_input"]).unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].text, "Pick a colour?");
+    assert_eq!(
+        questions[0]
+            .options
+            .iter()
+            .map(|choice| choice.label.as_str())
+            .collect::<Vec<_>>(),
+        ["Red", "Blue"]
+    );
+    assert!(questions[0].free && !questions[0].multi);
+    // No options: one open question.
+    let open = text::codex_tool_questions(&json!({"questions": [{"title": "Why?"}]})).unwrap();
+    assert!(open[0].options.is_empty() && open[0].free);
+    for bad in [
+        json!({"questions": []}),
+        json!({"questions": [{"title": "  "}]}),
+        json!({"questions": [{"title": "Pick?", "options": "Red"}]}),
+        json!({"questions": [{"title": "Pick?", "options": [{"x": 1}]}]}),
+        json!({"questions": [{"options": ["Red"]}]}),
+    ] {
+        assert!(text::codex_tool_questions(&bad).is_none(), "{bad}");
+    }
+}
+
+/// Codex 0.180's async question, with nobody named, is filed in the owner's
+/// inbox with a severity and its options as choices, and the tapped choice
+/// is typed into the session as the person's next message.
+#[tokio::test]
+async fn a_codex_0_180_async_question_is_filed_in_the_owners_inbox() {
+    let (base, hits) = relaycast(false);
+    let input = question_fixture(include_str!(
+        "../fixtures/questions/codex-0.180-pre-tool-use-request-user-input-async.json"
+    ));
+    let thread = input["session_id"].as_str().unwrap();
+    let asker = registration(
+        "asker-codex-async",
+        Target::new(SessionKind::Codex, thread),
+        &base,
+    );
+    let cloud = InboxCloud::new([
+        json!({"status": "pending"}),
+        json!({"data": {"status": "answered", "answer": "Blue", "choice_ids": ["o2"], "choice_id": "o2"}}),
+    ]);
+    let injector = Scripted::new([]);
+    let (core, _temp) = inbox_core(&base, &asker, &cloud, &injector);
+    let reason = core
+        .escalate_codex_hook_question(&asker, &input["tool_input"], "/work/project")
+        .await
+        .expect("filed");
+    assert!(reason.contains("Needs your input"), "{reason}");
+    let filed = cloud.calls("file");
+    assert_eq!(filed.len(), 1, "{filed:?}");
+    let body = &filed[0];
+    assert_eq!(body["severity"], "blocking");
+    assert_eq!(body["choices"][0]["label"], "Red");
+    assert_eq!(body["choices"][1]["label"], "Blue");
+    let (reference, via) = records()
+        .iter()
+        .find(|(_, record)| record.target.id == thread)
+        .map(|(reference, record)| (reference.clone(), record.via.clone()))
+        .unwrap();
+    assert_eq!(via, Via::Session, "the answer is typed into the session");
+    until("the answer", || !injector.typed().is_empty()).await;
+    assert_eq!(
+        injector.typed(),
+        vec![format!("[Answer to question {reference}] 2. Blue")]
+    );
+    assert!(
+        hits.lock()
+            .unwrap()
+            .iter()
+            .all(|hit| !hit.starts_with("POST /v1/dm")),
+        "no direct message"
+    );
+}
+
 /// Antigravity's `ask_question` (`fixtures/questions/agy-1.6.1-...`, from
 /// agy's own hook reference and tool schema): sent once to the inbox, each
 /// question with its options and Antigravity's write-in; another shape asks
