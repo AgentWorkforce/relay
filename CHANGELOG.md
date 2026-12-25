@@ -24,9 +24,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Relay node verifies attached approvals on owner-native input and allows socket replies beneath owner DMs without reply hints.
-- Relay node reports distinct shared Codex transcript witness failures during session setup and integration subscription.
-
 - fix(relay-node): bind all Desktop registrations to Cloud owner (#2558, khaliqgant, 2026-12-24)
 - fix(relay-node): recover historically owned Codex Desktop registrations (#2425, AgentRelayBot, 2026-12-24)
 - fix(relay-node): preserve ownership of Codex Desktop registrations (#2411, khaliqgant, 2026-12-24)
