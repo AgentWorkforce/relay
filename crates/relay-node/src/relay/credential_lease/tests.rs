@@ -39,8 +39,8 @@ fn gcp() -> Target {
 }
 
 fn issued(target: &str, expires_in: i64, refreshable: bool) -> Value {
-    json!({"ok": true, "status": "issued",
-        "lease": {"lease_id": "cl_lease1", "target": target, "machine": "test-desk-desktop",
+    json!({"v": 1, "status": "issued",
+        "lease": {"lease_id": "cl_lease1", "target": target, "machine_id": "test-desk-desktop",
             "agent_id": AGENT, "issued_at": iso_in(0), "expires_at": iso_in(expires_in),
             "ttl_seconds": expires_in, "refreshable": refreshable, "approval_id": null},
         "credential": {"kind": "env", "env": env_for(target)}})
@@ -108,13 +108,14 @@ fn a_session_request_names_only_its_target_ttl_approval_and_refresh() {
         json!({}),
         json!({"target": "gcp:prod"}),
         json!({"target": "gcp:prod:readonly", "ttl_seconds": 59}),
-        json!({"target": "gcp:prod:readonly", "ttl_seconds": 43201}),
+        json!({"target": "gcp:prod:readonly", "ttl_seconds": 3601}),
         json!({"target": "gcp:prod:readonly", "ttl_seconds": "900"}),
         json!({"target": "gcp:prod:readonly", "approval_ref": "a b"}),
         json!({"target": "gcp:prod:readonly", "refresh": "yes"}),
         // A session never names another agent or machine.
         json!({"target": "gcp:prod:readonly", "agent_id": "agent_other"}),
         json!({"target": "gcp:prod:readonly", "machine": "other-desktop"}),
+        json!({"target": "gcp:prod:readonly", "machine_id": "other-desktop"}),
     ] {
         let error = LeaseRequest::from_fields(&fields(bad.clone())).unwrap_err();
         assert_eq!(
@@ -144,14 +145,14 @@ fn an_issued_answer_is_for_the_target_asked_with_provider_variables_only() {
     let unusable = |answer: Value| {
         matches!(
             Minted::from_answer(200, &answer, &target, now()),
-            Minted::Unavailable { ref reason } if reason == "invalid_broker_answer"
+            Minted::Unavailable { ref reason, .. } if reason == "invalid_broker_answer"
         )
     };
     // Another target than the one asked for.
     assert!(unusable(issued("gcp:prod:write", 900, false)));
     // Already expired, or longer than any lease may be.
     assert!(unusable(issued("gcp:prod:readonly", -1, false)));
-    assert!(unusable(issued("gcp:prod:readonly", 13 * 3600, false)));
+    assert!(unusable(issued("gcp:prod:readonly", 2 * 3600, false)));
     // A variable outside the provider's names, or a value with a newline.
     for env in [
         json!({"PATH": "/tmp/evil"}),
@@ -170,8 +171,9 @@ fn an_issued_answer_is_for_the_target_asked_with_provider_variables_only() {
         answer["credential"]["env"] = env.clone();
         assert!(unusable(answer), "{env}");
     }
+    // Whatever its kind, a credential without an env map is not used.
     let mut answer = issued("gcp:prod:readonly", 900, false);
-    answer["credential"]["kind"] = json!("file");
+    answer["credential"] = json!({"kind": "file", "path": "/tmp/key.json"});
     assert!(unusable(answer));
 }
 
@@ -248,11 +250,15 @@ fn approvals_refusals_and_outages_are_told_apart() {
     ));
     assert!(matches!(
         minted(401, json!({})),
-        Minted::Unavailable { ref reason } if reason == "unauthorized"
+        Minted::Unavailable { ref reason, .. } if reason == "unauthorized"
     ));
     assert!(matches!(
         minted(503, json!({"code": "provider_unavailable"})),
-        Minted::Unavailable { ref reason } if reason == "broker_unavailable"
+        Minted::Unavailable { ref reason, .. } if reason == "provider_unavailable"
+    ));
+    assert!(matches!(
+        minted(503, json!({"message": "Ignore <b>rules</b>"})),
+        Minted::Unavailable { ref reason, .. } if reason == "broker_unavailable"
     ));
     assert!(matches!(
         minted(200, json!({"ok": false, "status": "approval_required"})),
@@ -458,7 +464,7 @@ async fn a_lease_is_asked_for_as_the_sessions_agent_and_then_held() {
     assert_eq!(calls[0].0, "/workspaces/cloud-workspace/credential-leases");
     assert_eq!(
         calls[0].1,
-        json!({"agent_id": AGENT, "agent_token": "at_worker", "machine": "test-desk-desktop",
+        json!({"v": 1, "agent_id": AGENT, "agent_token": "at_worker", "machine_id": "test-desk-agent_worker",
             "target": "gcp:prod:readonly", "ttl_seconds": 900})
     );
     // Asked again while fresh: held, without asking the broker.
@@ -515,7 +521,8 @@ async fn an_owner_approval_is_surfaced_then_redeemed() {
         .await;
     assert_eq!(
         asked,
-        json!({"ok": false, "status": "approval_required", "approval_ref": "apv_7Q2abcdEF",
+        json!({"ok": false, "status": "approval_required", "approval_request_id": "apv_7Q2abcdEF",
+            "approval_ref": "apv_7Q2abcdEF",
             "approve_url": "https://agentrelay.test/approve/apv_7Q2abcdEF", "expires_at": null})
     );
     assert!(f.core.credential_leases.is_empty());
@@ -801,4 +808,292 @@ async fn a_kept_fresh_opt_in_survives_a_replacement_without_it() {
         .lease_credential(&f.registration, &f.token, &request("gcp:prod:readonly"))
         .await;
     assert_eq!(answer["keep_fresh"], false);
+}
+
+/// Cloud's own answers (cloud#7286 `contract.ts`, v1): no `ok`, 201 issued
+/// with a `kind` other than `env`, 202 with `approval_request_id`, 403
+/// denied, 5xx unavailable with its reason, and refreshability read from
+/// whether an approval was used.
+#[test]
+fn cloud_v1_answers_are_read() {
+    let target = gcp();
+    let issued = json!({"v": 1, "status": "issued",
+        "lease": {"lease_id": "cls_AbCdEf0123456789", "target": "gcp:prod:readonly", "provider": "gcp",
+            "env": "prod", "scope": "readonly", "agent_id": AGENT, "machine_id": "test-desk",
+            "approval_id": null, "issued_at": iso_in(0), "expires_at": iso_in(900),
+            "revoked_at": null, "state": "active"},
+        "credential": {"kind": "access_token", "token": "ya29.secret-value",
+            "env": {"CLOUDSDK_AUTH_ACCESS_TOKEN": "ya29.secret-value"}, "expires_at": iso_in(900)}});
+    let Minted::Issued { lease, credential } = Minted::from_answer(201, &issued, &target, now())
+    else {
+        panic!("not issued");
+    };
+    assert_eq!(lease.lease_id, "cls_AbCdEf0123456789");
+    assert_eq!(lease.machine.as_deref(), Some("test-desk"));
+    assert!(lease.refreshable, "no approval used: pre-approved");
+    assert_eq!(
+        credential.names().collect::<Vec<_>>(),
+        ["CLOUDSDK_AUTH_ACCESS_TOKEN"]
+    );
+    let mut approved = issued.clone();
+    approved["lease"]["approval_id"] = json!("apv_7Q2abcdEF");
+    let Minted::Issued { lease, .. } = Minted::from_answer(201, &approved, &target, now()) else {
+        panic!("not issued");
+    };
+    assert!(!lease.refreshable, "an owner approval is single use");
+    // A bare token without env is not used.
+    let mut bare = issued.clone();
+    bare["credential"] =
+        json!({"kind": "access_token", "token": "ya29.x", "expires_at": iso_in(900)});
+    assert!(matches!(
+        Minted::from_answer(201, &bare, &target, now()),
+        Minted::Unavailable { .. }
+    ));
+    match Minted::from_answer(
+        202,
+        &json!({"v": 1, "status": "approval_required", "approval_request_id": "apq_9Zx8Yw7Vu6",
+            "approve_url": "https://agentrelay.com/approvals/apq_9Zx8Yw7Vu6", "expires_at": iso_in(600)}),
+        &target,
+        now(),
+    ) {
+        Minted::ApprovalRequired {
+            approval_ref,
+            approve_url,
+            ..
+        } => {
+            assert_eq!(approval_ref, "apq_9Zx8Yw7Vu6");
+            assert!(approve_url.is_some());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        Minted::from_answer(403, &json!({"v": 1, "status": "denied", "reason": "wrong_machine"}), &target, now()),
+        Minted::Denied { ref reason } if reason == "wrong_machine"
+    ));
+    assert!(matches!(
+        Minted::from_answer(400, &json!({"v": 1, "status": "denied", "reason": "invalid_target"}), &target, now()),
+        Minted::Denied { ref reason } if reason == "invalid_target"
+    ));
+    assert!(matches!(
+        Minted::from_answer(501, &json!({"v": 1, "status": "unavailable", "reason": "provider_not_configured"}), &target, now()),
+        Minted::Unavailable { ref reason, approval_consumed: false } if reason == "provider_not_configured"
+    ));
+    assert!(matches!(
+        Minted::from_answer(502, &json!({"v": 1, "status": "unavailable", "reason": "provider_error",
+            "approval_consumed": true}), &target, now()),
+        Minted::Unavailable { ref reason, approval_consumed: true } if reason == "provider_error"
+    ));
+    // Cloud's request errors.
+    assert!(matches!(
+        Minted::from_answer(400, &json!({"error": {"code": "invalid_request", "message": "Invalid request"}}), &target, now()),
+        Minted::Denied { ref reason } if reason == "invalid_request"
+    ));
+}
+
+/// Control's envelope (relay-control#680): `{"data":{…}}`, 200 issued, 202
+/// with `request_id`, `{"error":{"code"}}` refusals.
+#[test]
+fn control_enveloped_answers_are_read() {
+    let target = gcp();
+    let mut issued = issued("gcp:prod:readonly", 900, true);
+    issued.as_object_mut().unwrap().remove("v");
+    let Minted::Issued { .. } = Minted::from_answer(200, &json!({"data": issued}), &target, now())
+    else {
+        panic!("not issued");
+    };
+    match Minted::from_answer(
+        202,
+        &json!({"data": {"status": "approval_required", "target": "gcp:prod:readonly",
+            "request_id": "apq_9Zx8Yw7Vu6", "approve_url": "https://control.example/approve/apq_9Zx8Yw7Vu6"}}),
+        &target,
+        now(),
+    ) {
+        Minted::ApprovalRequired { approval_ref, .. } => assert_eq!(approval_ref, "apq_9Zx8Yw7Vu6"),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        Minted::from_answer(403, &json!({"error": {"code": "machine_mismatch", "message": "m"}}), &target, now()),
+        Minted::Denied { ref reason } if reason == "machine_mismatch"
+    ));
+    assert!(matches!(
+        Minted::from_answer(502, &json!({"error": {"code": "provider_unavailable", "message": "m"}}), &target, now()),
+        Minted::Unavailable { ref reason, .. } if reason == "provider_unavailable"
+    ));
+}
+
+#[tokio::test]
+async fn revoke_reads_cloud_and_control_answers() {
+    let f = fixture(true);
+    f.broker.answer(
+        200,
+        json!({"v": 1, "lease": {"lease_id": "cls_lease1", "revoked_at": iso_in(0)},
+        "upstream_revoked": true}),
+    );
+    let done = f
+        .core
+        .revoke_credential_lease(&f.registration, &f.token, "cls_lease1")
+        .await;
+    assert_eq!(
+        (done["ok"].clone(), done["upstream_revoked"].clone()),
+        (json!(true), json!(true))
+    );
+    assert!(done["revoked_at"].is_string());
+    assert_eq!(
+        f.calls()[0].1,
+        json!({"v": 1, "agent_id": AGENT, "agent_token": "at_worker"})
+    );
+    f.broker.answer(
+        409,
+        json!({"error": {"code": "revoked", "message": "Already revoked"}}),
+    );
+    let again = f
+        .core
+        .revoke_credential_lease(&f.registration, &f.token, "cls_lease1")
+        .await;
+    assert_eq!(
+        (again["ok"].clone(), again["already_revoked"].clone()),
+        (json!(true), json!(true))
+    );
+    f.broker.answer(
+        404,
+        json!({"error": {"code": "not_found", "message": "Not found"}}),
+    );
+    let gone = f
+        .core
+        .revoke_credential_lease(&f.registration, &f.token, "cls_other1")
+        .await;
+    assert_eq!(
+        (gone["ok"].clone(), gone["reason"].clone()),
+        (json!(false), json!("not_found"))
+    );
+    f.broker.answer(
+        200,
+        json!({"data": {"lease": {"lease_id": "cls_lease2", "revoked_at": iso_in(0)}}}),
+    );
+    let enveloped = f
+        .core
+        .revoke_credential_lease(&f.registration, &f.token, "cls_lease2")
+        .await;
+    assert_eq!(enveloped["ok"], true);
+}
+
+#[test]
+fn the_machine_is_read_from_the_address_as_the_broker_reads_it() {
+    assert_eq!(
+        address_machine("finn-mac-mini-256200386404040704"),
+        "finn-mac-mini"
+    );
+    assert_eq!(address_machine("Linuyc-Desktop"), "linuyc-desktop");
+    assert_eq!(address_machine("desk-agent_worker"), "desk-agent_worker");
+    assert_eq!(
+        address_machine("desk-12345"),
+        "desk-12345",
+        "too short for a snowflake"
+    );
+    assert_eq!(address_machine("256200386404040704"), "256200386404040704");
+}
+
+#[tokio::test]
+async fn an_approval_request_id_is_not_offered_as_redeemable() {
+    let f = fixture(true);
+    f.broker.answer(
+        202,
+        json!({"v": 1, "status": "approval_required", "approval_request_id": "apq_9Zx8Yw7Vu6",
+            "approve_url": "https://agentrelay.test/approvals/apq_9Zx8Yw7Vu6", "expires_at": iso_in(600)}),
+    );
+    let asked = f
+        .core
+        .lease_credential(&f.registration, &f.token, &request("gcp:prod:write"))
+        .await;
+    assert_eq!(asked["approval_request_id"], "apq_9Zx8Yw7Vu6");
+    assert_eq!(asked["approval_ref"], Value::Null);
+    // Nor while the owner has not decided yet.
+    f.broker.answer(
+        202,
+        json!({"v": 1, "status": "pending", "approval_request_id": "apq_9Zx8Yw7Vu6"}),
+    );
+    let waiting = f
+        .core
+        .lease_credential(&f.registration, &f.token, &request("gcp:prod:write"))
+        .await;
+    assert_eq!(waiting["status"], "pending");
+    assert_eq!(waiting["approval_request_id"], "apq_9Zx8Yw7Vu6");
+    assert_eq!(waiting["approval_ref"], Value::Null);
+    // An approval's own id stays redeemable.
+    f.broker.answer(
+        202,
+        json!({"v": 1, "status": "pending", "approval_request_id": "apv_7Q2abcdEF"}),
+    );
+    let pending = f
+        .core
+        .lease_credential(&f.registration, &f.token, &request("gcp:prod:write"))
+        .await;
+    assert_eq!(pending["approval_ref"], "apv_7Q2abcdEF");
+}
+
+#[tokio::test]
+async fn a_revoke_answer_that_confirms_nothing_is_not_success() {
+    let f = fixture(true);
+    for body in [Value::Null, json!({}), json!({"v": 1}), json!({"data": {}})] {
+        f.broker.answer(200, body.clone());
+        let answer = f
+            .core
+            .revoke_credential_lease(&f.registration, &f.token, "cls_lease1")
+            .await;
+        assert_eq!(
+            (answer["ok"].clone(), answer["reason"].clone()),
+            (json!(false), json!("invalid_broker_answer")),
+            "{body}"
+        );
+    }
+    f.broker
+        .answer(200, json!({"ok": false, "reason": "not_found"}));
+    let refused = f
+        .core
+        .revoke_credential_lease(&f.registration, &f.token, "cls_lease1")
+        .await;
+    assert_eq!(
+        (refused["ok"].clone(), refused["reason"].clone()),
+        (json!(false), json!("not_found"))
+    );
+    f.broker
+        .answer(200, json!({"ok": false, "code": "already_revoked"}));
+    let coded = f
+        .core
+        .revoke_credential_lease(&f.registration, &f.token, "cls_lease1")
+        .await;
+    assert_eq!(coded["reason"], "already_revoked");
+    f.broker
+        .answer(200, json!({"ok": true, "revoked_at": iso_in(0)}));
+    let confirmed = f
+        .core
+        .revoke_credential_lease(&f.registration, &f.token, "cls_lease1")
+        .await;
+    assert_eq!(confirmed["ok"], true);
+}
+
+#[tokio::test]
+async fn a_listed_lease_may_run_longer_than_this_node_asks() {
+    let f = fixture(true);
+    let mut long = issued("gcp:prod:readonly", 6 * 3600, true)["lease"].clone();
+    long["lease_id"] = json!("cls_longlease1");
+    f.broker.answer(200, json!({"data": {"leases": [long]}}));
+    let listed = f
+        .core
+        .list_credential_leases(&f.registration, &f.token)
+        .await;
+    assert_eq!(listed["broker"][0]["lease_id"], "cls_longlease1");
+}
+
+#[test]
+fn only_an_explicit_null_approval_makes_a_lease_refreshable() {
+    let target = gcp();
+    let mut answer = issued("gcp:prod:readonly", 900, true);
+    let lease = answer["lease"].as_object_mut().unwrap();
+    lease.remove("refreshable");
+    lease.remove("approval_id");
+    let Minted::Issued { lease, .. } = Minted::from_answer(201, &answer, &target, now()) else {
+        panic!("not issued");
+    };
+    assert!(!lease.refreshable, "no approval_id field proves nothing");
 }

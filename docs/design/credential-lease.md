@@ -35,12 +35,12 @@ eval "$(agent-relay-node auth lease --provider gcp --scope prod:readonly)"
    and exits 0. If it says `approval_required` or `pending`, standard output
    stays empty, the approval link and the retry command go to standard
    error, and the exit status is 3. Run the command again with
-   `--approval-ref <ref>` once the owner approves. For `denied` or
+   `--approval-ref <approval id>` once the owner approves. For `denied` or
    `unavailable` the CLI prints the reason code and exits 1.
 
 `--refresh` asks the core to keep a lease fresh while it runs. It works only
-for leases the broker marks `refreshable` (issued under a pre-approved rule,
-with no owner approval). A background sweep, every 15 seconds while any
+for leases issued without an owner approval (`approval_id: null`, under a
+pre-approved rule or grant), or that the broker marks `refreshable`. A background sweep, every 15 seconds while any
 lease is held, mints such a lease again near expiry and drops expired ones.
 
 `--list` shows what the session holds and what the broker lists, with no
@@ -86,10 +86,15 @@ revokes it at the broker.
   sandboxed session to lease a credential without a person allowing the
   command.
 
-## Wire contract v1 (shared with relay-control#676 and cloud#7285)
+## Wire contract v1
+
+The reference is Cloud's `packages/web/lib/credential-leases/contract.ts`
+(cloud#7286, for cloud#7285). relay-control#680 (for relay-control#676) is
+converging on it. Where Control still differs, the node reads both answer
+shapes (see "Differences still open" below).
 
 Base: `<site>/cloud/api/v1`, the same API base the node already uses for
-delegation redeem. Cloud and self-hosted Control serve the same paths.
+delegation redeem.
 
 ### Target grammar
 
@@ -98,77 +103,136 @@ delegation redeem. Cloud and self-hosted Control serve the same paths.
 `azure`, `posthog`; adding a provider is a contract change. A requested
 target never contains `*`. Rules and grants may use `*` for a whole segment.
 
-Constraints live on rules and on delegation approval actions, not in the
-target: `{"type":"machine","machine":"<node name>"}` and
-`{"type":"max_ttl","seconds":N}`. Requested TTLs are 60–43200 seconds, with a
-default of 900. The broker clamps the TTL to its rule's `max_ttl_seconds`.
+The machine and the lifetime are not part of the target. The broker binds
+both on its side: the machine is the one the caller's proven address is on,
+and the lifetime is the request's, recorded with any owner approval request
+and enforced when it is redeemed. TTLs are 60–3600 seconds (the v1 cap),
+default 900. The broker may clamp the TTL further to its rule's limit.
 
 ### Caller authentication
 
 Today the request carries `Authorization: Bearer <desktop sign-in session>`,
 plus `agent_id` and `agent_token` (the agent's Relaycast token) in the body.
 This is the same pattern delegation redeem uses. The node sends that body
-only through `CloudAccess::request_for_account`, so it fails if the sign-in
-changes mid-request. When workload access tokens (`relay_wat_*`,
-relay-control#443) land, that token becomes the bearer and
-`agent_id`/`agent_token` become optional. The node keeps this behind one
-seam (`credential_lease::Caller`).
+only through `CloudAccess::request_for_account`, pinned to one sign-in
+snapshot. When workload access tokens (`relay_wat_*`, relay-control#443)
+land, that token becomes the bearer and the broker refuses the body fields.
+The node keeps this behind one seam (`credential_lease::Caller`).
 
 ### Mint or redeem: `POST /workspaces/{ws}/credential-leases`
 
 ```json
 {
+  "v": 1,
   "agent_id": "…",
   "agent_token": "…",
-  "machine": "<node name>",
   "target": "gcp:prod:readonly",
   "ttl_seconds": 900,
+  "machine_id": "<node name>",
   "approval_ref": "apv_…"
 }
 ```
 
-`approval_ref` is sent only when redeeming after an owner approval. The
-broker redeems it server-side against the action
-`{class: "credential_lease", target, conditions: [machine, max_ttl]}`.
+The schema is strict: no other fields. `machine_id` is advisory; the broker
+uses the proven address host and refuses a mismatch (`wrong_machine`). The
+node derives it the same way from the session's own address: the host,
+lowercased, with a trailing `-<15–20 digits>` registration id dropped.
+`approval_ref` is sent only on the retry after an owner approval.
 
 Answers:
 
-```json
-{"ok": true, "status": "issued",
- "lease": {"lease_id": "cl_…", "target": "gcp:prod:readonly", "machine": "…",
-           "agent_id": "…", "issued_at": "<RFC 3339>", "expires_at": "<RFC 3339>",
-           "ttl_seconds": 900, "refreshable": true, "approval_id": null},
- "credential": {"kind": "env", "env": {"GOOGLE_OAUTH_ACCESS_TOKEN": "…"}}}
-{"ok": false, "status": "approval_required", "approval_ref": "apv_…",
- "approve_url": "https://…", "expires_at": "<RFC 3339>"}
-{"ok": false, "status": "pending", "approval_ref": "apv_…"}
-{"ok": false, "status": "denied", "reason": "no_matching_rule"}
-```
+- `201` issued. The credential appears only here, never in a list or log.
 
-Denial reason codes: `no_matching_rule`, `ttl_exceeds_max`,
-`machine_mismatch`, `approval_denied`, `approval_expired`,
-`approval_mismatch`, `provider_unavailable`, `unknown_provider`,
-`invalid_target`. HTTP 4xx/5xx with `{"code": …}` is used only for malformed
-requests, failed authentication (401) and outages (5xx).
+  ```json
+  {
+    "v": 1,
+    "status": "issued",
+    "lease": {
+      "lease_id": "cls_…",
+      "target": "gcp:prod:readonly",
+      "provider": "gcp",
+      "env": "prod",
+      "scope": "readonly",
+      "agent_id": "…",
+      "machine_id": "…",
+      "approval_id": null,
+      "issued_at": "…",
+      "expires_at": "…",
+      "revoked_at": null,
+      "state": "active"
+    },
+    "credential": {
+      "kind": "access_token",
+      "token": "…",
+      "expires_at": "…",
+      "env": { "CLOUDSDK_AUTH_ACCESS_TOKEN": "…" }
+    }
+  }
+  ```
 
-The node rejects an `issued` answer for a different target, one that has
-already expired, one that expires more than 12 hours out (plus one minute of
-skew), and one whose credential fails the variable rules above. An
-`approve_url` is passed on only if it parses as `https`, or as `http` whose
-host is loopback, with no user information in the URL.
+  The node uses only `credential.env`, whatever the `kind`. A lease with
+  `approval_id: null` was issued without an owner approval, so the node may
+  mint it again near expiry when the session asked for `--refresh`.
+
+- `202` `{"v": 1, "status": "approval_required", "approval_request_id": "apq_…", "approve_url": "https://…", "expires_at": "…"}`.
+  The CLI shows the link and exits 3. The socket answer carries
+  `approval_request_id`, plus `approval_ref` only when the broker returned
+  an approval's own id (`apv_…`). An `apq_…` request id is not presented as
+  redeemable: once the owner approves, retry with `--approval-ref` and the
+  approval's `apv_` id. Control also resolves `--approval-ref apq_…` itself.
+  A `pending` answer names its ids the same way.
+- `403` (or `400` for `invalid_target`) `{"v": 1, "status": "denied", "reason": …}`.
+  Reasons: `not_enabled`, `not_delegate`, `out_of_scope`, `wrong_machine`,
+  `ttl_exceeded`, `tier_o_required`, `no_approval`, `expired`, `revoked`,
+  `consumed`, `wrong_environment`, `invalid_target`, `not_pending`.
+- `501`/`502`/`429`/`503` `{"v": 1, "status": "unavailable", "reason": …, "approval_consumed"?: true}`.
+  Reasons: `provider_not_configured`, `provider_error`,
+  `too_many_requests`, `unavailable`. With `approval_consumed`, the
+  approval was spent before the provider failed, so a retry needs a new one.
+
+The node passes reason codes through as they are, only if they are plain
+codes. It rejects an `issued` answer for a different target, one that has
+already expired, one that expires more than an hour out (plus one minute of
+skew), and one whose `env` fails the variable rules above. An `approve_url`
+is passed on only if it parses as `https`, or as `http` whose host is
+loopback, with no user information in the URL.
 
 ### List: `POST /workspaces/{ws}/credential-leases/list`
 
-Body: the caller fields. Answer: `{"leases": [<lease object>, …]}`, metadata
-only. It is a POST so the agent token never appears in a URL.
+Body: `{"v": 1, "agent_id", "agent_token"}`. Answer: `{"v": 1, "leases": [<lease>, …]}`,
+metadata only. It is a POST because the node's broker seam carries the agent
+token only in a body, never in a URL or a header.
 
 ### Revoke: `POST /workspaces/{ws}/credential-leases/{lease_id}/revoke`
 
-Body: the caller fields. Answer: `{"ok": true, "revoked_at": "<RFC 3339>"}`,
-or `{"ok": false, "reason": "not_found" | "already_revoked"}`.
+Body: `{"v": 1, "agent_id", "agent_token"}`. Answer: `{"v": 1, "lease": {…}, "upstream_revoked": bool}`,
+`404 not_found`, or `409 revoked`. The node treats 409 as revoked.
+
+### Differences still open
+
+The node reads both shapes for these. The brokers are converging:
+
+|                         | Cloud (#7286)                        | Control (#680)                              |
+| ----------------------- | ------------------------------------ | ------------------------------------------- |
+| Mint path               | `…/credential-leases`                | `…/messaging/credential-leases`             |
+| Answer wrapper          | bare v1 body                         | `{"data": {…}}`                             |
+| Issued status           | 201                                  | 200                                         |
+| 202 request id field    | `approval_request_id`                | `request_id`                                |
+| `approval_ref` on retry | `apv_` only                          | `apq_` or `apv_`                            |
+| List                    | `GET` with `x-relay-agent-*` headers | `POST …/list`                               |
+| Revoke                  | `POST …/{lease_id}/revoke`           | `POST …/revoke` with `lease_id` in the body |
+| Retry key               | `request_key`                        | `idempotency_key`                           |
+| `v` field               | required                             | not yet                                     |
+| TTL cap                 | 3600 s                               | 12 h                                        |
+
+The node sends Cloud's request shape and paths. It reads either answer
+wrapper, either request id field, 200 or 201, and either refusal shape.
 
 ### Delegation
 
 The action class is `credential_lease`, and the target is the
 `provider:env:scope` string. It is not in `LEGACY_RULE_CLASSES`, so existing
-grants never inherit it.
+grants never inherit it. Cloud binds the machine and TTL by recording the
+lease request intent when it opens the owner approval, and fails closed at
+redeem. Control records them in `credential_lease_requests`. Neither uses
+delegation condition types for them.

@@ -6,7 +6,7 @@
 //! eval "$(agent-relay-node auth lease --provider gcp --scope prod:readonly)"
 //! agent-relay-node auth lease --provider gcp --scope prod:write --approval-ref apv_…
 //! agent-relay-node auth lease --list
-//! agent-relay-node auth lease --revoke cl_…
+//! agent-relay-node auth lease --revoke cls_…
 //! ```
 //!
 //! The credential goes to standard output only (shell `export` lines, or
@@ -14,8 +14,9 @@
 //! error. When the owner must approve first, the approval link goes to
 //! standard error and the exit status is 3. In the default `env` format
 //! nothing is printed to standard output then, so `eval "$(…)"` never runs
-//! anything else. With `--format json` the answer (with its approval_ref,
-//! and no credential) is printed for scripts to read.
+//! anything else. With `--format json` the answer (its
+//! approval_request_id, the redeemable approval_ref when the broker gave
+//! one, and no credential) is printed for scripts to read.
 
 use super::relay_commands::SessionSocket;
 use crate::relay::credential_lease::{is_plain_id, Target, MAX_TTL_SECS, MIN_TTL_SECS};
@@ -54,14 +55,16 @@ pub struct Lease {
     /// The whole target, provider:env:scope, instead of --provider and --scope.
     #[arg(long, conflicts_with_all = ["list", "revoke"])]
     target: Option<String>,
-    /// How long the lease lasts, in seconds (60–43200; 900 when omitted).
+    /// How long the lease lasts, in seconds (60–3600; 900 when omitted).
     /// The broker may shorten it to its rule's limit.
     #[arg(long, value_parser = clap::value_parser!(u64).range(MIN_TTL_SECS..=MAX_TTL_SECS))]
     ttl: Option<u64>,
     /// How the credential is printed.
     #[arg(long, value_enum, default_value_t = Format::Env)]
     format: Format,
-    /// The owner approval to redeem, as an earlier answer named it.
+    /// The owner approval to redeem: the approval id (`apv_…`), or the
+    /// approval request id (`apq_…`) an earlier answer named, where the broker
+    /// accepts it.
     #[arg(long, conflicts_with_all = ["list", "revoke"])]
     approval_ref: Option<String>,
     /// Keep the lease fresh while Agent Relay runs, when the workspace's
@@ -220,15 +223,27 @@ pub(super) fn print_lease(answer: &Value, format: Format) -> Result<Printed> {
             })
         }
         Some(status @ ("approval_required" | "pending")) => {
-            let approval = answer["approval_ref"].as_str().unwrap_or("?");
+            // A redeemable approval id (`apv_…`) when the broker gave one;
+            // else only the approval request's id (`apq_…`).
+            let redeemable = answer["approval_ref"].as_str();
+            let request = answer["approval_request_id"]
+                .as_str()
+                .or(redeemable)
+                .unwrap_or("?");
+            let retry = match redeemable {
+                Some(approval) => format!("run this again with --approval-ref {approval}"),
+                None => format!(
+                    "run this again with --approval-ref and the approval's own id (apv_…), which the owner's approval of request {request} names. A broker that resolves request ids also takes --approval-ref {request}"
+                ),
+            };
             let stderr = if status == "pending" {
-                format!("The owner has not decided approval {approval} yet. Run this again with --approval-ref {approval} once they have.")
+                format!("The owner has not decided approval request {request} yet. Once they approve it, {retry}.")
             } else {
                 let link = answer["approve_url"]
                     .as_str()
                     .map(|url| format!(" Approve it at {url}."))
                     .unwrap_or_default();
-                format!("This lease needs the owner's approval ({approval}).{link} Then run this again with --approval-ref {approval}.")
+                format!("This lease needs the owner's approval (request {request}).{link} Once approved, {retry}.")
             };
             Ok(Printed {
                 stdout: match format {
@@ -243,8 +258,10 @@ pub(super) fn print_lease(answer: &Value, format: Format) -> Result<Printed> {
             let reason = answer["reason"].as_str().unwrap_or("refused");
             Err(refuse(if status == "denied" {
                 format!("The credential broker refused this lease: {reason}.")
+            } else if answer["approval_consumed"] == true {
+                format!("The credential broker could not issue this lease ({reason}) after using the owner's approval. Ask again without --approval-ref for a new approval.")
             } else {
-                format!("The credential broker could not be asked: {reason}.")
+                format!("The credential broker could not issue this lease now: {reason}.")
             }))
         }
         _ => Err(refuse("Agent Relay answered with something unexpected.")),
@@ -433,7 +450,7 @@ mod tests {
                 .is_err()
         );
         assert!(lease(&["--target", "gcp:prod:readonly", "--ttl", "59"]).is_err());
-        assert!(lease(&["--target", "gcp:prod:readonly", "--ttl", "43201"]).is_err());
+        assert!(lease(&["--target", "gcp:prod:readonly", "--ttl", "3601"]).is_err());
     }
 
     #[test]
@@ -534,5 +551,44 @@ mod tests {
         assert!(print_management(&json!({"ok": true, "held": []}), false)
             .1
             .is_none());
+    }
+
+    #[test]
+    fn an_approval_request_id_is_never_printed_as_the_retry_ref() {
+        let answer = json!({"ok": false, "status": "approval_required",
+            "approval_request_id": "apq_9Zx8Yw7Vu6", "approval_ref": null,
+            "approve_url": "https://agentrelay.com/approvals/apq_9Zx8Yw7Vu6"});
+        let printed = print_lease(&answer, Format::Env).unwrap();
+        assert_eq!(printed.exit, APPROVAL_EXIT);
+        assert!(printed.stderr.contains("apv_"), "{}", printed.stderr);
+        assert!(
+            printed.stderr.contains("request apq_9Zx8Yw7Vu6"),
+            "{}",
+            printed.stderr
+        );
+        assert!(
+            !printed
+                .stderr
+                .contains("run this again with --approval-ref apq_"),
+            "{}",
+            printed.stderr
+        );
+        // Nor while the owner has not decided yet.
+        let pending = json!({"ok": false, "status": "pending",
+            "approval_request_id": "apq_9Zx8Yw7Vu6", "approval_ref": null});
+        let printed = print_lease(&pending, Format::Env).unwrap();
+        assert_eq!(printed.exit, APPROVAL_EXIT);
+        assert!(
+            printed.stderr.contains("request apq_9Zx8Yw7Vu6"),
+            "{}",
+            printed.stderr
+        );
+        assert!(
+            !printed
+                .stderr
+                .contains("run this again with --approval-ref apq_"),
+            "{}",
+            printed.stderr
+        );
     }
 }
