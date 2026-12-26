@@ -1,10 +1,10 @@
 use super::{
     eventually, eventually_for, json, session, signed_in, Arc, DeliveryTiming, Duration, Harness,
-    SessionKind, CODEX, PERSON,
+    SessionKind, ANTIGRAVITY, CLAUDE, CODEX, PERSON,
 };
 use agent_relay_node::relay::{
     local_methods::discovered_sessions, people::identity_hash, sdk_gaps, state::Verification,
-    workspace::Secret,
+    store::Target, workspace::Secret,
 };
 use serde_json::Value;
 use std::sync::atomic::Ordering;
@@ -18,6 +18,10 @@ async fn incumbent() -> Harness {
 
 /// Registers the Codex chat, then drops its owner from Relaycast.
 async fn ownerless(harness: Harness) -> Harness {
+    ownerless_registration(harness, "codex", CODEX, NAME).await
+}
+
+async fn ownerless_registration(harness: Harness, kind: &str, id: &str, name: &str) -> Harness {
     let cloud = harness.cloud.as_ref().unwrap();
     let workspace_id = cloud
         .account
@@ -35,11 +39,70 @@ async fn ownerless(harness: Harness) -> Harness {
         })
         .unwrap();
     let mut client = harness.client().await;
+    harness.register(&mut client, kind, id, Some(name)).await;
+    harness.fake.change_agent_metadata(name, drop_owner);
     harness
-        .register(&mut client, "codex", CODEX, Some(NAME))
-        .await;
+}
+
+#[tokio::test]
+async fn restores_a_historically_owned_antigravity_chat_without_claiming_an_unproven_one() {
+    const NAME: &str = "antigravity-incumbent";
+    const RECOVER: &str = "/v1/agents/antigravity-incumbent/desktop-owner-recovery";
+    let harness = Harness::signed_in().await;
+    harness.sessions.0.lock().unwrap().push(session(
+        SessionKind::Antigravity,
+        ANTIGRAVITY,
+        "/Users/me/Projects/Relay Desktop",
+    ));
+    let harness = ownerless_registration(harness, "antigravity", ANTIGRAVITY, NAME).await;
+    let original = harness.fake.agent(NAME).unwrap();
+    let (_, old_message_id) = harness.fake.send_dm(PERSON, NAME, "prior message");
+
+    let cloud = harness.cloud.as_ref().unwrap();
+    let account = cloud.account.lock().unwrap().take().unwrap();
+    harness.core.credit_agents().await;
+    assert!(harness.fake.calls("POST", RECOVER).is_empty());
+    *cloud.account.lock().unwrap() = Some(account);
+    harness.fake.change_agent_metadata(NAME, |metadata| {
+        metadata["session_kind"] = json!("codex");
+    });
+    harness.core.credit_agents().await;
+    assert!(harness.fake.calls("POST", RECOVER).is_empty());
+    harness.fake.change_agent_metadata(NAME, |metadata| {
+        metadata["session_kind"] = json!("antigravity");
+    });
+    harness.core.credit_agents().await;
+    let calls = harness.fake.calls("POST", RECOVER);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].body["expected_session_kind"], "antigravity");
+    let recovered = harness.fake.agent(NAME).unwrap();
+    assert_eq!(recovered.id, original.id);
+    assert_eq!(recovered.address, original.address);
+    assert_eq!(recovered.metadata["owner_hash"], identity_hash("user-1"));
+    assert_eq!(recovered.metadata["session_id"], ANTIGRAVITY);
+
+    let agent = sdk_gaps::http(&harness.fake.base_url, &Secret::new(original.token)).unwrap();
+    let conversations = sdk_gaps::dm_conversations(&agent).await.unwrap();
+    let conversation_id = conversations[0]["id"].as_str().unwrap();
+    let history = sdk_gaps::dm_messages(&agent, conversation_id, 10, None)
+        .await
+        .unwrap();
+    assert!(history
+        .iter()
+        .any(|message| message["id"] == old_message_id));
+    assert_eq!(harness.fake.calls("POST", "/v1/agents").len(), 1);
+
+    // Losing the independent owner record must never make a new claim.
     harness.fake.change_agent_metadata(NAME, drop_owner);
     harness
+        .core
+        .store
+        .update(|store| store.agent_owners.remove(&original.id))
+        .unwrap();
+    harness.core.credit_agents().await;
+    assert_eq!(harness.fake.calls("POST", RECOVER).len(), 1);
+    assert!(harness.fake.agent(NAME).unwrap().metadata["owner_hash"].is_null());
+    harness.stop().await;
 }
 
 fn drop_owner(metadata: &mut Value) {
@@ -47,6 +110,109 @@ fn drop_owner(metadata: &mut Value) {
     for field in ["owner_hash", "cloud_user_id", "cloud_workspace_id"] {
         metadata.remove(field);
     }
+}
+
+#[tokio::test]
+async fn a_cleared_claude_chat_requires_its_original_published_binding() {
+    const NAME: &str = "claude-cleared-incumbent";
+    const RECOVER: &str = "/v1/agents/claude-cleared-incumbent/desktop-owner-recovery";
+    const SUCCESSOR: &str = "2926d663-97e5-49f6-8fc3-7d3b7239b612";
+    let harness =
+        ownerless_registration(Harness::signed_in().await, "claude-terminal", CLAUDE, NAME).await;
+    let original = harness.fake.agent(NAME).unwrap();
+    let (_, old_message_id) = harness.fake.send_dm(PERSON, NAME, "prior message");
+    harness.sessions.0.lock().unwrap()[1].target =
+        Target::new(SessionKind::ClaudeTerminal, SUCCESSOR);
+    harness
+        .core
+        .store
+        .update(|store| {
+            let mut row = store.registration_named(NAME).unwrap().clone();
+            row.target = Target::new(SessionKind::ClaudeTerminal, SUCCESSOR);
+            row.cleared = Some(100);
+            // A legacy row already moved by /clear cannot prove its predecessor.
+            store.update(row);
+        })
+        .unwrap();
+    harness.core.credit_agents().await;
+    assert!(harness.fake.calls("POST", RECOVER).is_empty());
+
+    harness
+        .core
+        .store
+        .update(|store| {
+            let mut row = store.registration_named(NAME).unwrap().clone();
+            row.registered_target = Some(Target::new(SessionKind::ClaudeTerminal, CLAUDE));
+            store.update(row);
+        })
+        .unwrap();
+    harness.core.credit_agents().await;
+    eventually("cleared Claude owner recovered", || {
+        harness.fake.agent(NAME).unwrap().metadata["owner_hash"] == identity_hash("user-1")
+    })
+    .await;
+    let calls = harness.fake.calls("POST", RECOVER);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].body["expected_session_id"], CLAUDE);
+    assert_eq!(calls[0].body["expected_session_kind"], "claude-terminal");
+    let recovered = harness.fake.agent(NAME).unwrap();
+    assert_eq!(recovered.id, original.id);
+    assert_eq!(recovered.address, original.address);
+    assert_eq!(recovered.metadata["owner_hash"], identity_hash("user-1"));
+    let agent = sdk_gaps::http(&harness.fake.base_url, &Secret::new(original.token)).unwrap();
+    let conversations = sdk_gaps::dm_conversations(&agent).await.unwrap();
+    let conversation_id = conversations[0]["id"].as_str().unwrap();
+    let history = sdk_gaps::dm_messages(&agent, conversation_id, 10, None)
+        .await
+        .unwrap();
+    assert!(history
+        .iter()
+        .any(|message| message["id"] == old_message_id));
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn a_missing_claude_registration_recovers_after_following_clear() {
+    const NAME: &str = "claude-reopened-after-clear";
+    const RECOVER: &str = "/v1/agents/claude-reopened-after-clear/desktop-owner-recovery";
+    const SUCCESSOR: &str = "d756a00e-3806-4ce3-930b-fbf6e03e3661";
+    let harness =
+        ownerless_registration(Harness::signed_in().await, "claude-terminal", CLAUDE, NAME).await;
+    let original = harness.fake.agent(NAME).unwrap();
+    let old = Target::new(SessionKind::ClaudeTerminal, CLAUDE);
+    let new = Target::new(SessionKind::ClaudeTerminal, SUCCESSOR);
+    harness
+        .core
+        .store
+        .update(|store| {
+            let mut row = store.registration_named(NAME).unwrap().clone();
+            row.missing_since = Some("2026-01-01T00:00:00Z".into());
+            store.update(row);
+        })
+        .unwrap();
+    harness.sessions.0.lock().unwrap()[1].target = new.clone();
+    harness
+        .sessions
+        .18
+        .lock()
+        .unwrap()
+        .push((old.clone(), new.clone(), 100));
+
+    harness.core.poll_once().await;
+    eventually("moved Claude owner recovered", || {
+        harness.fake.agent(NAME).unwrap().metadata["owner_hash"] == identity_hash("user-1")
+    })
+    .await;
+    assert_eq!(harness.fake.agent(NAME).unwrap().id, original.id);
+    assert_eq!(harness.fake.calls("POST", RECOVER).len(), 1);
+    let row = harness
+        .core
+        .store
+        .read(|store| store.registration_named(NAME).unwrap().clone());
+    assert_eq!(row.target, new);
+    assert_eq!(row.registered_target, Some(old));
+    assert!(row.missing_since.is_none());
+    harness.stop().await;
 }
 
 #[tokio::test]
@@ -306,6 +472,45 @@ async fn what_changes_while_relaycast_is_asked_stops_the_recovery() {
         assert!(harness.fake.agent(NAME).unwrap().metadata["owner_hash"].is_null());
         harness.stop().await;
     }
+}
+
+/// A prefix-only change can make the saved address foreign while an older
+/// recovery is reading Relaycast. That attempt must neither write the old
+/// address nor leave an unprovable row queued for another try.
+#[tokio::test]
+async fn a_prefix_change_during_lookup_settles_a_foreign_row() {
+    let harness = incumbent().await;
+    let release = harness.fake.hold("GET /v1/agent");
+    let core = harness.core.clone();
+    let recovering = tokio::spawn(async move { core.credit_agents().await });
+    eventually("the agent being read", || {
+        harness.fake.held("GET /v1/agent") == 1
+    })
+    .await;
+
+    harness
+        .core
+        .store
+        .update(|store| {
+            let row = store.registration_named(NAME).unwrap().clone();
+            let mut foreign = row.clone();
+            foreign.machine_prefix = Some("foreign-desk".into());
+            assert_ne!(
+                row.direct_address(&harness.core.machine_prefix),
+                foreign.direct_address(&harness.core.machine_prefix)
+            );
+            store.update(foreign);
+        })
+        .unwrap();
+    release.send(true).unwrap();
+    recovering.await.unwrap();
+    assert!(harness.fake.calls("POST", RECOVER).is_empty());
+    assert!(harness.fake.agent(NAME).unwrap().metadata["owner_hash"].is_null());
+
+    let reads = harness.fake.calls("GET", "/v1/agent").len();
+    harness.core.credit_agents().await;
+    assert_eq!(harness.fake.calls("GET", "/v1/agent").len(), reads);
+    harness.stop().await;
 }
 
 /// A chat that ends while Relaycast is slow to answer its recovery still

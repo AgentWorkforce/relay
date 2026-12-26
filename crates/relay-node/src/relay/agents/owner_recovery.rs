@@ -1,4 +1,4 @@
-//! Restore an existing Codex registration's Relaycast owner from the owner
+//! Restore an existing Desktop registration's Relaycast owner from the owner
 //! captured when this Desktop registered the immutable agent ID.
 //!
 //! Only the registered agent is recovered. Desktop syncs that one to Cloud
@@ -10,10 +10,12 @@ use crate::relay::daemon::Core;
 use crate::relay::node_credential::rejects_credential;
 use crate::relay::sdk_gaps;
 use crate::relay::state::{Level, Verification};
-use crate::relay::store::{Registration, SessionKind, Store};
+use crate::relay::store::{Registration, Store, Target};
 use crate::relay::workspace::{Secret, Workspace};
 use relaycast::RelayError;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 
 /// How one attempt ended.
 enum Recovery {
@@ -27,35 +29,97 @@ enum Recovery {
     Pending,
 }
 
+/// A stale pass must leave the current, still recoverable row queued for a
+/// fresh attempt. A removed or unprovable row has no retry to preserve.
+#[derive(PartialEq, Eq)]
+enum Candidate {
+    Ready(AgentOwner, Secret, Target),
+    Changed,
+    Settled,
+}
+
+fn candidate_for(
+    store: &Store,
+    snapshot: &Registration,
+    account: &CloudAccount,
+    workspace: &Workspace,
+    machine_prefix: &str,
+) -> Candidate {
+    let Some(row) = store
+        .registrations
+        .iter()
+        .find(|row| row.agent_id == snapshot.agent_id)
+    else {
+        return Candidate::Settled;
+    };
+    let Some((owner, token)) = recoverable_owner(store, row, account, workspace, machine_prefix)
+    else {
+        return Candidate::Settled;
+    };
+    let Some(target) = published_target(row, row.registered_target.as_ref()) else {
+        return Candidate::Settled;
+    };
+    if row.name != snapshot.name
+        || row.target != snapshot.target
+        || row.machine_prefix != snapshot.machine_prefix
+        || row.cleared != snapshot.cleared
+        || row.registered_target != snapshot.registered_target
+    {
+        return Candidate::Changed;
+    }
+    Candidate::Ready(owner.clone(), token.clone(), target.clone())
+}
+
+/// A settled attempt may clear only retries that began no later than it did.
+/// Two discovery/registration paths can race to recover the same agent.
+fn finish_recovery_attempt(
+    pending: &mut BTreeMap<String, u64>,
+    agent_id: &str,
+    sequence: u64,
+    outcome: &Recovery,
+) {
+    if matches!(outcome, Recovery::Pending) {
+        pending
+            .entry(agent_id.to_owned())
+            .and_modify(|newest| *newest = (*newest).max(sequence))
+            .or_insert(sequence);
+    } else if pending
+        .get(agent_id)
+        .is_some_and(|newest| *newest <= sequence)
+    {
+        pending.remove(agent_id);
+    }
+}
+
 impl Core {
     /// Tells the account of each recovered owner as it comes back.
-    pub(super) async fn recover_codex_owners(&self) {
+    pub(super) async fn recover_desktop_owners(&self) {
         let registrations = self.store.read(|store| {
             store
                 .registrations
                 .iter()
-                .filter(|row| {
-                    row.target.kind == SessionKind::Codex
-                        && store.agent_owners.contains_key(&row.agent_id)
-                })
+                .filter(|row| store.agent_owners.contains_key(&row.agent_id))
                 .cloned()
                 .collect::<Vec<_>>()
         });
         for registration in registrations {
-            if self.recover_codex_owner(&registration).await {
+            if self.recover_desktop_owner(&registration).await {
                 self.agents_changed();
             }
         }
     }
 
-    pub(super) fn recover_codex_owner_soon(&self, registration: &Registration) {
-        if registration.target.kind != SessionKind::Codex {
+    pub(super) fn recover_desktop_owner_soon(&self, registration: &Registration) {
+        if !self
+            .store
+            .read(|store| store.agent_owners.contains_key(&registration.agent_id))
+        {
             return;
         }
         let Some(core) = self.arc() else { return };
         let registration = registration.clone();
         tokio::spawn(async move {
-            if core.recover_codex_owner(&registration).await {
+            if core.recover_desktop_owner(&registration).await {
                 core.agents_changed();
             }
         });
@@ -64,44 +128,44 @@ impl Core {
     /// Starts another attempt for every recovery an earlier one left
     /// undecided. Each leaves the list here and returns to it if it is
     /// undecided again, so a slow attempt is never started twice.
-    pub(super) fn retry_codex_owners(&self) {
+    pub(super) fn retry_desktop_owners(&self) {
         let pending = std::mem::take(
             &mut *self
-                .codex_recovery_pending
+                .desktop_recovery_pending
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for agent_id in pending {
+        for (agent_id, _) in pending {
             let registration = self.store.read(|store| {
                 let mut rows = store.registrations.iter();
                 rows.find(|row| row.agent_id == agent_id).cloned()
             });
             if let Some(registration) = registration {
-                self.recover_codex_owner_soon(&registration);
+                self.recover_desktop_owner_soon(&registration);
             }
         }
     }
 
     /// Whether the owner was recovered; an undecided attempt is kept for
-    /// [`Core::retry_codex_owners`].
-    async fn recover_codex_owner(&self, registration: &Registration) -> bool {
-        let outcome = self.try_recover_codex_owner(registration).await;
+    /// [`Core::retry_desktop_owners`].
+    async fn recover_desktop_owner(&self, registration: &Registration) -> bool {
+        let sequence = self
+            .desktop_recovery_sequence
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        let outcome = self.try_recover_desktop_owner(registration).await;
         let mut pending = self
-            .codex_recovery_pending
+            .desktop_recovery_pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(outcome, Recovery::Pending) {
-            pending.insert(registration.agent_id.clone());
-        } else {
-            pending.remove(&registration.agent_id);
-        }
+        finish_recovery_attempt(&mut pending, &registration.agent_id, sequence, &outcome);
         matches!(outcome, Recovery::Recovered)
     }
 
     /// The token proves the exact agent and its address. The historical
     /// owner, independent of the token, must match the current account.
     /// Relaycast checks the row and its owner again in the same update.
-    async fn try_recover_codex_owner(&self, registration: &Registration) -> Recovery {
+    async fn try_recover_desktop_owner(&self, registration: &Registration) -> Recovery {
         let Some(account) = self.plugins.cloud.account() else {
             return Recovery::Pending;
         };
@@ -123,17 +187,19 @@ impl Core {
         }
         let candidate = || {
             self.store.read(|store| {
-                let row = store.registration_named(&registration.name)?;
-                if row.agent_id != registration.agent_id || row.target != registration.target {
-                    return None;
-                }
-                let (owner, token) =
-                    recoverable_owner(store, row, &account, &workspace, &self.machine_prefix)?;
-                Some((owner.clone(), token.clone()))
+                candidate_for(
+                    store,
+                    registration,
+                    &account,
+                    &workspace,
+                    &self.machine_prefix,
+                )
             })
         };
-        let Some((owner, token)) = candidate() else {
-            return Recovery::Settled;
+        let (owner, token, published_target) = match candidate() {
+            Candidate::Ready(owner, token, target) => (owner, token, target),
+            Candidate::Changed => return Recovery::Pending,
+            Candidate::Settled => return Recovery::Settled,
         };
         let scope = self.relaycast_scope(&workspace.base_url, &workspace.key);
         if !self.relaycast_poll_allowed(&scope) {
@@ -153,7 +219,7 @@ impl Core {
             Err(error) => return after(&error),
         };
         let address = registration.direct_address(&self.machine_prefix);
-        if !owner_missing(&record, registration, &address, &owner) {
+        if !owner_missing(&record, registration, &published_target, &address, &owner) {
             return Recovery::Settled;
         }
         // Only the write excludes this agent's other roster updates: a slow
@@ -166,7 +232,8 @@ impl Core {
             || self.plugins.cloud.account().as_ref() != Some(&account)
             || self.plugins.cloud.identity_sync_generation() != generation
             || !self.plugins.cloud.may_sync_identities()
-            || candidate().as_ref() != Some(&(owner.clone(), token))
+            || candidate()
+                != Candidate::Ready(owner.clone(), token.clone(), published_target.clone())
         {
             // Changed while Relaycast was asked: the next pass starts over.
             return Recovery::Pending;
@@ -184,7 +251,8 @@ impl Core {
                 Some(json!({
                     "expected_agent_id": registration.agent_id,
                     "expected_address": address,
-                    "expected_session_id": registration.target.id,
+                    "expected_session_id": published_target.id,
+                    "expected_session_kind": published_target.kind.as_str(),
                     "expected_workspace_id": workspace_id,
                     "cloud_user_id": owner.user_id,
                     "cloud_workspace_id": account.workspace_id,
@@ -234,6 +302,7 @@ fn after(error: &RelayError) -> Recovery {
 fn owner_missing(
     record: &Value,
     registration: &Registration,
+    published_target: &crate::relay::store::Target,
     address: &str,
     owner: &AgentOwner,
 ) -> bool {
@@ -243,12 +312,22 @@ fn owner_missing(
         && record["name"].as_str() == Some(registration.name.as_str())
         && record["address"].as_str() == Some(address)
         && metadata["source"] == "relay-desktop"
-        && metadata["session_kind"] == "codex"
-        && metadata["session_id"].as_str() == Some(registration.target.id.as_str())
+        && metadata["session_kind"] == published_target.kind.as_str()
+        && metadata["session_id"].as_str() == Some(published_target.id.as_str())
         && unset("owner_hash")
         && (unset("cloud_user_id") || metadata["cloud_user_id"].as_str() == Some(&owner.user_id))
         && (unset("cloud_workspace_id")
             || metadata["cloud_workspace_id"].as_str() == owner.workspace_id.as_deref())
+}
+
+fn published_target<'a>(
+    registration: &'a Registration,
+    registered_target: Option<&'a crate::relay::store::Target>,
+) -> Option<&'a crate::relay::store::Target> {
+    match registration.cleared {
+        None => Some(&registration.target),
+        Some(_) => registered_target.filter(|original| original.kind == registration.target.kind),
+    }
 }
 
 fn recoverable_owner<'a>(
@@ -262,8 +341,7 @@ fn recoverable_owner<'a>(
     let owner = store.agent_owners.get(&registration.agent_id)?;
     let cloud_workspace = Some(account.workspace_id.as_str());
     let relay_workspace = workspace.workspace_id.as_deref();
-    if registration.target.kind != SessionKind::Codex
-        || registration.spawn.is_some()
+    if registration.spawn.is_some()
         || registration.gate.is_some()
         || registration.archived_at.is_some()
         || registration.missing_since.is_some()
@@ -287,4 +365,168 @@ fn recoverable_owner<'a>(
     }
     let token = store.tokens.get(&registration.name)?;
     (!token.expose().is_empty()).then_some((owner, token))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::relay::store::{CloudWorkspace, SessionKind};
+    use crate::relay::workspace::WorkspaceSource;
+
+    #[test]
+    fn an_older_settled_attempt_does_not_erase_a_newer_pending_retry() {
+        let mut pending = BTreeMap::new();
+        finish_recovery_attempt(&mut pending, "agent", 2, &Recovery::Pending);
+        finish_recovery_attempt(&mut pending, "agent", 1, &Recovery::Settled);
+        assert_eq!(pending.get("agent"), Some(&2));
+        finish_recovery_attempt(&mut pending, "agent", 3, &Recovery::Settled);
+        assert!(!pending.contains_key("agent"));
+    }
+
+    #[test]
+    fn a_later_stale_snapshot_keeps_the_current_rows_pending_retry() {
+        let original: Registration = serde_json::from_value(json!({
+            "name": "claude-chat",
+            "agentID": "agent",
+            "target": {"kind": "claude-terminal", "id": "original"},
+            "baseURL": "https://cast.test",
+            "registeredAt": "2026-12-26T00:00:00Z",
+            "workspaceKey": "rk_live_here",
+            "machinePrefix": "test-desk"
+        }))
+        .unwrap();
+        let mut current = original.clone();
+        current.target = Target::new(SessionKind::ClaudeTerminal, "successor");
+        current.registered_target = Some(original.target.clone());
+        current.cleared = Some(100);
+        let key = Secret::new("rk_live_here");
+        let workspace = Workspace {
+            key: key.clone(),
+            base_url: "https://cast.test".into(),
+            workspace_id: Some("rw_here".into()),
+            source: WorkspaceSource::Cloud,
+            control_url: None,
+            gate_url: None,
+        };
+        let account = CloudAccount {
+            site_url: "https://agentrelay.test".into(),
+            workspace_id: "cloud-here".into(),
+            user_id: Some("person".into()),
+        };
+        let owner = AgentOwner {
+            user_id: "person".into(),
+            workspace_id: Some(account.workspace_id.clone()),
+        };
+        let mut store = Store {
+            cloud: Some(CloudWorkspace {
+                key,
+                base_url: workspace.base_url.clone(),
+                workspace_id: workspace.workspace_id.clone(),
+                account_workspace_id: Some(account.workspace_id.clone()),
+                ..Default::default()
+            }),
+            registrations: vec![current.clone()],
+            ..Default::default()
+        };
+        store.agent_owners.insert("agent".into(), owner.clone());
+        store
+            .tokens
+            .insert(current.name.clone(), Secret::new("token"));
+
+        let mut pending = BTreeMap::new();
+        finish_recovery_attempt(&mut pending, "agent", 2, &Recovery::Pending);
+        assert!(matches!(
+            candidate_for(&store, &original, &account, &workspace, "test-desk"),
+            Candidate::Changed
+        ));
+        finish_recovery_attempt(&mut pending, "agent", 3, &Recovery::Pending);
+        assert_eq!(pending.get("agent"), Some(&3));
+        assert!(matches!(
+            candidate_for(&store, &current, &account, &workspace, "test-desk"),
+            Candidate::Ready(_, _, _)
+        ));
+
+        // A legacy moved row without proof of its original published binding
+        // has no recoverable retry, even when the old snapshot differs.
+        store.registrations[0].registered_target = None;
+        assert!(matches!(
+            candidate_for(&store, &original, &account, &workspace, "test-desk"),
+            Candidate::Settled
+        ));
+    }
+
+    #[test]
+    fn a_prefix_change_retries_only_while_the_current_row_is_recoverable() {
+        let snapshot: Registration = serde_json::from_value(json!({
+            "name": "antigravity-chat",
+            "agentID": "agent",
+            "target": {"kind": "antigravity", "id": "conversation"},
+            "baseURL": "https://cast.test",
+            "registeredAt": "2026-12-26T00:00:00Z",
+            "workspaceKey": "rk_live_here",
+            "machinePrefix": "old-desk"
+        }))
+        .unwrap();
+        let key = Secret::new("rk_live_here");
+        let workspace = Workspace {
+            key: key.clone(),
+            base_url: "https://cast.test".into(),
+            workspace_id: Some("rw_here".into()),
+            source: WorkspaceSource::Cloud,
+            control_url: None,
+            gate_url: None,
+        };
+        let account = CloudAccount {
+            site_url: "https://agentrelay.test".into(),
+            workspace_id: "cloud-here".into(),
+            user_id: Some("person".into()),
+        };
+        let mut store = Store {
+            cloud: Some(CloudWorkspace {
+                key,
+                base_url: workspace.base_url.clone(),
+                workspace_id: workspace.workspace_id.clone(),
+                account_workspace_id: Some(account.workspace_id.clone()),
+                ..Default::default()
+            }),
+            registrations: vec![snapshot.clone()],
+            ..Default::default()
+        };
+        store.agent_owners.insert(
+            "agent".into(),
+            AgentOwner {
+                user_id: "person".into(),
+                workspace_id: Some(account.workspace_id.clone()),
+            },
+        );
+        store
+            .tokens
+            .insert(snapshot.name.clone(), Secret::new("token"));
+
+        store.registrations[0].machine_prefix = Some("new-desk".into());
+        assert_ne!(
+            snapshot.direct_address("new-desk"),
+            store.registrations[0].direct_address("new-desk"),
+        );
+        assert!(matches!(
+            candidate_for(&store, &snapshot, &account, &workspace, "new-desk"),
+            Candidate::Changed
+        ));
+        assert!(matches!(
+            candidate_for(
+                &store,
+                &store.registrations[0],
+                &account,
+                &workspace,
+                "new-desk"
+            ),
+            Candidate::Ready(_, _, _)
+        ));
+
+        store.registrations[0].machine_prefix = Some("foreign-desk".into());
+        assert!(matches!(
+            candidate_for(&store, &snapshot, &account, &workspace, "new-desk"),
+            Candidate::Settled
+        ));
+    }
 }

@@ -386,7 +386,7 @@ impl Core {
     pub async fn credit_agents(&self) {
         // What waits on the account does not wait for Relaycast.
         self.agents_changed();
-        self.recover_codex_owners().await;
+        self.recover_desktop_owners().await;
     }
 
     /// A Desktop chat on a Cloud-linked workspace must be able to sync as its
@@ -592,7 +592,7 @@ impl Core {
             }
         } else if let Some(registration) = self.store.read(|s| s.registration_for(target).cloned())
         {
-            self.recover_codex_owner_soon(&registration);
+            self.recover_desktop_owner_soon(&registration);
             return Ok(already_registered(&registration, &self.machine_prefix));
         }
         let sessions = self.plugins.sessions.clone();
@@ -869,7 +869,7 @@ impl Core {
             if is_managed(target.kind) {
                 self.verify_managed_registration_authority(target).await?;
             }
-            self.recover_codex_owner_soon(&existing);
+            self.recover_desktop_owner_soon(&existing);
             return self.answer_registered(existing, raw_name, _changing).await;
         }
         // A session a spawn here has started is that spawn's agent: its own
@@ -1235,6 +1235,7 @@ impl Core {
             alias: None,
             retired_aliases: None,
             cleared: None,
+            registered_target: None,
             gate,
             control_url: workspace.control_url.clone(),
         };
@@ -2685,6 +2686,7 @@ mod tests {
             alias: None,
             retired_aliases: None,
             cleared: None,
+            registered_target: None,
             gate: None,
             control_url: None,
         }
