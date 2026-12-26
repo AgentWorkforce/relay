@@ -54,6 +54,32 @@ describe('loadLocalEnv', () => {
     });
   });
 
+  it('never loads Relay home or Cloud authentication overrides from a project .env', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-local-env-'));
+    folders.push(folder);
+    const protectedKeys = [
+      'HOME',
+      'USERPROFILE',
+      'AGENT_RELAY_HOME',
+      'agent_relay_home',
+      'AGENT_RELAY_DATA_DIR',
+      'AGENT_RELAY_INSTALL_DIR',
+      'CLOUD_API_URL',
+      'CLOUD_API_KEY',
+      'CLOUD_API_ACCESS_TOKEN',
+      'CLOUD_API_REFRESH_TOKEN',
+      'CLOUD_API_ACCESS_TOKEN_EXPIRES_AT',
+      'CLOUD_API_REFRESH_TOKEN_EXPIRES_AT',
+    ];
+    fs.writeFileSync(
+      path.join(folder, '.env'),
+      protectedKeys.map((key) => `${key}=./from-project`).join('\n')
+    );
+    const env: NodeJS.ProcessEnv = {};
+    loadLocalEnv(folder, env);
+    expect(env).toEqual({});
+  });
+
   it('keeps unpaired project credentials and the project selector out of child environments', () => {
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-local-env-'));
     folders.push(folder);
