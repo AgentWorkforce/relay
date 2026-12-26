@@ -1457,6 +1457,80 @@ async fn native_consumption_uncertain_handover_avoids_legacy_terminal_settlement
     }
 }
 
+// Recovery may finish an offer Codex has not taken yet only with the
+// authority a fresh hand-over would have now: an owner delegate line in the
+// recorded text needs its verdict still current. A restarted core holds no
+// verdict, so it only observes the offer, never advances it (#2552 review).
+#[tokio::test]
+async fn recovery_never_advances_an_untaken_offer_whose_owner_delegate_verdict_lapsed() {
+    let (home, server, core, native, registration, mut delivery, cloud) =
+        fixture_kind("codex").await;
+    server.set_native_settlement(true);
+    let (id, message) = server.send_dm("owner", "native", "pending pointer delivery");
+    delivery.id = id.clone();
+    delivery.message_id = message;
+    delivery.sender = None;
+    delivery.sender_id = None;
+    *native.allowed_peer.lock().unwrap() = Some(delivery.message_id.clone());
+    *native.peer_outcome.lock().unwrap() = Some(InjectOutcome::WaitingForTurn(
+        "original provider owns the handoff".into(),
+    ));
+    *native.input_store_snapshot.lock().unwrap() = Some(crate::relay::inject::InputStore::Codex {
+        home: home.path().join("original-worker"),
+        sqlite_home: home.path().join("original-sqlite"),
+    });
+    core.handle_native_fixture(&delivery, &registration).await;
+    let root = core.config.app_data_dir.join("native-input-recovery");
+    let path = std::fs::read_dir(root)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "json"))
+        .unwrap();
+    drop(core);
+    let restart = || {
+        Core::with_plugins(
+            config(home.path()),
+            Plugins {
+                cloud: cloud.clone(),
+                injector: native.clone(),
+                ..Plugins::default()
+            },
+        )
+        .0
+    };
+    // The plain text: the untaken offer may be finished.
+    let restarted = restart();
+    restarted
+        .handle_native_fixture(&delivery, &registration)
+        .await;
+    // (The periodic sweep, which has no delivery, only ever observes.)
+    assert!(native.handoff_resumes.lock().unwrap().contains(&true));
+    drop(restarted);
+    // The same record carrying an owner delegate line no verdict here backs.
+    let mut intent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let text = intent["binding"]["input_text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let framed = crate::relay::delivery::policy::with_owner_delegate_line(&text, "grok");
+    assert!(
+        crate::relay::delivery::policy::owner_delegate_framed(&framed),
+        "{framed}"
+    );
+    intent["binding"]["input_text"] = json!(framed);
+    intent["binding"]["text_sha256"] =
+        json!(crate::relay::native_consumption::text_digest(&framed));
+    std::fs::write(&path, serde_json::to_vec(&intent).unwrap()).unwrap();
+    native.handoff_resumes.lock().unwrap().clear();
+    let restarted = restart();
+    restarted
+        .handle_native_fixture(&delivery, &registration)
+        .await;
+    let resumes = native.handoff_resumes.lock().unwrap().clone();
+    assert!(!resumes.is_empty(), "the offer is still observed");
+    assert!(resumes.iter().all(|resume| !resume), "{resumes:?}");
+}
+
 #[tokio::test]
 async fn native_consumption_pending_handoff_can_confirm_delivery_without_read_after_restart() {
     let (home, server, core, native, registration, mut delivery, cloud) =

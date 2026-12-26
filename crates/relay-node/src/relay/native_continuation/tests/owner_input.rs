@@ -1804,6 +1804,7 @@ async fn owner_native_approval_is_attested_on_delivery_and_recheck() {
         kept_at_ms: 0,
         framing: None,
         seal: None,
+        owner_delegate: None,
     };
     let rechecked = core
         .recheck_kept_framing(&registration, &token, &kept)
