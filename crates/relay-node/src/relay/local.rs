@@ -4937,6 +4937,26 @@ mod tests {
     }
 
     #[test]
+    fn claude_cloud_delivery_uses_the_builds_remote_source() {
+        let mut world = world();
+        let remote = Arc::new(FakeRemote::new(&[]));
+        with_remote(&mut world, remote.clone());
+        let injector = LocalInjector::new(
+            world.sessions.config.clone(),
+            world.table.clone(),
+            CodexRouter::new(Arc::new(UnusedCodexRoutes)),
+            ServingPath::default(),
+        );
+        let target = Target::new(SessionKind::ClaudeCloud, "cse_01AbCdEfGhIjKlMn");
+        let outcome = injector.inject(&target, "chat-message-1", "test message");
+        assert!(matches!(outcome, InjectOutcome::Delivered), "{outcome:?}");
+        assert_eq!(
+            remote.sent.lock().unwrap().as_slice(),
+            [(target, "test message".into())]
+        );
+    }
+
+    #[test]
     fn valid_devin_cloud_ids_cannot_shadow_another_earlier_provider_kind() {
         // Devin Cloud records use 32hex or devin-32hex IDs. Every other
         // provider discovered before Devin requires a UUID or a distinct tag.

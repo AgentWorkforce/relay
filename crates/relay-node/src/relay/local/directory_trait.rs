@@ -265,10 +265,16 @@ impl SessionDirectory for LocalSessions {
     /// Combine live routes with internal evidence of loaded user chats.
     fn automatic_candidates(&self) -> Vec<crate::relay::sessions::AutomaticCandidate> {
         use crate::relay::sessions::AutomaticCandidate;
+        let admitted = self.admission_check();
         let mut found: HashMap<Target, AutomaticCandidate> = self
-            .auto_activation_sessions()
+            .fresh_sessions()
             .into_iter()
-            .filter_map(AutomaticCandidate::live)
+            .filter_map(|session| {
+                let source_admitted = admitted(&session)?;
+                let mut candidate = AutomaticCandidate::live(session)?;
+                candidate.source_admitted = source_admitted;
+                Some(candidate)
+            })
             .map(|c| (c.session.target.clone(), c))
             .collect();
         for (session, proof) in self.codex_runtime_sessions() {
@@ -281,6 +287,7 @@ impl SessionDirectory for LocalSessions {
                     .or_insert(AutomaticCandidate {
                         session,
                         runtime: Some(proof),
+                        source_admitted: false,
                     });
             }
         }
@@ -292,6 +299,10 @@ impl SessionDirectory for LocalSessions {
         &self,
         candidate: &crate::relay::sessions::AutomaticCandidate,
     ) -> bool {
+        let admission = self.config.sources.remote.admission(&candidate.session);
+        if admission == Some(false) || (candidate.source_admitted && admission != Some(true)) {
+            return false;
+        }
         let Some(proof) = candidate.runtime.as_ref() else {
             // A Codex row's home may have been turned off since it was
             // read: recheck its sharing before admitting it.
@@ -838,24 +849,35 @@ impl LocalSessions {
     /// `auto_activates`, so the SessionStart hook never promises a join
     /// activation would not make.
     fn activation_check(&self) -> impl Fn(&DiscoveredSession) -> bool + '_ {
+        let admitted = self.admission_check();
+        move |session| admitted(session).is_some()
+    }
+
+    /// An accepted row retains whether the source or local policy admitted it.
+    fn admission_check(&self) -> impl Fn(&DiscoveredSession) -> Option<bool> + '_ {
+        let local = self.local_activation_check();
+        move |session| {
+            if !session.live {
+                return None;
+            }
+            if let Some(admitted) = self.config.sources.remote.admission(session) {
+                return admitted.then_some(true);
+            }
+            local(session).then_some(false)
+        }
+    }
+
+    fn local_activation_check(&self) -> impl Fn(&DiscoveredSession) -> bool + '_ {
         let claude_registry = claude::registry(&self.config.claude, &*self.scans);
         let grok_reachable = move |session_id: &str| self.grok_open_reachable(session_id);
         move |session: &DiscoveredSession| {
             if !session.live {
                 return false;
             }
-            // A Devin Cloud row's `live` already proved this machine's
-            // sign-in can reach it — the caller proof a local lock
-            // proves for a local row — so it activates the same way,
-            // and a remote directory has nothing local to exclude, but
-            // only while its source says it may (one active recently): an
-            // untouched cloud session has nobody to talk to and would only
-            // heartbeat Relaycast. Leaving this set is what takes an
-            // automatic one off the relay after the grace period.
             if session.target.kind == SessionKind::Devin
                 && session.host.as_deref() == Some(crate::relay::devin_cloud::CLOUD_HOST)
             {
-                return self.config.sources.remote.may_join(session);
+                return false;
             }
             if let Some(admitted) = self.gateway_admits(session.target.kind) {
                 return admitted;
