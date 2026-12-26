@@ -77,6 +77,7 @@ impl LocalSessions {
                     .is_some()
                     || devin::is_devin_process(table, current)
                     || crate::relay::command_code::is_command_code_process(table, current)
+                    || crate::relay::deepseek::is_dsh_process(table, current)
                     || crate::relay::cursor_cli::is_cursor_process(table, current)
                     || crate::relay::cursor_cli::editor::is_editor_host(table, current)
                     || crate::relay::hook_agents::is_copilot_process(table, current)
@@ -96,7 +97,7 @@ impl LocalSessions {
     }
 
     /// Whether the nearest agent process of this user's above `pid` (itself
-    /// included) is Factory Droid, Devin, Command Code, Cursor CLI/editor, VS Code Copilot,
+    /// included) is Factory Droid, Devin, Command Code, DeepSeek Harness, Cursor CLI/editor, VS Code Copilot,
     /// or a Pi or Oh My Pi harness holding its extension registry, rather than a Claude Code session, a trusted Codex, a Grok
     /// leader, OpenCode or Muse. It is what stops an environment tag a nested
     /// Droid, Devin, Cursor, Copilot, Pi or Oh My Pi session inherited from an enclosing agent naming that
@@ -121,6 +122,7 @@ impl LocalSessions {
                 .is_some()
                     || devin::is_devin_process(table, current)
                     || crate::relay::command_code::is_command_code_process(table, current)
+                    || crate::relay::deepseek::is_dsh_process(table, current)
                     || crate::relay::cursor_cli::is_cursor_process(table, current)
                     || crate::relay::cursor_cli::editor::is_editor_host(table, current)
                     || crate::relay::hook_agents::is_copilot_process(table, current)

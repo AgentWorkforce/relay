@@ -479,7 +479,7 @@ fn checked(fields: Map<String, Value>) -> Result<Map<String, Value>, OutboundErr
 /// sessions. Every setting a change takes that is not the store's (store
 /// settings are written last and never put back) is listed here; a test
 /// fails for one that is not, and an unlisted one counts as widening.
-const PUT_BACK: [(&str, Widens); 24] = [
+const PUT_BACK: [(&str, Widens); 25] = [
     // Sharing and data leaving this computer.
     ("analytics_enabled", Widens::Yes),
     (crate::relay::claude_dirs::CLOUD_SETTING, Widens::Yes),
@@ -494,6 +494,7 @@ const PUT_BACK: [(&str, Widens); 24] = [
     ("cursor_direct_delivery", Widens::Yes),
     ("devin_direct_delivery", Widens::Yes),
     (crate::relay::command_code::SETTING, Widens::Yes),
+    (crate::relay::deepseek::SETTING, Widens::Yes),
     ("claude_session_hook", Widens::Yes),
     ("codex_stop_hook", Widens::Yes),
     ("hermes_agent", Widens::Yes),

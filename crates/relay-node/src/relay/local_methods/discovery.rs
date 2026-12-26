@@ -202,6 +202,7 @@ fn partition_order(partition: SessionPartition) -> u8 {
         SessionPartition::Copilot => 9,
         SessionPartition::Antigravity => 13,
         SessionPartition::CommandCode => 14,
+        SessionPartition::DeepSeek => 15,
     }
 }
 

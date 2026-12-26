@@ -4225,10 +4225,15 @@ public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Send
     /// or resumes one, and drain the session's inbox into the conversation
     /// at its next tool call or when its turn ends (`relay::command_code`).
     case commandCode
+    /// A DeepSeek Harness (`dsh`) session. Agent Relay's plugin, mounted
+    /// from `$DSH_HOME/cordis.patch.yml`, records which session the
+    /// harness's process holds when its agent is created, and steers the
+    /// session's inbox messages into it (`relay::deepseek`).
+    case deepseek
     /// A value this build does not know, as the core sent it.
     case unknown(String)
 
-    public static let allCases: [SessionKind] = [.droid, .pi, .omp, .codex, .claudeTerminal, .claudeCloud, .grok, .grokOpen, .opencode, .museOpen, .opencodeOpen, .devin, .cursorCli, .copilot, .openclaw, .hermes, .antigravity, .commandCode]
+    public static let allCases: [SessionKind] = [.droid, .pi, .omp, .codex, .claudeTerminal, .claudeCloud, .grok, .grokOpen, .opencode, .museOpen, .opencodeOpen, .devin, .cursorCli, .copilot, .openclaw, .hermes, .antigravity, .commandCode, .deepseek]
 
     public init(rawValue: String) {
         switch rawValue {
@@ -4250,6 +4255,7 @@ public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Send
         case "hermes": self = .hermes
         case "antigravity": self = .antigravity
         case "command-code": self = .commandCode
+        case "deepseek": self = .deepseek
         default: self = .unknown(rawValue)
         }
     }
@@ -4274,6 +4280,7 @@ public enum SessionKind: RawRepresentable, Codable, CaseIterable, Hashable, Send
         case .hermes: return "hermes"
         case .antigravity: return "antigravity"
         case .commandCode: return "command-code"
+        case .deepseek: return "deepseek"
         case .unknown(let value): return value
         }
     }
@@ -4540,6 +4547,10 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
     /// Adds or removes Agent Relay's hooks in Cursor CLI's
     /// `~/.cursor/hooks.json`.
     public let cursorDirectDelivery: Bool?
+    /// Installs or removes Agent Relay's plugin in DeepSeek Harness: the
+    /// plugin file in `$DSH_HOME/relay` and its entry in
+    /// `$DSH_HOME/cordis.patch.yml`.
+    public let deepseekDirectDelivery: Bool?
     /// Whose delegates' approvals this computer's sessions accept: `off`,
     /// `own_owner` (delegates of the person who owns this computer or the
     /// spawn) or `code_owners` (also delegates of any code owner of each
@@ -4629,7 +4640,7 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
     /// Replaces the relay senders trusted like the person.
     public let trustedRelaySenders: [String]?
 
-    public init(acceptSpawns: Bool? = nil, allowSelfRegistration: Bool? = nil, analyticsEnabled: Bool? = nil, antigravityDirectDelivery: Bool? = nil, autoActivate: Bool? = nil, autoJoinGeneral: Bool? = nil, autoJoinRepositories: [String]? = nil, claudeCloudSessions: Bool? = nil, claudeConfigDir: ClaudeConfigDirChange? = nil, claudeConfigDirs: [String]? = nil, claudeSessionHook: Bool? = nil, codexHome: CodexHomeChange? = nil, codexHomes: [String]? = nil, codexStopHook: Bool? = nil, commandCodeDirectDelivery: Bool? = nil, connectDetectedTools: Bool? = nil, contractorAccess: Bool? = nil, cursorDirectDelivery: Bool? = nil, delegatedApprovalsFrom: String? = nil, devinDirectDelivery: Bool? = nil, directDelivery: Bool? = nil, directDeliveryDefault: Bool? = nil, grokLeader: Bool? = nil, hermesAgent: Bool? = nil, historyRetentionDays: Int? = nil, mobileClaudeHandoff: Bool? = nil, mobileNativeContinuation: Bool? = nil, openclawGateway: Bool? = nil, opencodeAutoActivate: Bool? = nil, opencodePlugin: Bool? = nil, piAutoActivate: Bool? = nil, piExtension: Bool? = nil, questionEscalation: String? = nil, questionEscalationInbox: String? = nil, sessionSendTokens: Bool? = nil, showRelayMessages: Bool? = nil, spawnAllowTeammates: Bool? = nil, spawnBillingClaude: String? = nil, spawnBillingCodex: String? = nil, spawnDelegateApprovals: Bool? = nil, spawnFullAccessClaude: Bool? = nil, spawnFullAccessCodex: Bool? = nil, spawnHarnesses: [String: SpawnHarnessSettings]? = nil, spawnLeaderApprovals: Bool? = nil, spawnMaxAgents: Int? = nil, spawnNativeInput: Bool? = nil, spawnNodeName: String? = nil, spawnRepositories: [String]? = nil, spawnRequesterApprovals: Bool? = nil, spawnShareUsage: Bool? = nil, teammateNativeInput: Bool? = nil, trustWorkspaceMembers: Bool? = nil, trustedRelaySenders: [String]? = nil) {
+    public init(acceptSpawns: Bool? = nil, allowSelfRegistration: Bool? = nil, analyticsEnabled: Bool? = nil, antigravityDirectDelivery: Bool? = nil, autoActivate: Bool? = nil, autoJoinGeneral: Bool? = nil, autoJoinRepositories: [String]? = nil, claudeCloudSessions: Bool? = nil, claudeConfigDir: ClaudeConfigDirChange? = nil, claudeConfigDirs: [String]? = nil, claudeSessionHook: Bool? = nil, codexHome: CodexHomeChange? = nil, codexHomes: [String]? = nil, codexStopHook: Bool? = nil, commandCodeDirectDelivery: Bool? = nil, connectDetectedTools: Bool? = nil, contractorAccess: Bool? = nil, cursorDirectDelivery: Bool? = nil, deepseekDirectDelivery: Bool? = nil, delegatedApprovalsFrom: String? = nil, devinDirectDelivery: Bool? = nil, directDelivery: Bool? = nil, directDeliveryDefault: Bool? = nil, grokLeader: Bool? = nil, hermesAgent: Bool? = nil, historyRetentionDays: Int? = nil, mobileClaudeHandoff: Bool? = nil, mobileNativeContinuation: Bool? = nil, openclawGateway: Bool? = nil, opencodeAutoActivate: Bool? = nil, opencodePlugin: Bool? = nil, piAutoActivate: Bool? = nil, piExtension: Bool? = nil, questionEscalation: String? = nil, questionEscalationInbox: String? = nil, sessionSendTokens: Bool? = nil, showRelayMessages: Bool? = nil, spawnAllowTeammates: Bool? = nil, spawnBillingClaude: String? = nil, spawnBillingCodex: String? = nil, spawnDelegateApprovals: Bool? = nil, spawnFullAccessClaude: Bool? = nil, spawnFullAccessCodex: Bool? = nil, spawnHarnesses: [String: SpawnHarnessSettings]? = nil, spawnLeaderApprovals: Bool? = nil, spawnMaxAgents: Int? = nil, spawnNativeInput: Bool? = nil, spawnNodeName: String? = nil, spawnRepositories: [String]? = nil, spawnRequesterApprovals: Bool? = nil, spawnShareUsage: Bool? = nil, teammateNativeInput: Bool? = nil, trustWorkspaceMembers: Bool? = nil, trustedRelaySenders: [String]? = nil) {
         self.acceptSpawns = acceptSpawns
         self.allowSelfRegistration = allowSelfRegistration
         self.analyticsEnabled = analyticsEnabled
@@ -4648,6 +4659,7 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         self.connectDetectedTools = connectDetectedTools
         self.contractorAccess = contractorAccess
         self.cursorDirectDelivery = cursorDirectDelivery
+        self.deepseekDirectDelivery = deepseekDirectDelivery
         self.delegatedApprovalsFrom = delegatedApprovalsFrom
         self.devinDirectDelivery = devinDirectDelivery
         self.directDelivery = directDelivery
@@ -4704,6 +4716,7 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         case connectDetectedTools = "connect_detected_tools"
         case contractorAccess = "contractor_access"
         case cursorDirectDelivery = "cursor_direct_delivery"
+        case deepseekDirectDelivery = "deepseek_direct_delivery"
         case delegatedApprovalsFrom = "delegated_approvals_from"
         case devinDirectDelivery = "devin_direct_delivery"
         case directDelivery = "direct_delivery"
@@ -4761,6 +4774,7 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         self.connectDetectedTools = try c.decodeIfPresent(Bool.self, forKey: .connectDetectedTools)
         self.contractorAccess = try c.decodeIfPresent(Bool.self, forKey: .contractorAccess)
         self.cursorDirectDelivery = try c.decodeIfPresent(Bool.self, forKey: .cursorDirectDelivery)
+        self.deepseekDirectDelivery = try c.decodeIfPresent(Bool.self, forKey: .deepseekDirectDelivery)
         self.delegatedApprovalsFrom = try c.decodeIfPresent(String.self, forKey: .delegatedApprovalsFrom)
         self.devinDirectDelivery = try c.decodeIfPresent(Bool.self, forKey: .devinDirectDelivery)
         self.directDelivery = try c.decodeIfPresent(Bool.self, forKey: .directDelivery)
@@ -4818,6 +4832,7 @@ public struct SettingsChange: Codable, Equatable, Hashable, Sendable {
         try c.encodeIfPresent(self.connectDetectedTools, forKey: .connectDetectedTools)
         try c.encodeIfPresent(self.contractorAccess, forKey: .contractorAccess)
         try c.encodeIfPresent(self.cursorDirectDelivery, forKey: .cursorDirectDelivery)
+        try c.encodeIfPresent(self.deepseekDirectDelivery, forKey: .deepseekDirectDelivery)
         try c.encodeIfPresent(self.delegatedApprovalsFrom, forKey: .delegatedApprovalsFrom)
         try c.encodeIfPresent(self.devinDirectDelivery, forKey: .devinDirectDelivery)
         try c.encodeIfPresent(self.directDelivery, forKey: .directDelivery)
@@ -4927,6 +4942,12 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
     /// when its turn ends. Off unless turned on. Absent where Cursor CLI has
     /// never run.
     public let cursorDirectDelivery: Bool?
+    /// Whether Agent Relay's plugin is mounted from DeepSeek Harness's
+    /// `cordis.patch.yml`, so a DeepSeek Harness session gets its messages
+    /// as they arrive: an idle session starts a turn with one, a working one
+    /// reads it at its next step. Off unless turned on. Absent where
+    /// DeepSeek Harness has never run.
+    public let deepseekDirectDelivery: Bool?
     /// Whose delegates' approvals this computer's sessions accept: `off`,
     /// `own_owner` (delegates of the person who owns this computer or the
     /// spawn) or `code_owners` (also delegates of any code owner of each
@@ -5142,7 +5163,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
     /// off, signed out, or Cloud's list has not been read lately.
     public let workspaceMembers: [TrustedWorkspaceMember]?
 
-    public init(acceptSpawns: Bool? = nil, agentChanges: [AgentSettingsChange]? = nil, allowSelfRegistration: Bool, analyticsEnabled: Bool? = nil, antigravityDirectDelivery: Bool? = nil, autoActivate: Bool, autoJoinGeneral: Bool? = nil, autoJoinRepositories: [String]? = nil, claudeCloudSessions: Bool? = nil, claudeConfigDirs: [ClaudeConfigDir]? = nil, claudeSessionHook: Bool? = nil, codexHomes: [CodexHome]? = nil, codexStopHook: Bool? = nil, commandCodeDirectDelivery: Bool? = nil, connectDetectedTools: Bool? = nil, contractorAccess: Bool? = nil, cursorDirectDelivery: Bool? = nil, delegatedApprovalsFrom: String? = nil, detectedTools: [String]? = nil, devinDirectDelivery: Bool? = nil, directDelivery: Bool? = nil, directDeliveryManaged: String? = nil, grokLeader: Bool? = nil, hermesAgent: Bool? = nil, historyRetentionDays: Int? = nil, mobileClaudeHandoff: Bool? = nil, mobileClaudeHandoffSupported: Bool? = nil, mobileNativeContinuation: Bool? = nil, mobileNativeContinuationSupported: Bool? = nil, openclawGateway: Bool? = nil, openclawUnlimitedVersion: String? = nil, opencodeAutoActivate: Bool? = nil, opencodePlugin: Bool? = nil, organizationPolicy: OrganizationPolicyState? = nil, piAutoActivate: Bool? = nil, piExtension: Bool? = nil, questionEscalation: String? = nil, questionEscalationCoverage: [String: QuestionCoverage]? = nil, questionEscalationInbox: String? = nil, questionEscalationStatus: String? = nil, sessionSendTokens: Bool? = nil, showRelayMessages: Bool? = nil, spawnAllowTeammates: Bool? = nil, spawnBillingClaude: String? = nil, spawnBillingCodex: String? = nil, spawnDelegateApprovals: Bool? = nil, spawnFullAccessClaude: Bool? = nil, spawnFullAccessCodex: Bool? = nil, spawnHarnesses: [String: SpawnHarnessSettings]? = nil, spawnLeaderApprovals: Bool? = nil, spawnMaxAgents: Int? = nil, spawnNativeInput: Bool? = nil, spawnNodeName: String? = nil, spawnRepositories: [String]? = nil, spawnRequesterApprovals: Bool? = nil, spawnShareUsage: Bool? = nil, teammateNativeInput: Bool? = nil, trustWorkspaceMembers: Bool? = nil, trustedRelaySenders: [String]? = nil, workspaceLeaders: WorkspaceLeaders? = nil, workspaceMembers: [TrustedWorkspaceMember]? = nil) {
+    public init(acceptSpawns: Bool? = nil, agentChanges: [AgentSettingsChange]? = nil, allowSelfRegistration: Bool, analyticsEnabled: Bool? = nil, antigravityDirectDelivery: Bool? = nil, autoActivate: Bool, autoJoinGeneral: Bool? = nil, autoJoinRepositories: [String]? = nil, claudeCloudSessions: Bool? = nil, claudeConfigDirs: [ClaudeConfigDir]? = nil, claudeSessionHook: Bool? = nil, codexHomes: [CodexHome]? = nil, codexStopHook: Bool? = nil, commandCodeDirectDelivery: Bool? = nil, connectDetectedTools: Bool? = nil, contractorAccess: Bool? = nil, cursorDirectDelivery: Bool? = nil, deepseekDirectDelivery: Bool? = nil, delegatedApprovalsFrom: String? = nil, detectedTools: [String]? = nil, devinDirectDelivery: Bool? = nil, directDelivery: Bool? = nil, directDeliveryManaged: String? = nil, grokLeader: Bool? = nil, hermesAgent: Bool? = nil, historyRetentionDays: Int? = nil, mobileClaudeHandoff: Bool? = nil, mobileClaudeHandoffSupported: Bool? = nil, mobileNativeContinuation: Bool? = nil, mobileNativeContinuationSupported: Bool? = nil, openclawGateway: Bool? = nil, openclawUnlimitedVersion: String? = nil, opencodeAutoActivate: Bool? = nil, opencodePlugin: Bool? = nil, organizationPolicy: OrganizationPolicyState? = nil, piAutoActivate: Bool? = nil, piExtension: Bool? = nil, questionEscalation: String? = nil, questionEscalationCoverage: [String: QuestionCoverage]? = nil, questionEscalationInbox: String? = nil, questionEscalationStatus: String? = nil, sessionSendTokens: Bool? = nil, showRelayMessages: Bool? = nil, spawnAllowTeammates: Bool? = nil, spawnBillingClaude: String? = nil, spawnBillingCodex: String? = nil, spawnDelegateApprovals: Bool? = nil, spawnFullAccessClaude: Bool? = nil, spawnFullAccessCodex: Bool? = nil, spawnHarnesses: [String: SpawnHarnessSettings]? = nil, spawnLeaderApprovals: Bool? = nil, spawnMaxAgents: Int? = nil, spawnNativeInput: Bool? = nil, spawnNodeName: String? = nil, spawnRepositories: [String]? = nil, spawnRequesterApprovals: Bool? = nil, spawnShareUsage: Bool? = nil, teammateNativeInput: Bool? = nil, trustWorkspaceMembers: Bool? = nil, trustedRelaySenders: [String]? = nil, workspaceLeaders: WorkspaceLeaders? = nil, workspaceMembers: [TrustedWorkspaceMember]? = nil) {
         self.acceptSpawns = acceptSpawns
         self.agentChanges = agentChanges
         self.allowSelfRegistration = allowSelfRegistration
@@ -5160,6 +5181,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         self.connectDetectedTools = connectDetectedTools
         self.contractorAccess = contractorAccess
         self.cursorDirectDelivery = cursorDirectDelivery
+        self.deepseekDirectDelivery = deepseekDirectDelivery
         self.delegatedApprovalsFrom = delegatedApprovalsFrom
         self.detectedTools = detectedTools
         self.devinDirectDelivery = devinDirectDelivery
@@ -5224,6 +5246,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         case connectDetectedTools = "connect_detected_tools"
         case contractorAccess = "contractor_access"
         case cursorDirectDelivery = "cursor_direct_delivery"
+        case deepseekDirectDelivery = "deepseek_direct_delivery"
         case delegatedApprovalsFrom = "delegated_approvals_from"
         case detectedTools = "detected_tools"
         case devinDirectDelivery = "devin_direct_delivery"
@@ -5289,6 +5312,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         self.connectDetectedTools = try c.decodeIfPresent(Bool.self, forKey: .connectDetectedTools)
         self.contractorAccess = try c.decodeIfPresent(Bool.self, forKey: .contractorAccess)
         self.cursorDirectDelivery = try c.decodeIfPresent(Bool.self, forKey: .cursorDirectDelivery)
+        self.deepseekDirectDelivery = try c.decodeIfPresent(Bool.self, forKey: .deepseekDirectDelivery)
         self.delegatedApprovalsFrom = try c.decodeIfPresent(String.self, forKey: .delegatedApprovalsFrom)
         self.detectedTools = try c.decodeIfPresent([String].self, forKey: .detectedTools)
         self.devinDirectDelivery = try c.decodeIfPresent(Bool.self, forKey: .devinDirectDelivery)
@@ -5354,6 +5378,7 @@ public struct SettingsValues: Codable, Equatable, Hashable, Sendable {
         try c.encodeIfPresent(self.connectDetectedTools, forKey: .connectDetectedTools)
         try c.encodeIfPresent(self.contractorAccess, forKey: .contractorAccess)
         try c.encodeIfPresent(self.cursorDirectDelivery, forKey: .cursorDirectDelivery)
+        try c.encodeIfPresent(self.deepseekDirectDelivery, forKey: .deepseekDirectDelivery)
         try c.encodeIfPresent(self.delegatedApprovalsFrom, forKey: .delegatedApprovalsFrom)
         try c.encodeIfPresent(self.detectedTools, forKey: .detectedTools)
         try c.encodeIfPresent(self.devinDirectDelivery, forKey: .devinDirectDelivery)

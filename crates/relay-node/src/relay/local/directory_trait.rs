@@ -223,6 +223,7 @@ impl SessionDirectory for LocalSessions {
             SessionPartition::Devin,
             SessionPartition::Droid,
             SessionPartition::CommandCode,
+            SessionPartition::DeepSeek,
             SessionPartition::CursorCli,
             SessionPartition::Copilot,
             SessionPartition::Antigravity,
@@ -579,6 +580,7 @@ fn fallback_title(kind: SessionKind) -> &'static str {
         SessionKind::MuseOpen => "Muse session",
         SessionKind::Devin => "Devin session",
         SessionKind::CommandCode => "Command Code session",
+        SessionKind::DeepSeek => "DeepSeek Harness session",
         SessionKind::CursorCli => "Cursor CLI session",
         SessionKind::Copilot => "Copilot chat",
         SessionKind::Antigravity => "Antigravity session",
@@ -660,6 +662,13 @@ impl LocalSessions {
             ),
             SessionKind::CommandCode => crate::relay::command_code::discover(
                 &crate::relay::command_code::CommandCodeConfig::from_local(&self.config),
+                &*self.table,
+                self.config.uid,
+            )
+            .into_iter()
+            .find(|row| row.target == target),
+            SessionKind::DeepSeek => crate::relay::deepseek::discover(
+                &crate::relay::deepseek::DeepSeekConfig::from_local(&self.config),
                 &*self.table,
                 self.config.uid,
             )
@@ -861,6 +870,9 @@ impl LocalSessions {
                 // its caller proof; like Cursor CLI, it joins only with the
                 // opt-in.
                 SessionKind::CommandCode => true,
+                // Likewise a DeepSeek Harness row: its plugin's record of a
+                // still-running process.
+                SessionKind::DeepSeek => true,
                 SessionKind::OpenClaw | SessionKind::Hermes => false,
             }
         }

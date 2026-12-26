@@ -330,6 +330,16 @@ pub enum RelayCommands {
         #[arg(long)]
         dev: bool,
     },
+    /// Agent Relay's DeepSeek Harness hook, which the plugin the core
+    /// installs runs as its child: records which session the harness's
+    /// process holds (`SessionStart`, `SessionEnd`), and claims the session's
+    /// waiting relay messages for the plugin to steer in (`Deliver`).
+    DeepseekHook {
+        /// DeepSeek Harness's folder (`$DSH_HOME`) the plugin was installed
+        /// into; `~/.dsh`, or `DSH_HOME`, when not given.
+        #[arg(long)]
+        home: Option<std::path::PathBuf>,
+    },
     /// Copilot's native lifecycle hook, installed by Agent Relay setup.
     CopilotHook {
         #[arg(long)]
@@ -775,6 +785,7 @@ pub fn run(command: RelayCommands) -> Result<()> {
         } => relay::cli::codex_stop_hook(socket.as_deref(), &build(dev, profile)?),
         RelayCommands::DevinHook { dev } => relay::cli::devin_hook(dev),
         RelayCommands::CommandCodeHook { dev } => relay::cli::command_code_hook(dev),
+        RelayCommands::DeepseekHook { home } => relay::cli::deepseek_hook(home.as_deref()),
         RelayCommands::CopilotHook { dev, event } => relay::cli::copilot_hook(dev, &event),
         RelayCommands::AntigravityHook {
             dev,

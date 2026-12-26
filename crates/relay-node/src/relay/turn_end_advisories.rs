@@ -125,6 +125,9 @@ pub fn reach(kind: SessionKind) -> Reach {
         SessionKind::Antigravity => Available("antigravity lifecycle hooks (Stop, NO_TOOL_CALL)"),
         SessionKind::Devin => Available("devin_direct_delivery (Stop)"),
         SessionKind::CommandCode => Available("command_code_direct_delivery (Stop)"),
+        SessionKind::DeepSeek => {
+            Unavailable("the DeepSeek Harness plugin delivers only by steering a new message")
+        }
         SessionKind::CursorCli => Available("cursor_cli hooks (stop, completed)"),
         SessionKind::ClaudeTerminal => Available("claude_session_hook (Stop)"),
         SessionKind::ClaudeCloud => {
@@ -153,7 +156,7 @@ pub fn reach(kind: SessionKind) -> Reach {
 
 /// Every session kind, for [`reach_report`]. [`reach`] matches each one by
 /// name, so a new kind cannot be added without deciding its reach.
-pub const KINDS: [SessionKind; 18] = [
+pub const KINDS: [SessionKind; 19] = [
     SessionKind::ClaudeTerminal,
     SessionKind::ClaudeCloud,
     SessionKind::Codex,
@@ -172,6 +175,7 @@ pub const KINDS: [SessionKind; 18] = [
     SessionKind::Droid,
     SessionKind::Antigravity,
     SessionKind::CommandCode,
+    SessionKind::DeepSeek,
 ];
 
 /// [`reach`] for every kind, as `status.get`-style JSON: `{kind:

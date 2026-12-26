@@ -100,6 +100,12 @@ pub enum SessionKind {
     /// at its next tool call or when its turn ends (`relay::command_code`).
     #[serde(rename = "command-code")]
     CommandCode,
+    /// A DeepSeek Harness (`dsh`) session. Agent Relay's plugin, mounted
+    /// from `$DSH_HOME/cordis.patch.yml`, records which session the
+    /// harness's process holds when its agent is created, and steers the
+    /// session's inbox messages into it (`relay::deepseek`).
+    #[serde(rename = "deepseek")]
+    DeepSeek,
 }
 
 impl SessionKind {
@@ -123,6 +129,7 @@ impl SessionKind {
             SessionKind::Omp => "omp",
             SessionKind::Antigravity => "antigravity",
             SessionKind::CommandCode => "command-code",
+            SessionKind::DeepSeek => "deepseek",
         }
     }
 

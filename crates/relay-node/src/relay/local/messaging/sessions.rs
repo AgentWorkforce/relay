@@ -1,4 +1,5 @@
-//! Local session messaging runtimes: Codex, Devin, Command Code, Cursor CLI, Factory Droid,
+//! Local session messaging runtimes: Codex, Devin, Command Code, DeepSeek Harness,
+//! Cursor CLI, Factory Droid,
 //! Copilot, Antigravity, Pi, and Oh My Pi.
 
 use super::super::{CodexRoute, LocalInjector};
@@ -310,6 +311,55 @@ impl MessagingHarness for CommandCodeHarness {
     ) -> InjectOutcome {
         crate::relay::command_code::send(
             &crate::relay::command_code::CommandCodeConfig::from_local(&self.injector.config),
+            &*self.injector.table,
+            self.injector.config.uid,
+            &target.id,
+            &payload.id,
+            &payload.text,
+        )
+    }
+}
+
+/// A DeepSeek Harness session, reached through the inbox Agent Relay's
+/// plugin watches and steers into the agent.
+pub(super) struct DeepSeekHarness {
+    injector: Arc<LocalInjector>,
+}
+
+impl DeepSeekHarness {
+    pub(super) fn new(injector: Arc<LocalInjector>) -> Self {
+        Self { injector }
+    }
+}
+
+impl MessagingHarness for DeepSeekHarness {
+    fn runtime_id(&self) -> &'static str {
+        "deepseek"
+    }
+
+    fn matches(&self, target: &Target) -> bool {
+        target.kind == SessionKind::DeepSeek
+    }
+
+    fn capabilities(&self, _target: &Target) -> MessagingCapabilities {
+        capabilities_with_queue(
+            "DeepSeek Harness plugin inbox",
+            DeliverySupport::unsupported(
+                "DeepSeek Harness's plugin steers each message in as it arrives; stop-only queueing is not wired yet",
+            ),
+            "DeepSeek Harness sessions have no direct interrupt route",
+            "DeepSeek Harness delivers by steering the session from its plugin",
+        )
+    }
+
+    fn wake(
+        &self,
+        target: &Target,
+        payload: &MessagePayload,
+        _framing: FramingPolicy,
+    ) -> InjectOutcome {
+        crate::relay::deepseek::send(
+            &crate::relay::deepseek::DeepSeekConfig::from_local(&self.injector.config),
             &*self.injector.table,
             self.injector.config.uid,
             &target.id,

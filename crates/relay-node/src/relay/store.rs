@@ -113,6 +113,7 @@ impl Target {
             }
             SessionKind::Devin => crate::relay::devin::is_session_id(&self.id),
             SessionKind::CommandCode => crate::relay::command_code::is_session_id(&self.id),
+            SessionKind::DeepSeek => crate::relay::deepseek::is_session_id(&self.id),
             SessionKind::Copilot | SessionKind::Droid | SessionKind::Antigravity => {
                 is_uuid(&self.id)
             }

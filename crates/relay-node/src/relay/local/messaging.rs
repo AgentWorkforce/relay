@@ -97,6 +97,9 @@ impl LocalInjector {
             SessionKind::CommandCode => {
                 sessions::CommandCodeHarness::new(shared).deliver(target, &message)
             }
+            SessionKind::DeepSeek => {
+                sessions::DeepSeekHarness::new(shared).deliver(target, &message)
+            }
             SessionKind::CursorCli => {
                 sessions::CursorCliHarness::new(shared).deliver(target, &message)
             }

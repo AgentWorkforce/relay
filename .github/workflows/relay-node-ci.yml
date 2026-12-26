@@ -218,6 +218,8 @@ jobs:
         run: bash scripts/test-omp-live.sh
       - name: Test the native Claude mobile bridge and OpenCode managed replies
         run: node --test scripts/test-claude-mobile-plugin.mjs scripts/test-opencode-managed-replies.mjs scripts/install-pi-extension.test.mjs
+      - name: Test the DeepSeek Harness plugin
+        run: node --test src/relay/deepseek/plugin.test.mjs
 
   windows:
     name: Windows x64 build

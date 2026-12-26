@@ -29,6 +29,9 @@ pub(super) fn suggested_name_numbered(session: &DiscoveredSession, number: usize
                 | ("openclaw", "openclaw-agent")
                 | ("hermes", "hermes")
                 | ("omp", "oh-my-pi-session")
+                // The product name alone, as discovery titles these rows.
+                | ("command-code", "command-code")
+                | ("deepseek", "deepseek-harness" | "deepseek-harness-session")
         )
         || matches!(
             title.as_str(),

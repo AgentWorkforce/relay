@@ -706,6 +706,17 @@ impl LocalSessions {
             ) {
                 return caller;
             }
+            // DeepSeek Harness: the one session the plugin recorded for this
+            // exact process, or nobody.
+            if let Some(caller) = crate::relay::deepseek::caller(
+                &crate::relay::deepseek::DeepSeekConfig::from_local(&self.config),
+                table,
+                uid,
+                current,
+                process,
+            ) {
+                return caller;
+            }
             if let Some(caller) = lock_held::caller(&self.config, table, pid, current, process) {
                 return caller;
             }
@@ -1545,6 +1556,15 @@ impl LocalInjector {
             // socket (`command_code::caller`).
             SessionKind::CommandCode => crate::relay::command_code::session(
                 &crate::relay::command_code::CommandCodeConfig::from_local(&self.config),
+                &*self.table,
+                self.config.uid,
+                &target.id,
+            )
+            .is_some(),
+            // Likewise a DeepSeek Harness tool, under the process whose
+            // plugin record names this session (`deepseek::caller`).
+            SessionKind::DeepSeek => crate::relay::deepseek::session(
+                &crate::relay::deepseek::DeepSeekConfig::from_local(&self.config),
                 &*self.table,
                 self.config.uid,
                 &target.id,

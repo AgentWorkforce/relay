@@ -206,6 +206,26 @@ pub fn plugins_with_options(
             &std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-relay-node")),
         ),
     ));
+    // Agent Relay's DeepSeek Harness plugin, mounted from the harness's
+    // cordis.patch.yml, records each running session and steers the inbox
+    // deliveries stage into it. An installed copy is brought up to date off
+    // the start path in production.
+    let deepseek_settings = Arc::new(crate::relay::deepseek::DeepSeekSettings::new(
+        &crate::relay::deepseek::DeepSeekConfig::from_local(&local),
+        std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-relay-node")),
+    ));
+    if production {
+        let deepseek_settings = deepseek_settings.clone();
+        let _ = std::thread::Builder::new()
+            .name("deepseek-plugin".into())
+            .spawn(move || {
+                if let Err(error) = deepseek_settings.refresh() {
+                    crate::relay::diagnostics::write(format_args!(
+                        "deepseek: plugin refresh failed: {error}"
+                    ));
+                }
+            });
+    }
     // Agent Relay's Antigravity hooks in ~/.gemini/config/hooks.json hand
     // staged messages to the session at its next tool call or turn end. An
     // installed copy is brought up to date off the start path in production.
@@ -458,6 +478,7 @@ pub fn plugins_with_options(
                         opencode_settings,
                         devin_settings,
                         command_code_settings,
+                        deepseek_settings,
                         cursor_settings,
                         antigravity_settings,
                         stop_hook_settings,

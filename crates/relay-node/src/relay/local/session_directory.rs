@@ -330,6 +330,11 @@ impl LocalSessions {
                 &*self.scans,
                 self.config.uid,
             ),
+            SessionPartition::DeepSeek => crate::relay::deepseek::discover(
+                &crate::relay::deepseek::DeepSeekConfig::from_local(&self.config),
+                &*self.scans,
+                self.config.uid,
+            ),
             SessionPartition::Copilot => crate::relay::copilot::discover(
                 &self.config.copilot,
                 &*self.scans,

@@ -79,6 +79,7 @@ impl LocalSessions {
                         || crate::relay::muse::is_muse_process(table, current)
                         || devin::is_devin_process(table, current)
                         || crate::relay::command_code::is_command_code_process(table, current)
+                        || crate::relay::deepseek::is_dsh_process(table, current)
                         || cursor_cli::is_cursor_process(table, current)
                         || crate::relay::hook_agents::is_copilot_process(table, current)
                         || super::pi_caller::is_holder(&self.config, table, current)

@@ -316,6 +316,13 @@ pub struct SettingsValues {
     /// turned on. Absent where Command Code has never run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_code_direct_delivery: Option<bool>,
+    /// Whether Agent Relay's plugin is mounted from DeepSeek Harness's
+    /// `cordis.patch.yml`, so a DeepSeek Harness session gets its messages
+    /// as they arrive: an idle session starts a turn with one, a working one
+    /// reads it at its next step. Off unless turned on. Absent where
+    /// DeepSeek Harness has never run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deepseek_direct_delivery: Option<bool>,
     /// Whether Agent Relay's hooks are in Cursor CLI's `~/.cursor/hooks.json`,
     /// so a Cursor CLI session gets its messages at its next tool call or
     /// when its turn ends. Off unless turned on. Absent where Cursor CLI has
@@ -909,6 +916,16 @@ pub struct SettingsChange {
     )]
     #[schemars(with = "bool")]
     pub command_code_direct_delivery: Option<bool>,
+    /// Installs or removes Agent Relay's plugin in DeepSeek Harness: the
+    /// plugin file in `$DSH_HOME/relay` and its entry in
+    /// `$DSH_HOME/cordis.patch.yml`.
+    #[serde(
+        default,
+        deserialize_with = "given",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub deepseek_direct_delivery: Option<bool>,
     /// Adds or removes Agent Relay's hooks in Cursor CLI's
     /// `~/.cursor/hooks.json`.
     #[serde(

@@ -78,6 +78,7 @@ pub mod codex;
 pub mod codex_dirs;
 pub mod codex_mobile;
 pub mod command_code;
+pub mod deepseek;
 pub mod conductor;
 pub mod config_dirs;
 pub mod connect;

@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 use QuestionCoverageState::{Covered, NotApplicable, NotCovered, Partial};
 
 /// Every kind of session, in the order the table lists them.
-pub const KINDS: [SessionKind; 18] = [
+pub const KINDS: [SessionKind; 19] = [
     SessionKind::ClaudeTerminal,
     SessionKind::ClaudeCloud,
     SessionKind::Codex,
@@ -34,6 +34,7 @@ pub const KINDS: [SessionKind; 18] = [
     SessionKind::Hermes,
     SessionKind::Antigravity,
     SessionKind::CommandCode,
+    SessionKind::DeepSeek,
 ];
 
 /// One kind's row: its name as people know it, its state and why.
@@ -119,6 +120,12 @@ Its argument names are read from the Devin CLI itself; not yet proven in a live 
             NotCovered,
             "Not yet: Agent Relay's Command Code hooks do not hand its questions over, so Command \
 Code asks as usual.",
+        ),
+        SessionKind::DeepSeek => row(
+            "DeepSeek Harness",
+            NotCovered,
+            "Not yet: Agent Relay's DeepSeek Harness plugin does not hand its questions over, so \
+DeepSeek Harness asks as usual.",
         ),
         SessionKind::Droid => row(
             "Droid",
@@ -234,6 +241,7 @@ mod tests {
             SessionKind::Hermes => 15,
             SessionKind::Antigravity => 16,
             SessionKind::CommandCode => 17,
+            SessionKind::DeepSeek => 18,
         }
     }
 

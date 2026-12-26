@@ -780,6 +780,51 @@ pub fn command_code_hook(development: bool) -> Result<()> {
     Ok(())
 }
 
+/// Agent Relay's DeepSeek Harness hook (`deepseek::DeepSeekSettings`
+/// installs the plugin that runs it). Reads the plugin's payload on stdin,
+/// records or ends the session the process above it holds, and for
+/// `Deliver` prints the session's waiting messages as `{"text": …}`. The
+/// files are settled only once the answer is fully written. Any failure
+/// prints nothing and exits 0, so the plugin never breaks the session.
+pub fn deepseek_hook(dsh_home: Option<&Path>) -> Result<()> {
+    let mut input = Vec::new();
+    let _ = std::io::stdin().take(4 << 20).read_to_end(&mut input);
+    let payload = serde_json::from_slice::<Value>(&input).unwrap_or_else(|_| json!({}));
+    let config = match dsh_home.filter(|path| path.is_absolute()) {
+        Some(home) => crate::relay::deepseek::DeepSeekConfig {
+            home: home.to_path_buf(),
+        },
+        None => {
+            let Ok(home) = paths::home() else {
+                return Ok(());
+            };
+            crate::relay::deepseek::DeepSeekConfig::resolve(
+                &home,
+                std::env::var_os("DSH_HOME").as_deref(),
+            )
+        }
+    };
+    crate::relay::deepseek::register(
+        &config,
+        &crate::relay::process::SystemProcesses::default(),
+        &payload,
+    );
+    if let Some((output, consumed)) = crate::relay::deepseek::hook_answer(&config, &payload) {
+        let mut stdout = std::io::stdout();
+        let written = serde_json::to_vec(&output)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| {
+                stdout.write_all(&bytes)?;
+                stdout.write_all(b"\n")?;
+                stdout.flush()
+            });
+        if written.is_ok() {
+            crate::relay::devin::settle(&consumed);
+        }
+    }
+    Ok(())
+}
+
 fn owned_real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| {
         meta.file_type().is_dir() && crate::platform::fs::owned_by_current_user(&meta)
