@@ -474,6 +474,45 @@ async fn what_changes_while_relaycast_is_asked_stops_the_recovery() {
     }
 }
 
+/// A prefix-only change can make the saved address foreign while an older
+/// recovery is reading Relaycast. That attempt must neither write the old
+/// address nor leave an unprovable row queued for another try.
+#[tokio::test]
+async fn a_prefix_change_during_lookup_settles_a_foreign_row() {
+    let harness = incumbent().await;
+    let release = harness.fake.hold("GET /v1/agent");
+    let core = harness.core.clone();
+    let recovering = tokio::spawn(async move { core.credit_agents().await });
+    eventually("the agent being read", || {
+        harness.fake.held("GET /v1/agent") == 1
+    })
+    .await;
+
+    harness
+        .core
+        .store
+        .update(|store| {
+            let row = store.registration_named(NAME).unwrap().clone();
+            let mut foreign = row.clone();
+            foreign.machine_prefix = Some("foreign-desk".into());
+            assert_ne!(
+                row.direct_address(&harness.core.machine_prefix),
+                foreign.direct_address(&harness.core.machine_prefix)
+            );
+            store.update(foreign);
+        })
+        .unwrap();
+    release.send(true).unwrap();
+    recovering.await.unwrap();
+    assert!(harness.fake.calls("POST", RECOVER).is_empty());
+    assert!(harness.fake.agent(NAME).unwrap().metadata["owner_hash"].is_null());
+
+    let reads = harness.fake.calls("GET", "/v1/agent").len();
+    harness.core.credit_agents().await;
+    assert_eq!(harness.fake.calls("GET", "/v1/agent").len(), reads);
+    harness.stop().await;
+}
+
 /// A chat that ends while Relaycast is slow to answer its recovery still
 /// shows as ended, and the pass that publishes it is not held up.
 #[tokio::test]
