@@ -170,30 +170,28 @@ impl Core {
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<String>, crate::relay::store::StoreError> {
         let mut titles_changed = false;
-        let (due, reopened_codex) = self.store.update(|store| {
+        let (due, reopened_desktop) = self.store.update(|store| {
             titles_changed = self.refresh_discovered_titles(store, sessions, revision);
-            let offline_codex: Vec<String> = store
+            let offline_desktop: Vec<String> = store
                 .registrations
                 .iter()
                 .filter(|row| {
-                    row.target.kind == SessionKind::Codex
-                        && row.missing_since.is_some()
-                        && store.agent_owners.contains_key(&row.agent_id)
+                    row.missing_since.is_some() && store.agent_owners.contains_key(&row.agent_id)
                 })
                 .map(|row| row.name.clone())
                 .collect();
             let due = reconcile_lifecycle(store, eligible, live, now);
-            let reopened_codex: Vec<_> = offline_codex
+            let reopened_desktop: Vec<_> = offline_desktop
                 .iter()
                 .filter_map(|name| store.registration_named(name))
                 .filter(|row| row.missing_since.is_none())
                 .cloned()
                 .collect();
-            (due, reopened_codex)
+            (due, reopened_desktop)
         })?;
-        self.retry_codex_owners();
-        for row in &reopened_codex {
-            self.recover_codex_owner_soon(row);
+        self.retry_desktop_owners();
+        for row in &reopened_desktop {
+            self.recover_desktop_owner_soon(row);
         }
         let due = self.settled_leavers(due);
         if titles_changed {

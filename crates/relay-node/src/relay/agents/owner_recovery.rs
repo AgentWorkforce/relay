@@ -1,4 +1,4 @@
-//! Restore an existing Codex registration's Relaycast owner from the owner
+//! Restore an existing Desktop registration's Relaycast owner from the owner
 //! captured when this Desktop registered the immutable agent ID.
 //!
 //! Only the registered agent is recovered. Desktop syncs that one to Cloud
@@ -10,7 +10,7 @@ use crate::relay::daemon::Core;
 use crate::relay::node_credential::rejects_credential;
 use crate::relay::sdk_gaps;
 use crate::relay::state::{Level, Verification};
-use crate::relay::store::{Registration, SessionKind, Store};
+use crate::relay::store::{Registration, Store};
 use crate::relay::workspace::{Secret, Workspace};
 use relaycast::RelayError;
 use serde_json::{json, Value};
@@ -29,33 +29,33 @@ enum Recovery {
 
 impl Core {
     /// Tells the account of each recovered owner as it comes back.
-    pub(super) async fn recover_codex_owners(&self) {
+    pub(super) async fn recover_desktop_owners(&self) {
         let registrations = self.store.read(|store| {
             store
                 .registrations
                 .iter()
-                .filter(|row| {
-                    row.target.kind == SessionKind::Codex
-                        && store.agent_owners.contains_key(&row.agent_id)
-                })
+                .filter(|row| store.agent_owners.contains_key(&row.agent_id))
                 .cloned()
                 .collect::<Vec<_>>()
         });
         for registration in registrations {
-            if self.recover_codex_owner(&registration).await {
+            if self.recover_desktop_owner(&registration).await {
                 self.agents_changed();
             }
         }
     }
 
-    pub(super) fn recover_codex_owner_soon(&self, registration: &Registration) {
-        if registration.target.kind != SessionKind::Codex {
+    pub(super) fn recover_desktop_owner_soon(&self, registration: &Registration) {
+        if !self
+            .store
+            .read(|store| store.agent_owners.contains_key(&registration.agent_id))
+        {
             return;
         }
         let Some(core) = self.arc() else { return };
         let registration = registration.clone();
         tokio::spawn(async move {
-            if core.recover_codex_owner(&registration).await {
+            if core.recover_desktop_owner(&registration).await {
                 core.agents_changed();
             }
         });
@@ -64,10 +64,10 @@ impl Core {
     /// Starts another attempt for every recovery an earlier one left
     /// undecided. Each leaves the list here and returns to it if it is
     /// undecided again, so a slow attempt is never started twice.
-    pub(super) fn retry_codex_owners(&self) {
+    pub(super) fn retry_desktop_owners(&self) {
         let pending = std::mem::take(
             &mut *self
-                .codex_recovery_pending
+                .desktop_recovery_pending
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
@@ -77,17 +77,17 @@ impl Core {
                 rows.find(|row| row.agent_id == agent_id).cloned()
             });
             if let Some(registration) = registration {
-                self.recover_codex_owner_soon(&registration);
+                self.recover_desktop_owner_soon(&registration);
             }
         }
     }
 
     /// Whether the owner was recovered; an undecided attempt is kept for
-    /// [`Core::retry_codex_owners`].
-    async fn recover_codex_owner(&self, registration: &Registration) -> bool {
-        let outcome = self.try_recover_codex_owner(registration).await;
+    /// [`Core::retry_desktop_owners`].
+    async fn recover_desktop_owner(&self, registration: &Registration) -> bool {
+        let outcome = self.try_recover_desktop_owner(registration).await;
         let mut pending = self
-            .codex_recovery_pending
+            .desktop_recovery_pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(outcome, Recovery::Pending) {
@@ -101,7 +101,7 @@ impl Core {
     /// The token proves the exact agent and its address. The historical
     /// owner, independent of the token, must match the current account.
     /// Relaycast checks the row and its owner again in the same update.
-    async fn try_recover_codex_owner(&self, registration: &Registration) -> Recovery {
+    async fn try_recover_desktop_owner(&self, registration: &Registration) -> Recovery {
         let Some(account) = self.plugins.cloud.account() else {
             return Recovery::Pending;
         };
@@ -185,6 +185,7 @@ impl Core {
                     "expected_agent_id": registration.agent_id,
                     "expected_address": address,
                     "expected_session_id": registration.target.id,
+                    "expected_session_kind": registration.target.kind.as_str(),
                     "expected_workspace_id": workspace_id,
                     "cloud_user_id": owner.user_id,
                     "cloud_workspace_id": account.workspace_id,
@@ -243,7 +244,7 @@ fn owner_missing(
         && record["name"].as_str() == Some(registration.name.as_str())
         && record["address"].as_str() == Some(address)
         && metadata["source"] == "relay-desktop"
-        && metadata["session_kind"] == "codex"
+        && metadata["session_kind"] == registration.target.kind.as_str()
         && metadata["session_id"].as_str() == Some(registration.target.id.as_str())
         && unset("owner_hash")
         && (unset("cloud_user_id") || metadata["cloud_user_id"].as_str() == Some(&owner.user_id))
@@ -262,8 +263,7 @@ fn recoverable_owner<'a>(
     let owner = store.agent_owners.get(&registration.agent_id)?;
     let cloud_workspace = Some(account.workspace_id.as_str());
     let relay_workspace = workspace.workspace_id.as_deref();
-    if registration.target.kind != SessionKind::Codex
-        || registration.spawn.is_some()
+    if registration.spawn.is_some()
         || registration.gate.is_some()
         || registration.archived_at.is_some()
         || registration.missing_since.is_some()

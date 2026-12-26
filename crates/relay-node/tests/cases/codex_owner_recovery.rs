@@ -1,6 +1,6 @@
 use super::{
     eventually, eventually_for, json, session, signed_in, Arc, DeliveryTiming, Duration, Harness,
-    SessionKind, CODEX, PERSON,
+    SessionKind, ANTIGRAVITY, CODEX, PERSON,
 };
 use agent_relay_node::relay::{
     local_methods::discovered_sessions, people::identity_hash, sdk_gaps, state::Verification,
@@ -18,6 +18,10 @@ async fn incumbent() -> Harness {
 
 /// Registers the Codex chat, then drops its owner from Relaycast.
 async fn ownerless(harness: Harness) -> Harness {
+    ownerless_registration(harness, "codex", CODEX, NAME).await
+}
+
+async fn ownerless_registration(harness: Harness, kind: &str, id: &str, name: &str) -> Harness {
     let cloud = harness.cloud.as_ref().unwrap();
     let workspace_id = cloud
         .account
@@ -35,11 +39,70 @@ async fn ownerless(harness: Harness) -> Harness {
         })
         .unwrap();
     let mut client = harness.client().await;
+    harness.register(&mut client, kind, id, Some(name)).await;
+    harness.fake.change_agent_metadata(name, drop_owner);
     harness
-        .register(&mut client, "codex", CODEX, Some(NAME))
-        .await;
+}
+
+#[tokio::test]
+async fn restores_a_historically_owned_antigravity_chat_without_claiming_an_unproven_one() {
+    const NAME: &str = "antigravity-incumbent";
+    const RECOVER: &str = "/v1/agents/antigravity-incumbent/desktop-owner-recovery";
+    let harness = Harness::signed_in().await;
+    harness.sessions.0.lock().unwrap().push(session(
+        SessionKind::Antigravity,
+        ANTIGRAVITY,
+        "/Users/me/Projects/Relay Desktop",
+    ));
+    let harness = ownerless_registration(harness, "antigravity", ANTIGRAVITY, NAME).await;
+    let original = harness.fake.agent(NAME).unwrap();
+    let (_, old_message_id) = harness.fake.send_dm(PERSON, NAME, "prior message");
+
+    let cloud = harness.cloud.as_ref().unwrap();
+    let account = cloud.account.lock().unwrap().take().unwrap();
+    harness.core.credit_agents().await;
+    assert!(harness.fake.calls("POST", RECOVER).is_empty());
+    *cloud.account.lock().unwrap() = Some(account);
+    harness.fake.change_agent_metadata(NAME, |metadata| {
+        metadata["session_kind"] = json!("codex");
+    });
+    harness.core.credit_agents().await;
+    assert!(harness.fake.calls("POST", RECOVER).is_empty());
+    harness.fake.change_agent_metadata(NAME, |metadata| {
+        metadata["session_kind"] = json!("antigravity");
+    });
+    harness.core.credit_agents().await;
+    let calls = harness.fake.calls("POST", RECOVER);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].body["expected_session_kind"], "antigravity");
+    let recovered = harness.fake.agent(NAME).unwrap();
+    assert_eq!(recovered.id, original.id);
+    assert_eq!(recovered.address, original.address);
+    assert_eq!(recovered.metadata["owner_hash"], identity_hash("user-1"));
+    assert_eq!(recovered.metadata["session_id"], ANTIGRAVITY);
+
+    let agent = sdk_gaps::http(&harness.fake.base_url, &Secret::new(original.token)).unwrap();
+    let conversations = sdk_gaps::dm_conversations(&agent).await.unwrap();
+    let conversation_id = conversations[0]["id"].as_str().unwrap();
+    let history = sdk_gaps::dm_messages(&agent, conversation_id, 10, None)
+        .await
+        .unwrap();
+    assert!(history
+        .iter()
+        .any(|message| message["id"] == old_message_id));
+    assert_eq!(harness.fake.calls("POST", "/v1/agents").len(), 1);
+
+    // Losing the independent owner record must never make a new claim.
     harness.fake.change_agent_metadata(NAME, drop_owner);
     harness
+        .core
+        .store
+        .update(|store| store.agent_owners.remove(&original.id))
+        .unwrap();
+    harness.core.credit_agents().await;
+    assert_eq!(harness.fake.calls("POST", RECOVER).len(), 1);
+    assert!(harness.fake.agent(NAME).unwrap().metadata["owner_hash"].is_null());
+    harness.stop().await;
 }
 
 fn drop_owner(metadata: &mut Value) {
