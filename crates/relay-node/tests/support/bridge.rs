@@ -139,6 +139,8 @@ pub struct FakeSessions(
     pub Mutex<HashMap<i32, ProcessInfo>>,
     /// Stops one caller lookup so a test can replace its process.
     pub Mutex<HashMap<i32, CallerGate>>,
+    /// Verified predecessor and successor pairs from a Claude `/clear`.
+    pub Mutex<Vec<(Target, Target, i64)>>,
 );
 
 pub struct CallerGate {
@@ -163,6 +165,7 @@ impl FakeSessions {
             Mutex::new(sessions),
             Mutex::default(),
             Mutex::new(Ok(Vec::new())),
+            Mutex::default(),
             Mutex::default(),
             Mutex::default(),
             Mutex::default(),
@@ -325,6 +328,16 @@ impl SessionDirectory for FakeSessions {
         targets
             .iter()
             .filter(|target| archived.contains(*target))
+            .cloned()
+            .collect()
+    }
+
+    fn cleared(&self, targets: &[Target]) -> Vec<(Target, Target, i64)> {
+        self.18
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(old, _, _)| targets.contains(old))
             .cloned()
             .collect()
     }

@@ -14,6 +14,8 @@ use crate::relay::store::{Registration, Store};
 use crate::relay::workspace::{Secret, Workspace};
 use relaycast::RelayError;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 
 /// How one attempt ended.
 enum Recovery {
@@ -25,6 +27,27 @@ enum Recovery {
     Settled,
     /// Nothing was decided: signed out, unverified, paused or out of reach.
     Pending,
+}
+
+/// A settled attempt may clear only retries that began no later than it did.
+/// Two discovery/registration paths can race to recover the same agent.
+fn finish_recovery_attempt(
+    pending: &mut BTreeMap<String, u64>,
+    agent_id: &str,
+    sequence: u64,
+    outcome: &Recovery,
+) {
+    if matches!(outcome, Recovery::Pending) {
+        pending
+            .entry(agent_id.to_owned())
+            .and_modify(|newest| *newest = (*newest).max(sequence))
+            .or_insert(sequence);
+    } else if pending
+        .get(agent_id)
+        .is_some_and(|newest| *newest <= sequence)
+    {
+        pending.remove(agent_id);
+    }
 }
 
 impl Core {
@@ -71,7 +94,7 @@ impl Core {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for agent_id in pending {
+        for (agent_id, _) in pending {
             let registration = self.store.read(|store| {
                 let mut rows = store.registrations.iter();
                 rows.find(|row| row.agent_id == agent_id).cloned()
@@ -85,16 +108,16 @@ impl Core {
     /// Whether the owner was recovered; an undecided attempt is kept for
     /// [`Core::retry_desktop_owners`].
     async fn recover_desktop_owner(&self, registration: &Registration) -> bool {
+        let sequence = self
+            .desktop_recovery_sequence
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
         let outcome = self.try_recover_desktop_owner(registration).await;
         let mut pending = self
             .desktop_recovery_pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if matches!(outcome, Recovery::Pending) {
-            pending.insert(registration.agent_id.clone());
-        } else {
-            pending.remove(&registration.agent_id);
-        }
+        finish_recovery_attempt(&mut pending, &registration.agent_id, sequence, &outcome);
         matches!(outcome, Recovery::Recovered)
     }
 
@@ -305,4 +328,19 @@ fn recoverable_owner<'a>(
     }
     let token = store.tokens.get(&registration.name)?;
     (!token.expose().is_empty()).then_some((owner, token))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_older_settled_attempt_does_not_erase_a_newer_pending_retry() {
+        let mut pending = BTreeMap::new();
+        finish_recovery_attempt(&mut pending, "agent", 2, &Recovery::Pending);
+        finish_recovery_attempt(&mut pending, "agent", 1, &Recovery::Settled);
+        assert_eq!(pending.get("agent"), Some(&2));
+        finish_recovery_attempt(&mut pending, "agent", 3, &Recovery::Settled);
+        assert!(!pending.contains_key("agent"));
+    }
 }

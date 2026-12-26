@@ -172,6 +172,50 @@ async fn a_cleared_claude_chat_requires_its_original_published_binding() {
 }
 
 #[tokio::test]
+async fn a_missing_claude_registration_recovers_after_following_clear() {
+    const NAME: &str = "claude-reopened-after-clear";
+    const RECOVER: &str = "/v1/agents/claude-reopened-after-clear/desktop-owner-recovery";
+    const SUCCESSOR: &str = "d756a00e-3806-4ce3-930b-fbf6e03e3661";
+    let harness =
+        ownerless_registration(Harness::signed_in().await, "claude-terminal", CLAUDE, NAME).await;
+    let original = harness.fake.agent(NAME).unwrap();
+    let old = Target::new(SessionKind::ClaudeTerminal, CLAUDE);
+    let new = Target::new(SessionKind::ClaudeTerminal, SUCCESSOR);
+    harness
+        .core
+        .store
+        .update(|store| {
+            let mut row = store.registration_named(NAME).unwrap().clone();
+            row.missing_since = Some("2026-01-01T00:00:00Z".into());
+            store.update(row);
+        })
+        .unwrap();
+    harness.sessions.0.lock().unwrap()[1].target = new.clone();
+    harness
+        .sessions
+        .18
+        .lock()
+        .unwrap()
+        .push((old.clone(), new.clone(), 100));
+
+    harness.core.poll_once().await;
+    eventually("moved Claude owner recovered", || {
+        harness.fake.agent(NAME).unwrap().metadata["owner_hash"] == identity_hash("user-1")
+    })
+    .await;
+    assert_eq!(harness.fake.agent(NAME).unwrap().id, original.id);
+    assert_eq!(harness.fake.calls("POST", RECOVER).len(), 1);
+    let row = harness
+        .core
+        .store
+        .read(|store| store.registration_named(NAME).unwrap().clone());
+    assert_eq!(row.target, new);
+    assert_eq!(row.registered_target, Some(old));
+    assert!(row.missing_since.is_none());
+    harness.stop().await;
+}
+
+#[tokio::test]
 async fn restores_a_historical_owner_and_keeps_the_existing_address_and_history() {
     let harness = incumbent().await;
     let original = harness.fake.agent(NAME).unwrap();

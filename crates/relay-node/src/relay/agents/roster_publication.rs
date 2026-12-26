@@ -125,15 +125,25 @@ impl Core {
                 if store.registration_for(new).is_some() {
                     continue;
                 }
+                let was_missing = registration.missing_since.is_some();
                 registration.follow_clear(old, new, *at_ms);
-                moved.push((registration.display_name().to_owned(), new.clone()));
+                moved.push((
+                    registration.display_name().to_owned(),
+                    new.clone(),
+                    was_missing.then(|| registration.clone()),
+                ));
                 store.update(registration);
             }
             moved
         });
         match moved {
             Ok(moved) if !moved.is_empty() => {
-                let names: Vec<&str> = moved.iter().map(|(name, _)| name.as_str()).collect();
+                for (_, _, reopened) in &moved {
+                    if let Some(registration) = reopened {
+                        self.recover_desktop_owner_soon(registration);
+                    }
+                }
+                let names: Vec<&str> = moved.iter().map(|(name, _, _)| name.as_str()).collect();
                 self.hub.activity(
                     Level::Info,
                     format!(
@@ -142,7 +152,7 @@ impl Core {
                     ),
                 );
                 self.hub.invalidated(Listing::Agents);
-                moved.into_iter().map(|(_, target)| target).collect()
+                moved.into_iter().map(|(_, target, _)| target).collect()
             }
             Ok(_) => Vec::new(),
             Err(error) => {
