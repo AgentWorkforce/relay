@@ -1,5 +1,19 @@
 # Grok
 
+## Connect an existing terminal session
+
+Grok's unified installer uses one executable for `grok`, `agent`, and
+`cursor-agent`. Relay lists an open Grok Build conversation using Grok's live
+session registry. The Cursor CLI integration still needs its own open
+conversation store. If the unified installer replaced your Cursor CLI
+aliases, rerun Cursor's installer to restore those commands.
+
+For Grok 2.0.25 (unified), start the terminal with `grok --leader` or turn on
+**Grok sessions** in Relay Desktop and restart the terminal. Relay writes
+`[features] shared_daemon = true` for the unified build. A terminal that
+falls back to its own daemon cannot receive messages through the shared
+leader. Older Grok builds use `[cli] use_leader = true`.
+
 ## Questions
 
 Grok runs Claude Code hooks from `~/.claude/settings.json` (and a trusted

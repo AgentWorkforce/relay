@@ -112,8 +112,9 @@ impl CursorConfig {
 
 /// Whether the kernel's executable for `pid` is a Cursor CLI agent: the
 /// `node` Cursor ships in `cursor-agent/versions/<version>/`, or a binary
-/// named `cursor-agent`. Its `worker-server` child holds no conversation and
-/// is not a session.
+/// named `cursor-agent`. The unified installer uses the same executable for
+/// several commands, so its Cursor aliases also need the launch name. A
+/// conversation still requires a held Cursor store.
 pub fn is_cursor_process(table: &dyn ProcessTable, pid: i32) -> bool {
     let Some(executable) = table.executable(pid) else {
         return false;
@@ -135,11 +136,15 @@ pub fn is_cursor_process(table: &dyn ProcessTable, pid: i32) -> bool {
         .as_deref()
             == Some("cursor-agent");
     let named = matches!(file.as_str(), "cursor-agent" | "cursor-agent.exe");
-    (shipped || named)
-        && !table
-            .arguments(pid)
-            .iter()
-            .any(|argument| argument == "worker-server")
+    let arguments = table.arguments(pid);
+    let unified = crate::relay::process::unified_grok_version(&executable).is_some()
+        && arguments
+            .first()
+            .and_then(|command| Path::new(command).file_name())
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| matches!(name, "agent" | "cursor-agent"))
+        && !crate::relay::existing_session::grok::is_leader(&arguments);
+    (shipped || named || unified) && !arguments.iter().any(|argument| argument == "worker-server")
 }
 
 /// The spellings of the chats directory a held descriptor may name: as

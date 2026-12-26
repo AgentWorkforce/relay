@@ -69,6 +69,34 @@ fn cursor_process(parent: i32, open_files: Vec<PathBuf>) -> FakeProcess {
     }
 }
 
+#[test]
+fn unified_cursor_alias_needs_a_cursor_store_and_excludes_other_modes() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = config(temp.path());
+    let store = store(&config, SESSION);
+    let table = FakeProcesses::default();
+    let mut process = cursor_process(1, vec![store]);
+    process.executable = Some("/home/u/.grok/downloads/agent-host-2.0.25-linux-x86_64".into());
+    process.arguments = vec!["/home/u/.local/bin/agent".into()];
+    table.insert(400, process.clone());
+    assert_eq!(held_sessions(&config, &table, uid())[0].session_id, SESSION);
+
+    for args in [
+        vec!["grok"],
+        vec!["agent-host", "agent", "leader"],
+        vec!["cursor-agent", "worker-server"],
+    ] {
+        process.arguments = args.into_iter().map(String::from).collect();
+        table.insert(400, process.clone());
+        assert!(held_sessions(&config, &table, uid()).is_empty());
+    }
+
+    process.arguments = vec!["cursor-agent".into()];
+    process.open_files.clear();
+    table.insert(400, process);
+    assert!(held_sessions(&config, &table, uid()).is_empty());
+}
+
 fn shell(parent: i32) -> FakeProcess {
     FakeProcess {
         parent,
