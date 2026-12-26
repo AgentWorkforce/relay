@@ -909,11 +909,38 @@ export function registerFleetCommands(
             }
             sandboxRepository = strictSelection;
           }
-          liveRepository = await deps.materializeCloudRelayfileRepository({
-            workspaceId: relayWorkspaceId,
-            repository: sandboxRepository.repository,
-            revision: sandboxRepository.revision,
-          });
+          const repository = sandboxRepository.repository;
+          liveRepository = await deps.materializeCloudRelayfileRepository(
+            {
+              workspaceId: relayWorkspaceId,
+              repository,
+              revision: sandboxRepository.revision,
+            },
+            {
+              onProgress: (progress) => {
+                const elapsedSeconds = Math.floor(progress.waitedMs / 1_000);
+                if (progress.wait) {
+                  const details = [
+                    ...(progress.wait.ownerStatus ? [progress.wait.ownerStatus] : []),
+                    ...(progress.wait.ownerUpdatedAt
+                      ? [`owner updated ${progress.wait.ownerUpdatedAt}`]
+                      : []),
+                    `lease expires ${progress.wait.leaseExpiresAt}`,
+                    `${elapsedSeconds}s elapsed`,
+                  ];
+                  deps.warn(
+                    `Materializing ${repository} into Relayfile: waiting on output lock held by clone job ${progress.wait.ownerJobId} (${details.join('; ')}).`
+                  );
+                  return;
+                }
+                // The first poll of an unblocked clone is routine; report only waits that last.
+                if (elapsedSeconds === 0) return;
+                deps.warn(
+                  `Materializing ${repository} into Relayfile (${progress.status}; ${elapsedSeconds}s elapsed).`
+                );
+              },
+            }
+          );
         }
         const sandboxId = sandboxIdOption ?? (sandboxName === undefined ? `sbx_${randomUUID()}` : undefined);
         const deterministicSandboxName =

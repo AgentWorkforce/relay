@@ -337,11 +337,39 @@ describe('Cloud fleet sandbox client', () => {
       .mockResolvedValueOnce({
         response: Response.json({
           ok: true,
+          wait: {
+            reason: 'waiting_on_output_lock',
+            ownerJobId: 'older-clone-job',
+            ownerStatus: 'running',
+            ownerStartedAt: '2026-10-02T10:00:00.000Z',
+            ownerUpdatedAt: '2026-10-02T10:01:00.000Z',
+            leaseExpiresAt: '2026-10-02T10:16:00.000Z',
+          },
           job: {
             owner: 'AgentWorkforce',
             repo: 'cloud',
             ref: revision,
-            status: 'running',
+            status: 'queued',
+          },
+        }),
+        auth: refreshedAuth,
+      })
+      .mockResolvedValueOnce({
+        response: Response.json({
+          ok: true,
+          wait: {
+            reason: 'waiting_on_output_lock',
+            ownerJobId: 'older-clone-job',
+            ownerStatus: 'running',
+            ownerStartedAt: '2026-10-02T10:00:00.000Z',
+            ownerUpdatedAt: '2026-10-02T10:01:02.000Z',
+            leaseExpiresAt: '2026-10-02T10:16:02.000Z',
+          },
+          job: {
+            owner: 'AgentWorkforce',
+            repo: 'cloud',
+            ref: revision,
+            status: 'queued',
           },
         }),
         auth: refreshedAuth,
@@ -371,6 +399,9 @@ describe('Cloud fleet sandbox client', () => {
         auth: refreshedAuth,
       });
 
+    const onProgress = vi.fn(() => {
+      throw new Error('progress observer failed');
+    });
     await expect(
       materializeCloudRelayfileRepository(
         {
@@ -378,7 +409,7 @@ describe('Cloud fleet sandbox client', () => {
           repository: 'AgentWorkforce/cloud',
           revision,
         },
-        { pollIntervalMs: 1 }
+        { pollIntervalMs: 1, onProgress }
       )
     ).resolves.toEqual({
       cloudWorkspaceId: CLOUD_WORKSPACE_ID,
@@ -401,6 +432,246 @@ describe('Cloud fleet sandbox client', () => {
       sourceProfile: 'complete-v1',
     });
     expect(JSON.stringify(requestCall)).not.toContain('githubToken');
+    expect(onProgress).toHaveBeenCalledTimes(1);
+    expect(onProgress).toHaveBeenCalledWith({
+      status: 'queued',
+      waitedMs: expect.any(Number),
+      wait: {
+        reason: 'waiting_on_output_lock',
+        ownerJobId: 'older-clone-job',
+        ownerStatus: 'running',
+        ownerStartedAt: '2026-10-02T10:00:00.000Z',
+        ownerUpdatedAt: '2026-10-02T10:01:00.000Z',
+        leaseExpiresAt: '2026-10-02T10:16:00.000Z',
+      },
+    });
+  });
+
+  describe('clone materialization progress cadence', () => {
+    const revision = '0123456789abcdef0123456789abcdef01234567';
+    const POLL_MS = 5_000;
+    type PollStatus = 'queued' | 'running' | 'retrying';
+
+    function lockWait(ownerJobId: string) {
+      return {
+        reason: 'waiting_on_output_lock',
+        ownerJobId,
+        ownerStatus: 'running',
+        ownerStartedAt: '2026-10-02T10:00:00.000Z',
+        ownerUpdatedAt: '2026-10-02T10:01:00.000Z',
+        leaseExpiresAt: '2026-10-02T10:16:00.000Z',
+      };
+    }
+
+    // Fails validation: the lease expiry is required.
+    const INVALID_WAIT = { ...lockWait('older-clone-job'), leaseExpiresAt: 'not-a-timestamp' };
+
+    function queueMaterialization(polls: Array<{ status: PollStatus; wait?: unknown }>) {
+      mocks.authorizedApiFetch
+        .mockResolvedValueOnce({ response: Response.json({ cloudWorkspaceId: CLOUD_WORKSPACE_ID }), auth })
+        .mockResolvedValueOnce({
+          response: Response.json(
+            { ok: true, jobId: 'clone-job-cadence', status: 'queued' },
+            { status: 202 }
+          ),
+          auth,
+        });
+      for (const poll of polls) {
+        mocks.authorizedApiFetch.mockResolvedValueOnce({
+          response: Response.json({
+            ok: true,
+            ...(poll.wait === undefined ? {} : { wait: poll.wait }),
+            job: { owner: 'AgentWorkforce', repo: 'cloud', ref: revision, status: poll.status },
+          }),
+          auth,
+        });
+      }
+      mocks.authorizedApiFetch.mockResolvedValueOnce({
+        response: Response.json({
+          ok: true,
+          job: {
+            owner: 'AgentWorkforce',
+            repo: 'cloud',
+            ref: revision,
+            status: 'completed',
+            headSha: revision,
+            filesWritten: 0,
+            sourceProfile: 'complete-v1',
+            materialization: {
+              mode: 'relayfile_export',
+              sourceProfile: 'complete-v1',
+              headSha: revision,
+              filesExpected: 0,
+              contentRoot: '/github/repos/AgentWorkforce/cloud/contents',
+              sentinelPath: '/github/repos/AgentWorkforce/cloud/.relayfile/clone.json',
+            },
+          },
+        }),
+        auth,
+      });
+    }
+
+    function startMaterialization() {
+      const onProgress = vi.fn();
+      const result = materializeCloudRelayfileRepository(
+        { workspaceId: 'rw_abc', repository: 'AgentWorkforce/cloud', revision },
+        { pollIntervalMs: POLL_MS, onProgress }
+      );
+      return { onProgress, result };
+    }
+
+    function reported(onProgress: ReturnType<typeof vi.fn>) {
+      return onProgress.mock.calls.map(([progress]) => ({
+        status: progress.status,
+        waitedMs: progress.waitedMs,
+        ownerJobId: progress.wait?.ownerJobId,
+      }));
+    }
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      vi.setSystemTime(new Date('2026-10-02T10:05:00.000Z'));
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('repeats an unchanged clone wait update once the repeat interval elapses', async () => {
+      // Polls at 0s, 5s, ..., 40s with the same lock owner; completes at 45s.
+      queueMaterialization(
+        Array.from({ length: 9 }, () => ({ status: 'queued', wait: lockWait('older-clone-job') }))
+      );
+      const { onProgress, result } = startMaterialization();
+
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(reported(onProgress)).toEqual([
+        { status: 'queued', waitedMs: 0, ownerJobId: 'older-clone-job' },
+      ]);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reported(onProgress)).toEqual([
+        { status: 'queued', waitedMs: 0, ownerJobId: 'older-clone-job' },
+        { status: 'queued', waitedMs: 30_000, ownerJobId: 'older-clone-job' },
+      ]);
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      await expect(result).resolves.toMatchObject({ revision });
+      expect(onProgress).toHaveBeenCalledTimes(2);
+    });
+
+    it('reports a changed output-lock owner immediately', async () => {
+      queueMaterialization([
+        { status: 'queued', wait: lockWait('older-clone-job') },
+        { status: 'queued', wait: lockWait('newer-clone-job') },
+        { status: 'queued', wait: lockWait('newer-clone-job') },
+      ]);
+      const { onProgress, result } = startMaterialization();
+
+      await vi.advanceTimersByTimeAsync(3 * POLL_MS);
+      await expect(result).resolves.toMatchObject({ revision });
+      expect(reported(onProgress)).toEqual([
+        { status: 'queued', waitedMs: 0, ownerJobId: 'older-clone-job' },
+        { status: 'queued', waitedMs: 5_000, ownerJobId: 'newer-clone-job' },
+      ]);
+    });
+
+    it('throttles wait metadata that alternates between valid and invalid to the repeat interval', async () => {
+      // Twelve polls over 55s alternate valid and invalid wait metadata for the same owner.
+      queueMaterialization(
+        Array.from({ length: 12 }, (_, index) => ({
+          status: 'queued' as const,
+          wait: index % 2 === 0 ? lockWait('older-clone-job') : INVALID_WAIT,
+        }))
+      );
+      const { onProgress, result } = startMaterialization();
+
+      await vi.advanceTimersByTimeAsync(12 * POLL_MS);
+      await expect(result).resolves.toMatchObject({ revision });
+      expect(reported(onProgress)).toEqual([
+        { status: 'queued', waitedMs: 0, ownerJobId: 'older-clone-job' },
+        { status: 'queued', waitedMs: 30_000, ownerJobId: 'older-clone-job' },
+      ]);
+    });
+
+    it('reports status and owner changes immediately while wait metadata oscillates', async () => {
+      queueMaterialization([
+        { status: 'queued', wait: lockWait('older-clone-job') },
+        { status: 'queued', wait: INVALID_WAIT },
+        { status: 'queued', wait: lockWait('older-clone-job') },
+        { status: 'running', wait: INVALID_WAIT },
+        { status: 'running', wait: lockWait('older-clone-job') },
+        { status: 'running', wait: lockWait('newer-clone-job') },
+        { status: 'running', wait: INVALID_WAIT },
+      ]);
+      const { onProgress, result } = startMaterialization();
+
+      await vi.advanceTimersByTimeAsync(7 * POLL_MS);
+      await expect(result).resolves.toMatchObject({ revision });
+      expect(reported(onProgress)).toEqual([
+        { status: 'queued', waitedMs: 0, ownerJobId: 'older-clone-job' },
+        { status: 'running', waitedMs: 15_000, ownerJobId: undefined },
+        { status: 'running', waitedMs: 25_000, ownerJobId: 'newer-clone-job' },
+      ]);
+    });
+
+    it('ignores a rejected async progress observer without an unhandled rejection', async () => {
+      const unhandled = vi.fn();
+      process.on('unhandledRejection', unhandled);
+      try {
+        queueMaterialization([
+          { status: 'queued', wait: lockWait('older-clone-job') },
+          { status: 'running', wait: lockWait('older-clone-job') },
+        ]);
+        // A plain function: vi.fn would attach its own handlers to the returned promise.
+        let observed = 0;
+        const onProgress = async (): Promise<void> => {
+          observed += 1;
+          throw new Error('async progress observer failed');
+        };
+        const result = materializeCloudRelayfileRepository(
+          { workspaceId: 'rw_abc', repository: 'AgentWorkforce/cloud', revision },
+          { pollIntervalMs: POLL_MS, onProgress }
+        );
+
+        await vi.advanceTimersByTimeAsync(2 * POLL_MS);
+        await expect(result).resolves.toMatchObject({ revision });
+        // Node reports unhandled rejections after the microtask queue drains.
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(observed).toBe(2);
+        expect(unhandled).not.toHaveBeenCalled();
+      } finally {
+        process.off('unhandledRejection', unhandled);
+      }
+    });
+
+    it.each([
+      { field: 'ownerJobId', label: 'an ANSI escape', value: 'job\u001b[31mred' },
+      { field: 'ownerJobId', label: 'a newline', value: 'job\nForged: clone completed' },
+      { field: 'ownerJobId', label: 'a carriage return', value: 'job\rForged' },
+      { field: 'ownerJobId', label: 'separators', value: 'job; lease expires never' },
+      { field: 'ownerJobId', label: 'an overlong value', value: 'a'.repeat(129) },
+      { field: 'ownerStatus', label: 'an unknown status', value: 'stalled' },
+      { field: 'ownerStatus', label: 'an ANSI escape', value: '\u001b[2Jrunning' },
+      { field: 'ownerStatus', label: 'a newline', value: 'running\nForged: clone completed' },
+      { field: 'ownerStatus', label: 'a non-string', value: 7 },
+      { field: 'ownerUpdatedAt', label: 'a newline', value: '2026-10-02T10:01:00.000Z\nForged' },
+      {
+        field: 'leaseExpiresAt',
+        label: 'an overlong value',
+        value: `2026-10-02T10:16:00.000Z${' '.repeat(64)}`,
+      },
+    ])('drops wait metadata whose $field contains $label', async ({ field, value }) => {
+      queueMaterialization([{ status: 'queued', wait: { ...lockWait('older-clone-job'), [field]: value } }]);
+      const { onProgress, result } = startMaterialization();
+
+      await vi.advanceTimersByTimeAsync(POLL_MS);
+      await expect(result).resolves.toMatchObject({ revision });
+      // Only the generic status reaches the observer, so none of the Cloud text can be printed.
+      expect(onProgress.mock.calls).toEqual([[{ status: 'queued', waitedMs: 0 }]]);
+      const delivered = JSON.stringify(onProgress.mock.calls);
+      expect(delivered).not.toMatch(/\\u001b|\\n|\\r|Forged|stalled/);
+    });
   });
 
   it('rejects a completed clone that did not produce the requested live Relayfile revision', async () => {
