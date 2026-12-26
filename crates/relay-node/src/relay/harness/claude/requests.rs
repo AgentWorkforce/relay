@@ -2,9 +2,10 @@
 //! `can_use_tool` (a permission prompt or an `AskUserQuestion`),
 //! `elicitation` (an MCP server's form or URL) and `request_user_dialog`.
 //!
-//! Each gets a short random reference and a fixed summary; what Claude asked
-//! (a command, a path, a form) is never copied into it, since it may hold a
-//! credential. Only the verified machine owner may answer, by Relaycast's
+//! Each gets a short random reference and a bounded summary. A complete Bash
+//! command is shown only when it matches a reviewed, literal allowlist;
+//! otherwise its text, and other tool inputs, stay out of the notice. Only the
+//! verified machine owner may answer, by Relaycast's
 //! immutable id for the signed-in person, and the agent that asked for the
 //! spawn only when **Approvals from the spawning agent** lets it
 //! (`spawn::drive::Core::approving_requester`), and a listed workspace
@@ -23,6 +24,20 @@ const REQUEST_TTL: Duration = Duration::from_secs(300);
 
 /// Tools that only change files in Claude's folder.
 const FILE_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+
+/// Exact commands whose text carries no caller-supplied arguments.
+const DISPLAYABLE_COMMANDS: &[&str] = &[
+    "pwd",
+    "git status",
+    "git status --short",
+    "git diff --check",
+    "cargo test --lib",
+    "cargo fmt --check",
+    "npm test",
+    "npm run lint",
+    "npm run typecheck",
+    "npm run build",
+];
 
 /// Choice labels fixed and harmless enough to show over Relaycast.
 const SAFE_LABELS: [&str; 10] = [
@@ -106,7 +121,7 @@ fn classify_tool(request: &Value) -> Classified {
     let tool = request["tool_name"].as_str().unwrap_or_default();
     let input = &request["input"];
     let description = match tool {
-        "Bash" => "Claude requests permission to run a command. Command text is withheld because it may contain credentials.".to_string(),
+        "Bash" => bash_description(input),
         // A path outside Claude's folder widens what it may touch.
         tool if FILE_TOOLS.contains(&tool) && request["blocked_path"].is_string() => {
             "Claude requests permission to change files outside its folder.".into()
@@ -130,6 +145,40 @@ fn classify_tool(request: &Value) -> Classified {
         approvable: true,
         options: Vec::new(),
     }
+}
+
+fn bash_description(input: &Value) -> String {
+    const WITHHELD: &str = "Claude requests permission to run a command. Command text is withheld because it may contain credentials.";
+    // These exact commands carry no user-supplied arguments. Do not replace
+    // this with a redactor-only check: an arbitrary shell literal may be a
+    // credential that Relay does not recognize or have in its environment.
+    let Some(fields) = input.as_object() else {
+        return WITHHELD.into();
+    };
+    let Some(command) = fields.get("command").and_then(Value::as_str) else {
+        return WITHHELD.into();
+    };
+    // The notice travels through Relaycast, including to configured agents.
+    // A partial or redacted command, or hidden execution options, would not
+    // describe what approval permits. Unknown keys also fail closed, including
+    // any future sandbox-bypass option.
+    if fields
+        .iter()
+        .any(|(key, value)| match key.as_str() {
+            "command" => false,
+            "description" => !value.is_string(),
+            _ => true,
+        })
+        || !DISPLAYABLE_COMMANDS.contains(&command)
+        || command.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' | '\u{e0001}'..='\u{e007f}')
+        })
+        || crate::relay::harness::diagnostics::redact(command) != command
+    {
+        return WITHHELD.into();
+    }
+    format!("Claude requests permission to run this command:\n```\n{command}\n```")
 }
 
 /// A tool's name, when it is short and plain enough to put in a message.

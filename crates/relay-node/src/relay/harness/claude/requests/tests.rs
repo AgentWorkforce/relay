@@ -27,8 +27,26 @@ fn tool(session: &str, id: &str, request: Value) -> Notice {
 }
 
 #[test]
-fn summaries_never_carry_what_claude_asked() {
+fn safe_bash_commands_are_visible_without_forwarding_secrets_or_other_inputs() {
     let session = "requests-classify";
+    for (index, command) in DISPLAYABLE_COMMANDS.iter().enumerate() {
+        assert!(command.is_ascii() && !command.contains('`'));
+        assert!(command.chars().all(|c| !c.is_control()));
+        // Sensitive environment values can make the production redactor hide
+        // even one of these fixed literals. That is a valid fail-closed result.
+        let visible = crate::relay::harness::diagnostics::redact(command) == *command;
+        let notice = tool(
+            session,
+            &format!("allowlisted-{index}"),
+            json!({"tool_name": "Bash", "input": {"command": command}}),
+        );
+        if visible {
+            assert!(notice.description.contains(&format!("```\n{command}\n```")));
+        } else {
+            assert!(notice.description.contains("withheld"));
+            assert!(!notice.description.contains(command));
+        }
+    }
     let piped = tool(
         session,
         "1",
@@ -37,6 +55,37 @@ fn summaries_never_carry_what_claude_asked() {
     assert!(piped.approvable);
     assert!(piped.description.contains("withheld"));
     assert!(!piped.description.contains("curl"));
+    for (id, command) in [
+        ("token", "API_KEY=private cargo test".to_string()),
+        (
+            "short-password",
+            "docker login -u alice -p hunter2".to_string(),
+        ),
+        (
+            "github-token",
+            "printf ghp_literal | gh auth login --with-token".to_string(),
+        ),
+        ("unknown-secret", "echo arbitrary-private-value".to_string()),
+        ("trailing-space", "git status --short ".to_string()),
+        ("double-space", "git  status".to_string()),
+        ("extra-argument", "npm test -- --x".to_string()),
+        ("newline", "cargo test\nrm -rf /".to_string()),
+        ("bidi", "cargo test \u{202e} hidden".to_string()),
+        ("word-joiner", "cargo \u{2060}test --lib".to_string()),
+        ("soft-hyphen", "cargo \u{00ad}test --lib".to_string()),
+        ("line-separator", "cargo test\u{2028}--lib".to_string()),
+        ("tag", "cargo test\u{e0001} --lib".to_string()),
+        ("fence", "echo ```hidden```".to_string()),
+        ("long", "a".repeat(513)),
+    ] {
+        let notice = tool(
+            session,
+            id,
+            json!({"tool_name": "Bash", "input": {"command": command.clone()}}),
+        );
+        assert!(notice.description.contains("withheld"), "{id}");
+        assert!(!notice.description.contains(&command), "{id}");
+    }
     let edit = tool(
         session,
         "2",
@@ -68,6 +117,46 @@ fn summaries_never_carry_what_claude_asked() {
     assert!(!odd.description.contains("fake approval"));
     forget(session);
     assert!(!waiting(session));
+}
+
+#[test]
+fn bash_execution_options_are_withheld_even_for_allowlisted_commands() {
+    let session = "requests-execution-fields";
+    let command = "cargo test --lib";
+    for (id, field, value) in [
+        ("timeout", "timeout", json!(120_000)),
+        ("foreground", "run_in_background", json!(false)),
+        ("background", "run_in_background", json!(true)),
+        ("sandbox", "dangerouslyDisableSandbox", json!(true)),
+        ("future", "futureOption", json!(false)),
+        (
+            "malformed-description",
+            "description",
+            json!({"text": "tests"}),
+        ),
+    ] {
+        let mut input = json!({"command": command});
+        input[field] = value;
+        let notice = tool(session, id, json!({"tool_name": "Bash", "input": input}));
+        assert!(notice.description.contains("withheld"), "{id}");
+        assert!(!notice.description.contains(command), "{id}");
+    }
+
+    let notice = tool(
+        session,
+        "description",
+        json!({"tool_name": "Bash", "input": {
+            "command": command,
+            "description": "ghp_private_description",
+        }}),
+    );
+    assert!(!notice.description.contains("ghp_private_description"));
+    if crate::relay::harness::diagnostics::redact(command) == command {
+        assert!(notice.description.contains(&format!("```\n{command}\n```")));
+    } else {
+        assert!(notice.description.contains("withheld"));
+    }
+    forget(session);
 }
 
 #[test]
