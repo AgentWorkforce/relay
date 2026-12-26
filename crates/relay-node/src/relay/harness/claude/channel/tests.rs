@@ -168,7 +168,10 @@ fn a_native_turn_waits_for_idle_and_its_permission_prompt_is_answered_remotely()
     ));
     let notice = fake.notice();
     assert!(notice.approvable);
-    assert!(!notice.description.contains("example.com"));
+    // The command is shown, fenced, so the approver sees what they allow.
+    assert!(notice
+        .description
+        .contains("```\ncurl -s https://example.com\n```"));
     assert!(matches!(
         fake.deliver("while it asks", true),
         Some(InjectOutcome::WaitingForTurn(_))
