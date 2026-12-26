@@ -222,6 +222,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # .npmrc turns install scripts off. The standalone bundles ssh2, and
+      # Bun cannot resolve cpu-features without its compiled addon.
+      - name: Compile native addons for the standalone
+        run: npm run rebuild:native
+
       - name: Build TypeScript
         run: npm run build
 
@@ -243,6 +248,9 @@ jobs:
         # the define evaluates to "" and the telemetry no-op path takes
         # over (see readKey() in posthog-config.ts).
         env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.build.outputs.new_version }}
+          BINARY_NAME: ${{ matrix.binary_name }}
           AGENT_RELAY_POSTHOG_KEY: ${{ vars.POSTHOG_PROJECT_KEY }}
         run: |
           mkdir -p release-binaries
@@ -252,22 +260,27 @@ jobs:
             --no-compile-autoload-dotenv \
             --no-compile-autoload-bunfig \
             --minify \
-            --target=${{ matrix.target }} \
+            --target="$TARGET" \
             --external=better-sqlite3 \
-            --define="process.env.AGENT_RELAY_VERSION=\"${{ needs.build.outputs.new_version }}\"" \
+            --define="process.env.AGENT_RELAY_VERSION=\"${VERSION}\"" \
             --define="process.env.AGENT_RELAY_POSTHOG_KEY=\"${AGENT_RELAY_POSTHOG_KEY:-}\"" \
             ./packages/cli/dist/cli/index.js \
-            --outfile release-binaries/${{ matrix.binary_name }}
+            --outfile "release-binaries/${BINARY_NAME}"
 
       - name: Test standalone target selection
         run: npm run test:standalone-target
 
       - name: Verify standalone runtime configuration
-        run: node scripts/verify-standalone-runtime-config.mjs --target "${{ matrix.target }}" "release-binaries/${{ matrix.binary_name }}"
+        env:
+          TARGET: ${{ matrix.target }}
+          BINARY_NAME: ${{ matrix.binary_name }}
+        run: node scripts/verify-standalone-runtime-config.mjs --target "$TARGET" "release-binaries/${BINARY_NAME}"
 
       - name: Verify ssh2 is bundled into binary
+        env:
+          BINARY_NAME: ${{ matrix.binary_name }}
         run: |
-          BIN="release-binaries/${{ matrix.binary_name }}"
+          BIN="release-binaries/${BINARY_NAME}"
           if ! strings "$BIN" | grep -q 'ssh-userauth'; then
             echo "FATAL: ssh2 protocol symbols missing from $BIN"
             echo "The cloud connect command will hang in the fallback path."
@@ -278,33 +291,44 @@ jobs:
 
       - name: Verify standalone MCP dispatches each request once
         if: matrix.target == 'bun-linux-x64'
-        run: node scripts/verify-standalone-mcp-single-dispatch.mjs "release-binaries/${{ matrix.binary_name }}"
+        env:
+          BINARY_NAME: ${{ matrix.binary_name }}
+        run: node scripts/verify-standalone-mcp-single-dispatch.mjs "release-binaries/${BINARY_NAME}"
 
       - name: Sign macOS binary
         if: startsWith(matrix.target, 'bun-darwin-')
-        run: scripts/sign-macos-binary.sh release-binaries/${{ matrix.binary_name }}
+        env:
+          BINARY_NAME: ${{ matrix.binary_name }}
+        run: scripts/sign-macos-binary.sh "release-binaries/${BINARY_NAME}"
 
       - name: Verify Linux binary
         if: matrix.target == 'bun-linux-x64'
+        env:
+          BINARY_NAME: ${{ matrix.binary_name }}
         run: |
-          chmod +x release-binaries/${{ matrix.binary_name }}
-          ./release-binaries/${{ matrix.binary_name }} --version
+          chmod +x "release-binaries/${BINARY_NAME}"
+          "./release-binaries/${BINARY_NAME}" --version
 
       - name: Verify macOS binary
         if: startsWith(matrix.target, 'bun-darwin-')
+        env:
+          TARGET: ${{ matrix.target }}
+          BINARY_NAME: ${{ matrix.binary_name }}
         run: |
-          if [ "${{ matrix.target }}" = "bun-darwin-arm64" ]; then
+          if [ "$TARGET" = "bun-darwin-arm64" ]; then
             EXPECTED_ARCH="arm64"
           else
             EXPECTED_ARCH="x86_64"
           fi
-          scripts/verify-macos-binary.sh release-binaries/${{ matrix.binary_name }} "$EXPECTED_ARCH" -- --version
+          scripts/verify-macos-binary.sh "release-binaries/${BINARY_NAME}" "$EXPECTED_ARCH" -- --version
 
       - name: Compress binary with gzip
+        env:
+          BINARY_NAME: ${{ matrix.binary_name }}
         run: |
-          gzip -9 -k release-binaries/${{ matrix.binary_name }}
-          echo "Uncompressed: $(du -h release-binaries/${{ matrix.binary_name }} | cut -f1)"
-          echo "Compressed: $(du -h release-binaries/${{ matrix.binary_name }}.gz | cut -f1)"
+          gzip -9 -k "release-binaries/${BINARY_NAME}"
+          echo "Uncompressed: $(du -h "release-binaries/${BINARY_NAME}" | cut -f1)"
+          echo "Compressed: $(du -h "release-binaries/${BINARY_NAME}.gz" | cut -f1)"
 
       - name: Upload compressed binary
         uses: actions/upload-artifact@v4
@@ -370,10 +394,11 @@ jobs:
 
       - name: Version all packages
         id: bump
+        env:
+          CUSTOM_VERSION: ${{ github.event.inputs.custom_version }}
+          VERSION_TYPE: ${{ github.event.inputs.version }}
+          PREID: ${{ github.event.inputs.preid }}
         run: |
-          CUSTOM_VERSION="${{ github.event.inputs.custom_version }}"
-          VERSION_TYPE="${{ github.event.inputs.version }}"
-          PREID="${{ github.event.inputs.preid }}"
           CURRENT_VERSION=$(node -p "require('./package.json').version")
           echo "Current version: $CURRENT_VERSION"
 
@@ -512,7 +537,7 @@ jobs:
       - name: Run tests
         run: npm test
 
-      # MUST come after `npm test` — its `pretest` hook reruns `npm run build`,
+      # MUST come after `npm test` — the test script reruns `npm run build`,
       # which would overwrite the injected module. And it must come before the
       # artifact upload, because that dist is what the publish matrix ships.
       #
@@ -649,8 +674,10 @@ jobs:
       - name: Dry run check
         if: github.event.inputs.dry_run == 'true'
         working-directory: packages/${{ matrix.package }}
+        env:
+          PACKAGE: ${{ matrix.package }}
         run: |
-          echo "Dry run - would publish @agent-relay/${{ matrix.package }}"
+          echo "Dry run - would publish @agent-relay/${PACKAGE}"
           npm publish --dry-run --access public --tag "$NPM_TAG" --ignore-scripts
 
       - name: Publish to NPM
@@ -841,16 +868,22 @@ jobs:
           path: bin/
 
       - name: Verify uncompressed binary
+        env:
+          BINARY_NAME: ${{ matrix.binary_name }}
+          EXPECTED_ARCH: ${{ matrix.expected_arch }}
         run: |
           echo "Testing uncompressed binary..."
-          scripts/verify-macos-binary.sh "bin/${{ matrix.binary_name }}" "${{ matrix.expected_arch }}" -- --version
+          scripts/verify-macos-binary.sh "bin/${BINARY_NAME}" "$EXPECTED_ARCH" -- --version
           echo "✓ Uncompressed binary verified"
 
       - name: Verify compressed binary
+        env:
+          BINARY_NAME: ${{ matrix.binary_name }}
+          EXPECTED_ARCH: ${{ matrix.expected_arch }}
         run: |
           echo "Testing compressed binary decompression..."
-          gunzip -c "bin/${{ matrix.binary_name }}.gz" > "/tmp/${{ matrix.binary_name }}-test"
-          scripts/verify-macos-binary.sh "/tmp/${{ matrix.binary_name }}-test" "${{ matrix.expected_arch }}" -- --version
+          gunzip -c "bin/${BINARY_NAME}.gz" > "/tmp/${BINARY_NAME}-test"
+          scripts/verify-macos-binary.sh "/tmp/${BINARY_NAME}-test" "$EXPECTED_ARCH" -- --version
           echo "✓ Compressed binary decompresses and verifies"
 
   # Gate job that requires both Linux and macOS verification to pass
@@ -997,8 +1030,10 @@ jobs:
 
       - name: Dry run check
         if: github.event.inputs.dry_run == 'true'
+        env:
+          VERSION: ${{ needs.build.outputs.new_version }}
         run: |
-          echo "Dry run - would publish agent-relay@${{ needs.build.outputs.new_version }}"
+          echo "Dry run - would publish agent-relay@${VERSION}"
           npm publish "$NPM_TARBALL" --dry-run --access public --tag "$NPM_TAG"
 
       - name: Publish to NPM
@@ -1169,6 +1204,8 @@ jobs:
 
       - name: Compact trajectories
         if: github.event.inputs.dry_run != 'true' && steps.release_tag.outputs.exists != 'true' && (github.event.inputs.package == 'all' || github.event.inputs.package == 'main')
+        env:
+          NEW_VERSION: ${{ needs.build.outputs.new_version }}
         run: |
           cp package-lock.json /tmp/release-package-lock.json
           if command -v npx &>/dev/null && [ -d ".trajectories" ]; then
@@ -1183,7 +1220,7 @@ jobs:
               if [ -n "$RELEASE_COMMITS" ]; then
                 npx agent-trajectories compact \
                   --commits "$RELEASE_COMMITS" \
-                  --output ".trajectories/compacted/release-${{ needs.build.outputs.new_version }}.json" || true
+                  --output ".trajectories/compacted/release-${NEW_VERSION}.json" || true
               fi
             fi
           fi
@@ -1192,7 +1229,7 @@ jobs:
           git config user.email "actions@github.com"
           git add .trajectories/ 2>/dev/null || true
           if ! git diff --staged --quiet; then
-            git commit -m "chore: compact trajectories for v${{ needs.build.outputs.new_version }}"
+            git commit -m "chore: compact trajectories for v${NEW_VERSION}"
           fi
           # Restore the versioned lockfile after any npx side effects.
           cp /tmp/release-package-lock.json package-lock.json
@@ -1207,14 +1244,13 @@ jobs:
       - name: Commit and tag
         if: github.event.inputs.dry_run != 'true' && steps.release_tag.outputs.exists != 'true'
         env:
+          NEW_VERSION: ${{ needs.build.outputs.new_version }}
+          IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
           GITHUB_TOKEN: ${{ steps.create_github_app_token.outputs.token }}
           PACKAGE_MODE: ${{ github.event.inputs.package }}
         run: |
           git config user.name "GitHub Actions"
           git config user.email "actions@github.com"
-
-          NEW_VERSION="${{ needs.build.outputs.new_version }}"
-          IS_PRERELEASE="${{ needs.build.outputs.is_prerelease }}"
 
           # Stage version-bumped files (must be separate from optional paths
           # because git add fails entirely if any path doesn't exist)
@@ -1440,20 +1476,35 @@ jobs:
 
     steps:
       - name: Summary
+        env:
+          VERSION: ${{ needs.build.outputs.new_version }}
+          IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+          HOTFIX: ${{ github.event.inputs.hotfix }}
+          BUILD_STATUS: ${{ needs.build.result == 'success' && '✅' || '❌' }} ${{ needs.build.result }}
+          BUILD_NODE_STATUS: ${{ needs.build-node.result }}
+          FINALIZE_RELEASE_STATUS: ${{ needs.finalize-release.result }}
+          CREATE_RELEASE_STATUS: ${{ needs.create-release.result }}
+          BUILD_STANDALONE_STATUS: ${{ needs.build-standalone.result == 'success' && '✅' || (needs.build-standalone.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.build-standalone.result }}
+          VERIFY_BINARIES_STATUS: ${{ needs.verify-binaries.result == 'success' && '✅' || (needs.verify-binaries.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.verify-binaries.result }}
+          VERIFY_STANDALONE_LINUX_STATUS: ${{ needs.verify-standalone-linux.result == 'success' && '✅' || (needs.verify-standalone-linux.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.verify-standalone-linux.result }}
+          VERIFY_STANDALONE_MACOS_STATUS: ${{ needs.verify-standalone-macos.result == 'success' && '✅' || (needs.verify-standalone-macos.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.verify-standalone-macos.result }}
+          PUBLISH_SDK_INTERNAL_DEPS_STATUS: ${{ needs.publish-sdk-internal-deps.result == 'success' && '✅' || (needs.publish-sdk-internal-deps.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.publish-sdk-internal-deps.result }}
+          PUBLISH_PACKAGES_STATUS: ${{ needs.publish-packages.result == 'success' && '✅' || (needs.publish-packages.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.publish-packages.result }}
+          PUBLISH_MAIN_STATUS: ${{ needs.publish-main.result == 'success' && '✅' || (needs.publish-main.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.publish-main.result }}
+          VERIFY_PUBLISH_STATUS: ${{ needs.verify-publish.result == 'success' && '✅' || (needs.verify-publish.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.verify-publish.result }}
         run: |
-          IS_PRERELEASE="${{ needs.build.outputs.is_prerelease }}"
-
           if [ "$IS_PRERELEASE" = "true" ]; then
             echo "## Prerelease Publish Summary" >> $GITHUB_STEP_SUMMARY
           else
             echo "## NPM Publish Summary" >> $GITHUB_STEP_SUMMARY
           fi
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Version**: \`${{ needs.build.outputs.new_version }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "**NPM Tag**: \`${{ github.event.inputs.tag }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Version**: \`${VERSION}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**NPM Tag**: \`${NPM_TAG}\`" >> $GITHUB_STEP_SUMMARY
           echo "**Prerelease**: \`$IS_PRERELEASE\`" >> $GITHUB_STEP_SUMMARY
-          echo "**Dry Run**: \`${{ github.event.inputs.dry_run }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "**Hotfix**: \`${{ github.event.inputs.hotfix }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Dry Run**: \`${DRY_RUN}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Hotfix**: \`${HOTFIX}\`" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           if [ "$IS_PRERELEASE" = "true" ]; then
             echo "> Users running \`npm install agent-relay\` or \`install.sh\` are **NOT** affected by this prerelease." >> $GITHUB_STEP_SUMMARY
@@ -1462,22 +1513,22 @@ jobs:
           echo "### Results" >> $GITHUB_STEP_SUMMARY
           echo "| Stage | Status |" >> $GITHUB_STEP_SUMMARY
           echo "|-------|--------|" >> $GITHUB_STEP_SUMMARY
-          echo "| Build | ${{ needs.build.result == 'success' && '✅' || '❌' }} ${{ needs.build.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Build Node | ${{ needs.build-node.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Finalize Release | ${{ needs.finalize-release.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Release Assets | ${{ needs.create-release.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Build Standalone (Bun) | ${{ needs.build-standalone.result == 'success' && '✅' || (needs.build-standalone.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.build-standalone.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Verify Binaries | ${{ needs.verify-binaries.result == 'success' && '✅' || (needs.verify-binaries.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.verify-binaries.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Verify Standalone (Linux) | ${{ needs.verify-standalone-linux.result == 'success' && '✅' || (needs.verify-standalone-linux.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.verify-standalone-linux.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Verify Standalone (macOS) | ${{ needs.verify-standalone-macos.result == 'success' && '✅' || (needs.verify-standalone-macos.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.verify-standalone-macos.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Publish SDK Internal Deps | ${{ needs.publish-sdk-internal-deps.result == 'success' && '✅' || (needs.publish-sdk-internal-deps.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.publish-sdk-internal-deps.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Publish Packages | ${{ needs.publish-packages.result == 'success' && '✅' || (needs.publish-packages.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.publish-packages.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Publish Main | ${{ needs.publish-main.result == 'success' && '✅' || (needs.publish-main.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.publish-main.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Post-Publish Verify | ${{ needs.verify-publish.result == 'success' && '✅' || (needs.verify-publish.result == 'skipped' && '⏭️' || '❌') }} ${{ needs.verify-publish.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Build | ${BUILD_STATUS} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Build Node | ${BUILD_NODE_STATUS} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Finalize Release | ${FINALIZE_RELEASE_STATUS} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Release Assets | ${CREATE_RELEASE_STATUS} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Build Standalone (Bun) | ${BUILD_STANDALONE_STATUS} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Verify Binaries | ${VERIFY_BINARIES_STATUS} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Verify Standalone (Linux) | ${VERIFY_STANDALONE_LINUX_STATUS} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Verify Standalone (macOS) | ${VERIFY_STANDALONE_MACOS_STATUS} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Publish SDK Internal Deps | ${PUBLISH_SDK_INTERNAL_DEPS_STATUS} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Publish Packages | ${PUBLISH_PACKAGES_STATUS} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Publish Main | ${PUBLISH_MAIN_STATUS} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Post-Publish Verify | ${VERIFY_PUBLISH_STATUS} |" >> $GITHUB_STEP_SUMMARY
           if [ "$IS_PRERELEASE" = "true" ]; then
             echo "" >> $GITHUB_STEP_SUMMARY
             echo "### Next Steps" >> $GITHUB_STEP_SUMMARY
-            echo "1. Deploy to staging: Run **Deploy Staging** workflow in relay-cloud with \`relay_version=${{ needs.build.outputs.new_version }}\`" >> $GITHUB_STEP_SUMMARY
+            echo "1. Deploy to staging: Run **Deploy Staging** workflow in relay-cloud with \`relay_version=${VERSION}\`" >> $GITHUB_STEP_SUMMARY
             echo "2. Test on staging environment" >> $GITHUB_STEP_SUMMARY
             echo "3. If validated, run this workflow again with \`version=patch/minor/major\` and \`tag=latest\` for the stable release" >> $GITHUB_STEP_SUMMARY
           fi

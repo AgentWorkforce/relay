@@ -32,15 +32,15 @@ describe('describeError', () => {
   });
 
   it('redacts credentials in the JSON fallback', () => {
-    const described = describeError({ status: 401, workspaceKey: 'rk_live_supersecret' });
-    expect(described).not.toContain('rk_live_supersecret');
+    const described = describeError({ status: 401, workspaceKey: 'rk_live_super_secret' });
+    expect(described).not.toContain('rk_live_super_secret');
     expect(described).toContain('[redacted]');
   });
 
   it('redacts a credential echoed back inside the message text', () => {
     // A server error payload is free to quote whatever was sent to it, and that
     // text is lifted out whole — key-name redaction cannot reach it.
-    expect(describeError({ status: 401, message: 'invalid key rk_live_abcdefghij1234' })).toBe(
+    expect(describeError({ status: 401, message: 'invalid key rk_live_fixture_key_1234' })).toBe(
       'invalid key rk_live_…1234 (status 401)'
     );
     expect(describeError(new Error('enroll failed for nt_live_0123456789abcdef'))).toBe(

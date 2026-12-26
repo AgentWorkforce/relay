@@ -772,7 +772,7 @@ mod tests {
     #[test]
     fn the_snapshot_never_carries_a_key() {
         let workspace = Workspace {
-            key: crate::relay::workspace::Secret::new("rk_live_secret0000"),
+            key: crate::relay::workspace::Secret::new("rk_live_secret_key"),
             base_url: "https://cast.agentrelay.com".into(),
             workspace_id: Some("rw_1".into()),
             source: Default::default(),

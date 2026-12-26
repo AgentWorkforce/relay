@@ -8,6 +8,7 @@ npm run test
 npm run build
 ```
 
+- `.npmrc` sets `ignore-scripts=true`, so npm runs no dependency install scripts and no `pre*`/`post*` hooks (`prepack` included). Call every step explicitly from the script that needs it, and run `npm run build` before `npm pack`. Before a raw `bun build` of the CLI, run `npm run rebuild:native` to compile the addons ssh2 needs.
 - Work on a feature branch. Never push directly to `main`. Merge routine PRs cleanly after independent review and green required CI on the exact final head. Keep owner approval for gated actions (see Agency and guidance).
 - Keep `.agentworkforce/trajectories/` tracked. Use the existing Trail workflow without copying its CLI manual here.
 - Start user-visible PR titles with a conventional type such as `feat(cli):` or `fix(cli):` and describe the impact. Use `!:` or `changelog:major` for breaking changes, `changelog:minor` to raise the pending level to Minor, and `changelog:skip` to omit an entry from the generated `CHANGELOG.md`. [Changelog records](changelog.d/README.md) explains how CI uses these titles and labels.

@@ -446,7 +446,7 @@ async fn mobile_owner_roundtrip_preserves_authority_and_idle_poll_is_local() {
     forged.agent_id = "not-a-member-of-this-session".into();
     assert!(core.mobile_handoff_binding(&forged).await.is_none());
     forged = alias_view.clone();
-    forged.workspace_key = Some(Secret::new("rk_live_anotherworkspace"));
+    forged.workspace_key = Some(Secret::new("rk_live_another_workspace"));
     assert!(core.mobile_handoff_binding(&forged).await.is_none());
     assert_eq!(
         bridge.handle(4100, uid, &poll).await.unwrap(),
