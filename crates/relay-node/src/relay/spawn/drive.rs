@@ -467,7 +467,7 @@ impl Core {
         };
         let requester = notice
             .approvable
-            .then(|| self.approving_requester(registration))
+            .then(|| self.requester_to_notify(registration))
             .flatten();
         let text = self.approval_plan(
             registration,
@@ -562,6 +562,11 @@ impl Core {
     /// - a request that is not approvable (a choice, form, input or local
     ///   verification), which the spawning agent may never answer.
     ///
+    /// While the organization holds messages from senders who are not its
+    /// admins and does not count the spawning agent's name among them, the
+    /// spawning agent may not answer either (`requester_to_notify`, read
+    /// again here just before the send), so the owner is sent it.
+    ///
     /// A failed lookup or send leaves it pending for a retry and eventual
     /// expiry.
     pub(crate) async fn send_approval(
@@ -584,7 +589,12 @@ impl Core {
                     .holds_name(registration, &requester.name, &requester.agent_id)
                     .await
                 {
-                    Some(true) => Some((requester.name, requester.agent_id)),
+                    Some(true) if self.organization_names_admin(&requester.name) => {
+                        Some((requester.name, requester.agent_id))
+                    }
+                    // An organization hold begun since keeps the spawning
+                    // agent from answering: no one else could.
+                    Some(true) => self.verified_owner(registration).await,
                     // Not asked yet: send it again later.
                     None => return false,
                     // The spawning agent is gone: no one else could answer.
@@ -1140,7 +1150,11 @@ impl Core {
     /// session's requests: the machine owner's native-input and requester-
     /// approval settings permit it, the explicit profile does not restrict
     /// it to the owner, the session is not taken over, and its requester's
-    /// immutable id is known. Teammates and other agents never may.
+    /// immutable id is known. Teammates and other agents never may. While
+    /// the organization holds messages, its answer is taken only when the
+    /// delivery policy would deliver that reply (`approver`), and it is
+    /// named in and sent approval DMs only when the organization counts its
+    /// name among its admins (`requester_to_notify`).
     pub(crate) fn approving_requester(
         &self,
         registration: &Registration,
@@ -1168,6 +1182,26 @@ impl Core {
             && self
                 .store
                 .read(|store| super::settings::requester_approvals(store, development))
+    }
+
+    /// The spawning agent an approval DM about a request of `registration`
+    /// names and is sent to: [`Self::approving_requester`], and, while the
+    /// organization holds messages from senders who are not its admins,
+    /// only when the organization counts its name among them (as
+    /// `leader_try` treats a leader). Read again at each try: the text is
+    /// fixed by the first (`approval_plan`), the copy follows the hold.
+    pub(crate) fn requester_to_notify(
+        &self,
+        registration: &Registration,
+    ) -> Option<SpawnRequester> {
+        self.approving_requester(registration)
+            .filter(|requester| self.organization_names_admin(&requester.name))
+    }
+
+    /// Whether the organization's hold, while there is one, counts `name`
+    /// among its admins. Without a hold, always.
+    fn organization_names_admin(&self, name: &str) -> bool {
+        self.claude_delivery.organization_admin_name(name) != Some(false)
     }
 
     /// Whether `reference` is one of `registration`'s open requests, and
@@ -1243,11 +1277,14 @@ impl Core {
     /// Who may answer `reference` with `delivery`: the verified owner's
     /// direct message; a workspace leader's, when leaders may answer and the
     /// reference is an open request that may be approved
-    /// (`approving_leader`); or the spawning agent's when it may answer and
-    /// the reference is an open request that may be approved. A leader's or
-    /// requester's reply to anything else (an answered, expired or ended
-    /// request, or one a leader may not answer) is an ordinary message, so a
-    /// session that ended still says so.
+    /// (`approving_leader`); or the spawning agent's when it may answer
+    /// (`approving_requester`), the reference is an open request that may be
+    /// approved, and the organization's hold, while there is one, would
+    /// deliver the message (`organization_admits`, checked before and after
+    /// the request is read). A leader's or requester's reply to anything
+    /// else (an answered, expired or ended request, one a leader may not
+    /// answer, or one the hold keeps) is an ordinary message, so a session
+    /// that ended still says so and the hold keeps it for the person.
     async fn approver(
         &self,
         registration: &Registration,
@@ -1270,8 +1307,15 @@ impl Core {
             return Some(Approver::Delegate(delegate));
         }
         let requester = self.approving_requester(registration)?;
+        if !direct_from(delivery, Some(&requester.agent_id))
+            || !self.organization_admits(registration, delivery)
+        {
+            return None;
+        }
         let open = self.open_request(registration, reference).await == Some(true);
-        (open && direct_from(delivery, Some(&requester.agent_id)))
+        // Reading the request can take a while: an organization hold begun
+        // meanwhile makes no approver.
+        (open && self.organization_admits(registration, delivery))
             .then_some(Approver::Requester(requester))
     }
 

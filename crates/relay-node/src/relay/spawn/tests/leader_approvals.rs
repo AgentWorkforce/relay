@@ -2198,3 +2198,6 @@ async fn interactive_approvals_and_full_access_choices_go_to_the_owner() {
     assert_eq!(recipients, [f.owner.name.clone(), f.owner.name.clone()]);
     assert!(codex_drive::unforwarded(THREAD).is_empty());
 }
+
+// The same hold for the agent that spawned the session.
+mod requester_hold;
