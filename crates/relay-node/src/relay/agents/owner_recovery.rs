@@ -61,6 +61,7 @@ fn candidate_for(
     };
     if row.name != snapshot.name
         || row.target != snapshot.target
+        || row.machine_prefix != snapshot.machine_prefix
         || row.cleared != snapshot.cleared
         || row.registered_target != snapshot.registered_target
     {
@@ -450,6 +451,81 @@ mod tests {
         store.registrations[0].registered_target = None;
         assert!(matches!(
             candidate_for(&store, &original, &account, &workspace, "test-desk"),
+            Candidate::Settled
+        ));
+    }
+
+    #[test]
+    fn a_prefix_change_retries_only_while_the_current_row_is_recoverable() {
+        let snapshot: Registration = serde_json::from_value(json!({
+            "name": "antigravity-chat",
+            "agentID": "agent",
+            "target": {"kind": "antigravity", "id": "conversation"},
+            "baseURL": "https://cast.test",
+            "registeredAt": "2026-12-26T00:00:00Z",
+            "workspaceKey": "rk_live_here",
+            "machinePrefix": "old-desk"
+        }))
+        .unwrap();
+        let key = Secret::new("rk_live_here");
+        let workspace = Workspace {
+            key: key.clone(),
+            base_url: "https://cast.test".into(),
+            workspace_id: Some("rw_here".into()),
+            source: WorkspaceSource::Cloud,
+            control_url: None,
+            gate_url: None,
+        };
+        let account = CloudAccount {
+            site_url: "https://agentrelay.test".into(),
+            workspace_id: "cloud-here".into(),
+            user_id: Some("person".into()),
+        };
+        let mut store = Store {
+            cloud: Some(CloudWorkspace {
+                key,
+                base_url: workspace.base_url.clone(),
+                workspace_id: workspace.workspace_id.clone(),
+                account_workspace_id: Some(account.workspace_id.clone()),
+                ..Default::default()
+            }),
+            registrations: vec![snapshot.clone()],
+            ..Default::default()
+        };
+        store.agent_owners.insert(
+            "agent".into(),
+            AgentOwner {
+                user_id: "person".into(),
+                workspace_id: Some(account.workspace_id.clone()),
+            },
+        );
+        store
+            .tokens
+            .insert(snapshot.name.clone(), Secret::new("token"));
+
+        store.registrations[0].machine_prefix = Some("new-desk".into());
+        assert_ne!(
+            snapshot.direct_address("new-desk"),
+            store.registrations[0].direct_address("new-desk"),
+        );
+        assert!(matches!(
+            candidate_for(&store, &snapshot, &account, &workspace, "new-desk"),
+            Candidate::Changed
+        ));
+        assert!(matches!(
+            candidate_for(
+                &store,
+                &store.registrations[0],
+                &account,
+                &workspace,
+                "new-desk"
+            ),
+            Candidate::Ready(_, _, _)
+        ));
+
+        store.registrations[0].machine_prefix = Some("foreign-desk".into());
+        assert!(matches!(
+            candidate_for(&store, &snapshot, &account, &workspace, "new-desk"),
             Candidate::Settled
         ));
     }
