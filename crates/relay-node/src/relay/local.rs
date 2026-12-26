@@ -1609,7 +1609,8 @@ impl LocalInjector {
                 claude::terminal_session(&self.config.claude, &*self.table, &target.id)
                     .is_some_and(|session| session.can_reply())
             }
-            SessionKind::ClaudeCloud | SessionKind::Copilot => false,
+            // A T3 Code thread has no local caller to reply as it.
+            SessionKind::ClaudeCloud | SessionKind::Copilot | SessionKind::T3 => false,
             SessionKind::Antigravity => crate::relay::antigravity::session(
                 &self.config.antigravity,
                 &*self.table,

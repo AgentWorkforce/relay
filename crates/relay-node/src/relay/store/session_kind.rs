@@ -93,6 +93,11 @@ pub enum SessionKind {
     /// `~/.gemini/config/hooks.json` (`relay::antigravity`).
     #[serde(rename = "antigravity")]
     Antigravity,
+    /// A T3 Code thread Agent Relay launched through T3 Code's own `/mcp`
+    /// server (`harness::t3`), named `<environmentId>/<threadId>`. Opt-in:
+    /// only a core built with a T3 Code access plugin starts one.
+    #[serde(rename = "t3")]
+    T3,
 }
 
 impl SessionKind {
@@ -115,6 +120,7 @@ impl SessionKind {
             SessionKind::Pi => "pi",
             SessionKind::Omp => "omp",
             SessionKind::Antigravity => "antigravity",
+            SessionKind::T3 => "t3",
         }
     }
 
@@ -142,6 +148,8 @@ impl Target {
         match self.kind {
             SessionKind::ClaudeCloud | SessionKind::OpenClaw | SessionKind::Hermes => None,
             SessionKind::Pi | SessionKind::Omp => None,
+            // Its transcript lives in T3 Code's own database.
+            SessionKind::T3 => None,
             kind => Some(format!("{}:{}", kind.source(), self.id)),
         }
     }

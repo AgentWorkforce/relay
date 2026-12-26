@@ -122,6 +122,11 @@ impl LocalInjector {
                 managed::OpenClawHarness::new(shared).deliver(target, &message)
             }
             SessionKind::Hermes => managed::HermesHarness::new(shared).deliver(target, &message),
+            // Delivered by its spawn facet (`harness::t3`) only.
+            SessionKind::T3 => InjectOutcome::Refused(
+                "A T3 Code thread takes messages only through the agent Agent Relay started in it."
+                    .into(),
+            ),
         }
     }
 }

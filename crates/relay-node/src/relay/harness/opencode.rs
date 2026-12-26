@@ -445,6 +445,7 @@ mod windows_tests {
             uid: 0,
             environment: None,
             systemd_run: None,
+            t3_code: None,
             antigravity: None,
             opencode_owner_socket: None,
         };

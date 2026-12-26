@@ -201,6 +201,7 @@ fn partition_order(partition: SessionPartition) -> u8 {
         SessionPartition::Hermes => 11,
         SessionPartition::Copilot => 9,
         SessionPartition::Antigravity => 13,
+        SessionPartition::T3 => 14,
     }
 }
 
