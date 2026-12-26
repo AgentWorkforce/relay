@@ -124,15 +124,22 @@ impl Core {
         let candidate = || {
             self.store.read(|store| {
                 let row = store.registration_named(&registration.name)?;
-                if row.agent_id != registration.agent_id || row.target != registration.target {
+                if row.agent_id != registration.agent_id
+                    || row.target != registration.target
+                    || row.cleared != registration.cleared
+                {
                     return None;
                 }
                 let (owner, token) =
                     recoverable_owner(store, row, &account, &workspace, &self.machine_prefix)?;
-                Some((owner.clone(), token.clone()))
+                Some((owner.clone(), token.clone(), row.registered_target.clone()))
             })
         };
-        let Some((owner, token)) = candidate() else {
+        let Some((owner, token, registered_target)) = candidate() else {
+            return Recovery::Settled;
+        };
+        let Some(published_target) = published_target(registration, registered_target.as_ref())
+        else {
             return Recovery::Settled;
         };
         let scope = self.relaycast_scope(&workspace.base_url, &workspace.key);
@@ -153,7 +160,7 @@ impl Core {
             Err(error) => return after(&error),
         };
         let address = registration.direct_address(&self.machine_prefix);
-        if !owner_missing(&record, registration, &address, &owner) {
+        if !owner_missing(&record, registration, published_target, &address, &owner) {
             return Recovery::Settled;
         }
         // Only the write excludes this agent's other roster updates: a slow
@@ -166,7 +173,7 @@ impl Core {
             || self.plugins.cloud.account().as_ref() != Some(&account)
             || self.plugins.cloud.identity_sync_generation() != generation
             || !self.plugins.cloud.may_sync_identities()
-            || candidate().as_ref() != Some(&(owner.clone(), token))
+            || candidate().as_ref() != Some(&(owner.clone(), token, registered_target.clone()))
         {
             // Changed while Relaycast was asked: the next pass starts over.
             return Recovery::Pending;
@@ -184,8 +191,8 @@ impl Core {
                 Some(json!({
                     "expected_agent_id": registration.agent_id,
                     "expected_address": address,
-                    "expected_session_id": registration.target.id,
-                    "expected_session_kind": registration.target.kind.as_str(),
+                    "expected_session_id": published_target.id,
+                    "expected_session_kind": published_target.kind.as_str(),
                     "expected_workspace_id": workspace_id,
                     "cloud_user_id": owner.user_id,
                     "cloud_workspace_id": account.workspace_id,
@@ -235,6 +242,7 @@ fn after(error: &RelayError) -> Recovery {
 fn owner_missing(
     record: &Value,
     registration: &Registration,
+    published_target: &crate::relay::store::Target,
     address: &str,
     owner: &AgentOwner,
 ) -> bool {
@@ -244,12 +252,22 @@ fn owner_missing(
         && record["name"].as_str() == Some(registration.name.as_str())
         && record["address"].as_str() == Some(address)
         && metadata["source"] == "relay-desktop"
-        && metadata["session_kind"] == registration.target.kind.as_str()
-        && metadata["session_id"].as_str() == Some(registration.target.id.as_str())
+        && metadata["session_kind"] == published_target.kind.as_str()
+        && metadata["session_id"].as_str() == Some(published_target.id.as_str())
         && unset("owner_hash")
         && (unset("cloud_user_id") || metadata["cloud_user_id"].as_str() == Some(&owner.user_id))
         && (unset("cloud_workspace_id")
             || metadata["cloud_workspace_id"].as_str() == owner.workspace_id.as_deref())
+}
+
+fn published_target<'a>(
+    registration: &'a Registration,
+    registered_target: Option<&'a crate::relay::store::Target>,
+) -> Option<&'a crate::relay::store::Target> {
+    match registration.cleared {
+        None => Some(&registration.target),
+        Some(_) => registered_target.filter(|original| original.kind == registration.target.kind),
+    }
 }
 
 fn recoverable_owner<'a>(

@@ -1269,6 +1269,7 @@ mod key_migration_tests {
             alias: None,
             retired_aliases: None,
             cleared: None,
+            registered_target: None,
             gate: None,
             control_url: None,
         }

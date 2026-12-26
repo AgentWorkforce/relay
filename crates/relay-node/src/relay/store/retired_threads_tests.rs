@@ -43,6 +43,7 @@ fn registration(name: &str, target: Target, registered_ms: i64) -> Registration 
         alias: None,
         retired_aliases: None,
         cleared: None,
+        registered_target: None,
         gate: None,
         control_url: None,
     }

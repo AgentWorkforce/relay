@@ -125,9 +125,7 @@ impl Core {
                 if store.registration_for(new).is_some() {
                     continue;
                 }
-                registration.target = new.clone();
-                registration.cleared = Some(*at_ms);
-                registration.missing_since = None;
+                registration.follow_clear(old, new, *at_ms);
                 moved.push((registration.display_name().to_owned(), new.clone()));
                 store.update(registration);
             }

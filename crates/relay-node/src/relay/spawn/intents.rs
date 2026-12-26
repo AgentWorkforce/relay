@@ -199,6 +199,7 @@ impl Intent {
             alias: None,
             retired_aliases: None,
             cleared: None,
+            registered_target: None,
             gate: None,
             spawn: Some(SpawnOrigin {
                 node_id: node_id.to_string(),

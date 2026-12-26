@@ -28,7 +28,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- fix(relay-node): restore verified historical owners of Antigravity and other Desktop registrations after reconnect, preserving their identity and messages (#2556)
 - fix(relay-node): send Codex 0.180&#39;s async questions to the owner&#39;s inbox (#2570, miyaontherelay, 2026-12-25)
 - fix(relay-node): say why a Codex spawn&#39;s app-server closed the proxy (#2569, miyaontherelay, 2026-12-25)
 - fix(relay-node): start OpenCode spawns on nodes that launch OpenCode through a shim (#2568, miyaontherelay, 2026-12-25)

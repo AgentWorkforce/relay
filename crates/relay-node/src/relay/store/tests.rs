@@ -37,6 +37,7 @@ fn registration(name: &str, target: Target) -> Registration {
         alias: None,
         retired_aliases: None,
         cleared: None,
+        registered_target: None,
         gate: None,
         control_url: None,
     }
@@ -48,6 +49,27 @@ fn fresh(name: &str) -> Registration {
 
 fn token(value: &str) -> Secret {
     Secret::new(value)
+}
+
+#[test]
+fn verified_clear_retains_the_original_published_session_across_successors() {
+    let first = Target::new(SessionKind::ClaudeTerminal, random_uuid());
+    let second = Target::new(SessionKind::ClaudeTerminal, random_uuid());
+    let third = Target::new(SessionKind::ClaudeTerminal, random_uuid());
+    let mut row = registration("claude", first.clone());
+    row.follow_clear(&first, &second, 100);
+    assert_eq!(row.target, second);
+    assert_eq!(row.registered_target, Some(first.clone()));
+    let mut restored: Registration =
+        serde_json::from_value(serde_json::to_value(row).unwrap()).unwrap();
+    restored.follow_clear(&second, &third, 200);
+    assert_eq!(restored.target, third);
+    assert_eq!(restored.registered_target, Some(first));
+
+    let mut old_moved = registration("older-claude", second.clone());
+    old_moved.cleared = Some(100);
+    old_moved.follow_clear(&second, &third, 200);
+    assert!(old_moved.registered_target.is_none());
 }
 
 #[test]

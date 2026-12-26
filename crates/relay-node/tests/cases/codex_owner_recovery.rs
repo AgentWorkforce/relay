@@ -1,10 +1,10 @@
 use super::{
     eventually, eventually_for, json, session, signed_in, Arc, DeliveryTiming, Duration, Harness,
-    SessionKind, ANTIGRAVITY, CODEX, PERSON,
+    SessionKind, ANTIGRAVITY, CLAUDE, CODEX, PERSON,
 };
 use agent_relay_node::relay::{
     local_methods::discovered_sessions, people::identity_hash, sdk_gaps, state::Verification,
-    workspace::Secret,
+    store::Target, workspace::Secret,
 };
 use serde_json::Value;
 use std::sync::atomic::Ordering;
@@ -110,6 +110,65 @@ fn drop_owner(metadata: &mut Value) {
     for field in ["owner_hash", "cloud_user_id", "cloud_workspace_id"] {
         metadata.remove(field);
     }
+}
+
+#[tokio::test]
+async fn a_cleared_claude_chat_requires_its_original_published_binding() {
+    const NAME: &str = "claude-cleared-incumbent";
+    const RECOVER: &str = "/v1/agents/claude-cleared-incumbent/desktop-owner-recovery";
+    const SUCCESSOR: &str = "2926d663-97e5-49f6-8fc3-7d3b7239b612";
+    let harness =
+        ownerless_registration(Harness::signed_in().await, "claude-terminal", CLAUDE, NAME).await;
+    let original = harness.fake.agent(NAME).unwrap();
+    let (_, old_message_id) = harness.fake.send_dm(PERSON, NAME, "prior message");
+    harness.sessions.0.lock().unwrap()[1].target =
+        Target::new(SessionKind::ClaudeTerminal, SUCCESSOR);
+    harness
+        .core
+        .store
+        .update(|store| {
+            let mut row = store.registration_named(NAME).unwrap().clone();
+            row.target = Target::new(SessionKind::ClaudeTerminal, SUCCESSOR);
+            row.cleared = Some(100);
+            // A legacy row already moved by /clear cannot prove its predecessor.
+            store.update(row);
+        })
+        .unwrap();
+    harness.core.credit_agents().await;
+    assert!(harness.fake.calls("POST", RECOVER).is_empty());
+
+    harness
+        .core
+        .store
+        .update(|store| {
+            let mut row = store.registration_named(NAME).unwrap().clone();
+            row.registered_target = Some(Target::new(SessionKind::ClaudeTerminal, CLAUDE));
+            store.update(row);
+        })
+        .unwrap();
+    harness.core.credit_agents().await;
+    eventually("cleared Claude owner recovered", || {
+        harness.fake.agent(NAME).unwrap().metadata["owner_hash"] == identity_hash("user-1")
+    })
+    .await;
+    let calls = harness.fake.calls("POST", RECOVER);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].body["expected_session_id"], CLAUDE);
+    assert_eq!(calls[0].body["expected_session_kind"], "claude-terminal");
+    let recovered = harness.fake.agent(NAME).unwrap();
+    assert_eq!(recovered.id, original.id);
+    assert_eq!(recovered.address, original.address);
+    assert_eq!(recovered.metadata["owner_hash"], identity_hash("user-1"));
+    let agent = sdk_gaps::http(&harness.fake.base_url, &Secret::new(original.token)).unwrap();
+    let conversations = sdk_gaps::dm_conversations(&agent).await.unwrap();
+    let conversation_id = conversations[0]["id"].as_str().unwrap();
+    let history = sdk_gaps::dm_messages(&agent, conversation_id, 10, None)
+        .await
+        .unwrap();
+    assert!(history
+        .iter()
+        .any(|message| message["id"] == old_message_id));
+    harness.stop().await;
 }
 
 #[tokio::test]
