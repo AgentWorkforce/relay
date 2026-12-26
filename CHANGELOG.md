@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - feat(relay-node): keep a Cloud answer&#39;s Retry-After (#2513, miyaontherelay, 2026-12-21)
 - feat(relay-node): accept an optional source on SessionOverviewParams (#2511, miyaontherelay, 2026-12-21)
 
+### Changed
+
+- Scope Codex join hooks and hints to the Desktop profile (#2424, AgentRelayBot, 2026-12-26)
+
 ### Fixed
 
 - fix(relay-node): send Codex 0.180&#39;s async questions to the owner&#39;s inbox (#2570, miyaontherelay, 2026-12-25)
