@@ -19,7 +19,7 @@ use agent_relay_node::relay::workspace::Secret;
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -468,6 +468,7 @@ pub struct FakeInjector {
     pub message_outcomes: Mutex<HashMap<String, InjectOutcome>>,
     pub connect_observed: Mutex<Vec<String>>,
     pub hint: Mutex<Option<String>>,
+    pub reply_socket: Mutex<Option<PathBuf>>,
     pub note: Mutex<Option<String>>,
     pub answers: Mutex<HashMap<String, String>>,
     pub hold: AtomicBool,
@@ -565,18 +566,27 @@ impl Injector for FakeInjector {
 
     fn reply_hint(
         &self,
-        _: &Target,
+        target: &Target,
         to: Option<&str>,
         address: Option<&str>,
         reply_to: &str,
     ) -> Option<String> {
-        self.hint.lock().unwrap().as_ref().map(|hint| {
-            format!(
+        if let Some(hint) = self.hint.lock().unwrap().as_ref() {
+            return Some(format!(
                 "{hint} to={} address={} reply_to={reply_to}",
                 to.unwrap_or("-"),
                 address.unwrap_or("-")
-            )
-        })
+            ));
+        }
+        self.reply_hint_with_token(target, to, address, reply_to, None)
+    }
+
+    fn relay_socket(&self, _: &Target) -> Option<(PathBuf, bool)> {
+        self.reply_socket
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|path| (path, false))
     }
 
     fn final_answer(&self, _: &Target, message_ref: &str) -> Option<String> {

@@ -81,6 +81,7 @@ mod settings;
 mod socket_path;
 pub(crate) use caller::caller_session;
 use connect_send::ConnectSendKey;
+pub(crate) use hints::probe_reply_hint;
 pub use hints::shell_quote;
 pub(crate) use hints::{
     curl_hint, probe_session_command, probe_socket_command, probe_socket_command_with_body,
