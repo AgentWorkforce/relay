@@ -1040,11 +1040,7 @@ async function createTarball(rootDir: string): Promise<Buffer> {
     const files = gitFiles.split('\0').filter(Boolean);
     if (files.length > 0) {
       const tarStream = tar.create({ gzip: true, cwd: absoluteRoot, portable: true }, files);
-      const chunks: Buffer[] = [];
-      for await (const chunk of tarStream) {
-        chunks.push(Buffer.from(chunk as Uint8Array));
-      }
-      return Buffer.concat(chunks);
+      return await readTarStream(tarStream);
     }
   } catch {
     // Not a git repo or git not available — fall back to ignore-based filter
@@ -1065,12 +1061,12 @@ async function createTarball(rootDir: string): Promise<Buffer> {
     ['.']
   );
 
-  const chunks: Buffer[] = [];
-  for await (const chunk of tarStream) {
-    chunks.push(Buffer.from(chunk as Uint8Array));
-  }
+  return readTarStream(tarStream);
+}
 
-  return Buffer.concat(chunks);
+// tar 8 returns a web ReadableStream, which not every TypeScript lib types as async-iterable.
+async function readTarStream(stream: ReadableStream<Uint8Array>): Promise<Buffer> {
+  return Buffer.from(await new Response(stream).arrayBuffer());
 }
 
 async function buildIgnoreMatcher(rootDir: string): Promise<ignore.Ignore> {

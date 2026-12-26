@@ -84,7 +84,6 @@
     "@agent-assistant/telemetry": "^0.4.35",
     "@eslint/js": "^10.0.1",
     "@relaycast/sdk": "^8.0.7",
-    "@relayfile/relay-helpers": "^0.4.6",
     "@relayflows/sdk": "2.0.66",
     "@types/node": "^22.19.3",
     "@types/ssh2": "^1.15.5",
@@ -109,6 +108,8 @@
   "overrides": {
     "brace-expansion": "^5.0.9",
     "cheerio": {
+      "css-what": "^8.1.0",
+      "parse5": "^8.1.1",
       "undici": "^7.29.0"
     },
     "flatted": "^3.4.2",
@@ -120,7 +121,7 @@
     "postcss": "^8.5.23",
     "shell-quote": "^1.10.0",
     "smol-toml": "^1.7.1",
-    "tar": "^7.5.22",
+    "tar": "^8.2.0",
     "@relayflows/sdk": {
       "re2js": "2.8.7",
       "@agent-relay/sdk": "18.25.0"
