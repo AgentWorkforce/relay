@@ -831,7 +831,9 @@ async fn a_send_or_a_wake_reads_the_listing_again() {
     core.history(&address, None).await.unwrap();
     assert_eq!(listings(), 1);
 
-    core.send_as_person(&address, "hello", None).await.unwrap();
+    core.send_as_person(&address, "hello", None, &[])
+        .await
+        .unwrap();
     core.history(&address, None).await.unwrap();
     assert_eq!(listings(), 2);
 
@@ -1067,7 +1069,9 @@ async fn a_listing_read_before_a_send_is_not_kept_after_it() {
     // The listing is read; before its answer arrives, a send drops the
     // kept listing.
     reached.notified().await;
-    core.send_as_person(&named, "hello", None).await.unwrap();
+    core.send_as_person(&named, "hello", None, &[])
+        .await
+        .unwrap();
     release.notify_one();
     // The answer is still returned to its caller, but not kept.
     let history = reading.await.unwrap().unwrap();

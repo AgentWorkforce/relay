@@ -233,6 +233,41 @@ impl Harness {
         usage: Option<Arc<UsageRecorder>>,
         spawner: Option<Arc<dyn agent_relay_node::relay::spawn::launch::Spawner>>,
     ) -> Harness {
+        Self::start_with_env(cloud, prepare, delivery_timing, usage, spawner, |_| {
+            Vec::new()
+        })
+        .await
+    }
+
+    /// Signed in, with `env` adding to the core's environment; it is given
+    /// the temporary home folder.
+    async fn signed_in_with_env(env: impl FnOnce(&Path) -> Vec<(String, String)>) -> Harness {
+        Self::start_with_env(
+            |fake| Some(signed_in(fake)),
+            |_, _| {},
+            DeliveryTiming {
+                safety_poll: Duration::from_millis(150),
+                fast_poll: Duration::from_millis(100),
+                heartbeat: Duration::from_secs(3600),
+                retry_unit: Duration::from_millis(20),
+                replies: Duration::from_millis(50),
+                ..DeliveryTiming::default()
+            },
+            None,
+            None,
+            |home| env(home),
+        )
+        .await
+    }
+
+    async fn start_with_env(
+        cloud: impl FnOnce(&FakeRelaycast) -> Option<Arc<FakeCloud>>,
+        prepare: impl FnOnce(&Path, &FakeRelaycast),
+        delivery_timing: DeliveryTiming,
+        usage: Option<Arc<UsageRecorder>>,
+        spawner: Option<Arc<dyn agent_relay_node::relay::spawn::launch::Spawner>>,
+        extra_env: impl FnOnce(&Path) -> Vec<(String, String)>,
+    ) -> Harness {
         let fake = FakeRelaycast::start(Behaviour::default()).await;
         let cloud = cloud(&fake);
         let temp = tempfile::tempdir().unwrap();
@@ -260,6 +295,7 @@ impl Harness {
         let socket = home.join("run/core.sock");
         let mut env = BTreeMap::new();
         env.insert("RELAYCAST_URL".to_string(), fake.base_url.clone());
+        env.extend(extra_env(&home));
         let config = Config {
             paths: CorePaths::for_socket(socket.clone()).unwrap(),
             home: home.clone(),
@@ -4288,6 +4324,489 @@ async fn an_exact_address_history_needs_immutable_proof() {
         .error("messages.send", json!({"to": "reviewer", "text": "   "}))
         .await;
     assert_eq!(kind, "invalid_params");
+    h.stop().await;
+}
+
+#[test]
+fn a_send_that_names_no_files_reads_and_writes_as_before() {
+    use agent_relay_node::relay::contract::directory::SendParams;
+    let params: SendParams =
+        serde_json::from_value(json!({"to": "reviewer", "text": "hi", "reply_to": null})).unwrap();
+    assert!(params.files.is_empty());
+    // An older reader never sees the field.
+    assert_eq!(
+        serde_json::to_value(&params).unwrap(),
+        json!({"to": "reviewer", "address": null, "text": "hi", "reply_to": null})
+    );
+    let params: SendParams =
+        serde_json::from_value(json!({"to": "reviewer", "text": "hi", "files": ["/tmp/a.png"]}))
+            .unwrap();
+    assert_eq!(params.files, vec!["/tmp/a.png".to_string()]);
+}
+
+#[tokio::test]
+async fn your_files_upload_as_you_and_ride_on_the_message() {
+    let h = Harness::signed_in().await;
+    let mut client = h.client().await;
+    h.fake.seed_agent("reviewer", "agent", json!({}));
+
+    // Without files, the DM is as it was.
+    client
+        .ok("messages.send", json!({"to": "reviewer", "text": "plain"}))
+        .await;
+    let dm = h.fake.calls("POST", "/v1/dm").pop().unwrap();
+    assert_eq!(dm.body["text"], "plain");
+    assert!(dm.body.get("attachments").is_none(), "{}", dm.body);
+    assert!(h.fake.calls("POST", "/v1/files/upload").is_empty());
+
+    // Anywhere you picked them, hidden folders included: you chose them.
+    let pictures = h.home.join("Pictures");
+    let hidden = h.home.join(".notes");
+    std::fs::create_dir_all(&pictures).unwrap();
+    std::fs::create_dir_all(&hidden).unwrap();
+    let shot = pictures.join("shot.png");
+    let notes = hidden.join("plan.md");
+    std::fs::write(&shot, b"PNG bytes").unwrap();
+    std::fs::write(&notes, b"# plan").unwrap();
+    client
+        .ok(
+            "messages.send",
+            json!({"to": "reviewer", "text": "The failing screen.",
+                "files": [shot.to_str().unwrap(), notes.to_str().unwrap()]}),
+        )
+        .await;
+    let person = h.fake.agent(PERSON).unwrap();
+    let uploads = h.fake.calls("POST", "/v1/files/upload");
+    assert_eq!(uploads.len(), 2);
+    for upload in &uploads {
+        assert_eq!(
+            upload.authorization.as_deref(),
+            Some(format!("Bearer {}", person.token).as_str())
+        );
+    }
+    assert_eq!(
+        uploads[0].body,
+        json!({"filename": "shot.png", "content_type": "image/png", "size_bytes": 9})
+    );
+    assert_eq!(uploads[1].body["content_type"], "text/markdown");
+    let dm = h.fake.calls("POST", "/v1/dm").pop().unwrap();
+    assert_eq!(dm.body["to"], "reviewer");
+    assert_eq!(dm.body["text"], "The failing screen.");
+    assert_eq!(
+        dm.authorization.as_deref(),
+        Some(format!("Bearer {}", person.token).as_str())
+    );
+    let ids: Vec<String> = dm.body["attachments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    let stored = h.fake.file(&ids[0]).unwrap();
+    assert_eq!(stored.status, "complete");
+    assert_eq!(stored.bytes.as_deref(), Some(&b"PNG bytes"[..]));
+    assert_eq!(h.fake.messages().pop().unwrap().attachments.len(), 2);
+
+    // A link is followed to the file it leads to.
+    #[cfg(unix)]
+    {
+        let link = pictures.join("latest.png");
+        std::os::unix::fs::symlink(&shot, &link).unwrap();
+        client
+            .ok(
+                "messages.send",
+                json!({"to": "reviewer", "text": "again", "files": [link.to_str().unwrap()]}),
+            )
+            .await;
+        assert_eq!(h.fake.calls("POST", "/v1/files/upload").len(), 3);
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn your_files_are_refused_past_the_limits_and_nothing_is_sent() {
+    let h = Harness::signed_in().await;
+    let mut client = h.client().await;
+    h.fake.seed_agent("reviewer", "agent", json!({}));
+    let folder = h.home.join("Desktop");
+    std::fs::create_dir_all(&folder).unwrap();
+    let ok = folder.join("a.txt");
+    std::fs::write(&ok, b"a").unwrap();
+    let ok = ok.to_str().unwrap().to_string();
+    let big = folder.join("big.bin");
+    std::fs::File::create(&big)
+        .unwrap()
+        .set_len(agent_relay_node::relay::files::MAX_FILE_BYTES + 1)
+        .unwrap();
+    let app_data = h.home.join("app-data");
+    std::fs::create_dir_all(&app_data).unwrap();
+    let state = app_data.join("state.json");
+    std::fs::write(&state, b"{}").unwrap();
+
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut cases: Vec<(Value, &str, &str)> = vec![
+        (
+            json!(vec![ok.clone(); 6]),
+            "invalid_params",
+            "at most 5 files",
+        ),
+        (
+            json!([big.to_str().unwrap()]),
+            "invalid_params",
+            "larger than 25 MB",
+        ),
+        (
+            json!([folder.to_str().unwrap()]),
+            "invalid_params",
+            "not a readable regular file",
+        ),
+        (
+            json!([folder.join("missing").to_str().unwrap()]),
+            "invalid_params",
+            "not a readable regular file",
+        ),
+        (json!(["a.txt"]), "invalid_params", "not an absolute path"),
+        (
+            json!([ok.clone(), state.to_str().unwrap()]),
+            "refused",
+            "Agent Relay's own data",
+        ),
+    ];
+    #[cfg(unix)]
+    {
+        // A link is judged by where it leads.
+        let link = folder.join("state.txt");
+        std::os::unix::fs::symlink(&state, &link).unwrap();
+        cases.push((
+            json!([link.to_str().unwrap()]),
+            "refused",
+            "Agent Relay's own data",
+        ));
+        let into_folder = folder.join("folder");
+        std::os::unix::fs::symlink(&app_data, &into_folder).unwrap();
+        cases.push((
+            json!([into_folder.to_str().unwrap()]),
+            "refused",
+            "Agent Relay's own data",
+        ));
+    }
+    for (files, kind, says) in cases {
+        let (got, message) = client
+            .error(
+                "messages.send",
+                json!({"to": "reviewer", "text": "x", "files": files}),
+            )
+            .await;
+        assert_eq!(got, kind, "{files}: {message}");
+        assert!(message.contains(says), "{files}: {message}");
+    }
+    // A reply carries no files.
+    let (kind, message) = client
+        .error(
+            "messages.send",
+            json!({"to": "reviewer", "text": "x", "reply_to": "msg-1", "files": [ok.clone()]}),
+        )
+        .await;
+    assert_eq!(kind, "invalid_params");
+    assert!(message.contains("reply"), "{message}");
+    assert!(h.fake.calls("POST", "/v1/files/upload").is_empty());
+
+    // A failed upload sends nothing and says which file.
+    h.fake.set_failing(&["POST /v1/files/upload"]);
+    let (_, message) = client
+        .error(
+            "messages.send",
+            json!({"to": "reviewer", "text": "x", "files": [ok]}),
+        )
+        .await;
+    assert!(message.contains("a.txt"), "{message}");
+    assert!(message.contains("Nothing was sent"), "{message}");
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    assert!(h.fake.messages().is_empty());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn your_files_upload_again_with_a_renewed_identity_once() {
+    let h = Harness::signed_in().await;
+    let cloud = h.cloud.clone().unwrap();
+    let mut client = h.client().await;
+    h.fake.seed_agent("reviewer", "agent", json!({}));
+    // The identity is held from a first send.
+    client
+        .ok("messages.send", json!({"to": "reviewer", "text": "hello"}))
+        .await;
+    let person = h.fake.agent(PERSON).unwrap();
+    let shot = h.home.join("shot.png");
+    std::fs::write(&shot, b"PNG bytes").unwrap();
+    let files = json!([shot.to_str().unwrap()]);
+
+    // Its token is refused at the upload: Cloud hands a fresh one, and the
+    // file and the message both go as that.
+    let fresh = h.fake.rotate_token(PERSON);
+    let credential =
+        "/workspaces/50587328-441d-4acb-b8f3-dbe1b3c5de99/messaging/identity/credential";
+    let identity = |token: &str| {
+        Ok(
+            json!({"identity": {"name": PERSON, "agentId": person.id, "token": token,
+            "relaycastUrl": h.fake.base_url}}),
+        )
+    };
+    cloud.answer("POST", credential, identity(&fresh));
+    client
+        .ok(
+            "messages.send",
+            json!({"to": "reviewer", "text": "with a file", "files": files}),
+        )
+        .await;
+    let uploads = h.fake.calls("POST", "/v1/files/upload");
+    let bearers: Vec<_> = uploads
+        .iter()
+        .map(|u| u.authorization.clone().unwrap())
+        .collect();
+    assert_eq!(
+        bearers,
+        vec![
+            format!("Bearer {}", person.token),
+            format!("Bearer {fresh}")
+        ]
+    );
+    let dm = h.fake.calls("POST", "/v1/dm").pop().unwrap();
+    assert_eq!(dm.authorization, Some(format!("Bearer {fresh}")));
+    let id = dm.body["attachments"][0].as_str().unwrap().to_string();
+    assert_eq!(h.fake.file(&id).unwrap().status, "complete");
+
+    // Refused again, with no fresher identity to be had: once, then nothing
+    // is sent.
+    let dms = h.fake.calls("POST", "/v1/dm").len();
+    let stale = fresh.clone();
+    h.fake.rotate_token(PERSON);
+    cloud.answer("POST", credential, identity(&stale));
+    let (kind, message) = client
+        .error(
+            "messages.send",
+            json!({"to": "reviewer", "text": "again", "files": files}),
+        )
+        .await;
+    assert_eq!(kind, "unauthorized", "{message}");
+    assert!(message.contains("Nothing was sent"), "{message}");
+    assert_eq!(h.fake.calls("POST", "/v1/dm").len(), dms);
+    assert_eq!(h.fake.calls("POST", "/v1/files/upload").len(), 4);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn files_of_a_send_refused_only_after_a_retry_are_kept() {
+    let h = Harness::signed_in().await;
+    let mut client = h.client().await;
+    h.fake.seed_agent("reviewer", "agent", json!({}));
+    let shot = h.home.join("shot.png");
+    std::fs::write(&shot, b"PNG bytes").unwrap();
+    // The SDK retries the DM after an admission denial; the final 4xx
+    // describes only that last attempt, so an earlier one may have been
+    // delivered with these files.
+    h.fake
+        .queue_api_errors("POST /v1/dm", &[(503, "workspace_busy"), (409, "conflict")]);
+    let (kind, message) = client
+        .error(
+            "messages.send",
+            json!({"to": "reviewer", "text": "x", "files": [shot.to_str().unwrap()]}),
+        )
+        .await;
+    assert_ne!(kind, "", "{message}");
+    assert_eq!(h.fake.calls("POST", "/v1/dm").len(), 2, "retried once");
+    assert!(
+        h.fake
+            .requests()
+            .iter()
+            .all(|r| !(r.method == "DELETE" && r.path.starts_with("/v1/files/"))),
+        "a message that may have been delivered keeps its files"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_file_in_a_custom_relay_home_is_never_attached() {
+    let h = Harness::signed_in_with_env(|home| {
+        vec![(
+            "AGENT_RELAY_HOME".to_string(),
+            home.join("relay-state").display().to_string(),
+        )]
+    })
+    .await;
+    let mut client = h.client().await;
+    let relay_home = h.home.join("relay-state");
+    std::fs::create_dir_all(&relay_home).unwrap();
+    let auth = relay_home.join("cloud-auth.json");
+    std::fs::write(&auth, b"{\"accessToken\":\"synthetic\"}").unwrap();
+    let (kind, message) = client
+        .error(
+            "messages.send",
+            json!({"to": "nobody", "text": "x", "files": [auth.to_str().unwrap()]}),
+        )
+        .await;
+    assert_eq!(kind, "refused", "{message}");
+    assert!(message.contains("Agent Relay's own data"), "{message}");
+    assert!(
+        h.fake
+            .requests()
+            .iter()
+            .all(|r| !r.path.starts_with("/v1/files") && r.path != "/v1/dm"),
+        "nothing uploaded or sent"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn files_of_a_send_refused_after_a_renewal_that_followed_a_retry_are_kept() {
+    let h = Harness::signed_in().await;
+    let cloud = h.cloud.clone().unwrap();
+    let mut client = h.client().await;
+    h.fake.seed_agent("reviewer", "agent", json!({}));
+    client
+        .ok("messages.send", json!({"to": "reviewer", "text": "hello"}))
+        .await;
+    let person = h.fake.agent(PERSON).unwrap();
+    let shot = h.home.join("shot.png");
+    std::fs::write(&shot, b"PNG bytes").unwrap();
+    let credential =
+        "/workspaces/50587328-441d-4acb-b8f3-dbe1b3c5de99/messaging/identity/credential";
+    cloud.answer(
+        "POST",
+        credential,
+        Ok(json!({"identity": {"name": PERSON,
+        "agentId": person.id, "token": person.token, "relaycastUrl": h.fake.base_url}})),
+    );
+    // The first send is retried, then its credential refused; the renewed
+    // send is refused as made. The retried attempt may have delivered it.
+    h.fake.queue_api_errors(
+        "POST /v1/dm",
+        &[
+            (503, "workspace_busy"),
+            (401, "unauthorized"),
+            (409, "conflict"),
+        ],
+    );
+    client
+        .error(
+            "messages.send",
+            json!({"to": "reviewer", "text": "x", "files": [shot.to_str().unwrap()]}),
+        )
+        .await;
+    assert!(
+        h.fake
+            .requests()
+            .iter()
+            .all(|r| !(r.method == "DELETE" && r.path.starts_with("/v1/files/"))),
+        "a message that may have been delivered keeps its files"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn with_the_relay_home_at_the_home_folder_only_its_own_state_is_refused() {
+    let h = Harness::signed_in_with_env(|home| {
+        vec![("AGENT_RELAY_HOME".to_string(), home.display().to_string())]
+    })
+    .await;
+    let mut client = h.client().await;
+    h.fake.seed_agent("reviewer", "agent", json!({}));
+    let key = h.home.join("keys/workspace-key.json");
+    std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+    std::fs::write(&key, b"{\"key\":\"synthetic\"}").unwrap();
+    let login = h
+        .home
+        .join("cloud-workers/node-1/cli-logins/run-7/.codex/auth.json");
+    std::fs::create_dir_all(login.parent().unwrap()).unwrap();
+    std::fs::write(&login, b"{\"token\":\"synthetic\"}").unwrap();
+    for file in [&key, &login] {
+        let (kind, message) = client
+            .error(
+                "messages.send",
+                json!({"to": "reviewer", "text": "x", "files": [file.to_str().unwrap()]}),
+            )
+            .await;
+        assert_eq!(kind, "refused", "{}: {message}", file.display());
+    }
+    assert!(
+        h.fake
+            .requests()
+            .iter()
+            .all(|r| !r.path.starts_with("/v1/files") && r.path != "/v1/dm"),
+        "nothing uploaded or sent"
+    );
+    // The person's own files there still go.
+    let notes = h.home.join("notes.txt");
+    std::fs::write(&notes, b"meeting notes").unwrap();
+    client
+        .ok(
+            "messages.send",
+            json!({"to": "reviewer", "text": "notes", "files": [notes.to_str().unwrap()]}),
+        )
+        .await;
+    assert_eq!(h.fake.calls("POST", "/v1/files/upload").len(), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_file_whose_upload_fails_after_allocation_is_deleted_again() {
+    let h = Harness::signed_in().await;
+    let mut client = h.client().await;
+    h.fake.seed_agent("reviewer", "agent", json!({}));
+    let shot = h.home.join("shot.png");
+    std::fs::write(&shot, b"PNG bytes").unwrap();
+    // Allocated and its bytes stored, but never completed.
+    h.fake.set_failing(&["POST /v1/files/file_*"]);
+    let (_, message) = client
+        .error(
+            "messages.send",
+            json!({"to": "reviewer", "text": "x", "files": [shot.to_str().unwrap()]}),
+        )
+        .await;
+    assert!(message.contains("Nothing was sent"), "{message}");
+    let allocated = h.fake.calls("POST", "/v1/files/upload").len();
+    assert_eq!(allocated, 1);
+    let deletes: Vec<_> = h
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "DELETE" && r.path.starts_with("/v1/files/"))
+        .collect();
+    assert_eq!(deletes.len(), 1, "the allocated file is deleted");
+    let id = deletes[0].path.trim_start_matches("/v1/files/");
+    assert_eq!(h.fake.file(id).unwrap().status, "deleted");
+    assert!(h.fake.calls("POST", "/v1/dm").is_empty());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn files_of_a_message_relaycast_refuses_are_deleted_again() {
+    let h = Harness::signed_in().await;
+    let mut client = h.client().await;
+    let shot = h.home.join("shot.png");
+    std::fs::write(&shot, b"PNG bytes").unwrap();
+    let (kind, _) = client
+        .error(
+            "messages.send",
+            json!({"to": "nobody", "text": "x", "files": [shot.to_str().unwrap()]}),
+        )
+        .await;
+    assert_eq!(kind, "not_found");
+    let deletes: Vec<_> = h
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "DELETE" && r.path.starts_with("/v1/files/"))
+        .collect();
+    assert_eq!(deletes.len(), 1);
+    let id = deletes[0].path.trim_start_matches("/v1/files/");
+    assert_eq!(h.fake.file(id).unwrap().status, "deleted");
+    let person = h.fake.agent(PERSON).unwrap();
+    assert_eq!(
+        deletes[0].authorization,
+        Some(format!("Bearer {}", person.token))
+    );
     h.stop().await;
 }
 

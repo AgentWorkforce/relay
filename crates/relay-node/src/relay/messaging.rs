@@ -70,6 +70,7 @@ use crate::relay::contract::directory::{Conversation, ConversationPeer, Conversa
 use crate::relay::contract::directory::{MessagingOwner, Recipient};
 use crate::relay::daemon::Core;
 use crate::relay::delivery::policy::Attachment;
+use crate::relay::files::{LocalFile, UploadError};
 use crate::relay::links::Endpoint;
 use crate::relay::protocol::{ErrorKind, RpcError};
 use crate::relay::push::PushTarget;
@@ -979,8 +980,9 @@ impl Core {
         endpoint: &Endpoint,
         text_: &str,
         reply_to: Option<&str>,
+        files: &[LocalFile],
     ) -> Result<Sent, RpcError> {
-        self.send_as_person_for(None, endpoint, text_, reply_to)
+        self.send_as_person_with(None, endpoint, text_, reply_to, files)
             .await
     }
 
@@ -993,33 +995,103 @@ impl Core {
         text_: &str,
         reply_to: Option<&str>,
     ) -> Result<Sent, RpcError> {
+        self.send_as_person_with(expect, endpoint, text_, reply_to, &[])
+            .await
+    }
+
+    /// Sends as you, only as `expect` when it is given, with `files`
+    /// uploaded and attached first.
+    pub async fn send_as_person_with(
+        &self,
+        expect: Option<&MessagingOwner>,
+        endpoint: &Endpoint,
+        text_: &str,
+        reply_to: Option<&str>,
+        files: &[LocalFile],
+    ) -> Result<Sent, RpcError> {
         let body = text_.trim();
         if body.is_empty() {
             return Err(RpcError::invalid_params("Type a message first."));
         }
+        if reply_to.is_some() && !files.is_empty() {
+            // Relaycast thread replies carry no attachments; the files would
+            // upload and then silently not arrive.
+            return Err(RpcError::invalid_params(
+                "Files cannot be attached to a reply; send them in a new message instead.",
+            ));
+        }
+        // A renewed identity is only ever used in the workspace the send
+        // began in: never to carry this message, or its files, elsewhere.
+        let started_in = self.plugins.cloud.account().map(|a| a.workspace_id);
+        let identity = self.person_identity_as(expect, false).await?;
+        // Every file is uploaded, as you, before the message is sent: a file
+        // that cannot be leaves no half-sent message behind, and the files
+        // already uploaded for it are deleted again.
+        let (identity, attachments) = match upload_as_person(&identity, files).await {
+            Ok(ids) => (identity, ids),
+            Err(failed) if failed.error.status == 401 => {
+                let fresh = self.renewed_person(expect, &identity, &started_in).await?;
+                if fresh.agent_id == identity.agent_id {
+                    discard_uploads(&fresh, &failed.uploaded).await;
+                }
+                match upload_as_person(&fresh, files).await {
+                    Ok(ids) => (fresh, ids),
+                    Err(failed) => {
+                        discard_uploads(&fresh, &failed.uploaded).await;
+                        return Err(failed.into_error());
+                    }
+                }
+            }
+            Err(failed) => {
+                discard_uploads(&identity, &failed.uploaded).await;
+                return Err(failed.into_error());
+            }
+        };
+        let attachments = &attachments;
         let send = |identity: PersonIdentity| async move {
             match reply_to {
                 Some(parent) => {
                     client::reply(&identity.base_url, &identity.token, parent, body, None).await
                 }
-                None => {
+                None if attachments.is_empty() => {
                     client::send_dm(&identity.base_url, &identity.token, endpoint, body, None).await
+                }
+                None => {
+                    client::send_dm_with_attachments(
+                        &identity.base_url,
+                        &identity.token,
+                        endpoint,
+                        body,
+                        attachments,
+                        None,
+                    )
+                    .await
                 }
             }
         };
-        let identity = self.person_identity_as(expect, false).await?;
+        // Whether an attempt before the final answer may have committed the
+        // message: an auth rejection that followed a retried attempt.
+        let mut earlier_may_have_committed = false;
         let (identity, sent) = match send(identity.clone()).await {
             Err(error) if error.is_auth_rejection() => {
-                let fresh = self
-                    .person_identity_refused_as(expect, &identity.token)
-                    .await?;
+                earlier_may_have_committed = !refused_before_commit(&error);
+                let fresh = self.renewed_person(expect, &identity, &started_in).await?;
                 (fresh.clone(), send(fresh).await)
             }
             other => (identity, other),
         };
         let sent = match sent {
             Ok(sent) => sent,
-            Err(error) => return Err(self.person_send_error(endpoint, &error).await),
+            Err(error) => {
+                // Relaycast refused the message as made, so it was not
+                // sent and its files are attached to nothing. An outcome
+                // that may have committed keeps them: a delivered message
+                // must never point at deleted files.
+                if !earlier_may_have_committed && refused_before_commit(&error) {
+                    discard_uploads(&identity, attachments).await;
+                }
+                return Err(self.person_send_error(endpoint, &error).await);
+            }
         };
         let workspace = self
             .plugins
@@ -1036,6 +1108,26 @@ impl Core {
         }
         state.forget_misses(Some(&(workspace, identity.name.clone(), endpoint.key())));
         Ok(sent)
+    }
+
+    /// Your identity (as `expect` when given) again after `refused`'s token
+    /// was rejected, refused itself when the account's workspace is no longer `started_in`.
+    async fn renewed_person(
+        &self,
+        expect: Option<&MessagingOwner>,
+        refused: &PersonIdentity,
+        started_in: &Option<String>,
+    ) -> Result<PersonIdentity, RpcError> {
+        let fresh = self
+            .person_identity_refused_as(expect, &refused.token)
+            .await?;
+        if self.plugins.cloud.account().map(|a| a.workspace_id) != *started_in {
+            return Err(RpcError::new(
+                ErrorKind::Conflict,
+                "The Agent Relay workspace changed while this message was being sent, so it was not sent. Send it again.",
+            ));
+        }
+        Ok(fresh)
     }
 
     /// The Relaycast workspace that paces calls as you.
@@ -1661,12 +1753,107 @@ impl Core {
     }
 }
 
+/// An upload of the person's files that stopped at `name`, with the ids of
+/// those uploaded before it and of the one allocated for it, if any.
+struct UploadFailed {
+    name: String,
+    error: UploadError,
+    uploaded: Vec<String>,
+}
+
+impl UploadFailed {
+    fn into_error(self) -> RpcError {
+        person_upload_error(&self.name, &self.error)
+    }
+}
+
+/// Uploads each file, in order, as `identity`: their Relaycast ids.
+async fn upload_as_person(
+    identity: &PersonIdentity,
+    files: &[LocalFile],
+) -> Result<Vec<String>, UploadFailed> {
+    let mut ids = Vec::with_capacity(files.len());
+    for file in files {
+        match crate::relay::files::upload(&identity.base_url, &identity.token, file).await {
+            Ok(id) => ids.push(id),
+            Err(error) => {
+                // A file allocated before its upload failed is attached to
+                // nothing either.
+                ids.extend(error.allocated.clone());
+                return Err(UploadFailed {
+                    name: file.filename.clone(),
+                    error,
+                    uploaded: ids,
+                });
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// Deletes uploads that no message carries, as `identity` (their owner).
+async fn discard_uploads(identity: &PersonIdentity, ids: &[String]) {
+    for id in ids {
+        crate::relay::files::discard(&identity.base_url, &identity.token, id).await;
+    }
+}
+
+/// Whether Relaycast refused a send as made, so it cannot have committed:
+/// a 4xx answer other than a timeout, to the only attempt. A final answer
+/// describes only the last attempt, so after a retry an earlier one may
+/// have been persisted (as `outbound::connect_send` treats it).
+fn refused_before_commit(error: &relaycast::RelayError) -> bool {
+    matches!(error, relaycast::RelayError::Api { status, attempts, .. }
+        if (400..500).contains(status) && *status != 408 && *attempts <= 1)
+}
+
+/// A failed upload of the person's file `name`: nothing was sent.
+fn person_upload_error(name: &str, error: &UploadError) -> RpcError {
+    let kind = match error.status {
+        401 => ErrorKind::Unauthorized,
+        429 => ErrorKind::RateLimited,
+        400..=499 => ErrorKind::RelaycastRefused,
+        _ => ErrorKind::RelaycastUnreachable,
+    };
+    RpcError::new(
+        kind,
+        format!(
+            "Could not upload {name}: {}. Nothing was sent.",
+            error.reason
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::relay::backoff::RelaycastBackoff;
 
     const ME: &str = "ada-lovelace";
+
+    fn api_error(status: u16, attempts: u32) -> relaycast::RelayError {
+        relaycast::RelayError::Api {
+            code: "conflict".into(),
+            message: "refused".into(),
+            status,
+            request_id: None,
+            attempts,
+            retry_after_ms: None,
+            details: None,
+        }
+    }
+
+    #[test]
+    fn only_a_refusal_of_the_only_attempt_proves_nothing_was_sent() {
+        assert!(refused_before_commit(&api_error(409, 1)));
+        assert!(refused_before_commit(&api_error(404, 1)));
+        // A timeout, a server error, or any answer after a retry may follow
+        // an attempt that committed the message with its files.
+        assert!(!refused_before_commit(&api_error(408, 1)));
+        assert!(!refused_before_commit(&api_error(503, 1)));
+        assert!(!refused_before_commit(&api_error(409, 2)));
+        assert!(!refused_before_commit(&api_error(429, 3)));
+    }
 
     fn conversation(id: &str, peer_id: &str) -> Value {
         json!({"id": id, "type": "1:1", "participants": [

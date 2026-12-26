@@ -27,7 +27,7 @@ use std::time::Duration;
 pub mod confine;
 pub mod store;
 
-pub use confine::{read_agent_file, AgentFiles};
+pub use confine::{read_agent_file, read_person_file, AgentFiles, PersonFiles};
 pub use store::Sender;
 
 /// The largest file saved for a session or sent by one.
@@ -464,6 +464,21 @@ pub fn read_local_file(path: &str) -> Result<LocalFile, LocalFileError> {
     read_opened_file(path, |_| Ok(()))
 }
 
+/// Opens `path` for reading without blocking on a FIFO or device.
+#[cfg(unix)]
+fn open_without_waiting(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_without_waiting(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
 /// [`read_local_file`], with `opened` judging the file once it is open and
 /// before it is read.
 fn read_opened_file(
@@ -491,7 +506,13 @@ fn read_opened_file(
     if meta.len() > MAX_FILE_BYTES {
         return Err(larger());
     }
-    let file = std::fs::File::open(&path).map_err(|_| not_readable())?;
+    // Opened without waiting: a regular file swapped for a FIFO since the
+    // check above must be refused, not wait for a writer. The open file is
+    // then judged itself.
+    let file = open_without_waiting(&path).map_err(|_| not_readable())?;
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err(not_readable());
+    }
     opened(&file)?;
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES + 1)
@@ -518,6 +539,9 @@ fn read_opened_file(
 pub struct UploadError {
     pub status: u16,
     pub reason: String,
+    /// The file Relaycast allocated before the upload failed, if it got
+    /// that far: no message carries it, so the caller may discard it.
+    pub allocated: Option<String>,
 }
 
 /// Uploads `file` as the agent holding `token`; its Relaycast file id.
@@ -532,6 +556,7 @@ pub async fn upload(
             .filter(|status| (400..600).contains(status))
             .unwrap_or(502),
         reason: relaycast_reason(what, &error),
+        allocated: None,
     };
     let http = sdk_gaps::http(base_url, token).map_err(|error| relaycast("upload", error))?;
     let requested = sdk_gaps::request_upload(
@@ -545,6 +570,7 @@ pub async fn upload(
     let invalid = || UploadError {
         status: 502,
         reason: "Agent Relay gave no upload address".into(),
+        allocated: None,
     };
     let file_id = requested["file_id"]
         .as_str()
@@ -565,11 +591,31 @@ pub async fn upload(
         .map_err(|reason| UploadError {
             status: 502,
             reason,
+            allocated: Some(file_id.clone()),
         })?;
     sdk_gaps::complete_upload(&http, &file_id)
         .await
-        .map_err(|error| relaycast("completing the upload", error))?;
+        .map_err(|error| UploadError {
+            allocated: Some(file_id.clone()),
+            ..relaycast("completing the upload", error)
+        })?;
     Ok(file_id)
+}
+
+/// Deletes the upload `file_id` as its owner, the agent holding `token`:
+/// one no message carries. Best effort; a failure is logged, never
+/// reported, and the file is then left to Relaycast's own lifecycle.
+pub async fn discard(base_url: &str, token: &Secret, file_id: &str) {
+    let deleted = match crate::relay::client::agent_client(base_url, token) {
+        Ok(client) => client.delete_file(file_id).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = deleted {
+        let status = error
+            .status()
+            .map_or_else(|| "no answer".to_string(), |s| format!("HTTP {s}"));
+        eprintln!("relay: could not delete an upload no message carries ({status})");
+    }
 }
 
 fn put(url: &str, content_type: &str, bytes: &[u8]) -> Result<(), String> {
@@ -617,6 +663,31 @@ fn put_with_access(
 mod tests {
     use super::*;
     use crate::relay::delivery::policy::one_line;
+
+    /// A regular file swapped for a FIFO after the type check is opened
+    /// without waiting for a writer, and is not a regular file once open.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_opened_without_waiting_and_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("shot.png");
+        nix::unistd::mkfifo(
+            &fifo,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        let (sent, opened) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let file = open_without_waiting(&path);
+            let _ = sent.send(file.map(|file| file.metadata().unwrap().is_file()));
+        });
+        let regular = opened
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the open waited for a writer")
+            .unwrap();
+        assert!(!regular);
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
