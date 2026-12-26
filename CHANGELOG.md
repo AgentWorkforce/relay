@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Scope Codex join hooks and hints to the Desktop profile (#2424, AgentRelayBot, 2026-12-26)
 
+### Changed
+
+- `agent-relay-node`: HTTPS and WebSocket connections that use the shared TLS client offer the hybrid key exchange X25519MLKEM768 first. X25519, P-256, P-384, and TLS 1.2 stay available.
+
 ### Fixed
 
 - fix(relay-node): send Codex 0.180&#39;s async questions to the owner&#39;s inbox (#2570, miyaontherelay, 2026-12-25)
