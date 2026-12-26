@@ -24,6 +24,9 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+
+import { parse as parseToml } from 'smol-toml';
 
 import { isBundledBunEntrypointPath } from './agent-relay-mcp-command.js';
 import { describeError } from './describe-error.js';
@@ -157,20 +160,19 @@ export const TOOL_TARGETS: readonly ToolTarget[] = [
     label: 'Codex',
     binary: 'codex',
     format: { kind: 'toml' },
-    // `codex mcp add` always writes $CODEX_HOME/config.toml. Codex also reads
-    // .codex/config.toml in a project, but only once that exact project is
-    // trusted in $CODEX_HOME/config.toml (see codexProjectTrust).
-    configPath: (scope, ctx) =>
-      scope === 'project'
-        ? path.join(ctx.projectRoot, '.codex', 'config.toml')
-        : path.join(codexHome(ctx), 'config.toml'),
+    // Match Codex's own MCP installer even in mixed project-scope installs.
+    configPath: (_scope, ctx) => path.join(codexHome(ctx), 'config.toml'),
     detectPaths: (ctx) => [codexHome(ctx)],
     entry: stdioEntry,
-    cliAdd: (scope, launch, env) =>
-      scope === 'global'
-        ? ['mcp', 'add', ...envFlags('--env', env), MCP_SERVER_NAME, '--', launch.command, ...launch.args]
-        : undefined,
-    note: (scope, ctx) => (scope === 'project' ? codexTrustNote(ctx) : undefined),
+    cliAdd: (_scope, launch, env) => [
+      'mcp',
+      'add',
+      ...envFlags('--env', env),
+      MCP_SERVER_NAME,
+      '--',
+      launch.command,
+      ...launch.args,
+    ],
   },
   {
     id: 'opencode',
@@ -278,188 +280,40 @@ export const TOOL_TARGETS: readonly ToolTarget[] = [
 ];
 
 // ---------------------------------------------------------------------------
-// Codex project trust
-//
-// Codex 0.154 reads <project>/.codex/config.toml (MCP servers included) only
-// when that project has its own `[projects."<root>"] trust_level = "trusted"`
-// table in $CODEX_HOME/config.toml. The root is the nearest directory with a
-// `.git` (Codex's default project_root_markers), else the working directory.
-// A trusted parent directory does not count, `-c projects...` overrides do not
-// count, and `codex exec` never asks: only an interactive `codex` offers to
-// trust the folder on first run.
-
 /**
- * The directory Codex treats as this project's root, which is what it trusts.
- *
- * @param ctx - Project root, home and environment to resolve against.
- * @returns The real path of the nearest directory with a `.git`, else the project root.
+ * Check for a legacy project entry without rewriting a shared file.
+ * @param ctx - Project root and user configuration directories.
+ * @returns Cleanup guidance for a marked entry, a read warning, or undefined.
  */
-export function codexProjectRoot(ctx: ToolContext): string {
-  const start = realpath(ctx.projectRoot) ?? path.resolve(ctx.projectRoot);
-  let current = start;
-  for (;;) {
-    if (fs.existsSync(path.join(current, '.git'))) return current;
-    const parent = path.dirname(current);
-    if (parent === current) return start;
-    current = parent;
+export function legacyCodexWarning(ctx: ToolContext): string | undefined {
+  const file = path.join(ctx.projectRoot, '.codex', 'config.toml');
+  const global = path.join(codexHome(ctx), 'config.toml');
+  try {
+    const dir = fs.lstatSync(path.dirname(file), { throwIfNoEntry: false });
+    if (!dir?.isDirectory()) return;
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat?.isFile() || stat.size > 1024 * 1024 || realpath(file) === realpath(global)) return;
+    const text = readText(file);
+    if (!text || !legacyCodexEntryManaged(text)) return;
+    return `An older Relay install in ${file} may prevent Codex from starting or override the global config. Back up the file and remove only the [mcp_servers.agent-relay] and [mcp_servers.agent-relay.env] sections marked AGENT_RELAY_MANAGED_BY = "relay-init".`;
+  } catch {
+    return `Could not check ${file} for an older Relay install. Check for [mcp_servers.agent-relay] if Codex fails to start.`;
   }
 }
 
-/**
- * Codex's user config, where project trust is recorded.
- *
- * @param ctx - Home and environment (`CODEX_HOME`) to resolve against.
- * @returns `$CODEX_HOME/config.toml`, by default `~/.codex/config.toml`.
- */
-export function codexUserConfigPath(ctx: ToolContext): string {
-  return path.join(codexHome(ctx), 'config.toml');
-}
-
-/**
- * Split a TOML key (`projects."/repo"`, `"projects".'/repo'`) into its
- * decoded parts, or undefined when it is not a key this parser understands.
- */
-function tomlKeyParts(raw: string): string[] | undefined {
-  const parts: string[] = [];
-  const segment = /\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([A-Za-z0-9_-]+))\s*(\.|$)/y;
-  let index = 0;
-  while (index < raw.length) {
-    segment.lastIndex = index;
-    const match = segment.exec(raw);
-    if (!match) return undefined;
-    if (match[1] !== undefined) {
-      try {
-        parts.push(JSON.parse(`"${match[1]}"`) as string);
-      } catch {
-        return undefined;
-      }
-    } else {
-      parts.push(match[2] ?? match[3]);
-    }
-    index = segment.lastIndex;
-    if (match[4] === '' && index < raw.length) return undefined;
-    if (match[4] === '.' && index >= raw.length) return undefined;
+// Valid TOML is read as TOML, so an example table inside a string is not an
+// install. Only a file Codex cannot parse falls back to the line scanner.
+function legacyCodexEntryManaged(text: string): boolean {
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = parseToml(text);
+  } catch {
+    return tomlEntry(text)?.managed === true;
   }
-  return parts.length > 0 ? parts : undefined;
-}
-
-/** The key of a `[table]` header line, or undefined for any other line. */
-function tomlTableKey(line: string): string[] | undefined {
-  const match = TOML_HEADER.exec(line);
-  return match && !line.trim().startsWith('[[') ? tomlKeyParts(match[1]) : undefined;
-}
-
-/** Whether a header line opens `[projects."<root>"]`, however the key is quoted. */
-function isProjectTable(line: string, root: string): boolean {
-  const key = tomlTableKey(line);
-  return Boolean(key && key.length === 2 && key[0] === 'projects' && key[1] === root);
-}
-
-/** Codex's recorded trust for this project. */
-export type CodexTrust = 'trusted' | 'untrusted' | 'unset';
-
-/**
- * Whether Codex will read this project's `.codex/config.toml`.
- *
- * @param ctx - Project root, home and environment to resolve against.
- * @returns The trust level recorded for exactly this project's root.
- */
-export function codexProjectTrust(ctx: ToolContext): CodexTrust {
-  const root = codexProjectRoot(ctx);
-  const text = readText(codexUserConfigPath(ctx));
-  if (text === undefined) return 'unset';
-  let inRoot = false;
-  let trust: CodexTrust = 'unset';
-  for (const line of text.split('\n')) {
-    if (TOML_HEADER.test(line)) {
-      inRoot = isProjectTable(line, root);
-      continue;
-    }
-    if (!inRoot) continue;
-    const value = /^\s*trust_level\s*=\s*["']([^"']*)["']/.exec(line)?.[1];
-    if (value) trust = value === 'trusted' ? 'trusted' : 'untrusted';
-  }
-  return trust;
-}
-
-/**
- * Whether `projects` is declared anywhere other than `[projects.<path>]`
- * tables: a `[projects]` table, an inline table, dotted keys, or a header
- * this parser cannot read. Appending a table then could duplicate a key.
- */
-function hasUneditableProjects(lines: string[]): boolean {
-  let table: string[] | undefined = [];
-  for (const line of lines) {
-    if (TOML_HEADER.test(line)) {
-      table = tomlTableKey(line);
-      if (table === undefined && /projects/.test(line)) return true;
-      if (table?.[0] === 'projects' && table.length !== 2) return true;
-      continue;
-    }
-    const assignment = /^\s*([^=#]+?)\s*=/.exec(line);
-    if (!assignment || table === undefined) continue;
-    const key = [...table, ...(tomlKeyParts(assignment[1]) ?? [assignment[1]])];
-    if (key[0] === 'projects' && table[0] !== 'projects') return true;
-  }
-  return false;
-}
-
-/**
- * Record this project as trusted in Codex's user config, as Codex's own
- * first-run prompt does. Trust also relaxes Codex's approval defaults in the
- * project, so callers ask first.
- *
- * @param ctx - Project root, home and environment to resolve against.
- * @throws When the config declares projects in a form this would have to
- *   restructure, rather than risk a config Codex cannot parse.
- */
-export function trustCodexProject(ctx: ToolContext): void {
-  const root = codexProjectRoot(ctx);
-  const file = codexUserConfigPath(ctx);
-  const text = readText(file) ?? '';
-  const lines = text.split('\n');
-  if (hasUneditableProjects(lines)) {
-    throw new Error(
-      `${file} declares projects in a form relay init does not edit; trust ${root} in Codex instead.`
-    );
-  }
-  const header = `[projects.${JSON.stringify(root)}]`;
-  const index = lines.findIndex((line) => isProjectTable(line, root));
-  let next: string;
-  if (index === -1) {
-    const base = text.replace(/\n*$/, '');
-    next = `${base}${base ? '\n\n' : ''}${header}\ntrust_level = "trusted"\n`;
-  } else {
-    let end = index + 1;
-    while (end < lines.length && !TOML_HEADER.test(lines[end])) end += 1;
-    const body = lines.slice(index + 1, end).filter((line) => !/^\s*trust_level\s*=/.test(line));
-    next = [...lines.slice(0, index + 1), 'trust_level = "trusted"', ...body, ...lines.slice(end)].join('\n');
-  }
-  writeKeepingMode(file, next, 0o600);
-}
-
-/**
- * The step left before Codex loads the project entry, if any.
- *
- * @param ctx - Project root, home and environment to resolve against.
- * @returns A note for the person, or undefined when Codex already trusts the project.
- */
-export function codexTrustNote(ctx: ToolContext): string | undefined {
-  const trust = codexProjectTrust(ctx);
-  if (trust === 'trusted') return undefined;
-  const root = codexProjectRoot(ctx);
-  if (trust === 'untrusted') {
-    return (
-      `Codex ignores .codex/config.toml here: ${root} is marked untrusted in ${codexUserConfigPath(ctx)}. ` +
-      'Mark it trusted there, or run relay init --scope global for Codex.'
-    );
-  }
-  return (
-    `Codex reads .codex/config.toml only in projects it trusts, and ${root} is not trusted yet ` +
-    '(a trusted parent folder does not count, and codex exec never asks). Open codex here once and trust ' +
-    `the folder, or add these two lines to ${codexUserConfigPath(ctx)}:\n` +
-    `    [projects.${JSON.stringify(root)}]\n    trust_level = "trusted"`
-  );
+  const servers = parsed.mcp_servers as Record<string, unknown> | undefined;
+  const entry = servers?.[MCP_SERVER_NAME] as Record<string, unknown> | undefined;
+  const env = entry?.env as Record<string, unknown> | undefined;
+  return env?.[MANAGED_ENV_KEY] === MANAGED_ENV_VALUE;
 }
 
 /** Look up a supported tool. */
@@ -1004,7 +858,23 @@ function renderToml(entry: Record<string, unknown>): string {
 }
 
 /** Remove our tables, keeping comments that introduce the next table. */
-function tomlWithout(text: string): string {
+function tomlWithout(text: string, codexFile?: string): string {
+  if (!codexFile) return stripRelayTables(text);
+  const expected = codexConfig(codexFile, text);
+  const servers = expected.mcp_servers as Record<string, unknown> | undefined;
+  if (!servers || typeof servers !== 'object' || !(MCP_SERVER_NAME in servers)) return text;
+  delete servers[MCP_SERVER_NAME];
+  if (Object.keys(servers).length === 0) delete expected.mcp_servers;
+  // Keep formatting, but verify that the line edit removed exactly our server.
+  const edited = stripRelayTables(text);
+  const actual = codexConfig(codexFile, edited);
+  if (actual.mcp_servers && !Object.keys(actual.mcp_servers).length) delete actual.mcp_servers;
+  if (!isDeepStrictEqual(expected, actual))
+    throw new Error(`Cannot safely edit the Relay entry in ${codexFile}.`);
+  return edited;
+}
+
+function stripRelayTables(text: string): string {
   const lines = text.split('\n');
   const sections = tomlSections(lines);
   const drop = new Set<number>();
@@ -1027,9 +897,25 @@ function tomlWithout(text: string): string {
 
 // --- Shared ------------------------------------------------------------------
 
+// Parse the user file before calling Codex, which otherwise replaces even a
+// user-owned server. Do not print parser excerpts from a private config.
+function codexConfig(file: string, text: string) {
+  try {
+    return parseToml(text);
+  } catch (cause) {
+    throw new Error(`Cannot parse ${file}. Check its TOML, including inline mcp_servers definitions.`, {
+      cause,
+    });
+  }
+}
+
 function readEntry(target: ToolTarget, file: string): ExistingEntry | undefined {
   const text = readText(file);
   if (text === undefined) return undefined;
+  if (target.id === 'codex') {
+    const servers = codexConfig(file, text).mcp_servers as Record<string, unknown> | undefined;
+    return jsonEntry(target, servers?.[MCP_SERVER_NAME]);
+  }
   if (target.format.kind === 'toml') return tomlEntry(text);
   const doc = parseJsonObject(file, text);
   const servers = jsonServers(file, doc, target.format.container, false);
@@ -1096,9 +982,11 @@ function writeEntryFile(
   const text = readText(file);
   const entry = target.entry(launch, env);
   if (target.format.kind === 'toml') {
-    const base = text === undefined ? '' : tomlWithout(text);
+    const base = text === undefined ? '' : tomlWithout(text, target.id === 'codex' ? file : undefined);
     const separator = base === '' ? '' : base.endsWith('\n\n') ? '' : base.endsWith('\n') ? '\n' : '\n\n';
-    writeKeepingMode(file, `${base}${separator}${renderToml(entry)}`, newFileMode(target, scope));
+    const next = `${base}${separator}${renderToml(entry)}`;
+    if (target.id === 'codex') codexConfig(file, next);
+    writeKeepingMode(file, next, newFileMode(target, scope));
     return;
   }
   const doc = text === undefined ? {} : parseJsonObject(file, text);
@@ -1119,7 +1007,7 @@ function removeEntryFile(target: ToolTarget, file: string, tidy = false): void {
   let next: string;
   let empty: boolean;
   if (target.format.kind === 'toml') {
-    next = tomlWithout(text);
+    next = tomlWithout(text, target.id === 'codex' ? file : undefined);
     empty = next.trim() === '';
   } else {
     const doc = parseJsonObject(file, text);
@@ -1188,10 +1076,14 @@ export function installTool(target: ToolTarget, launch: McpLaunch, op: ToolOpera
     const cliArgs = binary ? target.cliAdd?.(op.scope, launch, env) : undefined;
     if (binary && cliArgs) {
       // `claude mcp add` refuses a name that exists, so drop our old entry first.
-      if (existing) removeEntryFile(target, file);
+      if (existing && target.id !== 'codex') removeEntryFile(target, file);
       const run = (op.runTool ?? defaultRunTool)(binary, cliArgs, {
         cwd: op.ctx.projectRoot,
-        env: { ...op.ctx.env, HOME: op.ctx.home },
+        env: {
+          ...op.ctx.env,
+          HOME: op.ctx.home,
+          ...(target.id === 'codex' ? { CODEX_HOME: codexHome(op.ctx) } : {}),
+        },
       });
       const written = run.status === 0 ? readEntry(target, file) : undefined;
       if (written && sameEntry(written, launch, env)) return { ...base, status, method: 'cli', message };
