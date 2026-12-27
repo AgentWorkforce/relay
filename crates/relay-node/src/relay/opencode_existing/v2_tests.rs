@@ -660,9 +660,9 @@ fn an_opencode_1_binding_reads_and_writes_exactly_as_before() {
 }
 
 /// Against a real OpenCode 2 server whose question tool is waiting on a
-/// form (see docs/harnesses/opencode.md): lists the form
-/// as OpenCode 1's question and answers its first option, through the real
-/// HTTP transport.
+/// form (see docs/harnesses/opencode.md): lists the form as OpenCode 1's
+/// question and answers each question's first option, through the real HTTP
+/// transport.
 #[test]
 #[ignore = "needs a live OpenCode 2 server"]
 fn live_opencode_2_question_round_trip() {
@@ -689,13 +689,17 @@ fn live_opencode_2_question_round_trip() {
     eprintln!("listed: {listed}");
     let request = &listed[0];
     let questions = crate::relay::question::text::opencode_questions(request).unwrap();
-    let label = questions[0].options[0].label.clone();
+    // Each question's first option: one answer list per question.
+    let answers: Vec<Value> = questions
+        .iter()
+        .map(|question| json!([question.options[0].label]))
+        .collect();
     let id = request["id"].as_str().unwrap();
     let hints = reply_hints(request).unwrap();
     let reply = send(
         "POST",
         &format!("/question/{id}/reply"),
-        Some(json!({"answers": [[label]], "opencode2": hints})),
+        Some(json!({"answers": answers, "opencode2": hints})),
     );
     assert_eq!(reply.status, 200);
     assert_eq!(json_of(&send("GET", "/question", None)), json!([]));
