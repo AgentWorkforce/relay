@@ -402,16 +402,17 @@ impl LocalSessions {
                     crate::relay::diagnostics::attribution_refused(pid, "grok_tag_unproven")
                 });
         }
-        // OpenCode's shells carry `AGENT_RELAY_OPENCODE_SESSION`, which
+        // OpenCode 1's shells carry `AGENT_RELAY_OPENCODE_SESSION`, which
         // Agent Relay's plugin sets from OpenCode's own `shell.env` hook.
-        // Where it can be read, it decides alone, once the nearest OpenCode
-        // process above the caller is proven to hold that session in its
-        // plugin record. macOS shows no other process the environment of an
-        // Apple binary such as `curl` or `zsh`, so there the walk below
-        // decides instead.
-        if let Some(session_id) = table
-            .environment_var(pid, OPENCODE_SESSION_VAR)
-            .map(|id| id.trim().to_string())
+        // OpenCode 2 gives its shell hook no session, but sets
+        // `OPENCODE_SESSION_ID` itself after the hook (a name its users
+        // cannot set as a secret), so that is the claim where the tag is
+        // absent (`opencode_claim`). Where it can be read, it decides alone,
+        // once the nearest OpenCode process above the caller is proven to
+        // hold that session in its plugin record. macOS shows no other
+        // process the environment of an Apple binary such as `curl` or
+        // `zsh`, so there the walk below decides instead.
+        if let Some(session_id) = opencode_claim(table, pid)
             .filter(|id| opencode_nearest && crate::relay::opencode::is_session_id(id))
         {
             return self
@@ -877,6 +878,22 @@ impl LocalSessions {
 
 /// What Agent Relay's OpenCode plugin names a shell's session by.
 const OPENCODE_SESSION_VAR: &str = "AGENT_RELAY_OPENCODE_SESSION";
+
+/// What OpenCode 2 itself names a shell's session by. OpenCode 1 does not
+/// set it.
+const OPENCODE2_SESSION_VAR: &str = "OPENCODE_SESSION_ID";
+
+/// The session a shell under OpenCode claims: the plugin's tag, else
+/// OpenCode 2's own variable. Either is only the shell's environment, which
+/// any process under that OpenCode can set, so it is believed no further
+/// than the plugin's tag always was: it must name the one session the
+/// nearest OpenCode process is proven to hold (`opencode_caller`).
+pub(crate) fn opencode_claim(table: &dyn ProcessTable, pid: i32) -> Option<String> {
+    [OPENCODE_SESSION_VAR, OPENCODE2_SESSION_VAR]
+        .into_iter()
+        .find_map(|key| table.environment_var(pid, key))
+        .map(|id| id.trim().to_string())
+}
 
 /// Grok 1.0.46 can take this long to initialize an ACP client against a
 /// resident leader; the managed route allows the same at launch.
@@ -8671,9 +8688,35 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"stopReason":"end_turn","outputTo
         .with_managed(manager);
         assert!(injector.can_reply(&target));
         assert!(injector.needs_probe_client(&target));
+        // OpenCode 2 gives its shell hook no session, so a spawned 2.x
+        // server's shells carry only OpenCode's own `OPENCODE_SESSION_ID`.
+        // It is the claim where the plugin's tag is absent, held to the same
+        // proof: the one session that private server serves.
+        let server_uid = world.table.process(600).unwrap().uid;
+        let opencode2 = |pid: i32, tag: Option<&str>, own: &str| FakeProcess {
+            uid: server_uid,
+            parent: 600,
+            start: pid as u64,
+            environment: tag
+                .map(|id| (OPENCODE_SESSION_VAR.into(), id.into()))
+                .into_iter()
+                .chain(Some((OPENCODE2_SESSION_VAR.into(), own.into())))
+                .collect(),
+            ..Default::default()
+        };
+        world.table.insert(613, opencode2(613, None, "ses_exact"));
+        world.table.insert(614, opencode2(614, None, "ses_wrong"));
+        world
+            .table
+            .insert(615, opencode2(615, Some("ses_wrong"), "ses_exact"));
+        assert_eq!(sessions.caller_target(613).ok(), Some(target.clone()));
+        assert!(sessions.caller_target(614).is_err());
+        // The plugin's tag, where set, still decides.
+        assert!(sessions.caller_target(615).is_err());
         std::fs::remove_file(attestation).unwrap();
         assert!(!injector.can_reply(&target));
         assert!(sessions.caller_target(610).is_err());
+        assert!(sessions.caller_target(613).is_err());
     }
     #[test]
     fn mobile_native_runtime_requires_exact_native_process_and_rejects_tool_descendants() {

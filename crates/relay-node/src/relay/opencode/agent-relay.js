@@ -201,6 +201,9 @@ async function tagV1(input, output) {
   output.env.AGENT_RELAY_OPENCODE_SESSION = id;
 }
 
+// OpenCode 2 gives this hook no session (2.5.1: command, cwd, timeout, shell,
+// env) and sets OPENCODE_SESSION_ID only after it, which the core reads as the
+// claim instead (`local::opencode_claim`). Kept for a 2.x that passes it here.
 function tagV2(event) {
   const id = event?.env?.OPENCODE_SESSION_ID;
   if (typeof id === "string" && SESSION.test(id)) event.env.AGENT_RELAY_OPENCODE_SESSION = id;

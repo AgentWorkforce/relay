@@ -72,6 +72,15 @@ How OpenCode 2 asks its owner:
   `OPENCODE_CONFIG_CONTENT` (`spawned::load_plugin_for`); a current global
   copy in `plugins/` loads in 2.x as well and is not loaded twice. A 1.x
   spawn is configured exactly as before.
+- **Replies.** A 1.x shell is named by the plugin's
+  `AGENT_RELAY_OPENCODE_SESSION`, set in its `shell.env` hook. 2.x gives the
+  plugin's shell hook (`shell.hook("create.before")`) no session and sets its
+  own `OPENCODE_SESSION_ID` only afterwards, so a 2.x spawn's shells carry
+  only OpenCode's variable, a name OpenCode reserves from its env secrets.
+  Where the plugin's tag is absent, the core takes that variable as the
+  shell's claim (`local::opencode_claim`) and believes it no further than the
+  tag: it must name the one session the attested private server serves
+  (`managed::caller`). 1.x never sets it, so 1.x is unchanged.
 - **Owner tools.** The plugin's `ask_owner_question` and
   `get_owner_question` work under 2.x (`setup`'s `tool.transform`); with
   full access 2.x offers them as Code Mode tools inside `execute`.
@@ -112,6 +121,9 @@ What OpenCode 2 does not have yet here:
 `cargo test -- --ignored opencode_2_live_smoke` (with `OPENCODE2_SMOKE_BIN`
 and `OPENCODE2_SMOKE_DIR`) starts a real 2.x server in isolated XDG folders
 through the spawn path, prompts it, reads its status and reply, and stops it.
+`cargo test -- --ignored opencode_2_live_spawn_reply_identity` (same variables)
+spawns one on a clean profile, has its model run a command, and checks that
+the reply check names the spawned session for that live tool process.
 `cargo test -- --ignored live_opencode_2_question_round_trip` (with
 `OPENCODE2_LIVE_URL`, `OPENCODE2_LIVE_DIR` and `OPENCODE2_LIVE_AUTH`) lists a
 real 2.x server's pending question form as a 1.x question and answers it.

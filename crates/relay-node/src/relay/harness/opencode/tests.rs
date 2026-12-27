@@ -1532,3 +1532,136 @@ fn opencode_2_live_smoke() {
     assert_eq!(status.as_deref(), Some("idle"));
     assert!(reply.join(" ").to_lowercase().contains("ok"), "{reply:?}");
 }
+
+/// Run by hand like `opencode_2_live_smoke`: a full-access OpenCode 2
+/// server spawned on a clean profile (no plugin anywhere in its config but
+/// the one the spawn passes) runs a delivered instruction in its shell, and
+/// that shell is its own session to the reply check. OpenCode 2 gives the
+/// plugin's shell hook no session, so the claim is OpenCode's own
+/// `OPENCODE_SESSION_ID`, read from the live tool process as the core reads
+/// a caller's (`local::opencode_claim`), then proven by `managed::caller`.
+#[test]
+#[ignore = "starts a real OpenCode 2 server and model"]
+fn opencode_2_live_spawn_reply_identity() {
+    let (Ok(executable), Ok(root)) = (
+        std::env::var("OPENCODE2_SMOKE_BIN"),
+        std::env::var("OPENCODE2_SMOKE_DIR"),
+    ) else {
+        panic!("set OPENCODE2_SMOKE_BIN and OPENCODE2_SMOKE_DIR");
+    };
+    let root = PathBuf::from(root);
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let logs = root.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let xdg = root.clone();
+    let environment: crate::relay::claude::AgentEnvironment = Arc::new(
+        move |_: &str, mut base: std::collections::BTreeMap<String, String>| {
+            for (key, dir) in [
+                ("XDG_CONFIG_HOME", "cfg"),
+                ("XDG_DATA_HOME", "data"),
+                ("XDG_STATE_HOME", "state"),
+                ("XDG_CACHE_HOME", "cache"),
+            ] {
+                base.insert(key.into(), xdg.join(dir).display().to_string());
+            }
+            base.insert("HOME".into(), xdg.join("home").display().to_string());
+            base
+        },
+    );
+    let table: Arc<dyn crate::relay::process::ProcessTable> =
+        Arc::new(crate::relay::process::SystemProcesses::default());
+    let config = OpenCodeConfig::from_env(&|_| None, &root.join("relayhome"));
+    crate::relay::paths::socket_directory(&config.runtime).unwrap();
+    let server = SystemServer {
+        table: table.clone(),
+        http: Arc::new(crate::relay::opencode_existing::SystemHttp),
+        environment: Some(environment),
+        systemd_run: None,
+        logs,
+        journal: root.join("journal"),
+        opencode: config.clone(),
+        owner_socket: None,
+    };
+    let start = ServerStart {
+        executable: PathBuf::from(&executable),
+        directory: work.canonicalize().unwrap(),
+        spawn_id: SPAWN.into(),
+        title: "@reply".into(),
+        rules: permission_rules(true),
+        api: Api::V2,
+        model: Some(json!({"providerID": "opencode", "modelID": "big-pickle"})),
+    };
+    let binding = server.start(&start).expect("OpenCode 2 starts and creates");
+    let pid = binding.server_pid;
+    std::fs::write(root.join("pid"), pid.to_string()).unwrap();
+    eprintln!("started pid {pid}, session {}", binding.session_id);
+    let managed = crate::relay::managed_sessions::ManagedSessions::new(
+        root.join("managed"),
+        Default::default(),
+        Arc::new(Runtime(Mutex::new(true))),
+    );
+    managed
+        .adopt(ManagedBinding::OpenCode(binding.clone()))
+        .unwrap();
+    let target = Target::new(SessionKind::OpenCode, &binding.session_id);
+    // A node process, whose environment macOS shows its user, as the
+    // probe's is when a session replies.
+    let marker = format!("relay-reply-{}", std::process::id());
+    let outcome = server.prompt(
+        &binding,
+        &format!("reply-{}", binding.session_id),
+        &format!(
+            "Use your shell tool to run exactly this command and nothing else, then say done: \
+             node -e 'setTimeout(()=>{{}},40000)' {marker}"
+        ),
+    );
+    eprintln!("prompt: {outcome:?}");
+    let mut tool = None;
+    for _ in 0..240 {
+        let listing = std::process::Command::new("ps")
+            .args(["-axo", "pid=,command="])
+            .output()
+            .unwrap();
+        tool = String::from_utf8_lossy(&listing.stdout)
+            .lines()
+            .find_map(|line| {
+                let line = line.trim();
+                (line.contains(&marker) && line.contains("setTimeout") && !line.contains("ps -axo"))
+                    .then(|| line.split_whitespace().next()?.parse::<i32>().ok())
+                    .flatten()
+                    .filter(|&found| {
+                        let mut current = found;
+                        for _ in 0..16 {
+                            let Some(process) = table.process(current) else {
+                                return false;
+                            };
+                            if process.parent == pid {
+                                return true;
+                            }
+                            current = process.parent;
+                        }
+                        false
+                    })
+            });
+        if tool.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let tool = tool.expect("the model ran the command in its shell under the server");
+    let tag = table.environment_var(tool, "AGENT_RELAY_OPENCODE_SESSION");
+    let own = table.environment_var(tool, "OPENCODE_SESSION_ID");
+    let claim = crate::relay::local::opencode_claim(&*table, tool);
+    let attested = crate::relay::opencode::managed::can_reply(&managed, &config, &*table, &target);
+    let caller =
+        crate::relay::opencode::managed::caller(&managed, &config, &*table, pid, claim.as_deref());
+    eprintln!("tool pid {tool}: tag={tag:?} own={own:?} claim={claim:?} can_reply={attested} caller={caller:?}");
+    unsafe {
+        libc::kill(tool, libc::SIGTERM);
+        libc::kill(pid, libc::SIGTERM);
+    }
+    assert!(attested, "the spawn's plugin attested this server");
+    assert_eq!(own.as_deref(), Some(binding.session_id.as_str()));
+    assert_eq!(caller, Some(target));
+}
