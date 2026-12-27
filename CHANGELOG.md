@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- feat(relay-node): recognize routine work handed over by an attested owner bot (#2552, khaliqgant, 2026-12-27)
 - feat(cli): lease short-lived provider credentials with relay auth lease (#2537, khaliqgant, 2026-12-23)
 - feat(relay-node): inject MCP-made Relay Connect rooms by adopting the chat&#39;s seat from the site&#39;s notice (#2525, khaliqgant, 2026-12-22)
 - feat(relay-node): apply model and reasoning options across native spawn harnesses (#2522, khaliqgant, 2026-12-22)
@@ -24,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- docs(agents): routine work under an owner delegate line is assigned work (#2553, khaliqgant, 2026-12-27)
 - chore(security): disable npm install scripts and harden the publish workflow (#2561, willwashburn, 2026-12-27)
 - Scope Codex join hooks and hints to the Desktop profile (#2424, AgentRelayBot, 2026-12-26)
 
