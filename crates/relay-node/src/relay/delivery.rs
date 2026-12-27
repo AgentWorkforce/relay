@@ -431,6 +431,9 @@ pub struct DeliveryState {
     integration_retries: HashMap<String, String>,
     /// Deliveries waiting to go into their session (`stuck`).
     waiting: HashMap<String, stuck::Waited>,
+    /// When the platform verdict behind a delivery's owner delegate line
+    /// expires, by delivery id (`Core::owner_delegate_current`).
+    pub(crate) owner_delegate_expiry: HashMap<String, i64>,
     /// The last queue read's problem, per agent.
     pub(crate) queue_errors: BTreeMap<String, String>,
     activity: VecDeque<DeliveryActivity>,

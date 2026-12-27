@@ -133,6 +133,8 @@ struct Native {
     peer_outcome: Mutex<Option<InjectOutcome>>,
     handoff_delivered: AtomicBool,
     handoff_probes: std::sync::atomic::AtomicUsize,
+    /// Whether each handoff probe was allowed to advance an untaken offer.
+    handoff_resumes: Mutex<Vec<bool>>,
     input_turn: Mutex<Option<String>>,
     input_store_snapshot: Mutex<Option<crate::relay::inject::InputStore>>,
     required_input_store: Mutex<Option<crate::relay::inject::InputStore>>,
@@ -154,9 +156,13 @@ impl Injector for Native {
         message: &str,
         _: &str,
         _: Option<&crate::relay::inject::InputStore>,
-        _: bool,
+        resume_untaken_offer: bool,
     ) -> Option<InjectOutcome> {
         self.handoff_probes.fetch_add(1, Ordering::SeqCst);
+        self.handoff_resumes
+            .lock()
+            .unwrap()
+            .push(resume_untaken_offer);
         (self.allowed_peer.lock().unwrap().as_deref() == Some(message)
             && self.handoff_delivered.load(Ordering::SeqCst))
         .then_some(InjectOutcome::Delivered)

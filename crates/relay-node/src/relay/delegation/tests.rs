@@ -1749,6 +1749,7 @@ async fn a_rechecked_delegate_message_is_attested_again() {
         kept_at_ms: 0,
         framing: None,
         seal: None,
+        owner_delegate: None,
     };
     assert!(message_pointer::needs_recheck(&kept));
     // As `GET /v1/messages/{id}` answers: no `has_owner_approval`.
